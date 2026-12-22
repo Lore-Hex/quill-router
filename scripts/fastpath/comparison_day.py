@@ -9,8 +9,10 @@ once a minute, and with last=1 once its last request has ended:
     <instance> ... metric=<what> process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}
 
 The edge's totals line may carry a second member after totals={...}, written
-" held_back={...}". This reads lines with and without it and ignores held_back
-for now.
+" held_back={...}". For --of edge_heartbeat held_back must be an empty JSON
+object {}; for --of settle it must be a valid JSON object of known settle words
+with whole-number counts; for --of heartbeat held_back is refused. Every word in
+totals (and held_back) must belong to the chosen comparison's vocabulary.
 
 Those counted apart, by a reason that leaves the request to be looked up, have a line
 of their own, numbered among their process's of that word:
@@ -54,8 +56,12 @@ What is checked:
   instance as the first word, and every differs line must carry its RFC 3339 log
   timestamp as the second word. A line missing these is a fault.
 - Every totals line is validated on its own: valid JSON with no duplicate keys,
-  every count a whole number of zero or more, and no more ended than arrived.
-  A line that fails is a fault and counts for nothing.
+  every key in the comparison's defined vocabulary, every count a whole number
+  of zero or more, no more ended than arrived, and any held_back field valid for
+  the comparison (empty {} for edge_heartbeat, valid settle counts for settle,
+  absent for heartbeat). A line that fails is a fault and counts for nothing.
+- The --served file must contain at least one entry within the day [start, end);
+  an empty served file or one with only out-of-window timestamps fails closed.
 - For every served request at time t on an instance within the day, some process
   on that instance must have a valid totals line (including one with last=1) at
   or after t and no later than ten minutes after t. Missing coverage is reported
@@ -64,13 +70,14 @@ What is checked:
   it may be explained by its instance word. An instance with totals lines that is
   absent from --served is not a fault (the served log is sampled), and its counts
   count.
-- A process's day is the difference between its last line from before the day and
-  the first from after it by which everything that arrived had ended, or its line
-  with last=1. Only what ended between two of its lines within the day counts
-  towards the required minimum. Totals that go down, any totals line after a
-  process's line with last=1 (for every process read, wherever its lines fall),
-  gaps over ten minutes between a process's lines in the day, or requests still
-  open at a process's close are faults.
+- A process's day is the difference between its last line from strictly before
+  the day (or zero for a process first seen within the day) and the first line
+  from at or after the day's end by which everything that arrived had ended, or
+  its line with last=1. Only what ended between two of its lines within the day
+  counts towards the required minimum. Totals that go down, any totals line
+  after a process's line with last=1 (for every process read, wherever its lines
+  fall), gaps over ten minutes between a process's lines in the day, or requests
+  still open at a process's close are faults.
 - A process whose lines stop before the day's end without last=1, or whose last
   line is before the day's start without last=1 while its instance served within
   the day or it had requests open at that line, was ended by force. At most five
@@ -79,13 +86,15 @@ What is checked:
 - Numbered apart lines are checked both ways: every increase in a process's totals
   must have its line, and every apart line whose number is past the process's last
   totals counts as an end of that word in the day (and adds its authorization to
-  --apart). A difference counts once, by its own line: per instance, the day's
-  differs are its differs lines timestamped within the day (plus every differs
-  line with no timestamp). Totals only check them: per instance, the sum over
-  its processes of the increase of differs between each process's first and last
-  totals lines within the day must not exceed that instance's differs lines
-  timestamped within the day; more is a fault (a differs line was lost).
-  Explaining a stop never clears any of these.
+  --apart). Differences count from both totals and individual differs lines: per
+  instance, the day's differs are the larger of the sum of its processes' full
+  day differs deltas (from zero for processes first seen within the day, across
+  both day boundaries) and its differs lines timestamped within the day (plus
+  any untimestamped differs lines). Per instance, the sum over its processes of
+  within-day differs increases (from zero for a process first seen within the
+  day, or from its first in-day line otherwise) must not exceed that instance's
+  differs lines timestamped within the day; more is a fault (a differs line was
+  lost). Explaining a stop never clears any of these.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
   failed.<reason>, for --of settle and --of edge_heartbeat passed.no_rules,
   and for --of edge_heartbeat any gap or gap.<reason>.
@@ -149,9 +158,101 @@ APART = {
     "settle": ("undecided", "unanswered", "lost", "expired", "no_verdict", "gap", "failed"),
     "edge_heartbeat": (),
 }
+# Exact vocabularies emitted by each comparison writer.
+EDGE_HEARTBEAT_WORDS = frozenset({
+    "arrived",
+    "same",
+    "differs",
+    "owner_refused",
+    "owner_retry",
+    "retry",
+    "row_changed",
+    "unanswered",
+    "gap.body",
+    "failed.panic",
+    "failed.body",
+    "failed.busy",
+    "passed.no_rules",
+    "passed.content_type",
+    "passed.body",
+    "passed.row_canceled",
+    "passed.row_unread",
+    "passed.not_marked",
+    "passed.row_unreadable",
+    "passed.no_snapshot",
+    "passed.boot_unread",
+    "passed.boot_unchecked",
+    "passed.usage_overflow",
+    "passed.other",
+})
+HEARTBEAT_RULES_WORDS = frozenset({
+    "arrived",
+    "same",
+    "differs",
+    "no_verdict",
+    "decided",
+    "other_sequence",
+    "not_leased",
+    "not_taken",
+    "not_asked",
+    "heartbeat_marked",
+    "failed",
+    "answered",
+})
+SETTLE_PLAIN_WORDS = frozenset({
+    "arrived",
+    "same",
+    "differs",
+    "answered",
+    "asked",
+    "undecided",
+    "unanswered",
+    "lost",
+    "expired",
+    "no_verdict",
+})
+SETTLE_PASS_REASONS = frozenset({
+    "body",
+    "ticket_form",
+    "ticket_signature",
+    "ticket_claims",
+    "ticket_audience",
+    "refund",
+    "ticket_binding",
+    "snapshot_hash",
+    "excluded",
+    "decide_off",
+    "price",
+    "usage",
+    "ticket_expired",
+    "ticket_epoch",
+    "journal_region",
+    "not_marked",
+    "settled",
+    "not_as_written",
+    "not_the_tickets",
+    "not_let_in",
+    "no_provider_name",
+    "unrecordable",
+    "record_too_large",
+    "no_rules",
+    "not_taken",
+    "no_row",
+    "other",
+})
+SETTLE_FAILED_REASONS = frozenset({
+    "panic",
+    "busy",
+    "body",
+    "row_unread",
+    "no_snapshot",
+    "no_admitter",
+    "other",
+})
+_REASON_TOKEN = re.compile(r"^[a-z0-9_-]+$")
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
-    r"totals=(\{[^{}]*\})(?: held_back=\{[^{}]*\})?\s*$"
+    r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
 ONE_APART = re.compile(
     r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
@@ -221,6 +322,58 @@ def non_negative_int(text: str) -> int:
     return value
 
 
+def _is_known_word(of: str, word: str) -> bool:
+    """Whether word is emitted by the comparison writer for `of`."""
+    if of == "edge_heartbeat":
+        return word in EDGE_HEARTBEAT_WORDS
+    if of == "heartbeat":
+        return word in HEARTBEAT_RULES_WORDS
+    if of == "settle":
+        if word in SETTLE_PLAIN_WORDS:
+            return True
+        head, sep, reason = word.partition(".")
+        if not sep:
+            return False
+        if head in ("passed", "gap"):
+            return reason in SETTLE_PASS_REASONS
+        if head == "failed":
+            return reason in SETTLE_FAILED_REASONS
+        if head == "asked":
+            return bool(_REASON_TOKEN.fullmatch(reason))
+        return False
+    return False
+
+
+def _parse_json_counts(raw: str, of: str) -> tuple[dict[str, int] | None, str | None]:
+    """Parse one totals or held_back JSON object, refusing duplicate keys,
+    non-whole-number counts, and words outside the comparison's vocabulary."""
+    duplicate = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate
+        out: dict[str, Any] = {}
+        for key, value in items:
+            if key in out:
+                duplicate = True
+            out[key] = value
+        return out
+
+    try:
+        loaded = json.loads(raw, object_pairs_hook=pairs)
+    except json.JSONDecodeError:
+        return None, "not valid JSON"
+    if duplicate or not isinstance(loaded, dict):
+        return None, "duplicate keys"
+    cleaned: dict[str, int] = {}
+    for key, value in loaded.items():
+        if type(key) is not str or not key or type(value) is not int or value < 0:
+            return None, f"count for {key!r} is not a whole number of zero or more"
+        if not _is_known_word(of, key):
+            return None, f"unknown word {key!r} for {of}"
+        cleaned[key] = value
+    return cleaned, None
+
+
 def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
     """Read '<instance> <time>' lines from a --served file."""
     served: dict[str, list[int]] = defaultdict(list)
@@ -239,13 +392,15 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
         except argparse.ArgumentTypeError as exc:
             raise ValueError(f"served line {number}: {exc}") from exc
         served[instance].append(at)
+    if not served:
+        raise ValueError("served file has no entries")
     return dict(served)
 
 
 def read(lines: Iterable[str], of: str) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
     each instance's differs lines, and any line-level faults."""
-    said_raw: dict[str, set[tuple[str, int, bool, str]]] = defaultdict(set)
+    said_raw: dict[str, set[tuple[str, int, bool, str, str | None]]] = defaultdict(set)
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
@@ -287,8 +442,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
         m_tot = TOTALS.search(rest) if instance else None
         if m_tot and m_tot.group(1) == want_metric:
-            _, process, last, at_str, raw_totals = m_tot.groups()
-            said_raw[process].add((instance, int(at_str), last == "1", raw_totals))
+            _, process, last, at_str, raw_totals, raw_held_back = m_tot.groups()
+            said_raw[process].add((instance, int(at_str), last == "1", raw_totals, raw_held_back))
         elif METRIC_TAG[of].search(text):
             m_any = TOTALS.search(text)
             if m_any and m_any.group(1) == want_metric:
@@ -303,6 +458,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             if m_apart and m_apart.group(1) == want_apart:
                 _, process, word, num_str, authorization = m_apart.groups()
                 proc_instances[process].add(instance)
+                if word == "arrived" or not _is_known_word(of, word):
+                    faults.add(f"process {process} has unknown apart word {word!r} in {want_apart}")
                 num = int(num_str)
                 if num <= 0:
                     faults.add(f"process {process} has invalid {word} number {num}")
@@ -317,6 +474,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 if m_any and m_any.group(1) == want_apart:
                     _, process, word, num_str, authorization = m_any.groups()
                     faults.add(f"line of {want_apart} for process {process} {word} number {num_str} has no instance")
+                    if word == "arrived" or not _is_known_word(of, word):
+                        faults.add(f"process {process} has unknown apart word {word!r} in {want_apart}")
                     num = int(num_str)
                     if num > 0:
                         existing = apart[process, word].get(num)
@@ -346,38 +505,25 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     valid_totals: dict[str, list[Line]] = {}
     for process, found in sorted(said_raw.items()):
         parsed_lines: list[Line] = []
-        for instance, at, last, raw_totals in sorted(found):
-            duplicate = False
-
-            def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-                nonlocal duplicate
-                out: dict[str, Any] = {}
-                for key, value in items:
-                    if key in out:
-                        duplicate = True
-                    out[key] = value
-                return out
-
-            try:
-                loaded = json.loads(raw_totals, object_pairs_hook=pairs)
-            except json.JSONDecodeError:
-                faults.add(f"process {process} has invalid totals at {at}: not valid JSON")
-                continue
-            if duplicate or not isinstance(loaded, dict):
-                faults.add(f"process {process} has invalid totals at {at}: duplicate keys")
-                continue
+        for instance, at, last, raw_totals, raw_held_back in sorted(found):
             bad = False
-            cleaned: dict[str, int] = {}
-            for key, value in loaded.items():
-                if type(key) is not str or not key or type(value) is not int or value < 0:
-                    faults.add(
-                        f"process {process} has invalid totals at {at}: "
-                        f"count for {key!r} is not a whole number of zero or more"
-                    )
+            cleaned, err = _parse_json_counts(raw_totals, of)
+            if err is not None or cleaned is None:
+                faults.add(f"process {process} has invalid totals at {at}: {err}")
+                bad = True
+            if raw_held_back is not None:
+                if of == "heartbeat":
+                    faults.add(f"process {process} has unexpected held_back at {at}")
                     bad = True
-                    break
-                cleaned[key] = value
-            if bad:
+                else:
+                    held_cleaned, held_err = _parse_json_counts(raw_held_back, of)
+                    if held_err is not None or held_cleaned is None:
+                        faults.add(f"process {process} has invalid held_back at {at}: {held_err}")
+                        bad = True
+                    elif of == "edge_heartbeat" and held_cleaned:
+                        faults.add(f"process {process} has non-empty held_back at {at}: expected empty object")
+                        bad = True
+            if bad or cleaned is None:
                 continue
             arrived_count = cleaned.get("arrived", 0)
             ended_count = sum(v for k, v in cleaned.items() if k != "arrived")
@@ -419,9 +565,9 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
 
 def of_the_day(lines: list[Line], start: int, end: int) -> tuple[dict[str, int], Line, bool]:
-    """What a process had before its day, the line that its day ends with, and
-    whether that one has everything."""
-    before = [line.totals for line in lines if line.at <= start]
+    """What a process had strictly before its day, the line that its day ends
+    with, and whether that one has everything."""
+    before = [line.totals for line in lines if line.at < start]
     for line in lines:
         if not line.open and (line.last or line.at >= end):
             return (before[-1] if before else {}), line, True
@@ -496,23 +642,30 @@ def day(
         in_day = sorted(t for t in times if start <= t < end)
         if in_day:
             served_in_day[inst] = in_day
+    if not served:
+        faults.append("served file has no entries")
+    elif not served_in_day:
+        faults.append("served file has no entries within the day")
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
     for said in totals.values():
         for line in said:
             lines_by_instance[line.instance].append(line)
 
-    totals_differs_by_instance: Counter[str] = Counter()
+    totals_day_differs_by_instance: Counter[str] = Counter()
+    totals_within_differs_by_instance: Counter[str] = Counter()
     forced_by_instance: dict[str, list[tuple[str, int]]] = defaultdict(list)
 
     for process, said in sorted(totals.items()):
         inst = instances[process]
         faults += last_line_faults(process, said)
+        has_before_start = any(line.at < start for line in said)
         within = [line for line in said if start <= line.at < end]
         if within:
-            diff_increase = within[-1].totals.get("differs", 0) - within[0].totals.get("differs", 0)
+            within_base = within[0].totals.get("differs", 0) if has_before_start else 0
+            diff_increase = within[-1].totals.get("differs", 0) - within_base
             if diff_increase > 0:
-                totals_differs_by_instance[inst] += diff_increase
+                totals_within_differs_by_instance[inst] += diff_increase
 
         had, close, whole = of_the_day(said, start, end)
 
@@ -539,7 +692,9 @@ def day(
         came = {word: n - had.get(word, 0) for word, n in close.totals.items() if n > had.get(word, 0)}
         arrived += came.pop("arrived", 0)
         processes += bool(came)
-        came.pop("differs", None)
+        proc_differs = came.pop("differs", 0)
+        if proc_differs:
+            totals_day_differs_by_instance[inst] += proc_differs
         ends.update(came)
         for word, n in came.items():
             if word.split(".")[0] not in APART[of]:
@@ -568,6 +723,7 @@ def day(
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
     in_day_diff_counts: Counter[str] = Counter()
+    line_diff_counts: Counter[str] = Counter()
     for inst, diff_entries in sorted(diffs.items()):
         untimestamped = [text for ts, text in diff_entries if ts is None]
         in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts < end]
@@ -580,9 +736,14 @@ def day(
             continue
         if inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        ends["differs"] += len(untimestamped) + len(in_day_diffs)
+        line_diff_counts[inst] = len(untimestamped) + len(in_day_diffs)
 
-    for inst, reported in sorted(totals_differs_by_instance.items()):
+    for inst in sorted(set(totals_day_differs_by_instance) | set(line_diff_counts)):
+        inst_differs = max(totals_day_differs_by_instance.get(inst, 0), line_diff_counts.get(inst, 0))
+        if inst_differs:
+            ends["differs"] += inst_differs
+
+    for inst, reported in sorted(totals_within_differs_by_instance.items()):
         seen_diffs = in_day_diff_counts.get(inst, 0)
         if reported > seen_diffs:
             faults.append(
@@ -614,13 +775,19 @@ def day(
         for bucket in sorted(uncovered):
             faults.append(f"instance {inst} served at {uncovered[bucket]} with no totals line")
 
+    for word in sorted(ends):
+        if word == "arrived" or not _is_known_word(of, word):
+            faults.append(f"unknown end word {word!r} for {of}")
     if len(forced) > FORCED:
         faults.append(f"{len(forced)} processes were ended by force, more than {FORCED}")
     unexplained = {who: at for who, at in forced.items() if who not in explained_set}
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES[of]
+        if word in WRONG_WORDS[of]
+        or word.split(".")[0] in WRONG_PREFIXES[of]
+        or word == "arrived"
+        or not _is_known_word(of, word)
     }
     whole = not faults and not unexplained
     return {

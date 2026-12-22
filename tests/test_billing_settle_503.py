@@ -613,9 +613,13 @@ def _edge_lb_log(
         (502, "/internal/gateway/heartbeat", "failed_to_connect_to_backend", "tr-fastpath-edge-backend", True),
         (503, "/internal/gateway/heartbeat", "failed_to_pick_backend", "tr-fastpath-edge-backend", True),
         (503, "/internal/gateway/heartbeat", None, "tr-fastpath-edge-backend", True),
-        # Edge backend-sent 503 stays set aside so designed Cloud Run settle and heartbeat 503s do not page here.
+        # Edge backend-sent settle 503 stays set aside (covered by billing-settle-503.yaml).
+        # Edge backend-sent heartbeat 503 pages here because no separate heartbeat-503
+        # policy exists and an LB log entry alone has no owner-retry mark evidence.
         (503, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
-        (503, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (503, "/internal/gateway/settle?attempt=2", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (503, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (503, "/internal/gateway/heartbeat?seq=2", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
         # Intentional 501 compatibility rejection stays excluded.
         (501, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (501, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
@@ -2076,6 +2080,46 @@ def test_edge_5xx_pairing_covers_heartbeat_and_isolates_paths() -> None:
     )
     assert pairing.pair_edge_5xx([edge_hb_502, c1_hb_502], [cr_hb_502]) == ([], [edge_hb_502], 0)
 
+    # An untraced pre-cutoff direct C1 heartbeat 502 containing the Cloud Run
+    # heartbeat 502 must also block ambiguous pairing on the edge heartbeat 502.
+    untraced_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502, untraced_c1_hb_502], [cr_hb_502]) == ([], [edge_hb_502], 0)
+
+    # An untraced pre-cutoff direct C1 settle 502 blocks concurrent edge settle 502
+    # on its own path, while a readable untraced direct C1 settle 502 does not block
+    # a heartbeat pairing on the other path, and a non-overlapping untraced C1
+    # heartbeat 502 does not block either.
+    untraced_c1_settle_502 = _edge_lb_log(
+        502, "/internal/gateway/settle", trace=None,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_settle_502, untraced_c1_settle_502], [cr_settle_502]) == ([], [edge_settle_502], 0)
+    assert pairing.pair_edge_5xx([edge_hb_502, untraced_c1_settle_502], [cr_hb_502]) == ([], [], 1)
+    disjoint_untraced_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:16.000000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502, disjoint_untraced_c1_hb_502], [cr_hb_502]) == ([], [], 1)
+
+    # An unreadable untraced pre-cutoff direct C1 entry fails closed and blocks
+    # edge pairing even on the other path.
+    unreadable_untraced_c1 = _edge_lb_log(
+        502, "/internal/gateway/settle", trace=None,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency=None,
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502, unreadable_untraced_c1], [cr_hb_502]) == ([], [edge_hb_502], 0)
+
     # Versioned /v1 heartbeat never excuses unversioned heartbeat and fails closed
     # if ever logged on the edge backend.
     cr_v1_hb_502 = request_log(
@@ -2232,3 +2276,27 @@ def test_gate_counts_edge_heartbeat_5xx_end_to_end(tmp_path: Path) -> None:
         lines=[(30_000_000, _owner_retry_line_entry(TRACE))],
     )
     assert rel_marked.returncode == 0, rel_marked.stdout + rel_marked.stderr
+
+    # Pre-cutoff edge heartbeat 502 alongside an untraced direct C1 heartbeat 502
+    # that also contains the old-revision Cloud Run heartbeat 502 fails the gate.
+    old_cr_hb_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    untraced_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    ambig_dir = tmp_path / "untraced_c1_hb_502"
+    ambig_dir.mkdir()
+    ambig_res, _calls = _run_gate(
+        ambig_dir,
+        edge=[edge_hb_502, untraced_c1_hb_502],
+        edge_cr=[old_cr_hb_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert ambig_res.returncode == 1
+    assert "edge settle/heartbeat 5xx not matched by a Cloud Run request log" in ambig_res.stdout

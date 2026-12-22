@@ -231,13 +231,20 @@ resource "google_compute_url_map" "control" {
       content {
         paths = ["/internal/gateway/heartbeat"]
         route_action {
-          # Heartbeats carry a 20 s Spanner budget
+          # Python's heartbeat handler has a 20 s Spanner budget
           # (_BILLING_PATH_SPANNER_BUDGET_SECONDS in routes/internal/gateway.py)
           # plus 2 s rollback cleanup (_ROLLBACK_FLOOR_SECONDS in
-          # storage_gcp_io.py) and 1.5 s front-door wait, and the enclave waits
-          # 25 s for response headers (ResponseHeaderTimeout). Keep this
-          # explicit so the edge backend's 8 s default cannot cut a slow
-          # heartbeat short even at weight 0.
+          # storage_gcp_io.py) and a 1.5 s front-door timeout
+          # (fastpath_front_door_timeout_seconds in config.py), totaling 23.5 s.
+          # The gateway's default per-heartbeat context is 5 s (fast-admission-
+          # streams.md section 3.2), while its shared transport waits 25 s for
+          # response headers (ResponseHeaderTimeout) and edge nodes drain for
+          # 25 s (defaultStopping in fastpath/internal/service/service.go).
+          # Today's infra gives neither heartbeat path a dedicated timeout
+          # (both inherit control_terminal_c1's 30 s default); splitting only
+          # the unversioned path the gateway posts to sets 24 s explicitly so
+          # the edge backend's 8 s default cannot cut a slow Python heartbeat
+          # short even at weight 0.
           timeout {
             seconds = 24
           }

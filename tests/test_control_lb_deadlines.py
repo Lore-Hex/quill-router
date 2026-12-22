@@ -140,13 +140,48 @@ def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rul
     assert "trusted-router-control-backend" not in heartbeat
     timeout = re.search(r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}", heartbeat)
     assert timeout is not None, "Heartbeat must not inherit the fast-path backend's 8s timeout"
+    from trusted_router.config import Settings
     from trusted_router.routes.internal.gateway import _BILLING_PATH_SPANNER_BUDGET_SECONDS
     from trusted_router.storage_gcp_io import _ROLLBACK_FLOOR_SECONDS
 
-    enclave_response_header_seconds = 25
-    seconds = int(timeout.group(1))
-    assert _BILLING_PATH_SPANNER_BUDGET_SECONDS + _ROLLBACK_FLOOR_SECONDS <= seconds
-    assert seconds < enclave_response_header_seconds
+    front_door_default = Settings.model_fields["fastpath_front_door_timeout_seconds"].default
+    assert isinstance(front_door_default, (int, float))
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
+    deployed_front_door = [
+        float(value) for value in re.findall(r"TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS=([0-9.]+)", rollout)
+    ]
+    front_door_seconds = max([float(front_door_default), *deployed_front_door])
+    python_heartbeat_budget = (
+        _BILLING_PATH_SPANNER_BUDGET_SECONDS + _ROLLBACK_FLOOR_SECONDS + front_door_seconds
+    )
+
+    service_go = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    stopping_match = re.search(r"const\s+defaultStopping\s*=\s*(\d+)\s*\*\s*time\.Second", service_go)
+    assert stopping_match is not None
+    edge_stopping_seconds = int(stopping_match.group(1), 10)
+
+    fixture_edge = (HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    backend_block = re.sub(r"^\s*#.*$", "", fixture_edge, flags=re.MULTILINE).split(
+        'resource "google_compute_backend_service" "fastpath_edge"', 1
+    )[1]
+    edge_timeout_match = re.search(r"^\s*timeout_sec\s*=\s*(\d+)\s*$", backend_block, re.MULTILINE)
+    assert edge_timeout_match is not None
+    edge_backend_default_seconds = int(edge_timeout_match.group(1), 10)
+
+    # Python's heartbeat budget is Spanner (20 s) plus rollback cleanup (2 s)
+    # plus front-door timeout (1.5 s) = 23.5 s. The gateway's default
+    # per-heartbeat context is 5 s (docs/design/fast-admission-streams.md
+    # section 3.2), while its shared transport ResponseHeaderTimeout and the
+    # edge node's defaultStopping are 25 s. The route timeout (24 s) sits above
+    # Python's full 23.5 s budget (and above the edge backend's 8 s default) and
+    # strictly below the 25 s transport and node-stop limits.
+    transport_response_header_seconds = 25
+    gateway_heartbeat_context_seconds = 5
+    seconds = int(timeout.group(1), 10)
+    assert gateway_heartbeat_context_seconds < edge_backend_default_seconds < seconds
+    assert python_heartbeat_budget <= seconds
+    assert seconds < edge_stopping_seconds
+    assert seconds < transport_response_header_seconds
     weights = re.findall(
         r"weighted_backend_services\s*\{\s*backend_service\s*=\s*([^\n]+?)\s*weight\s*=\s*([^\n]+?)\s*\}",
         heartbeat,
@@ -156,8 +191,9 @@ def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rul
         ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_heartbeat_weight"),
     ]
 
-    # The fixture keeps weight 0, and live infra/ does not split heartbeats yet.
-    fixture_edge = (HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    # The fixture keeps weight 0, and live infra/ does not split heartbeats yet
+    # (both heartbeat paths currently stay on plain control_terminal_c1 with no
+    # dedicated route timeout).
     assert _heartbeat_weight(fixture_edge) == 0
     live_url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     assert "fastpath_edge_heartbeat_weight" not in live_url_map

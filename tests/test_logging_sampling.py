@@ -1075,6 +1075,8 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
              "httpRequest": {"status": 502, "latency": "0.01s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
             {**lb(502, "0.2s", "response_sent_by_backend"),
              "httpRequest": {"status": 502, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
+            {**lb(503, "0.2s", "response_sent_by_backend"),
+             "httpRequest": {"status": 503, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
             {**lb(504, "24.0s", "backend_timeout"),
              "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
             {**lb(504, "24.0s", "backend_timeout", backend=TERMINAL_C1),

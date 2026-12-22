@@ -467,7 +467,7 @@ def _match_edge_5xx(
     edge_sent_indices: list[int] = []
     eligible_edge_sent: list[tuple[int, str, str, int, tuple[int, int]]] = []
     lb_by_trace_path: dict[tuple[str, str], list[tuple[int, tuple[int, int] | None]]] = {}
-    overlap_untraced_windows: list[tuple[str | None, tuple[int, int] | None]] = []
+    untraced_lb_windows: list[tuple[int, str | None, tuple[int, int] | None]] = []
     unreadable_traces: set[str] = set()
 
     for index, entry in enumerate(edge_entries):
@@ -482,6 +482,11 @@ def _match_edge_5xx(
                 unreadable_traces.add(trace)
             elif path in EDGE_TERMINAL_UNVERSIONED_PATHS:
                 lb_by_trace_path.setdefault((trace, path), []).append((index, window))
+        else:
+            if status is None or path is None or window is None:
+                untraced_lb_windows.append((index, None, None))
+            elif path in EDGE_TERMINAL_UNVERSIONED_PATHS:
+                untraced_lb_windows.append((index, path, window))
         if backend == CONTROL_TERMINAL_C1_BACKEND:
             if details != EDGE_BACKEND_SENT:
                 balancer_failures.append(entry)
@@ -502,6 +507,7 @@ def _match_edge_5xx(
         eligible_edge_sent.append((index, trace, path, status, window))
 
     for offset, entry in enumerate(overlap_lb_entries):
+        entry_id = len(edge_entries) + offset
         trace = request_trace(entry)
         status = request_status(entry)
         path = request_path(entry)
@@ -510,12 +516,12 @@ def _match_edge_5xx(
             if status is None or window is None or path is None:
                 unreadable_traces.add(trace)
             elif path in EDGE_TERMINAL_UNVERSIONED_PATHS:
-                lb_by_trace_path.setdefault((trace, path), []).append((len(edge_entries) + offset, window))
+                lb_by_trace_path.setdefault((trace, path), []).append((entry_id, window))
         else:
             if status is None or path is None or window is None:
-                overlap_untraced_windows.append((None, None))
+                untraced_lb_windows.append((entry_id, None, None))
             elif path in EDGE_TERMINAL_UNVERSIONED_PATHS:
-                overlap_untraced_windows.append((path, window))
+                untraced_lb_windows.append((entry_id, path, window))
 
     candidate_failures: list[dict[str, Any]] = []
     cr_by_trace_path: dict[tuple[str, str], list[tuple[int, int, tuple[int, int]]]] = {}
@@ -571,12 +577,13 @@ def _match_edge_5xx(
         ):
             continue
         if any(
-            (other_path is None or other_path == edge_path)
+            other_id != edge_idx
+            and (other_path is None or other_path == edge_path)
             and (
                 other_window is None
                 or (other_window[0] <= cr_start and cr_end <= other_window[1])
             )
-            for other_path, other_window in overlap_untraced_windows
+            for other_id, other_path, other_window in untraced_lb_windows
         ):
             continue
         if cr_idx in matched_cr:

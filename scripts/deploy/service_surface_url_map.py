@@ -555,7 +555,10 @@ def rewrite_url_map(
             {"paths": list(GATEWAY_PATH_PATTERNS), "service": gateway_backend}
         )
     # Terraform owns the font bucket. Preserve its rule only after installation;
-    # a control-plane rollout must not create it or silently erase it.
+    # a control-plane rollout must not create it or silently erase it. Emit it
+    # after plain terminals and authorize (and before weighted terminal splits)
+    # to match Terraform's rule order in infra/control_lb_url_map.tf.
+    webfont_rules: list[dict[str, Any]] = []
     for matcher in existing.get("pathMatchers", []):
         if matcher.get("name") != _MATCHER_NAME:
             continue
@@ -568,7 +571,7 @@ def rewrite_url_map(
             if (set(rule) != {"paths", "service"} or set(paths) != expected
                     or not rule["service"].endswith("/global/backendBuckets/licensed-webfonts")):
                 raise ValueError("unexpected licensed font route; refusing to replace it")
-            path_matchers[-1]["pathRules"].append(copy.deepcopy(rule))
+            webfont_rules.append(copy.deepcopy(rule))
     # When enabled, exact paths beat internal/* and gateway/* cutovers.
     # Keep any live settle or heartbeat split verbatim once applied; never
     # invent a split from the plain rule. When disabled, emit no terminal rule
@@ -587,11 +590,12 @@ def rewrite_url_map(
         and rule["paths"][0] in SPLIT_TERMINAL_TIMEOUTS
         and "routeAction" in rule
     ]
-    split_paths = {rule["paths"][0] for rule in live_splits}
+    splits_by_path = {rule["paths"][0]: rule for rule in live_splits}
+    split_paths = set(splits_by_path)
     if enabled:
-        for split_rule in live_splits:
+        for split_path, split_rule in splits_by_path.items():
             if not _is_valid_terminal_split_rule(
-                split_rule, split_rule["paths"][0], terminal_backend, edge_backend,
+                split_rule, split_path, terminal_backend, edge_backend,
             ):
                 raise ValueError("ambiguous billing override; refusing to discard live routing")
         path_matchers[-1]["pathRules"].append({
@@ -600,9 +604,11 @@ def rewrite_url_map(
         })
     if live_authorize is not None:
         path_matchers[-1]["pathRules"].append(copy.deepcopy(live_authorize))
+    path_matchers[-1]["pathRules"].extend(webfont_rules)
     if enabled:
-        for split_rule in live_splits:
-            path_matchers[-1]["pathRules"].append(copy.deepcopy(split_rule))
+        for split_path in (SETTLE_PATH, HEARTBEAT_PATH):
+            if split_path in splits_by_path:
+                path_matchers[-1]["pathRules"].append(copy.deepcopy(splits_by_path[split_path]))
     host_rules.append(
         {
             "hosts": first_party_hosts(tuple(domain_set)),

@@ -1620,7 +1620,13 @@ Before deploying:
   `TR_FASTPATH_EDGE_HEARTBEATS=true` without
   `TR_FASTPATH_MARKED_HEARTBEATS=true` (`src/trusted_router/config.py`), and
   the edge compares only second-marked streams and tells owner refusals apart
-  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on.
+  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. To share
+  step 12's second (all-workspaces) day without adding an extra day
+  (`docs/design/fast-admission-terminals.md`, sections 8 and 8.1), step 13's
+  code and route at weight `100` must be live before step 12's all-workspaces
+  day starts; otherwise step 13's gate takes a full 24-hour day of its own
+  once step 12 covers all eligible workspaces (a single-workspace or 10%
+  pilot does not satisfy step 13's gate).
 
 After deploying:
 
@@ -1776,18 +1782,36 @@ Before each step:
         --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
         --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se '
+        if length != 1 or (.[0] | type != "object") then
+          ("monitoring response is not one JSON object\n" | halt_error(1))
+        else .[0] |
+          if .error != null then
+            ("monitoring response carries error\n" | halt_error(1))
+          elif (.executionErrors != null and ((.executionErrors | type != "array") or (.executionErrors | length > 0))) then
+            ("monitoring response carries executionErrors (partial results)\n" | halt_error(1))
+          elif (.partialErrors != null and ((.partialErrors | type != "array") or (.partialErrors | length > 0))) then
+            ("monitoring response carries partialErrors (partial results)\n" | halt_error(1))
+          elif (.unreachable != null and ((.unreachable | type != "array") or (.unreachable | length > 0))) then
+            ("monitoring response carries unreachable (partial results)\n" | halt_error(1))
+          elif (.timeSeries != null and (.timeSeries | type != "array")) then
+            ("monitoring response timeSeries is not an array\n" | halt_error(1))
+          elif (.nextPageToken != null and (.nextPageToken | type != "string")) then
+            ("monitoring response nextPageToken is not a string\n" | halt_error(1))
+          else true end
+        end' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
     done
-    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | max' "$work/ceiling_pages.jsonl") || exit 1
+    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | if length == 0 then ("monitoring ceiling read returned no points\n" | halt_error(1)) else max end' "$work/ceiling_pages.jsonl") || exit 1
   ) || exit 1
   ```
 
-  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read
-  before any page is added). It prints one number, under 6,000. At or above
+  A nonzero exit is a failed read. Each Monitoring page must exit 0, carry
+  one JSON object, and contain no `error`, `executionErrors`,
+  `partialErrors`, or `unreachable` entries (an empty body, any non-object
+  JSON value, partial results, or an empty point set fails the read). It prints one number, under 6,000. At or above
   6,000, the ramp stops: do not raise the weight. Any raise to rule 1150 in
   `infra/cloud_armor.tf` must be applied by hand with owner credentials
   before merging, because `tr-deploy` cannot edit security policies
@@ -1827,15 +1851,29 @@ and the hour's start in place of the time:
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$"
   AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
   --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
-(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+(set -o pipefail; jq '[.[] | {
+    s: .httpRequest.status,
+    l: (if (.httpRequest.latency | type) == "string" then (.httpRequest.latency | rtrimstr("s") | tonumber) else null end),
+    d: .jsonPayload.statusDetails,
+    sev: (.severity // "DEFAULT"),
+    p: (.jsonPayload.previewSecurityPolicy != null)
+  } | . + {
+    quick: (
+      (.sev == "DEFAULT" or .sev == "DEBUG" or .sev == "INFO" or .sev == "NOTICE")
+      and (.s | type == "number") and .s >= 100 and .s < 400
+      and (.l | type == "number") and .l < 1
+      and .d == "response_sent_by_backend"
+      and (.p | not)
+    )
+  }]
   | length as $rows
-  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+  | ([.[] | select(.quick) | .l] | sort) as $quick
   | {rows: $rows,
      truncated: ($rows >= 100000),
-     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+     failed: [.[] | select((.s | type == "number") and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
      throttled: ([.[] | select(.s == 429)] | length),
-     slow: ([.[] | select(.l >= 1)] | length),
-     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+     slow: ([.[] | select((.l | type == "number") and .l >= 1)] | length),
+     all: (10 * ($quick | length) + ([.[] | select(.quick | not)] | length)),
      quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}
   | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
 ```
@@ -1870,27 +1908,60 @@ windows only, not from the windows' individual medians:
   done
   (set -o pipefail; jq -s '
     if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
-    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+    | [.[] | {
+        s: .httpRequest.status,
+        l: (if (.httpRequest.latency | type) == "string" then (.httpRequest.latency | rtrimstr("s") | tonumber) else null end),
+        d: .jsonPayload.statusDetails,
+        sev: (.severity // "DEFAULT"),
+        p: (.jsonPayload.previewSecurityPolicy != null)
+      } | . + {
+        quick: (
+          (.sev == "DEFAULT" or .sev == "DEBUG" or .sev == "INFO" or .sev == "NOTICE")
+          and (.s | type == "number") and .s >= 100 and .s < 400
+          and (.l | type == "number") and .l < 1
+          and .d == "response_sent_by_backend"
+          and (.p | not)
+        )
+      }]
     | length as $rows
-    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+    | ([.[] | select(.quick) | .l] | sort) as $quick
     | {rows: $rows,
-       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+       failed: [.[] | select((.s | type == "number") and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
        throttled: ([.[] | select(.s == 429)] | length),
-       slow: ([.[] | select(.l >= 1)] | length),
-       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+       slow: ([.[] | select((.l | type == "number") and .l >= 1)] | length),
+       all: (10 * ($quick | length) + ([.[] | select(.quick | not)] | length)),
        quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
 ) || exit 1
 ```
 
 Only once no window reaches the limit are `failed`, `throttled`, and `slow`
-exact. `all` is an estimate, ten for each quick success that the log kept,
-and `quick_median_ms` is the median of all those quick-success latencies
+exact. `all` is an estimate: ten for each quick success matching the sampling
+predicates in `infra/logging_sampling.tf` (severity below `WARNING`, numeric
+status in `[100, 400)`, latency under `1s`, `response_sent_by_backend`, and
+no `previewSecurityPolicy`), plus one for every other retained entry (such as
+a client disconnect with absent status or partial response), and
+`quick_median_ms` is the median of those genuine quick-success latencies
 across the hour.
 
-- Hard: on the edge's backend `failed` has nothing but 503s with
-  `response_sent_by_backend` (Python's own owner-retry 503s), and `throttled`
-  is 0; on the other backend `failed` has nothing that the backend did not
-  send (a 504 `backend_timeout` there is the route's 24 s).
+- Hard: on the edge's backend `failed` is empty, or every entry in `failed`
+  is a 503 with `response_sent_by_backend` that has explicit owner-retry
+  evidence, and `throttled` is 0; on the other backend `failed` has nothing
+  that the backend did not send (a 504 `backend_timeout` there is the route's
+  24 s). Never excuse a backend-sent heartbeat 503 from the load balancer log
+  alone: a front-door timeout, a missing front-door client, a basis failure,
+  or the heartbeat kill switch produces HTTP 503 with
+  `response_sent_by_backend` without the owner-retry mark
+  (`src/trusted_router/routes/internal/gateway.py`). Before excusing any
+  edge backend-sent heartbeat 503, verify with
+  `scripts/deploy/billing_5xx_lease_headroom.py` (`--edge-5xx` and mark
+  pairing) that it pairs unambiguously with a single Cloud Run
+  `/internal/gateway/heartbeat` 503 inside its load balancer window and that
+  Cloud Run wrote a matching
+  `INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry`
+  line with the same trace inside that Cloud Run request's
+  `[start, start + latency]` window (each mark excusing at most one 503). Any
+  backend-sent heartbeat 503 without that paired `billing.heartbeat_owner_retry`
+  mark fails the gate.
 - Latency: at weight `0` no heartbeat goes through the edge, so the latency
   gate is not read at weight `0`; like the count of heartbeats, it is read
   from the first positive weight (`1`, `5`, `50`, `100`). From weight `1` on,
@@ -1931,11 +2002,26 @@ across the hour.
   step starts again, read as if it had been applied at the start of the next
   hour, its hours, count and baselines included.
 
-The comparison's counted day is a day at `100`, since a heartbeat that does
-not pass the edge is not compared. It is read no sooner than ten minutes
-after its end, from two things, with the day's own times in place of these. A
-nonzero exit of any read below is a failed read and must not be treated as
-whole.
+The comparison's counted day is a full 24-hour day at weight `100` over step
+12's all-workspaces traffic (`TR_FASTPATH_MARKED_HEARTBEATS=true` on all
+eligible workspaces, with its 1% reference held back and probes, monitor, and
+excluded workspaces kept off all policy workspace lists per section 5.2 of
+`docs/design/fast-admission-terminals.md`). A busy single-workspace or 10%
+pilot day does not satisfy step 13's gate, even if it supplies 1,200
+comparisons. Before the counted day starts, confirm every prerequisite in
+section 8.1 of `docs/design/fast-admission-terminals.md` has passed on the
+exact commits being gated (fast path, gateway, and router code on the compared
+path, dispatched across every job): the synthetic match corpus (including
+whole streams and the production `heartbeat_verdicts` gap check over 7 to 30
+days with no uncovered verdict), the calendar checks (including a stream at
+the reservation's longest life), and the off-production fault suite. Any
+release that changes the fast path, the gateway, or the router's code on the
+compared path restarts both the synthetic match and the 24-hour day. List any
+known harmless difference by name before the day starts; any unexplained
+difference restarts the day after its case joins the synthetic match corpus.
+Read the day no sooner than ten minutes after its end, from two things, with
+the day's own times in place of these. A nonzero exit of any read below is a
+failed read and must not be treated as whole.
 
 What the nodes said, from ten minutes before the day to ten minutes after it:
 each node's totals since its process started
@@ -1967,19 +2053,20 @@ a request went to, so the nodes' addresses are read first:
   --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
 (set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
-    { print node[$1], $2 }
-    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
+    { print node[$1], $2; seen++ }
+    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } if (!seen) { print "no served entry was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 ```
 
 The second read keeps a tenth of the quick successes, as the gates above say,
 so `served.txt` is a sample of the day's heartbeats and not all of them. An
 address that no node has ends the command with an error, and so does a list
-with no node: a node was made or removed since the day began, and such a day
-is not read by this text, so the gate takes a later day. Each read is whole
-only if its command exited 0 and it ended under its limit:
+with no node or an empty `served_raw.txt` with no served entries: a node was
+made or removed since the day began, or no independent serving evidence was
+read, so the gate does not pass on that read. Each read is whole only if its
+command exited 0, the file is non-empty, and it ended under its limit:
 
 ```bash
-test "$(wc -l < heartbeats.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+test -s heartbeats.log && test "$(wc -l < heartbeats.log)" -lt 1000000 && test -s served.txt && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
 ```
 
 One that is not is read again in parts of the day, and the parts put
@@ -2004,9 +2091,38 @@ names a process whose totals stop without `last=1`: see in the node's journal
 what ended it, and if that was no heartbeat's doing, say so with
 `--explained PROCESS`.
 
-Only once `comparison_day.py --of edge_heartbeat` exits 0 go on to step 14
-(`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
-`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`).
+Advance to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only
+once every condition of sections 8 and 8.1 of
+`docs/design/fast-admission-terminals.md` holds:
+
+- Step 12 (`TR_FASTPATH_MARKED_HEARTBEATS=true`) has completed its first day
+  and ran across all eligible workspaces throughout this counted day (either
+  as step 12's second counted day or a full 24-hour all-workspaces day of its
+  own at weight `100`, never a single-workspace or 10% pilot).
+- The synthetic match prerequisites (corpus with whole streams and the 7-day
+  to 30-day `heartbeat_verdicts` production gap check, calendar checks, and
+  off-production fault suite) passed on the exact releases being gated, and
+  no release changing the fast path, the gateway, or the compared router code
+  went out after the synthetic match or during the day (any such change
+  restarts both the synthetic match and the day).
+- `comparison_day.py --of edge_heartbeat` exited 0 on whole, non-empty
+  `heartbeats.log` and `served.txt` reads with no unexplained difference
+  (any unexplained difference restarts the day after its case is added to the
+  synthetic match corpus first).
+- Nothing in section 4.6 that pages fired during the day (no `"TR Gateway:
+  billing path 5xx"`, no `"TR Fast path"` alert, no auditor lag past 2
+  minutes, no quarantined settles, no overdue pending packs, no subscription
+  lag pages), and no latency bounded by section 4.6 or the heartbeat route
+  latency gates was passed (99% of marked settles written within 30 s).
+
+Roll out step 14 over two counted days: one busy workspace and then 10% in
+the first day (each reaching at least 1,000 heartbeats on the new path and 10
+compared in its 1% reference, with at least 12 hours for the 10% share or its
+own next day if the first workspace took more than 12 hours), then all
+eligible workspaces in the second day, keeping the 1% reference (`step=14`)
+and keeping probe, monitor, and excluded workspaces off all policy lists
+(`docs/design/fast-admission-terminals.md`, sections 5.2, 8, and 8.1).
 
 ### 6. The way back
 
@@ -2079,7 +2195,24 @@ That is all that is done in a hurry, and it leaves two things as they were:
         --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
         --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se '
+        if length != 1 or (.[0] | type != "object") then
+          ("monitoring response is not one JSON object\n" | halt_error(1))
+        else .[0] |
+          if .error != null then
+            ("monitoring response carries error\n" | halt_error(1))
+          elif (.executionErrors != null and ((.executionErrors | type != "array") or (.executionErrors | length > 0))) then
+            ("monitoring response carries executionErrors (partial results)\n" | halt_error(1))
+          elif (.partialErrors != null and ((.partialErrors | type != "array") or (.partialErrors | length > 0))) then
+            ("monitoring response carries partialErrors (partial results)\n" | halt_error(1))
+          elif (.unreachable != null and ((.unreachable | type != "array") or (.unreachable | length > 0))) then
+            ("monitoring response carries unreachable (partial results)\n" | halt_error(1))
+          elif (.timeSeries != null and (.timeSeries | type != "array")) then
+            ("monitoring response timeSeries is not an array\n" | halt_error(1))
+          elif (.nextPageToken != null and (.nextPageToken | type != "string")) then
+            ("monitoring response nextPageToken is not a string\n" | halt_error(1))
+          else true end
+        end' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -2089,9 +2222,10 @@ That is all that is done in a hurry, and it leaves two things as they were:
   ) || exit 1
   ```
 
-  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read
-  before any page is added). The Monitoring read follows `nextPageToken`
+  A nonzero exit is a failed read. Each Monitoring page must exit 0, carry
+  one JSON object, and contain no `error`, `executionErrors`,
+  `partialErrors`, or `unreachable` entries (an empty body, any non-object
+  JSON value, or partial results fail the read before any page is added). The Monitoring read follows `nextPageToken`
   across every page until none remains so no earlier revision on a later page
   is missed. Proceed only once `latest_instances` is `0` (or no series
   remains) for every revision from before the
