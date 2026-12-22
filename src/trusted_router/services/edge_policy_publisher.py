@@ -315,6 +315,7 @@ def settings_facts(
         **settle_marks(settings),
         **heartbeat_marks(settings),
         **edge_settles(settings, runtime),
+        **edge_heartbeats(settings),
     }
 
 
@@ -342,6 +343,23 @@ def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
             "epoch": runtime.epoch,
             "journal_region": runtime.effective_journal_region,
             "keys": keys,
+        },
+    }
+
+
+def edge_heartbeats(settings: Settings) -> dict[str, Any]:
+    """The policy's optional fastpath_edge_heartbeats member (docs/design/
+    fast-admission-terminals.md section 5.2, steps 13 and 14): written only
+    when fastpath_edge_heartbeats is on. Absent otherwise, so the default body
+    stays byte-identical and a node that predates the member is unaffected."""
+    if not settings.fastpath_edge_heartbeats:
+        return {}
+    named = sorted(settings.fastpath_edge_heartbeat_workspace_ids)
+    return {
+        "fastpath_edge_heartbeats": {
+            **({"answer_percent": settings.fastpath_edge_heartbeat_percent}
+               if settings.fastpath_edge_heartbeat_percent else {}),
+            **({"answer_workspaces": named} if named else {}),
         },
     }
 

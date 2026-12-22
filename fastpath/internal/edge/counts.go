@@ -22,6 +22,7 @@ const (
 	CountsDecide       = "decide"
 	CountsDecideShadow = "decide shadow"
 	CountsSettles      = "settles"
+	CountsHeartbeats   = "heartbeats"
 )
 
 // countsPrefixes are the lines' prefixes, the logger's own prefix (its date
@@ -30,6 +31,7 @@ var countsPrefixes = []struct{ prefix, of string }{
 	{"fastpath edge decide: ", CountsDecide},
 	{"fastpath edge decide shadow: ", CountsDecideShadow},
 	{"fastpath edge settles: ", CountsSettles},
+	{"fastpath edge heartbeats: ", CountsHeartbeats},
 }
 
 // CountsLine is one count line: its kind, the snapshot and policy digests

@@ -1740,6 +1740,15 @@ class Settings(BaseSettings):
     fastpath_edge_settles: bool = False
     fastpath_edge_settle_workspaces: str = ""
     fastpath_edge_settle_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge checks and prices heartbeats beside Python, and whose
+    # second-marked heartbeats it would answer (docs/design/
+    # fast-admission-terminals.md section 5.2, steps 13 and 14). Published in
+    # the edge policy as fastpath_edge_heartbeats only when this switch is on.
+    # Both answer settings require fastpath_edge_heartbeats, which requires
+    # fastpath_marked_heartbeats.
+    fastpath_edge_heartbeats: bool = False
+    fastpath_edge_heartbeat_workspaces: str = ""
+    fastpath_edge_heartbeat_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,
@@ -1753,6 +1762,7 @@ class Settings(BaseSettings):
     _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_heartbeat_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_edge_settle_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_edge_heartbeat_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     stage_d_policy_refresh_seconds: int = 60
     stage_d_policy_cert_identity: str = (
         "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
@@ -2726,6 +2736,51 @@ class Settings(BaseSettings):
         return answers_settles_of(
             workspace_id, workspaces=self._fastpath_edge_settle_workspace_ids,
             percent=self.fastpath_edge_settle_percent,
+        )
+
+    @model_validator(mode="after")
+    def parse_fastpath_edge_heartbeats(self) -> Settings:
+        workspaces = frozenset(
+            part.strip() for part in self.fastpath_edge_heartbeat_workspaces.split(",") if part.strip()
+        )
+        if len(workspaces) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in workspaces):
+            raise ValueError("invalid fast path edge heartbeat workspace set")
+        if workspaces or self.fastpath_edge_heartbeat_percent:
+            if not self.fastpath_edge_heartbeats:
+                raise ValueError("fast path edge heartbeat answers require fastpath_edge_heartbeats")
+        if self.fastpath_edge_heartbeats:
+            if not self.fastpath_marked_heartbeats:
+                raise ValueError("fast path edge heartbeats require fastpath_marked_heartbeats")
+        if not all(self.fastpath_covers(value) for value in workspaces):
+            raise ValueError("a fast path edge heartbeat workspace is one the pilot covers")
+        if workspaces.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path edge heartbeat workspace is not one async settle shadows")
+        if workspaces or self.fastpath_edge_heartbeat_percent:
+            if any(
+                self.fastpath_covers(value)
+                for value in self._fastpath_pilot_exclude_ids.union(self.client_events_synthetic_workspace_ids)
+            ):
+                raise ValueError(
+                    "with edge heartbeats answered, the fast path covers no probe's workspace and none it excludes"
+                )
+        self._fastpath_edge_heartbeat_workspace_ids = workspaces
+        return self
+
+    @property
+    def fastpath_edge_heartbeat_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_edge_heartbeat_workspace_ids
+
+    def fastpath_answers_heartbeats_of(self, workspace_id: str) -> bool:
+        """Whether the edge answers the workspace's second-marked heartbeats
+        itself (services/fastpath_shares), as the edge's
+        EdgePolicy.AnswersHeartbeats."""
+        if not self.fastpath_edge_heartbeats:
+            return False
+        from trusted_router.services.fastpath_shares import answers_heartbeats_of
+
+        return answers_heartbeats_of(
+            workspace_id, workspaces=self._fastpath_edge_heartbeat_workspace_ids,
+            percent=self.fastpath_edge_heartbeat_percent,
         )
 
     @model_validator(mode="after")

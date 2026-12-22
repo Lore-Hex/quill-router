@@ -724,3 +724,27 @@ func TestTheEdgeReportIgnoresSettleCountLines(t *testing.T) {
 		t.Fatalf("settles line disturbed edge report: decide=%+v periods=%+v", r.Decide, r.Periods)
 	}
 }
+
+func TestTheEdgeReportIgnoresHeartbeatCountLines(t *testing.T) {
+	entries := append(slices.Clone(edgeEntries), logEntry{
+		InsertID: "11",
+		Node:     "tr-fastpath-5",
+		Message: `2026/10/24 12:00:00 fastpath edge heartbeats: arrived=9 ` +
+			`ends={"differs":1,"owner_refused":2,"passed":1,"same":5} diffs={"running_micro":1} reasons={"not_marked":1}`,
+	})
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.Decide.Counts["answered"] != 7 || r.Decide.Counts["arrived"] != 0 ||
+		len(r.Decide.ByName["diffs"]) != 0 || len(r.Decide.ByName["ends"]) != 0 ||
+		r.Periods["tr-fastpath-5"][edge.CountsHeartbeats] != 0 {
+		t.Fatalf("heartbeats line disturbed edge report: decide=%+v periods=%+v", r.Decide, r.Periods)
+	}
+}

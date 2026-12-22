@@ -264,3 +264,189 @@ func TestReadSettleRowUsesOneStrongTaggedPointRead(t *testing.T) {
 		t.Fatalf("key set = %v, want single key %q", req.GetKeySet(), id)
 	}
 }
+
+func TestReadSettleRowAt(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	if _, found, err := s.ReadSettleRowAt(ctx, "", time.Now().UTC()); err == nil || found {
+		t.Fatalf("empty id: found=%v err=%v, want error", found, err)
+	}
+	if _, found, err := s.ReadSettleRowAt(ctx, "gwa-zero-ts", time.Time{}); err == nil || found {
+		t.Fatalf("zero timestamp: found=%v err=%v, want error", found, err)
+	}
+
+	id := storetest.UniqueID("gwa-at")
+	createdAt := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	openTS, err := s.client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_gateway_authorization", map[string]any{
+			"authorization_id":       id,
+			"workspace_id":           "ws-made-up",
+			"key_hash":               "key-made-up",
+			"model_id":               "lab/model-a",
+			"provider":               "prov-a",
+			"usage_type":             "Credits",
+			"estimated_microdollars": int64(500),
+			"settled":                false,
+			"created_at":             createdAt,
+			"payload":                `{"id":"` + id + `","settled":false}`,
+			"lease_mark":             "settle,hb",
+			"lease_id":               "lease-made-up",
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settledTS, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL: "UPDATE tr_gateway_authorization SET settled = true, " +
+				"finalization_outcome = @out, finalized_cost_microdollars = @cost, " +
+				"payload = @payload WHERE authorization_id = @id",
+			Params: map[string]any{
+				"id":      id,
+				"out":     "settled",
+				"cost":    int64(150),
+				"payload": `{"id":"` + id + `","settled":true}`,
+			},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before the insert: not found.
+	if got, found, err := s.ReadSettleRowAt(ctx, id, openTS.Add(-time.Microsecond)); err != nil || found || !reflect.DeepEqual(got, SettleRow{}) {
+		t.Fatalf("before insert: got=%+v found=%v err=%v", got, found, err)
+	}
+	// At the insert and just before settlement: open row.
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+	}{
+		{"at_open_commit", openTS},
+		{"before_settle_commit", settledTS.Add(-time.Microsecond)},
+	} {
+		got, found, err := s.ReadSettleRowAt(ctx, id, tc.at)
+		if err != nil || !found {
+			t.Fatalf("%s: found=%v err=%v", tc.name, found, err)
+		}
+		if got.Settled || got.FinalizationOutcome.Valid || got.Payload.StringVal != `{"id":"`+id+`","settled":false}` {
+			t.Fatalf("%s: want open row, got %+v", tc.name, got)
+		}
+		if got.CreatedAt.Location() != time.UTC {
+			t.Fatalf("%s: CreatedAt location = %v, want UTC", tc.name, got.CreatedAt.Location())
+		}
+	}
+	// At settlement commit: settled row, matching strong read.
+	gotAtSettle, found, err := s.ReadSettleRowAt(ctx, id, settledTS)
+	if err != nil || !found {
+		t.Fatalf("at settle commit: found=%v err=%v", found, err)
+	}
+	gotStrong, found, err := s.ReadSettleRow(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("strong read: found=%v err=%v", found, err)
+	}
+	if !gotAtSettle.Settled || gotAtSettle.FinalizationOutcome != (spanner.NullString{StringVal: "settled", Valid: true}) ||
+		gotAtSettle.FinalizedCostMicrodollars != (spanner.NullInt64{Int64: 150, Valid: true}) ||
+		!reflect.DeepEqual(gotAtSettle, gotStrong) {
+		t.Fatalf("at settle mismatch:\ngot:    %+v\nstrong: %+v", gotAtSettle, gotStrong)
+	}
+}
+
+func TestReadSettleRowAtUsesOneExactTimestampTaggedPointRead(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	var mu sync.Mutex
+	var reads []*spannerpb.ReadRequest
+	var sqlCount int
+	record := func(m any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r := m.(type) {
+		case *spannerpb.ReadRequest:
+			reads = append(reads, r)
+		case *spannerpb.ExecuteSqlRequest:
+			sqlCount++
+		}
+	}
+	unary := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+		opts ...grpc.CallOption) error {
+		record(req)
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	stream := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+		streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil {
+			return cs, err
+		}
+		return settleRowReadStream{ClientStream: cs, onSend: record}, nil
+	}
+	client, err := emulator.Client(context.Background(), "spike",
+		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(unary)),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(stream)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	id := storetest.UniqueID("gwa-at-tag")
+	createdAt := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	at, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_gateway_authorization", map[string]any{
+			"authorization_id":       id,
+			"workspace_id":           "ws-made-up",
+			"key_hash":               "key-made-up",
+			"model_id":               "lab/model-a",
+			"provider":               "prov-a",
+			"usage_type":             "Credits",
+			"estimated_microdollars": int64(500),
+			"settled":                false,
+			"created_at":             createdAt,
+			"payload":                `{"id":"` + id + `","settled":false}`,
+			"lease_mark":             "settle,hb",
+			"lease_id":               "lease-made-up",
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := s.ReadSettleRowAt(ctx, id, at)
+	if err != nil || !found || got.AuthorizationID != id {
+		t.Fatalf("ReadSettleRowAt(%s, %v): got=%+v found=%v err=%v", id, at, got, found, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sqlCount != 0 {
+		t.Fatalf("saw %d ExecuteSqlRequest calls, want 0", sqlCount)
+	}
+	if len(reads) != 1 {
+		t.Fatalf("saw %d ReadRequest calls, want 1", len(reads))
+	}
+	req := reads[0]
+	if req.GetTable() != "tr_gateway_authorization" {
+		t.Fatalf("table = %q, want tr_gateway_authorization", req.GetTable())
+	}
+	if got := req.GetRequestOptions().GetRequestTag(); got != "fastpath-read-settle-row-at" {
+		t.Fatalf("RequestTag = %q, want fastpath-read-settle-row-at", got)
+	}
+	ro := req.GetTransaction().GetSingleUse().GetReadOnly()
+	if ro == nil || ro.GetStrong() || ro.GetReadTimestamp() == nil || !ro.GetReadTimestamp().AsTime().Equal(at) {
+		t.Fatalf("transaction = %v, want single-use exact ReadTimestamp %v", req.GetTransaction(), at)
+	}
+	if !reflect.DeepEqual(req.GetColumns(), settleRowColumns) {
+		t.Fatalf("columns = %v, want %v", req.GetColumns(), settleRowColumns)
+	}
+	keys := req.GetKeySet().GetKeys()
+	if len(keys) != 1 || len(keys[0].GetValues()) != 1 || keys[0].GetValues()[0].GetStringValue() != id {
+		t.Fatalf("key set = %v, want single key %q", req.GetKeySet(), id)
+	}
+}

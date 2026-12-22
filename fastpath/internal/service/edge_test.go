@@ -1017,6 +1017,13 @@ func (r *serviceSettleRows) ReadSettleRow(_ context.Context, id string) (store.S
 	return row, ok, nil
 }
 
+func (r *serviceSettleRows) ReadSettleRowAt(_ context.Context, id string, _ time.Time) (store.SettleRow, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.by[id]
+	return row, ok, nil
+}
+
 type serviceSettleRecords struct {
 	mu          sync.Mutex
 	stagedHook  func(ctx context.Context, auth string, digest []byte) (store.StagedRecord, bool, error)
@@ -1495,6 +1502,9 @@ func startServiceEdgeInBubble(
 			c.Settles.Rows = rows
 			c.Settles.Records = records
 		}
+		if c.Heartbeats != nil {
+			c.Heartbeats.Rows = rows
+		}
 		return oldNew(c)
 	}
 
@@ -1864,5 +1874,479 @@ func TestServiceSettleDiffWritesErrorPriorityToAlertOutput(t *testing.T) {
 				t.Fatalf("diff line went to normal log instead of alertOutput: %q", line)
 			}
 		}
+	})
+}
+
+// TestServiceHeartbeatDiffWritesErrorPriorityAndDrainsLastTotals: the service
+// wires Heartbeats.LogDiff to alertOutput with <3> priority at byte 0 and calls
+// WaitHeartbeats at shutdown to write last=1 totals.
+func TestServiceHeartbeatDiffWritesErrorPriorityAndDrainsLastTotals(t *testing.T) {
+	fx := loadServiceSettleFixture(t)
+	// Re-sign the policy with fastpath_edge_heartbeats present and
+	// stage_d.heartbeat_enabled=false so the edge compares and refuses 503
+	// heartbeats_disabled without needing a boot row read.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64url := base64.RawURLEncoding.EncodeToString
+	var envPub struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(fx.policyPub, &envPub); err != nil {
+		t.Fatal(err)
+	}
+	rawPol, err := base64.StdEncoding.DecodeString(envPub.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pol routingsnapshot.EdgePolicy
+	if err := json.Unmarshal(rawPol, &pol); err != nil {
+		t.Fatal(err)
+	}
+	pol.FastpathEdgeHeartbeats = &routingsnapshot.EdgeHeartbeats{}
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTree, err := pyjson.Decode(polRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polBody, err := pyjson.Canonical(polTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSum := sha256.Sum256(polBody)
+	polHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.PolicyTyp)
+	polClaims, err := json.Marshal(routingsnapshot.PolicyClaims{
+		Aud: edge.SnapshotAudience, Iss: edge.SnapshotIssuer, IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter,
+		Plane: pol.Plane, SHA256: hex.EncodeToString(polSum[:]), Size: int64(len(polBody)), V: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSigning := b64url([]byte(polHdr)) + "." + b64url(polClaims)
+	polManifest := polSigning + "." + b64url(ed25519.Sign(priv, []byte(polSigning)))
+	fx.policyPub = []byte(fmt.Sprintf(`{"body":%q,"kind":"tr-edge-policy-publication","manifest":%q,"v":1}`,
+		base64.StdEncoding.EncodeToString(polBody), polManifest))
+	// Re-sign snapshot with the same key.
+	var snapEnv struct {
+		Body      string `json:"body"`
+		RefreshAt int64  `json:"refresh_at"`
+	}
+	if err := json.Unmarshal(fx.snapshotPub, &snapEnv); err != nil {
+		t.Fatal(err)
+	}
+	snapBody, err := base64.StdEncoding.DecodeString(snapEnv.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSum := sha256.Sum256(snapBody)
+	snapHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.Typ)
+	snapClaims, err := json.Marshal(routingsnapshot.Claims{
+		Aud: edge.SnapshotAudience, CompiledAt: fx.now - 60, Iss: edge.SnapshotIssuer,
+		NotAfter: fx.now - 60 + 3600, Plane: pol.Plane, SHA256: hex.EncodeToString(snapSum[:]),
+		Size: int64(len(snapBody)), SourceRevision: "test-rev", V: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSigning := b64url([]byte(snapHdr)) + "." + b64url(snapClaims)
+	snapManifest := snapSigning + "." + b64url(ed25519.Sign(priv, []byte(snapSigning)))
+	fx.snapshotPub, err = json.Marshal(map[string]any{
+		"v": 1, "kind": "tr-routing-snapshot-publication", "manifest": snapManifest,
+		"body": snapEnv.Body, "refresh_at": snapEnv.RefreshAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.pubKeyBase64 = b64url(pub)
+
+	const hbTotalPrefix = "fastpath edge heartbeats total: metric=edge_heartbeats "
+	bubble.Test(t, func(t *testing.T) {
+		r := startServiceEdgeInBubble(t, fx, true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"accepted":true,"seq":1,"expires_at_ms":1791979500000,"cap_micro":1000,"running_micro":100}`))
+		}, nil, nil)
+
+		hbBody := `{"authorization_id":"` + fx.authID + `","seq":1,"started_at_ms":1791979200000,` +
+			`"selected_endpoint_id":"openai/gpt-made-up@openai/prepaid","usage":{"input_tokens":10,"output_tokens":5},` +
+			`"elapsed_ms":100,"stream":true}`
+		req, err := http.NewRequest(http.MethodPost, "http://"+r.edgeLn.Addr().String()+"/internal/gateway/heartbeat", strings.NewReader(hbBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(edge.TokenHeader, "token-1")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Cloud-Trace-Context", "0123456789abcdef0123456789abcdef/1;o=1")
+		resp, err := r.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		synctest.Wait()
+
+		r.cancel()
+		if err := <-r.done; err != nil {
+			t.Fatalf("service stop error: %v", err)
+		}
+
+		want := "<3>fastpath.heartbeat_differs authorization_id=" + fx.authID +
+			" seq=1 what=refuse_vs_accept edge_status=503 edge_reason=heartbeats_disabled " +
+			"python_status=200 python_reason=accepted trace=0123456789abcdef0123456789abcdef"
+		if got := r.alerts.lines(); len(got) != 1 || got[0] != want {
+			t.Fatalf("alertOutput=%v, want [%q]", got, want)
+		}
+		for _, line := range r.logs.lines {
+			if strings.Contains(line, "fastpath.heartbeat_differs") {
+				t.Fatalf("heartbeat diff line went to normal log instead of alertOutput: %q", line)
+			}
+		}
+		totals := r.logs.with(hbTotalPrefix)
+		if len(totals) != 1 || !strings.Contains(totals[0], " last=1 ") ||
+			!strings.Contains(totals[0], `totals={"arrived":1,"differs":1}`) {
+			t.Fatalf("heartbeat totals=%v", totals)
+		}
+	})
+}
+
+type steppedSharedOutput struct {
+	stepping atomic.Bool
+	entering chan string
+	proceed  chan struct{}
+	mu       sync.Mutex
+	lines    []string
+}
+
+func newSteppedSharedOutput() *steppedSharedOutput {
+	return &steppedSharedOutput{
+		entering: make(chan string),
+		proceed:  make(chan struct{}),
+	}
+}
+
+func (w *steppedSharedOutput) arm() { w.stepping.Store(true) }
+
+func (w *steppedSharedOutput) Write(p []byte) (int, error) {
+	line := strings.TrimRight(string(p), "\n")
+	if w.stepping.Load() {
+		w.entering <- line
+		<-w.proceed
+	}
+	w.mu.Lock()
+	w.lines = append(w.lines, line)
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *steppedSharedOutput) snapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.lines...)
+}
+
+// TestServiceShutdownHeartbeatOrderAndZeroDrainBudget holds Part 2 Decisions 1
+// and 2 through the service's real shutdown path (WaitSettles, WaitHeartbeats,
+// FlushPasses): on one shared stepped sink, heartbeat last=1 always follows
+// every heartbeat diff line; and with Stopping == FailStop (settleDrainBound ==
+// 0, so drainCtx is already ended), a healthy sink still receives both the
+// final heartbeat period and last=1 totals lines and the final settle totals.
+func TestServiceShutdownHeartbeatOrderAndZeroDrainBudget(t *testing.T) {
+	fx := loadServiceSettleFixture(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64url := base64.RawURLEncoding.EncodeToString
+	var envPub struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(fx.policyPub, &envPub); err != nil {
+		t.Fatal(err)
+	}
+	rawPol, err := base64.StdEncoding.DecodeString(envPub.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pol routingsnapshot.EdgePolicy
+	if err := json.Unmarshal(rawPol, &pol); err != nil {
+		t.Fatal(err)
+	}
+	pol.FastpathEdgeHeartbeats = &routingsnapshot.EdgeHeartbeats{}
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTree, err := pyjson.Decode(polRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polBody, err := pyjson.Canonical(polTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSum := sha256.Sum256(polBody)
+	polHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.PolicyTyp)
+	polClaims, err := json.Marshal(routingsnapshot.PolicyClaims{
+		Aud: edge.SnapshotAudience, Iss: edge.SnapshotIssuer, IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter,
+		Plane: pol.Plane, SHA256: hex.EncodeToString(polSum[:]), Size: int64(len(polBody)), V: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSigning := b64url([]byte(polHdr)) + "." + b64url(polClaims)
+	polManifest := polSigning + "." + b64url(ed25519.Sign(priv, []byte(polSigning)))
+	fx.policyPub = []byte(fmt.Sprintf(`{"body":%q,"kind":"tr-edge-policy-publication","manifest":%q,"v":1}`,
+		base64.StdEncoding.EncodeToString(polBody), polManifest))
+
+	var snapEnv struct {
+		Body      string `json:"body"`
+		RefreshAt int64  `json:"refresh_at"`
+	}
+	if err := json.Unmarshal(fx.snapshotPub, &snapEnv); err != nil {
+		t.Fatal(err)
+	}
+	snapBody, err := base64.StdEncoding.DecodeString(snapEnv.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSum := sha256.Sum256(snapBody)
+	snapHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.Typ)
+	snapClaims, err := json.Marshal(routingsnapshot.Claims{
+		Aud: edge.SnapshotAudience, CompiledAt: fx.now - 60, Iss: edge.SnapshotIssuer,
+		NotAfter: fx.now - 60 + 3600, Plane: pol.Plane, SHA256: hex.EncodeToString(snapSum[:]),
+		Size: int64(len(snapBody)), SourceRevision: "test-rev", V: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSigning := b64url([]byte(snapHdr)) + "." + b64url(snapClaims)
+	snapManifest := snapSigning + "." + b64url(ed25519.Sign(priv, []byte(snapSigning)))
+	fx.snapshotPub, err = json.Marshal(map[string]any{
+		"v": 1, "kind": "tr-routing-snapshot-publication", "manifest": snapManifest,
+		"body": snapEnv.Body, "refresh_at": snapEnv.RefreshAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.pubKeyBase64 = b64url(pub)
+
+	runCase := func(t *testing.T, stopping time.Duration, portBase int) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedSharedOutput()
+			var failStopExited, stopped atomic.Bool
+
+			savedAlerts := alertOutput
+			alertOutput = sink
+			t.Cleanup(func() { alertOutput = savedAlerts })
+
+			rows := &serviceSettleRows{by: map[string]store.SettleRow{fx.row.AuthorizationID: fx.row}}
+			records := &serviceSettleRecords{}
+			admitter := &serviceSettleAdmitter{
+				dispFn: func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+					return frontdoor.DispositionAnswer{
+						Status: frontdoor.Settled, Outcome: "settled",
+						Cost: fx.charge, CostKnown: true, Digest: fx.otherDigest,
+					}
+				},
+			}
+
+			polReady, snapReady := make(chan struct{}), make(chan struct{})
+			var polOnce, snapOnce sync.Once
+			upLn := newServicePipeListener(portBase)
+			upSrv := &httptest.Server{
+				Listener: upLn,
+				Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/edge-policy":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(fx.policyPub)
+						polOnce.Do(func() { close(polReady) })
+					case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/routing-snapshot":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(fx.snapshotPub)
+						snapOnce.Do(func() { close(snapReady) })
+					case r.URL.Path == "/internal/gateway/heartbeat":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"accepted":true,"seq":1,"expires_at_ms":1791979500000,"cap_micro":1000,"running_micro":100}`))
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":{"code":400}}`))
+					}
+				})},
+			}
+			upSrv.Start()
+			t.Cleanup(upSrv.Close)
+
+			upTr := &http.Transport{DisableCompression: true, DialContext: upLn.dial}
+			t.Cleanup(upTr.CloseIdleConnections)
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Transport = upTr
+				c.Logf = func(format string, args ...any) {
+					_, _ = fmt.Fprintf(sink, format+"\n", args...)
+				}
+				c.ShadowEvery = time.Minute
+				c.Snapshot.Interval = time.Hour
+				c.Policy.Interval = time.Hour
+				if c.Settles != nil {
+					c.Settles.Rows = rows
+					c.Settles.Records = records
+				}
+				if c.Heartbeats != nil {
+					c.Heartbeats.Rows = rows
+				}
+				return oldNew(c)
+			}
+
+			edgeLn := newServicePipeListener(portBase + 1)
+			cfg := Defaults()
+			cfg.Stopping = stopping
+			cfg.Edge = EdgeConfig{
+				Address:           edgeLn.Addr().String(),
+				Listener:          edgeLn,
+				Upstream:          upSrv.URL,
+				Token:             "token-1",
+				SnapshotURL:       upSrv.URL + "/internal/fastpath/routing-snapshot",
+				PolicyURL:         upSrv.URL + "/internal/fastpath/edge-policy",
+				SnapshotKid:       fx.kid,
+				SnapshotPublicKey: fx.pubKeyBase64,
+				SnapshotPlane:     "gcp/us-central1",
+			}
+			cfg.edgeClock = func() time.Time { return time.Unix(fx.now, 0).UTC() }
+			cfg.Exit = func(int) {
+				if !stopped.Load() {
+					failStopExited.Store(true)
+				}
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan *parts, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					p.exit = cfg.Exit
+					p.admitter.Bind(admitter)
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			p := <-started
+			<-p.armed
+			<-polReady
+			<-snapReady
+			synctest.Wait()
+
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Step every line written to the shared sink from here on.
+			sink.arm()
+
+			hbBody := `{"authorization_id":"` + fx.authID + `","seq":1,"started_at_ms":1791979200000,` +
+				`"selected_endpoint_id":"openai/gpt-made-up@openai/prepaid","usage":{"input_tokens":10,"output_tokens":5},` +
+				`"elapsed_ms":100,"stream":true}`
+			sendHB := func() {
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/heartbeat", strings.NewReader(hbBody))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+
+			// Send 2 differing heartbeats: diff #1 pauses in the stepped sink while
+			// diff #2 queues behind it.
+			sendHB()
+			firstLine := <-sink.entering
+			if !strings.HasPrefix(firstLine, "<3>fastpath.heartbeat_differs ") {
+				t.Fatalf("first stepped line = %q, want heartbeat_differs", firstLine)
+			}
+			sendHB()
+			synctest.Wait()
+
+			// Begin shutdown while diff #1 is still paused in the stepped sink.
+			cancel()
+
+			// Step every remaining write on the shared sink until service shutdown finishes.
+			var stopErr error
+			sink.proceed <- struct{}{}
+		drainLoop:
+			for {
+				select {
+				case <-sink.entering:
+					sink.proceed <- struct{}{}
+				case stopErr = <-done:
+					break drainLoop
+				}
+			}
+			stopped.Store(true)
+
+			if stopErr != nil {
+				t.Fatalf("service stop err = %v, want nil", stopErr)
+			}
+			if failStopExited.Load() {
+				t.Fatal("FailStop unexpectedly fired on a healthy stepped sink")
+			}
+
+			lines := sink.snapshot()
+			hbDiffIdx := -1
+			hbPeriodIdx := -1
+			hbTotalIdx := -1
+			sawSettleTotals := false
+			for i, l := range lines {
+				if strings.HasPrefix(l, "<3>fastpath.heartbeat_differs ") {
+					hbDiffIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge heartbeats: ") {
+					hbPeriodIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge heartbeats total: metric=edge_heartbeats ") && strings.Contains(l, " last=1 ") {
+					hbTotalIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge settles total: metric=edge_settles ") && strings.Contains(l, " last=1 ") {
+					sawSettleTotals = true
+				}
+			}
+			if !sawSettleTotals {
+				t.Fatalf("missing settle last=1 totals in %v", lines)
+			}
+			if hbPeriodIdx < 0 || hbTotalIdx < 0 {
+				t.Fatalf("missing heartbeat final period (%d) or last=1 totals (%d) in %v", hbPeriodIdx, hbTotalIdx, lines)
+			}
+			if hbDiffIdx < 0 || hbDiffIdx >= hbPeriodIdx || hbPeriodIdx >= hbTotalIdx {
+				t.Fatalf("heartbeat shutdown order wrong (diff=%d period=%d total=%d) in %v",
+					hbDiffIdx, hbPeriodIdx, hbTotalIdx, lines)
+			}
+			if !strings.Contains(lines[hbTotalIdx], `totals={"arrived":2,"differs":2}`) {
+				t.Fatalf("heartbeat last=1 totals missing whole counts: %q", lines[hbTotalIdx])
+			}
+		})
+	}
+
+	t.Run("default_stopping_orders_last_1_after_diffs", func(t *testing.T) {
+		runCase(t, Defaults().Stopping, 19111)
+	})
+
+	t.Run("stopping_equals_failstop_zero_drain_budget_still_writes_final_totals", func(t *testing.T) {
+		if got := settleDrainBound(FailStop, FailStop); got != 0 {
+			t.Fatalf("settleDrainBound(FailStop, FailStop) = %v, want 0", got)
+		}
+		runCase(t, FailStop, 19113)
 	})
 }

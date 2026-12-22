@@ -1676,3 +1676,148 @@ func TestEdgeSettlesVerifyAndCanonicalOrder(t *testing.T) {
 		t.Fatalf("max-bound parsed values wrong: %+v", rules)
 	}
 }
+
+// TestTheEdgeHeartbeatsMemberVectors holds Go's EdgePolicy.HeartbeatRules,
+// EdgePolicy.AnswersHeartbeats and ParseEdgePolicy to
+// fastpath/testdata/edge_policy_heartbeats_v1.json (written by
+// scripts/fastpath/edge_policy_vectors.py).
+func TestTheEdgeHeartbeatsMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name     string   `json:"name"`
+			Body     string   `json:"body"`
+			Accept   bool     `json:"accept"`
+			Present  bool     `json:"present"`
+			Answered []string `json:"answered"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"`
+		Steps  json.RawMessage `json:"steps"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_heartbeats_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, present, some := 0, 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		encoded, err := json.Marshal(p)
+		var generic any
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		if err != nil || dec.Decode(&generic) != nil || !bytes.Equal(canonical(generic), []byte(c.Body)) {
+			t.Errorf("%s: does not round trip to canonical bytes", c.Name)
+		}
+		rules, ok := p.HeartbeatRules()
+		if ok != c.Present || (rules != nil) != c.Present {
+			t.Errorf("%s: HeartbeatRules ok=%v rules=%v, want present=%v", c.Name, ok, rules != nil, c.Present)
+			continue
+		}
+		answered := []string{}
+		for _, ws := range file.Asked {
+			if p.AnswersHeartbeats(ws) {
+				answered = append(answered, ws)
+			}
+		}
+		if !slices.Equal(answered, c.Answered) {
+			t.Errorf("%s: answers %v, Python %v", c.Name, answered, c.Answered)
+		}
+		if c.Present {
+			present++
+		}
+		if len(answered) > 0 && len(answered) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 9 || refused != 27 || present != 8 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d present, %d partial), %d refused, %d asked: want 9 (8, 5), 27, 102",
+			accepted, present, some, refused, len(file.Asked))
+	}
+}
+
+// TestEdgeHeartbeatsVerifyAndCanonicalOrder checks nil receivers, signed
+// manifest verification, canonical key ordering, and dormancy on the golden
+// policy for fastpath_edge_heartbeats.
+func TestEdgeHeartbeatsVerifyAndCanonicalOrder(t *testing.T) {
+	var nilPolicy *EdgePolicy
+	if rules, ok := nilPolicy.HeartbeatRules(); ok || rules != nil || nilPolicy.AnswersHeartbeats("ws-1") {
+		t.Fatal("nil EdgePolicy must have no heartbeat rules and answer no heartbeats")
+	}
+	m, goldenRaw := policyGolden(t)
+	golden, err := ParseEdgePolicy(goldenRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules, ok := golden.HeartbeatRules(); ok || rules != nil || golden.AnswersHeartbeats("ws-synthetic-pilot-1") {
+		t.Fatal("golden body without fastpath_edge_heartbeats must have no heartbeat rules")
+	}
+	var file struct {
+		Cases []struct {
+			Name string `json:"name"`
+			Body string `json:"body"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(testdata(t, "edge_policy_heartbeats_v1.json"), &file); err != nil {
+		t.Fatal(err)
+	}
+	var sample []byte
+	for _, c := range file.Cases {
+		if c.Name == "publisher:answers:ws-synthetic-pilot-1:10" {
+			sample = []byte(c.Body)
+			break
+		}
+	}
+	if len(sample) == 0 {
+		t.Fatal("sample case not found")
+	}
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(
+		s.signPolicy(t, sample), []TrustedKey{goldenKey(t, m)}, sample, policyOptions(m, policyIssuedAt),
+	)
+	if err != nil {
+		t.Fatalf("signed body with fastpath_edge_heartbeats failed to verify: %v", err)
+	}
+	if rules, ok := verified.HeartbeatRules(); !ok || rules == nil || !verified.AnswersHeartbeats("ws-synthetic-pilot-1") {
+		t.Fatalf("verified heartbeat rules unexpected: %+v, %v", rules, ok)
+	}
+	// Out-of-canonical-order at top level and inside fastpath_edge_heartbeats.
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(sample))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	hbRaw, err := json.Marshal(doc["fastpath_edge_heartbeats"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutHB := bytes.Replace(sample, append([]byte(`"fastpath_edge_heartbeats":`), append(hbRaw, ',')...), nil, 1)
+	if bytes.Equal(withoutHB, sample) {
+		t.Fatal("failed to splice out fastpath_edge_heartbeats")
+	}
+	misplacedTop := bytes.Replace(withoutHB, []byte(`"fastpath_pilot_regions":`),
+		append([]byte(`"fastpath_edge_heartbeats":`), append(hbRaw, []byte(`,"fastpath_pilot_regions":`)...)...), 1)
+	if _, err := ParseEdgePolicy(misplacedTop); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced top-level fastpath_edge_heartbeats: %v", err)
+	}
+	misplacedInner := bytes.Replace(sample,
+		[]byte(`"answer_percent":10,"answer_workspaces":["ws-synthetic-pilot-1"]`),
+		[]byte(`"answer_workspaces":["ws-synthetic-pilot-1"],"answer_percent":10`), 1)
+	if bytes.Equal(misplacedInner, sample) {
+		t.Fatal("inner mutation did not apply")
+	}
+	if _, err := ParseEdgePolicy(misplacedInner); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced inner field: %v", err)
+	}
+}

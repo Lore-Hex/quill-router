@@ -96,6 +96,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
 )
 from trusted_router.services.fastpath_shares import (  # noqa: E402
     STEP_ANSWERS,
+    STEP_HEARTBEAT_ANSWERS,
     STEP_HEARTBEATS,
     STEP_SETTLES,
     share,
@@ -114,6 +115,7 @@ OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_cei
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
 OUTPUT_HEARTBEAT_MARKS = ROOT / "fastpath" / "testdata" / "heartbeat_marks_v1.json"
 OUTPUT_SETTLES = ROOT / "fastpath" / "testdata" / "edge_policy_settles_v1.json"
+OUTPUT_HEARTBEATS = ROOT / "fastpath" / "testdata" / "edge_policy_heartbeats_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
 ISSUED_AT = calendar.timegm((2026, 10, 19, 0, 0, 0))  # 2026-10-19T00:00Z
@@ -196,12 +198,15 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_edge_settles=False,
         fastpath_edge_settle_workspaces="",
         fastpath_edge_settle_percent=0,
+        fastpath_edge_heartbeats=False,
+        fastpath_edge_heartbeat_workspaces="",
+        fastpath_edge_heartbeat_percent=0,
         fastpath_full_record=False,
         fastpath_marked_settles=False,
         fastpath_settle_followups=False,
     )
     values.update(overrides)
-    return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
+    return Settings(_env_file=None, **values)
 
 
 _DEFAULT_RUNTIME = object()
@@ -216,7 +221,8 @@ def policy(settings: Settings | None = None, *, runtime: Runtime | None | object
     if runtime is _DEFAULT_RUNTIME:
         authority, live_runtime = True, None
     else:
-        live_runtime = runtime  # type: ignore[assignment]
+        assert runtime is None or isinstance(runtime, Runtime)
+        live_runtime = runtime
         authority = ticket_authority(live_runtime)
     facts = settings_facts(
         settings, accepted=RESOLVER_DIGESTS | settings.stage_d_accepted_gcp_digests, durable=True,
@@ -646,6 +652,143 @@ def render_settles() -> str:
     }, indent=1, sort_keys=True) + "\n"
 
 
+def _edge_heartbeats_case(name: str, settings: Settings) -> dict[str, object]:
+    body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
+    parsed = json.loads(body)
+    present = "fastpath_edge_heartbeats" in parsed
+    answered = [w for w in MARKS_ASKED if settings.fastpath_answers_heartbeats_of(w)] if present else []
+    return {
+        "name": name,
+        "body": body,
+        "accept": True,
+        "present": present,
+        "answered": answered,
+    }
+
+
+def edge_heartbeats_cases() -> list[dict[str, object]]:
+    """The fastpath_edge_heartbeats member's vectors (docs/design/
+    fast-admission-terminals.md section 5.2, steps 13 and 14): published bodies
+    across switches and answer controls, then every spelling the publisher never
+    writes, refused by both readers."""
+    base_on: dict[str, object] = dict(
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_edge_heartbeats=True,
+    )
+    cases: list[dict[str, object]] = []
+    dormant_default = fixture_settings()
+    if canonical_edge_policy_bytes(policy(dormant_default)) != render_body():
+        raise AssertionError("the dormant body with fastpath_edge_heartbeats off is not the golden body")
+    off_with_prereqs = fixture_settings(
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_edge_heartbeats=False,
+    )
+    if canonical_edge_policy_bytes(policy(off_with_prereqs)) != render_body():
+        raise AssertionError("fastpath_edge_heartbeats off changed published bytes")
+    cases.append(_edge_heartbeats_case("publisher:off", off_with_prereqs))
+
+    for named, percent in EDGE_SETTLE_ANSWER_SETTINGS:
+        cfg = fixture_settings(
+            **base_on,
+            fastpath_edge_heartbeat_workspaces=named,
+            fastpath_edge_heartbeat_percent=percent,
+        )
+        cases.append(_edge_heartbeats_case(f"publisher:answers:{named or 'none'}:{percent}", cfg))
+
+    thirty_two = ",".join(f"ws-synthetic-{n:03d}" for n in range(32))
+    cfg32 = fixture_settings(
+        **base_on,
+        fastpath_pilot_workspaces=thirty_two,
+        fastpath_edge_heartbeat_workspaces=thirty_two,
+    )
+    cases.append(_edge_heartbeats_case("publisher:answers:thirty_two", cfg32))
+
+    full_cfg = fixture_settings(
+        **base_on,
+        fastpath_edge_heartbeat_workspaces="ws-synthetic-pilot-1",
+        fastpath_edge_heartbeat_percent=10,
+    )
+    full = json.loads(canonical_edge_policy_bytes(policy(full_cfg)))
+    if set(full["fastpath_edge_heartbeats"]) != {"answer_percent", "answer_workspaces"}:
+        raise AssertionError("the refusal base body does not carry every fastpath_edge_heartbeats field")
+
+    def canonical_json(doc: dict[str, object]) -> str:
+        return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+    def refused_top(name: str, value: object) -> None:
+        cases.append({
+            "name": f"refused:top:{name}",
+            "body": canonical_json({**full, "fastpath_edge_heartbeats": value}),
+            "accept": False,
+            "present": False,
+            "answered": [],
+        })
+
+    def refused_member(name: str, **changes: object) -> None:
+        section = dict(full["fastpath_edge_heartbeats"])
+        section.update(changes)
+        cases.append({
+            "name": f"refused:{name}",
+            "body": canonical_json({**full, "fastpath_edge_heartbeats": section}),
+            "accept": False,
+            "present": False,
+            "answered": [],
+        })
+
+    value: object
+    for name, value in (
+        ("null", None), ("false", False), ("true", True), ("int", 1), ("array", []), ("string", "on"),
+        ("extra_field", {**full["fastpath_edge_heartbeats"], "extra": True}),
+    ):
+        refused_top(name, value)
+    for name, value in (
+        ("null", None), ("zero", 0), ("negative", -1), ("over_100", 101),
+        ("bool", True), ("string", "10"), ("float", 10.0),
+    ):
+        refused_member(f"answer_percent:{name}", answer_percent=value)
+    for name, value in (
+        ("null", None), ("empty", []), ("string", "ws-synthetic-pilot-1"), ("int_elem", [1]), ("null_elem", [None]),
+        ("unsorted", ["ws-synthetic-pilot-2", "ws-synthetic-pilot-1"]),
+        ("duplicate", ["ws-synthetic-pilot-1", "ws-synthetic-pilot-1"]),
+        ("bad_id", ["not an id"]), ("empty_id", [""]), ("wildcard", ["*"]), ("long_id", ["w" * 65]),
+        ("thirty_three", [f"ws-{n:02d}" for n in range(33)]),
+    ):
+        refused_member(f"answer_workspaces:{name}", answer_workspaces=value)
+
+    none_zero = next(c for c in cases if c["name"] == "publisher:answers:none:0")
+    no_async = {k: v for k, v in json.loads(str(none_zero["body"])).items() if k != "async_settle"}
+    if no_async.get("fastpath_edge_heartbeats") != {}:
+        raise AssertionError("publisher:answers:none:0 does not carry empty fastpath_edge_heartbeats")
+    cases.append({
+        "name": "refused:no_async_settle",
+        "body": canonical_json(no_async),
+        "accept": False,
+        "present": False,
+        "answered": [],
+    })
+    return cases
+
+
+def render_heartbeats() -> str:
+    shares = [{"id": f"gwa-{n:032x}", "heartbeat_answers": share(f"gwa-{n:032x}", STEP_HEARTBEAT_ANSWERS)}
+              for n in range(250)]
+    return json.dumps({
+        "generator": GENERATOR,
+        "asked": MARKS_ASKED,
+        "cases": edge_heartbeats_cases(),
+        "shares": shares,
+        "steps": {"heartbeat_answers": STEP_HEARTBEAT_ANSWERS},
+    }, indent=1, sort_keys=True) + "\n"
+
+
 def render_hosted() -> str:
     cases = []
     for edge in ("off", "shadow", "on"):
@@ -968,9 +1111,10 @@ if __name__ == "__main__":
     OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
     OUTPUT_HEARTBEAT_MARKS.write_text(render_heartbeat_marks())
     OUTPUT_SETTLES.write_text(render_settles())
+    OUTPUT_HEARTBEATS.write_text(render_heartbeats())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}, "
-          f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)}, {OUTPUT_HEARTBEAT_MARKS.relative_to(ROOT)} "
-          f"and {OUTPUT_SETTLES.relative_to(ROOT)}")
+          f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)}, {OUTPUT_HEARTBEAT_MARKS.relative_to(ROOT)}, "
+          f"{OUTPUT_SETTLES.relative_to(ROOT)} and {OUTPUT_HEARTBEATS.relative_to(ROOT)}")
