@@ -1221,9 +1221,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # At 1 and 5 alone: latency and traffic read once over the step's pooled
     # hours, each backend apart; an empty pool passes nothing; the step fails
     # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
-    assert "`arrived` grew by in their `fastpath edge settles total:` lines since the step was applied" in flat_step5
+    assert "its latest `arrived` less its `arrived` in its first such line at or after the step was applied" in flat_step5
+    assert ("Read the gates of each hour of the step at that hour's end, the hours counted from the apply, "
+            "whatever the count is by then") in flat_step5
+    assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
+    assert "the step holds and the two are read again with its next hour added" in flat_step5
+    assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
     assert "At `1` and `5` the edge's log keeps few quick settles" in flat_step5
     assert "pool each backend's entries of all of the step's hours, each backend apart" in flat_step5
+    assert "The pool of every hour held at `50`, which `100` compares with, is read the same way." in flat_step5
     assert "Neither gate passes on an empty pool" in flat_step5
     assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
             in flat_step5)

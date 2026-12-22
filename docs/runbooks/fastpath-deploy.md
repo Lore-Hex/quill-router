@@ -735,13 +735,18 @@ Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
 so neither a count of settles nor the latency gate is read at weight `0`),
 and hold each positive step for an hour and a count of settles through the
 edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
-1,000 at each of `50` and `100`. The count is the sum, over the nodes, of what
-`arrived` grew by in their `fastpath edge settles total:` lines since the step
-was applied (its `Apply complete` in the infra apply). A low weight sends the
-edge few settles, so its step finds a failure that most settles meet; the
-1,000 at `50` find a rarer one before every settle goes through the edge.
-Then read the gates of each hour of the step, except where the latency and
-traffic gates below say otherwise at `1` and `5`. The balancer's metrics are of a whole backend, and the edge's
+1,000 at each of `50` and `100`. The count is a sum over the nodes'
+processes (`process=` in their `fastpath edge settles total:` lines): for
+each, its latest `arrived` less its `arrived` in its first such line at or
+after the step was applied (its `Apply complete` in the infra apply). A
+settle of the minute before that first line goes uncounted, which only
+lengthens the hold. A low weight sends the edge few settles, so its step
+finds a failure that most settles meet; the 1,000 at `50` find a rarer one
+before every settle goes through the edge. Read the gates of each hour of
+the step at that hour's end, the hours counted from the apply, whatever the
+count is by then (the latency and traffic gates at `1` and `5` as below). A
+step goes on to the next weight only once it has held for an hour, its count
+is met, and its gates hold. The balancer's metrics are of a whole backend, and the edge's
 backend has the authorizes too, so each gate is read from the two backends'
 request logs, by the path. Both logs keep every answer of 400 or more, every
 call of a second or longer and every answer that the backend did not send, and
@@ -832,9 +837,11 @@ the hour.
 - At `1` and `5` the edge's log keeps few quick settles, often none in an
   hour, so the latency gate and the traffic share are read once for the step
   as a whole and not each hour: pool each backend's entries of all of the
-  step's hours, each backend apart (every `hour.json` of that backend, or the
-  window files of an hour read in windows, taken together), and compute
-  `quick_median_ms`, `slow` and `all` from the pool as above. Neither gate
+  step's hours, each backend apart, by running the window form above for that
+  backend with `WINDOWS` set to the step's hours, one window an hour, which
+  computes `quick_median_ms`, `slow` and `all` from the windows' entries
+  together; no file of an earlier read is needed. The pool of every hour
+  held at `50`, which `100` compares with, is read the same way. Neither gate
   passes on an empty pool: while the edge's pool has no quick success, or
   either gate misses, the step holds and the two are read again with its
   next hour added. The step fails if they still miss, or the pool still has
