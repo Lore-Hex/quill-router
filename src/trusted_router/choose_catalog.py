@@ -59,6 +59,7 @@ from trusted_router.catalog import (
     model_to_openrouter_shape,
     offers_chat,
 )
+from trusted_router.catalog_aliases import model_public_name
 from trusted_router.decision_model_page import (
     decision_model_hosts,
     decision_sample_cost,
@@ -489,7 +490,7 @@ def build_choose_catalog_payload(
         models.append(
             {
                 "id": model.id,
-                "name": model.name,
+                "name": model_public_name(model),
                 "context_length": model.context_length,
                 "open_weights": model_open_weights(model),
                 "quality": quality,

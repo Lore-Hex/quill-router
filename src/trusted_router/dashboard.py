@@ -85,6 +85,7 @@ from trusted_router.catalog import (
 from trusted_router.catalog_aliases import (
     is_listing_alias,
     model_display_name,
+    model_public_name,
     model_search_aliases,
 )
 from trusted_router.catalog_data import (
@@ -3346,9 +3347,10 @@ def _comparison_model_name(model: Model) -> str:
         return "Reflection Beam"
     if model.id == "tencent/hy4-preview" and model.name == "Tencent: Hy4 preview":
         return "Tencent Hy4 Preview"
-    publisher, separator, name = model.name.partition(": ")
+    public_name = model_public_name(model)
+    publisher, separator, name = public_name.partition(": ")
     if not separator:
-        return model.name
+        return public_name
     if name.casefold().startswith(publisher.casefold()):
         return name
     if publisher.casefold() == "z.ai":
@@ -4227,7 +4229,7 @@ def _green_tokens_context() -> dict[str, Any]:
     from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 
     return {"green_models": [
-        {"id": candidate.id, "name": candidate.name, "provider": endpoint.provider}
+        {"id": candidate.id, "name": model_public_name(candidate), "provider": endpoint.provider}
         for candidate in meta_candidate_models(GREEN_MODEL_ID)
         for endpoint in endpoints_for_model(candidate.id)
         if endpoint.usage_type == "Credits" and endpoint.provider in renewable_provider_slugs()
@@ -6133,7 +6135,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             site_url=site_url,
             title=title,
             **social_card,
-            heading=model.name,
+            heading=model_public_name(model),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             description=description,
@@ -6296,7 +6298,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
                     (
                         ("Home", "/"),
                         ("Models", "/models"),
-                        (f"{left.name} vs {right.name}", site_path),
+                        (f"{model_public_name(left)} vs {model_public_name(right)}", site_path),
                     ),
                 ),
                 _faq_node(faq_items),
@@ -6320,7 +6322,7 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
     rows = [
         {
             "href": f"/compare/models/{left.id}/vs/{right.id}",
-            "label": f"{left.name} vs {right.name}",
+            "label": f"{model_public_name(left)} vs {model_public_name(right)}",
             "left_id": left.id,
             "right_id": right.id,
             "left_routes": len(endpoints_for_model(left.id)),
@@ -6527,7 +6529,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             ),
             heading=(
                 f"{_hero_model_name(model)} speed by provider"
-                if section_indexable and len(speed_rows) >= 2 else f"{model.name} {label}"
+                if section_indexable and len(speed_rows) >= 2 else f"{model_public_name(model)} {label}"
             ),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
@@ -6598,7 +6600,8 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
         shared_providers = sorted(providers[0] & providers[1])
     current_models = {mid: MODELS[mid] for mid, history in histories.items() if not history}
     return _env().get_template("public/model_history.html").render(
-        featured=featured, current_models=current_models, shared_providers=shared_providers,
+        featured=featured, current_models=current_models, model_public_name=model_public_name,
+        shared_providers=shared_providers,
         history_pairs=visible_history_pairs(model_ids[0]) if len(model_ids) == 1 else (),
         preserve_title=featured,
         site_url=f"https://{settings.trusted_domain}{path}",
@@ -8508,7 +8511,7 @@ def _model_speed_summary(
     if len(speed_rows) >= 2:
         fastest = speed_rows[0]
         summary = (
-            f"Fastest measured host for {model.name}: {host(fastest)} "
+            f"Fastest measured host for {model_public_name(model)}: {host(fastest)} "
             f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
         )
         ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
@@ -8650,7 +8653,7 @@ def _model_section_json_ld(
             (
                 ("Home", "/"),
                 ("Models", "/models"),
-                (model.name, f"/models/{model.id}"),
+                (model_public_name(model), f"/models/{model.id}"),
                 (MODEL_SEO_SECTION_LABELS[section], f"/models/{model.id}/{section}"),
             ),
         ),
@@ -8661,14 +8664,14 @@ def _model_section_json_ld(
         speed_count = sum(_sample_count(row, "throughput_sample_count") for row in measured)
         nodes.append(
             _dataset_node(
-                name=f"{model.name} TrustedRouter performance measurements",
+                name=f"{model_public_name(model)} TrustedRouter performance measurements",
                 description=(
-                    f"Measured TTFT, throughput, and uptime for {model.name} "
+                    f"Measured TTFT, throughput, and uptime for {model_public_name(model)} "
                     f"across TrustedRouter provider routes. {speed_count} throughput samples "
                     f"and {sample_count} availability samples."
                 ),
                 url=section_url,
-                keywords=("LLM latency", model.name, "provider performance"),
+                keywords=("LLM latency", model_public_name(model), "provider performance"),
             )
         )
     return _json_ld_graph(settings, *nodes)
@@ -9052,7 +9055,7 @@ def _model_comparison_index() -> dict[
         path = f"/compare/models/{left.id}/vs/{right.id}"
         row = (
             path,
-            f"{left.name} vs {right.name}",
+            f"{model_public_name(left)} vs {model_public_name(right)}",
             left.id,
             right.id,
             len(_credits_endpoints(endpoints_for_model(left.id)))
@@ -9114,7 +9117,7 @@ def _model_comparison_neighbor_index() -> dict[
     rows = [
         (
             f"/compare/models/{left.id}/vs/{right.id}",
-            f"{left.name} vs {right.name}",
+            f"{model_public_name(left)} vs {model_public_name(right)}",
             f"{_hero_model_name(left)} vs {_hero_model_name(right)}",
         )
         for left, right in pairs
@@ -9587,7 +9590,7 @@ def _same_api_answer(left: Model, right: Model) -> str:
             "TrustedRouter base URL and API key, so a side-by-side eval changes only the "
             f"model id between {left.id} and {right.id}."
         )
-        without_chat = [model.name for model in (left, right) if not offers_chat(model)]
+        without_chat = [model_public_name(model) for model in (left, right) if not offers_chat(model)]
         if len(without_chat) == 1:
             answer += f" {without_chat[0]} does not take chat requests."
         return answer
@@ -9828,7 +9831,7 @@ def _model_json_ld(
         settings,
         _breadcrumb_node(
             settings,
-            (("Home", "/"), ("Models", "/models"), (model.name, f"/models/{model.id}")),
+            (("Home", "/"), ("Models", "/models"), (model_public_name(model), f"/models/{model.id}")),
         ),
         _model_service_node(settings, model, site_url),
         _faq_node(faq_items),
@@ -9858,10 +9861,10 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         "@type": "Service",
         "name": model_display_name(model),
         "description": (
-            f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
+            f"{model_public_name(model)} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."
             if model.supports_rerank else
-            f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
+            f"{model_public_name(model)} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
             f"Output tokens billed separately at the endpoint's published rate."
         ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),

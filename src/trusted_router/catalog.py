@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from trusted_router import design_billing
-from trusted_router.catalog_aliases import model_display_name
+from trusted_router.catalog_aliases import model_display_name, model_public_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     provider_extension_parameters,
@@ -1295,7 +1295,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         "description": (
             model.documentation.description
             if model.documentation is not None
-            else f"{model.name} via TrustedRouter"
+            else f"{model_public_name(model)} via TrustedRouter"
         ) + (f". {usage_estimation['description']}" if usage_estimation else ""),
         "context_length": context_length,
         "architecture": {

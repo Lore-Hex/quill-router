@@ -1,9 +1,13 @@
 from dataclasses import replace
 
+import pytest
+
 from trusted_router.catalog_aliases import (
     MODEL_LISTING_ALIASES,
     canonical_listing_id,
     consolidate_model_routes,
+    model_display_name,
+    model_public_name,
 )
 from trusted_router.catalog_data import Model, ModelEndpoint
 
@@ -86,6 +90,32 @@ def test_published_catalog_lists_no_ids_differing_only_in_case() -> None:
     rows = _public_catalog_payload((0, "case-duplicate-regression")).shapes
     folded = [row["id"].casefold() for row in rows]
     assert len(folded) == len(set(folded))
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        ("@cf/qwen/qwen2.5-coder-32b-instruct", "qwen2.5-coder-32b-instruct"),
+        ("Qwen/Qwen2.5-7B-Instruct", "Qwen2.5-7B-Instruct"),
+        ("Proxy: zai-org/GLM-4.7", "Proxy: GLM-4.7"),
+        ("Google: Gemma 4 26B A4B ", "Google: Gemma 4 26B A4B"),
+        # Prose, not serving IDs.
+        ("DeepSeek V4.1 Flash Abliterated/Uncensored", "DeepSeek V4.1 Flash Abliterated/Uncensored"),
+        ("qwen4-35b-Abliterated/Uncensored-fast", "qwen4-35b-Abliterated/Uncensored-fast"),
+        ("Abliterated/Uncensored Model", "Abliterated/Uncensored Model"),
+        ("Kimi K3 on Fireworks", "Kimi K3 on Fireworks"),
+    ],
+)
+def test_public_name_drops_only_a_serving_path_and_stray_space(name: str, shown: str) -> None:
+    model = Model("example/model", name, "deepinfra", 1000)
+    assert model_public_name(model) == shown
+    assert model_display_name(model) == shown
+    assert model.name == name
+
+
+def test_abliterated_label_survives_dropping_the_path() -> None:
+    model = Model("a/qwen-abliterated", "a/Qwen-Abliterated", "deepinfra", 1000)
+    assert model_display_name(model) == "Qwen-Abliterated/Uncensored"
 
 
 def test_published_cache_read_never_exceeds_the_headline_prompt() -> None:
