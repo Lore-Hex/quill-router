@@ -115,6 +115,14 @@ def test_the_view_says_so_when_no_consumer_agent_verified() -> None:
     ("Kilo Code", "kilocode.ai", "coding"),
     ("Chub AI", "chub.ai", "roleplay"),
     ("SillyTavern", "", "roleplay"),
+    ("Sophia's LoreBary", "lorebary.com", "roleplay"),
+    ("Naruto RP", "", "roleplay"),
+    ("Roo Code", "github.com", "coding"),
+    ("Different project", "github.com", "other"),
+    ("BrandonAI", "chat.brandonmercer.ca", "chat"),
+    ("APIKeyFactory Gateway", "gateway.local", "gateway"),
+    ("openrouter.ai", "openrouter.ai", "gateway"),
+    ("ai-sdk-provider live test", "", "api-testing"),
     ("Reddit co-pilot", "reddit-copilot.local", "social"),
     ("story2video", "", "video"),
     ("Config API RP (Test)", "", "api-testing"),
@@ -342,6 +350,19 @@ def test_all_ranking_pages_and_app_profiles_have_canonical_metadata(client: Any)
         assert 120 <= len(parser.description or "") <= 160, (path, parser.description)
         assert parser.title and len(parser.title) <= 60 and parser.title not in titles, path
         titles.add(parser.title)
+
+
+def test_ranking_omits_known_probes_but_not_apps_with_similar_names() -> None:
+    rows = [
+        _row("G135-NYTE-Title", "", CONF, t30=100),
+        _row("G153-App-B", "g153-b.example", PLAIN, t30=100),
+        _row("g165 <b>probe</b> & test", "", PLAIN, t30=100),
+        _row("G135 Studio", "", CONF, t30=10),
+    ]
+    snapshot = aggregate_encrypted_ai(rows, generated_at=GENERATED_AT)
+    for all_privacy in (True, False):
+        apps = directory_view(snapshot, all_privacy=all_privacy)["windows"][2]["apps"]
+        assert [(a["rank"], a["name"]) for a in apps] == [(1, "G135 Studio")]
 
 
 def test_the_shipped_directory_hides_robot_robot_and_human() -> None:
