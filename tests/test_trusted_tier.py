@@ -26,7 +26,10 @@ from trusted_router.catalog import (
     provider_to_openrouter_shape,
 )
 from trusted_router.config import Settings
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
+)
 from trusted_router.routing import (
     chat_route_endpoint_candidates,
     provider_route_preferences,
@@ -89,11 +92,11 @@ def test_specific_model_can_require_trusted(pinned_model) -> None:
 @pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
 def test_confidential_with_maple_only_selects_only_the_reviewed_workload(alias) -> None:
     candidates = chat_route_endpoint_candidates({
-        "model": MAPLE_MODEL_ID,
+        "model": MAPLE_UNCENSORED_1214_MODEL_ID,
         "provider": {"only": ["maple"], "min_privacy": alias, "allow_fallbacks": False},
     }, Settings())
     assert {(e.provider, e.model_id, e.upstream_id, e.usage_type) for _, e in candidates} == {
-        ("maple", MAPLE_MODEL_ID, MAPLE_NATIVE_ID, "Credits"),
+        ("maple", MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_UNCENSORED_1214_NATIVE_ID, "Credits"),
     }
 
 
