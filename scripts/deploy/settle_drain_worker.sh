@@ -72,7 +72,8 @@ import json,sys
 actual=json.loads(sys.argv[1]); plan=json.load(sys.stdin)
 spec=actual["spec"]; [container]=spec["containers"]
 assert container["image"]==plan["image"] and spec["serviceAccountName"]==plan["service_account"]
-assert {e["name"]: e["value"] for e in container["env"] if "value" in e}==plan["env"]
+# Cloud Run gives a plain entry that is empty with no "value" member at all.
+assert {e["name"]: e.get("value", "") for e in container["env"] if "valueFrom" not in e}==plan["env"]
 assert {e["name"]: e["valueFrom"]["secretKeyRef"] for e in container["env"] if "valueFrom" in e}==plan["secrets"]
 assert len(container["env"])==len(plan["env"])+len(plan["secrets"])
 assert not spec.get("volumes")

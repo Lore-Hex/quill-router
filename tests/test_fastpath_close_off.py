@@ -1,0 +1,2549 @@
+"""scripts/fastpath/close_off.py: what closes off a counted day, or a size of a
+step, read out of lines taken from the logs
+(docs/design/fast-admission-terminals.md, section 8, step 7 and section 8.1).
+
+The reader is held to the writers' own formats: the record comparer's line
+(fastpath/internal/auditor/compare.go), the routers' totals
+(services/shape_counts.py), and the answers of gcloud and of Cloud Monitoring as
+they were read from production. No test here waits or reads a clock.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import textwrap
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scripts.fastpath import close_off
+from trusted_router.services import shape_counts
+
+ROOT = Path(__file__).resolve().parents[1]
+DAY = dt.datetime(2026, 12, 19, 10, 30, tzinfo=dt.UTC)
+ZERO = dict.fromkeys((name for name in close_off.COUNTS if name not in close_off.WORDS), 0)
+
+
+def _at(minutes: int) -> dt.datetime:
+    return DAY + dt.timedelta(minutes=minutes)
+
+
+def _z(when: dt.datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _window(minutes: int, *, complete: bool = True, written: float = 3.5, entry: str | None = None, **counts: Any) -> str:
+    """The comparer's line of the ten minutes that begin `minutes` into the day,
+    as the logs give it: its entry's time, a tab, the node's line. `settles`
+    full records that were all compared, equal and timed, but for what is said."""
+    fields: dict[str, Any] = {**ZERO, "diff_fields": "none", "harmless_names": "none"}
+    settles = counts.pop("settles", 20)
+    fields.update(settles=settles, timed=settles - counts.get("untimed", 0), **counts)
+    if "compared" not in counts:
+        fields["compared"] = settles - fields["record_missing"] - fields["row_missing"] - fields["short"]
+    if "equal" not in counts:
+        fields["equal"] = fields["compared"] - fields["harmless"] - fields["differing"]
+    # A late one has a time as long, as the comparer's own line has.
+    if "max_ms" not in counts:
+        fields["max_ms"] = 120_001 if fields["over_2m"] else 30_000 if fields["over_30s"] else 0
+    if "p99_ms" not in counts and fields["timed"] > 0:
+        timed = fields["timed"]
+        target = (timed * 99 + 99) // 100
+        if target == timed or timed - fields["over_2m"] < target:
+            fields["p99_ms"] = fields["max_ms"]
+        elif timed - fields["over_30s"] < target:
+            fields["p99_ms"] = min(30_000, fields["max_ms"])
+    if "diff_fields" not in counts and fields["differing"] > 0:
+        fields["diff_fields"] = f"record.charge={fields['differing']}"
+    if "harmless_names" not in counts and fields["harmless"] > 0:
+        fields["harmless_names"] = f"{close_off.HARMLESS_NAME}={fields['harmless']}"
+    start = _at(minutes)
+    # The comparer reads a window ten minutes after its end.
+    wrote = start + dt.timedelta(minutes=20, seconds=written)
+    line = (
+        f"fastpath record compare: window_start={_z(start)} window_end={_z(start + dt.timedelta(minutes=10))} "
+        + " ".join(f"{name}={fields[name]}" for name in close_off.COUNTS)
+        + f" complete={'true' if complete else 'false'}"
+    )
+    stamp = entry or wrote.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+    return f"{stamp}\t{wrote.strftime('%Y/%m/%d %H:%M:%S')} {line}"
+
+
+def _close(lines: list[str], *, through: int, of: int = 20, **options: Any) -> dict[str, Any]:
+    """A size's close-off, of twenty marked rows unless it says."""
+    return close_off.close_windows(close_off.read_windows(lines), start=DAY, through=_at(through), of=of, **options)
+
+
+def _day(*others: str, through: int = 1445, each: int = 10, **first: int) -> dict[str, Any]:
+    """A day's close-off: its 144 windows of `each` settles, the first as said, and
+    what is given beside them."""
+    first.setdefault("settles", each)
+    lines = [_window(0, **first), *(_window(minutes, settles=each) for minutes in range(10, 1440, 10))]
+    return close_off.close_windows(
+        close_off.read_windows([*lines, *others]), start=DAY, through=_at(through), day_end=_at(1440))
+
+
+def test_the_reader_takes_the_comparers_line_as_the_comparer_writes_it() -> None:
+    """The fields and their order are the Go constant's: a field added there
+    fails here before a read of production's lines is refused."""
+    source = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    constant = re.search(r"const CompareSummaryLine = ((?:\s*\"[^\"]*\"\s*\+?)+)", source)
+    assert constant
+    written = "".join(re.findall(r'"([^"]*)"', constant.group(1)))
+    assert written.startswith(close_off.WINDOW_MARK)
+    assert re.findall(r"(\w+)=%", written) == ["window_start", "window_end", *close_off.COUNTS, "complete"]
+    words = {name for name, verb in re.findall(r"(\w+)=%(\w)", written) if verb == "s"}
+    assert words == {"window_start", "window_end", *close_off.WORDS}
+    # The parts that the reader holds each line to are the ones the comparer
+    # counts so: a short one that is timed, and a timed one that is late.
+    count = source[source.index("func (w *compareWindow) count("):]
+    assert "w.short++\n" in count and "w.shortLoad++" in count
+    assert re.search(r"if s\.timed \{\s*w\.shortTimed\+\+\s*if s\.lag >= lateWarn \{\s*w\.shortLate\+\+", count)
+    assert "lateWarn       = 30 * time.Second" in source
+    assert "latePage       = 2 * time.Minute" in source
+    assert "target := (h.count*99 + 99) / 100" in source
+    # The comparer has one harmless name, so a second cannot be added without updating the reader.
+    record_source = (ROOT / "fastpath" / "internal" / "auditor" / "compare_record.go").read_text(encoding="utf-8")
+    assert re.findall(r'const\s+(Harmless\w+)\s*=\s*"([^"]+)"', record_source) == [
+        ("HarmlessGenerationTime", close_off.HARMLESS_NAME)
+    ]
+    assert re.search(
+        r'harmlessNames := "none"\s+if w\.harmless > 0 \{\s+'
+        r'harmlessNames = fmt\.Sprintf\("%s=%d", HarmlessGenerationTime, w\.harmless\)\s+\}',
+        source,
+    )
+
+
+def test_a_day_is_summed_by_each_windows_last_complete_line() -> None:
+    # A node that took the key read a window again: it counts once, by the later
+    # line, wherever in the read that line is. And the windows on to the
+    # close-off's read: the next day's settles.
+    closed = _day(
+        _window(20, settles=10, harmless=2, written=900),
+        _window(1440, settles=7),
+        _window(1450, settles=9),
+        through=1455,
+    )
+    assert closed["windows"] == 146 and closed["missing"] == [] and closed["faults"] == []
+    assert closed["from"] == "2026-12-19T10:30:00Z" and closed["through"] == "2026-12-20T10:40:00Z"
+    assert closed["sums"]["settles"] == 1440 + 16
+    assert closed["sums"]["harmless"] == 2 and closed["sums"]["equal"] == 1440 + 16 - 2
+    # What there is, is of the twenty-four hours' windows alone.
+    assert closed["in_day"] == {"settles": 1440, "compared": 1440, "timed": 1440, "short_timed": 0}
+    assert closed["hundredth_of"] == 1440 and closed["late"] == 0
+    # Input order does not change which complete line is chosen.
+    reordered = close_off.close_windows(
+        close_off.read_windows([
+            _window(20, settles=10, harmless=2, written=900),
+            *(_window(minutes, settles=10) for minutes in range(0, 1440, 10)),
+            _window(1440, settles=7),
+            _window(1450, settles=9),
+        ]),
+        start=DAY,
+        through=_at(1455),
+        day_end=_at(1440),
+    )
+    assert reordered == closed
+
+
+def test_a_day_is_twenty_four_hours_of_whole_windows_and_has_a_thousand_compared() -> None:
+    """Section 8.1: a gate's day compared a thousand. Nothing from outside the
+    day is counted as of it, so its ends are the starts of windows, a day apart."""
+    assert _day(_window(1440), each=7)["faults"] == []
+    few = _day(_window(1440, settles=500), each=6)
+    assert few["in_day"]["compared"] == 864
+    assert few["faults"] == ["864 were compared in the day, of 1000 needed"]
+    windows = close_off.read_windows([_window(minutes) for minutes in range(0, 1450, 10)])
+    for start, end in ((0, 1430), (0, 1450), (0, 10), (2, 1442), (10, 1440)):
+        with pytest.raises(close_off.Refused):
+            close_off.close_windows(windows, start=_at(start), through=_at(1445), day_end=_at(end))
+    with pytest.raises(close_off.Refused, match="before --day-end"):
+        close_off.close_windows(windows, start=DAY, through=_at(1439), day_end=_at(1440))
+
+
+def test_a_size_has_as_many_compared_as_were_written_and_the_hundredths_ten() -> None:
+    """A size's whole is the count of marked rows that the store gave. The
+    windows have as many compared as that and the hundredth's ten: a count,
+    which pairs no row with a comparison."""
+    lines = [_window(0, settles=600), _window(10, settles=410)]
+    assert _close(lines, through=15, of=1000)["faults"] == []
+    assert _close(lines, through=15, of=1001)["faults"] == [
+        "1010 were compared, fewer than the 1001 written and the 10 of the hundredth"]
+    quiet = [_window(0, settles=0), _window(10, settles=0)]
+    assert _close(quiet, through=15, of=1000)["faults"] == [
+        "0 were compared, fewer than the 1000 written and the 10 of the hundredth"]
+    # One that Python sent short was not compared.
+    short = [_window(0, settles=600), _window(10, settles=410, short=1, short_timed=1)]
+    assert "1009 were compared, fewer than the 1000 written and the 10 of the hundredth" in _close(
+        short, through=15, of=1000, too_large=1)["faults"]
+
+
+def test_a_window_with_no_complete_line_is_missing() -> None:
+    lines = [_window(0), _window(10, complete=False), _window(20)]
+    closed = _close(lines, through=25)
+    assert closed["missing"] == ["2026-12-19T10:40:00Z"]
+    assert closed["faults"] == ["1 windows have no complete line"]
+    # One that was never written is missing the same.
+    assert _close([_window(0), _window(20)], through=25)["missing"] == ["2026-12-19T10:40:00Z"]
+    # And a complete line after it mends it.
+    assert _close([*lines, _window(10, written=700)], through=25)["faults"] == []
+
+
+@pytest.mark.parametrize("field", ["differing", "record_missing", "row_missing", "untimed", "over_2m"])
+def test_what_is_wrong_counts_in_every_window_also_past_the_days_end(field: str) -> None:
+    extra = {"over_30s": 1} if field == "over_2m" else {}
+    closed = _day(_window(1440, **{field: 1}, **extra))
+    assert closed["sums"][field] == 1 and f"{field}=1" in closed["faults"]
+    assert closed["in_day"]["settles"] == 1440
+
+
+def test_a_difference_in_any_line_of_a_window_is_one_to_explain() -> None:
+    lines = [
+        _window(0, differing=1), _window(0, written=700),
+        _window(10, record_missing=2, complete=False, written=1), _window(10),
+    ]
+    closed = _close(lines, through=15)
+    assert closed["sums"]["differing"] == 0 and closed["sums"]["record_missing"] == 0
+    assert closed["explain"] == [
+        {"window": "2026-12-19T10:30:00Z", "field": "differing", "most": 1},
+        {"window": "2026-12-19T10:40:00Z", "field": "record_missing", "most": 2},
+    ]
+    assert closed["faults"] == ["explain has 2: each a window and a count that a line of it has above 0"]
+    # What is counted is a window and a count, and not the settles: five that differed in one line are one.
+    five = _close([_window(0, settles=30, differing=5), _window(0, settles=30, written=700)], through=5)
+    assert five["explain"] == [{"window": "2026-12-19T10:30:00Z", "field": "differing", "most": 5}]
+    assert five["faults"] == ["explain has 1: each a window and a count that a line of it has above 0"]
+
+
+def test_the_windows_late_are_held_to_a_hundredth_of_the_whole() -> None:
+    # 1,530 timed in the day, of which 5 are short: 1,525 full ones, 15 of them late.
+    first = {"settles": 100, "short": 5, "short_load": 5, "short_timed": 5, "over_30s": 18, "short_over_30s": 3}
+    closed = _day(_window(1440, settles=0), **first)
+    assert (closed["late"], closed["hundredth_of"], closed["faults"]) == (15, 1525, [])
+    # One more, in a window past the day's end, counts against the day.
+    late = _day(_window(1440, settles=50, over_30s=1), **first)
+    assert (late["late"], late["hundredth_of"]) == (16, 1525)
+    assert late["faults"] == ["late is 16 over the windows: a hundredth of 1525 allows 15"]
+    # A size's whole is given: the marked rows that the store counted.
+    lines = [_window(0, settles=100), _window(10, settles=100, over_30s=1)]
+    assert _close(lines, through=15, of=100)["faults"] == []
+    assert _close(lines, through=15, of=99)["faults"] == [
+        "late is 1 over the windows: a hundredth of 99 allows 0"
+    ]
+    assert _close(lines, through=15, of=0)["faults"] == ["nothing to take a hundredth of"]
+    # The late are the windows', whoever's they are: there can be more of them than a size has rows.
+    many = _close([_window(0, settles=2010, over_30s=1001, p99_ms=31_000, max_ms=31_000)], through=5, of=1000)
+    assert (many["late"], many["hundredth_of"]) == (1001, 1000)
+    assert many["faults"] == ["late is 1001 over the windows: a hundredth of 1000 allows 10"]
+
+
+def test_a_short_record_that_is_not_the_load_generators_fails() -> None:
+    lines = [_window(0, short=3, short_load=1, short_timed=3), _window(10)]
+    closed = _close(lines, through=15)
+    assert closed["python_short"] == 2 and closed["faults"] == ["short is 2 more than short_load"]
+    # But for those that a service named as too large to send whole.
+    assert _close(lines, through=15, too_large=1)["faults"] == [
+        "short is 2 more than short_load, of which 1 were too large"]
+    assert _close(lines, through=15, too_large=2)["faults"] == []
+    with pytest.raises(close_off.Refused, match="Python sent 2 short"):
+        _close(lines, through=15, too_large=3)
+
+
+def test_other_lines_are_passed_over() -> None:
+    short = "2026-12-19T10:40:03Z\t2026/12/19 10:40:03 fastpath record compare short: window_start=x lease_auth=y"
+    lines = ["", "2026-12-19T10:40:03Z\tfastpath: something else", short, _window(0), _window(10)]
+    assert _close(lines, through=15)["faults"] == []
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda line: line[: line.index(" complete=")],                       # cut short
+    lambda line: line + " complete=true",                                # something after its end
+    lambda line: line + line.split("\t", 1)[1],                          # two written into one
+    lambda line: line.split("\t", 1)[1],                                 # no time of its entry
+    lambda line: "yesterday\t" + line.split("\t", 1)[1],
+    lambda line: "2026-13-19T10:40:03Z\t" + line.split("\t", 1)[1],      # an entry's time that is none
+    lambda line: "2026-12-19T10:61:03.5Z\t" + line.split("\t", 1)[1],
+    lambda line: line.replace("settles=20", "settles=2O"),               # not a number
+    lambda line: line.replace("settles=20", "settles=21"),               # counts that do not add up
+    lambda line: line.replace("equal=20", "equal=19"),
+    lambda line: line.replace("short_load=0", "short_load=1"),           # more of a part than of its whole
+    lambda line: line.replace("short_timed=0", "short_timed=1"),
+    lambda line: line.replace("short_timed=0 short_over_30s=0", "short_timed=0 short_over_30s=1"),
+    lambda line: line.replace(" over_30s=0", " over_30s=21").replace("max_ms=0", "max_ms=40000"),
+    lambda line: line.replace("over_2m=0", "over_2m=1"),
+    lambda line: line.replace("p99_ms=0", "p99_ms=5"),
+    lambda line: line.replace(" over_30s=0", " over_30s=1"),             # a late one, and no time as long
+    lambda line: line.replace(" over_30s=0 over_2m=0", " over_30s=1 over_2m=1").replace("max_ms=0", "max_ms=120000"),
+    lambda line: line.replace("window_start=2026-12-19T10:30:00Z", "window_start=2026-12-19T10:31:00Z"),
+    lambda line: line.replace("window_end=2026-12-19T10:40:00Z", "window_end=2026-12-19T10:50:00Z"),
+    lambda line: line.replace("window_start=2026-12-19T10:30:00Z", "window_start=2026-12-19T10:30:00+00:00"),
+    lambda line: line.replace("complete=true", "complete=True"),
+], ids=["cut", "tail", "joined", "no entry", "bad entry", "month 13", "minute 61", "letter", "sum", "compared", "load part",
+        "short timed", "short late", "late of timed", "two minutes of late", "p99 of max", "late and quick",
+        "two minutes and quick", "off the tenth", "twenty minutes", "offset", "case"])
+def test_a_line_that_is_not_whole_refuses_the_read(spoil: Any) -> None:
+    good = _window(0)
+    assert close_off.read_windows([good])
+    assert spoil(good) != good
+    with pytest.raises(close_off.Refused):
+        close_off.read_windows([_window(10), spoil(good)])
+
+
+def test_a_summary_that_cannot_be_is_refused_before_anything_is_summed() -> None:
+    """With `short=0` and eleven short ones timed and late, every late settle
+    would be taken off as a short one's, though there is no short one."""
+    line = _window(0, settles=1010, over_30s=11).replace("short_timed=0 short_over_30s=0", "short_timed=11 short_over_30s=11")
+    with pytest.raises(close_off.Refused, match="more short_timed than short"):
+        close_off.read_windows([line])
+    # As the comparer writes it, the eleven are late, of a thousand: too many.
+    assert _close([_window(0, settles=1010, over_30s=11)], through=5, of=1000)["faults"] == [
+        "late is 11 over the windows: a hundredth of 1000 allows 10"]
+
+
+def test_contradictory_timing_and_short_summaries_are_refused() -> None:
+    """Each line is held to every relation that the comparer keeps between its
+    counts, timing thresholds, and millisecond rounding."""
+    # A maximum past two minutes requires at least one settle in over_2m.
+    bad_max = _window(0, settles=1010, over_30s=1, over_2m=0, p99_ms=0, max_ms=120_001)
+    with pytest.raises(close_off.Refused, match="over_2m and max_ms"):
+        close_off.read_windows([bad_max])
+    # With over_2m corrected, the window fails because over_2m is nonzero.
+    fixed_max = _window(0, settles=1010, over_30s=1, over_2m=1, p99_ms=0, max_ms=120_001)
+    assert "over_2m=1" in _close([fixed_max], through=5, of=1000)["faults"]
+
+    # Every short settle that is not in short_timed must be in untimed.
+    bad_day_first = {
+        "settles": 2000, "short": 1000, "short_load": 1000, "short_timed": 0,
+        "untimed": 0, "over_30s": 11, "max_ms": 30_000, "p99_ms": 0,
+    }
+    with pytest.raises(close_off.Refused, match="untimed short"):
+        _day(_window(1440, settles=0), each=0, **bad_day_first)
+    # With short_timed corrected to 1,000, the day fails at 11 late of 1,000 full settles.
+    fixed_day = _day(_window(1440, settles=0), each=0, **{**bad_day_first, "short_timed": 1000})
+    assert fixed_day["faults"] == ["late is 11 over the windows: a hundredth of 1000 allows 10"]
+
+    # Full late settles cannot exceed full timed settles: over_30s - short_over_30s <= timed - short_timed.
+    with pytest.raises(close_off.Refused, match="full late"):
+        close_off.read_windows([
+            _window(0, settles=20, short=10, short_timed=10, short_over_30s=0, over_30s=11, max_ms=30_000, p99_ms=30_000),
+        ])
+
+    # Max-to-over_30s in both directions, respecting Go's roundedUpMs.
+    with pytest.raises(close_off.Refused, match="over_30s and max_ms"):
+        close_off.read_windows([_window(0, settles=1010, over_30s=0, max_ms=30_001, p99_ms=0)])
+    # A lag in (29.999s, 30s) rounds up to 30,000 ms while staying under 30s.
+    assert close_off.read_windows([_window(0, settles=100, over_30s=0, max_ms=30_000, p99_ms=0)])
+    assert close_off.read_windows([_window(0, settles=20, over_30s=0, max_ms=30_000, p99_ms=30_000)])
+    # Exact 120s is not strictly over 2m, so max_ms=120000 with over_2m=0 is valid.
+    assert close_off.read_windows([_window(0, settles=100, over_30s=1, over_2m=0, max_ms=120_000, p99_ms=0)])
+
+    # No timed settle means max_ms must be zero.
+    with pytest.raises(close_off.Refused, match="no timed settle"):
+        close_off.read_windows([_window(0, settles=20, untimed=20, max_ms=1, p99_ms=0)])
+
+    # p99_ms relations against timed, over_30s, over_2m and max_ms.
+    with pytest.raises(close_off.Refused, match="p99_ms must equal max_ms"):
+        close_off.read_windows([_window(0, settles=20, max_ms=500, p99_ms=100)])
+    with pytest.raises(close_off.Refused, match="p99_ms and over_30s"):
+        close_off.read_windows([_window(0, settles=100, over_30s=2, max_ms=30_000, p99_ms=29_000)])
+    with pytest.raises(close_off.Refused, match="p99_ms and over_30s"):
+        close_off.read_windows([_window(0, settles=100, over_30s=1, max_ms=40_000, p99_ms=31_000)])
+    with pytest.raises(close_off.Refused, match="p99_ms and over_2m"):
+        close_off.read_windows([_window(0, settles=100, over_30s=2, over_2m=2, max_ms=120_001, p99_ms=120_000)])
+    with pytest.raises(close_off.Refused, match="p99_ms and over_2m"):
+        close_off.read_windows([_window(0, settles=100, over_30s=2, over_2m=1, max_ms=120_001, p99_ms=120_001)])
+
+    # Incomplete lines still keep compared == equal + harmless + differing and counted <= settles.
+    assert close_off.read_windows([_window(0, complete=False, settles=20, compared=10, equal=10)])
+    with pytest.raises(close_off.Refused, match="compared is not"):
+        close_off.read_windows([_window(0, complete=False, settles=20, compared=10, equal=9)])
+    with pytest.raises(close_off.Refused, match="do not add up"):
+        close_off.read_windows([_window(0, complete=False, settles=20, compared=21, equal=21)])
+
+    # Untold alerts come only from over_2m, differing, record_missing and row_missing.
+    with pytest.raises(close_off.Refused, match="untold"):
+        close_off.read_windows([_window(0, settles=20, untold=1)])
+
+
+def test_named_diff_and_harmless_fields_are_checked_on_every_line() -> None:
+    """diff_fields and harmless_names must match their counters on incomplete
+    and complete lines alike."""
+    # An incomplete line cannot name diff_fields when differing and missing counts are zero.
+    inc = _window(
+        0, complete=False, written=1, settles=1010, compared=0, equal=0,
+        diff_fields="authorization.payload.fastpath_envelope=1",
+    )
+    clean = _window(0, settles=1010)
+    with pytest.raises(close_off.Refused, match="diff_fields count exceeds"):
+        close_off.read_windows([inc, clean])
+
+    # A window cannot name an unrecognized harmless difference.
+    bad_harmless = _window(0, settles=1010, harmless=1010, harmless_names="unknown=1010")
+    with pytest.raises(close_off.Refused, match="harmless_names"):
+        close_off.read_windows([bad_harmless])
+    # Same check on an incomplete line, and on count mismatch or missing name.
+    with pytest.raises(close_off.Refused, match="harmless_names"):
+        close_off.read_windows([_window(0, complete=False, settles=20, compared=1, equal=0, harmless=1, harmless_names="unknown=1")])
+    with pytest.raises(close_off.Refused, match="harmless_names"):
+        close_off.read_windows([_window(0, settles=20, harmless=2, harmless_names="generation_created_at=1")])
+    with pytest.raises(close_off.Refused, match="harmless_names"):
+        close_off.read_windows([_window(0, settles=20, harmless=0, harmless_names="generation_created_at=0")])
+    # The one recognized harmless difference passes.
+    good_harmless = _window(0, settles=1010, harmless=1010, harmless_names="generation_created_at=1010")
+    assert _close([good_harmless], through=5, of=1000)["faults"] == []
+
+    # diff_fields vs differing/record_missing/row_missing and format checks.
+    for bad in (
+        _window(0, differing=1, diff_fields="none"),
+        _window(0, differing=2, diff_fields="record.charge=1"),
+        _window(0, differing=1, diff_fields="record.charge=2"),
+        _window(0, differing=2, diff_fields="record.v=1,record.charge=1"),
+        _window(0, differing=2, diff_fields="record.charge=1,record.charge=1"),
+        _window(0, differing=0, diff_fields="record.charge=0"),
+        _window(0, differing=1, diff_fields="record.charge=01"),
+        _window(0, differing=1, diff_fields="none=1"),
+        _window(0, differing=1, diff_fields="record.charge"),
+    ):
+        with pytest.raises(close_off.Refused, match="diff_fields"):
+            close_off.read_windows([bad])
+    # Multiple distinct fields summing to differing, and record_missing with winner.work, are valid.
+    multi = _window(0, settles=20, differing=2, diff_fields="record.charge=1,record.v=1")
+    assert close_off.read_windows([multi])
+    inc_missing = _window(0, complete=False, written=1, settles=20, compared=0, equal=0, record_missing=1, diff_fields="winner.work=1")
+    assert _close([inc_missing, _window(0)], through=5)["explain"] == [
+        {"window": "2026-12-19T10:30:00Z", "field": "record_missing", "most": 1}
+    ]
+
+
+def test_two_lines_of_one_window_and_one_time_are_one_or_refused() -> None:
+    at = "2026-12-19T10:50:03.5Z"
+    twice = [_window(0, entry=at), _window(0, entry=at), _window(10)]
+    assert _close(twice, through=15)["sums"]["settles"] == 40
+    # The same instant written with more digits is the same.
+    assert len(close_off.read_windows([_window(0, entry=at), _window(0, entry="2026-12-19T10:50:03.500000Z")])[DAY]) == 1
+    # Two that differ have no order: which is the last cannot be said.
+    for other in (_window(0, entry=at, differing=1), _window(0, entry=at, complete=False)):
+        with pytest.raises(close_off.Refused, match="one time that differ"):
+            close_off.read_windows([_window(0, entry=at), other])
+
+
+def test_a_window_counts_by_the_worst_that_any_of_its_lines_shows() -> None:
+    """A reading that stopped had said of every settle that it timed whether
+    its record was whole: eleven late whole ones. A later reading that calls
+    eleven late ones short takes those back from nobody."""
+    stopped = _window(0, complete=False, written=1, settles=1000, over_30s=11, p99_ms=31_000, max_ms=31_000)
+    short = dict(short=11, short_load=11, short_timed=11, short_over_30s=11)
+    whole = _window(0, settles=1021, compared=1010, equal=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, **short)
+    late = "late is 11 over the windows: a hundredth of 1000 allows 10"
+    assert _close([whole], through=5, of=1000)["faults"] == []
+    for lines in ([stopped, whole], [whole, stopped]):
+        said = _close(lines, through=5, of=1000)
+        assert said["faults"] == [late] and said["late"] == 11 and said["sums"]["compared"] == 1010
+    # A day's gate goes by the same.
+    rest = [_window(10 * n, settles=0) for n in range(1, 145)]
+    day = close_off.close_windows(
+        close_off.read_windows([stopped, whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))
+    assert day["late"] == 11 and day["faults"] == ["late is 11 over the windows: a hundredth of 1010 allows 10"]
+    assert close_off.close_windows(
+        close_off.read_windows([whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))["faults"] == []
+    # A reading times a page before it says of any of the page's settles what
+    # its record is: eleven that it had timed and not yet said that of can be
+    # the eleven short ones, and then it shows no late whole one for certain.
+    unsaid = _window(
+        0, complete=False, written=1, settles=1000, compared=989, equal=989, over_30s=11, p99_ms=31_000, max_ms=31_000)
+    assert close_off.established_late(close_off.read_windows([unsaid])[DAY][0][1]) == 0
+    assert _close([unsaid, whole], through=5, of=1000)["faults"] == []
+    # With ten of them unsaid, one is late and whole for certain.
+    one = _window(
+        0, complete=False, written=1, settles=1000, compared=990, equal=990, over_30s=11, p99_ms=31_000, max_ms=31_000)
+    assert _close([one, whole], through=5, of=1000)["late"] == 1
+
+
+def test_a_line_is_of_a_read_that_the_comparer_could_make() -> None:
+    """The comparer reads a window ten minutes after its end
+    (fastpath/internal/service/service.go, Compare), so a line with an earlier
+    time was not written by it."""
+    service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    assert "Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute," in service
+    assert close_off.COMPARE_DELAY_SECONDS == close_off.WINDOW_SECONDS == 600
+    # The window from 10:30 to 10:40 is first read at 10:50.
+    assert close_off.read_windows([_window(0, entry="2026-12-19T10:50:00Z")])
+    for early in ("2026-12-19T10:49:59.999999999Z", "2026-12-19T10:40:03.5Z", "2026-12-19T10:32:00Z"):
+        with pytest.raises(close_off.Refused, match="line 1: written before its window could be read"):
+            close_off.read_windows([_window(0, entry=early)])
+    # One window with a line of its own third minute does not close a size off.
+    clean = _window(0, settles=1010, entry="2026-12-19T10:32:00Z")
+    with pytest.raises(close_off.Refused, match="written before"):
+        _close([clean], through=3, of=1000)
+
+
+def test_readings_that_stopped_agree_on_what_they_timed() -> None:
+    """The packs of a window are read in one order, so what two readings timed
+    is the same as far as both went."""
+    # The one late settle of a window is as late in every reading that has it.
+    stopped = _window(0, complete=False, written=1, settles=1000, over_30s=1, p99_ms=10, max_ms=31_000)
+    with pytest.raises(close_off.Refused, match="incomplete line with every late settle disagrees on max_ms"):
+        close_off.read_windows([stopped, _window(0, settles=1010, over_30s=1, p99_ms=10, max_ms=41_000)])
+    assert close_off.read_windows([stopped, _window(0, settles=1010, over_30s=1, p99_ms=10, max_ms=31_000)])
+    # Two that stopped at as many settles timed the same ones.
+    none = _window(0, complete=False, written=1, settles=100, p99_ms=10, max_ms=10)
+    late = _window(0, complete=False, written=2, settles=100, over_30s=1, p99_ms=10, max_ms=31_000)
+    whole = _window(0, settles=1010, over_30s=1, p99_ms=10, max_ms=31_000)
+    assert close_off.read_windows([none, whole]) and close_off.read_windows([late, whole])
+    with pytest.raises(close_off.Refused, match="incomplete lines of 100 settles disagree on over_30s"):
+        close_off.read_windows([none, late, whole])
+    with pytest.raises(close_off.Refused, match="incomplete lines of 100 settles disagree on over_30s"):
+        close_off.read_windows([none, late])
+    # One that went further can have timed a late one that the other had not come to.
+    further = _window(0, complete=False, written=2, settles=200, over_30s=1, p99_ms=10, max_ms=31_000)
+    assert close_off.read_windows([none, further, whole])
+
+
+def test_contradictory_readings_of_one_window_are_refused() -> None:
+    """Two complete lines for one window cannot disagree on pack-derived or
+    short-record counts, and an incomplete line cannot exceed what a complete
+    line allows."""
+    # Reviewer Finding 1: an earlier failing reading and a later clean reading.
+    slow = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10)
+    fast = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=700)
+    assert _close([slow], through=5, of=1000)["faults"] == [
+        "late is 11 over the windows: a hundredth of 1000 allows 10"
+    ]
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.read_windows([slow, fast])
+    # Reversed timestamps are refused just the same.
+    fast_first = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=10)
+    slow_second = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=700)
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.read_windows([fast_first, slow_second])
+
+    # Direct close_windows calls also refuse contradictions without read_windows.
+    first_parsed = close_off.read_windows([slow])[DAY][0]
+    second_parsed = close_off.read_windows([fast])[DAY][0]
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.close_windows({DAY: [first_parsed, second_parsed]}, start=DAY, through=_at(5), of=1000)
+
+    # Disagreement on every other immutable field between two complete lines is refused.
+    for first_line, second_line in (
+        (_window(0, settles=10, written=10), _window(0, settles=13, written=700)),
+        (_window(0, reaps=1, written=10), _window(0, reaps=0, written=700)),
+        (_window(0, refunds=1, written=10), _window(0, refunds=0, written=700)),
+        (_window(0, releases=1, written=10), _window(0, releases=0, written=700)),
+        (_window(0, untimed=1, written=10), _window(0, untimed=0, written=700)),
+        (_window(0, settles=1010, over_30s=1, over_2m=1, p99_ms=10, max_ms=120_001, written=10),
+         _window(0, settles=1010, over_30s=1, over_2m=0, p99_ms=10, max_ms=120_000, written=700)),
+        (_window(0, settles=1010, p99_ms=10, max_ms=20, written=10),
+         _window(0, settles=1010, p99_ms=20, max_ms=20, written=700)),
+        (_window(0, settles=1010, p99_ms=10, max_ms=10, written=10),
+         _window(0, settles=1010, p99_ms=10, max_ms=20, written=700)),
+        # Reclassifying late full settles as load-generator shorts cannot erase a latency fault.
+        (_window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10),
+         _window(0, settles=1010, over_30s=11, short=11, short_load=11, short_timed=11, short_over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=700)),
+        (_window(0, settles=20, short=2, short_load=2, short_timed=2, written=10),
+         _window(0, settles=20, short=2, short_load=1, short_timed=2, written=700)),
+        (_window(0, settles=20, untimed=2, short=2, short_load=2, short_timed=0, written=10),
+         _window(0, settles=20, untimed=2, short=2, short_load=2, short_timed=1, written=700)),
+    ):
+        with pytest.raises(close_off.Refused, match="complete lines disagree"):
+            close_off.read_windows([first_line, second_line])
+
+    # Fields that depend on Python's rows or per-node alert rate limiting may differ between complete lines.
+    assert _close(
+        [_window(0, settles=20, harmless=3, written=10), _window(0, settles=20, harmless=0, written=700)],
+        through=5, of=10,
+    )["faults"] == []
+    row_settled = _close(
+        [_window(0, settles=20, row_missing=2, written=10), _window(0, settles=20, written=700)],
+        through=5, of=10,
+    )
+    assert row_settled["explain"] == [{"window": "2026-12-19T10:30:00Z", "field": "row_missing", "most": 2}]
+    rate_limited = _close(
+        [
+            _window(0, settles=20, over_30s=1, over_2m=1, untold=1, written=10),
+            _window(0, settles=20, over_30s=1, over_2m=1, untold=0, written=700),
+        ],
+        through=5, of=10,
+    )
+    assert "over_2m=1" in rate_limited["faults"]
+
+    # An incomplete line whose observed counts exceed what the complete line permits is refused.
+    for inc_line, full_line in (
+        (_window(0, complete=False, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=1), fast),
+        (_window(0, complete=False, settles=25, written=1), _window(0, settles=20, written=700)),
+        (_window(0, complete=False, settles=10, reaps=2, written=1), _window(0, settles=20, reaps=1, written=700)),
+        (_window(0, complete=False, settles=10, refunds=2, written=1), _window(0, settles=20, refunds=1, written=700)),
+        (_window(0, complete=False, settles=10, releases=2, written=1), _window(0, settles=20, releases=1, written=700)),
+        (_window(0, complete=False, settles=10, untimed=2, written=1), _window(0, settles=20, untimed=1, written=700)),
+        (_window(0, complete=False, settles=10, max_ms=50, p99_ms=50, written=1),
+         _window(0, settles=20, max_ms=40, p99_ms=40, written=700)),
+        (_window(0, complete=False, settles=10, short=3, short_load=3, short_timed=3, written=1),
+         _window(0, settles=20, short=2, short_load=2, short_timed=2, written=700)),
+        # More on-time settles in the incomplete reading than in the complete reading.
+        (_window(0, complete=False, settles=10, over_30s=0, written=1),
+         _window(0, settles=15, over_30s=6, p99_ms=30_000, max_ms=30_000, written=700)),
+        # More 30s-to-2m settles in the incomplete reading than in the complete reading.
+        (_window(0, complete=False, settles=10, over_30s=5, over_2m=0, p99_ms=30_000, max_ms=30_000, written=1),
+         _window(0, settles=20, over_30s=6, over_2m=2, p99_ms=120_001, max_ms=120_001, written=700)),
+        # More Python short settles, untimed short settles, or on-time short settles.
+        (_window(0, complete=False, settles=10, short=2, short_load=0, short_timed=2, written=1),
+         _window(0, settles=20, short=3, short_load=2, short_timed=3, written=700)),
+        (_window(0, complete=False, settles=10, untimed=2, short=2, short_load=2, short_timed=0, written=1),
+         _window(0, settles=20, untimed=2, short=3, short_load=3, short_timed=2, written=700)),
+        (_window(0, complete=False, settles=10, over_30s=0, short=2, short_load=2, short_timed=2, short_over_30s=0, written=1),
+         _window(0, settles=20, over_30s=3, short=3, short_load=3, short_timed=3, short_over_30s=2, written=700)),
+        # More non-short settles counted in the incomplete reading than the complete reading permits.
+        (_window(0, complete=False, settles=1010, compared=1010, equal=1010, over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=1),
+         _window(0, settles=1010, over_30s=11, short=11, short_load=11, short_timed=11, short_over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=700)),
+        # All timed settles seen in incomplete reading, yet p99_ms disagrees.
+        (_window(0, complete=False, settles=1010, compared=500, equal=500, p99_ms=20, max_ms=20, written=1),
+         _window(0, settles=1010, p99_ms=10, max_ms=20, written=700)),
+        # Incomplete p99_ms requires more high samples than the complete p99_ms allows.
+        (_window(0, complete=False, settles=500, p99_ms=20_000, max_ms=20_000, written=1),
+         _window(0, settles=550, p99_ms=10, max_ms=20_000, written=700)),
+        # Incomplete p99_ms requires more low samples than the complete p99_ms allows.
+        (_window(0, complete=False, settles=999, p99_ms=10, max_ms=10, written=1),
+         _window(0, settles=1000, over_30s=11, p99_ms=30_000, max_ms=30_000, written=700)),
+    ):
+        with pytest.raises(close_off.Refused, match="incomplete line"):
+            close_off.read_windows([inc_line, full_line])
+
+    # Valid incomplete readings that the real producer can write are accepted:
+    # 1. Fewer settles and late settles before the complete reading.
+    assert _close(
+        [
+            _window(0, complete=False, settles=500, over_30s=5, p99_ms=30_000, max_ms=30_000, written=1),
+            _window(0, settles=1010, over_30s=10, p99_ms=30_000, max_ms=30_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 2. A smaller prefix of slow settles can legitimately have a higher p99_ms than the full window.
+    assert _close(
+        [
+            _window(0, complete=False, settles=10, over_30s=10, p99_ms=40_000, max_ms=40_000, written=1),
+            _window(0, settles=1010, over_30s=10, p99_ms=10, max_ms=40_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 3. settlesOf times a page before compare/count classifies its short records.
+    assert _close(
+        [
+            _window(0, complete=False, settles=10, compared=0, equal=0, over_30s=10, p99_ms=30_000, max_ms=30_000, written=1),
+            _window(0, settles=1020, over_30s=10, short=10, short_load=10, short_timed=10, short_over_30s=10,
+                    p99_ms=10, max_ms=30_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 4. A later interrupted reread during lookback after a complete reading.
+    assert _close(
+        [
+            _window(0, settles=1010, p99_ms=10, max_ms=20, written=10),
+            _window(0, complete=False, settles=200, p99_ms=10, max_ms=20, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+
+
+def test_p99_bucket_endpoints_match_the_go_histogram_and_refuse_other_values() -> None:
+    """When p99_ms is less than max_ms it must be one of the Go histogram's
+    bucket upper endpoints, parsed directly from compare.go."""
+    source = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    buckets_match = re.search(r"buckets\s+\[([0-9]+)\]int64", source)
+    assert buckets_match
+    num_buckets = int(buckets_match.group(1))
+    p99_source = source[source.index("func (h *timingHist) p99Ms() int64"):]
+    switch_match = re.search(r"switch\s*\{(.*?)\n\t\t\}\n\t\treturn min\(upper, maxV\)", p99_source, re.DOTALL)
+    assert switch_match
+    arms = re.findall(r"(case [^:]+|default):\s*\n\s*([^\n]+)", switch_match.group(1))
+    assert arms and arms[-1] == ("default", "return maxV")
+    # Every case line in the switch must be parsed so a new tier in Go fails here.
+    assert len(arms) == len(re.findall(r"\b(?:case|default)\b", switch_match.group(1)))
+    rules: list[tuple[int, int, int, int]] = []
+    for cond, stmt in arms[:-1]:
+        if cond == "case i == 0":
+            zero = re.fullmatch(r"upper = ([0-9]+)", stmt)
+            assert zero
+            rules.append((0, int(zero.group(1)), 0, 0))
+        else:
+            bound = re.fullmatch(r"case i <= ([0-9]+)", cond)
+            expr = re.fullmatch(r"upper = (?:([0-9]+) \+ )?int64\(i(?:-([0-9]+))?\)\s*\*\s*([0-9]+)", stmt)
+            assert bound and expr, (cond, stmt)
+            rules.append((int(bound.group(1)), int(expr.group(1) or 0), int(expr.group(2) or 0), int(expr.group(3))))
+    go_uppers: list[int] = []
+    for i in range(num_buckets):
+        for limit, base, offset, step in rules:
+            if i <= limit:
+                go_uppers.append(base + (i - offset) * step)
+                break
+    assert tuple(go_uppers) == close_off.P99_BUCKET_UPPERS
+
+    # Reviewer Finding 6: p99_ms=1 with max_ms=10 is impossible for Go's histogram.
+    with pytest.raises(close_off.Refused, match="bucket endpoint"):
+        close_off.read_windows([_window(0, settles=1010, p99_ms=1, max_ms=10)])
+    # With max_ms=10, 0 and 10 are valid; with max_ms=5, p99_ms=5 equals max_ms and is valid.
+    assert _close([_window(0, settles=1010, p99_ms=0, max_ms=10)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, p99_ms=10, max_ms=10)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, p99_ms=5, max_ms=5)], through=5, of=1000)["faults"] == []
+
+    # Invalid non-endpoints across each step regime and above the top finite bucket.
+    for bad_p99, max_ms, over_30s, over_2m in (
+        (1, 10, 0, 0),
+        (15, 100, 0, 0),
+        (1_010, 1_100, 0, 0),
+        (10_500, 11_000, 0, 0),
+        (185_000, 190_000, 20, 20),
+        (3_610_000, 3_700_000, 20, 20),
+    ):
+        with pytest.raises(close_off.Refused, match="bucket endpoint"):
+            close_off.read_windows([
+                _window(0, settles=1010, over_30s=over_30s, over_2m=over_2m, p99_ms=bad_p99, max_ms=max_ms)
+            ])
+
+    # Valid bucket endpoints across every tier, plus bucket 703 returning max_ms.
+    for ok_p99, max_ms, over_30s, over_2m in (
+        (0, 10, 0, 0),
+        (10, 20, 0, 0),
+        (1_000, 1_100, 0, 0),
+        (1_100, 1_200, 0, 0),
+        (10_000, 11_000, 0, 0),
+        (11_000, 12_000, 0, 0),
+        (180_000, 190_000, 20, 20),
+        (3_600_000, 3_700_000, 20, 20),
+        (3_700_000, 3_700_000, 20, 20),
+    ):
+        assert close_off.read_windows([
+            _window(0, settles=1010, over_30s=over_30s, over_2m=over_2m, p99_ms=ok_p99, max_ms=max_ms)
+        ])
+
+
+def test_the_ends_of_a_close_off_are_checked() -> None:
+    windows = close_off.read_windows([_window(0)])
+    ends: dict[str, Any] = {"start": DAY, "through": _at(5)}
+    assert close_off.close_windows(windows, **ends, of=10)["faults"] == []
+    # A day or a size, and not both: one with neither has nothing to pass by.
+    with pytest.raises(close_off.Refused, match="one of --day-end"):
+        close_off.close_windows(windows, **ends)
+    with pytest.raises(close_off.Refused, match="one of --day-end"):
+        close_off.close_windows(windows, **ends, of=10, day_end=_at(1440))
+    with pytest.raises(close_off.Refused, match="before --from"):
+        close_off.close_windows(windows, start=_at(10), through=_at(0), of=10)
+    # A size's start is a window's: one that began within a window would be
+    # given the whole of it.
+    with pytest.raises(close_off.Refused, match="start of a window"):
+        close_off.close_windows(windows, start=_at(2), through=_at(5), of=10)
+    for bad in ("2026-12-19 10:30:00Z", "2026-12-19T10:30:00+00:00", "2026-13-19T10:30:00Z", "2026-12-19T10:30Z"):
+        with pytest.raises(close_off.Refused):
+            close_off.instant(bad)
+
+
+# --- the routers' totals of the settles that were held back ---
+
+S, E = _at(0), _at(720)
+HEAD = "INFO trusted_router.services.shape_counts metric=settle_held_back "
+
+
+def _hour(hours: int) -> str:
+    """The name of the hour that begins `hours` after 10:00 of the day."""
+    return f"step=8 admitted={dt.datetime(2026, 12, 19, 10, tzinfo=dt.UTC) + dt.timedelta(hours=hours):%Y-%m-%dT%H}"
+
+
+def _totals(process: str, minutes: float, counts: dict[int, int] | None = None, *, last: bool = False) -> str:
+    """A process's line `minutes` into the size, with its counts by the hour after 10:00."""
+    at_ms = int((DAY + dt.timedelta(minutes=minutes)).timestamp() * 1000)
+    totals = {_hour(hours): count for hours, count in (counts or {}).items()}
+    return f"{HEAD}process={process} last={int(last)} at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}"
+
+
+A, B, C = "a" * 16, "b" * 16, "c" * 16
+
+
+def _held(lines: list[str], **options: Any) -> dict[str, Any]:
+    return close_off.close_held_back(close_off.read_held_back(lines), start=S, end=E, **options)
+
+
+def test_the_reader_takes_the_routers_line_as_the_router_writes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    written: list[str] = []
+    monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    held = shape_counts.HELD_BACK
+    assert held.metric == "settle_held_back"
+    held.on = True
+    held.flush()
+    held.add(_hour(1))
+    held.add(_hour(1))
+    shape_counts.last_lines()  # the flusher is stopped in a test, so this writes nothing
+    held.flush()
+    assert len(written) == 2 and all(line.endswith("\n") for line in written)
+    (process, lines), = close_off.read_held_back(written).items()
+    assert process == shape_counts.PROCESS
+    # Two lines of one millisecond are in the order that their totals grew in.
+    assert lines == [(1_788_307_200_123, {}), (1_788_307_200_123, {_hour(1): 2})]
+
+
+def test_a_sizes_count_is_each_processs_last_line_before_its_end_and_the_hours_after_its_start() -> None:
+    """A settle is counted by the hour in which its request was admitted. One
+    that was admitted before the size began may have been compared in a window
+    before it, however late it was written, so its hour is left out; and a
+    router's clock may be minutes off, so the hours begin ten minutes or more
+    after the size does."""
+    assert (S, E) == (dt.datetime(2026, 12, 19, 10, 30, tzinfo=dt.UTC), dt.datetime(2026, 12, 19, 22, 30, tzinfo=dt.UTC))
+    lines = [
+        # Hour 0 is 10:00, in which the size began: left out. 11:00 to 22:00 count.
+        _totals(A, 5, {0: 40}), _totals(A, 300, {0: 41, 1: 3, 4: 2}), _totals(A, 719, {0: 41, 1: 3, 4: 2, 12: 2}),
+        # A line at the end or after it may have what was written after the end.
+        _totals(A, 720, {0: 41, 1: 3, 4: 2, 12: 9}), _totals(A, 800, {0: 41, 1: 3, 4: 2, 12: 9, 13: 5}),
+        # Started within the size; its one line is enough, since its totals are from its start.
+        _totals(B, 102.5, {2: 4}, last=True),
+        # An hour that begins at the end or after it: no request was admitted in it before the end.
+        _totals(C, 700, {5: 1, 13: 30}),
+        _totals("d" * 16, 10), _totals("d" * 16, 11),
+    ]
+    closed = _held(lines)
+    assert closed["hours_from"] == "2026-12-19T11:00:00Z"
+    assert closed["held_back_at_least"] == (3 + 2 + 2) + 4 + 1
+    assert (closed["processes"], closed["counted_processes"]) == (4, 4)
+    assert closed["compared_at_least"] == 12 and closed["faults"] == []
+    # A line read twice is one, and their order in the read is nothing.
+    assert _held([*reversed(lines), *lines])["held_back_at_least"] == 12
+    # Of these lines, one that the read lost only lowers the sum.
+    for lost in range(len(lines)):
+        assert _held(lines[:lost] + lines[lost + 1:])["held_back_at_least"] <= 12, lost
+    # That is not so of every read: the line that was lost can be the one that shows a total to have
+    # fallen, and the read that would have been refused passes. So the runbook runs the reader only
+    # after a read that is whole (test_lines_are_read_whole_or_their_reader_does_not_run).
+    fell = [_totals(A, 300, {1: 11}), _totals(A, 301, {1: 10})]
+    with pytest.raises(close_off.Refused, match="fall"):
+        _held(fell)
+    assert _held(fell[1:])["held_back_at_least"] == 10
+    assert _held([line for line in lines if line != _totals(A, 300, {0: 41, 1: 3, 4: 2})])["held_back_at_least"] == 12
+
+
+@pytest.mark.parametrize(("start", "first"), [
+    (0, "2026-12-19T11:00:00Z"),     # 10:30: the hour of 11:00 began half an hour after it
+    (20, "2026-12-19T11:00:00Z"),    # 10:50: ten minutes after it, exactly
+    (30, "2026-12-19T12:00:00Z"),    # 11:00: the hour that began with the size is not one after it
+    (-30, "2026-12-19T11:00:00Z"),   # 10:00
+    (-40, "2026-12-19T10:00:00Z"),   # 09:50
+])
+def test_the_hours_that_count_begin_ten_minutes_or_more_after_the_size(start: int, first: str) -> None:
+    closed = close_off.close_held_back({}, start=_at(start), end=_at(start + 720))
+    assert closed["hours_from"] == first
+    with pytest.raises(close_off.Refused, match="start of a window"):
+        close_off.close_held_back({}, start=_at(start + 1), end=_at(start + 720))
+
+
+def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
+    lines = [_totals(A, 700, {1: 11})]
+    assert _held(lines)["faults"] == []
+    # A record too large to send whole is not compared: each such, whosever it was, is taken off.
+    closed = _held(lines, short=2)
+    assert closed["compared_at_least"] == 9
+    assert closed["faults"] == ["9 held back and compared at least, of 10 needed"]
+    assert _held(lines, short=2, need=9)["faults"] == []
+    assert _held([])["faults"] == ["0 held back and compared at least, of 10 needed"]
+    # Ten of the hour in which the size began are none.
+    assert _held([_totals(A, 700, {0: 10})])["faults"] == ["0 held back and compared at least, of 10 needed"]
+
+
+ONE = '{"' + _hour(1) + '":3}'
+
+
+@pytest.mark.parametrize("line", [
+    _totals(A, 5, {1: 3})[:-1],                                         # cut short
+    _totals(A, 5, {1: 3}) + " ",                                        # something after its end
+    _totals(A, 5, {1: 3}) + _totals(A, 6, {1: 3}),                      # two written into one
+    "x" + _totals(A, 5, {1: 3}),
+    _totals("A" * 16, 5, {1: 3}),                                       # not a process's name
+    _totals("a" * 15, 5, {1: 3}),
+    _totals(A, 5, {1: 3}).replace("last=0", "last=2"),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE.replace(":3", ":0")),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE.replace(":3", ":-3")),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE.replace(":3", ":3.0")),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE.replace(":3", ":true")),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE.replace(":3", ':"3"')),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE[:-1]),
+    _totals(A, 5, {1: 3}).replace("at_ms=", "at_ms=-"),
+    _totals(A, 5, {1: 3}).replace(ONE, '{"step=8":3}'),                 # no hour
+    _totals(A, 5, {1: 3}).replace(ONE, '{"step=11 admitted=2026-12-19T11":3}'),
+    _totals(A, 5, {1: 3}).replace(ONE, '{"step=8 admitted=2026-12-19T24":3}'),
+    _totals(A, 5, {1: 3}).replace(ONE, '{"step=8 admitted=2026-12-19T11:00":3}'),
+    _totals(A, 5, {1: 3}).replace(ONE, ONE[:-1] + "," + ONE[1:]),       # an hour named twice
+    _totals(A, 5, {hour: 1 for hour in range(close_off.HELD_BACK_KEEP + 1)}),  # more than keep
+], ids=["cut", "tail", "joined", "head", "upper", "short name", "last", "zero", "negative", "float", "bool", "text", "brace",
+        "time", "no hour", "another step", "hour 24", "minutes", "twice", "too many hours"])
+def test_a_totals_line_that_is_not_whole_refuses_the_read(line: str) -> None:
+    assert close_off.read_held_back([_totals(B, 5, {1: 1}), _totals(A, 5, {1: 3})])
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([_totals(B, 5, {1: 1}), line])
+
+
+def test_totals_that_fall_refuse_the_read_and_an_hour_long_ago_may_go() -> None:
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, {1: 3}), _totals(A, 6, {1: 2})])
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, {1: 3}), _totals(A, 6)])
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, {1: 3, 2: 1}), _totals(A, 5, {1: 2, 2: 2})])
+    # An hour cannot be dropped before the full retention limit of 48 later hours is reached.
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, {1: 3, 2: 1, 3: 1}), _totals(A, 6, {2: 1, 3: 2, 4: 1})])
+    # Losing an hour and restoring it with a smaller count is refused.
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([
+            _totals(A, 150, {3: 99}),
+            _totals(A, 210, {4: 1}),
+            _totals(A, 260, {3: 1, 4: 9}),
+        ])
+    # At the full retention limit of 48 hours, the oldest hour may be evicted, and no later one.
+    full_before = {hour: 1 for hour in range(-45, 3)}
+    full_before[-45] = 5
+    full_after = {hour: 1 for hour in range(-44, 4)}
+    full_after[2] = 2
+    assert len(full_before) == len(full_after) == close_off.HELD_BACK_KEEP
+    assert _held([_totals(A, 5, full_before), _totals(A, 6, full_after)])["held_back_at_least"] == 4
+    # Dropping a non-oldest hour at 48 still refuses.
+    dropped_middle = {**{hour: 1 for hour in range(-45, 4)}}
+    del dropped_middle[-44]
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, full_before), _totals(A, 6, dropped_middle)])
+    # Once evicted at 48, an older hour cannot reappear later.
+    reappeared = {hour: 1 for hour in range(-43, 4)}
+    reappeared[-45] = 1
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([
+            _totals(A, 5, full_before),
+            _totals(A, 6, full_after),
+            _totals(A, 7, reappeared),
+        ])
+    with pytest.raises(close_off.Refused):
+        close_off.close_held_back({}, start=E, end=S)
+
+
+def test_equal_millisecond_evictions_are_ordered_by_valid_transition() -> None:
+    """A delayed admission can evict the oldest hour while lowering the sum and
+    keeping the newest hour unchanged, all within one millisecond."""
+    snap1 = {0: 100, **{hour: 1 for hour in range(1, 47)}, 48: 1}
+    snap2 = {hour: 1 for hour in range(1, 49)}
+    snap3 = {**snap2, 48: 2}
+    line1 = _totals(A, 5, snap1)
+    line2 = _totals(A, 5, snap2)
+    line3 = _totals(A, 5, snap3)
+    # Valid in every input order.
+    for order in ([line1, line2], [line2, line1], [line3, line1, line2]):
+        parsed = close_off.read_held_back(order)[A]
+        assert [totals for _, totals in parsed] == [
+            {_hour(h): c for h, c in snap.items()}
+            for snap in ([snap1, snap2] if len(order) == 2 else [snap1, snap2, snap3])
+        ]
+    # Two lines at one millisecond with no valid transition in either order are refused.
+    bad_snap2 = {**snap2, 48: 1}
+    bad_snap1 = {**snap1, 48: 2}
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, bad_snap1), _totals(A, 5, bad_snap2)])
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 5, {1: 1, 2: 1}), _totals(A, 5, {1: 1, 3: 1})])
+
+
+def test_process_history_after_last_line_is_refused() -> None:
+    """last=1 is set only once after a process drains and never resets or counts again."""
+    # Reviewer Finding 8: 9 settles with last=1, followed a minute later by 10 with last=0.
+    with pytest.raises(close_off.Refused, match="last=0 after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 10}, last=False)])
+    # Flipping last back to 0 even with unchanged totals is refused.
+    with pytest.raises(close_off.Refused, match="last=0 after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 9}, last=False)])
+    # Growing totals after last=1 is refused, even if last stays 1.
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 10}, last=True)])
+    # Evicting an hour after last=1 is refused too.
+    full_before = {hour: 1 for hour in range(-45, 3)}
+    full_after = {hour: 1 for hour in range(-44, 4)}
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, full_before, last=True), _totals(A, 11, full_after, last=True)])
+    # Same-millisecond contradictions with last=1.
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 10, {1: 10}, last=False)])
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 10, {1: 10}, last=True)])
+
+    # Valid histories: last=0 to last=1 in the same millisecond (either order), repeated identical last=1,
+    # and independent processes.
+    for order in (
+        [_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 10}, last=True)],
+        [_totals(A, 10, {1: 10}, last=True), _totals(A, 10, {1: 9}, last=False)],
+    ):
+        assert _held(order)["held_back_at_least"] == 10
+    assert _held([_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 9}, last=True)])["held_back_at_least"] == 9
+    assert _held([_totals(A, 10, {1: 10}, last=True), _totals(A, 11, {1: 10}, last=True)])["held_back_at_least"] == 10
+    assert _held([_totals(A, 10, {1: 9}, last=True), _totals(B, 11, {1: 1}, last=False)])["held_back_at_least"] == 10
+
+
+def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The totals are by the hour, so a process that lives long would write a
+    line that grows. It keeps its last two days of hours, which is more than a
+    size lasts, and the line stays under the limit of one write."""
+    written: list[str] = []
+    monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
+    # The line's time is one that the test gives, as the reader's test above gives it.
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    source = (ROOT / "src" / "trusted_router" / "services" / "shape_counts.py").read_text(encoding="utf-8")
+    call = re.search(r'RunningTotals\("settle_held_back",\s*keep=(\w+)\)', source)
+    assert call
+    kept = int(call.group(1)) if call.group(1).isdigit() else getattr(shape_counts, call.group(1))
+    held = shape_counts.HELD_BACK
+    assert close_off.HELD_BACK_KEEP == kept == held.keep == shape_counts.HELD_BACK_HOURS == 48
+    for hours in range(100):
+        for _ in range(3):
+            held.add(_hour(hours))
+    # One of long ago, written late, is not kept in place of a later one.
+    held.add(_hour(-500))
+    assert sorted(held.totals()) == [_hour(hours) for hours in range(52, 100)]
+    assert set(held.totals().values()) == {3}
+    for name in held.totals():
+        held._totals[name] = 999_999_999
+    held.flush()
+    assert len(written[-1].encode()) < shape_counts.LINE_BYTES
+    assert close_off.read_held_back(written)
+
+
+# --- the close-off's read of the store, and the auditor's backlog ---
+
+# The five columns of the statement, written out here: were they taken from the reader, a name changed
+# there by mistake would change here with it, and the reader would refuse the command's real answer.
+FIELDS = [{"name": name, "type": {"code": code}} for name, code in (
+    ("what", "STRING"), ("workspace_id", "STRING"), ("lease_id", "STRING"), ("authorization_id", "STRING"),
+    ("commit_version", "INT64"))]
+
+
+EMPTY: dict[str, Any] = {"transaction": {}, "undeclaredParameters": {}}
+
+
+def _read(*rows: list[Any], **changes: Any) -> str:
+    """The read's answer as gcloud prints it with --format=json. With no row it has no `rows`."""
+    answer: dict[str, Any] = {"metadata": {"rowType": {"fields": FIELDS}, **EMPTY}}
+    if rows:
+        answer["rows"] = list(rows)
+    return json.dumps({**answer, **changes}, indent=2)
+
+
+def _waits(lease: str, version: int) -> list[Any]:
+    return ["waiting", "workspace-1", lease, None, str(version)]
+
+
+def _undecided(lease: str) -> list[Any]:
+    return ["undecided", "workspace-1", lease, "gwa-1", None]
+
+
+def _waiting(first: str, last: str) -> dict[str, Any]:
+    return close_off.close_waiting(close_off.read_store(first, "the first read"), close_off.read_store(last, "the last read"))
+
+
+def test_the_packs_of_the_first_read_have_all_been_done_by_the_last() -> None:
+    first = _read(_waits("lease-1", 7), _waits("lease-1", 8), _waits("lease-2", 7))
+    closed = _waiting(first, _read(_waits("lease-3", 1)))
+    assert closed == {
+        "first_undecided": 0, "first_waiting": 3, "last_undecided": 0, "last_waiting": 1, "still_waiting": 0, "faults": []}
+    assert _waiting(_read(), _read())["faults"] == []
+    # One of the first that waits yet: by its workspace, its lease and its version, all three.
+    still = _waiting(first, _read(_waits("lease-1", 8), _waits("lease-2", 8)))
+    assert still["still_waiting"] == 1
+    assert still["faults"] == ["1 packs that waited in the first read wait in the last"]
+    # A first read with undecided rows cannot serve as the baseline, because an
+    # undecided row can become a new waiting pack in the last read.
+    escaped = _waiting(_read(_undecided("lease-1")), _read(_waits("lease-1", 8)))
+    assert escaped["first_undecided"] == 1 and escaped["last_waiting"] == 1
+    assert escaped["faults"] == [
+        "1 rows of a drain log from before the end are undecided in the first read: "
+        "begin from the first read with none undecided"
+    ]
+    assert _waiting(_read(_undecided("lease-1")), _read())["faults"] == [
+        "1 rows of a drain log from before the end are undecided in the first read: "
+        "begin from the first read with none undecided"
+    ]
+    # One file given twice fails when it has undecided rows.
+    same_undecided = _read(_undecided("lease-1"))
+    assert len(_waiting(same_undecided, same_undecided)["faults"]) == 2
+    assert _waiting(_read(), _read(_undecided("lease-1"), _undecided("lease-2")))["faults"] == [
+        "2 rows of a drain log from before the end are in no pack"]
+    # Pack versions are stored and compared as integers, including canonical INT64 bounds.
+    assert close_off.read_store(_read(_waits("lease-1", 0), _waits("lease-2", (1 << 63) - 1)), "the read") == (
+        0, {("workspace-1", "lease-1", 0), ("workspace-1", "lease-2", (1 << 63) - 1)}
+    )
+    # A plan-only response or non-canonical version cannot close out a waiting pack.
+    with pytest.raises(close_off.Refused, match="stats"):
+        _waiting(_read(_waits("lease-1", 8)), _read(stats={"queryPlan": {"planNodes": []}}))
+    with pytest.raises(close_off.Refused, match="canonical INT64"):
+        _waiting(_read(_waits("lease-1", 8)), _read(["waiting", "workspace-1", "lease-1", None, "08"]))
+    # And it prints no id.
+    assert "lease" not in json.dumps(still) and "workspace-1" not in json.dumps(still)
+
+
+@pytest.mark.parametrize("answer", [
+    "",                                                                   # the read did not end
+    _read(_waits("lease-1", 7))[:-20],
+    "[]",
+    json.dumps({"rows": [_waits("lease-1", 7)]}),                         # another statement's, or none
+    _read(metadata=None),
+    _read(metadata={"rowType": None, **EMPTY}),
+    _read(metadata={"rowType": {"fields": FIELDS[:4]}, **EMPTY}),
+    _read(metadata={"rowType": {"fields": [*FIELDS[1:], FIELDS[0]]}, **EMPTY}),
+    _read(metadata={"rowType": {"fields": FIELDS}, **EMPTY, "partial": True}),    # a member more, at each depth
+    _read(metadata={"rowType": {"fields": FIELDS, "partial": True}, **EMPTY}),
+    _read(metadata={"rowType": {"fields": [{**FIELDS[0], "partial": True}, *FIELDS[1:]]}, **EMPTY}),
+    _read(metadata={"rowType": {"fields": FIELDS}, **EMPTY, "transaction": {"id": "t"}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, **EMPTY, "undeclaredParameters": {"fields": []}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, **EMPTY, "transaction": None}),
+    _read(metadata={"rowType": {"fields": FIELDS}}),                              # or one of the two fewer
+    _read(metadata={"rowType": {"fields": FIELDS}, "transaction": {}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, "undeclaredParameters": {}}),
+    _read(stats={"queryPlan": {"planNodes": []}}),                        # plan-only response
+    _read(_waits("lease-1", 7), stats={"queryStats": {}}),
+    _read(stats={}),
+    _read(queryPlan={}),
+    _read(values=[]),                                                     # partial result indicators
+    _read(chunkedValue=True),
+    _read(resumeToken="tok"),
+    _read(last=False),
+    _read(nextPageToken="page"),
+    _read(error={"code": 4}),
+    _read(rows={}),
+    _read(["waiting", "workspace-1", "lease-1", None]),
+    _read(["done", "workspace-1", "lease-1", None, "7"]),
+    _read(["waiting", "", "lease-1", None, "7"]),
+    _read(["waiting", "workspace-1", None, None, "7"]),
+    _read(["waiting", "workspace-1", "lease-1", None, None]),
+    _read(["waiting", "workspace-1", "lease-1", "gwa-1", "7"]),
+    _read(["waiting", "workspace-1", "lease-1", None, 7]),
+    _read(["waiting", "workspace-1", "lease-1", None, "08"]),             # non-canonical INT64
+    _read(["waiting", "workspace-1", "lease-1", None, "00"]),
+    _read(["waiting", "workspace-1", "lease-1", None, "+8"]),
+    _read(["waiting", "workspace-1", "lease-1", None, "-1"]),
+    _read(["waiting", "workspace-1", "lease-1", None, str(1 << 63)]),
+    _read(["undecided", "workspace-1", "lease-1", None, None]),
+    _read(["undecided", "workspace-1", "lease-1", "gwa-1", "7"]),
+    _read(_waits("lease-1", 7), _waits("lease-1", 7)),
+    _read(_waits("lease-1", 7))[:-1] + ', "rows": []}',                   # a member named twice
+    _read(partial=True),                                                  # a member that the read's answer has not
+    _read(errors=[{"code": 4}]),
+    _read(Rows=[_undecided("lease-1")]),
+    _read(_waits("lease-1", 7), warnings=[]),
+], ids=["empty", "cut", "a list", "no columns", "null metadata", "null rowType", "four columns", "another order",
+        "metadata member", "rowType member", "field member", "a transaction", "a parameter", "null transaction",
+        "neither empty object", "no parameters object", "no transaction object", "queryPlan stats", "queryStats", "empty stats", "top queryPlan", "values", "chunkedValue", "resumeToken",
+        "last", "nextPageToken", "error", "rows", "short row", "another kind", "no workspace", "no lease",
+        "no version", "waiting with auth", "a number", "leading zero", "double zero", "plus sign", "negative",
+        "int64 overflow", "no authorization", "undecided with version", "twice", "two rows members",
+        "partial", "errors", "rows by another name", "another member"])
+def test_an_answer_of_the_store_that_is_not_whole_refuses_the_read(answer: str) -> None:
+    with pytest.raises(close_off.Refused):
+        close_off.read_store(answer, "the read")
+
+
+def test_the_reads_answer_has_its_metadata_and_its_rows_and_nothing_else() -> None:
+    """gcloud prints the read's answer with its metadata, and its rows if it
+    has any. An answer with nothing waiting has no rows at all, so one that
+    says under another name that it is a part, or failed, or has its rows
+    elsewhere, would read as nothing waiting."""
+    assert close_off.read_store(_read(), "the read") == (0, set())
+    assert close_off.read_store(_read(_waits("lease-1", 7)), "the read") == (0, {("workspace-1", "lease-1", 7)})
+    for name, value in (("partial", True), ("errors", [{"code": 4}]), ("Rows", [_undecided("lease-1")]),
+                        ("warnings", []), ("truncated", False), ("", None)):
+        with pytest.raises(close_off.Refused, match="which the read's answer has not"):
+            close_off.read_store(_read(**{name: value}), "the read")
+
+
+def test_waiting_refuses_wrong_column_types() -> None:
+    """The waiting reader validates Spanner column type codes as well as names."""
+    # Reviewer Finding 11: last read declares commit_version as BYTES with zero rows.
+    first = _read(_waits("lease-1", 7))
+    bad_fields = [
+        {"name": name, "type": {"code": "BYTES" if name == "commit_version" else "STRING"}}
+        for name in close_off.READ_FIELDS
+    ]
+    bad_last = _read(metadata={"rowType": {"fields": bad_fields}, "transaction": {}, "undeclaredParameters": {}})
+    with pytest.raises(close_off.Refused, match="columns and types"):
+        _waiting(first, bad_last)
+
+    # The names are this file's own, and the rest of the metadata is as it must be: with the right
+    # columns the read is taken, so each of these is refused for its columns and for nothing else.
+    names = [field["name"] for field in FIELDS]
+    close_off.read_store(_read(metadata={"rowType": {"fields": FIELDS}, **EMPTY}), "the read")
+    for bad_col_fields in (
+        [{"name": name, "type": {"code": "STRING"}} for name in names],
+        [{"name": name, "type": {"code": "INT64" if name == "what" else ("INT64" if name == "commit_version" else "STRING")}}
+         for name in names],
+        [{"name": name, "type": {"code": "BYTES" if name == "workspace_id" else ("INT64" if name == "commit_version" else "STRING")}}
+         for name in names],
+        [{"name": name} for name in names],
+        [{"name": name, "type": None} for name in names],
+        [{"name": name, "type": "INT64" if name == "commit_version" else "STRING"} for name in names],
+        [{"name": name, "type": {"code": "INT64", "arrayElementType": {"code": "INT64"}} if name == "commit_version" else {"code": "STRING"}}
+         for name in names],
+    ):
+        bad = _read(metadata={"rowType": {"fields": bad_col_fields}, **EMPTY})
+        with pytest.raises(close_off.Refused, match="columns and types"):
+            close_off.read_store(bad, "the read")
+
+
+def _ages(
+    *samples: tuple[int, int | str], project: str = close_off.AGE_PROJECT, end: dt.datetime = E, **changes: Any,
+) -> dict[str, Any]:
+    """Cloud Monitoring's answer for the auditor's oldest unacked message's age: one
+    sample of (minutes after the end, seconds) each."""
+    series = {
+        "metric": {"type": "pubsub.googleapis.com/subscription/oldest_unacked_message_age"},
+        "resource": {"type": "pubsub_subscription", "labels": {"project_id": project, "subscription_id": "auditor"}},
+        "metricKind": "GAUGE",
+        "valueType": "INT64",
+        "points": [
+            {"interval": {"startTime": _z(end + dt.timedelta(minutes=after)), "endTime": _z(end + dt.timedelta(minutes=after))},
+             "value": {"int64Value": str(age)}}
+            for after, age in samples
+        ],
+    }
+    return {"timeSeries": [{**series, **changes}], "unit": "s"}
+
+
+def test_the_auditor_has_taken_what_there_was_at_the_end() -> None:
+    """At some time T after E, the oldest message that waits is younger than
+    the time from E to T: everything from before E has been taken."""
+    closed = close_off.close_age(_ages((3, 200), (2, 119), (1, 60), (0, 0), (-1, 0)), end=E)
+    assert closed == {
+        "end": "2026-12-19T22:30:00Z", "samples": 5, "at": "2026-12-19T22:32:00Z", "age_seconds": 119,
+        "since_end_seconds": 120, "faults": []}
+    # One as old as the time since the end may be of the end's own instant.
+    late = close_off.close_age(_ages((2, 120), (1, 61), (0, 0), (-5, 0)), end=E)
+    assert late["faults"] == ["no sample after the end is less than the time since it"] and "at" not in late
+
+
+def test_an_age_is_read_only_of_an_answer_that_says_seconds() -> None:
+    """Cloud Monitoring says what the values of an answer are. A sample of 2 a
+    minute after the end passes as two seconds. Of an answer in minutes it is
+    two minutes, which is more than the minute since the end and shows
+    nothing; and an answer that says no unit says nothing of its values."""
+    answer = _ages((1, 2))
+    assert answer["unit"] == close_off.AGE_UNIT == "s"
+    read = close_off.close_age(answer, end=E)
+    assert read["faults"] == [] and read["age_seconds"] == 2
+    for unit in ("min", "ms", "{not_a_unit}", "S", "", " s", "1", None, 1, ["s"]):
+        with pytest.raises(close_off.Refused, match="does not say that its ages are seconds"):
+            close_off.close_age({**answer, "unit": unit}, end=E)
+    without = {name: value for name, value in answer.items() if name != "unit"}
+    with pytest.raises(close_off.Refused, match="does not say that its ages are seconds"):
+        close_off.close_age(without, end=E)
+
+
+def test_an_age_is_read_only_of_points_as_the_query_gives_them() -> None:
+    """A point of the runbook's query is an interval and a value, and its
+    interval a start and an end. One with a member more is of an answer to
+    another question (a partial one, say), and is read as no age whatever it
+    says: a sample of two seconds a minute after the end would pass
+    otherwise."""
+    assert close_off.close_age(_ages((1, 2)), end=E)["faults"] == []
+    refusal = "a point that is not as the runbook's query gives it"
+    for where in ("point", "interval"):
+        answer = _ages((1, 2))
+        point = answer["timeSeries"][0]["points"][0]
+        (point if where == "point" else point["interval"])["partial"] = True
+        with pytest.raises(close_off.Refused, match=refusal):
+            close_off.close_age(answer, end=E)
+    # A gauge's point of this metric has its start written, equal to its end.
+    answer = _ages((1, 2))
+    del answer["timeSeries"][0]["points"][0]["interval"]["startTime"]
+    with pytest.raises(close_off.Refused, match=refusal):
+        close_off.close_age(answer, end=E)
+
+
+def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
+    """Another project's auditor series is refused, and a fractional sample
+    time is compared whole without discarding sub-seconds."""
+    end = dt.datetime(2026, 12, 19, 12, 0, tzinfo=dt.UTC)
+    stage_answer = _ages(
+        project="stage",
+        points=[{"interval": {"startTime": "2026-12-19T12:01:00Z", "endTime": "2026-12-19T12:01:00Z"},
+                 "value": {"int64Value": "0"}}],
+    )
+    with pytest.raises(close_off.Refused, match=close_off.AGE_PROJECT):
+        close_off.close_age(stage_answer, end=end)
+    assert close_off.close_age(stage_answer, end=end, project="stage")["faults"] == []
+    # The members that say an answer is not whole may be there and empty: the answer is whole, and read as before.
+    whole = {**stage_answer, **{name: empty for name, empty in zip(close_off.NOT_WHOLE, ("", [], []), strict=True)}}
+    assert close_off.close_age(whole, end=end, project="stage") == close_off.close_age(stage_answer, end=end, project="stage")
+    assert close_off.NOT_WHOLE_EMPTY == ("", [], [])
+    # Empty, and of its kind: anything else in its place is refused, a nothing of another kind too.
+    for name, wrongs in zip(close_off.NOT_WHOLE, ((0, None, False, [], {}, "t"), (0, None, False, "", {}, [{}]),
+                                                   (0, None, False, "", {}, ["r"])), strict=True):
+        for wrong in wrongs:
+            with pytest.raises(close_off.Refused, match=f"not whole: it has {name}"):
+                close_off.close_age({**stage_answer, name: wrong}, end=end, project="stage")
+    with pytest.raises(close_off.Refused, match="empty"):
+        close_off.close_age(stage_answer, end=end, project="")
+
+    # E at 12:00:00 and sample at 12:01:00.500 with age 60 satisfies 60 < 60.5.
+    half_second = _ages(
+        points=[{"interval": {"startTime": "2026-12-19T12:01:00.500Z", "endTime": "2026-12-19T12:01:00.500Z"},
+                 "value": {"int64Value": "60"}}],
+    )
+    assert close_off.close_age(half_second, end=end) == {
+        "end": "2026-12-19T12:00:00Z",
+        "samples": 1,
+        "at": "2026-12-19T12:01:00.5Z",
+        "age_seconds": 60,
+        "since_end_seconds": 60.5,
+        "faults": [],
+    }
+    # Exact nanosecond precision and ordering within one second.
+    nano = _ages(
+        points=[
+            {"interval": {"startTime": "2026-12-19T12:01:00.500Z", "endTime": "2026-12-19T12:01:00.500Z"},
+             "value": {"int64Value": "60"}},
+            {"interval": {"startTime": "2026-12-19T12:01:00.000000001Z", "endTime": "2026-12-19T12:01:00.000000001Z"},
+             "value": {"int64Value": "60"}},
+        ],
+    )
+    assert close_off.close_age(nano, end=end)["at"] == "2026-12-19T12:01:00.000000001Z"
+    assert close_off.close_age(
+        _ages(points=[{"interval": {"startTime": "2026-12-19T12:00:00.500Z", "endTime": "2026-12-19T12:00:00.500Z"},
+                       "value": {"int64Value": "0"}}]),
+        end=end,
+    )["faults"] == []
+    for ts, age in (
+        ("2026-12-19T12:01:00.000Z", "60"),
+        ("2026-12-19T12:01:00.500Z", "61"),
+        ("2026-12-19T11:59:59.500Z", "0"),
+    ):
+        assert close_off.close_age(
+            _ages(points=[{"interval": {"startTime": ts, "endTime": ts}, "value": {"int64Value": age}}]),
+            end=end,
+        )["faults"] == ["no sample after the end is less than the time since it"]
+
+
+def test_age_refuses_contradictory_samples_and_non_gauge_intervals() -> None:
+    """Contradictory samples at one normalized instant, non-gauge series, and
+    non-instant gauge intervals are refused."""
+    # Reviewer Finding 10 (case 1): two points at E+60s with ages 90 and 0.
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(_ages((1, 90), (1, 0)), end=E)
+    # Same normalized instant written with different fractional precision.
+    same_instant = _ages(
+        points=[
+            {"interval": {"startTime": _z(E + dt.timedelta(minutes=1)), "endTime": _z(E + dt.timedelta(minutes=1))},
+             "value": {"int64Value": "90"}},
+            {"interval": {"startTime": "2026-12-19T22:31:00.000Z", "endTime": "2026-12-19T22:31:00.000Z"},
+             "value": {"int64Value": "0"}},
+        ],
+    )
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(same_instant, end=E)
+    # Conflicting samples before E still refuse the answer even with a good sample after E.
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(_ages((-1, 90), (-1, 0), (1, 0)), end=E)
+    # Identical value at the same normalized instant is accepted.
+    same_value = _ages(
+        points=[
+            {"interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00.000Z"},
+             "value": {"int64Value": "0"}},
+            {"interval": {"startTime": "2026-12-19T22:31:00.000000Z", "endTime": "2026-12-19T22:31:00Z"},
+             "value": {"int64Value": "0"}},
+        ],
+    )
+    assert close_off.close_age(same_value, end=E)["faults"] == []
+
+    # Reviewer Finding 10 (case 2): DELTA series with interval E-60s to E+60s and value 0.
+    delta_series = _ages(
+        metricKind="DELTA",
+        points=[{
+            "interval": {
+                "startTime": _z(E - dt.timedelta(minutes=1)),
+                "endTime": _z(E + dt.timedelta(minutes=1)),
+            },
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="not a gauge"):
+        close_off.close_age(delta_series, end=E)
+    # Non-instant interval even when metricKind is GAUGE.
+    wide_gauge = _ages(
+        points=[{
+            "interval": {
+                "startTime": _z(E - dt.timedelta(minutes=1)),
+                "endTime": _z(E + dt.timedelta(minutes=1)),
+            },
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="start time is not its end time"):
+        close_off.close_age(wide_gauge, end=E)
+    # One nanosecond between startTime and endTime is refused.
+    one_ns = _ages(
+        points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00.000000000Z", "endTime": "2026-12-19T22:31:00.000000001Z"},
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="start time is not its end time"):
+        close_off.close_age(one_ns, end=E)
+    # Missing startTime, wrong or missing metricKind / valueType, and extra value fields are refused.
+    no_kind = _ages((1, 0))
+    del no_kind["timeSeries"][0]["metricKind"]
+    no_type = _ages((1, 0))
+    del no_type["timeSeries"][0]["valueType"]
+    for bad in (
+        _ages(points=[{"interval": {"endTime": "2026-12-19T22:31:00Z"}, "value": {"int64Value": "0"}}]),
+        _ages(points=[{"interval": {"startTime": None, "endTime": "2026-12-19T22:31:00Z"}, "value": {"int64Value": "0"}}]),
+        _ages((1, 0), metricKind="CUMULATIVE"),
+        no_kind,
+        _ages((1, 0), valueType="DOUBLE"),
+        no_type,
+        _ages(points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00Z"},
+            "value": {"int64Value": "0", "doubleValue": 99.0},
+        }]),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.close_age(bad, end=E)
+
+
+def test_non_ascii_digits_are_refused_in_every_wire_grammar(tmp_path: Path) -> None:
+    """Every number and timestamp in every wire grammar requires ASCII digits."""
+    # Reviewer Finding 9 (case 1): full-width digits in held-back admission year.
+    fullwidth_hour = f"{HEAD}process={A} last=0 at_ms={int(_at(700).timestamp() * 1000)} " + 'totals={"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00":10}'
+    with pytest.raises(close_off.Refused, match="hour of admission"):
+        close_off.read_held_back([fullwidth_hour])
+    # Direct close_held_back call also refuses non-ASCII admission hours.
+    with pytest.raises(close_off.Refused, match="hour of admission"):
+        close_off.close_held_back(
+            {A: [(int(_at(700).timestamp() * 1000), {"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00": 10})]},
+            start=S, end=E,
+        )
+    # Non-ASCII digits in held-back at_ms, leading zero in at_ms, and Arabic-Indic hour digits.
+    good_held = _totals(A, 700, {1: 10})
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("at_ms=1", "at_ms=\uff11", 1)])
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("at_ms=", "at_ms=0", 1)])
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("T11", "T\u0661\u0661")])
+
+    # Reviewer Finding 9 (case 2): non-ASCII digits in waiting commit_version.
+    for bad_version in ("1\uff12", "\uff17", "1\u0662"):
+        with pytest.raises(close_off.Refused, match="canonical INT64"):
+            close_off.read_store(_read(["waiting", "workspace-1", "lease-1", None, bad_version]), "the read")
+
+    # Non-ASCII digits and leading zeros in windows lines and instant().
+    good_window = _window(0)
+    for bad_window in (
+        good_window.replace("window_start=2026", "window_start=\uff12\uff10\uff12\uff16"),
+        good_window.replace("window_end=2026", "window_end=\uff12\uff10\uff12\uff16"),
+        "\uff12" + good_window[1:],
+        good_window.replace(".500000Z\t", ".\uff1500000Z\t"),
+        good_window.replace("settles=20", "settles=\uff12\uff10"),
+        good_window.replace("settles=20", "settles=020"),
+        _window(0, differing=12, diff_fields="record.charge=1\uff12"),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.read_windows([bad_window])
+    with pytest.raises(close_off.Refused):
+        close_off.instant("\uff12\uff10\uff12\uff16-12-19T10:30:00Z")
+
+    # Non-ASCII digits in age timestamps and int64Value.
+    for bad_age in (
+        _ages((1, "1\uff12")),
+        _ages((1, "\uff10")),
+        _ages(points=[{
+            "interval": {"startTime": "\uff12\uff10\uff12\uff16-12-19T22:31:00Z", "endTime": "\uff12\uff10\uff12\uff16-12-19T22:31:00Z"},
+            "value": {"int64Value": "0"},
+        }]),
+        _ages(points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00.\uff15Z", "endTime": "2026-12-19T22:31:00.\uff15Z"},
+            "value": {"int64Value": "0"},
+        }]),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.close_age(bad_age, end=E)
+
+    # Non-ASCII digits in CLI count flags are rejected by argparse.
+    dummy = tmp_path / "dummy.txt"
+    dummy.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        close_off.main(["windows", "--from", _z(DAY), "--through", _z(_at(15)), "--of", "\uff11\uff10\uff10\uff10", str(dummy)])
+    with pytest.raises(SystemExit):
+        close_off.main(["held-back", "--from", _z(S), "--to", _z(E), "--short", "\uff12", str(dummy)])
+
+
+@pytest.mark.parametrize("answer", [
+    [],
+    {},
+    {"timeSeries": [], "unit": "s"},
+    {**_ages((1, 0)), "nextPageToken": "x"},
+    {**_ages((1, 0)), "executionErrors": [{"code": 3}]},
+    {**_ages((1, 0)), "unreachable": ["projects/p"]},
+    {"timeSeries": _ages((1, 0))["timeSeries"] * 2, "unit": "s"},
+    _ages((1, 0), metric={"type": "pubsub.googleapis.com/subscription/num_undelivered_messages"}),
+    _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {"project_id": close_off.AGE_PROJECT, "subscription_id": "stager"}}),
+    _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {"project_id": "stage", "subscription_id": "auditor"}}),
+    _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {"subscription_id": "auditor"}}),
+    _ages((1, 0), resource={"type": "pubsub_topic", "labels": {"project_id": close_off.AGE_PROJECT, "subscription_id": "auditor"}}),
+    _ages((1, 0), resource=None),
+    _ages(),
+    _ages((1, "1.5")),
+    _ages((1, "-1")),
+    _ages((1, "01")),
+    _ages((1, 0), points=[{"interval": {"startTime": "soon", "endTime": "soon"}, "value": {"int64Value": "0"}}]),
+    _ages((1, 0), points=[{"interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00Z"}, "value": {"doubleValue": 0.0}}]),
+    _ages((1, 0), points=[{"value": {"int64Value": "0"}}]),
+    # An answer of another question has samples that pass too.
+    {**_ages((1, 0)), "error": {"code": 503}},
+    {**_ages((1, 0)), "summary": {}},
+    _ages((1, 0), metric={"type": close_off.AGE_METRIC, "labels": {"state": "active"}}),
+    _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {
+        "project_id": close_off.AGE_PROJECT, "subscription_id": "auditor", "region": "us-central1"}}),
+    _ages((1, 0), resource={"type": "pubsub_subscription", "userLabels": {}, "labels": {
+        "project_id": close_off.AGE_PROJECT, "subscription_id": "auditor"}}),
+    _ages((1, 0), metadata={}),
+    _ages((1, "\uff10")),
+], ids=["a list", "nothing", "no series", "another page", "an error", "unreachable", "two series", "another metric",
+        "another subscription", "another project", "no project", "another resource", "no resource", "no points",
+        "a fraction", "negative", "leading zero", "no time", "no whole seconds", "no interval",
+        "an error beside samples", "another member", "a label of the metric", "another label of the resource",
+        "another member of the resource", "another member of the series", "a full-width count"])
+def test_an_answer_of_the_monitor_that_is_not_whole_refuses_the_read(answer: Any) -> None:
+    assert close_off.close_age(_ages((1, 0)), end=E)["faults"] == []
+    with pytest.raises(close_off.Refused):
+        close_off.close_age(answer, end=E)
+
+
+@pytest.mark.parametrize("series", [[], _ages((1, 0))["timeSeries"] * 2, ["one"], None],
+                         ids=["none", "two", "no object", "no list"])
+def test_an_answer_that_is_not_one_series_is_refused_for_that(series: Any) -> None:
+    """It has its unit, as the query gives it, so what refuses it is the
+    number of its series. Without the unit it is refused for that first."""
+    with pytest.raises(close_off.Refused, match="^the answer is not one time series$"):
+        close_off.close_age({"timeSeries": series, "unit": "s"}, end=E)
+    with pytest.raises(close_off.Refused, match="^the answer does not say that its ages are seconds"):
+        close_off.close_age({"timeSeries": series}, end=E)
+
+
+def test_the_command_says_what_it_read_and_how_it_ended(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    windows = tmp_path / "windows.txt"
+    windows.write_text("\n".join([_window(0), _window(10), ""]), encoding="utf-8")
+    ends = ["--from", _z(DAY), "--through", _z(_at(15))]
+    assert close_off.main(["windows", *ends, "--of", "30", str(windows)]) == 0
+    assert json.loads(capsys.readouterr().out)["sums"]["compared"] == 40
+    # A read that was made and does not pass is 1, and says why.
+    assert close_off.main(["windows", "--from", _z(DAY), "--through", _z(_at(25)), "--of", "30", str(windows)]) == 1
+    assert json.loads(capsys.readouterr().out)["missing"] == ["2026-12-19T10:50:00Z"]
+    assert close_off.main(["windows", *ends, "--of", "0", str(windows)]) == 1
+    assert close_off.main(["windows", *ends, "--of", "31", str(windows)]) == 1
+    # One that cannot be read is 2, and nothing is summed.
+    assert close_off.main(["windows", *ends, "--of", "30", "--too-large", "1", str(windows)]) == 2
+    assert close_off.main(["windows", *ends, str(windows)]) == 2
+    assert close_off.main(["windows", *ends, "--day-end", _z(_at(10)), str(windows)]) == 2
+    capsys.readouterr()
+    windows.write_text(_window(0)[:-5] + "\n", encoding="utf-8")
+    assert close_off.main(["windows", *ends, "--of", "30", str(windows)]) == 2
+    refused = capsys.readouterr()
+    assert refused.out == "" and refused.err.startswith("refused: line 1")
+    assert close_off.main(["windows", *ends, "--of", "30", str(tmp_path / "none.txt")]) == 2
+    assert close_off.main(["windows", "--from", "soon", "--through", _z(_at(15)), "--of", "30", str(windows)]) == 2
+    capsys.readouterr()
+
+    totals = tmp_path / "totals.txt"
+    totals.write_text("\n".join([_totals(A, 1), _totals(A, 700, {1: 11}), ""]), encoding="utf-8")
+    span = ["--from", _z(S), "--to", _z(E)]
+    assert close_off.main(["held-back", *span, str(totals)]) == 0
+    assert json.loads(capsys.readouterr().out)["compared_at_least"] == 11
+    assert close_off.main(["held-back", *span, "--short", "2", str(totals)]) == 1
+    assert json.loads(capsys.readouterr().out)["faults"] == ["9 held back and compared at least, of 10 needed"]
+    with pytest.raises(SystemExit):
+        close_off.main(["held-back", *span, "--short", "-1", str(totals)])
+    capsys.readouterr()
+
+    first, last, age = tmp_path / "closeoff-1.json", tmp_path / "closeoff-2.json", tmp_path / "age.json"
+    first.write_text(_read(_waits("lease-1", 7)), encoding="utf-8")
+    last.write_text(_read(), encoding="utf-8")
+    assert close_off.main(["waiting", str(first), str(last)]) == 0
+    assert json.loads(capsys.readouterr().out)["first_waiting"] == 1
+    assert close_off.main(["waiting", str(first), str(first)]) == 1
+    assert close_off.main(["waiting", str(first), str(totals)]) == 2
+    capsys.readouterr()
+    age.write_text(json.dumps(_ages((2, 30))), encoding="utf-8")
+    assert close_off.main(["age", "--end", _z(E), str(age)]) == 0
+    assert json.loads(capsys.readouterr().out)["at"] == "2026-12-19T22:32:00Z"
+    assert close_off.main(["age", "--end", _z(E), "--project", "stage", str(age)]) == 2
+    assert "stage" in capsys.readouterr().err
+    stage_age = tmp_path / "stage-age.json"
+    stage_age.write_text(json.dumps(_ages((2, 30), project="stage")), encoding="utf-8")
+    assert close_off.main(["age", "--end", _z(E), str(stage_age)]) == 2
+    assert close_off.AGE_PROJECT in capsys.readouterr().err
+    assert close_off.main(["age", "--end", _z(E), "--project", "stage", str(stage_age)]) == 0
+    capsys.readouterr()
+    assert close_off.main(["age", "--end", _z(E + dt.timedelta(minutes=2)), str(age)]) == 1
+    age.write_text(json.dumps(_ages((2, 30)))[:-1] + ', "unit": "s"}', encoding="utf-8")
+    assert close_off.main(["age", "--end", _z(E), str(age)]) == 2
+    assert "names a member twice" in capsys.readouterr().err
+
+
+def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Each command of the deploy runbook that runs this reader, a size's
+    and a day's, is one that it parses: an argument that it has not would end
+    a close-off at its last step."""
+    import shlex
+
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    # Each is in a block of commands, and begins a line of it as the shell reads the line, alone or
+    # after `&&`: a character before it that only looks like a space would be a part of its name.
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
+              if "scripts/fastpath/close_off.py" in block]
+    commands, asked = [], []
+    for block in blocks:
+        read = "\n".join(as_the_shell_reads(block))
+        found = re.findall(r"^(?:&& )?python3 scripts/fastpath/close_off\.py ((?:[^\n]*\\\n)*[^\n]*)", read, re.MULTILINE)
+        commands += found
+        # With each command, the files that its block's own read writes, and what the block sets for the shell.
+        made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
+        asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
+    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 5
+    assert sorted(command.split()[0] for command in commands) == ["age", "held-back", "waiting", "windows", "windows"]
+    empty = tmp_path / "nothing"
+    empty.write_text("", encoding="utf-8")
+    # How each ends for a file with nothing in it, once every argument before the file is taken: a
+    # reader of lines finds none and says what is missing, and a reader of an answer finds no JSON.
+    # An argument that it does not take ends it otherwise: refused in other words, or by argparse.
+    ends = {"windows": (1, ""), "held-back": (1, ""), "age": (2, "refused: the answer: not JSON\n"),
+            "waiting": (2, "refused: the first read: not JSON\n")}
+    # The files that the runbook's reads write, by the redirection that writes each.
+    written = set(re.findall(rf"> ({A_FILE})(?= \\\n|\n)", runbook))
+    assert written == {"held.txt", "age.json", "closeoff-1.json", "windows.txt"}, written
+    assert [command for command, _, _ in asked] == commands
+    for command, made, sets in asked:
+        assert command.isascii(), command
+        as_written = shlex.split(command.replace("\\\n", " "))
+        # A word that the shell fills in is one that the command's own block sets, whole.
+        words = [sets[word[1:]] if word.startswith("$") else word for word in as_written]
+        assert not any("$" in word for word in words) and (words != as_written) == bool(sets), as_written
+        files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
+        assert files and files == list(range(len(words) - len(files), len(words))), words
+        # A file is named as a read of the runbook writes it, with nothing else in its name.
+        assert all(_is_a_reads_file(words[i], written) for i in files), words
+        # And it is the file of the reader's own read: another read's would be refused, or read as nothing.
+        assert _reads_its_own(words, made), (words, made)
+        code = close_off.main([*words[: files[0]], *[str(empty)] * len(files)])
+        said = capsys.readouterr()
+        assert (code, said.err) == ends[words[0]], (words, code, said.err)
+        assert code == 2 or json.loads(said.out)["faults"], words
+        if words[0] == "age":
+            # An answer that is one, so that the end is read too: as the block sets it, it is a time,
+            # and as the word stands before the shell fills it in, it is none.
+            end = close_off.instant(words[words.index("--end") + 1])
+            good = tmp_path / "an-answer.json"
+            good.write_text(json.dumps(_ages((2, 30), end=end)), encoding="utf-8")
+            assert close_off.main([*words[: files[0]], str(good)]) == 0
+            capsys.readouterr()
+            assert close_off.main([*as_written[: files[0]], str(good)]) == 2
+            assert "not a time" in capsys.readouterr().err
+    # The control: the size's command with a time that is none ends otherwise, and a name with a
+    # character before it that only looks like a space is no file's name here.
+    size = shlex.split(next(c for c in commands if c.startswith("windows") and "--of" in c).replace("\\\n", " "))
+    size[size.index("--through") + 1] = "bad"
+    assert close_off.main([*size[:-1], str(empty)]) == 2
+    assert capsys.readouterr().err not in {said for _, said in ends.values()}
+    odd = "\u00a0windows.txt"
+    assert _is_a_reads_file("windows.txt", written) and not _is_a_reads_file(odd, written | {odd})
+    # A reader is given its own read's file: not another read's, and, where its block makes one, that one.
+    assert _reads_its_own(["windows", "--of", "1000", "windows.txt"], [])
+    assert not _reads_its_own(["windows", "--of", "1000", "held.txt"], [])
+    assert not _reads_its_own(["held-back", "--short", "0", "held.txt"], ["windows.txt"])
+    assert not _reads_its_own(["waiting", "closeoff-1.json", "age.json"], ["closeoff-1.json"])
+    assert not _reads_its_own(["age", "--end", "x", "closeoff-1.json"], ["age.json"])
+    # Nor is a word that begins as an option a file's name, or a file that no read writes.
+    assert not _is_a_reads_file("-windows.txt", written | {"-windows.txt"})
+    assert not _is_a_reads_file("other.txt", written) and _is_a_reads_file("other.txt", {"other.txt"})
+    # The size's own command is held as it was reviewed, as each of the others is by its own test: the
+    # reading above is not the shell's, which keeps a word's quoting, fills a word in from what was set
+    # before it alone, and joins a continued line to the next with nothing between.
+    (sizes,) = [block for block in blocks if "--of" in block]
+    assert as_the_shell_reads(sizes) == [
+        "python3 scripts/fastpath/close_off.py windows --from 2026-12-21T00:10:00Z \\",
+        "--through 2026-12-21T12:31:00Z --of 1000 windows.txt",
+    ]
+    # A day's and a size's: each of the two forms of `windows` is there.
+    forms = sorted(("--day-end" in command, "--of" in command) for command in commands if command.startswith("windows"))
+    assert forms == [(False, True), (True, False)]
+
+
+A_FILE = r"[a-z0-9][a-z0-9-]*\.(?:txt|json)"
+
+
+# The files that each reader is given, as the read of its kind writes them.
+READS = {"windows": ["windows.txt"], "held-back": ["held.txt"], "age": ["age.json"],
+         "waiting": ["closeoff-1.json", "closeoff-1.json"]}
+
+
+def _reads_its_own(words: list[str], made: list[str]) -> bool:
+    """Whether a reader's command ends in the files of its own kind's read, those and in that
+    order, and, where its block makes a file, in that one."""
+    files = READS[words[0]]
+    return words[-len(files):] == files and (not made or set(made) == set(files))
+
+
+def _is_a_reads_file(word: str, written: set[str]) -> bool:
+    """Whether a word of a command is a file that a read of the runbook writes, with nothing
+    else in its name: not one that begins as an option does, and not one that no read writes."""
+    return bool(re.fullmatch(A_FILE, word)) and word in written
+
+
+def _reasons(sources: list[str]) -> list[str]:
+    """The reasons that Go code declares, sorted: the string of every name that begins `Quarantine`,
+    however its declaration is spaced, typed or commented. A line that gives such a name a value is
+    that and no more, a plain string whole; a name that is given two values fails here, and so does
+    one that is used and given none."""
+    declared: dict[str, str] = {}
+    used: set[str] = set()
+    for source in sources:
+        for line in (line.split("//")[0] for line in source.splitlines()):
+            used.update(re.findall(r"\b(Quarantine\w+)\b", line))
+            if re.search(r"\bQuarantine\w+\b(?:[ \t]+\w+)?[ \t]*:?=(?!=)", line):
+                whole = re.fullmatch(
+                    r'[ \t]*(?:(?:const|var)[ \t]+)?(Quarantine\w+)(?:[ \t]+\w+)?[ \t]*=[ \t]*"(\w+)"[ \t]*', line)
+                assert whole, line
+                assert declared.setdefault(whole[1], whole[2]) == whole[2], line
+    assert used == set(declared), sorted(used ^ set(declared))
+    return sorted(declared.values())
+
+
+def _names_the_table(tree: Path) -> dict[str, list[str]]:
+    """Each Go file of a tree that is no test's and names the quarantine's table outside a
+    comment line, by its path in the tree, with those lines."""
+    found: dict[str, list[str]] = {}
+    for path in sorted(tree.rglob("*.go")):
+        if path.name.endswith("_test.go"):
+            continue
+        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+                 if "tr_lease_quarantine" in line and not line.strip().startswith("//")]
+        if lines:
+            found[path.relative_to(tree).as_posix()] = lines
+    return found
+
+
+def test_the_reader_of_the_tables_writers_finds_a_write_however_it_is_laid_out(tmp_path: Path) -> None:
+    files = {
+        "internal/store/settlewrite.go": 'x := spanner.Delete("tr_lease_quarantine", k)\n// of tr_lease_quarantine\n',
+        "internal/store/settlewrite_test.go": 'spanner.Delete("tr_lease_quarantine", k)\n',
+        # A call over several lines, a statement in SQL, and a file of the same name in another package.
+        "internal/other/mend.go": 'm := spanner.Delete(\n\t"tr_lease_quarantine",\n\tspanner.Key{id},\n)\n',
+        "cmd/tool/main.go": 'stmt := "DELETE FROM tr_lease_quarantine WHERE TRUE"\n',
+        "internal/auditor/settlewrite.go": '\tspanner.InsertMap("tr_lease_quarantine", row)\n',
+        "internal/auditor/tell.go": "// tell tells a person of a settle that is in tr_lease_quarantine\n",
+    }
+    for name, text in files.items():
+        tmp_path.joinpath(name).parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.joinpath(name).write_text(text, encoding="utf-8")
+    assert _names_the_table(tmp_path) == {
+        "cmd/tool/main.go": ['stmt := "DELETE FROM tr_lease_quarantine WHERE TRUE"'],
+        "internal/auditor/settlewrite.go": ['spanner.InsertMap("tr_lease_quarantine", row)'],
+        "internal/other/mend.go": ['"tr_lease_quarantine",'],
+        "internal/store/settlewrite.go": ['x := spanner.Delete("tr_lease_quarantine", k)'],
+    }
+
+
+def as_the_shell_reads(block: str) -> list[str]:
+    """A command block's lines, for holding to what was reviewed, once
+    nothing of its whitespace can change what the shell runs: a blank line
+    ends a command that a backslash was to continue, and so does a space
+    after the backslash. The spaces before a line are the document's, and
+    nothing else is taken off it: any other character there, one that
+    looks like a space too, is the shell's to read as part of a word."""
+    lines = block.split("\n")
+    assert lines[-1].strip(" ") == "", "what is before the closing fence is not plain spaces"
+    lines = lines[:-1]
+    assert lines and all(line.strip() for line in lines), "a blank line within the command"
+    assert all(line == line.rstrip() for line in lines), "a line that ends in a space"
+    checked = subprocess.run(  # noqa: S603 - the shell reads the block and runs nothing
+        ["bash", "-n"], input=textwrap.dedent("\n".join(lines)) + "\n", capture_output=True, text=True, check=False)  # noqa: S607
+    assert checked.returncode == 0, checked.stderr
+    return [line.lstrip(" ") for line in lines]
+
+
+def test_a_commands_lines_keep_what_is_no_plain_space() -> None:
+    plain = "   gcloud read \\\n     > out.txt \\\n     && python3 reader out.txt\n"
+    assert as_the_shell_reads(plain) == ["gcloud read \\", "> out.txt \\", "&& python3 reader out.txt"]
+    # A space that is not one: bash reads it as the first character of the command's name.
+    other = plain.replace("&& python3", "&& \u00a0python3")
+    assert as_the_shell_reads(other) != as_the_shell_reads(plain)
+    assert as_the_shell_reads(plain.replace("     > out", "\u00a0    > out")) != as_the_shell_reads(plain)
+    assert as_the_shell_reads(plain.replace("     > out", "\t> out")) != as_the_shell_reads(plain)
+    with pytest.raises(AssertionError, match="ends in a space"):
+        as_the_shell_reads(plain.replace("gcloud read \\\n", "gcloud read \\\u00a0\n"))
+    # What is before the closing fence, where a block is taken up to the fence itself, is the document's too.
+    assert as_the_shell_reads(plain + "   ") == as_the_shell_reads(plain)
+    for other_space in ("\u00a0", "\t", "\u2003"):
+        with pytest.raises(AssertionError, match="before the closing fence"):
+            as_the_shell_reads(plain + "  " + other_space)
+
+
+# The two statements that a size and a day are closed off by, whole: the count of marked rows that a
+# settle ended, and the read of what waits. A predicate more, or one fewer, reads other rows and says
+# nothing of it: the answer has the same columns.
+STORE_READS = {
+    "AS written": [
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=30s --read-timestamp=2026-12-21T00:10:00Z \\",
+        '--sql="SELECT COUNT(*) AS written FROM '
+        "tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_mark} "
+        "WHERE lease_mark = 'settle' AND settled = TRUE AND finalization_outcome = 'settled'\"",
+    ],
+    "> closeoff-1.json": [
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=30s --format=json \\",
+        '--sql="'
+        'WITH live AS (SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE '
+        "state IN ('open', 'draining')), won AS (SELECT p.workspace_id, p.lease_id, JSON_VALUE(w, '$.a') "
+        'AS authorization_id FROM live l JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND '
+        'p.lease_id = l.lease_id CROSS JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '
+        "'$.winners')) AS w), drained AS (SELECT DISTINCT d.workspace_id, d.lease_id, d.authorization_id "
+        'FROM live l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id '
+        "WHERE d.commit_ts < TIMESTAMP '2026-12-21T12:00:00Z') SELECT 'undecided' AS what, d.workspace_id, "
+        'd.lease_id, d.authorization_id, CAST(NULL AS INT64) AS commit_version FROM drained d LEFT '
+        'JOIN@{JOIN_METHOD=HASH_JOIN} won w ON w.workspace_id = d.workspace_id AND w.lease_id = d.lease_id '
+        'AND w.authorization_id = d.authorization_id WHERE w.authorization_id IS NULL UNION ALL SELECT '
+        "'waiting' AS what, workspace_id, lease_id, CAST(NULL AS STRING) AS authorization_id, "
+        'commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS '
+        'NULL'
+        '" \\',
+        "> closeoff-1.json",
+        "python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
+    ],
+}
+
+
+@pytest.mark.parametrize("mark", sorted(STORE_READS))
+def test_the_close_offs_statements_are_the_ones_that_were_reviewed(mark: str) -> None:
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
+              if mark in block]
+    assert len(blocks) == 1
+    assert as_the_shell_reads(blocks[0]) == STORE_READS[mark]
+
+
+READ_WHOLE = {
+    "windows": ("windows.txt", [
+        "gcloud logging read 'logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"",
+        'AND jsonPayload.MESSAGE:"fastpath record compare: window_start="',
+        "AND timestamp>=\"2026-12-20T12:00:00Z\"' \\",
+        "--project=quill-cloud-proxy --limit=5000 \\",
+        "--format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \\",
+        '&& test "$(wc -l < windows.txt)" -lt 5000 \\',
+        "&& python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \\",
+        "--through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt",
+    ]),
+    "held-back": ("held.txt", [
+        "gcloud logging read 'resource.type=\"cloud_run_revision\"",
+        'AND textPayload:"metric=settle_held_back"',
+        'AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"\' \\',
+        "--project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \\",
+        '&& test "$(wc -l < held.txt)" -lt 200000 \\',
+        "&& python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \\",
+        "--to 2026-12-21T12:00:00Z --short 0 held.txt",
+    ]),
+}
+
+
+@pytest.mark.parametrize("reader", sorted(READ_WHOLE))
+def test_lines_are_read_whole_or_their_reader_does_not_run(tmp_path: Path, reader: str) -> None:
+    """Lines of a log come newest first, so a read that its limit cut off has
+    lost the oldest, and a read that failed has what it had. Either can leave
+    a window with its last line alone, which may say less than an earlier one
+    did, or a process without the earlier line that shows its total to have
+    fallen. So each of the runbook's two commands that read lines runs its
+    reader only after a read that exited 0 with fewer lines than its limit:
+    run here as it is written, with a read and a reader that stand in for the
+    real ones. And each is what was reviewed, its filter and what it prints
+    of an entry too: a filter that left lines out would leave no trace."""
+    file, reviewed = READ_WHOLE[reader]
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    blocks = [
+        block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
+        if "gcloud logging read " in block and f"close_off.py {reader} " in block
+    ]
+    assert len(blocks) == 1
+    block = textwrap.dedent(blocks[0])
+    assert as_the_shell_reads(blocks[0]) == reviewed
+    limits = re.findall(r"--limit=(\d+)", block)
+    held = re.findall(rf'&& test "\$\(wc -l < {re.escape(file)}\)" -lt (\d+) \\\n', block)
+    assert len(limits) == 1 and held == limits, (limits, held)
+    limit = int(limits[0])
+    # The read, then the count of its lines, then the reader: each only after the one before.
+    order = [block.index(part) for part in (
+        "gcloud logging read ", f"> {file} \\\n", f'&& test "$(wc -l < {file})"',
+        f"&& python3 scripts/fastpath/close_off.py {reader} ")]
+    assert order == sorted(order) and ";" not in block and "||" not in block
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "gcloud").write_text('#!/bin/sh\nyes line | head -n "$LINES_OUT"\nexit "$READ_EXIT"\n', encoding="utf-8")
+    (stubs / "python3").write_text('#!/bin/sh\necho "$@" > "$RAN"\n', encoding="utf-8")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    for lines, code, runs in ((limit - 1, 0, True), (0, 0, True), (limit, 0, False), (limit - 1, 1, False), (0, 1, False)):
+        work = tmp_path / f"{lines}-{code}"
+        work.mkdir()
+        ran = work / "ran"
+        done = subprocess.run(  # noqa: S603 - the runbook's own command, with stand-ins on its PATH
+            ["bash", "-c", block], cwd=work, capture_output=True, text=True, check=False,  # noqa: S607
+            env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "LINES_OUT": str(lines), "READ_EXIT": str(code),
+                 "RAN": str(ran)})
+        assert ran.exists() is runs, (lines, code, done.stderr)
+        assert (done.returncode == 0) is runs, (lines, code, done.returncode)
+        if runs:
+            assert ran.read_text(encoding="utf-8").split()[:2] == ["scripts/fastpath/close_off.py", reader]
+            assert ran.read_text(encoding="utf-8").split()[-1] == file
+    flat = " ".join(runbook.split())
+    for sentence in (
+        "The reader runs only if the read exited 0 and gave fewer lines than its limit.",
+        "The read gives the newest lines first, so one that its limit cut off has lost the oldest, and with them "
+        "an earlier line of a window, which can say what a later one no longer does: read again with a higher "
+        "`--limit`, and the same number in the `test`.",
+        "The reader of these lines runs only if their read exited 0 and gave fewer lines than its limit, as the "
+        "windows' does in \"Closing off a day, or a size\"; for a read that its limit cut off, read again with a "
+        "higher `--limit`, and the same number in the `test`.",
+        "The command refuses lines that are not whole, and a process whose total is lower in a later line than "
+        "in an earlier one: a total only rises.",
+        "The read gives the newest lines first, so one that failed, or that its limit cut off, can have lost the "
+        "earlier line that shows a total to have fallen, and the reader does not run after such a read. With "
+        "every line there the number is never too large.",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    # The old words took a lost line for one that only lowers the number.
+    assert "a line that the read lost only lowers the number" not in flat
+    # And no other text of the reader's says so of the sum.
+    for said in ("scripts/fastpath/close_off.py", "docs/runbooks/fastpath-terminal-counts.md"):
+        assert "read lost only" not in " ".join((ROOT / said).read_text(encoding="utf-8").split()), said
+
+
+def test_the_runbook_says_what_the_reader_does_not_read() -> None:
+    """What closes a day off and is no argument of the reader is in the
+    runbook as a step: the half of the days before, the searches for the lines
+    that allow a short record, and what going back waits for."""
+    runbook = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
+    start = runbook.index("### Closing off a day, or a size")
+    closing = runbook[start : runbook.index("A day that counts has more to it (section 8.1)", start)]
+    for sentence in (
+        # The share of the days before is the design's, and no number of one day.
+        "A gate's day has one number more, which the command does not read. Once the comparison has run a day, "
+        "the day's `in_day.compared` is at least half the mean of that number over the days that it has run "
+        "before, up to seven of them (section 8.1): each day's answer is kept for that. A comparison's first day "
+        "has the thousand alone.",
+        # A line is written when it is, and not within the window that it is of.
+        "Neither is searched for by the windows' own times.",
+        "its lines are taken from S to the time of the read above, with no earlier end, and of them those whose "
+        "`window_start` is of a window that counts.",
+        "A service writes its line as the settle is sent, which can be before the window in which its winner's "
+        "work was done, and before S: its lines are taken from a day before S.",
+        "A line that a search does not reach leaves its record named by nobody, so a search that is too narrow "
+        "fails the day and never passes it.",
+        "Each search has its `timestamp>=` in the filter and a `--limit` above what it returns, and not the "
+        "`--freshness` and the limits of the commands in \"Turning the full record on\", step 5, which are for a "
+        "look at the last day:",
+    ):
+        assert sentence in closing, sentence
+    # The design has the half, as the runbook says that it has.
+    design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
+    assert ("once it has run a day, at least half what it did on the mean day of those it has run, up to seven."
+            in design[design.index("#### A day that counts") :])
+    # Going back: the tests of the fleet ask nothing with the setting off, the
+    # unit goes back and the binary does not, and no node is given a release
+    # from before the mark.
+    back = runbook[runbook.index("ask what they ask only while the setting is on") - 200 :]
+    for sentence in (
+        "The fleet's tests (`tests/test_fastpath_marked_settles_fleet.py`) ask what they ask only while the "
+        "setting is on, so this change and 7's leave them as they are, and turning the setting on again asks it "
+        "all again.",
+        "7. Only then, and no sooner than R, do nodes whose unit has no `-write-settles` take over, on the "
+        "release that the nodes run or a later one",
+        "R is of the time at which the count of 3 first read 0, closed off as a day's end is: steps 1 and 2 of "
+        "\"Closing off a day, or a size\" with that time as E, until the command of step 2, given the first list "
+        "and the last read, exits 0. R is when that last read returned.",
+        "A pack with a marked settle can wait for another winner's record after its own row was written, and "
+        "its work is an auditor's that writes settles.",
+        "The count of 3 does not see that, and `pending_work_overdue` says it of a pack once an hour at most "
+        "from each auditor that sees it, so an hour without it does not show that the pack is done.",
+        "R does: every pack that waited when the count read 0 had its work done by R, and no marked settle is "
+        "written after that, so from R on no pack is left for an auditor that writes none.",
+        "The unit goes back and the binary does not: the nodes are made anew from the startup script without "
+        "the flag, with the pin as it is.",
+        "No node and no load generator is given a release from before the mark by this runbook, at any time "
+        "after the first mark.",
+        "Such a release opens no envelope that has an admission (`fastpath/internal/frontdoor/envelope.go`), and "
+        "Python puts one into the envelope of every hold of a workspace whose settles are marked, of its "
+        "unmarked rows too.",
+        "A refill that waits for its booking in `tr_settle_outbox` asks `/v1/disposition` with its row's "
+        "envelope each time it is tried, for as long as it waits, and an older front door would refuse it each "
+        "time, so that it went on waiting.",
+        "An older comparer would read a marked row's envelope as broken: a `fastpath_envelope` difference, and "
+        "`record_compare_diff` for a settle that was right.",
+        "Going further back is not a step of this text: it is a change of its own, reviewed as one, that first "
+        "shows that nothing names such an envelope.",
+    ):
+        assert sentence in back, sentence
+    # What the order is for, with no older release of a node in it.
+    stopping = runbook[runbook.index("### Stopping, and going back") : runbook.index("## Turning the fleet audit on")]
+    for sentence in (
+        "**Neither setting below goes off, and the nodes' unit does not go back, while a marked row is open or "
+        "could still be inserted.**",
+        "an auditor whose unit lacks `-write-settles` writes no marked settle. No node's release goes back at all (7).",
+        "While a router has the setting on, every node writes settles: the fleet's tests hold that of the "
+        "repository, and this gate holds it of what runs, before 7 takes the flag from the nodes.",
+    ):
+        assert sentence in stopping, sentence
+    assert "older front door refuses" not in stopping and "nothing to say that the refill is stuck" not in runbook
+    # No wait is counted for an older release's comparer: none takes over.
+    assert "two hours" not in back[: back.index("## Turning the fleet audit on")]
+    assert "older pin" not in back[: back.index("## Turning the fleet audit on")]
+    # The wait does not begin at a count or at an hour without a page: neither shows a pack done.
+    assert "first read 0 with no `pending_work_overdue` since" not in back
+    # What "once an hour at most" stands on: the reminder of a pack that waits.
+    pending = (ROOT / "fastpath" / "internal" / "auditor" / "pending.go").read_text(encoding="utf-8")
+    assert re.findall(r"^const overdueAgain = (.+)$", pending, re.MULTILINE) == ["time.Hour"], "see the runbook's step 7"
+    # "From each auditor that sees it": when a pack was last told of is kept in
+    # the process that told it, so two auditors can each say it in one hour.
+    assert re.search(r"^\ttold +map\[string\]time\.Time$", pending, re.MULTILINE)
+    assert "(!again || now.Sub(told) >= overdueAgain)" in pending
+    # What "opens no envelope that has an admission" stands on: a front door
+    # writes an opened envelope out again and takes it only if that gives the
+    # bytes that were sealed, and a release from before the mark has no
+    # admission to write.
+    envelope = (ROOT / "fastpath" / "internal" / "frontdoor" / "envelope.go").read_text(encoding="utf-8")
+    assert re.search(r'^\tAdmission string `json:"r,omitempty"`$', envelope, re.MULTILINE)
+    assert "if again, err := json.Marshal(e); err != nil || !bytes.Equal(again, payload) {" in envelope
+    # What "asks `/v1/disposition` with its row's envelope" stands on.
+    refills = (ROOT / "src" / "trusted_router" / "services" / "refill_followups.py").read_text(encoding="utf-8")
+    assert "    envelope = authorization.fastpath_envelope\n" in refills
+    assert "answer = client.disposition(envelope=str(envelope), row=" in refills
+
+
+def test_going_back_reads_the_count_and_the_table_each_for_what_it_says() -> None:
+    """The count of open marked rows is of authorizations, and the table is of
+    entries: neither says the other's. A kept settle's authorization can be
+    open, settled or missing whatever its entry's reason, and only an open
+    marked one is in the count. So going back reads the table itself, by its
+    key, before a node without the flag is made, and takes it for what is
+    there at that read: not for every settle that was ever kept."""
+    whole = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    section = whole[whole.index("### Stopping, and going back") : whole.index("## Turning the fleet audit on")]
+    flat = " ".join(section.split())
+    for sentence in (
+        "3. Wait until no marked row is open (the count above is 0). That count is of authorizations, and it is "
+        "not the quarantine's.",
+        "A settle that the auditor kept in `tr_lease_quarantine` holds the count above 0 only while its "
+        "authorization is open and marked: mend that one first (`fastpath-alerts.md`, `settle_quarantined`).",
+        # A reason is of the read that kept the entry, and the count of the rows as they are.
+        "An entry's reason is of the read that kept it, and the count is of the rows as they are now.",
+        "Whether an entry's authorization is in the count is read of the authorization, by its key, and not of "
+        "the entry's reason.",
+        "The close-off of 7 passes with entries there: 7 reads the table itself.",
+        "4's count is of follow-ups and has nothing of the table either: a follow-up that was written with the "
+        "rows of a settle kept as `usage_unbooked` waits in 4's count as any settle's does, whatever becomes of "
+        "the entry, and what it asks can be replaced by a later settle's asking before it is made.",
+        "No follow-up of its key's windows was written, since its usage was not booked on the key: those are "
+        "for the change that books it.",
+        # A census that goes on failing for a kept settle is mended before the count is waited for.
+        "Where it goes on exiting 3 for a row that does not finish, the row may be a marked one whose settle the "
+        "auditor kept: an entry of `tr_lease_quarantine` whose authorization is open and marked is not written "
+        "by Python, and nothing says that an auditor will come to it again (`fastpath-alerts.md`, \"Mending a "
+        "kept settle\"), so the census can say the same until it is mended.",
+        # A mend is a change of its own, and neither text has rules for one.
+        "Read the table by the read of 7. Each entry whose authorization is open and marked is mended by a "
+        "change of its own (`fastpath-alerts.md`, \"Mending a kept settle\"), and going back waits for that: "
+        "this text has no rules for a mend. Then run the whole guarded census again with the same T.",
+        "An entry that is gone does not say that its settle is written. The two reads of the table in 7 are made "
+        "all the same.",
+        "What the table holds is written down before the nodes change. After R, read "
+        "`tr_lease_quarantine` whole, a page at a time by its key, with `\"\"` for AFTER and then the last id of "
+        "the page before, until a page has fewer than a hundred rows:",
+        # The read is of what is there, and does not say that it has every settle that was ever kept.
+        "The table holds nothing while all is well. What it holds at this read is not every settle that was ever "
+        "kept: an entry can have gone since with no mend (`fastpath-alerts.md`, \"Mending a kept settle\"), and "
+        "of those only their alerts can tell, which not every entry has (`fastpath-alerts.md`, "
+        "`settle_quarantined`).",
+        "Whether a marked row is still open is for the count of 3 to say, and not for this read.",
+        "Each entry that is there is taken as its `settle_quarantined` says (`fastpath-alerts.md`), one at a "
+        "time, and written down with its reason and what was done, before a node without the flag is made: such "
+        "a node knows nothing of the table, so nothing tells of an entry again, and none goes or changes by "
+        "itself.",
+        "An entry that is written down so can stay in the table, as one that says `usage_unbooked` does "
+        "whatever was booked since; one that is not written down cannot.",
+        "A node with the flag can write an entry, or change one, for as long as it runs, also after this read "
+        "has passed the entry's key.",
+        "So the table is read the same way once more, ten minutes after the last node with the flag is off, and "
+        "has no entry then that is not written down as it is then.",
+    ):
+        assert sentence in flat, sentence
+    # And the census's own words for a row that stays open point there.
+    assert " ".join(whole.split()).count(
+        "inspect any row that remains open longer: a marked one whose settle the auditor kept in "
+        "`tr_lease_quarantine` can stay open until it is mended, as \"Stopping, and going back\" says in its "
+        "step 2), then rerun the complete guarded `lease-census` block above with the same `T`") == 1
+    assert "None of those is in the count" not in flat and "has no authorization, and" not in flat
+    # No reason is said to show how an authorization stood, and no limit to be all that keeps an alert back.
+    for gone in ("had no authorization then", "had a settled one", "where the limit of alerts was not reached"):
+        assert gone not in " ".join(whole.split()), gone
+    assert "by the rules of" not in flat and "An entry that a person mended" not in flat
+    # The old sentence took the count for the table's.
+    assert "stays open until it is written" not in flat
+    # The read is one statement, by the table's key from the last id on, a hundred at a time:
+    # a page is a seek, and no statement reads the table from its beginning to its end.
+    reads = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, re.MULTILINE | re.DOTALL)
+             if "tr_lease_quarantine" in block]
+    assert [as_the_shell_reads(block) for block in reads] == [[
+        'AFTER=""',
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=10s \\",
+        '--sql="SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine '
+        "WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100\"",
+    ]]
+    schema = (ROOT / "fastpath" / "schema" / "fastpath.sql").read_text(encoding="utf-8")
+    table = schema[schema.index("CREATE TABLE tr_lease_quarantine (") :]
+    table = table[: table.index(";") + 1]
+    assert table.endswith(") PRIMARY KEY (authorization_id);")
+    for column in ("  authorization_id STRING(64) NOT NULL,\n", "  reason STRING(32) NOT NULL,\n",
+                   "  quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),\n"):
+        assert column in table, column
+    # The reasons are the writer's, and the alerts' text is where each is taken up.
+    writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
+    alerts = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    for reason in ("usage_unbooked", "row_missing", "row_settled_otherwise"):
+        assert f'= "{reason}"\n' in writer and f"`{reason}`" in alerts
+    # Going back names one reason, the one whose entry stays whatever is booked, and says of no other
+    # how its authorization stood.
+    assert "`usage_unbooked`" in flat and "`row_missing`" not in flat and "`row_settled_otherwise`" not in flat
+    assert "read the table a page at a time by its key, which holds nothing while all is well" in alerts
+    # Neither text says what a pass does with an entry, or that none comes to it: that is the code's,
+    # and the texts say only that an entry can change or go with no mend.
+    for gone in ("tried by nothing again", "since the settle is written", "is begun on by no pass",
+                 "keeps it again while", "begins on the entry again", "An entry goes by itself when",
+                 "goes by no pass", "Every settle that was kept is accounted for", "so what that work kept is in"):
+        assert gone not in flat and gone not in alerts, gone
+    assert ("An entry that does not say `usage_unbooked` can go, or come to say another reason, with no mend: so "
+            "one that is gone does not say that its settle is written. |") in alerts
+
+
+def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
+    """A record that Python sent short was not compared, and no line says
+    whose it was: a held-back settle's, or another's. Both descriptions of
+    the count say that the short ones are taken off the sum, as the command
+    does, and that what is left is the least that were held back and compared,
+    not a count of them. And a settle that was admitted in a size is said to
+    be in a window of the size's, not to have been compared in it."""
+    told = " ".join((close_off.__doc__ or "").split())
+    assert ("A record that Python sent short was not compared, and no line says whose it was, a held-back settle's "
+            "or another's: `--short` is how many Python sent short (the `python_short` that `windows` prints), "
+            "each is taken off, and what is left is the least that were held back and compared, and no count of "
+            "them. Left at 0, it takes none off.") in told
+    assert "held back and compared in the size" not in told and "so it is in a window of the size's" in told
+    counts = " ".join((ROOT / "docs" / "runbooks" / "fastpath-terminal-counts.md").read_text(encoding="utf-8").split())
+    assert ("A record that Python sent short was not compared, and no line says whose it was: it may be one of "
+            "those, or a settle's that was not held back. So the sum less every record that Python sent short "
+            "(`--short`, the `python_short` of the `windows` command; left at 0 it takes none off) is the least "
+            "that were held back and compared, and no count of them.") in counts
+    assert "and compared in that size, never a share" not in counts and "the count of those compared" not in counts
+    assert "so one admitted after a size began is in a window of that size." in counts
+    deploy = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
+    assert ("so a settle that was admitted after S is in a window of this size, however long after that its row "
+            "was written; one that was admitted before S may be in a window before it") in deploy
+    assert "so the time at which a settle was counted says nothing of the window that it is in." in counts
+    assert ("One that they count as `settle_already_decided`, whose answer was the authorization's disposition "
+            "and no win of its own, is not among them: the count is of no more than were written, and can be of "
+            "fewer.") in deploy
+    design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
+    assert ("since a settle admitted then is in one of its windows, whenever its row was written, and was compared "
+            "there unless its record came short.") in design
+    assert ("and not one whose answer was the authorization's disposition and no win of its own "
+            "(`settle_already_decided`), so the count is of no more than were written and can be of fewer") in design
+    assert "the routers count as they write each" not in design
+    # And what a size holds its late settles to is a share of that thousand, as the runbook's step says.
+    assert ("So a size's thousand is read from the marked rows themselves, and the late settles of its windows "
+            "are held to a hundredth of it (`docs/runbooks/fastpath-deploy.md`, \"Marking settles\").") in design
+    assert "late is held against the marked ones alone" not in design
+    services = ROOT / "src" / "trusted_router" / "services"
+    wire = " ".join((services / "leased_wire.py").read_text(encoding="utf-8").split())
+    assert ("since the lease's auditor takes each as it does any other, comparing it unless its record came short, "
+            "and keeps no count of its own of whose they are.") in wire
+    assert "so one that was admitted after a size began is in a window of that size, however long this write took" in wire
+    # The words are the counter's own, and say nothing of when a record is written: a marked one's need not be yet.
+    assert ("A leased settle, counted where the module's text says: one the lease let win, or, `closed`, one "
+            "whose answer was the authorization's disposition and no win of its own. A marked one's records are "
+            "the auditor's to write, and need not be written yet.") in wire
+    assert "were just written" not in wire
+    # What leaves a settle out is the answer that it had, and not when the lease's books came to hold its win.
+    for text in (deploy, design, wire):
+        assert "books already held" not in text
+    assert wire.count("if not closed and fastpath_marks.held_back_of(settings, authorization):") == 1
+    shapes = " ".join(line.strip().lstrip("#").strip()
+                      for line in (services / "shape_counts.py").read_text(encoding="utf-8").splitlines())
+    assert "a settle that was admitted then is in a window of the size's." in shapes
+    for text in (told, counts, deploy, design, wire, shapes):
+        for gone in ("compared in a window", "compared in one of its windows", "the window it was compared in",
+                     "compares each as it does any other"):
+            assert gone not in text, gone
+
+
+def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None:
+    """A node with the flag keeps entries from its first day, before
+    anybody is marked, and not every entry is told of. So the last thing
+    before the first mark is the table itself, read by the one statement
+    that going back has for it."""
+    whole = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    section = whole[whole.index("## Marking settles\n") : whole.index("### Closing off a day, or a size\n")]
+    before = section[section.index("**Everything that reads a mark is live before the first one.**") :
+                     section.index("**Then mark**")]
+    # It is the last of the list, after the rest of the design's gate.
+    numbered = re.findall(r"^(\d)\. ", before, re.MULTILINE)
+    assert numbered == ["1", "2", "3", "4", "5"], numbered
+    last = " ".join(before[before.index("\n5. ") :].split())
+    assert last == (
+        "5. Last, `tr_lease_quarantine` is read whole, by the read of \"Stopping, and going back\", step 7, from "
+        "`\"\"` on until a page has fewer than a hundred rows. A node with the flag keeps entries there from its "
+        "first day, of settles that nobody marked, and an entry can be there that no alert told of. Each entry is "
+        "taken as its `settle_quarantined` says (`fastpath-alerts.md`) and written down with its reason and what "
+        "was done. Nobody is marked before this read is made and its entries are written down so. An entry that "
+        "is found later, and is not among those, was not in what this read saw, which does not say when it was "
+        "kept: a node can keep one while the pages are read, below the last id that a page ended at."
+    )
+    # A drain's row with no beat is not only one that has never run.
+    listed = " ".join(before.split())
+    assert listed.count(
+        "A row with no `last_beat_at` has no pass that ended well written down: the drain has never run, a "
+        "failure of the store's ended each pass that it made, or the write of its beat failed or has not reached "
+        "the page's store yet. It is read again.") == 1
+    assert "is a drain that has never run, or one whose first beat" not in listed
+    # The read that it names is there, in that step, and is the only statement in marking that reads the table.
+    back = whole[whole.index("### Stopping, and going back") : whole.index("## Turning the fleet audit on")]
+    seventh = back[back.index("\n7. ") : back.index("\n8. ")] if "\n8. " in back else back[back.index("\n7. ") :]
+    assert seventh.count("FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100") == 1
+    # It is the only one that marking has. The settle route's weight steps read the table too, for an
+    # emptiness check of their own ("Raising the settle route weight", step 5), which is not this read.
+    marking = whole[whole.index("## Marking settles\n") : whole.index("## Turning the fleet audit on")]
+    assert marking.count("FROM tr_lease_quarantine") == 1
+    start = whole.index("## Raising the settle route weight\n")
+    weight = whole[start : whole.index("\n## ", start + 1)]
+    assert whole.count("FROM tr_lease_quarantine") == marking.count("FROM tr_lease_quarantine") + weight.count(
+        "FROM tr_lease_quarantine")
+    # The auditor keeps an entry whether or not anybody is marked: the writer reads no setting.
+    writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
+    for setting in ("MarkWorkspaces", "MarkPercent", "os.Getenv"):
+        assert setting not in writer, setting
+    # A settle is timed by its pack, kept or written. The text does not say that a kept one is in no
+    # count of late ones, that a short one is not taken away, or that one is sure to page.
+    flat = " ".join(section.split())
+    for sentence in (
+        "A settle is timed to when its pack's work is done (`work_done_at`), which is once the work of every "
+        "winner of the pack is done: for a marked settle that is no sooner than the first writing or keeping of "
+        "it by an auditor (`settle_quarantined`), and can be later, since a winner's work is more than its rows "
+        "(`fastpath/internal/auditor/pending.go`).",
+        "As 2's count, this one is of the settles of the windows that count, and of no row of N by name: a row of "
+        "N whose pack's work was done before S is in neither.",
+        "So a marked settle with a full record that was timed is in `over_30s` where its pack's work was done 30 "
+        "seconds or more after a front door began to publish it, whether the auditor wrote it or kept it; one "
+        "that was not timed is in `untimed`, which fails the size by itself; and the time at which a mend writes "
+        "a kept one's rows at last is in no count.",
+        "What says that one was kept is its alert, or the table while its entry is there.",
+        "That neither does is not to say that none was kept: an entry can go, and not every entry has an alert "
+        "(`fastpath-alerts.md`, `settle_quarantined`).",
+        # The second number is a count: it pairs no row with a comparison, and says so.
+        "2. *As many were compared, and none was counted as differing.*",
+        "That is a count, and it pairs no row of N with a comparison.",
+        "A row is in the window in which its pack's work was done, and not in the one in which it was written.",
+        "And one that was written just after S can be of a pack whose work another auditor had done just before "
+        "S, in a window before the first that counts, which this gate does not read.",
+        "A difference of a kind that the comparer takes for no fault is counted as compared and not as "
+        "`differing` (`harmless`, `fastpath/internal/auditor/compare.go`), and this gate passes with those.",
+        "So the gate says that the windows that count were whole, counted nothing as `differing`, "
+        "`record_missing` or `row_missing`, and compared no fewer than N and the ten, and not that each row of N "
+        "is among them.",
+        # The third is of what the windows show, and says nothing of a row of N that is in none.
+        "So the sum is of the late settles that the windows that count do not say were short, whoever's they "
+        "are, held to a hundredth of N.",
+        "It may fail a size for the others', and it does not say that 99 of each hundred rows of N were written "
+        "in 30 seconds: a row of N that is in neither count can have been late.",
+        "The comparer's shares are of every settle on a lease, marked or not, and do not show them: what each "
+        "of the four is a count of is said with it.",
+        "A marked settle whose record came short is taken away with the other short ones where it was late.",
+        "The auditor writes none from a short record, and keeps it (`settle_quarantined`): that is not for this "
+        "sum to say.",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    # The comparer's own account of its times is what the text goes by: every one is of the pack's time.
+    compare = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    assert ("// p99_ms and max_ms are of work_done_at less that time, the two counts exactly") in compare
+    assert compare.count("s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)") == 1
+    # And a difference that it takes for no fault is one of the compared, and none of the differing.
+    assert compare.count("\t\tcase c.harmless:\n\t\t\tw.compared++\n\t\t\tw.harmless++\n\t\t\treturn\n") == 1
+    for gone in ("none differed", "had no difference", "holds the marked ones to the 99%", "They were written in time",
+                 "each is read of the marked ones"):
+        assert gone not in flat, gone
+    assert len(re.findall(r"\bw\.time\(", compare)) == 1
+    for gone in ("One that it kept is not, however long", "is not among those taken away for being short",
+                 "it is in the table, and pages", "A pack is done only once its marked settles' rows are written",
+                 "*Each was compared", "so a complete window left none out", "once the auditor has written it or kept it"):
+        assert gone not in whole, gone
+
+
+def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -> None:
+    """A mend of a kept settle is a change of its own. The text has no rules
+    for one, and no account of what the auditor does around an entry: that
+    is the code's, which the text names. What it says is for whoever reads
+    the table: an entry can change or go with no mend, so a settle's rows say
+    how it stands, and its entry does not."""
+    alerts = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    section = alerts[alerts.index("## Mending a kept settle\n") : alerts.index("## Retirement overdue\n")]
+    # The section whole: a sentence more of what a pass does is a sentence to hold to the code.
+    assert " ".join(section.split()) == (
+        "## Mending a kept settle "
+        "A settle that the auditor kept (`settle_quarantined`) and whose authorization is open and marked is not "
+        "written by Python, which does not write the settle that a lease says won for a marked authorization, and "
+        "nothing says that an auditor will come to it again: it can stay open until it is mended. A day on which "
+        "`settle_quarantined` fired is not a day that counts for a wider mark (`fastpath-deploy.md`, \"Marking "
+        "settles\"). That it did not fire does not say that none was kept: the kinds' row says when no alert "
+        "tells of an entry. "
+        "This text has no procedure for mending one and no rules for it, and no settle is written from it. A mend "
+        "is a change of its own: written for the entry at hand, from what was read of it, from the design "
+        "(`docs/design/fast-admission-terminals.md`, 4.4 and 4.5) and from the code as it is then, with its "
+        "tests, and reviewed as any change to the money path is. No tool writes a settle by hand. Until that "
+        "change is made nobody changes the entry or its rows by hand: they are read, each by its key, and written "
+        "down. "
+        "Nor does this text say what the auditor does around an entry by itself. That is the settle writer's and "
+        "the pending work's (`fastpath/internal/store/settlewrite.go`, and `pending.go` and `settlerows.go` in "
+        "`fastpath/internal/auditor`), with their tests, and a mend is written against them as they are at its "
+        "commit: an account of them here would be shorter than they are, and wrong somewhere. One thing of it is "
+        "for whoever reads the table: "
+        "**An entry can change, or go, with no mend**, unless it says `usage_unbooked`. An auditor can come to an "
+        "entry again, and what it does then is the code's: it can leave the entry as it is, give it another "
+        "reason, or take it out, and it takes one out for more causes than having written the settle. One that "
+        "says `usage_unbooked` it leaves as it is, whatever is booked later. Nothing here says that an auditor "
+        "will come to an entry. So an entry that is gone does not say that its settle is written, and one that "
+        "is there does not say that what its reason names is still so. What says how a settle stands is its "
+        "rows: the authorization, its reservation and what a settle writes, each read by its key."
+    )
+    # The one thing that is said of the writer, in the section, in the kinds' row and where going back reads
+    # the table: an entry that says that the usage is not booked is left as it is. Its case is the first
+    # of the three that decide what becomes of an entry, it writes nothing of the entry, and nothing
+    # else writes the table.
+    writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
+    function = writer[writer.index("func (s *Store) writeSettles(") : writer.index("// ReadQuarantined reads")]
+    cases = re.findall(r"^\t\t\tcase (.*):$", function, re.MULTILINE)
+    assert cases == ["reason == QuarantineUnbooked", 'has && got.Reason == ""', 'got.Reason != ""'], cases
+    assert function.count("\t\t\tcase reason == QuarantineUnbooked:\n"
+                          "\t\t\t\t// Its rows are written, and stay so; the usage, and the entry, are for\n"
+                          "\t\t\t\t// a hand.\n\t\t\t\tgot.Reason = reason\n"
+                          '\t\t\tcase has && got.Reason == "":\n') == 1
+    # Every line of the Go that names the table outside a comment, in a file that is no test's, by the
+    # file's path: three writes and one read, all in the writer's file, however a call is laid out.
+    assert _names_the_table(ROOT / "fastpath") == {"internal/store/settlewrite.go": [
+        'mutations = append(mutations, spanner.Delete("tr_lease_quarantine", spanner.Key{id}))',
+        'err := from.ReadWithOptions(ctx, "tr_lease_quarantine", stringKeySet(ids), []string{"authorization_id", "reason"},',
+        'return spanner.UpdateMap("tr_lease_quarantine", row), nil',
+        'return spanner.InsertMap("tr_lease_quarantine", row), nil',
+    ]}
+    assert function.count('spanner.Delete("tr_lease_quarantine", spanner.Key{id})') == 1
+    assert writer.count('spanner.UpdateMap("tr_lease_quarantine", row)') == 1
+    assert writer.count('spanner.InsertMap("tr_lease_quarantine", row)') == 1
+    # It is kept so only for a charge above zero that was not booked, as the row says.
+    assert writer.count("\t\tif out.Winners[i].Done == SettleWritten && w.Winner.Charge > 0 && unbooked[w.usageOf()] {\n"
+                        "\t\t\tout.Winners[i].Reason = QuarantineUnbooked\n") == 1
+    # The code that it names is there, with its tests.
+    for path in ("store/settlewrite.go", "store/settlewrite_test.go", "auditor/pending.go", "auditor/pending_test.go",
+                 "auditor/settlerows.go", "auditor/settlerows_test.go", "auditor/compare_record.go"):
+        assert (ROOT / "fastpath" / "internal" / path).is_file(), path
+    # The kinds' row: no rule of a mend's and no account of a pass, and of an entry that says that the
+    # usage is not booked, what it is and that it stays.
+    row = next(line for line in alerts.splitlines() if line.startswith("| `settle_quarantined` | "))
+    for sentence in (
+        # What a reason is: a name of the writer's, and no account of the rows.
+        "Its authorization may be missing, settled or open, whatever the reason says: it is read by its key.",
+        "Then `reason=`, and, where the writer names what was wrong, `diff=` with names of it, as "
+        "`record_compare_diff` has them, never a value: the first 16 where there are more, and then how many "
+        "more.",
+        "A reason is the writer's name for the check that the settle did not pass: `row_missing`, "
+        "`row_settled_otherwise`, `record_not_its_rows`, `reservation_not_open`, `record_unreadable` or "
+        "`usage_unbooked`.",
+        "What each check asks, and every case that ends in its name, is the code's (`settlerows.go` and "
+        "`compare_record.go` in `fastpath/internal/auditor`, and `fastpath/internal/store/settlewrite.go`, with "
+        "their tests): the name says which check and `diff=` names fields, not always all of them, and neither "
+        "says how the rows are, so they are read.",
+        "Each node's writer tells of at most 500 in each 30 seconds, counted from the first one that it told, and "
+        "its `settle rows:` line counts the others as `untold`.",
+        "An alert tells of a writer's result that names a reason, and not of an entry: the result of the writer "
+        "that wrote the entry, or of another that found the entry there. A writer that stopped before it told "
+        "leaves no alert of its own and nothing in `untold`. So an entry can have no alert, or more than one. |",
+        "`usage_unbooked`, the key has no row of counters, and the charge is above zero.",
+        "No follow-up of the key's windows was made with it, since its usage was not booked on the key.",
+        "The entry stays whatever is booked later, and does not say that the usage is still owed.",
+        'Nothing is mended by hand from this text: a mend is a change of its own ("Mending a kept settle" below). '
+        "An entry that does not say `usage_unbooked` can go, or come to say another reason, with no mend: so one "
+        "that is gone does not say that its settle is written. |",
+    ):
+        assert row.count(sentence) == 1, sentence
+    # The reasons that the row names are the writer's own, all of them and no other.
+    internal = ROOT / "fastpath" / "internal"
+    reasons = _reasons([path.read_text(encoding="utf-8") for path in sorted(internal.rglob("*.go"))
+                        if not path.name.endswith("_test.go")])
+    named = row[row.index("did not pass: ") : row.index(". What each check asks")]
+    assert sorted(re.findall(r"`(\w+)`", named)) == reasons and len(reasons) == 6, (named, reasons)
+    # Of a key's counters the row says where their writers are listed, and nothing of what removes them.
+    assert row.count("when it was kept, so find why: every writer of the key's counter rows is listed in "
+                     "`tests/test_key_limit_writer_inventory.py`.") == 1
+    assert "no deletion of a key" not in row and (ROOT / "tests" / "test_key_limit_writer_inventory.py").is_file()
+    # An alert is of a result that names a reason, whoever wrote the entry, and shows 16 names at most.
+    told = (internal / "auditor" / "settlerows.go").read_text(encoding="utf-8")
+    assert told.count('\t\tif result.Reason != "" && !w.tell(s, result.Reason) {\n') == 1
+    assert (internal / "auditor" / "compare.go").read_text(encoding="utf-8").count("\tmaxAlertFields = 16\n") == 1
+    # The control of the reasons' reader: a name that is declared otherwise is read too, and one
+    # that is given no plain string is refused.
+    assert _reasons(['const QuarantineOther = "other"\n', '\tQuarantineMore string = "more" // a note\n',
+                     "use(store.QuarantineOther, QuarantineMore)\n"]) == ["more", "other"]
+    with pytest.raises(AssertionError):
+        _reasons(["var QuarantineOther = reason()\n"])
+    with pytest.raises(AssertionError):
+        _reasons(['\tQuarantineOther = "other"\n', "use(QuarantineUnnamed)\n"])
+    # Nor is the start of a value taken for the whole of it, or a second value passed over, in the same
+    # source or another; the same value again is the same reason.
+    for more in ('\tQuarantineOther = "other" + "_v2"\n', '\tQuarantineOther = "another"\n',
+                 '\tQuarantineOther := "other"\n', "\tQuarantineOther = other.Reason\n"):
+        with pytest.raises(AssertionError):
+            _reasons(['\tQuarantineOther = "other"\n', more])
+        with pytest.raises(AssertionError):
+            _reasons(['\tQuarantineOther = "other"\n' + more])
+    assert _reasons(['\tQuarantineOther = "other"\n', 'const QuarantineOther = "other"\n']) == ["other"]
+    for gone in ("stays open, since Python", "is by the reason", "no authorization row with an id",
+                 "the reservation is missing or settled", "sealed for another winner", "At most 500 are told",
+                 "which writes no marked row", "A day on which one was kept", "by the writer that wrote it",
+                 "with those names", "which fields"):
+        assert gone not in section and gone not in row, gone
+    for gone in ("keeps to", "It writes only where", "A person's does what", "mends only what stood in its way",
+                 "only the key's counters are owed", "What was mended is not mended again", "as the workspace's was",
+                 "nothing looks at that column again", "terminal_at", "taken out by no pass", "writes the settle whole",
+                 "written by nobody as it stands",
+                 "settled_without_intent", "is never alone with its entry"):
+        assert gone not in section and gone not in row, gone
+    assert not re.search(r"^(?:\d\. |- )", section, re.MULTILINE)
+
+
+def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
+    """A window's part of `late` is the most that any one of its lines shows
+    of settles timed late that it has not said were short, a line that is not
+    complete too, with what a reading that stopped had not yet said of taken
+    for late short ones. The runbook said the sum of the last complete lines,
+    which the command no longer takes."""
+    whole = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
+    for sentence in (
+        "3. *The windows' late records were no more than a hundredth of N.* By the same command, over the "
+        "windows that count, its `late` is no more than a hundredth of N, and `over_2m` and `untimed` are 0 in "
+        "each.",
+        "A window's part of `late` is the most that any one of its lines shows of settles timed at 30 seconds "
+        "or more that it has not said were short, a line that is not complete too: `over_30s` less "
+        "`short_over_30s`, and "
+        "less the settles that a reading which stopped had timed and had not yet said of whether their record "
+        "is short (`settles` less `compared`, `record_missing`, `row_missing` and `short`), each of which is "
+        "taken for a late short one. One whose record was missing is not taken off, though that record could "
+        "have been short: `record_missing` fails the size by itself (2). A later line that shows fewer takes "
+        "nothing back.",
+        "Each window counts once: its part of `late` by the line that shows the most, as 3 says, and "
+        "everything else by the last of its lines that say `complete=true`;",
+        "a sum of `differing`, `record_missing`, `row_missing`, `untimed` or `over_2m` that is not 0, one of the "
+        "first three that is not 0 in any line of a window, which is to explain though a later line has it no "
+        "more, more late than a hundredth allows,",
+    ):
+        assert whole.count(sentence) == 1, sentence
+    # The two bounds are the comparer's, each on its own side: a lag of 30 s is late, and one of
+    # two minutes is not yet over two.
+    compare = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    assert "\tlateWarn       = 30 * time.Second\n" in compare and "\tlatePage       = 2 * time.Minute\n" in compare
+    assert compare.count("\tif lag >= lateWarn {\n\t\th.over30s++\n") == 1
+    assert compare.count("\tif lag > latePage {\n\t\th.over2m++\n") == 1
+    assert "ready after 30 seconds, a line" not in whole and "untimed or took two minutes" not in whole
+    assert "the sum of `over_30s` less `short_over_30s`" not in whole
+    assert "Each window counts once, by the last of its lines" not in whole
+    for gone in ("shows for certain", "a settle that differed", "a bound on the late records", "more than a hundredth late"):
+        assert gone not in whole, gone
+    # What the sentences say is what the command does: the regression case of the window whose
+    # incomplete line shows eleven late and whose complete line calls them short.
+    fields = dict.fromkeys(close_off.COUNTS, 0)
+    line = {**fields, "settles": 20, "compared": 20, "over_30s": 11, "short_over_30s": 0}
+    assert close_off.established_late(line) == 11
+    # A reading that stopped: eleven timed late, and nine not yet said of, each taken for a late short one.
+    assert close_off.established_late({**line, "compared": 11}) == 2
+    assert close_off.established_late({**line, "compared": 9}) == 0
+    # Those said of count as said: missing a record or a row, or short.
+    assert close_off.established_late({**line, "compared": 11, "short": 5, "record_missing": 3, "row_missing": 1}) == 11
+    assert close_off.established_late({**line, "short_over_30s": 4}) == 7
+    # One whose record was missing is timed with the rest and is not taken off, as the text says.
+    missed = {**fields, "settles": 1011, "compared": 1010, "record_missing": 1, "over_30s": 1}
+    assert close_off.established_late(missed) == 1
+    # And what the closing instructions name fails or passes as they say: a difference that the comparer
+    # takes for no fault is in none of those counts.
+    assert _close([_window(0, settles=1010, harmless=1010)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, differing=1)], through=5, of=1000)["faults"] == [
+        "differing=1", "explain has 1: each a window and a count that a line of it has above 0"]
+
+
+def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
+    """What a size or a day is closed off by is read at times that the runbook
+    states, and kept: a count read "now" is of rows written after the size's
+    end too, and a list written over is no longer the one to hold a later to."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", runbook, re.DOTALL)
+    # The marked rows are counted as of the size's start and as of its end.
+    counts = [block for block in blocks if "AS written" in block]
+    assert len(counts) == 1 and re.search(r"--read-timestamp=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", counts[0])
+    assert "--strong" not in counts[0]
+    flat = " ".join(runbook.split())
+    assert "with S, and then E, in place of the time" in flat
+    assert "The store keeps an instant for a day (`version_retention_period`)" in flat
+    # The store's lists are each kept: the first is what every later one is held to.
+    reads = [block for block in blocks if "> closeoff" in block]
+    assert len(reads) == 1 and "> closeoff-1.json" in reads[0] and "closeoff.json" not in runbook
+    assert "No file is written over" in flat
+    # The auditor's backlog is read of its own metric and subscription, from the end on.
+    ages = [block for block in blocks if "close_off.py age" in block]
+    assert len(ages) == 1
+    assert f"/projects/{close_off.AGE_PROJECT}/timeSeries" in ages[0]
+    assert f'metric.type = "{close_off.AGE_METRIC}"' in ages[0]
+    assert 'resource.labels.subscription_id = "auditor"' in ages[0]
+    assert f'resource.labels.project_id = "{close_off.AGE_PROJECT}"' in ages[0]
+    assert "refuses an answer that is not whole or is of another project or subscription" in flat
+    # The first list is one with nothing undecided: what is in no pack yet is in no list.
+    assert ("A read with an `undecided` row is no first list: a row that is in no pack yet is in none of its "
+            "list's, so nothing later could be held to it. The first list is the first read that was whole and "
+            "had no `undecided` row") in flat
+    assert 'interval.startTime=$E' in ages[0] and '--end "$E" age.json' in ages[0]
+    # The query is held whole: what an answer left out before it summed or chose is not in the answer.
+    assert as_the_shell_reads(ages[0]) == [
+        "E=2026-12-21T12:00:00Z",
+        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        f"https://monitoring.googleapis.com/v3/projects/{close_off.AGE_PROJECT}/timeSeries \\",
+        "--data-urlencode 'filter=resource.type = \"pubsub_subscription\" AND "
+        f'metric.type = "{close_off.AGE_METRIC}" AND resource.labels.project_id = "{close_off.AGE_PROJECT}" AND '
+        "resource.labels.subscription_id = \"auditor\"' \\",
+        '--data-urlencode "interval.startTime=$E" \\',
+        "--data-urlencode \"interval.endTime=$(python3 -c 'import datetime as d; "
+        "print(d.datetime.now(d.timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))')\" \\",
+        "> age.json",
+        'python3 scripts/fastpath/close_off.py age --end "$E" age.json',
+    ]
+    # The routers' totals are read by times of their own, not by how fresh a line is.
+    held = [block for block in blocks if "close_off.py held-back" in block]
+    assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
+    assert "--freshness" not in held[0]
+    # A short record is allowed only if a service named it as too large within the windows that count.
+    assert "a short record that only it sent is named by nobody and cannot be allowed" in flat
+    # A size's end is chosen, and the list stays until the size is closed off.
+    assert "E is a later time that a person chooses, and is written down before anything is read" in flat
