@@ -5,9 +5,10 @@ import asyncio
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -16,6 +17,8 @@ from trusted_router.storage_models import ProviderBenchmarkSample, UsageType
 SOURCE = "synthetic_long_output"
 CAP = 15_000
 MIN_OUTPUT = 7_000
+MIN_STREAM_TOKENS = 2_048
+MIN_STREAM_MS = 1_000
 # One public ID per distinct operator + upstream deployment. Do not expand
 # the paid set on discovery.
 ROUTES = (
@@ -41,6 +44,21 @@ ROUTES = (
 )
 
 
+def sustained_speed(sample: dict[str, Any]) -> float | None:
+    """Only receipt-verified streams with a meaningful text window compete."""
+    if sample["outcome"] not in {"complete", "short", "capped"}:
+        return None
+    tokens, ms, first = sample.get("stream_tokens"), sample.get("stream_ms"), sample.get("first_ms")
+    if type(tokens) is not int or type(ms) is not int or type(first) is not int:
+        return None
+    if tokens < MIN_STREAM_TOKENS or ms < MIN_STREAM_MS or first < 1:
+        return None
+    # The interval and first-text timestamp are rounded independently.
+    if first + ms > sample["elapsed_ms"] + 1:
+        return None
+    return 1000 * tokens / ms
+
+
 def published_results() -> list[dict[str, Any]]:
     """A dated snapshot, independent of availability and short-probe samples."""
     from trusted_router.catalog import MODELS, PROVIDERS, is_publicly_listed
@@ -55,10 +73,13 @@ def published_results() -> list[dict[str, Any]]:
                 continue
             if sample["outcome"] == "complete":
                 sample["speed"] = 1000 * sample["output"] / sample["elapsed_ms"]
+            if (rate := sustained_speed(sample)) is not None:
+                sample["stream_speed"] = rate
             grouped.setdefault(route, []).append(sample)
     rows = []
     for (slug, model), samples in grouped.items():
         speeds = [s["speed"] for s in samples if "speed" in s]
+        streams = [s["stream_speed"] for s in samples if "stream_speed" in s]
         canonical = canonical_public_model_id(model, MODELS)
         listed = canonical in MODELS and is_publicly_listed(MODELS[canonical])
         rows.append({
@@ -66,8 +87,13 @@ def published_results() -> list[dict[str, Any]]:
             "model": model, "href": f"/models/{canonical}" if listed else None,
             "samples": samples, "count": len(speeds), "best": max(speeds, default=None),
             "median": median(speeds) if len(speeds) >= 2 else None,
+            "stream_count": len(streams),
+            "stream_median": median(streams) if len(streams) >= 2 else None,
+            "stream_min": min(streams, default=None), "stream_max": max(streams, default=None),
         })
-    return sorted(rows, key=lambda r: (-(r["median"] or 0), -r["count"], r["model"], r["provider"]))
+    return sorted(rows, key=lambda r: (
+        -(r["stream_median"] or 0), -r["stream_count"], r["model"], r["provider"],
+    ))
 
 
 def writing_task(edition: int) -> str:
@@ -122,9 +148,26 @@ def projected_cost(provider: str, model: str) -> int | None:
                + token_cost_microdollars(6000, rates[0]) + token_cost_microdollars(CAP, rates[1]))
 
 
+class ReferenceEncoder(Protocol):
+    name: str
+
+    def encode_ordinary(self, text: str, /) -> list[int]: ...
+
+
+@dataclass
+class LongOutputSample(ProviderBenchmarkSample):
+    stream_tokens: int | None = None
+    stream_ms: int | None = None
+    reasoning_tokens: int | None = None
+    gateway_cap: bool = False
+
+
 async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: str,
-                  edition: int, region: str) -> ProviderBenchmarkSample:
-    sample = ProviderBenchmarkSample(
+                  edition: int, region: str, encoder: ReferenceEncoder) -> LongOutputSample:
+    """Supply tiktoken.get_encoding("o200k_base") from the offline benchmark runner."""
+    if encoder.name != "o200k_base":
+        raise ValueError("The long-output benchmark requires o200k_base")
+    sample = LongOutputSample(
         id="long-" + uuid.uuid4().hex, model=model, provider=provider, provider_name=provider,
         status="error", usage_type=UsageType.CREDITS, streamed=True, source=SOURCE, region=region,
     )
@@ -150,7 +193,10 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
     }
     receipt: dict[str, object] = {}
     done = False
-    reasoning = 0
+    reasoning = None
+    first_text = last_text = 0.0
+    fragments: list[str] = []
+    gateway_stop = False
     try:
         async with asyncio.timeout(210), client.stream(
             "POST", "https://api.trustedrouter.com/v1/chat/completions",
@@ -171,10 +217,19 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
                 if "error" in event:
                     sample.error_type = "stream_error"
                     return sample
+                if event.get("tr_finish_reason") == "cap_reached":
+                    sample.gateway_cap = True
+                elif event.get("tr_finish_reason"):
+                    gateway_stop = True
                 for choice in event.get("choices") or []:
                     content = (choice.get("delta") or {}).get("content")
-                    if isinstance(content, str) and content.strip() and not sample.first_token_milliseconds:
-                        sample.first_token_milliseconds = elapsed()
+                    if isinstance(content, str) and content:
+                        if first_text:
+                            last_text = time.perf_counter()
+                            fragments.append(content)
+                        elif content.strip():
+                            first_text = time.perf_counter()
+                            sample.first_token_milliseconds = max(1, round(1000 * (first_text - started)))
                     reason = choice.get("finish_reason")
                     if reason:
                         sample.finish_reason = reason if reason in {"stop", "length"} else "other"
@@ -196,17 +251,30 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         return sample
     finally:
         sample.elapsed_milliseconds = elapsed()
-    if not done or sample.finish_reason not in ("length", "stop"):
+    if type(reasoning) is int and reasoning >= 0:
+        sample.reasoning_tokens = reasoning
+    if not done or gateway_stop or sample.finish_reason not in ("length", "stop"):
+        sample.error_type = "incomplete"
+    elif sample.gateway_cap and sample.finish_reason != "length":
         sample.error_type = "incomplete"
     elif not expected.items() <= receipt.items():
         sample.error_type = "missing_receipt"
     elif not sample.first_token_milliseconds or sample.input_tokens <= 0 or sample.output_tokens <= 0:
         sample.error_type = "missing_usage_or_content"
-    elif sample.finish_reason == "length" or sample.output_tokens > CAP:
-        sample.error_type = "truncated"
-    elif type(reasoning) is not int or reasoning < 0 or sample.output_tokens - reasoning < MIN_OUTPUT:
-        sample.error_type = "short_output"
+    elif sample.output_tokens > CAP or (reasoning is not None and (
+        sample.reasoning_tokens is None or sample.reasoning_tokens > sample.output_tokens
+    )):
+        sample.error_type = "invalid_usage"
     else:
-        sample.status = "success"
-        sample.speed_tokens_per_second = round(1000 * sample.output_tokens / sample.elapsed_milliseconds, 3)
+        # Count after timing, across chunk boundaries. Never retain text on the sample.
+        if fragments and (duration := round(1000 * (last_text - first_text))) > 0:
+            sample.stream_tokens = len(encoder.encode_ordinary("".join(fragments)))
+            sample.stream_ms = duration
+        if sample.finish_reason == "length":
+            sample.error_type = "truncated"
+        elif sample.output_tokens - (sample.reasoning_tokens or 0) < MIN_OUTPUT:
+            sample.error_type = "short_output"
+        else:
+            sample.status = "success"
+            sample.speed_tokens_per_second = round(1000 * sample.output_tokens / sample.elapsed_milliseconds, 3)
     return sample

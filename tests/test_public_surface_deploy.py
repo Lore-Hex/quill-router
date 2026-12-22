@@ -403,6 +403,9 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
                 {"name": "TR_FASTPATH_SETTLE_FOLLOWUPS", "value": control_value},
                 {"name": "TR_FASTPATH_MARKED_SETTLES", "value": "true"},
                 {"name": "TR_FASTPATH_SETTLE_MARK_PERCENT", "value": "10"},
+                {"name": "TR_FASTPATH_MARKED_HEARTBEATS", "value": "true"},
+                {"name": "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "value": "ws-one"},
+                {"name": "TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "value": "10"},
             ]
             response = json.dumps(revision, separators=(",", ":"))
         responses.append((pattern, response))
@@ -425,6 +428,7 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
         assert settings.service_surface == "public"
         assert settings.fastpath_settle_followups is (control_value == "true")
         assert settings.stripe_secret_key is None and not settings.fastpath_marked_settles
+        assert not settings.fastpath_marked_heartbeats and settings.fastpath_heartbeat_mark_percent == 0
 
 
 def _traffic_calls(run) -> list[list[str]]:

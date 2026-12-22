@@ -53,3 +53,16 @@ TR_FASTPATH_ENABLER_INCLUDE="45819281-0ce9-4811-a0cd-c660ab3a116d,84cbb802-e054-
 # how to stop: empty and 0 here stop new marks, and what is marked stays so.
 TR_FASTPATH_SETTLE_MARK_WORKSPACES=""
 TR_FASTPATH_SETTLE_MARK_PERCENT="0"
+
+# TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES and TR_FASTPATH_HEARTBEAT_MARK_PERCENT:
+# whose leased streams carry the second mark, so their heartbeats live in the
+# lease (step 12 of docs/design/fast-admission-terminals.md;
+# services/fastpath_marks.py). The workspaces named are comma-separated and
+# each is one that the pilot covers and whose settles are marked, and the
+# percent is of all workspaces by a hash of the id (requiring settle marks at
+# 100). Rendered by rollout.sh, for Python's own admissions and, through the
+# edge policy, for the edge's. Nobody yet: the first second mark waits for
+# step 12's gate readers and its runbook. Empty and 0 here stop new second
+# marks, and live second-marked streams keep theirs until they end.
+TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=""
+TR_FASTPATH_HEARTBEAT_MARK_PERCENT="0"
