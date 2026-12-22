@@ -779,9 +779,11 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	if cfg.edgeMade != nil {
 		cfg.edgeMade(e)
 	}
-	// The snapshot's and the policy's polls, the shadow comparator, and the
-	// settles minute worker, beside the server and never in its way; with none
-	// configured this returns at once.
+	// The snapshot's and the policy's polls, the shadow comparator, the
+	// settles and heartbeats minute workers, and the pass totals writer run
+	// beside the server; the server waits for the pass totals start lines
+	// before accepting any request so every timer emits an all-zero start line
+	// before any pass can complete.
 	edgeRunCtx, stopEdgeRun := context.WithCancel(p.ctx)
 	edgeRunDone := make(chan struct{})
 	p.run("edge snapshot", func(ctx context.Context) error {
@@ -796,24 +798,33 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		BaseContext: func(net.Listener) context.Context { return requests }}
 	p.run("edge", func(ctx context.Context) error {
 		defer stopEdgeRun()
-		served := make(chan error, 1)
-		go func() { served <- srv.Serve(ln) }()
-		var err error
-		select {
-		case err = <-served:
-		case <-ctx.Done():
-			stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
-			_ = srv.Shutdown(stopping)
-			cancel()
-			err = <-served
-		}
-		// A server that failed, not one shut down, fails the process at
-		// once, whatever the context did meanwhile; either way it is
-		// closed, its connections with it, and its handlers waited for.
-		if !errors.Is(err, http.ErrServerClosed) {
-			p.fail(fmt.Errorf("service: edge: %w", err))
+		if ctx.Err() == nil {
+			select {
+			case <-e.PassTotalsStarted():
+				if ctx.Err() == nil {
+					served := make(chan error, 1)
+					go func() { served <- srv.Serve(ln) }()
+					var err error
+					select {
+					case err = <-served:
+					case <-ctx.Done():
+						stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
+						_ = srv.Shutdown(stopping)
+						cancel()
+						err = <-served
+					}
+					// A server that failed, not one shut down, fails the process at
+					// once, whatever the context did meanwhile; either way it is
+					// closed, its connections with it, and its handlers waited for.
+					if !errors.Is(err, http.ErrServerClosed) {
+						p.fail(fmt.Errorf("service: edge: %w", err))
+					}
+				}
+			case <-ctx.Done():
+			}
 		}
 		_ = srv.Close()
+		_ = ln.Close()
 		endRequests()
 		handlers.wait()
 		// The decide path's refunds run beside its passes, and its inserts'

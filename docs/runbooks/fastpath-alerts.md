@@ -693,7 +693,7 @@ and the read of the request's headers fall outside every phase: a small
     done when the pass ended. Every pass counted in `passes` is in one `added`
     bucket and one `status`.
   - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
-    whose docstring says how it bounds a span.
+    which implements the journal span bounds directly in code.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so no request waits on a log write; lines that

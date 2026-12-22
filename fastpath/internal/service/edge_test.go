@@ -2545,3 +2545,260 @@ func TestServiceEdgeTransportTimesFinalFlushAndDisablesHTTP2(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *testing.T) {
+	const (
+		authTotalPrefix   = "fastpath edge pass total: "
+		settleTotalPrefix = "fastpath edge settle pass total: "
+		hbTotalPrefix     = "fastpath edge heartbeat pass total: "
+	)
+	zeroTotals := `{"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+		`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
+
+	t.Run("queued_settle_with_refused_dial_waits_for_all_zero_start_lines", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			now := startedAt
+			getClock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setClock := func(ts time.Time) {
+				clockMu.Lock()
+				now = ts
+				clockMu.Unlock()
+			}
+
+			inStartWrite := make(chan struct{})
+			var blockOnce sync.Once
+			releaseStart := make(chan struct{})
+			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+			defer unblockStart()
+
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				line := fmt.Sprintf(format, args...)
+				if strings.HasPrefix(line, authTotalPrefix) && strings.Contains(line, " last=0 ") {
+					blockOnce.Do(func() {
+						close(inStartWrite)
+						<-releaseStart
+					})
+				}
+				logMu.Lock()
+				lines = append(lines, line)
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19131)
+			cfg := Defaults()
+			// Leave SnapshotURL and PolicyURL empty so Settles and Heartbeats
+			// configs are both nil.
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = getClock
+			cfg.edgeDial = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockStart()
+				cancel()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			e := <-made
+			<-inStartWrite
+
+			// Queue a settle request on edgeLn while the start lines are still
+			// blocked. The server must not accept it until the start lines have
+			// finished writing.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			go func() {
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+
+			synctest.Wait()
+			select {
+			case code := <-settleStatus:
+				t.Fatalf("queued settle completed with status %d while start write was still blocked", code)
+			case err := <-settleErr:
+				t.Fatalf("queued settle errored while start write was still blocked: %v", err)
+			default:
+			}
+			if c := e.SettlePassCounts(); c.Passes != 0 {
+				t.Fatalf("settle pass ran before start lines finished: %+v", c)
+			}
+
+			setClock(time.UnixMilli(1_788_307_141_000).UTC())
+			unblockStart()
+
+			select {
+			case code := <-settleStatus:
+				if code != http.StatusBadGateway {
+					t.Fatalf("queued settle status = %d, want 502", code)
+				}
+			case err := <-settleErr:
+				t.Fatalf("queued settle error: %v", err)
+			}
+
+			setClock(time.UnixMilli(1_788_307_142_000).UTC())
+			cancel()
+			<-done
+			if runErr != nil {
+				t.Fatalf("service lifecycle error = %v, want nil", runErr)
+			}
+
+			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line = %s, want all-zero start line at 1788307140000", prefix, got[0])
+				}
+				if !strings.Contains(got[1], " last=1 ") {
+					t.Fatalf("%q final line = %s, want last=1", prefix, got[1])
+				}
+			}
+			settleLines := linesWith(settleTotalPrefix)
+			if !strings.Contains(settleLines[1], `"passes":1,"aborted":0,"cut":1,`) ||
+				!strings.Contains(settleLines[1], `"status":{"none":1}}`) {
+				t.Fatalf("settle final line = %s, want passes=1 cut=1 status none=1", settleLines[1])
+			}
+		})
+	})
+
+	t.Run("cancelled_before_start_still_writes_all_zero_start_lines_without_serving", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				logMu.Lock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19132)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			// Cancel the lifecycle context before p.edge starts its workers.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := lifecycle(ctx, func(p *parts) {
+				p.failStop = FailStop
+				if err := p.edge(cfg, &store.Store{}); err != nil {
+					p.startFailed(ctx, err)
+				}
+			})
+			if err != nil {
+				t.Fatalf("cancelled lifecycle error = %v, want nil", err)
+			}
+
+			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines on early cancel = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line on early cancel = %s, want all-zero start line", prefix, got[0])
+				}
+				if !strings.Contains(got[1], "started_ms=1788307140000 last=1 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q final line on early cancel = %s, want all-zero last=1 line", prefix, got[1])
+				}
+			}
+		})
+	})
+}

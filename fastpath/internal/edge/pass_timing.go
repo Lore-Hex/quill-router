@@ -307,11 +307,12 @@ type passTrace struct {
 	// HTTP/1 responses for timed passes alone.
 	body         time.Duration
 	readingSince time.Time
-	// callerDone is whether the incoming request's context was done when the
-	// pass ended, sampled under mu in finish.
-	callerDone bool
-	ended      time.Time
-	caller     *callerBody
+	// callerDone is whether the incoming request's context was done or a write
+	// to the caller had failed before the pass's end time was taken in finish.
+	callerDone        bool
+	callerWriteFailed bool
+	ended             time.Time
+	caller            *callerBody
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -388,18 +389,31 @@ func (p *passTrace) unbindConn() {
 	}
 }
 
-// finish samples the pass's end, the incoming request context's state and its
-// phases under one hold of mu, so a pending body read or a caller leaving
-// after the pass ended cannot change them.
+func (p *passTrace) wasEntered() bool {
+	p.mu.Lock()
+	entered := p.entered
+	p.mu.Unlock()
+	return entered
+}
+
+func (p *passTrace) markCallerWriteFailed() {
+	p.mu.Lock()
+	p.callerWriteFailed = true
+	p.mu.Unlock()
+}
+
+// finish checks whether the caller has gone before taking the pass's end time
+// and its phases under one hold of mu, so a caller cancellation after the
+// recorded end or a pending body read cannot change them.
 func (p *passTrace) finish(ctx context.Context) (time.Time, passPhases, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.entered {
 		return time.Time{}, passPhases{}, false
 	}
+	p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
 	done := p.now()
 	p.ended = done
-	p.callerDone = ctx != nil && ctx.Err() != nil
 	return done, p.phasesLocked(done), true
 }
 
@@ -681,9 +695,12 @@ type passTimer struct {
 	lines int
 
 	// Lock order for passTimer: flushMu before mu. No path acquires flushMu
-	// while holding mu.
-	flushMu     sync.Mutex
-	flushedLast bool
+	// while holding mu. startLine holds the all-zero start snapshot captured at
+	// creation so no later snapshot of this timer can precede it.
+	flushMu      sync.Mutex
+	startLine    string
+	startWritten bool
+	flushedLast  bool
 
 	mu      sync.Mutex
 	started time.Time // the first pass of the un-emitted tally in period, on the real clock
@@ -748,7 +765,7 @@ func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.R
 	if clock == nil {
 		clock = time.Now
 	}
-	return &passTimer{
+	pt := &passTimer{
 		prefix:        prefix,
 		totalPrefix:   totalPrefix,
 		process:       process,
@@ -764,6 +781,8 @@ func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.R
 		out:           make(chan string, passQueue),
 		writerStopped: make(chan struct{}),
 	}
+	pt.startLine = pt.formatTotals(0, startedMS, pt.total)
+	return pt
 }
 
 // start is a trace for a request this timer times, nil for any other. It
@@ -830,6 +849,9 @@ func (pt *passTimer) observePhases(done time.Time, s passPhases, aborted bool) {
 	if s.status > 0 {
 		status = strconv.Itoa(s.status)
 	}
+	// A pass without a received response status is never aborted: no response
+	// copy began, including when the transport panicked before headers.
+	aborted = aborted && s.status > 0
 	cut := !s.callerDone && (aborted || s.status == 0)
 	for _, t := range []*passTally{&pt.total, &pt.period} {
 		t.passes++
@@ -869,19 +891,34 @@ func (pt *passTimer) observePhases(done time.Time, s passPhases, aborted bool) {
 	}
 }
 
-// flushTotals writes the timer's running totals whole. The time and totals
-// are taken under the lock that a count takes so the line holds exactly what
-// was counted by its time. After last=1 is written, no further totals line is
-// written.
+// flushTotals writes the timer's running totals whole, preceded by its
+// all-zero start line if not yet written. The time and totals are taken under
+// the lock that a count takes so the line holds exactly what was counted by
+// its time. After last=1 is written, no further totals line is written.
 func (pt *passTimer) flushTotals(last bool) {
 	if pt == nil {
 		return
 	}
 	pt.flushMu.Lock()
 	defer pt.flushMu.Unlock()
-	if line := pt.snapshotTotalsLocked(last); line != "" {
+	start := pt.takeStartLocked()
+	line := pt.snapshotTotalsLocked(last)
+	if start != "" {
+		pt.logf("%s", start)
+	}
+	if line != "" {
 		pt.logf("%s", line)
 	}
+}
+
+// takeStartLocked returns the timer's captured all-zero start line once while
+// holding flushMu, returning "" once it has been taken or after last=1.
+func (pt *passTimer) takeStartLocked() string {
+	if pt.startWritten || pt.flushedLast {
+		return ""
+	}
+	pt.startWritten = true
+	return pt.startLine
 }
 
 // snapshotTotalsLocked formats the timer's running totals line while holding
@@ -892,7 +929,19 @@ func (pt *passTimer) snapshotTotalsLocked(last bool) string {
 	}
 	pt.mu.Lock()
 	at := pt.clock().UnixMilli()
-	t := pt.total
+	ended := 0
+	if last {
+		ended = 1
+	}
+	line := pt.formatTotals(ended, at, pt.total)
+	pt.mu.Unlock()
+	if last {
+		pt.flushedLast = true
+	}
+	return line
+}
+
+func (pt *passTimer) formatTotals(ended int, at int64, t passTally) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `{"passes":%d,"aborted":%d,"cut":%d,"added":{`, t.passes, t.aborted, t.cut)
 	for i, k := range addedBuckets {
@@ -906,15 +955,8 @@ func (pt *passTimer) snapshotTotalsLocked(last bool) string {
 		status = map[string]int64{}
 	}
 	fmt.Fprintf(&b, `},"status":%s}`, jsonOf(status))
-	totals := b.String()
-	pt.mu.Unlock()
-	ended := 0
-	if last {
-		ended = 1
-		pt.flushedLast = true
-	}
 	return fmt.Sprintf("%sprocess=%s started_ms=%d last=%d at_ms=%d totals=%s",
-		pt.totalPrefix, pt.process, pt.startedMS, ended, at, totals)
+		pt.totalPrefix, pt.process, pt.startedMS, ended, at, b.String())
 }
 
 // countsLine is a period's counts, over took (its first pass to the pass
@@ -993,19 +1035,84 @@ func (pt *passTimer) flush() {
 	}
 	pt.flushMu.Lock()
 	defer pt.flushMu.Unlock()
+	start := pt.takeStartLocked()
+	line := pt.snapshotTotalsLocked(true)
 	if counts != "" {
 		pt.logf("%s", counts)
 	}
-	if line := pt.snapshotTotalsLocked(true); line != "" {
+	if start != "" {
+		pt.logf("%s", start)
+	}
+	if line != "" {
 		pt.logf("%s", line)
+	}
+}
+
+// PassTotalsStarted returns a channel closed once each pass timer's all-zero
+// start line has been written. A caller that serves the edge waits on it
+// before accepting requests so no pass completes before its timer's start line
+// is emitted.
+func (e *Edge) PassTotalsStarted() <-chan struct{} {
+	if e.passTotalsStarted == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return e.passTotalsStarted
+}
+
+func (e *Edge) markPassTotalsStarted() {
+	if e.passTotalsStarted != nil {
+		e.passTotalsStartedOnce.Do(func() { close(e.passTotalsStarted) })
+	}
+}
+
+// flushStartPassTotals writes each pass timer's captured all-zero start line
+// once, holding each timer's flushMu across its write so no later snapshot of
+// that timer can precede its start line.
+func (e *Edge) flushStartPassTotals() {
+	timers := [3]*passTimer{e.passes, e.settlePasses, e.heartbeatPasses}
+	var starts [3]string
+	var locked [3]bool
+	defer func() {
+		for i := len(timers) - 1; i >= 0; i-- {
+			if locked[i] {
+				timers[i].flushMu.Unlock()
+			}
+		}
+	}()
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		pt.flushMu.Lock()
+		locked[i] = true
+	}
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		starts[i] = pt.takeStartLocked()
+	}
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		if starts[i] != "" {
+			pt.logf("%s", starts[i])
+		}
+		locked[i] = false
+		pt.flushMu.Unlock()
 	}
 }
 
 // flushPassTotals captures every pass timer's totals snapshot before writing
 // any line, so a blocked write on one timer never delays another timer's
-// snapshot across a time boundary.
+// snapshot across a time boundary. Any unwritten start line is written before
+// its timer's later snapshot.
 func (e *Edge) flushPassTotals(last bool, counts [3]string) {
 	timers := [3]*passTimer{e.passes, e.settlePasses, e.heartbeatPasses}
+	var starts [3]string
 	var lines [3]string
 	var locked [3]bool
 	defer func() {
@@ -1026,6 +1133,7 @@ func (e *Edge) flushPassTotals(last bool, counts [3]string) {
 		if pt == nil {
 			continue
 		}
+		starts[i] = pt.takeStartLocked()
 		lines[i] = pt.snapshotTotalsLocked(last)
 	}
 	for i, pt := range timers {
@@ -1035,6 +1143,9 @@ func (e *Edge) flushPassTotals(last bool, counts [3]string) {
 		if counts[i] != "" {
 			pt.logf("%s", counts[i])
 		}
+		if starts[i] != "" {
+			pt.logf("%s", starts[i])
+		}
 		if lines[i] != "" {
 			pt.logf("%s", lines[i])
 		}
@@ -1043,13 +1154,12 @@ func (e *Edge) flushPassTotals(last bool, counts [3]string) {
 	}
 }
 
-// runPassTotals writes each pass timer's running totals at once when it
-// starts and then every minute whether or not any pass came, until ctx ends.
-// FlushPasses writes the last=1 lines at shutdown.
+// runPassTotals starts the periodic ticker, writes each pass timer's captured
+// all-zero start line even if ctx is already cancelled, signals
+// PassTotalsStarted, and then writes running totals every minute whether or
+// not any pass came until ctx ends. FlushPasses writes the last=1 lines at
+// shutdown.
 func (e *Edge) runPassTotals(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
 	every := e.cfg.ShadowEvery
 	if every <= 0 && e.passes != nil {
 		every = e.passes.every
@@ -1057,12 +1167,15 @@ func (e *Edge) runPassTotals(ctx context.Context) {
 	if every <= 0 {
 		every = time.Minute
 	}
-	e.flushPassTotals(false, [3]string{})
+	// Start the ticker before writing the initial batch so a blocked startup
+	// write does not push the first periodic snapshot back by another minute.
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	e.flushStartPassTotals()
+	e.markPassTotalsStarted()
 	if ctx.Err() != nil {
 		return
 	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1078,9 +1191,10 @@ func (e *Edge) runPassTotals(ctx context.Context) {
 
 // FlushPasses ends the passes' timing at shutdown, once the edge's handlers
 // and Run have returned: the lines still queued are written, then the last
-// period's counts and each timer's last=1 totals line, and any queued reverse
-// proxy error lines are drained. A pass after it is counted, its lines
-// dropped, and no further totals line is written.
+// period's counts and each timer's last=1 totals line (preceded by its
+// all-zero start line if unwritten), and any queued reverse proxy error lines
+// are drained. A pass after it is counted, its lines dropped, and no further
+// totals line is written.
 func (e *Edge) FlushPasses() {
 	timers := [3]*passTimer{e.passes, e.settlePasses, e.heartbeatPasses}
 	var counts [3]string
@@ -1093,6 +1207,7 @@ func (e *Edge) FlushPasses() {
 	}
 	if anyOpen {
 		e.flushPassTotals(true, counts)
+		e.markPassTotalsStarted()
 	}
 	e.proxyErrors.flush()
 }
@@ -1274,8 +1389,10 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	if r.ProtoMajor < 2 && pass.caller != nil {
-		w = &closeOnUnreadResponse{ResponseWriter: w, body: pass.caller}
+	w = &passResponseWriter{
+		ResponseWriter: w,
+		pass:           pass,
+		closeOnUnread:  r.ProtoMajor < 2 && pass.caller != nil,
 	}
 	pt := pass.timer
 	if pt == nil {

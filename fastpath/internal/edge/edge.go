@@ -226,11 +226,15 @@ type Edge struct {
 	tickets    *ticketClient
 	// passes times the authorizes, settlePasses times the settles and
 	// heartbeatPasses times the heartbeats passed to Python (pass_timing.go).
-	// proxyErrors buffers the reverse proxy's ErrorLog writes off the request path.
-	passes          *passTimer
-	settlePasses    *passTimer
-	heartbeatPasses *passTimer
-	proxyErrors     *proxyErrorLog
+	// passTotalsStarted closes once each timer's all-zero start line has been
+	// written. proxyErrors buffers the reverse proxy's ErrorLog writes off the
+	// request path.
+	passes                *passTimer
+	settlePasses          *passTimer
+	heartbeatPasses       *passTimer
+	passTotalsStarted     chan struct{}
+	passTotalsStartedOnce sync.Once
+	proxyErrors           *proxyErrorLog
 }
 
 type cachedBoot struct {
@@ -294,13 +298,14 @@ func New(cfg Config) (*Edge, error) {
 	process := hex.EncodeToString(proc[:])
 	startedMS := cfg.Clock().UnixMilli()
 	e := &Edge{
-		cfg:             cfg,
-		process:         process,
-		boots:           map[string]cachedBoot{},
-		passes:          newPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
-		settlePasses:    newSettlePassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
-		heartbeatPasses: newHeartbeatPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
-		proxyErrors:     newProxyErrorLog(timingLogf, proxyErrorQueue),
+		cfg:               cfg,
+		process:           process,
+		boots:             map[string]cachedBoot{},
+		passes:            newPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		settlePasses:      newSettlePassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		heartbeatPasses:   newHeartbeatPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		passTotalsStarted: make(chan struct{}),
+		proxyErrors:       newProxyErrorLog(timingLogf, proxyErrorQueue),
 	}
 	transport := tracedTransport{base: cfg.Transport}
 	if cfg.Snapshot.URL != nil {
@@ -680,10 +685,13 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // body which failed to read (a malformed chunk) closes the connection
 // after the answer, so the bytes after it are never read as a request.
 //
-// For a timed pass, forward installs closeOnUnreadResponse on HTTP/1
-// responses so a final response written before callerBody has reached its
-// end (such as an early 413 from Python) sets Connection: close instead of
-// letting Go's server drain the remaining body inside the response write.
+// For a timed pass, forward installs passResponseWriter on the response so
+// a final HTTP/1 response written after the pass entered RoundTrip and before
+// callerBody has reached its end (such as an early 413 from Python) sets
+// Connection: close instead of letting Go's server drain the remaining body
+// inside the response write, while a local proxy refusal before RoundTrip
+// keeps Go's own connection reuse. It also records any failed write or flush
+// to the caller on the pass trace.
 type callerBody struct {
 	io.ReadCloser
 	hasLength bool
@@ -713,31 +721,48 @@ func (b *callerBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// closeOnUnreadResponse sets Connection: close on a final HTTP/1 response
-// written before the caller's body has reached its end.
-type closeOnUnreadResponse struct {
+// passResponseWriter wraps the ResponseWriter for a timed pass. On HTTP/1
+// requests with a non-empty caller body, it sets Connection: close on a final
+// response only once the pass has entered RoundTrip if the caller's body has
+// not reached its end. On every timed pass it records failed writes and
+// flushes to the caller so finish counts the caller as gone even if the
+// failure arrives before context cancellation.
+type passResponseWriter struct {
 	http.ResponseWriter
-	body *callerBody
-	done bool
+	pass          *passTrace
+	closeOnUnread bool
+	done          bool
 }
 
-func (w *closeOnUnreadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *closeOnUnreadResponse) WriteHeader(code int) {
+func (w *passResponseWriter) WriteHeader(code int) {
 	if !w.done && (code < 100 || code >= 200) {
 		w.done = true
-		if !w.body.ended.Load() {
+		if w.closeOnUnread && w.pass.wasEntered() && !w.pass.caller.ended.Load() {
 			w.Header().Set("Connection", "close")
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
-func (w *closeOnUnreadResponse) Write(p []byte) (int, error) {
+func (w *passResponseWriter) Write(p []byte) (int, error) {
 	if !w.done {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil || n < len(p) {
+		w.pass.markCallerWriteFailed()
+	}
+	return n, err
+}
+
+func (w *passResponseWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.pass.markCallerWriteFailed()
+	}
+	return err
 }
 
 // Run polls the routing snapshot and the edge policy and runs the shadow

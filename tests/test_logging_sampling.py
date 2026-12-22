@@ -1409,9 +1409,10 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     assert "`cut=true`" in runbook
     assert '{"passes":N,"aborted":N,"cut":N,"added":' in runbook
     assert "written whole at once when the writer starts (`last=0`)" in normalized
+    assert "whose docstring" not in normalized
     assert (
         "The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818), "
-        "whose docstring says how it bounds a span."
+        "which implements the journal span bounds directly in code."
     ) in normalized
 
     totals_entries = [

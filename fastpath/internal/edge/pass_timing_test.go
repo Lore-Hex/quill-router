@@ -810,9 +810,10 @@ func TestFlushPassesWritesTheQueueThenTheLastPeriod(t *testing.T) {
 				totalIdx = i
 			}
 		}
-		if len(counts) != 1 || fields(t, counts[0])["passes"] != "2" || len(totals) != 1 ||
+		if len(counts) != 1 || fields(t, counts[0])["passes"] != "2" || len(totals) != 2 ||
 			lastSlowIdx < 0 || countsIdx <= lastSlowIdx || totalIdx <= countsIdx ||
-			!strings.Contains(totals[0], " last=1 ") {
+			!strings.Contains(totals[0], " last=0 ") || !strings.Contains(totals[0], `"passes":0`) ||
+			!strings.Contains(totals[1], " last=1 ") || !strings.Contains(totals[1], `"passes":2`) {
 			t.Fatalf("the last period's counts and totals: %v", all)
 		}
 		// A pass after it is still counted; its line is dropped.
@@ -854,7 +855,8 @@ func TestAPeriodsCountsAreWrittenByThePassAfterIt(t *testing.T) {
 		t0 := time.Now()
 		pass := func(at time.Duration) *passTrace {
 			i := t0.Add(at)
-			return &passTrace{arrived: i, forwarded: i, gotConn: i, wrote: i, headers: i, reused: true, wasIdle: true}
+			return &passTrace{arrived: i, forwarded: i, gotConn: i, wrote: i, headers: i, status: http.StatusOK,
+				reused: true, wasIdle: true}
 		}
 		pt.observe(pass(0), t0.Add(10*time.Millisecond), false)
 		pt.observe(pass(30*time.Second), t0.Add(30*time.Second), true)
@@ -1029,8 +1031,10 @@ func TestFlushPassesDrainsABacklogThenWritesTheCounts(t *testing.T) {
 		unblock()
 		atOnce(t, flushed, "FlushPasses did not return once the writer was released")
 		all := logs.with("")
-		if got := logs.with(slowPrefix); len(got) != 5 || len(all) != 7 ||
-			!strings.HasPrefix(all[5], countsPrefix) || !strings.HasPrefix(all[6], totalPrefix) {
+		if got := logs.with(slowPrefix); len(got) != 5 || len(all) != 8 ||
+			!strings.HasPrefix(all[5], countsPrefix) ||
+			!strings.HasPrefix(all[6], totalPrefix) || !strings.Contains(all[6], " last=0 ") ||
+			!strings.HasPrefix(all[7], totalPrefix) || !strings.Contains(all[7], " last=1 ") {
 			t.Fatalf("after the flush: %v", all)
 		}
 	})
@@ -1309,6 +1313,7 @@ func TestAddedBucketsAtBoundariesAndOrder(t *testing.T) {
 					gotConn:   t0.Add(15 * time.Millisecond),
 					wrote:     t0.Add(30 * time.Millisecond),
 					headers:   t0.Add(30*time.Millisecond + python),
+					status:    http.StatusOK,
 					reused:    true,
 					wasIdle:   true,
 				}
@@ -2751,6 +2756,10 @@ func TestProxyRefusalBeforeRoundTripIsNotCounted(t *testing.T) {
 				if resp.StatusCode != http.StatusBadGateway {
 					t.Fatalf("%s status = %d, want 502", tc.path, resp.StatusCode)
 				}
+				if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+					t.Fatalf("%s local proxy refusal set Connection: close (close=%v headers=%v)",
+						tc.path, resp.Close, resp.Header)
+				}
 			}
 			synctest.Wait()
 			h.edge.FlushPasses()
@@ -2786,6 +2795,10 @@ func TestProxyRefusalBeforeRoundTripIsNotCounted(t *testing.T) {
 			})
 			if resp.StatusCode != http.StatusBadGateway {
 				t.Fatalf("status = %d, want 502", resp.StatusCode)
+			}
+			if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+				t.Fatalf("settle local proxy refusal set Connection: close (close=%v headers=%v)",
+					resp.Close, resp.Header)
 			}
 			h.waitInflight()
 			synctest.Wait()
@@ -3183,9 +3196,9 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 				close(flushed)
 			}()
 			stillHeld(t, flushed, "FlushPasses returned with proxy ErrorLog writer held")
-			if len(logs.with(totalPrefix)) != 1 || len(logs.with(settleTotalPrefix)) != 1 ||
-				len(logs.with(heartbeatTotalPrefix)) != 1 {
-				t.Fatalf("expected final pass totals before proxy error drain: %v", logs.all())
+			if len(logs.with(totalPrefix)) != 2 || len(logs.with(settleTotalPrefix)) != 2 ||
+				len(logs.with(heartbeatTotalPrefix)) != 2 {
+				t.Fatalf("expected start and final pass totals before proxy error drain: %v", logs.all())
 			}
 			unblock()
 			atOnce(t, flushed, "FlushPasses did not return after unblock")
@@ -3466,11 +3479,12 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			zeroTotals := `{"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
 				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
 
-			// Start line: written at once when Run starts, before any minute passes.
+			// Start line: captured at creation and written at once when Run starts,
+			// before any minute passes.
 			synctest.Wait()
 			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
 				got := logs.with(prefix)
-				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140250 totals=%s",
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
 					prefix, e.process, zeroTotals)
 				if len(got) != 1 || got[0] != want {
 					t.Fatalf("start line %q:\n got: %v\nwant: [%s]", prefix, got, want)
@@ -3661,8 +3675,9 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 		})
 	})
 
-	t.Run("slow totals write never blocks observe and holds flushMu across logf", func(t *testing.T) {
+	t.Run("slow periodic totals write never blocks observe and holds flushMu across logf", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
+			var blockPeriodic atomic.Bool
 			inWrite := make(chan struct{})
 			var enterOnce sync.Once
 			release := make(chan struct{})
@@ -3672,7 +3687,7 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			logs := &logLines{}
 			logf := func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
-				if strings.HasPrefix(line, totalPrefix) && strings.Contains(line, " last=0 ") {
+				if blockPeriodic.Load() && strings.HasPrefix(line, totalPrefix) && strings.Contains(line, " last=0 ") {
 					enterOnce.Do(func() {
 						close(inWrite)
 						<-release
@@ -3696,15 +3711,24 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				<-runDone
 			}()
 
+			// Wait for the startup write to complete, then block the first
+			// periodic minute write rather than the startup write.
+			synctest.Wait()
+			if got := logs.with(totalPrefix); len(got) != 1 || !strings.Contains(got[0], " last=0 ") {
+				t.Fatalf("startup totals = %v, want 1 start line", got)
+			}
+
+			blockPeriodic.Store(true)
+			time.Sleep(time.Minute)
 			<-inWrite
 
 			// flushMu is held across logf so a concurrent flush cannot overtake
 			// this write, while mu is free so observe never waits on a slow log.
 			if pt.flushMu.TryLock() {
 				pt.flushMu.Unlock()
-				t.Fatal("flushMu was not held during flushTotals log write")
+				t.Fatal("flushMu was not held during periodic flushTotals log write")
 			}
-			atNoCost(t, "observe during blocked flushTotals", func() {
+			atNoCost(t, "observe during blocked periodic flushTotals", func() {
 				p := idlePass(time.Now())
 				p.status = http.StatusOK
 				pt.observe(p, time.Now(), false)
@@ -3723,10 +3747,12 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			e.FlushPasses()
 
 			got := logs.with(totalPrefix)
-			if len(got) != 2 || !strings.Contains(got[0], " last=0 ") || !strings.Contains(got[1], " last=1 ") {
+			if len(got) != 3 || !strings.Contains(got[0], " last=0 ") ||
+				!strings.Contains(got[1], " last=0 ") || !strings.Contains(got[2], " last=1 ") {
 				t.Fatalf("totals order: %v", got)
 			}
-			if !strings.Contains(got[0], `"passes":0`) || !strings.Contains(got[1], `"passes":1`) {
+			if !strings.Contains(got[0], `"passes":0`) || !strings.Contains(got[1], `"passes":0`) ||
+				!strings.Contains(got[2], `"passes":1`) {
 				t.Fatalf("totals counts across flush: %v", got)
 			}
 		})
@@ -3757,13 +3783,15 @@ func TestPassTotalsShareProcessIDWithSettles(t *testing.T) {
 		wantStarted := strconv.FormatInt(h.clock.now().UnixMilli(), 10)
 		for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
 			got := h.logs.with(prefix)
-			if len(got) != 1 {
-				t.Fatalf("%q lines = %v, want 1", prefix, got)
+			if len(got) != 2 || !strings.Contains(got[0], " last=0 ") || !strings.Contains(got[1], " last=1 ") {
+				t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
 			}
-			f := fields(t, got[0])
-			if f["process"] != wantProc || f["started_ms"] != wantStarted {
-				t.Fatalf("%q process=%q started_ms=%q, want process=%q started_ms=%q",
-					prefix, f["process"], f["started_ms"], wantProc, wantStarted)
+			for _, line := range got {
+				f := fields(t, line)
+				if f["process"] != wantProc || f["started_ms"] != wantStarted {
+					t.Fatalf("%q process=%q started_ms=%q, want process=%q started_ms=%q",
+						prefix, f["process"], f["started_ms"], wantProc, wantStarted)
+				}
 			}
 		}
 	})
@@ -3796,11 +3824,13 @@ func TestPassTotalsTakeTimeUnderCountsLock(t *testing.T) {
 				pt.flushTotals(false)
 				pt.flush()
 				lines := logs.with(tc.prefix)
-				if !slices.Equal(held, []bool{true, true}) || len(lines) != 2 ||
-					fields(t, lines[0])["at_ms"] != "1788307200456" ||
+				if !slices.Equal(held, []bool{true, true}) || len(lines) != 3 ||
+					fields(t, lines[0])["at_ms"] != "1788307100000" ||
 					fields(t, lines[1])["at_ms"] != "1788307200456" ||
+					fields(t, lines[2])["at_ms"] != "1788307200456" ||
 					fields(t, lines[0])["started_ms"] != "1788307100000" ||
-					fields(t, lines[1])["started_ms"] != "1788307100000" {
+					fields(t, lines[1])["started_ms"] != "1788307100000" ||
+					fields(t, lines[2])["started_ms"] != "1788307100000" {
 					t.Fatalf("lock held=%v lines=%v", held, lines)
 				}
 			})
@@ -3870,7 +3900,8 @@ func TestSlowCallerBodyIsExcludedFromAdded(t *testing.T) {
 				t.Fatalf("authorize preread counts: %v", counts)
 			}
 			totals := logs.with(totalPrefix)
-			if len(totals) != 1 || !strings.Contains(totals[0], `"added":{"le_5ms":1,"le_10ms":0,`) {
+			if len(totals) != 2 || !strings.Contains(totals[0], " last=0 ") ||
+				!strings.Contains(totals[1], " last=1 ") || !strings.Contains(totals[1], `"added":{"le_5ms":1,"le_10ms":0,`) {
 				t.Fatalf("authorize preread totals: %v", totals)
 			}
 		})
@@ -6781,15 +6812,16 @@ func TestPassCutAcrossAllThreeTimers(t *testing.T) {
 				spec.name, slowLines[0], wantSlowStatus, wantAbortedStr, wantCutStr)
 		}
 		totalLines := logs.with(spec.totalPrefix)
-		if len(totalLines) != 1 {
-			t.Fatalf("%s total lines = %v, want 1", spec.name, totalLines)
+		if len(totalLines) != 2 || !strings.Contains(totalLines[0], " last=0 ") || !strings.Contains(totalLines[0], `"passes":0`) {
+			t.Fatalf("%s total lines = %v, want start and final lines", spec.name, totalLines)
 		}
 		wantPrefix := fmt.Sprintf(`totals={"passes":1,"aborted":%d,"cut":%d,"added":{`, wantAborted, wantCut)
 		wantStatusJSON := fmt.Sprintf(`"status":{%q:1}}`, wantStatus)
-		if !strings.Contains(totalLines[0], wantPrefix) || !strings.Contains(totalLines[0], wantStatusJSON) {
-			t.Fatalf("%s totals line = %s, want %s and %s", spec.name, totalLines[0], wantPrefix, wantStatusJSON)
+		if !strings.Contains(totalLines[1], " last=1 ") || !strings.Contains(totalLines[1], wantPrefix) ||
+			!strings.Contains(totalLines[1], wantStatusJSON) {
+			t.Fatalf("%s totals line = %s, want last=1, %s and %s", spec.name, totalLines[1], wantPrefix, wantStatusJSON)
 		}
-		t.Log(totalLines[0])
+		t.Log(totalLines[1])
 	}
 
 	for _, spec := range timers {
@@ -6943,15 +6975,15 @@ type lockCheckContext struct {
 }
 
 func (c lockCheckContext) Err() error {
-	if c.doneSampled.Load() {
-		if p := c.pass.Load(); p != nil {
-			if p.mu.TryLock() {
-				// Simulate a caller leaving after finish unlocked pass.mu.
-				p.mu.Unlock()
-				c.cancel()
-			} else {
-				c.checkedUnderLock.Add(1)
-			}
+	if p := c.pass.Load(); p != nil {
+		if c.doneSampled.Load() {
+			// Simulate a caller cancelling after done was taken, without
+			// acquiring pass.mu.
+			c.cancel()
+		} else if !p.mu.TryLock() {
+			c.checkedUnderLock.Add(1)
+		} else {
+			p.mu.Unlock()
 		}
 	}
 	return c.Context.Err()
@@ -7091,13 +7123,55 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 				}
 				totals := logs.with(totalPrefix)
 				wantCut := fmt.Sprintf(`"aborted":%d,"cut":1,`, tc.wantAborted)
-				if len(totals) != 1 || !strings.Contains(totals[0], wantCut) {
-					t.Fatalf("totals = %v, want %s", totals, wantCut)
+				if len(totals) != 2 || !strings.Contains(totals[0], " last=0 ") ||
+					!strings.Contains(totals[1], " last=1 ") || !strings.Contains(totals[1], wantCut) {
+					t.Fatalf("totals = %v, want start line and last=1 with %s", totals, wantCut)
 				}
 			})
 		})
 
-		t.Run(tc.name+"/context_state_is_sampled_under_pass_lock", func(t *testing.T) {
+		t.Run(tc.name+"/caller_cancels_when_end_time_is_recorded_without_lock", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				e, logs, _ := newCaseEdge(t, tc.aborted)
+				reqCtx, cancelReq := context.WithCancel(context.Background())
+				defer cancelReq()
+
+				// Cancel the caller context without acquiring pass.mu right when
+				// finish records done. If finish reads ctx.Err() after p.now(),
+				// this cancellation erases cut.
+				e.passes.now = func() time.Time {
+					now := time.Now()
+					cancelReq()
+					return now
+				}
+
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+authorizePath, http.NoBody).
+					WithContext(context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}))
+				req.Header.Set(TokenHeader, token)
+
+				serveAllowAbort(t, e, req, tc.aborted)
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := e.PassCounts()
+				if c.Passes != 1 || c.Aborted != tc.wantAborted || c.Cut != 1 || c.Status[tc.wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=%d cut=1 status[%s]=1",
+						c, tc.wantAborted, tc.wantStatus)
+				}
+				slowLines := logs.with(slowPrefix)
+				if len(slowLines) != 1 || fields(t, slowLines[0])["cut"] != "true" {
+					t.Fatalf("slow lines = %v, want cut=true", slowLines)
+				}
+				totals := logs.with(totalPrefix)
+				wantCut := fmt.Sprintf(`"aborted":%d,"cut":1,`, tc.wantAborted)
+				if len(totals) != 2 || !strings.Contains(totals[0], " last=0 ") ||
+					!strings.Contains(totals[1], " last=1 ") || !strings.Contains(totals[1], wantCut) {
+					t.Fatalf("totals = %v, want start line and last=1 with %s", totals, wantCut)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/context_state_is_sampled_before_end_time_under_pass_lock", func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				e, logs, captured := newCaseEdge(t, tc.aborted)
 				reqCtx, cancelReq := context.WithCancel(context.Background())
@@ -7106,13 +7180,8 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 				var doneSampled atomic.Bool
 				var checkedUnderLock atomic.Int32
 				e.passes.now = func() time.Time {
-					if p := captured.Load(); p != nil {
-						if p.mu.TryLock() {
-							p.mu.Unlock()
-							cancelReq()
-						}
-					}
 					doneSampled.Store(true)
+					cancelReq()
 					return time.Now()
 				}
 
@@ -7127,12 +7196,11 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 				req.Header.Set(TokenHeader, token)
 
 				serveAllowAbort(t, e, req, tc.aborted)
-				cancelReq()
 				synctest.Wait()
 				e.FlushPasses()
 
 				if checkedUnderLock.Load() < 1 {
-					t.Fatal("incoming context state was not checked under pass.mu in finish")
+					t.Fatal("incoming context state was not checked under pass.mu before end time in finish")
 				}
 				c := e.PassCounts()
 				if c.Passes != 1 || c.Aborted != tc.wantAborted || c.Cut != 1 || c.Status[tc.wantStatus] != 1 {
@@ -7145,12 +7213,573 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 				}
 				totals := logs.with(totalPrefix)
 				wantCut := fmt.Sprintf(`"aborted":%d,"cut":1,`, tc.wantAborted)
-				if len(totals) != 1 || !strings.Contains(totals[0], wantCut) {
-					t.Fatalf("totals = %v, want %s", totals, wantCut)
+				if len(totals) != 2 || !strings.Contains(totals[0], " last=0 ") ||
+					!strings.Contains(totals[1], " last=1 ") || !strings.Contains(totals[1], wantCut) {
+					t.Fatalf("totals = %v, want start line and last=1 with %s", totals, wantCut)
 				}
 			})
 		})
 	}
+}
+
+type failWriteResponse struct {
+	header http.Header
+	code   int
+}
+
+func (w *failWriteResponse) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failWriteResponse) WriteHeader(code int) { w.code = code }
+
+func (w *failWriteResponse) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+type failFlushResponse struct {
+	header http.Header
+	code   int
+}
+
+func (w *failFlushResponse) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failFlushResponse) WriteHeader(code int) { w.code = code }
+
+func (w *failFlushResponse) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *failFlushResponse) FlushError() error { return errors.New("broken pipe") }
+
+type plainResponse struct {
+	header http.Header
+	code   int
+}
+
+func (w *plainResponse) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *plainResponse) WriteHeader(code int) { w.code = code }
+
+func (w *plainResponse) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestFailedCallerWriteCountsCallerGoneNotCut(t *testing.T) {
+	type timerSpec struct {
+		name        string
+		path        string
+		slowPrefix  string
+		totalPrefix string
+		timer       func(*Edge) *passTimer
+		counts      func(*Edge) PassCounts
+	}
+	timers := []timerSpec{
+		{"authorize", authorizePath, slowPrefix, totalPrefix,
+			func(e *Edge) *passTimer { return e.passes }, (*Edge).PassCounts},
+		{"settle", settlePath, settleSlowPrefix, settleTotalPrefix,
+			func(e *Edge) *passTimer { return e.settlePasses }, (*Edge).SettlePassCounts},
+		{"heartbeat", heartbeatPath, heartbeatSlowPrefix, heartbeatTotalPrefix,
+			func(e *Edge) *passTimer { return e.heartbeatPasses }, (*Edge).HeartbeatPassCounts},
+	}
+
+	for _, spec := range timers {
+		t.Run(spec.name+"/write_error_before_context_cancel_is_not_cut", func(t *testing.T) {
+			for _, protoMajor := range []int{1, 2} {
+				t.Run(fmt.Sprintf("http%d", protoMajor), func(t *testing.T) {
+					bubble.Test(t, func(t *testing.T) {
+						upstream, upPipe := newPipeServer(10473, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							_, _ = io.ReadAll(r.Body)
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(`{"ok":true}`))
+						}))
+						t.Cleanup(upstream.Close)
+						target, err := url.Parse(upstream.URL)
+						if err != nil {
+							t.Fatal(err)
+						}
+						tr := NewTransport(upPipe.dial)
+						t.Cleanup(tr.CloseIdleConnections)
+
+						logs := &logLines{}
+						e, err := New(Config{
+							Token:     token,
+							Upstream:  target,
+							Boots:     &boots{},
+							Transport: tr,
+							Logf:      logs.logf,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(e.FlushPasses)
+						spec.timer(e).slow = -1
+
+						// Use http.NoBody (caller == nil) and both HTTP/1 and HTTP/2
+						// to verify the response wrapper observes failed writes on
+						// every timed pass.
+						reqCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+						req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+spec.path, http.NoBody).WithContext(reqCtx)
+						req.ProtoMajor = protoMajor
+						req.Header.Set(TokenHeader, token)
+
+						var gotPanic any
+						func() {
+							defer func() { gotPanic = recover() }()
+							e.ServeHTTP(&failWriteResponse{}, req)
+						}()
+						if gotPanic != http.ErrAbortHandler {
+							t.Fatalf("panic = %v, want http.ErrAbortHandler", gotPanic)
+						}
+						if req.Context().Err() != nil {
+							t.Fatalf("request context unexpectedly cancelled: %v", req.Context().Err())
+						}
+						synctest.Wait()
+						e.FlushPasses()
+
+						c := spec.counts(e)
+						if c.Passes != 1 || c.Aborted != 1 || c.Cut != 0 || c.Status["200"] != 1 {
+							t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=0 status[200]=1", c)
+						}
+						slowLines := logs.with(spec.slowPrefix)
+						if len(slowLines) != 1 || fields(t, slowLines[0])["aborted"] != "true" ||
+							fields(t, slowLines[0])["cut"] != "false" {
+							t.Fatalf("slow lines = %v, want aborted=true cut=false", slowLines)
+						}
+						totals := logs.with(spec.totalPrefix)
+						if len(totals) != 2 || !strings.Contains(totals[1], `"aborted":1,"cut":0,`) {
+							t.Fatalf("totals = %v, want aborted=1 cut=0", totals)
+						}
+					})
+				})
+			}
+		})
+	}
+
+	t.Run("flush_error_before_context_cancel_is_not_cut", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10474, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":`))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := NewTransport(upPipe.dial)
+			t.Cleanup(tr.CloseIdleConnections)
+
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      logs.logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+			e.settlePasses.slow = -1
+
+			reqCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+settlePath, http.NoBody).WithContext(reqCtx)
+			req.Header.Set(TokenHeader, token)
+
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				e.ServeHTTP(&failFlushResponse{}, req)
+			}()
+			if gotPanic != http.ErrAbortHandler {
+				t.Fatalf("panic = %v, want http.ErrAbortHandler", gotPanic)
+			}
+			synctest.Wait()
+			e.FlushPasses()
+
+			c := e.SettlePassCounts()
+			if c.Passes != 1 || c.Aborted != 1 || c.Cut != 0 || c.Status["200"] != 1 {
+				t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=0 status[200]=1", c)
+			}
+		})
+	})
+
+	t.Run("unsupported_flush_does_not_clear_cut", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10475, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":`))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := NewTransport(upPipe.dial)
+			t.Cleanup(tr.CloseIdleConnections)
+
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			reqCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+settlePath, http.NoBody).WithContext(reqCtx)
+			req.Header.Set(TokenHeader, token)
+
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				e.ServeHTTP(&plainResponse{}, req)
+			}()
+			if gotPanic != http.ErrAbortHandler {
+				t.Fatalf("panic = %v, want http.ErrAbortHandler", gotPanic)
+			}
+			synctest.Wait()
+			e.FlushPasses()
+
+			c := e.SettlePassCounts()
+			if c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 || c.Status["200"] != 1 {
+				t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=1 status[200]=1", c)
+			}
+		})
+	})
+}
+
+func TestTransportPanicBeforeHeadersCountsNoneNotAborted(t *testing.T) {
+	type timerSpec struct {
+		name        string
+		path        string
+		body        string
+		slowPrefix  string
+		totalPrefix string
+		timer       func(*Edge) *passTimer
+		counts      func(*Edge) PassCounts
+	}
+	timers := []timerSpec{
+		{"authorize", authorizePath, authorizeBody, slowPrefix, totalPrefix,
+			func(e *Edge) *passTimer { return e.passes }, (*Edge).PassCounts},
+		{"settle", settlePath, `{}`, settleSlowPrefix, settleTotalPrefix,
+			func(e *Edge) *passTimer { return e.settlePasses }, (*Edge).SettlePassCounts},
+		{"heartbeat", heartbeatPath, `{}`, heartbeatSlowPrefix, heartbeatTotalPrefix,
+			func(e *Edge) *passTimer { return e.heartbeatPasses }, (*Edge).HeartbeatPassCounts},
+	}
+
+	for _, spec := range timers {
+		for _, callerCancelled := range []bool{false, true} {
+			name := spec.name + "/caller_waiting"
+			wantCut := int64(1)
+			wantCutStr := "true"
+			if callerCancelled {
+				name = spec.name + "/caller_cancelled"
+				wantCut = 0
+				wantCutStr = "false"
+			}
+			t.Run(name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					target, err := url.Parse("http://python.internal")
+					if err != nil {
+						t.Fatal(err)
+					}
+					logs := &logLines{}
+					e, err := New(Config{
+						Token:    token,
+						Upstream: target,
+						Boots:    &boots{},
+						Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+							panic("transport panic before headers")
+						}),
+						Logf: logs.logf,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(e.FlushPasses)
+					spec.timer(e).slow = -1
+
+					reqCtx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					if callerCancelled {
+						cancel()
+					}
+					req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+spec.path,
+						strings.NewReader(spec.body)).WithContext(reqCtx)
+					req.Header.Set(TokenHeader, token)
+
+					var gotPanic any
+					func() {
+						defer func() { gotPanic = recover() }()
+						e.ServeHTTP(httptest.NewRecorder(), req)
+					}()
+					if gotPanic != "transport panic before headers" {
+						t.Fatalf("panic = %v, want transport panic before headers", gotPanic)
+					}
+					synctest.Wait()
+					e.FlushPasses()
+
+					c := spec.counts(e)
+					if c.Passes != 1 || c.Aborted != 0 || c.Cut != wantCut || c.Status["none"] != 1 {
+						t.Fatalf("counts = %+v, want passes=1 aborted=0 cut=%d status[none]=1", c, wantCut)
+					}
+					slowLines := logs.with(spec.slowPrefix)
+					if len(slowLines) != 1 {
+						t.Fatalf("slow lines = %v, want 1", slowLines)
+					}
+					f := fields(t, slowLines[0])
+					if f["status"] != "unreached" || f["aborted"] != "false" || f["cut"] != wantCutStr {
+						t.Fatalf("slow line = %s, want status=unreached aborted=false cut=%s", slowLines[0], wantCutStr)
+					}
+					totals := logs.with(spec.totalPrefix)
+					wantTotals := fmt.Sprintf(`totals={"passes":1,"aborted":0,"cut":%d,"added":{`, wantCut)
+					if len(totals) != 2 || !strings.Contains(totals[1], wantTotals) ||
+						!strings.Contains(totals[1], `"status":{"none":1}}`) {
+						t.Fatalf("totals = %v, want last=1 with %s and status none=1", totals, wantTotals)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestLocalProxyRefusalPreservesKeepAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		path   string
+		body   string
+		counts func(*Edge) PassCounts
+	}{
+		{"settle", settlePath, `{}`, (*Edge).SettlePassCounts},
+		{"authorize", authorizePath, authorizeBody, (*Edge).PassCounts},
+		{"heartbeat", heartbeatPath, `{}`, (*Edge).HeartbeatPassCounts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(10476, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var entered atomic.Int32
+				baseTr := NewTransport(upPipe.dial)
+				t.Cleanup(baseTr.CloseIdleConnections)
+
+				e, err := New(Config{
+					Token:    token,
+					Upstream: target,
+					Boots:    &boots{},
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						entered.Add(1)
+						return baseTr.RoundTrip(r)
+					}),
+					Logf: func(string, ...any) {},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+
+				srv, edgePipe := newPipeServer(10477, false, nil, e)
+				t.Cleanup(srv.Close)
+
+				rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rawConn.Close()
+				br := bufio.NewReader(rawConn)
+
+				// Request 1 is refused locally by ReverseProxy before RoundTrip
+				// because Upgrade holds a non-printable byte. The edge must not
+				// add Connection: close on an uncounted request, so Go drains
+				// the small body and keeps the HTTP/1.1 connection alive.
+				badReq := fmt.Sprintf(
+					"POST %s HTTP/1.1\r\nHost: edge.internal\r\n%s: %s\r\n"+
+						"Connection: Upgrade\r\nUpgrade: h2c\tbad\r\nContent-Length: %d\r\n\r\n%s",
+					tc.path, TokenHeader, token, len(tc.body), tc.body,
+				)
+				if _, err := io.WriteString(rawConn, badReq); err != nil {
+					t.Fatal(err)
+				}
+				resp1, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read refused response: %v", err)
+				}
+				_, _ = io.ReadAll(resp1.Body)
+				_ = resp1.Body.Close()
+				if resp1.StatusCode != http.StatusBadGateway {
+					t.Fatalf("refused status = %d, want 502", resp1.StatusCode)
+				}
+				if resp1.Close || strings.EqualFold(resp1.Header.Get("Connection"), "close") {
+					t.Fatalf("local proxy refusal set Connection: close (close=%v headers=%v)", resp1.Close, resp1.Header)
+				}
+				if entered.Load() != 0 {
+					t.Fatalf("RoundTrip entered %d times on local refusal, want 0", entered.Load())
+				}
+				if c := tc.counts(e); c.Passes != 0 {
+					t.Fatalf("counts after local refusal = %+v, want passes=0", c)
+				}
+
+				// Request 2 reuses the exact same HTTP/1.1 connection.
+				okReq := fmt.Sprintf(
+					"POST %s HTTP/1.1\r\nHost: edge.internal\r\n%s: %s\r\nContent-Length: %d\r\n\r\n%s",
+					tc.path, TokenHeader, token, len(tc.body), tc.body,
+				)
+				if _, err := io.WriteString(rawConn, okReq); err != nil {
+					t.Fatalf("write second request on reused conn: %v", err)
+				}
+				resp2, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read second response on reused conn: %v", err)
+				}
+				_, _ = io.ReadAll(resp2.Body)
+				_ = resp2.Body.Close()
+				if resp2.StatusCode != http.StatusOK || resp2.Close {
+					t.Fatalf("second request on reused conn: status=%d close=%v", resp2.StatusCode, resp2.Close)
+				}
+				synctest.Wait()
+				if entered.Load() != 1 {
+					t.Fatalf("RoundTrip entered %d times after second request, want 1", entered.Load())
+				}
+				if c := tc.counts(e); c.Passes != 1 || c.Status["200"] != 1 {
+					t.Fatalf("counts after second request = %+v, want passes=1 status[200]=1", c)
+				}
+			})
+		})
+	}
+}
+
+func TestBlockedStartupWriteDoesNotDelayFirstMinuteSnapshot(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		var clockMu sync.Mutex
+		startedAt := time.Date(2026, 12, 22, 10, 59, 55, 0, time.UTC)
+		unblockedAt := time.Date(2026, 12, 22, 11, 1, 5, 0, time.UTC)
+		now := startedAt
+		getClock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		setClock := func(ts time.Time) {
+			clockMu.Lock()
+			now = ts
+			clockMu.Unlock()
+		}
+
+		inStartWrite := make(chan struct{})
+		var startOnce sync.Once
+		releaseStart := make(chan struct{})
+		unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+		defer unblockStart()
+
+		logs := &logLines{}
+		logf := func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			if strings.HasPrefix(line, totalPrefix) && strings.Contains(line, " last=0 ") {
+				startOnce.Do(func() {
+					close(inStartWrite)
+					<-releaseStart
+				})
+			}
+			logs.logf("%s", line)
+		}
+
+		upstream, err := url.Parse("http://python.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := New(Config{
+			Token:       token,
+			Upstream:    upstream,
+			Boots:       &boots{},
+			Clock:       getClock,
+			Logf:        logf,
+			ShadowEvery: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runCtx, cancelRun := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			e.Run(runCtx)
+			close(runDone)
+		}()
+		defer func() {
+			unblockStart()
+			cancelRun()
+			<-runDone
+			e.FlushPasses()
+		}()
+
+		// Startup write begins at 10:59:55 and stays blocked past the first
+		// minute tick until 11:01:05.
+		<-inStartWrite
+		setClock(unblockedAt)
+		time.Sleep(70 * time.Second)
+		bubbleUnblocked := time.Now()
+		unblockStart()
+		synctest.Wait()
+
+		// Because the minute ticker started before the initial batch write,
+		// the first periodic snapshot fires immediately at 11:01:05 instead of
+		// waiting another minute until 11:02:05.
+		if elapsed := time.Since(bubbleUnblocked); elapsed != 0 {
+			t.Fatalf("elapsed after unblock = %v, want 0", elapsed)
+		}
+		wantStartMS := strconv.FormatInt(startedAt.UnixMilli(), 10)
+		wantUnblockMS := strconv.FormatInt(unblockedAt.UnixMilli(), 10)
+		for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+			got := logs.with(prefix)
+			if len(got) != 2 {
+				t.Fatalf("%q lines at 11:01:05 = %d, want 2 (start + immediate minute 1): %v", prefix, len(got), got)
+			}
+			f0 := fields(t, got[0])
+			f1 := fields(t, got[1])
+			if f0["started_ms"] != wantStartMS || f0["at_ms"] != wantStartMS || f0["last"] != "0" ||
+				!strings.Contains(got[0], `"passes":0`) {
+				t.Fatalf("%q start line = %s, want started_ms=%s at_ms=%s last=0 passes=0",
+					prefix, got[0], wantStartMS, wantStartMS)
+			}
+			if f1["started_ms"] != wantStartMS || f1["at_ms"] != wantUnblockMS || f1["last"] != "0" {
+				t.Fatalf("%q first periodic line = %s, want started_ms=%s at_ms=%s last=0",
+					prefix, got[1], wantStartMS, wantUnblockMS)
+			}
+		}
+	})
 }
 
 func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
@@ -7189,7 +7818,8 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Advance the wall clock before Run starts so at_ms differs from started_ms.
+			// Advance the wall clock before Run starts; the start line stays at
+			// creation time while minute 1 reflects the later clock.
 			setClock(time.UnixMilli(1_788_307_140_500).UTC())
 			bubbleStart := time.Now()
 			runCtx, cancelRun := context.WithCancel(context.Background())
@@ -7210,7 +7840,7 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 			}
 			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
 				got := logs.with(prefix)
-				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140500 totals=%s",
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
 					prefix, e.process, zeroTotals)
 				if len(got) != 1 || got[0] != want {
 					t.Fatalf("start line %q:\n got: %v\nwant: [%s]", prefix, got, want)
@@ -7309,7 +7939,7 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 
 			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
 				got := logs.with(prefix)
-				wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140100 totals=%s",
+				wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
 					prefix, e.process, zeroTotals)
 				wantLast := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=1 at_ms=1788307145100 totals=%s",
 					prefix, e.process, zeroTotals)
@@ -7318,5 +7948,152 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 				}
 			}
 		})
+	})
+
+	t.Run("pass_before_run_still_writes_all_zero_start_line_before_later_snapshot", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			now := time.UnixMilli(1_788_307_140_000).UTC()
+			getClock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setClock := func(ts time.Time) {
+				clockMu.Lock()
+				now = ts
+				clockMu.Unlock()
+			}
+
+			upstream, err := url.Parse("http://python.internal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:    token,
+				Upstream: upstream,
+				Boots:    &boots{},
+				Clock:    getClock,
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("connection refused")
+				}),
+				Logf:        logs.logf,
+				ShadowEvery: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Complete a refused settle pass before Run starts.
+			setClock(time.UnixMilli(1_788_307_140_200).UTC())
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+settlePath, strings.NewReader(`{}`))
+			req.Header.Set(TokenHeader, token)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", rec.Code)
+			}
+			if c := e.SettlePassCounts(); c.Passes != 1 || c.Cut != 1 || c.Status["none"] != 1 {
+				t.Fatalf("settle counts before Run = %+v, want passes=1 cut=1 status[none]=1", c)
+			}
+
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				e.Run(runCtx)
+				close(runDone)
+			}()
+			t.Cleanup(func() {
+				cancelRun()
+				<-runDone
+				e.FlushPasses()
+			})
+			synctest.Wait()
+
+			// The first line on every timer must still be the all-zero start line.
+			for _, prefix := range []string{settleTotalPrefix, totalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 1 || got[0] != wantStart {
+					t.Fatalf("start line after early settle %q:\n got: %v\nwant: [%s]", prefix, got, wantStart)
+				}
+			}
+
+			cancelRun()
+			<-runDone
+			setClock(time.UnixMilli(1_788_307_145_000).UTC())
+			e.FlushPasses()
+
+			settleLines := logs.with(settleTotalPrefix)
+			if len(settleLines) != 2 || !strings.Contains(settleLines[0], `"passes":0`) ||
+				!strings.Contains(settleLines[1], " last=1 ") || !strings.Contains(settleLines[1], `"passes":1`) {
+				t.Fatalf("settle lines = %v, want all-zero start line then last=1 with passes=1", settleLines)
+			}
+		})
+	})
+
+	t.Run("cancelled_run_and_direct_flush_both_emit_all_zero_start_line_first", func(t *testing.T) {
+		for _, runCancelled := range []bool{true, false} {
+			name := "direct_flush_without_run"
+			if runCancelled {
+				name = "run_called_with_cancelled_context"
+			}
+			t.Run(name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					created := time.UnixMilli(1_788_307_140_000).UTC()
+					now := created
+					upstream, err := url.Parse("http://python.internal")
+					if err != nil {
+						t.Fatal(err)
+					}
+					logs := &logLines{}
+					e, err := New(Config{
+						Token:       token,
+						Upstream:    upstream,
+						Boots:       &boots{},
+						Clock:       func() time.Time { return now },
+						Logf:        logs.logf,
+						ShadowEvery: time.Minute,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if runCancelled {
+						ctx, cancel := context.WithCancel(context.Background())
+						cancel()
+						e.Run(ctx)
+						select {
+						case <-e.PassTotalsStarted():
+						default:
+							t.Fatal("PassTotalsStarted was not closed after cancelled Run")
+						}
+						for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+							got := logs.with(prefix)
+							wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
+								prefix, e.process, zeroTotals)
+							if len(got) != 1 || got[0] != wantStart {
+								t.Fatalf("cancelled Run %q:\n got: %v\nwant: [%s]", prefix, got, wantStart)
+							}
+						}
+					}
+
+					now = time.UnixMilli(1_788_307_141_000).UTC()
+					e.FlushPasses()
+					for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+						got := logs.with(prefix)
+						wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140000 totals=%s",
+							prefix, e.process, zeroTotals)
+						wantLast := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=1 at_ms=1788307141000 totals=%s",
+							prefix, e.process, zeroTotals)
+						if len(got) != 2 || got[0] != wantStart || got[1] != wantLast {
+							t.Fatalf("after FlushPasses %q:\n got: %v\nwant: [%s %s]", prefix, got, wantStart, wantLast)
+						}
+					}
+				})
+			})
+		}
 	})
 }
