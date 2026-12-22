@@ -918,7 +918,10 @@ ENV_VARS=(
   # heartbeat asks its owner what it holds (Tell), and a heartbeat the row
   # refused by one of the owner's rules is put to the owner to judge and not
   # keep (Check), so the two can be compared (docs/runbooks/fastpath-deploy.md,
-  # "Comparing the owner's heartbeat rules with the row's"). It needs
+  # "Comparing the owner's heartbeat rules with the row's"). An accepted
+  # heartbeat is answered as before; a Check is one more call to the owner,
+  # so the refusal it follows can wait up to the call's whole budget
+  # (fastpath_front_door_timeout_seconds, 1.5 s). It needs
   # TR_FASTPATH_HEARTBEAT_FIELDS above. On once every node and the load
   # generator run 0be5c34b0 (#3717) or later, which take both members: an older
   # node refuses them. Way back: false here and in

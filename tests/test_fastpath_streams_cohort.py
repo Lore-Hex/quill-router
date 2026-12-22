@@ -338,7 +338,8 @@ def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_field
     script = "\n".join(lines)
     assert re.findall(r"TR_FASTPATH_HEARTBEAT_RULES[^\n]*", script, re.I) == ['TR_FASTPATH_HEARTBEAT_RULES=true"']
     assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', script) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
-    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in lines
+    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", "\n".join(lines), re.M | re.S)
+    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in array.splitlines()
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:
