@@ -7283,7 +7283,9 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
         "each request holds credit for its estimated input plus its output-token "
         "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
-        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits. "
+        f"Check the balance first with GET https://{domain}/v1/credits/summary; the limit fields on "
+        "GET /v1/key are the key's own spend limits, not the balance.",
         "",
     ]
 
