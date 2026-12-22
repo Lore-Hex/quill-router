@@ -676,7 +676,10 @@ def create_app(
             import logging as _logging
             import random as _random
 
-            from trusted_router.services.retirement_notices import run_retirement_notice_pass
+            from trusted_router.services.retirement_notices import (
+                PASS_INTERVAL_SECONDS,
+                run_retirement_notice_pass,
+            )
 
             async def loop() -> None:
                 await _asyncio.sleep(_random.uniform(5, 30))  # noqa: S311
@@ -685,7 +688,7 @@ def create_app(
                         await _asyncio.to_thread(run_retirement_notice_pass, settings)
                     except Exception:
                         _logging.getLogger(__name__).exception("retirement notice pass failed")
-                    await _asyncio.sleep(24 * 60 * 60)
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 

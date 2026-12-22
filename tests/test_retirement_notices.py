@@ -93,7 +93,7 @@ def test_send_groups_models_and_retirements_per_workspace_and_retries_once(setup
     assert len(case.analytics.route_workspaces.call_args_list) == 6
     assert case.analytics.route_workspaces.call_args_list[0].kwargs == {
         "provider": "tinfoil", "model": MODEL,
-        "start_at": (NOW - timedelta(days=30)).isoformat(), "end_at": NOW.isoformat(),
+        "start_at": (NOW - timedelta(days=30, hours=2)).isoformat(), "end_at": NOW.isoformat(),
     }
 
 
@@ -328,45 +328,16 @@ def test_a_workspace_first_seen_after_a_discovery_is_found_the_next_hour(setup_n
     assert len(case.email.messages) == 1
 
 
-@pytest.mark.parametrize(("until", "closing"), [
-    (timedelta(hours=3), True), (timedelta(hours=3, microseconds=1), False),
-])
-def test_every_start_discovers_while_notices_close(setup_notice, monkeypatch, until, closing):
-    case = setup_notice
-    later = NOW + timedelta(minutes=30)
-    # The first start is outside the window and claims the hour; the second is
-    # `until` before the cutover.
-    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (replace(case.retirement, effective_at=later + until),))
-    # A failed read, then a workspace first seen later in the same hour.
-    case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]
-    with pytest.raises(RuntimeError, match="analytics unavailable"):
-        run(case)
-    assert run(case, now=later).sent == int(closing)
-    assert case.analytics.route_workspaces.call_count == 1 + int(closing)
-
-
-def test_a_claimed_hour_reads_only_the_routes_whose_notices_close(setup_notice, monkeypatch):
-    case = setup_notice
-    far = replace(case.retirement, provider="far", model_ids=frozenset({"far/model"}), upstream_ids=frozenset())
-    near = replace(case.retirement, effective_at=NOW + timedelta(hours=3))
-    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (far, near))
-    case.analytics.route_workspaces.return_value = []
-    run(case)
-    assert {call.kwargs["provider"] for call in case.analytics.route_workspaces.call_args_list} == {"far", "tinfoil"}
-    case.analytics.route_workspaces.reset_mock()
-    run(case, now=NOW + timedelta(minutes=30))
-    assert {call.kwargs["provider"] for call in case.analytics.route_workspaces.call_args_list} == {"tinfoil"}
-
-
-def test_the_preview_waits_for_the_next_hour_while_notices_close(setup_notice, monkeypatch):
+def test_preview_reads_nothing_after_the_days_preview(setup_notice):
     case = setup_notice
     case.settings.retirement_notices_mode = "preview"
     case.settings.retirement_notices_preview_email = "operator@example.com"
-    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (replace(case.retirement, effective_at=NOW + timedelta(hours=2)),))
-    case.analytics.route_workspaces.side_effect = [[], [case.workspace.id]]
-    assert run(case).preview_sent == 0
-    assert run(case, now=NOW + timedelta(minutes=30)) == notices.RetirementNoticePassResult()
+    case.analytics.route_workspaces.return_value = [case.workspace.id]
+    assert run(case).preview_sent == 1
+    assert run(case, now=NOW + timedelta(hours=1)) == notices.RetirementNoticePassResult()
     assert case.analytics.route_workspaces.call_count == 1
+    assert run(case, now=NOW + timedelta(days=1)).preview_sent == 1
+    assert case.analytics.route_workspaces.call_count == 2
 
 
 def test_failed_discovery_is_retried_in_a_later_hour(setup_notice):
@@ -481,14 +452,14 @@ def test_retirement_identity_survives_advice_and_model_list_edits(setup_notice):
     ("off", "combined", False), ("preview", "combined", True),
     ("send", "control", True), ("send", "internal", False), ("send", "public", False),
 ])
-def test_daily_worker_registration(test_settings, mode, surface, enabled):
+def test_worker_registration(test_settings, mode, surface, enabled):
     settings = test_settings.model_copy(update={"retirement_notices_mode": mode, "service_surface": surface})
     app = create_app(settings, configure_store_arg=False, init_observability=False)
     workers = [callback for callback in app.router.on_startup if callback.__name__ == "_start_retirement_notice_loop"]
     assert len(workers) == int(enabled)
 
 
-def test_worker_runs_at_startup_and_daily(test_settings, monkeypatch):
+def test_worker_runs_at_startup_and_hourly(test_settings, monkeypatch):
     settings = test_settings.model_copy(update={"retirement_notices_mode": "preview"})
     app = create_app(settings, configure_store_arg=False, init_observability=False)
     [startup] = [callback for callback in app.router.on_startup if callback.__name__ == "_start_retirement_notice_loop"]
@@ -510,7 +481,9 @@ def test_worker_runs_at_startup_and_daily(test_settings, monkeypatch):
         asyncio.run(tasks[0])
     assert passes.call_count == 2
     assert 5 <= sleeps[0] <= 30
-    assert sleeps[1:] == [86400, 86400]
+    # Notices stop an hour before a cutover and one instance discovers in each
+    # UTC hour for the fleet, so every instance passes hourly.
+    assert sleeps[1:] == [60 * 60, 60 * 60]
 
 
 def test_default_is_off_and_production_rollout_previews():

@@ -36,9 +36,13 @@ log = logging.getLogger(__name__)
 
 _REMAINING_SHOWN = 4
 _DISCOVERY_EVENT = "retirement_notice_discovery"
-# Notices stop an hour before a cutover (see `due`), so this close to one the
-# next hour may already be too late (see run_retirement_notice_pass).
-_CLOSING = timedelta(hours=3)
+# Each control instance runs the pass this often, and one discovers in each
+# UTC hour for the fleet. Notices stop an hour before a cutover (see `due`), so
+# a workspace first seen in one hour is told in the next.
+PASS_INTERVAL_SECONDS = 60 * 60
+# Thirty days of use, read two hours wider: one failed hour still sees what the
+# hour before it would have.
+_ROUTE_WINDOW = timedelta(days=30, hours=2)
 _FAILOVER = (
     "Requests fail over automatically to remaining eligible routes when your "
     "provider and credential settings allow them."
@@ -330,23 +334,20 @@ def run_retirement_notice_pass(
         if settings.retirement_notices_mode == "preview":
             return _preview(settings, current, {}, {}, email_service or get_email_service(settings))
         return RetirementNoticePassResult()
-    # Every control instance runs this pass when it starts, and a deploy or a
-    # scale-out starts dozens at once. Discovery scans 30 days of activity per
-    # due model, so each start claims the UTC hour (per mode) before it reads,
-    # and one instance discovers in each hour. Sends stay claimed at most once
-    # (the preview per day, each notice per workspace); a failed or cut-short
-    # pass leaves the next hour to try again. When a retirement's notices are
-    # about to stop, the next hour may be too late, so in send mode a start in
-    # a claimed hour still discovers those routes, and only those, as every
-    # start did before this claim. The preview, an operator report, waits for
-    # the next hour.
+    # Every control instance runs this pass when it starts and then hourly,
+    # and a deploy or a scale-out starts dozens at once. Discovery scans 30
+    # days of activity per due model, so a pass claims the UTC hour (per mode)
+    # before it reads, and one instance discovers in each hour. Sends stay
+    # claimed at most once (the preview per day, each notice per workspace);
+    # a failed or cut-short pass leaves the next hour to try again. The
+    # preview needs one discovery a day.
+    if settings.retirement_notices_mode == "preview" and STORE.webhook_event_recorded(
+        "retirement_notice_preview", current.date().isoformat()
+    ):
+        return RetirementNoticePassResult()
     hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}"
     if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
-        if settings.retirement_notices_mode != "send":
-            return RetirementNoticePassResult()
-        due = [retirement for retirement in due if retirement.effective_at - current <= _CLOSING]
-        if not due:
-            return RetirementNoticePassResult()
+        return RetirementNoticePassResult()
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
         user=settings.operational_analytics_clickhouse_user,
@@ -365,7 +366,7 @@ def run_retirement_notice_pass(
         for model in sorted(models):
             workspace_ids = reader.route_workspaces(
                 provider=retirement.provider, model=model,
-                start_at=(current - timedelta(days=30)).isoformat(), end_at=current.isoformat(),
+                start_at=(current - _ROUTE_WINDOW).isoformat(), end_at=current.isoformat(),
             )
             notice = RouteNotice(
                 retirement.notice_id, retirement.provider, model, retirement.effective_at,
