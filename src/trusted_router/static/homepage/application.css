@@ -53,7 +53,7 @@
 .trh .sub{font-size:20px}
 .trc .m a{font-size:18px}.trc .m code{font-size:13px}
 .trc th,.trc .pc,.trc .fl .cnt{font-size:14px}
-.trc .num{font-size:15px}.trc .num small,.trc .num:before{font-size:12px}
+.trc .num{font-size:15px}.trc .num small{font-size:12px}
 .trc .tg{font-size:13px}.trc .fl button{font-size:15px;min-height:44px}
 .trc .cft{font-size:15px;line-height:1.6}.trc .alk,.trc .alp,.trc .alc{font-size:14px}
 .trm .lede,.trf details p{font-size:18px;line-height:1.65}
@@ -301,8 +301,6 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 .trs .stat .button{align-self:flex-start;margin-top:8px}
 .trs .customer-details>.disclosure-body>.body{margin:0;padding:0 48px 24px;max-width:850px;color:var(--tr-legacy-234636, #234636);font-size:16px;line-height:1.6}
 .trs .q blockquote{font-style:italic}
-.trs .customer-details>summary{color:var(--tr-color-accent-ink);padding:0 24px 20px;min-height:48px;font-size:15px}
-.trs .customer-details>summary .disclosure-indicator{color:var(--tr-legacy-234636, #234636)}
 @media(max-width:600px){
  #top .cta{width:100%;max-width:380px;gap:10px;flex-wrap:nowrap}
  #top .cta .button{min-width:0;flex:1;padding:12px 8px;font-size:15px}
@@ -363,9 +361,6 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 .trc .fl .catalog-actions{margin-left:auto}
 @media(max-width:700px){.trc .fl .catalog-actions{order:-1;flex-basis:100%;width:100%;margin:0 0 8px}.trc .fl .catalog-browse{width:100%}}
 
-/* Customer story: the collapsed perspective row reads as a quiet label, not another line of the headline. */
-.trs .customer-details>summary{font-style:italic;font-size:15px;color:var(--tr-legacy-234636, #234636);margin:0 24px;padding:14px 0 16px;border-top:1px solid var(--tr-color-panel-mint-divider)}
-.trs .customer-details[open]>summary{border-bottom:0}
 
 /* Press mention: a second piece of social proof, styled as a sibling card to the customer story with the same kicker language. */
 

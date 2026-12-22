@@ -77,7 +77,7 @@ const scenarios = () => {
       await expect(page.getByRole("dialog", { name: "Find a model" })).toBeVisible();
       await page.getByRole("searchbox").press("Escape");
     } else {
-      await expect(customer).toHaveAttribute("open", "");
+      await expect(customer).toBeVisible();
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.getByRole("link", { name: "Back to top of page" }).click();

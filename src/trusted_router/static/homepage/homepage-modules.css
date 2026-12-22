@@ -222,18 +222,6 @@ details.was[open] summary{margin-bottom:12px}
   .trm .from{margin-left:0;width:100%;padding:4px 10px 2px}
 }
 @media (max-width:600px){
-  .trc table{display:block;overflow:visible}
-  .trc thead{display:none}
-  .trc tbody{display:block}
-  .trc tbody[hidden]{display:none}
-  .trc tr{display:grid;grid-template-columns:1fr 1fr;column-gap:16px;padding:14px 0;border-bottom:1px solid var(--tr-color-line-rule-soft)}
-  .trc td{display:block;border:0;padding:3px 0}
-  .trc td:nth-child(1),.trc td:nth-child(2){grid-column:1/-1}
-  .trc td:nth-child(2){padding:8px 0}
-  .trc td.num::before{display:block;font:500 10px/1.4 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--tr-color-text-tertiary)}
-  .trc td:nth-child(3)::before{content:"Input / 1M"}
-  .trc td:nth-child(4)::before{content:"Output / 1M"}
-  .trc td.num small{display:inline;margin-right:4px}
   .trc .fl{gap:22px;flex-wrap:wrap}
   .trc .fl .cnt{margin-left:0;width:100%}
 }
