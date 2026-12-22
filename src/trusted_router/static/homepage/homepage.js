@@ -47,10 +47,26 @@ async function copyText(text, button) {
 $$('.trc .fl button').forEach(button=>button.addEventListener('click',()=>{
  $$('.trc .fl button').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
  $$('.trc tbody').forEach(t=>t.hidden=t.dataset.f!==button.dataset.f);
- const count=$$('.trc tbody:not([hidden]) tr').length;
+ const count=$$('.trc tbody:not([hidden]) tr.hm-row').length;
  $('.trc .cnt').textContent=button.dataset.f==='all'?`Featured · ${count} shown`:`${button.textContent.trim()} · ${count} shown`;
  track('home.catalog_filter',{filter:button.textContent.toLowerCase()});
 }));
+// Phones: each model is a row that opens. Tapping the row, or its + button,
+// shows the model ID and exact prices. Links and info tips work on their own.
+const catalogTable=$('.trc .hm-table');
+if(catalogTable){
+ catalogTable.classList.add('hm-js');
+ $$('tr.hm-row',catalogTable).forEach(row=>{
+  const button=$('.hm-toggle',row);
+  row.addEventListener('click',event=>{
+   if(!matchMedia('(max-width:880px)').matches) return;
+   if(event.target.closest('a,.tipt')) return;
+   const open=!row.classList.contains('is-open');
+   row.classList.toggle('is-open',open);
+   button.setAttribute('aria-expanded',String(open));
+  });
+ });
+}
 $$('[data-alias]').forEach(button=>button.addEventListener('click',async()=>{
  if(await copyText(button.dataset.alias,button)){
   feedback('Copied '+button.dataset.alias);

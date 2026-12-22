@@ -123,7 +123,13 @@ def homepage_assets_version() -> str:
 def homepage_context(api_base_url: str) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
-    from trusted_router.dashboard import MODEL_DISCOVERY_PRIORITY, _model_view, _price
+    from trusted_router.dashboard import (
+        MODEL_DISCOVERY_PRIORITY,
+        _catalog_row_facts,
+        _model_view,
+        _price,
+        _short_dollars,
+    )
     from trusted_router.routes.catalog import _current_catalog_payload
 
     content = _content()
@@ -150,13 +156,16 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
                 continue
             if key == "z" and not view["zdr_available"]:
                 continue
-            if key == "c" and not view["e2e_available"]:
+            if key == "c" and not (view["e2e_available"] and view["zdr_available"]):
                 continue
             labels = []
             if view["zdr_available"]:
                 labels.append("ZDR")
             if view["e2e_available"]:
                 labels.append("E2EE")
+            # One chip per row: the strongest level the model reaches, decided
+            # by the same rule as the /models list (Confidential requires ZDR).
+            privacy = str(_catalog_row_facts(view)["privacy_level"])
             rows.append({
                 "id": model_id,
                 "name": view["name"],
@@ -166,6 +175,10 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
                 "icon": icons.get(model_id.split("/")[0], "/static/homepage/mark.svg"),
                 "provider_count": view["provider_count"],
                 "route_labels": labels,
+                "privacy": privacy,
+                # Rounded for the row; the exact figures stay in the opened row.
+                "input_short": _short_dollars(int(view["prompt_price_sort"]), digits=2),
+                "output_short": _short_dollars(int(view["completion_price_sort"]), digits=2),
                 "input_price": _price(int(view["prompt_price_sort"]), include_zero=True).replace("/1M", ""),
                 "input_from": " to " in str(view["prompt_price"]),
                 "output_price": _price(int(view["completion_price_sort"]), include_zero=True).replace("/1M", ""),
