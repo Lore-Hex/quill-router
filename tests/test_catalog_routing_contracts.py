@@ -1454,6 +1454,7 @@ def test_api_only_tiers_of_open_families_carry_no_badge() -> None:
         "qwen/qwen4-max",
         "qwen/qwen4-max-spot",
         "qwen/qwen-4-max",
+        "qwen/qwen3.6-max-preview",
         "qwen/qwen3.7-max-2026-06-08",
         "qwen/qwen3.7-plus",
         "qwen/qwen3.6-plus-2026-04-02",
@@ -1478,7 +1479,9 @@ def test_api_only_tiers_of_open_families_carry_no_badge() -> None:
     for model_id, source in API_ONLY_MODELS.items():
         assert model_id == model_id.lower(), model_id
         assert source.startswith("https://"), model_id
-        assert model_id not in PUBLISHED_CHECKPOINTS, model_id
+    # The exclusion covers suffixed variants, so it must not reach a published row.
+    for model_id in PUBLISHED_CHECKPOINTS:
+        assert model_open_weights(replace(template, id=model_id)), model_id
 
 
 def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:

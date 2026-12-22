@@ -10,7 +10,7 @@ Two kinds of evidence were accepted (audit of 2026-12-22):
 * Featherless serves the row. Featherless loads only Hugging Face repos with
   full safetensors weights (https://featherless.ai/docs/models-model-compatibility),
   and its adapter records the repo as `upstream_id` in
-  `data/provider_models/featherless.json`. Rows Featherless had delisted were
+  `src/trusted_router/data/provider_models/featherless.json`. Rows Featherless had delisted were
   left out.
 * The Hugging Face repo or its API record was read and showed public weight
   files.
@@ -182,12 +182,15 @@ API_ONLY_MODELS: dict[str, str] = {
     "qwen/qwen4-max": "https://thenextweb.com/news/alibaba-launches-qwen4-max-flagship-ai-model-without-open-weights",
     "qwen/qwen-4-max": "https://thenextweb.com/news/alibaba-launches-qwen4-max-flagship-ai-model-without-open-weights",
     # "Qwen3.6-Max-Preview and Qwen3.7-Max both remaining proprietary."
+    "qwen/qwen3.6-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
+    "qwen/qwen-3-6-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
     "qwen/qwen3.7-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
     "qwen/qwen-3-7-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
     # The Qwen org lists 3.6 and 3.8 checkpoints and no Qwen3.7 repo at all.
     "qwen/qwen3.7-plus": _QWEN_HF,
     "qwen/qwen-3-7-plus": _QWEN_HF,
     "qwen/qwen3.7-flash": _QWEN_HF,
+    "qwen/qwen-3-7-flash": _QWEN_HF,
     # "the proprietary Qwen3.6-Plus API model"; the org lists only 27B and 35B-A3B.
     "qwen/qwen3.6-plus": "https://rits.shanghai.nyu.edu/ai/qwen3-8-2-4t-a95b-alibaba-open-weights-its-max-tier-flagship/",
     "qwen/qwen-3-6-plus": "https://rits.shanghai.nyu.edu/ai/qwen3-8-2-4t-a95b-alibaba-open-weights-its-max-tier-flagship/",
