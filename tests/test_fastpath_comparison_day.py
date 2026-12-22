@@ -2317,8 +2317,8 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
     a settle answered 200 and one answered 202 differ several times over. An
     entry with no latency is never quick and is counted in `untimed`; one with
     no status is counted in `unanswered` by its statusDetails."""
+    import itertools
     import os
-    import random
     import shutil
     import textwrap
 
@@ -2371,8 +2371,8 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         entry(503, "0.200s"),
         entry(200, "1.000s"),                                              # exactly a second: slow
     ]
-    entries = sampled + whole
-    random.Random(7).shuffle(entries)
+    # Kept-whole and sampled entries interleaved, each status out of order.
+    entries = [e for pair in itertools.zip_longest(whole, sampled[::-1]) for e in pair if e is not None]
     expected = {
         "rows": 17,
         "failed": [{"status": 503, "details": "response_sent_by_backend", "n": 1}],
