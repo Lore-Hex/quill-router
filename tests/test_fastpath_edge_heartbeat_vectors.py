@@ -517,7 +517,8 @@ def _flat_rate_parts(
 ) -> list[int]:
     """Each priced part of a delivered charge, tokens times its rate per million,
     before its half-up rounding, as stage_d.endpoint_cost_microdollars_from_candidate
-    splits it. Only a flat-rate candidate is read: no tiers and no prompt-tier count."""
+    splits it. Only a flat-rate candidate is read: one with tiers is refused (a
+    prompt-tier count only picks a tier, so without tiers it changes nothing)."""
     by_id = _catalog_map(cat_eps)
     with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
         # The provider and model the usage is billed in, as the charge reads them.
@@ -527,7 +528,7 @@ def _flat_rate_parts(
     # The charge prices from the billing snapshot when there is one (storage_gcp_stage_d).
     document = billing_pricing_snapshot(auth) or parse_pricing_snapshot(auth.pricing_snapshot)
     candidate = pricing_candidate_for_endpoint(document, selected_endpoint_id)
-    assert not candidate.get("tiers") and not usage.get("price_tier_input_tokens"), "flat rates only"
+    assert not candidate.get("tiers"), "flat rates only"
     rates = candidate["rates"]
     return [
         uncached * int(rates["input_micro_per_million"]),
@@ -1097,7 +1098,8 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
 
     def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
         u = req["usage"]
-        assert {k for k, v in u.items() if v} == {"input_tokens", "output_tokens"}, u
+        other_counts = ("actual_input_tokens", "actual_output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        assert not any(u.get(k) for k in other_counts) and int(u.get("output_tokens") or 0) % 1_000_000 != 500_000, u
         u["input_tokens"] += 1
 
     with pytest.raises(AssertionError, match=off_half):
@@ -1129,6 +1131,29 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
 
     with pytest.raises(AssertionError, match="flat rates only"):
         _assert_label_invariants(_with_verdict_case(half, _tiered))
+
+    # A fallback the catalog no longer lists is billed in its own provider and
+    # model, not the primary's: a Vertex Claude endpoint's input count excludes
+    # its cache counts, so one creation token leaves 1,500,000 input on the half.
+    half_case = next(v for v in data["verdict_cases"] if v["name"] == half)
+    retired = "anthropic/claude-made-up@google-vertex/prepaid"
+    assert retired not in {ep["id"] for ep in half_case["catalog_endpoints"]}
+    retired_payload = json.loads(half_case["row"]["payload"])
+    retired_snapshot = json.loads(retired_payload["pricing_snapshot"])
+    retired_snapshot["candidates"] = [{**retired_snapshot["candidates"][0], "endpoint_id": retired}]
+    retired_payload["pricing_snapshot"] = json.dumps(retired_snapshot, separators=(",", ":"))
+    retired_auth = _auth_from_row_vector({"payload": json.dumps(retired_payload)})
+
+    def _retired_remainders(input_tokens: int) -> list[int]:
+        usage = {
+            "input_tokens": input_tokens, "output_tokens": 499_999, "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 1, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+        }
+        parts = _flat_rate_parts(retired_auth, half_case["catalog_endpoints"], retired, usage)
+        return [part % 1_000_000 for part in parts]
+
+    assert 500_000 in _retired_remainders(1_500_000)
+    assert 500_000 not in _retired_remainders(1_500_001)
 
     # Null counts are zero, as Python's and Go's readers take them.
     def _null_counts(req: dict[str, Any], _vc: dict[str, Any]) -> None:
