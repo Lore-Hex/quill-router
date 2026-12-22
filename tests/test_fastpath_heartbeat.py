@@ -2524,6 +2524,169 @@ def test_second_marked_accepted_without_hold_counts_as_differs(
     assert "fastpath.heartbeat_rules_differ" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("seq", "owner_answer", "expected_owner_before"),
+    [
+        (1, {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 2}}, "2"),
+        (1, {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0}}, "0"),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 2, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "2",
+        ),
+        (
+            2,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "0",
+        ),
+        (
+            2,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 3, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "3",
+        ),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {
+                    "Before": 0,
+                    "Counts": {**_COUNTS_10, "output_tokens": 99},
+                    "Endpoint": SECOND_MARK_ENDPOINT,
+                },
+            },
+            "0",
+        ),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ALT_ENDPOINT},
+            },
+            "0",
+        ),
+    ],
+    ids=[
+        "seq1_before2_no_snapshot",
+        "seq1_before0_no_snapshot",
+        "seq1_before2_with_snapshot",
+        "seq2_before0_impossible",
+        "seq2_before3_impossible",
+        "seq1_wrong_counts",
+        "seq1_wrong_endpoint",
+    ],
+)
+def test_second_marked_impossible_accepted_answers_count_as_differs_without_changing_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    seq: int,
+    owner_answer: dict[str, Any],
+    expected_owner_before: str,
+) -> None:
+    """An accepted answer on a second-marked stream with missing snapshot
+    fields, mismatched counts or endpoint, or an impossible prior sequence
+    counts as differs and logs heartbeat_rules_differ while keeping the client
+    response identical."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door(owner_answer)))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"):
+        got = _route(private, boot, _raw_marked(seq, output_tokens=10), settings)
+
+    assert got == {
+        "accepted": True,
+        "seq": seq,
+        "expires_at_ms": DEADLINE_MS,
+        "cap_micro": 300,
+        "running_micro": 120,
+    }
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "differs": 1}
+    assert _apart(caplog) == []
+    assert f"fastpath.heartbeat_rules_differ authorization_id={AUTH_ID} seq={seq} " in caplog.text
+    assert f"owner_before={expected_owner_before} " in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("seq", "owner_answer", "expected_reason", "expected_end"),
+    [
+        (2, {"Status": "stale", "Hold": {"Before": 1, "Rule": "stale_seq"}}, "stale_seq", "differs"),
+        (1, {"Status": "stale", "Hold": {"Before": 0, "Rule": "stale_seq"}}, "stale_seq", "differs"),
+        (1, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 2, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "usage_regression"}}, "usage_regression", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 2, "Rule": "usage_regression"}}, "usage_regression", "differs"),
+        (
+            2,
+            {
+                "Status": "stale",
+                "Hold": {
+                    "Before": 2,
+                    "Rule": "stale_seq",
+                    "Counts": _COUNTS_10,
+                    "Endpoint": SECOND_MARK_ENDPOINT,
+                },
+            },
+            "stale_seq",
+            "differs",
+        ),
+        (2, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "heartbeat_marked"),
+        (1, {"Status": "stale", "Hold": {"Before": 1, "Rule": "stale_seq"}}, "stale_seq", "heartbeat_marked"),
+    ],
+    ids=[
+        "stale_seq_before_lt_seq",
+        "stale_seq_before_zero",
+        "endpoint_mismatch_on_seq1",
+        "endpoint_mismatch_before_ge_seq",
+        "usage_regression_before_zero",
+        "usage_regression_before_ge_seq",
+        "refusal_carrying_snapshot",
+        "valid_seq2_no_prior_endpoint_mismatch",
+        "valid_seq1_hash_conflict_stale_seq",
+    ],
+)
+def test_second_marked_refusal_sequence_and_snapshot_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    seq: int,
+    owner_answer: dict[str, Any],
+    expected_reason: str,
+    expected_end: str,
+) -> None:
+    """Owner refusals on a second-marked stream earn heartbeat_marked only when
+    the prior sequence is possible for the rule and no snapshot fields are
+    carried; impossible refusals count as differs without changing the 409
+    response."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door(owner_answer)))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+        _route(private, boot, _raw_marked(seq, output_tokens=10), settings)
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == _json(f"rejection_{expected_reason}.json")
+    assert raised.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"}
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, expected_end: 1}
+    assert _apart(caplog) == []
+    assert ("fastpath.heartbeat_rules_differ" in caplog.text) is (expected_end == "differs")
+
+
 @pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
 @pytest.mark.parametrize(
     "case",

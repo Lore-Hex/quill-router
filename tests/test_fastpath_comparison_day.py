@@ -2841,3 +2841,62 @@ def test_comparison_summary_binds_window_and_sorted_apart_sha256(
     assert out["end"] == comparison_day._iso_ms(END)
     assert out["apart"] == 2
     assert out["apart_sha256"] == hashlib.sha256(apart_bytes).hexdigest()
+
+
+def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
+    """An admission hour counts towards step 12's held-back reference minimum
+    only when it begins at least HELD_BACK_CLOCK_SKEW_MS after S, so a stream
+    admitted before S on a fast clock cannot satisfy the reference minimum."""
+    s_11 = comparison_day.milliseconds("2026-12-28T11:00:00Z")
+    e_17 = comparison_day.milliseconds("2026-12-28T17:00:00Z")
+    hour_11 = "2026-12-28T11"
+    hour_12 = "2026-12-28T12"
+
+    # With S at 11:00 UTC, 10 heartbeats from the 11:00 bucket (which can hold
+    # a stream admitted at 10:59:45 on a clock 30 seconds fast) earn 0 credit.
+    lines_11 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
+    found_11, _ = comparison_day.day(
+        lines_11, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
+    )
+    assert found_11["whole"] is True and found_11["counts"] is False
+    assert found_11["served"] == 1000
+    assert found_11["held_back_compared"] == 0
+    assert found_11["held_back_ends"] == {}
+
+    # Direct surely_within_held_back also excludes the unguarded 11:00 bucket.
+    t0 = {"arrived": 50, "heartbeat_marked": 50}
+    t1 = {"arrived": 1060, "heartbeat_marked": 1050, "same": 10}
+    direct_lines = [
+        comparison_day.Line(s_11 + MINUTE, False, t0, "inst-a1", {}),
+        comparison_day.Line(s_11 + 5 * MINUTE, False, t1, "inst-a1", {f"same@{hour_11}": 10}),
+    ]
+    assert comparison_day.surely_within_held_back(direct_lines, s_11, e_17) == 0
+
+    # 1 ms short of HELD_BACK_CLOCK_SKEW_MS before 11:00 UTC still excludes 11:00.
+    s_short = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS + 1
+    lines_short = _hb_size_lines(start=s_short, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
+    found_short, _ = comparison_day.day(
+        lines_short, "heartbeat", s_short, e_17, {"inst-a1": [s_short + 5 * MINUTE]}, size=True,
+    )
+    assert found_short["whole"] is True and found_short["counts"] is False
+    assert found_short["held_back_compared"] == 0
+    assert found_short["held_back_ends"] == {}
+
+    # Exact boundary: S = 11:00 UTC minus HELD_BACK_CLOCK_SKEW_MS includes 11:00.
+    s_exact = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS
+    lines_exact = _hb_size_lines(start=s_exact, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
+    found_exact, _ = comparison_day.day(
+        lines_exact, "heartbeat", s_exact, e_17, {"inst-a1": [s_exact + 5 * MINUTE]}, size=True,
+    )
+    assert found_exact["whole"] is True and found_exact["counts"] is True
+    assert found_exact["held_back_compared"] == 10
+    assert found_exact["held_back_ends"] == {"same": 10}
+
+    # With S at 11:00 UTC, the 12:00 bucket begins well past the skew guard and counts.
+    lines_12 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_12)
+    found_12, _ = comparison_day.day(
+        lines_12, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
+    )
+    assert found_12["whole"] is True and found_12["counts"] is True
+    assert found_12["held_back_compared"] == 10
+    assert found_12["held_back_ends"] == {"same": 10}

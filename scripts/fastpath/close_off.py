@@ -1289,7 +1289,15 @@ def _decode_pack_strict(body: bytes, winner_count: int) -> list[dict[str, Any]] 
         kind = _decode_strict_string(wf.get("kind"))
         charge = _parse_strict_uint63(wf.get("charge"))
         record_id = _decode_strict_string(wf.get("record_id"))
-        if not auth or not record_id or kind not in APART_WINNER_KINDS or charge is None:
+        # fastpath/internal/record/record.go forbids non-zero charges on
+        # refunds and releases.
+        if (
+            not auth
+            or not record_id
+            or kind not in APART_WINNER_KINDS
+            or charge is None
+            or (kind in {"refund", "release"} and charge != 0)
+        ):
             return None
         from_drain = False
         if "from_drain" in wf:
@@ -1315,11 +1323,13 @@ def _valid_reap_winner(
     lease_key: tuple[str, str],
     lease_auth: str,
     env_estimate: int,
+    spend_ceiling: int,
     winner: Mapping[str, Any],
     drain_reaps: Mapping[tuple[str, str, str, str], Mapping[str, Any]],
 ) -> bool:
     """Validate a reap winner against fastpath/internal/store/records.go
-    parseWinnerReapSnapshot and section 8's snapshot or zero-reap requirement."""
+    parseWinnerReapSnapshot, fastpath/internal/record/record.go charge bounds,
+    and section 8's snapshot or zero-reap requirement."""
     work_raw = winner.get("work")
     if not isinstance(work_raw, bytes) or not work_raw:
         return False
@@ -1331,10 +1341,10 @@ def _valid_reap_winner(
     if _parse_strict_uint63(f.get("v")) != 1:
         return False
     charge = winner["charge"]
-    if type(charge) is not int or charge < 0:
+    if type(charge) is not int or charge < 0 or charge > spend_ceiling:
         return False
     est = _parse_strict_uint63(f.get("est"))
-    if est is None or est != env_estimate:
+    if est is None or est != env_estimate or est > spend_ceiling:
         return False
     digest_str = _decode_strict_string(f.get("digest"))
     digest_bytes = _decode_std_b64(digest_str) if digest_str is not None else None
@@ -1372,35 +1382,40 @@ def _valid_reap_winner(
             bound = est
         elif set(m) == {"charge", "est", "ceil"}:
             ceil = _parse_strict_uint63(m["ceil"])
-            if ceil is None or ceil <= est:
+            if ceil is None or ceil <= est or ceil > spend_ceiling:
                 return False
             bound = ceil
         else:
             return False
         if charge > bound:
             return False
+        drain_row = drain_reaps.get((lease_key[0], lease_key[1], lease_auth, record_id))
+        if drain_row is not None and not (
+            drain_row["charge"] == charge
+            and drain_row["estimate"] == est
+            and drain_row["door_raise"] == max(charge - est, 0)
+            and drain_row["record_digest"] == digest_bytes
+            and drain_row["money"] == money_bytes
+            and drain_row["snapshot_owner_seq"] == snap_seq
+            and drain_row["cause"] == "reap"
+        ):
+            return False
         if snap_seq > 0:
             return has_snapshot
         if charge != 0 or any(k in f for k in _HEARTBEAT_WORK_KEYS):
             return False
-        drain_row = drain_reaps.get((lease_key[0], lease_key[1], lease_auth, record_id))
-        if drain_row is None:
-            return False
-        return (
-            drain_row["charge"] == 0
-            and drain_row["estimate"] == est
-            and drain_row["door_raise"] == 0
-            and drain_row["record_digest"] == digest_bytes
-            and drain_row["money"] == money_bytes
-            and drain_row["snapshot_owner_seq"] == 0
-            and drain_row["cause"] == "reap"
-        )
+        return drain_row is not None
     if not isinstance(record_id, str) or not record_id.startswith("o"):
         return False
     owner_seq = _canonical_int64(record_id[1:])
     if owner_seq is None or not (0 < snap_seq < owner_seq):
         return False
     if "money" in f or "cause" in f:
+        return False
+    if any(
+        ws == lease_key[0] and lease == lease_key[1] and d_auth == lease_auth
+        for ws, lease, d_auth, _rid in drain_reaps
+    ):
         return False
     return has_snapshot
 
@@ -1794,13 +1809,17 @@ def read_apart_winners(
                 raise Refused(f"{what}: conflicting lease snapshot values for one lease")
             lease_snapshots[lease_key] = snapshot
             lease_ver = lease_info["lease_commit_version"]
-            max_pack_ver = (
+            # Every successful commit inserts one pack (commit.go), and auditor
+            # closure advances commit_version by one without inserting a pack.
+            expected_packs = (
                 lease_ver - 1
                 if lease_info["state"] == "closed" and lease_info["close_kind"] == "auditor"
                 else lease_ver
             )
-            if pack_count > max_pack_ver:
+            if pack_count > expected_packs:
                 raise Refused(f"{what}: pack_count exceeds lease_commit_version bound")
+            if pack_count != expected_packs:
+                raise Refused(f"{what}: pack_count does not match complete pack range for lease_commit_version")
             if pack_count == 0:
                 if any(v is not None for v in (commit_version, winner_count_raw, pack_b64, work_done_at)):
                     raise Refused(f"{what}: pack fields present for a zero-pack lease")
@@ -1809,7 +1828,7 @@ def read_apart_winners(
                 zero_pack_leases.add(lease_key)
                 continue
             version = _canonical_int64(commit_version)
-            if version is None or not (1 <= version <= max_pack_ver):
+            if version is None or not (1 <= version <= expected_packs):
                 raise Refused(f"{what}: a pack with commit_version outside its lease_commit_version bound")
             winner_count = _canonical_int64(winner_count_raw)
             if winner_count is None:
@@ -1837,17 +1856,40 @@ def read_apart_winners(
                 lease_auth = w["a"]
                 if _lease_of_auth_id(lease_auth) != lease:
                     raise Refused(f"{what}: a winner whose authorization does not belong to its lease")
+                if w["from_drain"] and lease_info["state"] == "open":
+                    raise Refused(f"{what}: a from_drain winner on an open lease")
                 if lease_auth in pack_auths:
                     raise Refused(f"{what}: a pack decides one lease authorization twice")
                 pack_auths.add(lease_auth)
                 winners.setdefault((workspace, lease, lease_auth), {})[version] = (w, done)
 
-    for ws, lease, _auth, _rid in drain_reaps:
-        if (ws, lease) not in lease_snapshots:
+    for ws, lease, auth, _rid in drain_reaps:
+        drain_lease = lease_snapshots.get((ws, lease))
+        if drain_lease is None:
             raise Refused("drain_reap row names a lease missing from pack rows")
+        # fastpath/internal/store/reap.go requires a draining lease.
+        if drain_lease["state"] == "open":
+            raise Refused("drain_reap row names an open lease")
+        # fastpath/internal/store/close.go forbids auditor close while any
+        # drain row lacks a stored winner.
+        if (
+            drain_lease["state"] == "closed"
+            and drain_lease["close_kind"] == "auditor"
+            and (ws, lease, auth) not in winners
+        ):
+            raise Refused("auditor-closed lease has a drain_reap row with no stored winner")
     for lease_key, snapshot in lease_snapshots.items():
+        lease_ver = snapshot["lease_commit_version"]
+        expected_packs = (
+            lease_ver - 1
+            if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor"
+            else lease_ver
+        )
         seen_versions = packs_by_lease.get(lease_key, set())
-        if len(seen_versions) != snapshot["pack_count"]:
+        if len(seen_versions) != expected_packs or (
+            expected_packs > 0
+            and (min(seen_versions) != 1 or max(seen_versions) != expected_packs)
+        ):
             raise Refused("winners input does not include every pack of a queried lease")
     return lease_snapshots, winners, drain_reaps
 
@@ -1959,10 +2001,12 @@ def close_heartbeat_apart(
             counts["duplicate_winner"] += 1
         elif len(packs) == 1:
             winner, done_at = next(iter(packs.values()))
+            if winner["kind"] in {"refund", "release"} and winner["charge"] != 0:
+                raise Refused(f"{winner['kind']} winner carries a non-zero charge")
             if done_at is None:
                 counts["winner_pending"] += 1
             elif winner["kind"] == "reap" and not _valid_reap_winner(
-                lease_key, lease_auth, env_estimate, winner, drain_reaps
+                lease_key, lease_auth, env_estimate, row["estimated_microdollars"], winner, drain_reaps
             ):
                 counts["bad_reap"] += 1
             elif _within(done_at, env_eol, APART_WINNER_ALLOWANCE_SECONDS):
@@ -1973,6 +2017,11 @@ def close_heartbeat_apart(
             counts["still_open"] += 1
         elif win_lease["close_kind"] != "auditor":
             counts["operator_closed"] += 1
+        elif any(
+            ws == row["workspace_id"] and lease == lease_id and d_auth == lease_auth
+            for ws, lease, d_auth, _rid in drain_reaps
+        ):
+            raise Refused("auditor-closed lease has a drain_reap row with no stored winner")
         elif _within(win_lease["closed_at"], win_lease["expiry"], APART_CLOSED_ALLOWANCE_SECONDS):
             counts["closed_released"] += 1
         else:

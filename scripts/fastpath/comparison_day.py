@@ -16,7 +16,8 @@ with no duplicate keys, whole numbers of zero or more, keys of the form
 distinct hours, never exceeding totals for any word cumulatively or in any
 step between lines, and monotonic across lines with eviction only of strictly
 older hours when full) and used by --size to check step 12's hundredth from
-streams admitted at or after --start.
+streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
+--start.
 
 Those counted apart, by a reason that leaves the request to be looked up, have a line
 of their own, numbered among their process's of that word:
@@ -99,8 +100,9 @@ What is checked:
   not accepted, and the size counts when it is whole with no wrong ends, at
   least 1,000 second-marked heartbeats received an owner verdict
   (heartbeat_marked) strictly within the window, and at least 10 step-12
-  held-back heartbeats from streams admitted in UTC hours within [start, end)
-  were compared strictly within the window.
+  held-back heartbeats from streams admitted in UTC hours starting at least
+  HELD_BACK_CLOCK_SKEW_MS after start and before end were compared strictly
+  within the window.
 
 It prints what it found as JSON, writes the authorizations of those counted apart to
 the --apart file one per line, and exits 1 unless the day counts.
@@ -552,19 +554,21 @@ def surely_within_held_back(
     words: Sequence[str] = COMPARED,
 ) -> int:
     """How many held-back ends of `words` from streams admitted in UTC hours
-    within [start, end) ended between the first and the last of the process's
-    lines within [start, end), less those in flight at the first line."""
+    beginning at least HELD_BACK_CLOCK_SKEW_MS after start and before end ended
+    between the first and the last of the process's lines within [start, end),
+    less those in flight at the first line."""
     within = [line for line in lines if start <= line.at < end]
     if not within:
         return 0
     first, last = within[0], within[-1]
+    min_hour_ms = start + HELD_BACK_CLOCK_SKEW_MS
     delta = 0
     for key, count in last.held_back.items():
         word, _, hour = key.partition("@")
         if word not in words:
             continue
         hour_ms = _held_back_hour_ms(hour)
-        if hour_ms is None or not (start <= hour_ms < end) or hour_ms > last.at + HELD_BACK_CLOCK_SKEW_MS:
+        if hour_ms is None or not (min_hour_ms <= hour_ms < end) or hour_ms > last.at + HELD_BACK_CLOCK_SKEW_MS:
             continue
         delta += max(0, count - first.held_back.get(key, 0))
     return max(0, delta - first.open)
@@ -721,10 +725,11 @@ def day(
             size_served += surely_within(said, start, end, words=HEARTBEAT_SERVED)
             size_held_back_compared += surely_within_held_back(said, start, end, words=COMPARED)
             had_held = before_line.held_back if before_line is not None else {}
+            min_hour_ms = start + HELD_BACK_CLOCK_SKEW_MS
             for key, n in close.held_back.items():
                 word, _, hour = key.partition("@")
                 hour_ms = _held_back_hour_ms(hour)
-                if hour_ms is None or not (start <= hour_ms < end) or hour_ms > close.at + HELD_BACK_CLOCK_SKEW_MS:
+                if hour_ms is None or not (min_hour_ms <= hour_ms < end) or hour_ms > close.at + HELD_BACK_CLOCK_SKEW_MS:
                     continue
                 delta = n - had_held.get(key, 0)
                 if delta > 0:

@@ -1009,44 +1009,70 @@ def _forward_leased_heartbeat(
         fastpath_heartbeat.record_owner_rules(
             compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
         )
+    req_seq = int(body.seq)
     if forwarded.deadline is not None:
         if owner_enforced:
             answer = forwarded.answer
-            if answer is not None and answer.hold is not None and answer.hold.rule is None:
+            hold = answer.hold if answer is not None else None
+            # Second-marked requests always send counts, endpoint, and Tell.
+            # Validate the accepted snapshot and prior sequence against the
+            # request (fastpath/internal/owner/requests.go) without changing
+            # the client response.
+            if (
+                answer is not None
+                and hold is not None
+                and hold.rule is None
+                and (0 if req_seq == 1 else 1) <= hold.before <= req_seq
+                and hold.counts == counts
+                and hold.endpoint == body.selected_endpoint_id
+            ):
                 compared.came_to("heartbeat_marked")
             elif compared.came_to("differs"):
                 fastpath_heartbeat.say(
                     logging.ERROR,
                     "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
-                    "row_before=marked owner_before=unsaid row=marked owner=%s",
+                    "row_before=marked owner_before=%s row=marked owner=%s",
                     authorization.id,
-                    int(body.seq),
+                    req_seq,
+                    hold.before if hold is not None else "unsaid",
                     answer.status if answer is not None else "none",
                 )
         return fastpath_heartbeat.epoch_millis(forwarded.deadline), forwarded.replay
     if forwarded.reason is not None:
         if owner_enforced:
             # Classify second-marked rejections by the underlying front-door
-            # status under section 8: only owner verdicts on an open hold earn
+            # status under section 8: only owner verdicts on an open hold with
+            # a possible prior sequence and no snapshot fields earn
             # heartbeat_marked; decided and deadline_passed are counted apart;
-            # invalid and refusals without an expected hold rule are differs.
+            # invalid and impossible refusals are differs.
             answer = forwarded.answer
             status = answer.status if answer is not None else None
             hold = answer.hold if answer is not None else None
-            if (
-                (status == _fastpath.STALE and hold is not None and hold.rule == "stale_seq")
-                or (
-                    status == _fastpath.REJECTED
-                    and hold is not None
-                    and hold.rule in _fastpath.HOLD_RULES
-                    and hold.rule != "stale_seq"
+            valid_refusal = (
+                hold is not None
+                and hold.counts is None
+                and hold.endpoint is None
+                and (
+                    (status == _fastpath.STALE and hold.rule == "stale_seq" and hold.before >= max(1, req_seq))
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "endpoint_mismatch"
+                        and req_seq > 1
+                        and hold.before < req_seq
+                    )
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "usage_regression"
+                        and 1 <= hold.before < req_seq
+                    )
                 )
-            ):
+            )
+            if valid_refusal:
                 compared.came_to("heartbeat_marked")
             elif status == _fastpath.DECIDED:
-                fastpath_heartbeat.ended(compared, "decided", authorization.id, seq=int(body.seq))
+                fastpath_heartbeat.ended(compared, "decided", authorization.id, seq=req_seq)
             elif status == _fastpath.DEADLINE_PASSED:
-                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=int(body.seq))
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
             elif status in {_fastpath.INVALID, _fastpath.STALE, _fastpath.REJECTED}:
                 if compared.came_to("differs"):
                     fastpath_heartbeat.say(
@@ -1054,12 +1080,12 @@ def _forward_leased_heartbeat(
                         "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
                         "row_before=marked owner_before=%s row=marked owner=%s",
                         authorization.id,
-                        int(body.seq),
+                        req_seq,
                         hold.before if hold is not None else "unsaid",
                         hold.rule if hold is not None and hold.rule is not None else status,
                     )
             else:
-                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=int(body.seq))
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
         raise _heartbeat_rejection(
             forwarded.reason,
             by="owner",
