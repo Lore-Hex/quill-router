@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import io
+import itertools
 import json
 import runpy
 import shutil
@@ -229,37 +231,85 @@ def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
 
 
 _RUNNING = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
-_DONE = {**_RUNNING, "status": "completed", "conclusion": "success", "updatedAt": "2026-12-22T19:30:00Z"}
-# The commit's push run, finished at 19:00 unless a case says otherwise.
-_PUSH = {"headSha": "a" * 40, "status": "completed", "conclusion": "success", "event": "push", "attempt": 1,
-         "updatedAt": "2026-12-22T19:00:00Z"}
+_DONE = {**_RUNNING, "status": "completed", "conclusion": "success"}
+_PUSH = {"headSha": "a" * 40, "status": "completed", "conclusion": "success", "event": "push", "attempt": 1}
+# The commit's push run, listed last.
 PUSH_RUN = {
     "ci": {"conclusion": "failure"},
     "ci_pending": {"status": "in_progress", "conclusion": None},
     "ci_pull_request": {"conclusion": "failure"},
     "ci_rerun_failed": {"conclusion": "failure"},
     "ci_redispatched_green": {"conclusion": "cancelled"},
-    # Re-run after the dispatch below went green, and failed later.
-    "ci_failed_later": {"conclusion": "failure", "attempt": 2, "updatedAt": "2026-12-22T19:40:00Z"},
 }
-# Runs listed above the push run. ci_rerun and ci_redispatched_green deploy:
-# a first attempt still running has no result yet, and the run that finished
-# last decides.
+# Runs listed above the push run, newest first. ci_rerun and
+# ci_redispatched_green deploy: newest first attempts still running have no
+# result yet, and the newest run below them decides.
 CI_RERUNS = {
-    "ci_rerun": [_RUNNING],
-    "ci_redispatched_green": [_DONE],
+    "ci_rerun": [_RUNNING, _RUNNING],
+    "ci_redispatched_green": [_RUNNING, _DONE],
     "ci_rerun_failed": [_RUNNING],
     "ci_rerun_after_failure": [_RUNNING, {**_DONE, "conclusion": "failure"}],
-    "ci_failed_later": [_RUNNING, _DONE],
     "ci_retry": [{**_RUNNING, "attempt": 2}],  # hides the result of its first attempt
+    "ci_retry_below": [_RUNNING, {**_RUNNING, "attempt": 2}],
     "ci_no_attempt": [{k: v for k, v in _RUNNING.items() if k != "attempt"}],
     "ci_attempt_true": [{**_RUNNING, "attempt": True}],
-    "ci_no_status": [{**{k: v for k, v in _RUNNING.items() if k != "status"}, "conclusion": "failure"}],
+    "ci_no_status": [{k: v for k, v in _RUNNING.items() if k != "status"}],
     "ci_running_with_conclusion": [{**_RUNNING, "conclusion": "failure"}],
+    "ci_running_conclusion_false": [{**_RUNNING, "conclusion": False}],
     "ci_running_other_commit": [{**_RUNNING, "headSha": "b" * 40}],
-    "ci_no_finish_time": [{k: v for k, v in _DONE.items() if k != "updatedAt"}],
 }
 CI_DEPLOYS = {"ci_rerun", "ci_redispatched_green"}
+
+
+
+def _ci_gate_passes(listing: list[dict], sha: str = "a" * 40) -> bool:
+    """Runs the worker step's own CI check on a listing."""
+    script = (ROOT / SCRIPT).read_text()
+    code = script[script.index("python3 -c '\nimport json,sys") + len("python3 -c '"):]
+    code = code[:code.index("' \"$SOURCE_REVISION\"")]
+    stdin, argv = io.StringIO(json.dumps(listing)), ["-c", sha]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.stdin", stdin)
+        patch.setattr("sys.argv", argv)
+        try:
+            exec(compile(code, SCRIPT, "exec"), {})  # noqa: S102 - the repository's own script
+        except (AssertionError, KeyError, TypeError, IndexError):
+            return False
+    return True
+
+
+def _newest_run_is_green(listing: list[dict], sha: str = "a" * 40) -> bool:
+    """The rule before runs still running were passed over: the newest push or
+    dispatch run must be this commit's, finished and green."""
+    runs = [run for run in listing if run.get("event") in ("push", "workflow_dispatch")]
+    return bool(runs) and runs[0].get("headSha") == sha and runs[0].get("status") == "completed" \
+        and runs[0].get("conclusion") == "success"
+
+
+def test_the_ci_check_differs_only_by_passing_over_first_attempts_still_running():
+    running = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
+    rows = [
+        running, {**running, "status": "queued"}, {**running, "event": "push"},
+        {**running, "attempt": 2}, {**running, "attempt": True}, {**running, "conclusion": "failure"},
+        {**running, "headSha": "b" * 40}, {k: v for k, v in running.items() if k != "status"},
+        {**running, "status": "completed", "conclusion": "success"},
+        {**running, "status": "completed", "conclusion": "failure", "event": "push"},
+        {**running, "status": "completed", "conclusion": "cancelled"},
+        {**running, "status": "completed", "conclusion": "success", "headSha": "b" * 40},
+        {**running, "status": "completed", "conclusion": "success", "event": "pull_request"},
+    ]
+    def first_attempt_running(run: dict) -> bool:
+        # The first three rows, by identity: attempt True equals 1 in Python.
+        return any(run is row for row in rows[:3])
+    for size in range(4):
+        for listing in itertools.product(rows, repeat=size):
+            runs = [run for run in listing if run.get("event") in ("push", "workflow_dispatch")]
+            rest = list(itertools.dropwhile(first_attempt_running, runs))
+            # Exactly the old rule, applied once the newest first attempts
+            # still running are set aside; with none, exactly the old rule.
+            assert _ci_gate_passes(list(listing)) == _newest_run_is_green(rest), listing
+            if not runs or not first_attempt_running(runs[0]):
+                assert _ci_gate_passes(list(listing)) == _newest_run_is_green(list(listing)), listing
 
 
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
@@ -349,9 +399,9 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
     else:
         assert len(ci_calls) == 1
         assert ci_calls[0][ci_calls[0].index("--commit") + 1] == "a" * 40
-        assert ci_calls[0][ci_calls[0].index("--limit") + 1] == "200"
+        assert ci_calls[0][ci_calls[0].index("--limit") + 1] == "50"
         assert set(ci_calls[0][ci_calls[0].index("--json") + 1].split(",")) == {
-            "headSha", "status", "conclusion", "event", "attempt", "updatedAt"}
+            "headSha", "status", "conclusion", "event", "attempt"}
         assert warning not in run.stdout
     [call] = deploys
     assert call[5] == "trusted-router-settle-drain"
