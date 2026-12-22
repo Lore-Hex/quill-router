@@ -81,9 +81,28 @@ func (s *Store) ReadSettleRow(ctx context.Context, id string) (SettleRow, bool, 
 	}
 	ro := s.client.Single()
 	defer ro.Close()
+	return readSettleRow(ctx, ro, id, "read-settle-row")
+}
+
+// ReadSettleRowAt reads one authorization by its primary key as it stood at
+// exactly at (commits at that instant included), in one single-use read.
+// It says false when there was none at that timestamp.
+func (s *Store) ReadSettleRowAt(ctx context.Context, id string, at time.Time) (SettleRow, bool, error) {
+	if id == "" {
+		return SettleRow{}, false, errors.New("store: no authorization id")
+	}
+	if at.IsZero() {
+		return SettleRow{}, false, errors.New("store: no read timestamp")
+	}
+	ro := s.client.Single().WithTimestampBound(spanner.ReadTimestamp(at))
+	defer ro.Close()
+	return readSettleRow(ctx, ro, id, "read-settle-row-at")
+}
+
+func readSettleRow(ctx context.Context, ro *spanner.ReadOnlyTransaction, id, operation string) (SettleRow, bool, error) {
 	// Primary key read on tr_gateway_authorization (authorization_id).
 	row, err := ro.ReadRowWithOptions(ctx, "tr_gateway_authorization", spanner.Key{id}, settleRowColumns,
-		&spanner.ReadOptions{RequestTag: tag("read-settle-row")})
+		&spanner.ReadOptions{RequestTag: tag(operation)})
 	if errors.Is(err, spanner.ErrRowNotFound) {
 		return SettleRow{}, false, nil
 	}

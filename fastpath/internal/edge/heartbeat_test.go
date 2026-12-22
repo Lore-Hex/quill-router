@@ -142,11 +142,13 @@ func heartbeatVectorNamed(t *testing.T, name string) hbVerdictCase {
 }
 
 type hbFakeRows struct {
-	mu    sync.Mutex
-	by    map[string]store.SettleRow
-	reads map[string]int
-	err   error
-	hook  func(ctx context.Context, id string) (store.SettleRow, bool, error)
+	mu      sync.Mutex
+	by      map[string]store.SettleRow
+	reads   map[string]int
+	readsAt map[string]int
+	err     error
+	hook    func(ctx context.Context, id string) (store.SettleRow, bool, error)
+	hookAt  func(ctx context.Context, id string, at time.Time) (store.SettleRow, bool, error)
 }
 
 func (f *hbFakeRows) ReadSettleRow(ctx context.Context, id string) (store.SettleRow, bool, error) {
@@ -168,10 +170,35 @@ func (f *hbFakeRows) ReadSettleRow(ctx context.Context, id string) (store.Settle
 	return row, ok, nil
 }
 
+func (f *hbFakeRows) ReadSettleRowAt(ctx context.Context, id string, at time.Time) (store.SettleRow, bool, error) {
+	f.mu.Lock()
+	if f.readsAt == nil {
+		f.readsAt = map[string]int{}
+	}
+	f.readsAt[id]++
+	hookAt := f.hookAt
+	err := f.err
+	row, ok := f.by[id]
+	f.mu.Unlock()
+	if hookAt != nil {
+		return hookAt(ctx, id, at)
+	}
+	if err != nil {
+		return store.SettleRow{}, false, err
+	}
+	return row, ok, nil
+}
+
 func (f *hbFakeRows) readCount(id string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.reads[id]
+}
+
+func (f *hbFakeRows) readAtCount(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readsAt[id]
 }
 
 func (f *hbFakeRows) totalReads() int {
@@ -713,6 +740,13 @@ func (h *hbHarness) sendSigned(body string, extraHeaders ...map[string][]string)
 func (h *hbHarness) waitEnd() hbEndEvent {
 	h.t.Helper()
 	return <-h.endedCh
+}
+
+func (h *hbHarness) waitInflight() {
+	h.t.Helper()
+	if h.edge != nil && h.edge.heartbeats != nil {
+		h.edge.heartbeats.inflight.Wait()
+	}
 }
 
 func pythonAcceptBody(seq, capMicro int64, runningMicro string) string {
@@ -2741,6 +2775,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "owner_refused" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 
 			// retry
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
@@ -2751,6 +2786,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "retry" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 
 			// unanswered
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
@@ -2761,6 +2797,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "unanswered" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 
 			// gap.body
 			laxBody := strings.Replace(vec.RequestBody, `"seq":1`, `"seq":"1"`, 1)
@@ -2771,13 +2808,18 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "gap.body" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 
 			// failed.busy
 			sl := h.edge.heartbeats.acquireSlot()
+			if sl == nil {
+				t.Fatal("expected free slot after comparison goroutine ended")
+			}
 			h.sendSigned(vec.RequestBody)
 			if ev := h.waitEnd(); ev.end != "failed.busy" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 			sl.release()
 
 			// row_changed
@@ -2797,6 +2839,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "row_changed" {
 				t.Fatalf("got %+v", ev)
 			}
+			h.waitInflight()
 
 			// Before flush, zero log lines should have been emitted!
 			h.logs.mu.Lock()
@@ -2933,7 +2976,8 @@ func TestHeartbeatDisconnectCancelsRowRead(t *testing.T) {
 			if ev.end != "passed.row_canceled" {
 				t.Fatalf("got %+v, want passed.row_canceled", ev)
 			}
-			// Verify the single comparison slot was released immediately.
+			// Wait for the comparison goroutine to finish its deferred slot release.
+			h.waitInflight()
 			sl := h.edge.heartbeats.acquireSlot()
 			if sl == nil {
 				t.Fatal("comparison slot was not released after caller disconnect")
@@ -3082,4 +3126,648 @@ func TestHeartbeatStreamVectorsThroughEdge(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestHeartbeatFailedRereadKeepsDifference holds Part 2 Decision 1: a failed or
+// canceled reconciliation re-read explains nothing, so an observed difference
+// stays a difference and its error line says reread=failed.
+func TestHeartbeatFailedRereadKeepsDifference(t *testing.T) {
+	acceptVec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	openRow := acceptVec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), openRow.AuthorizationID)
+	okBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, acceptVec.Expect.RunningMicro.String())
+	wrongBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, "151")
+
+	t.Run("reread_timeout_keeps_pricing_diff", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{readWithin: 200 * time.Millisecond})
+			var reads atomic.Int32
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					return openRow, true, nil
+				}
+				<-ctx.Done()
+				return store.SettleRow{}, false, ctx.Err()
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(wrongBody))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRunningMicro {
+				t.Fatalf("reread timeout: got %+v, want differs/%s", ev, hbDiffRunningMicro)
+			}
+			diffs := h.diffLines()
+			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=running_micro") || !strings.Contains(diffs[0], " reread=failed") {
+				t.Fatalf("diff lines = %v, want what=running_micro and reread=failed", diffs)
+			}
+		})
+	})
+
+	t.Run("reread_canceled_keeps_pricing_diff", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			rereadEntered := make(chan struct{})
+			h := newHeartbeatHarness(t, hbOpts{readWithin: 10 * time.Second})
+			var reads atomic.Int32
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					return openRow, true, nil
+				}
+				close(rereadEntered)
+				<-ctx.Done()
+				return store.SettleRow{}, false, ctx.Err()
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(wrongBody))
+			})
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			defer cancelReq()
+			origModify := h.edge.proxy.ModifyResponse
+			h.edge.proxy.ModifyResponse = func(resp *http.Response) error {
+				if err := origModify(resp); err != nil {
+					return err
+				}
+				resp.Body = &afterCloseBody{
+					ReadCloser: resp.Body,
+					afterClose: func() {
+						<-rereadEntered
+						cancelReq()
+					},
+				}
+				return nil
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(acceptVec.RequestBody)).WithContext(reqCtx)
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(acceptVec.RequestBody)))
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRunningMicro {
+				t.Fatalf("reread canceled: got %+v, want differs/%s", ev, hbDiffRunningMicro)
+			}
+			diffs := h.diffLines()
+			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=running_micro") || !strings.Contains(diffs[0], " reread=failed") {
+				t.Fatalf("diff lines = %v, want what=running_micro and reread=failed", diffs)
+			}
+		})
+	})
+
+	t.Run("reverse_race_at_timestamp_reread_error_keeps_diff", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			h.rows.hookAt = func(_ context.Context, _ string, _ time.Time) (store.SettleRow, bool, error) {
+				return store.SettleRow{}, false, errors.New("spanner version gc")
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRefuseVsAccept {
+				t.Fatalf("failed at-arrival reread: got %+v, want differs/%s", ev, hbDiffRefuseVsAccept)
+			}
+			diffs := h.diffLines()
+			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=refuse_vs_accept") || !strings.Contains(diffs[0], " reread=failed") {
+				t.Fatalf("diff lines = %v, want what=refuse_vs_accept and reread=failed", diffs)
+			}
+		})
+	})
+}
+
+type afterCloseBody struct {
+	io.ReadCloser
+	afterClose func()
+}
+
+func (b *afterCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.afterClose != nil {
+		b.afterClose()
+	}
+	return err
+}
+
+// TestHeartbeatFlightRecoversRowReaderPanic holds Part 2 Decision 2: a panic in
+// the row reader is recovered inside runFlight, counted as failed.panic, the
+// flight is retired, and every waiter is released cleanly.
+func TestHeartbeatFlightRecoversRowReaderPanic(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	t.Run("single_caller_row_reader_panic", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[row.AuthorizationID] = row
+			h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+				panic("boom in row read")
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			rec := h.sendSigned(vec.RequestBody)
+			if rec.Code != http.StatusOK || rec.Body.String() != okBody {
+				t.Fatalf("panic disturbed python answer: %d %q", rec.Code, rec.Body.String())
+			}
+			ev := h.waitEnd()
+			if ev.end != "failed.panic" || ev.authID != row.AuthorizationID {
+				t.Fatalf("got %+v, want failed.panic for %s", ev, row.AuthorizationID)
+			}
+			h.waitInflight()
+
+			// Flight must be retired: next request reads Spanner fresh and succeeds.
+			h.rows.mu.Lock()
+			h.rows.hook = nil
+			h.rows.mu.Unlock()
+			h.sendSigned(vec.RequestBody)
+			if ev2 := h.waitEnd(); ev2.end != "same" {
+				t.Fatalf("after panic retry: got %+v, want same", ev2)
+			}
+			if len(h.diffLines()) != 0 {
+				t.Fatalf("unexpected diff lines: %v", h.diffLines())
+			}
+		})
+	})
+
+	t.Run("coalesced_waiters_released_and_flight_retired", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			readEntered := make(chan struct{})
+			triggerPanic := make(chan struct{})
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[row.AuthorizationID] = row
+			h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+				close(readEntered)
+				<-triggerPanic
+				panic("boom in coalesced flight")
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				h.sendSigned(vec.RequestBody)
+			}()
+			<-readEntered
+			go func() {
+				defer wg.Done()
+				h.sendSigned(vec.RequestBody)
+			}()
+			synctest.Wait()
+
+			close(triggerPanic)
+			wg.Wait()
+			ev1 := h.waitEnd()
+			ev2 := h.waitEnd()
+			if ev1.end != "failed.panic" || ev2.end != "failed.panic" {
+				t.Fatalf("coalesced panic ends = (%+v, %+v), want both failed.panic", ev1, ev2)
+			}
+			h.waitInflight()
+			if got := h.rows.readCount(row.AuthorizationID); got != 1 {
+				t.Fatalf("coalesced reads = %d, want 1", got)
+			}
+
+			// Verify flight table is empty so a subsequent request starts a fresh read.
+			h.rows.mu.Lock()
+			h.rows.hook = nil
+			h.rows.mu.Unlock()
+			h.sendSigned(vec.RequestBody)
+			if ev3 := h.waitEnd(); ev3.end != "same" {
+				t.Fatalf("post-panic fresh read: got %+v, want same", ev3)
+			}
+			if got := h.rows.readCount(row.AuthorizationID); got != 2 {
+				t.Fatalf("reads after recovery = %d, want 2", got)
+			}
+		})
+	})
+}
+
+// TestHeartbeatReverseSettlementRaceReadsAtArrival holds Part 2 Decision 3:
+// when Go refuses as already_terminal and Python accepted, Go reads the row
+// once at arrival timestamp; if the row was open at arrival and re-evaluation
+// agrees with Python it counts row_changed, otherwise it remains differs.
+func TestHeartbeatReverseSettlementRaceReadsAtArrival(t *testing.T) {
+	acceptVec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	openRow := acceptVec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), openRow.AuthorizationID)
+	okBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, acceptVec.Expect.RunningMicro.String())
+	wrongBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, "151")
+
+	t.Run("open_at_arrival_settled_before_first_read_reconciles_row_changed", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			arrived := h.clock()
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			// Advance clock during boot lookup to simulate a slow boot read while
+			// the terminal commits before Go's authorization read.
+			origBoot := h.boots.by[h.bootKid]
+			h.boots.hook = func(_ context.Context, _ string) (Boot, bool, error) {
+				h.advance(50 * time.Millisecond)
+				return origBoot, true, nil
+			}
+			var gotAt time.Time
+			h.rows.hookAt = func(_ context.Context, id string, at time.Time) (store.SettleRow, bool, error) {
+				gotAt = at
+				if id != openRow.AuthorizationID {
+					t.Errorf("ReadSettleRowAt id = %q, want %q", id, openRow.AuthorizationID)
+				}
+				return openRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "row_changed" {
+				t.Fatalf("reverse settlement race: got %+v, want row_changed", ev)
+			}
+			if !gotAt.Equal(arrived) {
+				t.Fatalf("ReadSettleRowAt timestamp = %v, want arrival time %v", gotAt, arrived)
+			}
+			if h.rows.readCount(openRow.AuthorizationID) != 1 || h.rows.readAtCount(openRow.AuthorizationID) != 1 {
+				t.Fatalf("strong=%d at=%d, want 1 and 1",
+					h.rows.readCount(openRow.AuthorizationID), h.rows.readAtCount(openRow.AuthorizationID))
+			}
+			if len(h.diffLines()) != 0 {
+				t.Fatalf("unexpected diff lines: %v", h.diffLines())
+			}
+		})
+	})
+
+	t.Run("open_at_arrival_but_wrong_pricing_remains_differs", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			h.rows.hookAt = func(_ context.Context, _ string, _ time.Time) (store.SettleRow, bool, error) {
+				return openRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(wrongBody))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRefuseVsAccept {
+				t.Fatalf("reverse race with wrong pricing: got %+v, want differs/%s", ev, hbDiffRefuseVsAccept)
+			}
+			diffs := h.diffLines()
+			if len(diffs) != 1 || strings.Contains(diffs[0], "reread=failed") {
+				t.Fatalf("diff lines = %v", diffs)
+			}
+		})
+	})
+
+	t.Run("already_settled_at_arrival_remains_differs", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			h.rows.hookAt = func(_ context.Context, _ string, _ time.Time) (store.SettleRow, bool, error) {
+				return settledRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRefuseVsAccept {
+				t.Fatalf("already settled at arrival: got %+v, want differs/%s", ev, hbDiffRefuseVsAccept)
+			}
+			if len(h.diffLines()) != 1 {
+				t.Fatalf("expected 1 diff line, got %v", h.diffLines())
+			}
+		})
+	})
+}
+
+// TestHeartbeatInvalidatedFlightNotJoinable holds Part 2 Decision 4: calling
+// forget removes an in-flight read from the joinable flight table at once so a
+// later caller starts its own read rather than joining the invalidated one,
+// while callers already waiting still finish through reconciliation.
+func TestHeartbeatInvalidatedFlightNotJoinable(t *testing.T) {
+	acceptVec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	openRow := acceptVec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), openRow.AuthorizationID)
+
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{})
+		flight1Entered := make(chan struct{})
+		releaseFlight1 := make(chan struct{})
+		flight2Started := make(chan struct{})
+		var reads atomic.Int32
+		h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+			n := reads.Add(1)
+			switch n {
+			case 1:
+				close(flight1Entered)
+				<-releaseFlight1
+				return openRow, true, nil
+			case 2:
+				close(flight2Started)
+				return settledRow, true, nil
+			default:
+				return settledRow, true, nil
+			}
+		}
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(heartbeatRefusalByHeader, "python")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+		})
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			h.sendSigned(acceptVec.RequestBody)
+		}()
+		<-flight1Entered
+
+		// Another heartbeat reports terminal -> invalidates flight 1.
+		h.edge.heartbeats.cache.forget(openRow.AuthorizationID)
+
+		// A later caller must start flight 2 immediately instead of joining flight 1.
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			h.sendSigned(acceptVec.RequestBody)
+		}()
+		<-flight2Started
+		<-done2
+		ev2 := h.waitEnd()
+		if ev2.end != "same" {
+			t.Fatalf("second caller after invalidation: got %+v, want same (fresh settled read)", ev2)
+		}
+
+		// Now release flight 1: its already-waiting caller gets stale openRow and
+		// reconciles to row_changed via the strong re-read.
+		close(releaseFlight1)
+		<-done1
+		ev1 := h.waitEnd()
+		if ev1.end != "row_changed" {
+			t.Fatalf("first caller on invalidated flight: got %+v, want row_changed", ev1)
+		}
+		if len(h.diffLines()) != 0 || h.edge.heartbeats.cache.len() != 0 {
+			t.Fatalf("diffs=%v cache=%d", h.diffLines(), h.edge.heartbeats.cache.len())
+		}
+	})
+}
+
+type oneByteReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *oneByteReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = r.data[r.pos]
+	r.pos++
+	return 1, nil
+}
+
+func (r *oneByteReader) Close() error { return nil }
+
+// TestHeartbeatBusyPathDropsCacheOnNonAccept holds Part 2 Decision 5: when no
+// comparison slot is free, Python's response status is still observed (status
+// only, without buffering the response body), any non-200 status drops the
+// authorization's cached row, and 200 leaves it warm, all counted failed.busy.
+func TestHeartbeatBusyPathDropsCacheOnNonAccept(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	bubble.Test(t, func(t *testing.T) {
+		var respBodyType atomic.Value
+		h := newHeartbeatHarness(t, hbOpts{atOnce: 1})
+		// Wrap proxy ModifyResponse check via custom upstream response body tracking.
+		h.rows.by[row.AuthorizationID] = row
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			_, _ = w.Write([]byte(okBody))
+		})
+
+		warmCache := func() {
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("warm cache: %+v", ev)
+			}
+			h.waitInflight()
+			if h.edge.heartbeats.cache.len() != 1 {
+				t.Fatalf("cache len after warm = %d, want 1", h.edge.heartbeats.cache.len())
+			}
+		}
+
+		// 1. Busy + 200 accept: keeps cached row warm, counted failed.busy.
+		warmCache()
+		readsBefore := h.rows.totalReads()
+		sl := h.edge.heartbeats.acquireSlot()
+		h.sendSigned(vec.RequestBody)
+		if ev := h.waitEnd(); ev.end != "failed.busy" {
+			t.Fatalf("busy 200: %+v", ev)
+		}
+		h.waitInflight()
+		if h.edge.heartbeats.cache.len() != 1 {
+			t.Fatalf("busy 200 evicted cache: len=%d", h.edge.heartbeats.cache.len())
+		}
+		sl.release()
+		// Next heartbeat uses the still-warm cache without reading Spanner.
+		h.sendSigned(vec.RequestBody)
+		if ev := h.waitEnd(); ev.end != "same" {
+			t.Fatalf("post-busy-200: %+v", ev)
+		}
+		h.waitInflight()
+		if h.rows.totalReads() != readsBefore {
+			t.Fatalf("reads increased after busy 200: %d -> %d", readsBefore, h.rows.totalReads())
+		}
+
+		// 2. Busy + owner 409 already_terminal: drops cached row without wrapping response body.
+		origModify := h.edge.proxy.ModifyResponse
+		h.edge.proxy.ModifyResponse = func(resp *http.Response) error {
+			err := origModify(resp)
+			_, isTap := resp.Body.(*settleTap)
+			respBodyType.Store(isTap)
+			return err
+		}
+		sl = h.edge.heartbeats.acquireSlot()
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set(heartbeatRefusalByHeader, "owner")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+		})
+		rec := h.sendSigned(vec.RequestBody)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("busy 409 status = %d", rec.Code)
+		}
+		if ev := h.waitEnd(); ev.end != "failed.busy" {
+			t.Fatalf("busy 409: %+v", ev)
+		}
+		h.waitInflight()
+		if isTap, _ := respBodyType.Load().(bool); isTap {
+			t.Fatal("busy path wrapped response body in settleTap instead of status-only observation")
+		}
+		if h.edge.heartbeats.cache.len() != 0 {
+			t.Fatalf("busy 409 left stale row in cache: len=%d", h.edge.heartbeats.cache.len())
+		}
+		h.edge.proxy.ModifyResponse = origModify
+		sl.release()
+
+		// 3. Busy + retryable 503 with authorization_id placed AFTER nested usage
+		// and streamed one byte at a time with unicode escape + whitespace.
+		warmCache()
+		sl = h.edge.heartbeats.acquireSlot()
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(pythonOwnerRetryBody()))
+		})
+		escapedID := `  \u0067` + row.AuthorizationID[1:] + `  `
+		reordered := fmt.Sprintf(`{"usage":{"input_tokens":10,"note":"with } and ,"},"seq":1,"authorization_id":"%s","stream":true}`, escapedID)
+		req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, &oneByteReader{data: []byte(reordered)})
+		req.ContentLength = -1
+		req.Header.Set(TokenHeader, hbTestToken)
+		req.Header.Set("Content-Type", "application/json")
+		h.edge.ServeHTTP(httptest.NewRecorder(), req)
+		if ev := h.waitEnd(); ev.end != "failed.busy" {
+			t.Fatalf("busy 503: %+v", ev)
+		}
+		h.waitInflight()
+		if h.edge.heartbeats.cache.len() != 0 {
+			t.Fatalf("busy 503 left stale row in cache: len=%d", h.edge.heartbeats.cache.len())
+		}
+		sl.release()
+
+		// Next non-busy heartbeat must re-read Spanner.
+		readsBefore = h.rows.totalReads()
+		warmCache()
+		if h.rows.totalReads() != readsBefore+1 {
+			t.Fatalf("expected fresh Spanner read after busy eviction: %d -> %d", readsBefore, h.rows.totalReads())
+		}
+	})
+}
+
+// TestHeartbeatSlotAvailabilityWaitsForCompareExit holds Part 2 Decision 7:
+// receiving the end event inside finish happens before the deferred slot
+// release, so a test must wait for the comparison goroutine to finish before
+// asserting the slot is free.
+func TestHeartbeatSlotAvailabilityWaitsForCompareExit(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{atOnce: 1})
+		h.rows.by[row.AuthorizationID] = row
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			_, _ = w.Write([]byte(okBody))
+		})
+		enteredRelease := make(chan struct{})
+		allowRelease := make(chan struct{})
+		compareExited := make(chan struct{})
+		h.edge.heartbeats.beforeSlotRelease = func() {
+			close(enteredRelease)
+			<-allowRelease
+		}
+		h.edge.heartbeats.compareDone = func() {
+			close(compareExited)
+		}
+
+		h.sendSigned(vec.RequestBody)
+		ev := h.waitEnd()
+		if ev.end != "same" {
+			t.Fatalf("got %+v, want same", ev)
+		}
+		<-enteredRelease
+		// End event already arrived, yet deferred slot release has not run yet.
+		if sl := h.edge.heartbeats.acquireSlot(); sl != nil {
+			sl.release()
+			t.Fatal("slot unexpectedly free before deferred release ran")
+		}
+		close(allowRelease)
+		<-compareExited
+		h.waitInflight()
+
+		sl := h.edge.heartbeats.acquireSlot()
+		if sl == nil {
+			t.Fatal("slot still unavailable after comparison goroutine exited")
+		}
+		sl.release()
+	})
+}
+
+type edgeWedgedSink struct {
+	sem     chan struct{}
+	entered chan struct{}
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func newEdgeWedgedSink() *edgeWedgedSink {
+	return &edgeWedgedSink{
+		sem:     make(chan struct{}, 1),
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+}
+
+func (s *edgeWedgedSink) writeLine(_ string) {
+	s.sem <- struct{}{}
+	defer func() { <-s.sem }()
+	s.once.Do(func() { close(s.entered) })
+	<-s.unblock
+}
+
+// TestEdgeShutdownBoundedWithSharedWedgedSink verifies WaitEdgeShutdown bounds
+// heartbeat diff lines, settle flush, and totals together under one bound when
+// all of them write to one shared sink that never returns.
+func TestEdgeShutdownBoundedWithSharedWedgedSink(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	bubble.Test(t, func(t *testing.T) {
+		sink := newEdgeWedgedSink()
+		h := newHeartbeatHarness(t, hbOpts{
+			logDiff: sink.writeLine,
+		})
+		// Route heartbeat ordinary logf (totals) to the exact same wedged sink.
+		h.edge.heartbeats.logf = func(format string, args ...any) {
+			sink.writeLine(fmt.Sprintf(format, args...))
+		}
+		h.rows.by[row.AuthorizationID] = row
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			_, _ = w.Write([]byte(pythonAcceptBody(1, vec.Expect.CapMicro, "999999")))
+		})
+		h.sendSigned(vec.RequestBody)
+		if ev := h.waitEnd(); ev.end != "differs" {
+			t.Fatalf("got %+v, want differs", ev)
+		}
+		h.waitInflight()
+		<-sink.entered
+
+		began := time.Now()
+		bound := 3 * time.Second
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), bound)
+		defer cancelWrite()
+		retryCtx, cancelRetry := context.WithTimeout(writeCtx, 2*time.Second)
+		defer cancelRetry()
+		h.edge.WaitEdgeShutdown(retryCtx, writeCtx)
+		elapsed := time.Since(began)
+		if elapsed != bound {
+			t.Fatalf("WaitEdgeShutdown took %v, want %v", elapsed, bound)
+		}
+		close(sink.unblock)
+		synctest.Wait()
+	})
 }

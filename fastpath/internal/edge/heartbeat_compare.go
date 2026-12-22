@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -43,6 +44,8 @@ const (
 
 type heartbeatJobKey struct{}
 
+var errFlightPanic = errors.New("edge: heartbeat row read panicked")
+
 type heartbeatAnswer struct {
 	status    int
 	encoding  string
@@ -55,6 +58,7 @@ type heartbeatAnswer struct {
 type heartbeatJob struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
+	arrivedAt      time.Time
 	edge           *Edge
 	method         string
 	path           string
@@ -152,6 +156,13 @@ func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx
 	defer h.readWG.Done()
 	defer flight.cancel()
 	defer close(flight.done)
+	defer func() {
+		if recover() != nil {
+			flight.err = errFlightPanic
+			flight.rowStatus = edgeheartbeat.RowUnreadable
+			h.cache.finishFlight(authID, flight, nil, store.SettleRow{}, time.Time{})
+		}
+	}()
 
 	raw, ok, readErr := h.cfg.Rows.ReadSettleRow(flightCtx, authID)
 	if readErr != nil {
@@ -210,6 +221,16 @@ func (h *heartbeats) readRowOnce(ctx context.Context, authID string) (store.Sett
 	}
 	readCtx, cancel := context.WithTimeout(ctx, h.cfg.ReadWithin)
 	raw, found, err := h.cfg.Rows.ReadSettleRow(readCtx, authID)
+	cancel()
+	return raw, found, err
+}
+
+func (h *heartbeats) readRowAtOnce(ctx context.Context, authID string, at time.Time) (store.SettleRow, bool, error) {
+	if ctx.Err() != nil {
+		return store.SettleRow{}, false, ctx.Err()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, h.cfg.ReadWithin)
+	raw, found, err := h.cfg.Rows.ReadSettleRowAt(readCtx, authID, at)
 	cancel()
 	return raw, found, err
 }
@@ -277,8 +298,18 @@ func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
 }
 
 func (h *heartbeats) compare(job *heartbeatJob) {
-	defer h.inflight.Done()
-	defer job.slot.release()
+	defer func() {
+		if h.compareDone != nil {
+			h.compareDone()
+		}
+		h.inflight.Done()
+	}()
+	defer func() {
+		if h.beforeSlotRelease != nil {
+			h.beforeSlotRelease()
+		}
+		job.slot.release()
+	}()
 	if job.cancel != nil {
 		defer job.cancel()
 	}
@@ -351,7 +382,9 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	row, rawRow, found, rowStatus, readErr := h.loadRow(jobCtx, authID)
 	if readErr != nil {
 		h.observeAnswerForCache(job, authID)
-		if jobCtx.Err() != nil {
+		if errors.Is(readErr, errFlightPanic) {
+			job.req.finish(authID, seq, "failed.panic", "")
+		} else if jobCtx.Err() != nil {
 			job.req.finish(authID, seq, "passed.row_canceled", "")
 		} else {
 			job.req.finish(authID, seq, "passed.row_unread", "")
@@ -531,7 +564,7 @@ func (h *heartbeats) compareVerdict(
 		job.req.finish(authID, seq, "unanswered", "")
 		return
 	case pyHBMalformed:
-		h.logDiff(authID, seq, hbDiffAnswerBody, verdict, py, job.traceID)
+		h.logDiff(authID, seq, hbDiffAnswerBody, verdict, py, job.traceID, false)
 		job.req.finish(authID, seq, "differs", hbDiffAnswerBody)
 		return
 	}
@@ -542,26 +575,31 @@ func (h *heartbeats) compareVerdict(
 		return
 	}
 
-	// Unified reconciliation rule: for any verdict that differs (whether the
-	// row came from the cache, a fresh read, or an invalidated in-flight read),
-	// read the row once more. Only if the fresh row differs from the one the
-	// verdict used, re-evaluate on it; if that new verdict equals Python's,
-	// count it apart as row_changed.
+	// Unified reconciliation rule: for any verdict that differs, read the row
+	// once more. When Go refused as already_terminal and Python accepted
+	// (reverse settlement race), read as of arrival so a terminal committed
+	// between arrival and Go's read reconciles cleanly; otherwise read
+	// strongly. A failed or stopped re-read explains nothing and leaves the
+	// difference intact with reread=failed on its error line.
+	rereadFailed := false
 	if hasRow {
 		jobCtx := job.ctx
 		if jobCtx == nil {
 			jobCtx = context.Background()
 		}
-		freshRaw, freshFound, readErr := h.readRowOnce(jobCtx, authID)
-		if readErr != nil {
-			if jobCtx.Err() != nil {
-				job.req.finish(authID, seq, "passed.row_canceled", "")
-			} else {
-				job.req.finish(authID, seq, "passed.row_unread", "")
-			}
-			return
+		var (
+			freshRaw   store.SettleRow
+			freshFound bool
+			readErr    error
+		)
+		if !verdict.Accepted && verdict.Reason == edgeheartbeat.ReasonAlreadyTerminal && py.kind == pyHBAccept {
+			freshRaw, freshFound, readErr = h.readRowAtOnce(jobCtx, authID, job.arrivedAt)
+		} else {
+			freshRaw, freshFound, readErr = h.readRowOnce(jobCtx, authID)
 		}
-		if origFound != freshFound || (freshFound && !settleRowsEqual(origRaw, freshRaw)) {
+		if readErr != nil {
+			rereadFailed = true
+		} else if origFound != freshFound || (freshFound && !settleRowsEqual(origRaw, freshRaw)) {
 			h.cache.forget(authID)
 			var freshRow *edgeheartbeat.Row
 			canEval := !freshFound
@@ -582,7 +620,7 @@ func (h *heartbeats) compareVerdict(
 		}
 	}
 
-	h.logDiff(authID, seq, diffClass, verdict, py, job.traceID)
+	h.logDiff(authID, seq, diffClass, verdict, py, job.traceID, rereadFailed)
 	job.req.finish(authID, seq, "differs", diffClass)
 }
 
@@ -604,7 +642,7 @@ func compareAccepted(verdict edgeheartbeat.Verdict, py pyHBAnswer) string {
 }
 
 func (h *heartbeats) logDiff(
-	authID string, seq int64, what string, verdict edgeheartbeat.Verdict, py pyHBAnswer, traceID string,
+	authID string, seq int64, what string, verdict edgeheartbeat.Verdict, py pyHBAnswer, traceID string, rereadFailed bool,
 ) {
 	if traceID == "" {
 		traceID = "-"
@@ -632,10 +670,14 @@ func (h *heartbeats) logDiff(
 	if pyReason == "" {
 		pyReason = "-"
 	}
-	h.writeDiffLine(fmt.Sprintf(
+	line := fmt.Sprintf(
 		"fastpath.heartbeat_differs authorization_id=%s seq=%d what=%s edge_status=%d edge_reason=%s python_status=%d python_reason=%s trace=%s",
 		authID, seq, what, verdict.Status, edgeReason, py.status, pyReason, traceID,
-	))
+	)
+	if rereadFailed {
+		line += " reread=failed"
+	}
+	h.writeDiffLine(line)
 }
 
 func parsePythonHeartbeatAnswer(status int, refusalBy string, body []byte) pyHBAnswer {

@@ -1,10 +1,13 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -12,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -57,9 +62,11 @@ type HeartbeatConfig struct {
 	LogDiff func(line string)
 }
 
-// HeartbeatRows reads one authorization row by primary key (store.Store).
+// HeartbeatRows reads one authorization row by primary key (store.Store),
+// either strongly or at an exact timestamp.
 type HeartbeatRows interface {
 	ReadSettleRow(ctx context.Context, id string) (store.SettleRow, bool, error)
+	ReadSettleRowAt(ctx context.Context, id string, at time.Time) (store.SettleRow, bool, error)
 }
 
 var _ HeartbeatRows = (*store.Store)(nil)
@@ -229,6 +236,7 @@ func (c *heartbeatRowCache) forget(id string) {
 	}
 	if f, ok := c.flights[id]; ok {
 		f.invalidated = true
+		delete(c.flights, id)
 	}
 }
 
@@ -314,6 +322,10 @@ type heartbeats struct {
 
 	// ended, if set, notifies tests of each heartbeat's recorded outcome.
 	ended func(number int64, authID string, seq int64, end, diffClass string)
+	// beforeSlotRelease and compareDone, if set, let tests coordinate with a
+	// comparison goroutine's deferred slot release and exit.
+	beforeSlotRelease func()
+	compareDone       func()
 
 	// Difference error lines wait here for the journal, written in order by
 	// one goroutine off the request/comparison goroutines so a slow journal
@@ -429,14 +441,20 @@ func (h *heartbeats) writeLines(done chan struct{}) {
 	}
 }
 
-func (h *heartbeats) waitLines(ctx context.Context) {
+func (h *heartbeats) lineDoneCh() <-chan struct{} {
 	h.lineMu.Lock()
+	defer h.lineMu.Unlock()
 	if !h.lineWriting {
-		h.lineMu.Unlock()
+		return nil
+	}
+	return h.lineDone
+}
+
+func (h *heartbeats) waitLines(ctx context.Context) {
+	done := h.lineDoneCh()
+	if done == nil {
 		return
 	}
-	done := h.lineDone
-	h.lineMu.Unlock()
 	select {
 	case <-done:
 	case <-ctx.Done():
@@ -511,8 +529,9 @@ func (h *heartbeats) run(ctx context.Context) {
 }
 
 // WaitHeartbeats waits for every heartbeat comparison that arrived to end and
-// every in-flight row read to unwind, waits up to ctx for queued difference
-// lines to drain, and always writes the final period and last=1 totals lines.
+// every in-flight row read to unwind, then writes the final period and last=1
+// totals and drains queued difference lines under ctx so a wedged output sink
+// cannot block shutdown past the bound.
 // Called at shutdown after handlers and Run have returned, before the store closes.
 func (e *Edge) WaitHeartbeats(ctx context.Context) {
 	if h := e.heartbeats; h != nil {
@@ -521,16 +540,22 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 		}
 		h.inflight.Wait()
 		h.readWG.Wait()
+		flushDone := h.flushAsync(true)
 		h.waitLines(ctx)
-		h.flush(true)
+		if flushDone != nil {
+			select {
+			case <-flushDone:
+			case <-ctx.Done():
+			}
+		}
 	}
 }
 
-func (h *heartbeats) flush(last bool) {
+func (h *heartbeats) snapshotFlush(last bool) (periodLine, totalLine string, ok bool) {
 	h.flushMu.Lock()
 	defer h.flushMu.Unlock()
 	if h.flushedLast {
-		return
+		return "", "", false
 	}
 	h.mu.Lock()
 	p := h.period
@@ -538,15 +563,39 @@ func (h *heartbeats) flush(last bool) {
 	at := h.clock().UnixMilli()
 	totals := jsonOf(h.totals)
 	h.mu.Unlock()
-	h.logf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
-		p.arrived, jsonOf(p.ends), jsonOf(p.diffs), jsonOf(p.reasons))
 	ended := 0
 	if last {
 		ended = 1
 		h.flushedLast = true
 	}
-	h.logf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
+	periodLine = fmt.Sprintf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
+		p.arrived, jsonOf(p.ends), jsonOf(p.diffs), jsonOf(p.reasons))
+	totalLine = fmt.Sprintf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
 		h.process, ended, at, totals)
+	return periodLine, totalLine, true
+}
+
+func (h *heartbeats) flush(last bool) {
+	periodLine, totalLine, ok := h.snapshotFlush(last)
+	if !ok {
+		return
+	}
+	h.logf("%s", periodLine)
+	h.logf("%s", totalLine)
+}
+
+func (h *heartbeats) flushAsync(last bool) <-chan struct{} {
+	periodLine, totalLine, ok := h.snapshotFlush(last)
+	if !ok {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.logf("%s", periodLine)
+		h.logf("%s", totalLine)
+	}()
+	return done
 }
 
 // cloudTraceID extracts the 32-hex lowercase Cloud Trace id as Python's
@@ -661,7 +710,21 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 	slot = h.acquireSlot()
 	if slot == nil {
 		defer req.finish("-", 0, "failed.busy", "")
-		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
+		busy := &heartbeatBusy{}
+		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
+		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
+		out := r.Clone(ctx)
+		if r.Body != nil && r.Body != http.NoBody {
+			scanner := newBusyAuthIDScanner(r.Body)
+			busy.scanner = scanner
+			out.Body = scanner
+		}
+		e.proxy.ServeHTTP(w, out)
+		if busy.status.Load() != http.StatusOK {
+			if id := busy.authID(); id != "" {
+				h.cache.forget(id)
+			}
+		}
 		return true
 	}
 
@@ -683,6 +746,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 	job := &heartbeatJob{
 		ctx:         jobCtx,
 		cancel:      cancelJob,
+		arrivedAt:   at,
 		edge:        e,
 		method:      r.Method,
 		path:        path,
@@ -747,4 +811,286 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 	}()
 	e.proxy.ServeHTTP(w, out)
 	return true
+}
+
+type heartbeatBusyKey struct{}
+
+type heartbeatBusy struct {
+	scanner *busyAuthIDScanner
+	status  atomic.Int32
+}
+
+func (b *heartbeatBusy) authID() string {
+	if b == nil || b.scanner == nil {
+		return ""
+	}
+	return b.scanner.authID()
+}
+
+// observeBusyStatus inspects Python's response status on the busy path without
+// reading or buffering the response body. Any non-accept status drops the
+// authorization's row from the cache.
+func (h *heartbeats) observeBusyStatus(status int, b *heartbeatBusy) {
+	if b == nil {
+		return
+	}
+	b.status.Store(int32(status))
+	if status != http.StatusOK {
+		if id := b.authID(); id != "" {
+			h.cache.forget(id)
+		}
+	}
+}
+
+const (
+	busyMaxKeyBytes   = 256
+	busyMaxValueBytes = 2048
+	busyMaxIDRunes    = 128
+)
+
+type busyScanState uint8
+
+const (
+	busyScanStart busyScanState = iota
+	busyScanExpectKey
+	busyScanKey
+	busyScanAfterKey
+	busyScanBeforeVal
+	busyScanAuthVal
+	busyScanSkipString
+	busyScanSkipPrim
+	busyScanSkipNested
+	busyScanAfterVal
+	busyScanDone
+)
+
+// busyAuthIDScanner streams r.Body through to the proxy untouched while
+// extracting the top-level JSON "authorization_id" string in O(1) memory,
+// without buffering the request body.
+type busyAuthIDScanner struct {
+	rc io.ReadCloser
+
+	mu        sync.Mutex
+	foundID   string
+	state     busyScanState
+	depth     int
+	inStr     bool
+	escaped   bool
+	isAuthKey bool
+	keyOver   bool
+	keyBuf    []byte
+	valBuf    []byte
+}
+
+func newBusyAuthIDScanner(rc io.ReadCloser) *busyAuthIDScanner {
+	return &busyAuthIDScanner{rc: rc}
+}
+
+func (s *busyAuthIDScanner) Read(p []byte) (int, error) {
+	n, err := s.rc.Read(p)
+	if n > 0 {
+		s.feed(p[:n])
+	}
+	return n, err
+}
+
+func (s *busyAuthIDScanner) Close() error {
+	return s.rc.Close()
+}
+
+func (s *busyAuthIDScanner) authID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.foundID
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func (s *busyAuthIDScanner) feed(p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == busyScanDone {
+		return
+	}
+	for _, b := range p {
+		switch s.state {
+		case busyScanStart:
+			if isJSONSpace(b) {
+				continue
+			}
+			if b == '{' {
+				s.depth = 1
+				s.state = busyScanExpectKey
+			} else {
+				s.state = busyScanDone
+				return
+			}
+		case busyScanExpectKey:
+			if isJSONSpace(b) {
+				continue
+			}
+			if b == '"' {
+				s.keyBuf = append(s.keyBuf[:0], '"')
+				s.keyOver = false
+				s.escaped = false
+				s.state = busyScanKey
+			} else {
+				s.state = busyScanDone
+				return
+			}
+		case busyScanKey:
+			if !s.keyOver {
+				if len(s.keyBuf) < busyMaxKeyBytes {
+					s.keyBuf = append(s.keyBuf, b)
+				} else {
+					s.keyOver = true
+				}
+			}
+			if s.escaped {
+				s.escaped = false
+				continue
+			}
+			if b == '\\' {
+				s.escaped = true
+				continue
+			}
+			if b == '"' {
+				s.isAuthKey = false
+				if !s.keyOver {
+					if string(s.keyBuf) == `"authorization_id"` {
+						s.isAuthKey = true
+					} else if bytes.IndexByte(s.keyBuf, '\\') >= 0 {
+						var k string
+						if json.Unmarshal(s.keyBuf, &k) == nil && k == "authorization_id" {
+							s.isAuthKey = true
+						}
+					}
+				}
+				s.state = busyScanAfterKey
+			}
+		case busyScanAfterKey:
+			if isJSONSpace(b) {
+				continue
+			}
+			if b == ':' {
+				s.state = busyScanBeforeVal
+			} else {
+				s.state = busyScanDone
+				return
+			}
+		case busyScanBeforeVal:
+			if isJSONSpace(b) {
+				continue
+			}
+			switch b {
+			case '"':
+				s.escaped = false
+				if s.isAuthKey {
+					s.valBuf = append(s.valBuf[:0], '"')
+					s.state = busyScanAuthVal
+				} else {
+					s.state = busyScanSkipString
+				}
+			case '{', '[':
+				s.depth = 2
+				s.inStr = false
+				s.escaped = false
+				s.state = busyScanSkipNested
+			case '}', ',':
+				s.state = busyScanDone
+				return
+			default:
+				s.state = busyScanSkipPrim
+			}
+		case busyScanAuthVal:
+			if len(s.valBuf) >= busyMaxValueBytes {
+				s.valBuf = nil
+				s.state = busyScanDone
+				return
+			}
+			s.valBuf = append(s.valBuf, b)
+			if s.escaped {
+				s.escaped = false
+				continue
+			}
+			if b == '\\' {
+				s.escaped = true
+				continue
+			}
+			if b == '"' {
+				var raw string
+				if json.Unmarshal(s.valBuf, &raw) == nil {
+					trimmed := strings.TrimFunc(raw, unicode.IsSpace)
+					if trimmed != "" && utf8.RuneCountInString(trimmed) <= busyMaxIDRunes {
+						s.foundID = trimmed
+					}
+				}
+				s.valBuf = nil
+				s.keyBuf = nil
+				s.state = busyScanDone
+				return
+			}
+		case busyScanSkipString:
+			if s.escaped {
+				s.escaped = false
+				continue
+			}
+			if b == '\\' {
+				s.escaped = true
+				continue
+			}
+			if b == '"' {
+				s.state = busyScanAfterVal
+			}
+		case busyScanSkipPrim:
+			if b == ',' {
+				s.state = busyScanExpectKey
+			} else if b == '}' {
+				s.state = busyScanDone
+				return
+			} else if isJSONSpace(b) {
+				s.state = busyScanAfterVal
+			}
+		case busyScanSkipNested:
+			if s.inStr {
+				if s.escaped {
+					s.escaped = false
+					continue
+				}
+				if b == '\\' {
+					s.escaped = true
+					continue
+				}
+				if b == '"' {
+					s.inStr = false
+				}
+				continue
+			}
+			switch b {
+			case '"':
+				s.inStr = true
+			case '{', '[':
+				s.depth++
+			case '}', ']':
+				s.depth--
+				if s.depth == 1 {
+					s.state = busyScanAfterVal
+				}
+			}
+		case busyScanAfterVal:
+			if isJSONSpace(b) {
+				continue
+			}
+			if b == ',' {
+				s.state = busyScanExpectKey
+			} else {
+				s.state = busyScanDone
+				return
+			}
+		case busyScanDone:
+			return
+		}
+	}
 }

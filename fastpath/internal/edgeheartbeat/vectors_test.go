@@ -3,14 +3,16 @@ package edgeheartbeat
 import (
 	"encoding/json"
 	"go/ast"
+	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"math"
 	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -655,70 +657,79 @@ func TestStreamVectors(t *testing.T) {
 	}
 }
 
-func declaredGoReasonsAndPasses(t *testing.T) (reasons map[string]string, passes map[PassCause]string) {
+func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.File) (reasons map[string]string, passes map[PassCause]string) {
 	t.Helper()
 	reasons = map[string]string{}
 	passes = map[PassCause]string{}
-	matches, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob *.go: %v", err)
+
+	info := &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{},
+		Defs:  map[*ast.Ident]types.Object{},
 	}
-	fset := token.NewFileSet()
-	for _, path := range matches {
-		if strings.HasSuffix(path, "_test.go") {
+	conf := types.Config{
+		Importer: importer.Default(),
+		// Ignore unresolved non-stdlib imports so go/types still evaluates all
+		// package-level constant values and Verdict/PassCause expressions.
+		Error: func(error) {},
+	}
+	pkg, _ := conf.Check("edgeheartbeat", fset, files, info)
+	if pkg == nil {
+		t.Fatal("go/types failed to build edgeheartbeat package")
+	}
+
+	// 1. Discover every Reason* and Pass* / PassCause constant by its evaluated
+	// constant value (handling computed constants such as "a" + "b").
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		c, ok := scope.Lookup(name).(*types.Const)
+		if !ok || c.Val() == nil || c.Val().Kind() != constant.String {
 			continue
 		}
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
+		val := constant.StringVal(c.Val())
+		isPassType := false
+		if named, ok := c.Type().(*types.Named); ok && named.Obj().Name() == "PassCause" {
+			isPassType = true
 		}
-		for _, decl := range file.Decls {
-			gen, ok := decl.(*ast.GenDecl)
-			if !ok || gen.Tok != token.CONST {
+		if strings.HasPrefix(name, "Reason") {
+			if prev, dup := reasons[val]; dup {
+				t.Fatalf("duplicate Reason value %q (%s and %s)", val, prev, name)
+			}
+			reasons[val] = name
+		}
+		if isPassType || strings.HasPrefix(name, "Pass") {
+			if name == "PassNone" && val == "" {
 				continue
 			}
-			for _, spec := range gen.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				isPassType := false
-				if ident, ok := vs.Type.(*ast.Ident); ok && ident.Name == "PassCause" {
-					isPassType = true
-				}
-				for i, ident := range vs.Names {
-					if i >= len(vs.Values) {
-						continue
-					}
-					lit, ok := vs.Values[i].(*ast.BasicLit)
-					if !ok || lit.Kind != token.STRING {
-						continue
-					}
-					val, err := strconv.Unquote(lit.Value)
-					if err != nil {
-						t.Fatalf("%s: unquote %s: %v", path, ident.Name, err)
-					}
-					if strings.HasPrefix(ident.Name, "Reason") {
-						if prev, dup := reasons[val]; dup {
-							t.Fatalf("%s: duplicate Reason value %q (%s and %s)", path, val, prev, ident.Name)
-						}
-						reasons[val] = ident.Name
-					}
-					if isPassType || strings.HasPrefix(ident.Name, "Pass") {
-						if ident.Name == "PassNone" && val == "" {
-							continue
-						}
-						pc := PassCause(val)
-						if prev, dup := passes[pc]; dup {
-							t.Fatalf("%s: duplicate PassCause value %q (%s and %s)", path, val, prev, ident.Name)
-						}
-						passes[pc] = ident.Name
-					}
-				}
+			pc := PassCause(val)
+			if prev, dup := passes[pc]; dup {
+				t.Fatalf("duplicate PassCause value %q (%s and %s)", val, prev, name)
 			}
+			passes[pc] = name
 		}
-		// Also catch any inline string literal assigned to Verdict{Reason: "..."}
-		// or converted to PassCause("...") so an unnamed literal cannot escape coverage.
+	}
+
+	// 2. Discover any constant string expression (literal, named constant, or
+	// computed constant) assigned to Verdict.Reason or converted to PassCause.
+	constString := func(expr ast.Expr) (string, bool) {
+		tv, ok := info.Types[expr]
+		if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+			return "", false
+		}
+		return constant.StringVal(tv.Value), true
+	}
+	isVerdictType := func(expr ast.Expr) bool {
+		t := info.TypeOf(expr)
+		if t == nil {
+			return false
+		}
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		named, ok := t.(*types.Named)
+		return ok && named.Obj().Name() == "Verdict"
+	}
+
+	for _, file := range files {
 		ast.Inspect(file, func(n ast.Node) bool {
 			if cl, ok := n.(*ast.CompositeLit); ok {
 				if ident, ok := cl.Type.(*ast.Ident); ok && ident.Name == "Verdict" {
@@ -728,25 +739,34 @@ func declaredGoReasonsAndPasses(t *testing.T) (reasons map[string]string, passes
 							continue
 						}
 						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Reason" {
-							if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-								if val, err := strconv.Unquote(lit.Value); err == nil && val != "" {
-									if _, exists := reasons[val]; !exists {
-										reasons[val] = "<literal>"
-									}
+							if val, ok := constString(kv.Value); ok && val != "" {
+								if _, exists := reasons[val]; !exists {
+									reasons[val] = "<const-expr>"
 								}
 							}
 						}
 					}
 				}
 			}
+			if as, ok := n.(*ast.AssignStmt); ok {
+				for i, lhs := range as.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != "Reason" || i >= len(as.Rhs) || !isVerdictType(sel.X) {
+						continue
+					}
+					if val, ok := constString(as.Rhs[i]); ok && val != "" {
+						if _, exists := reasons[val]; !exists {
+							reasons[val] = "<const-expr>"
+						}
+					}
+				}
+			}
 			if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 1 {
 				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "PassCause" {
-					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						if val, err := strconv.Unquote(lit.Value); err == nil && val != "" {
-							pc := PassCause(val)
-							if _, exists := passes[pc]; !exists {
-								passes[pc] = "<literal>"
-							}
+					if val, ok := constString(call.Args[0]); ok && val != "" {
+						pc := PassCause(val)
+						if _, exists := passes[pc]; !exists {
+							passes[pc] = "<const-expr>"
 						}
 					}
 				}
@@ -758,6 +778,70 @@ func declaredGoReasonsAndPasses(t *testing.T) (reasons map[string]string, passes
 		t.Fatalf("failed to discover Go reasons (%d) or pass causes (%d)", len(reasons), len(passes))
 	}
 	return reasons, passes
+}
+
+func declaredGoReasonsAndPasses(t *testing.T) (reasons map[string]string, passes map[PassCause]string) {
+	t.Helper()
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob *.go: %v", err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, path := range matches {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		files = append(files, file)
+	}
+	return discoverGoReasonsAndPasses(t, fset, files)
+}
+
+func TestVocabularyDiscoveryFindsComputedConstants(t *testing.T) {
+	const src = `package edgeheartbeat
+
+type PassCause string
+
+type Verdict struct {
+	Reason string
+}
+
+const (
+	ReasonBase      = "base_reason"
+	ReasonComputed  = "new_" + "reason"
+	hiddenPrefix    = "inline_"
+	PassBase        PassCause = "pass_base"
+	PassComputed    PassCause = "pass_" + "computed"
+)
+
+func synthetic() (Verdict, Verdict, PassCause) {
+	var v Verdict
+	v.Reason = "assigned_" + "reason"
+	return Verdict{Reason: ReasonComputed},
+		Verdict{Reason: hiddenPrefix + "reason"},
+		PassCause("pass_" + "inline")
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "synthetic.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic source: %v", err)
+	}
+	reasons, passes := discoverGoReasonsAndPasses(t, fset, []*ast.File{f})
+	for _, want := range []string{"base_reason", "new_reason", "inline_reason", "assigned_reason"} {
+		if _, ok := reasons[want]; !ok {
+			t.Errorf("missed reason %q; discovered=%v", want, reasons)
+		}
+	}
+	for _, want := range []PassCause{"pass_base", "pass_computed", "pass_inline"} {
+		if _, ok := passes[want]; !ok {
+			t.Errorf("missed pass cause %q; discovered=%v", want, passes)
+		}
+	}
 }
 
 func TestVocabularyCoverageFromGoSource(t *testing.T) {

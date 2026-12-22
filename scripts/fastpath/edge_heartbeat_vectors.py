@@ -43,6 +43,7 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -112,6 +113,38 @@ FRONT_DOOR_HANG_GUARD_SECONDS = 60.0
 
 def _fixed_clock() -> float:
     return 0.0
+
+
+class _SyncFrontDoorClient(fd.FrontDoorClient):
+    """Run mock front-door calls inline without daemon-thread scheduling or
+    real wall-clock waits so a slow machine can never turn a case into 503."""
+
+    def _call(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        permits: threading.BoundedSemaphore | None = None,
+        unserved_ok: bool = False,
+        deadline: float | None = None,
+        strict_json: bool = False,
+        budget: fd.CallersBudget | None = None,
+    ) -> dict[str, Any] | None:
+        pool = permits if permits is not None else self._permits
+        if not pool.acquire(blocking=False):
+            return None
+        try:
+            if deadline is None:
+                deadline = self._clock() + self._budget
+            if min(deadline - self._clock(), self._budget) <= 0:
+                return None
+            try:
+                return self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
+            except Exception:  # noqa: BLE001 - matches FrontDoorClient._call boundary
+                fd.logger.exception("fastpath %s failed", path)
+                return None
+        finally:
+            pool.release()
 
 
 OPENAI_PROVIDER = "openai"
@@ -787,7 +820,7 @@ def _run_handler_case(
             },
         )
 
-    door_client = fd.FrontDoorClient(
+    door_client = _SyncFrontDoorClient(
         lambda _b: (DOOR_ADDR,),
         timeout_seconds=FRONT_DOOR_HANG_GUARD_SECONDS,
         clock=_fixed_clock,
@@ -1699,6 +1732,19 @@ def _build_row_cases() -> list[dict[str, Any]]:
     refunded_payload = json.loads(_authorization_payload_json(refunded_base))
     mutate_settled("settled_unreadable_null_finalized_generation_id", refunded_base, refunded_payload, set_fields={"finalized_generation_id": None})
 
+    # Settled payload without idempotency_key is accepted by Python's reader
+    # (GatewayAuthorization.idempotency_key defaults to None and is omitted by
+    # json_body), whereas explicit null is rejected.
+    no_idem_doc = dict(base_payload)
+    no_idem_doc.pop("idempotency_key", None)
+    no_idem_raw = json.dumps(no_idem_doc, sort_keys=True, separators=(",", ":"))
+    check_case(
+        "settled_valid_without_idempotency_key",
+        _db_row_tuple(settled_base, payload_override=no_idem_raw),
+        "ok",
+    )
+    mutate_settled("settled_unreadable_null_idempotency_key", settled_base, base_payload, set_fields={"idempotency_key": None})
+
     return cases
 
 
@@ -1847,7 +1893,7 @@ def _run_stream_case(
     fake_store = _FakeStore({auth.id: tup}, {BOOT_KID: boot_good}, typed_records=True)
     settings = _settings(stage_d_heartbeat_enabled=True)
     owner = _StatefulOwner()
-    door_client = fd.FrontDoorClient(
+    door_client = _SyncFrontDoorClient(
         lambda _b: (DOOR_ADDR,),
         timeout_seconds=FRONT_DOOR_HANG_GUARD_SECONDS,
         clock=_fixed_clock,
@@ -1962,122 +2008,222 @@ def _run_stream_case(
 
 def _build_stream_cases() -> list[dict[str, Any]]:
     """Whole multi-heartbeat streams run through Python's real handler on open
-    second-marked rows: growing usage, replays, gaps, and hitting caps."""
+    second-marked rows: for each cache/reasoning accounting convention covered
+    by the vectors, all five section 8.1 item 2 streams (under estimate, prompt
+    overrun, fallback before first heartbeat, usage arriving in steps, and
+    retried at every heartbeat), plus an initial seq-2 gap stream."""
     all_eps = [
-        OPENAI_EP, ANTHROPIC_EP, AZURE_CLAUDE_OPUS_EP, BEDROCK_CLAUDE_EP,
+        OPENAI_EP,
+        ANTHROPIC_EP,
+        AZURE_CLAUDE_OPUS_EP,
+        AZURE_OPENAI_EP,
+        BEDROCK_CLAUDE_EP,
+        VERTEX_CLAUDE_EP,
     ]
     cases: list[dict[str, Any]] = []
 
-    # 1. OpenAI stream: seq 1 -> replay seq 1 -> seq 2 growing -> seq 4 gap -> replay seq 4 -> stale seq 3.
-    a1 = _auth("gwa-s-openai", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=100)
-    step1 = _hb_body(a1.id, seq=1, elapsed_ms=200, usage={"input_tokens": 40, "output_tokens": 10})
-    step2 = _hb_body(a1.id, seq=2, elapsed_ms=500, usage={"input_tokens": 40, "output_tokens": 25, "cache_read_input_tokens": 10, "reasoning_tokens": 5})
-    step4 = _hb_body(a1.id, seq=4, elapsed_ms=900, usage={"input_tokens": 40, "output_tokens": 40, "cache_read_input_tokens": 10, "reasoning_tokens": 10})
-    step3_stale = _hb_body(a1.id, seq=3, elapsed_ms=700, usage={"input_tokens": 40, "output_tokens": 30, "cache_read_input_tokens": 10, "reasoning_tokens": 8})
-    cases.append(_run_stream_case(
-        name="stream_openai_growing_replay_gap_stale",
-        catalog_endpoints=all_eps,
-        auth=a1,
-        step_specs=[
-            ("seq1_initial", step1),
-            ("seq1_replay", step1),
-            ("seq2_growing", step2),
-            ("seq4_gap_growing", step4),
-            ("seq4_replay", step4),
-            ("seq3_stale_owner_refusal", step3_stale),
-        ],
-    ))
+    conventions: list[tuple[str, ModelEndpoint, ModelEndpoint, bool]] = [
+        ("openai", OPENAI_EP, AZURE_OPENAI_EP, False),
+        ("anthropic", ANTHROPIC_EP, OPENAI_EP, True),
+        ("azure_claude_5_6", AZURE_CLAUDE_OPUS_EP, AZURE_OPENAI_EP, True),
+        ("bedrock_claude", BEDROCK_CLAUDE_EP, OPENAI_EP, True),
+        ("vertex_claude", VERTEX_CLAUDE_EP, OPENAI_EP, True),
+    ]
 
-    # 2. Anthropic stream: seq 1 -> seq 2 -> replay seq 2 -> seq 3 hits token budget cap part way.
-    a2 = _auth("gwa-s-anthropic", endpoints=[ANTHROPIC_EP], estimated_microdollars=10_000, prompt_tokens=100, max_output_tokens=50)
-    a2_s1 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=1, elapsed_ms=200, usage={
-        "input_tokens": 60, "output_tokens": 20, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    a2_s2 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=2, elapsed_ms=600, usage={
-        "input_tokens": 60, "output_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    a2_s3 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=3, elapsed_ms=900, usage={
-        "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    cases.append(_run_stream_case(
-        name="stream_anthropic_cap_reached_partway",
-        catalog_endpoints=all_eps,
-        auth=a2,
-        step_specs=[
-            ("seq1_under_budget", a2_s1),
-            ("seq2_growing_under_budget", a2_s2),
-            ("seq2_replay", a2_s2),
-            ("seq3_exceeds_token_budget", a2_s3),
-        ],
-    ))
+    for conv_name, ep, fallback_primary, cache_exclusive in conventions:
+        base_in = 40 if cache_exclusive else 60
+        overrun_in = 120 if cache_exclusive else 160
+        step_in = 60 if cache_exclusive else 70
+        step_cache_read = 20 if cache_exclusive else 15
+        step_cache_create = 10 if cache_exclusive else 5
 
-    # 3. Azure Claude Opus 5.6 stream: prompt overrun clamped across growing steps, gap, then cap exceeded.
-    a3 = _auth("gwa-s-azure", endpoints=[AZURE_CLAUDE_OPUS_EP], estimated_microdollars=1_050, prompt_tokens=100, max_output_tokens=50)
-    a3_s1 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=1, elapsed_ms=200, usage={
-        "input_tokens": 120, "output_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    a3_s2 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=2, elapsed_ms=500, usage={
-        "input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    a3_s4 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=4, elapsed_ms=900, usage={
-        "input_tokens": 120, "output_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    a3_s5 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=5, elapsed_ms=1100, usage={
-        "input_tokens": 120, "output_tokens": 51, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
-    })
-    cases.append(_run_stream_case(
-        name="stream_azure_claude_opus_5_6_overrun_growing_to_cap",
-        catalog_endpoints=all_eps,
-        auth=a3,
-        step_specs=[
-            ("seq1_overrun_clamped", a3_s1),
-            ("seq2_growing_clamped", a3_s2),
-            ("seq4_gap_at_ceiling", a3_s4),
-            ("seq5_exceeds_ceiling", a3_s5),
-        ],
-    ))
+        # 1. Under its estimate: prompt under limit, running total under cap at every step.
+        a_under = _auth(
+            f"gwa-s-{conv_name}-under",
+            endpoints=[ep],
+            estimated_microdollars=10_000,
+            prompt_tokens=100,
+            max_output_tokens=100,
+        )
+        cases.append(_run_stream_case(
+            name=f"stream_{conv_name}_under_estimate",
+            catalog_endpoints=all_eps,
+            auth=a_under,
+            step_specs=[
+                ("seq1_under_estimate_unclamped", _hb_body(a_under.id, endpoint_id=ep.id, seq=1, elapsed_ms=200, usage={
+                    "input_tokens": base_in, "output_tokens": 10,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 4,
+                })),
+                ("seq2_growing_under_estimate_unclamped", _hb_body(a_under.id, endpoint_id=ep.id, seq=2, elapsed_ms=500, usage={
+                    "input_tokens": base_in, "output_tokens": 25,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 10,
+                })),
+                ("seq3_final_under_estimate_unclamped", _hb_body(a_under.id, endpoint_id=ep.id, seq=3, elapsed_ms=800, usage={
+                    "input_tokens": base_in, "output_tokens": 45,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 18,
+                })),
+            ],
+        ))
 
-    # 4. Fallback to Bedrock Claude before first heartbeat: growing, replay, owner endpoint switch, then monetary cap.
-    a4 = _auth(
-        "gwa-s-bedrock",
-        endpoints=[OPENAI_EP, BEDROCK_CLAUDE_EP],
-        estimated_microdollars=800,
-        prompt_tokens=100,
-        max_output_tokens=100,
-    )
-    a4_s1 = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=1, elapsed_ms=150, usage={
-        "input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 20,
-    })
-    a4_s2 = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=2, elapsed_ms=400, usage={
-        "input_tokens": 50, "output_tokens": 30, "cache_read_input_tokens": 20,
-    })
-    a4_s3_switch = _hb_body(a4.id, endpoint_id=OPENAI_ENDPOINT, seq=3, elapsed_ms=600, usage={
-        "input_tokens": 50, "output_tokens": 35, "cache_read_input_tokens": 20,
-    })
-    a4_s3_cap = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=3, elapsed_ms=700, usage={
-        "input_tokens": 50, "output_tokens": 50, "cache_read_input_tokens": 20,
-    })
-    cases.append(_run_stream_case(
-        name="stream_bedrock_fallback_growing_and_cap",
-        catalog_endpoints=all_eps,
-        auth=a4,
-        step_specs=[
-            ("seq1_fallback_bedrock", a4_s1),
-            ("seq2_growing", a4_s2),
-            ("seq2_replay", a4_s2),
-            ("seq3_switch_endpoint_owner_refusal", a4_s3_switch),
-            ("seq3_exceeds_monetary_cap", a4_s3_cap),
-        ],
-    ))
+        # 2. Prompt overruns its estimate: early step under cap (unclamped),
+        # growing steps genuinely clamped to cap, then monetary ceiling refusal
+        # while still inside the token budget.
+        overrun_cap = 1_050 if cache_exclusive else 200
+        mid_out = 45 if cache_exclusive else 30
+        a_over = _auth(
+            f"gwa-s-{conv_name}-overrun",
+            endpoints=[ep],
+            estimated_microdollars=overrun_cap,
+            prompt_tokens=100,
+            max_output_tokens=100,
+        )
+        cases.append(_run_stream_case(
+            name=f"stream_{conv_name}_prompt_overrun",
+            catalog_endpoints=all_eps,
+            auth=a_over,
+            step_specs=[
+                ("seq1_overrun_under_cap_unclamped", _hb_body(a_over.id, endpoint_id=ep.id, seq=1, elapsed_ms=200, usage={
+                    "input_tokens": overrun_in, "output_tokens": 10,
+                    "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10, "reasoning_tokens": 4,
+                })),
+                ("seq2_overrun_clamped", _hb_body(a_over.id, endpoint_id=ep.id, seq=2, elapsed_ms=500, usage={
+                    "input_tokens": overrun_in, "output_tokens": mid_out,
+                    "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10, "reasoning_tokens": 15,
+                })),
+                ("seq3_at_ceiling_clamped", _hb_body(a_over.id, endpoint_id=ep.id, seq=3, elapsed_ms=800, usage={
+                    "input_tokens": overrun_in, "output_tokens": 50,
+                    "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10, "reasoning_tokens": 20,
+                })),
+                ("seq4_exceeds_monetary_ceiling", _hb_body(a_over.id, endpoint_id=ep.id, seq=4, elapsed_ms=1100, usage={
+                    "input_tokens": overrun_in, "output_tokens": 51,
+                    "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10, "reasoning_tokens": 20,
+                })),
+            ],
+        ))
 
-    # 5. Initial gap: first heartbeat arrives at seq 2 -> pre-owner accepts, owner refuses endpoint_mismatch.
-    a5 = _auth("gwa-s-init-gap", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=50)
+        # 3. Falls back to a second endpoint before its first heartbeat: row's
+        # primary candidate is fallback_primary, stream runs on ep from seq 1,
+        # tests owner refusal on switching back to primary, then hits cap.
+        fb_cap = 800 if cache_exclusive else 140
+        a_fb = _auth(
+            f"gwa-s-{conv_name}-fallback",
+            endpoints=[fallback_primary, ep],
+            estimated_microdollars=fb_cap,
+            prompt_tokens=100,
+            max_output_tokens=100,
+        )
+        cases.append(_run_stream_case(
+            name=f"stream_{conv_name}_fallback_before_first_heartbeat",
+            catalog_endpoints=all_eps,
+            auth=a_fb,
+            step_specs=[
+                ("seq1_fallback_selected", _hb_body(a_fb.id, endpoint_id=ep.id, seq=1, elapsed_ms=150, usage={
+                    "input_tokens": base_in, "output_tokens": 10,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 4,
+                })),
+                ("seq2_fallback_growing", _hb_body(a_fb.id, endpoint_id=ep.id, seq=2, elapsed_ms=400, usage={
+                    "input_tokens": base_in, "output_tokens": 30,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 12,
+                })),
+                ("seq3_switch_primary_owner_refusal", _hb_body(a_fb.id, endpoint_id=fallback_primary.id, seq=3, elapsed_ms=600, usage={
+                    "input_tokens": base_in, "output_tokens": 35,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 14,
+                })),
+                ("seq3_fallback_exceeds_monetary_cap", _hb_body(a_fb.id, endpoint_id=ep.id, seq=3, elapsed_ms=700, usage={
+                    "input_tokens": base_in, "output_tokens": 50,
+                    "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 20,
+                })),
+            ],
+        ))
+
+        # 4. Usage arriving in steps: strictly growing usage across steps with
+        # a sequence gap, a stale-seq owner refusal, and ending at token budget.
+        max_step_out = 60 if cache_exclusive else 80
+        mid_step_out = 35 if cache_exclusive else 40
+        stale_out = 45 if cache_exclusive else 50
+        a_steps = _auth(
+            f"gwa-s-{conv_name}-steps",
+            endpoints=[ep],
+            estimated_microdollars=10_000,
+            prompt_tokens=100,
+            max_output_tokens=50,
+        )
+        cases.append(_run_stream_case(
+            name=f"stream_{conv_name}_usage_in_steps",
+            catalog_endpoints=all_eps,
+            auth=a_steps,
+            step_specs=[
+                ("seq1_step1", _hb_body(a_steps.id, endpoint_id=ep.id, seq=1, elapsed_ms=200, usage={
+                    "input_tokens": step_in, "output_tokens": 15,
+                    "cache_read_input_tokens": step_cache_read, "cache_creation_input_tokens": step_cache_create,
+                    "reasoning_tokens": 5,
+                })),
+                ("seq2_step2_growing", _hb_body(a_steps.id, endpoint_id=ep.id, seq=2, elapsed_ms=500, usage={
+                    "input_tokens": step_in, "output_tokens": mid_step_out,
+                    "cache_read_input_tokens": step_cache_read, "cache_creation_input_tokens": step_cache_create,
+                    "reasoning_tokens": 15,
+                })),
+                ("seq4_step3_gap_growing", _hb_body(a_steps.id, endpoint_id=ep.id, seq=4, elapsed_ms=900, usage={
+                    "input_tokens": step_in, "output_tokens": max_step_out,
+                    "cache_read_input_tokens": step_cache_read, "cache_creation_input_tokens": step_cache_create,
+                    "reasoning_tokens": 25,
+                })),
+                ("seq3_stale_owner_refusal", _hb_body(a_steps.id, endpoint_id=ep.id, seq=3, elapsed_ms=700, usage={
+                    "input_tokens": step_in, "output_tokens": stale_out,
+                    "cache_read_input_tokens": step_cache_read, "cache_creation_input_tokens": step_cache_create,
+                    "reasoning_tokens": 18,
+                })),
+                ("seq5_exceeds_token_budget", _hb_body(a_steps.id, endpoint_id=ep.id, seq=5, elapsed_ms=1100, usage={
+                    "input_tokens": step_in, "output_tokens": max_step_out + 1,
+                    "cache_read_input_tokens": step_cache_read, "cache_creation_input_tokens": step_cache_create,
+                    "reasoning_tokens": 25,
+                })),
+            ],
+        ))
+
+        # 5. Retried at each heartbeat: every single heartbeat from seq 1 to
+        # end is sent twice in succession with identical payload and digest.
+        a_retry = _auth(
+            f"gwa-s-{conv_name}-retry",
+            endpoints=[ep],
+            estimated_microdollars=10_000,
+            prompt_tokens=100,
+            max_output_tokens=100,
+        )
+        r1 = _hb_body(a_retry.id, endpoint_id=ep.id, seq=1, elapsed_ms=200, usage={
+            "input_tokens": base_in, "output_tokens": 10,
+            "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 4,
+        })
+        r2 = _hb_body(a_retry.id, endpoint_id=ep.id, seq=2, elapsed_ms=500, usage={
+            "input_tokens": base_in, "output_tokens": 25,
+            "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 10,
+        })
+        r3 = _hb_body(a_retry.id, endpoint_id=ep.id, seq=3, elapsed_ms=800, usage={
+            "input_tokens": base_in, "output_tokens": 45,
+            "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5, "reasoning_tokens": 18,
+        })
+        cases.append(_run_stream_case(
+            name=f"stream_{conv_name}_retried_each_heartbeat",
+            catalog_endpoints=all_eps,
+            auth=a_retry,
+            step_specs=[
+                ("seq1_initial", r1),
+                ("seq1_replay", r1),
+                ("seq2_initial", r2),
+                ("seq2_replay", r2),
+                ("seq3_initial", r3),
+                ("seq3_replay", r3),
+            ],
+        ))
+
+    # Initial gap: first heartbeat arrives at seq 2 -> pre-owner accepts, owner refuses endpoint_mismatch.
+    a_gap = _auth("gwa-s-init-gap", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=50)
     cases.append(_run_stream_case(
         name="stream_first_heartbeat_gap_seq_2",
         catalog_endpoints=all_eps,
-        auth=a5,
+        auth=a_gap,
         step_specs=[
-            ("seq2_first_heartbeat_gap", _hb_body(a5.id, seq=2, elapsed_ms=250, usage={"input_tokens": 40, "output_tokens": 10})),
+            ("seq2_first_heartbeat_gap", _hb_body(a_gap.id, seq=2, elapsed_ms=250, usage={"input_tokens": 40, "output_tokens": 10})),
         ],
     ))
     return cases

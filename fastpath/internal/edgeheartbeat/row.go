@@ -1105,7 +1105,7 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		finOutcomeVal, finGenIDVal, finUsageVal, finRegionVal                        string
 		finModelVal, finProviderVal                                                  string
 		hbStartedAtVal, hbAtVal, hbHashVal, hbEndpointVal, hbUsageVal                string
-		hasCreditResID, hasInvNonce, hasKey, hasFingerprint, hasGatewayRequestID     bool
+		hasCreditResID, hasInvNonce, hasFingerprint, hasGatewayRequestID             bool
 		hasRegion, hasFinGenID, hasFinRegion                                         bool
 		hasHBStartedAt, hasHBAt, hasHBHash, hasHBEndpoint, hasHBUsage                bool
 		finCostVal, finInVal, finOutVal, finReasonVal, finCachedVal                  int64
@@ -1433,7 +1433,7 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 			if !ok {
 				return nil, RowUnreadable
 			}
-			idempotencyKey, hasKey = s, true
+			idempotencyKey = s
 		case "idempotency_fingerprint":
 			s, ok := m.Value.(string)
 			if !ok {
@@ -1549,7 +1549,7 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		strings.HasPrefix(idempotencyKey, nativeBatchIdempotencyPref) {
 		return nil, RowUnreadable
 	}
-	if !hasKey || !admittedKey(idempotencyKey) || !hasFingerprint || !fingerprintForm.MatchString(idempotencyFingerprint) {
+	if !hasFingerprint || !fingerprintForm.MatchString(idempotencyFingerprint) {
 		return nil, RowUnreadable
 	}
 	if !candidatesValid(row.ModelID, row.Provider, endpointIDVal, pricingVal, candidateEndpoints, candidateModels) {

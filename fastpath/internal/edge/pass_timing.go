@@ -410,11 +410,17 @@ func (pt *passTimer) write() {
 // have returned: the lines still queued are written, then the last
 // period's counts. A pass after it is counted, its lines dropped.
 func (e *Edge) FlushPasses() {
+	if done := e.flushPassesAsync(); done != nil {
+		<-done
+	}
+}
+
+func (e *Edge) flushPassesAsync() <-chan struct{} {
 	pt := e.passes
 	pt.mu.Lock()
 	if pt.closed {
 		pt.mu.Unlock()
-		return
+		return nil
 	}
 	pt.closed = true
 	var counts string
@@ -426,12 +432,20 @@ func (e *Edge) FlushPasses() {
 	pt.mu.Unlock()
 	// No line is queued once closed is set: emitLocked checks it under mu.
 	close(pt.out)
-	if writing {
-		<-pt.writerStopped
+	if !writing && counts == "" {
+		return nil
 	}
-	if counts != "" {
-		pt.logf("%s", counts)
-	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if writing {
+			<-pt.writerStopped
+		}
+		if counts != "" {
+			pt.logf("%s", counts)
+		}
+	}()
+	return done
 }
 
 // statusName is Python's status as the line names it: unreached when no
