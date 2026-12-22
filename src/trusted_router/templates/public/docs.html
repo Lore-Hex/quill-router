@@ -285,6 +285,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
         <li><code>GET /v1/key</code> — check a key: <code>200</code> with the key's details, <code>401</code> when the key is missing or invalid</li>
       </ul>
       <p id="check-a-key">To check that a key works, call <code>GET /v1/key</code>. Don't use <code>GET /v1/models</code> for this: the catalog is public and returns <code>200</code> whatever key you send. On the inference host, other read endpoints, including <code>GET /v1/models/{id}</code>, <code>/v1/models/count</code>, <code>/v1/endpoints</code> and <code>/v1/providers</code>, need a key. Without one they return <code>401</code> with the message <code>Invalid API key</code>, even though no key was sent.</p>
+      <p id="content-length-bodies">Send request bodies with a <code>Content-Length</code> header. The inference host does not accept <code>Transfer-Encoding: chunked</code> request bodies on any route. It returns <code>400</code> with the code <code>unsupported_transfer_encoding</code> and the message <code>use a Content-Length request body</code>, before it checks your key. This can happen when a proxy or gateway streams the request body through. Buffer the full body there, then send it with <code>Content-Length</code> and without <code>Transfer-Encoding</code>. Streaming responses are not affected: <code>"stream": true</code> works as usual.</p>
       <p style="margin-top:14px"><a class="card-link" href="/api/reference">Interactive API reference →</a></p>
     </div>
     <div class="marketing-card">

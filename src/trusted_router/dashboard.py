@@ -7044,6 +7044,7 @@ def llms_txt(settings: Settings) -> str:
         "- Responses: POST /v1/responses",
         "- Video generation: POST /v1/videos, GET /v1/videos/{job_id}, GET /v1/videos/{job_id}/content",
         "- Models: GET /v1/models",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         "- Providers: GET /v1/providers",
         "- Advisor primitive: use model trustedrouter/advisor only with explicit worker_models and advisor_models.",
@@ -7140,6 +7141,14 @@ def llms_txt(settings: Settings) -> str:
 # is published separately.
 QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
 QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Proxies that stream request bodies through send them chunked, which the
+# attested gateway refuses before it checks the key.
+LLMS_CONTENT_LENGTH = (
+    "- Request bodies: send Content-Length. The API host rejects Transfer-Encoding: chunked "
+    "request bodies with 400 unsupported_transfer_encoding, so a proxy that streams the body "
+    "through must buffer it first. Streaming responses are not affected."
+)
 
 # Integrations that validated a key by listing models accepted bad keys,
 # because the catalog is public.
@@ -7438,6 +7447,7 @@ def docs_llms_txt(settings: Settings) -> str:
                 f"Fetch {PUBLIC_MODELS_URL} before recommending a current model. "
                 "This compact document is not an exhaustive model list."
             ),
+            LLMS_CONTENT_LENGTH.removeprefix("- "),
             LLMS_CHECK_A_KEY.removeprefix("- "),
             (
                 "Fixed ordered routing pools: trustedrouter/frontier, trustedrouter/advanced, "
@@ -7517,6 +7527,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Homepage: https://{domain}/",
         "- API base: https://api.trustedrouter.com/v1",
         f"- Live model catalog (public, no API key): {PUBLIC_MODELS_URL}",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
