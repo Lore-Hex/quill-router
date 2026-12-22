@@ -6485,6 +6485,10 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
 
     class _Desk:
         status = OrderStatus.NEW
+        ready = True
+
+        def key_holds_ready(self) -> bool:
+            return self.ready
 
         def register_order(self, **kwargs: Any) -> RegisteredOrder:
             return RegisteredOrder(
@@ -6566,3 +6570,10 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     monkeypatch.setattr(InMemoryStore, "typed_key_usage", unreadable)
     resp = post(life.lookup_hash, "ord-kb-unread")
     assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # Until the exchange database has the guard key holds need, a key with
+    # limits is refused as with the setting off; a key without limits orders.
+    desk.ready = False
+    desk.status = OrderStatus.NEW
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-unready"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert post(free.lookup_hash, "ord-kb-unready-free").json()["data"]["status"] == "new"

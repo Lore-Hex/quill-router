@@ -7,8 +7,12 @@ limit cut, or a reshard that moved the order's usage.
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from tests.test_key_usage_row_sharding import _auth_body, _seed
-from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
+from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic, settle_atomic
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_key_shard_admin import reshard_key_usage
 from trusted_router.token_auction.ledger import HoldOutcome, StoreAuctionLedger, hold_event_id
@@ -39,6 +43,84 @@ def _authorize(store, key, estimate: int, scope: str) -> str:  # type: ignore[no
         build_auth_body=_auth_body,
         key_shard_candidates=(0, 1),
     )["outcome"]
+
+
+def _reserve(store, key, estimate: int, scope: str, shard: int) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    return authorize_atomic(
+        store._database,
+        store._param_types,
+        workspace_id=key.workspace_id,
+        key_hash=key.hash,
+        estimate=estimate,
+        has_credit_candidate=True,
+        reservation_usage_type="Credits",
+        idempotency_scope=scope,
+        idempotency_fingerprint="same-body",
+        expires_at="2026-12-01T00:00:00Z",
+        build_auth_body=_auth_body,
+        key_shard_candidates=(shard,),
+    )
+
+
+def _settle(store, reservation: dict[str, Any], actual: int) -> None:  # type: ignore[no-untyped-def]
+    assert reservation["outcome"] == AuthorizeOutcome.ACCEPTED
+    settled = settle_atomic(
+        store._database, store._param_types, reservation_id=reservation["reservation_id"],
+        actual_micro=actual, settled_usage_type="Credits", success=True,
+    )
+    assert settled["outcome"] == "settled"
+
+
+def _open_room(rows: dict[Any, dict[str, Any]], key_hash: str) -> int:
+    return sum(
+        max(0, row["limit_micro"] - row["usage"] - row["byok_usage"] - row["reserved"])
+        for row in (rows[(key_hash, s)] for s in (0, 1))
+    )
+
+
+@pytest.mark.parametrize("middle", ["pool", "ordinary"])
+def test_an_open_request_refunded_after_a_cut_opens_only_the_keys_room(middle: str) -> None:
+    """A Pool order and ordinary requests of the same size, through the same
+    limit cut, leave the same room once everything has ended: the excess the
+    cut left on the shard of an open request stays there, so its refund
+    opens no more than the key has."""
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    rows = database.typed[KEY_LIMIT_TABLE]
+    rows[(key.hash, 1)]["usage"] = 450
+    big = _reserve(store, key, 400, "big", 0)
+    assert big["outcome"] == AuthorizeOutcome.ACCEPTED
+
+    event = hold_event_id(BOOK, "ord-cut-open")
+    ledger = StoreAuctionLedger(store)
+    if middle == "pool":
+        assert ledger.hold(
+            workspace_id=key.workspace_id, amount_microdollars=120, event_id=event,
+            pool_key_hash=key.hash,
+        ) is HoldOutcome.ACCEPTED
+        small = []
+    else:
+        small = [_reserve(store, key, 100, "small-0", 0), _reserve(store, key, 20, "small-1", 1)]
+    assert sum(rows[(key.hash, s)]["usage"] + rows[(key.hash, s)]["reserved"] for s in (0, 1)) == 970
+
+    store.api_keys.update(key.hash, {"limit_microdollars": 600})
+    if middle == "pool":
+        ledger.settle_key(
+            workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+            hold_microdollars=120, actual_microdollars=0,
+        )
+    for reservation in small:
+        _settle(store, reservation, 0)
+    _settle(store, big, 0)
+
+    # 450 is spent against 600: 150 is all the key may still spend.
+    assert sum(rows[(key.hash, s)]["usage"] for s in (0, 1)) == 450
+    assert sum(rows[(key.hash, s)]["limit_micro"] for s in (0, 1)) == 600
+    assert _open_room(rows, key.hash) == 150
+    for shard in (0, 1):
+        assert _reserve(store, key, 151, f"after-{shard}", shard)["outcome"] == (
+            AuthorizeOutcome.KEY_LIMIT_EXCEEDED
+        )
 
 
 def test_a_refund_after_a_limit_cut_gives_no_shard_extra_room() -> None:

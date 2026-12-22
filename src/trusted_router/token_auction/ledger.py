@@ -445,9 +445,15 @@ class StoreAuctionLedger:
             if result == "accepted" and pool_key_hash is not None and self._on_key_booked:
                 try:
                     self._on_key_booked(workspace_id, pool_key_hash)
-                except Exception:
-                    logger.exception(
-                        "auction_ledger.key_booked_hook_failed workspace_id=%s", workspace_id
+                except Exception as exc:
+                    # Fixed text only (the package's log rule): the hook may
+                    # reach mail and storage backends whose messages are theirs.
+                    logger.error(
+                        "auction_ledger.key_booked_hook_failed workspace_id=%s "
+                        "error_class=%s at=%s",
+                        workspace_id,
+                        type(exc).__name__,
+                        _innermost_frame_location(exc),
                     )
             return HoldOutcome.ACCEPTED
         if result == "refused":

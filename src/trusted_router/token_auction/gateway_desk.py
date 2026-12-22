@@ -131,6 +131,8 @@ class DeskBook(Protocol):
 
     def cancel_order(self, order_id: str) -> Order: ...
 
+    def key_holds_ready(self) -> bool: ...
+
     def fill_instant(
         self,
         order_id: str,
@@ -309,6 +311,11 @@ class GatewayDesk:
         self._rounds_paused = rounds_paused
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
+
+    def key_holds_ready(self) -> bool:
+        """Whether orders are held against their keys' limits
+        (``AuctionBook.key_holds_ready``)."""
+        return self._book.key_holds_ready()
 
     def _apply_ledger_now(self, order_id: str) -> None:
         """Apply pending ledger instructions for ``order_id`` without failing the call.

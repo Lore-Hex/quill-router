@@ -307,7 +307,10 @@ def pending(
     Raises ValueError when the marker does not record an accepted key hold
     for this order: the worker asks only for orders whose hold carried one.
     """
-    if not marker or marker.get("workspace_id") != workspace_id or marker.get("outcome") == "refused":
+    if not isinstance(marker, dict):
+        # A damaged row decodes to whatever JSON it holds.
+        raise ValueError("Pool key hold mismatch" if marker else "no matching accepted Pool hold")
+    if marker.get("workspace_id") != workspace_id or marker.get("outcome") == "refused":
         raise ValueError("no matching accepted Pool hold")
     budget = marker.get("pool_budget")
     if (
@@ -353,17 +356,24 @@ def settle_shards(
 
 
 def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
-    """Re-split the key's lifetime limit over its shards after a refund, when
+    """Move the key's lifetime room between its shards after a refund, when
     one shard is over its share while another has room; returns the shards
     whose share changed.
 
     A refund cannot take back an excess that is BYOK usage or an open
     request's hold, so after a limit cut it can leave a shard with room the
-    key as a whole does not have. Splitting the limit again over what each
-    shard consumes now (``partition_key_limit``, as a limit edit does) leaves
-    every shard's room at or below the key's, and the shares still sum to
-    the limit. Only a key whose every row already has a share: a strict key
-    never gains a first limit here.
+    key as a whole does not have. Room only moves: a shard gives at most the
+    room it has, so no share falls below what its shard consumes, and the
+    shares still sum to the limit. A shard that gave room keeps none it did
+    not have, so later reservations and refunds can open no more room than
+    they would have without the move. When the key has room, it is split
+    evenly over what each shard consumes (``partition_key_limit``, as a
+    limit edit does). When the key is over its limit, the shards with room
+    give all of it to the shards over their share, most over first, and every
+    shard ends at or below its share; the excess stays on the shards that
+    hold it, so a request on them that later refunds opens room only up to
+    what the key has. Only a key whose every row already has a share: a
+    strict key never gains a first limit here.
     """
     if key is None or key.limit_microdollars is None or len(rows) < 2:
         return set()
@@ -384,13 +394,22 @@ def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
     ):
         logger.error("pool_budget.repartition_skipped key_hash=%s", key.hash)
         return set()
-    shares = partition_key_limit(
-        key.limit_microdollars,
-        usage_parts=[row.usage for row in rows],
-        byok_usage_parts=[row.byok for row in rows],
-        reserved_parts=[row.reserved for row in rows],
-        include_byok=include.pop(),
-    )
+    room = [int(r) for r in rooms if r is not None]
+    if sum(room) >= 0:
+        shares = list(partition_key_limit(
+            key.limit_microdollars,
+            usage_parts=[row.usage for row in rows],
+            byok_usage_parts=[row.byok for row in rows],
+            reserved_parts=[row.reserved for row in rows],
+            include_byok=include.pop(),
+        ))
+    else:
+        shares = [row.cap - max(r, 0) for row, r in zip(rows, room, strict=True)]  # type: ignore[operator]
+        spare = sum(r for r in room if r > 0)
+        for i in sorted((i for i, r in enumerate(room) if r < 0), key=lambda i: room[i]):
+            given = min(spare, -room[i])
+            shares[i] += given  # type: ignore[operator]
+            spare -= given
     changed = set()
     for row, share in zip(rows, shares, strict=True):
         if share != row.cap:

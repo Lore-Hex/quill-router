@@ -310,6 +310,12 @@ def test_a_damaged_marker_is_a_mismatch_never_a_crash(damage: Any) -> None:
         pool_budget.pending(marker, "ws", "kh", 300, 0)
 
 
+@pytest.mark.parametrize("marker", [["damaged"], "damaged", 7, True])
+def test_a_marker_that_is_not_an_object_is_a_mismatch(marker: Any) -> None:
+    with pytest.raises(ValueError, match="Pool key hold mismatch"):
+        pool_budget.pending(marker, "ws", "kh", 300, 0)
+
+
 @pytest.mark.parametrize("budget", [
     {"parts": [], "booked": 0, "shards": 1},  # nothing booked has no shard count
     {"parts": [], "booked": 50},

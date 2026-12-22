@@ -227,6 +227,34 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
 
 
+def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.LogCaptureFixture) -> None:
+    """A release does not install the schema. Until the exchange database has
+    the guard, a book with key budgets on holds orders against the workspace
+    only, and says it is not ready, so the control plane refuses keys with
+    limits; once the schema job has run, it holds against the key."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    with env.pool.connection() as conn:
+        conn.execute(
+            "DROP TRIGGER auction_ledger_outbox_release_names_its_hold ON auction_ledger_outbox"
+        )
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    assert book.key_holds_ready() is False
+    assert "auction_book.key_holds_waiting_for_schema" in caplog.text
+    _place(book, "ord-unguarded", ws, key, 10_000)
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-unguarded")] == [
+        "hold:ord-unguarded"
+    ]
+    assert AuctionBook(env.pool).key_holds_ready() is False  # setting off
+    book.apply_schema()
+    assert book.key_holds_ready() is True
+    _place(book, "ord-guarded", ws, key, 10_000)
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-guarded")] == [
+        key_hold_idempotency_key("ord-guarded")
+    ]
+
+
 def test_a_book_predating_key_holds_cannot_release_a_keyed_order(
     env: LedgerEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -354,7 +382,9 @@ def test_key_disabled_before_the_hold_refuses_the_order(env: LedgerEnv) -> None:
     assert _available(store, ws) == 1_000_000
 
 
-def test_a_key_booking_runs_the_budget_alert_check_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_key_booking_runs_the_budget_alert_check_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     """Pool usage counts toward an alert-only key's budget, so booking an
     order to the key runs the same alert check an ordinary settle does:
     after the hold commits, once per hold, never for a refusal."""
@@ -375,13 +405,17 @@ def test_a_key_booking_runs_the_budget_alert_check_once(monkeypatch: pytest.Monk
     assert len(calls) == 1
 
     def broken(_w: str, _k: str) -> None:
-        raise RuntimeError("mail down")
+        raise RuntimeError("mail down at smtp-sentinel-8231")
 
     failing = StoreAuctionLedger(store, on_key_booked=broken)
-    assert failing.hold(
-        workspace_id=ws, amount_microdollars=1_000,
-        event_id=hold_event_id("0123456789ab", "ord-mail"), pool_key_hash=key.hash,
-    ) is HoldOutcome.ACCEPTED
+    with caplog.at_level(logging.ERROR, logger="trusted_router.token_auction.ledger"):
+        assert failing.hold(
+            workspace_id=ws, amount_microdollars=1_000,
+            event_id=hold_event_id("0123456789ab", "ord-mail"), pool_key_hash=key.hash,
+        ) is HoldOutcome.ACCEPTED
+    [line] = [r for r in caplog.records if "key_booked_hook_failed" in r.getMessage()]
+    assert "error_class=RuntimeError" in line.getMessage() and line.exc_info is None
+    assert "smtp-sentinel-8231" not in caplog.text
 
     # The service's hook is the budget alert check itself: the order's
     # 6_000 crossed the key's 5_000 daily alert, so the owner hears once.

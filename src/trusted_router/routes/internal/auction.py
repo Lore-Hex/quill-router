@@ -193,7 +193,9 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
             "Registered app API keys cannot place Pool orders",
             ErrorType.FORBIDDEN,
         )
-    if has_spend_limit(key) and not settings.auction_key_budgets:
+    if has_spend_limit(key) and not (
+        settings.auction_key_budgets and _auction_desk(settings).key_holds_ready()
+    ):
         raise api_error(
             403,
             "API keys with a spend limit cannot place Pool orders",

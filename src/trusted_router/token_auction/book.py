@@ -184,6 +184,14 @@ ORDER BY order_id
 FOR NO KEY UPDATE
 """
 
+_RELEASE_GUARD_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = to_regclass('auction_ledger_outbox')
+      AND tgname = 'auction_ledger_outbox_release_names_its_hold'
+      AND tgenabled <> 'D'
+)
+"""
 _INSTANT_COLUMN_SQL = """
 SELECT EXISTS (
     SELECT 1 FROM pg_attribute
@@ -1579,6 +1587,7 @@ class AuctionBook:
         self._offerable_now = offerable_now
         self._key_budgets = key_budgets
         self._instant_column_seen = False
+        self._release_guard_seen = False
 
     def _matchable(self, live_offers: dict[str, Offer]) -> dict[str, Offer]:
         """The live offers that may sell today (see ``offerable_now``)."""
@@ -1612,6 +1621,36 @@ class AuctionBook:
         if row is not None and bool(row[0]):
             self._instant_column_seen = True
         return self._instant_column_seen
+
+    def key_holds_ready(self) -> bool:
+        """Whether orders are held against their keys: ``key_budgets`` is on
+        and the exchange database has the guard that keeps a book predating
+        key holds from releasing such an order (``_has_release_guard``)."""
+        if not self._key_budgets:
+            return False
+        if self._release_guard_seen:
+            return True
+        with self._pool.connection() as conn:
+            return self._has_release_guard(conn)
+
+    def _has_release_guard(self, conn: psycopg.Connection[Any]) -> bool:
+        """Whether the outbox has its ``auction_ledger_outbox_release_names_its_hold``
+        trigger, enabled.
+
+        The schema job installs it; releases do not run that job. Without it
+        an older book could write a plain release for a keyed order, which an
+        older worker would apply without closing the key side, so until it is
+        seen the book holds every order against the workspace only (and the
+        control plane refuses keys with limits, as with the setting off).
+        Asks the catalog on each call until it is seen, then never again."""
+        if self._release_guard_seen:
+            return True
+        row = conn.execute(_RELEASE_GUARD_SQL).fetchone()
+        if row is not None and bool(row[0]):
+            self._release_guard_seen = True
+        else:
+            logger.error("auction_book.key_holds_waiting_for_schema")
+        return self._release_guard_seen
 
     # 1. Schema and grades ----------------------------------------------------
 
@@ -2269,7 +2308,7 @@ class AuctionBook:
                     order_id,
                     hold_microdollars,
                     key_hold_idempotency_key(order_id)
-                    if self._key_budgets and api_key_hash
+                    if self._key_budgets and api_key_hash and self._has_release_guard(conn)
                     else f"hold:{order_id}",
                     order_now,
                 ],
