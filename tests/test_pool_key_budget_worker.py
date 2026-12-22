@@ -1,0 +1,202 @@
+"""The ledger worker holds Pool orders against the placing key's limits.
+
+A real order book (PostgreSQL) and the in-memory store: the key's counters
+must follow the order from hold to release, through refusals, partial and
+full fills, and a close that fails once.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+
+from tests.test_token_auction_ledger import (
+    LedgerEnv,
+    _create_env,
+    _destroy_env,
+    _setup_grade_and_offer,
+    admin_conn,  # noqa: F401 - fixture
+    pg_dsn,  # noqa: F401 - fixture
+)
+from trusted_router.storage import InMemoryStore
+from trusted_router.storage_models import ApiKey
+from trusted_router.token_auction.book import AuctionBook, OutboxKind, key_hold_idempotency_key
+from trusted_router.token_auction.ledger import (
+    AuctionLedgerWorker,
+    DrainReport,
+    KindReport,
+    LedgerError,
+    StoreAuctionLedger,
+)
+from trusted_router.token_auction.lifecycle import OrderStatus
+from trusted_router.token_auction.pricing import usage_cost_microdollars
+from trusted_router.typed_balance import live_credit_summary
+
+
+@pytest.fixture()
+def env(pg_dsn: str, admin_conn: psycopg.Connection[Any]) -> Iterator[LedgerEnv]:  # noqa: F811
+    ledger_env = _create_env(pg_dsn, admin_conn)
+    try:
+        yield ledger_env
+    finally:
+        _destroy_env(ledger_env)
+
+
+def _buyer(store: InMemoryStore, **limits: Any) -> tuple[str, ApiKey]:
+    user = store.ensure_user("pool-key-buyer", "pool-key-buyer@example.com")
+    ws = str(store.create_workspace(str(user.id), "pool-key-ws", trial_credit_microdollars=0).id)
+    assert store.credit_workspace_once(ws, 1_000_000, "seed-pool-key") is True
+    _, key = store.create_api_key(workspace_id=ws, creator_user_id=None, name="pool", **limits)
+    return ws, key
+
+
+def _seller(store: InMemoryStore) -> str:
+    user = store.ensure_user("pool-key-seller", "pool-key-seller@example.com")
+    ws = str(store.create_workspace(str(user.id), "pool-seller", trial_credit_microdollars=0).id)
+    assert store.credit_workspace_once(ws, 1, "seed-pool-seller") is True
+    return ws
+
+
+def _available(store: InMemoryStore, ws: str) -> int:
+    summary = live_credit_summary(ws, store=store)
+    assert summary is not None
+    return int(summary["available"])
+
+
+def _key(store: InMemoryStore, key: ApiKey) -> tuple[int, int]:
+    current = store.api_keys.keys[key.hash]
+    return current.reserved_microdollars, current.usage_microdollars
+
+
+def _place(book: AuctionBook, order_id: str, ws: str, key: ApiKey, hold: int, **kw: Any) -> None:
+    book.place_order(
+        order_id=order_id,
+        grade="pro",
+        owner=ws,
+        batch_id=f"b-{order_id}",
+        limit_price=kw.pop("limit_price", 50_000_000),
+        quantity=kw.pop("quantity", 1),
+        hold_microdollars=hold,
+        lifetime_seconds=3600,
+        api_key_hash=key.hash,
+        **kw,
+    )
+
+
+def _fill(book: AuctionBook, *, input_tokens: int, output_tokens: int) -> None:
+    book.run_round("pro")
+    grant = book.claim_grants("gw-1", limit=1)[0]
+    book.settle_grant(
+        grant.grant_id,
+        "gw-1",
+        delivered_quantity=1,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        fee_bps=1000,
+    )
+
+
+def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(
+        book, limit_price=30_000_000, max_concurrency=1, seller=_seller(store)
+    )
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+
+    _place(book, "ord-a", ws, key, 50_000, quantity=2)
+    [hold_row] = book.list_order_outbox("ord-a")
+    assert hold_row.idempotency_key == key_hold_idempotency_key("ord-a")
+    assert worker.drain() == DrainReport(hold=KindReport(applied=1))
+    assert _key(store, key) == (50_000, 0)
+    assert _available(store, ws) == 950_000
+
+    # The key has 50,000 left: a 60,000 order is refused and moves no money.
+    _place(book, "ord-b", ws, key, 60_000)
+    assert worker.drain() == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
+    refused = book.get_order("ord-b")
+    assert refused is not None and refused.state.status is OrderStatus.REJECTED
+    assert _key(store, key) == (50_000, 0)
+    assert _available(store, ws) == 950_000
+
+    # Part of ord-a sells, the rest is canceled: the key keeps only the cost.
+    _fill(book, input_tokens=10_000, output_tokens=1_000)
+    book.cancel_order("ord-a")
+    cost = usage_cost_microdollars(30_000_000, input_tokens=10_000, output_tokens=1_000)
+    assert 0 < cost < 50_000
+    assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
+    assert _key(store, key) == (0, cost)
+    assert _available(store, ws) == 1_000_000 - cost
+
+    # A hold the fill uses up entirely: no wallet release, the key still closes.
+    _place(book, "ord-c", ws, key, cost, limit_price=30_000_000)
+    assert worker.drain().hold.applied == 1
+    assert _key(store, key) == (cost, cost)
+    _fill(book, input_tokens=10_000, output_tokens=1_000)
+    assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
+    assert _key(store, key) == (0, 2 * cost)
+    assert _available(store, ws) == 1_000_000 - 2 * cost
+
+
+def test_switched_off_book_keeps_the_plain_hold(env: LedgerEnv) -> None:
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100)
+    book = env.book  # key_budgets off
+    _setup_grade_and_offer(book)
+    _place(book, "ord-plain", ws, key, 50_000)
+    [hold_row] = book.list_order_outbox("ord-plain")
+    assert hold_row.idempotency_key == "hold:ord-plain"
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    assert worker.drain() == DrainReport(hold=KindReport(applied=1))
+    assert _key(store, key) == (0, 0)
+    book.cancel_order("ord-plain")
+    assert worker.drain() == DrainReport(release=KindReport(applied=1))
+    assert _key(store, key) == (0, 0)
+    assert _available(store, ws) == 1_000_000
+
+
+def test_failed_key_close_leaves_the_release_pending_then_completes(
+    env: LedgerEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    _place(book, "ord-f", ws, key, 40_000)
+    assert worker.drain().hold.applied == 1
+    book.cancel_order("ord-f")
+
+    real = store.settle_pool_key
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise LedgerError("store_error", cause_type="StoreUnavailable")
+
+    monkeypatch.setattr(store, "settle_pool_key", unavailable)
+    assert worker.drain() == DrainReport(release=KindReport(failed=1))
+    release = [r for r in book.list_order_outbox("ord-f") if r.kind is OutboxKind.RELEASE]
+    assert release[0].applied_at is None
+    # The wallet credit already landed once and is not repeated.
+    assert _available(store, ws) == 1_000_000
+    assert _key(store, key) == (40_000, 0)
+
+    monkeypatch.setattr(store, "settle_pool_key", real)
+    assert worker.drain() == DrainReport(release=KindReport(applied=1))
+    assert _available(store, ws) == 1_000_000
+    assert _key(store, key) == (0, 0)
+
+
+def test_key_disabled_before_the_hold_refuses_the_order(env: LedgerEnv) -> None:
+    store = InMemoryStore()
+    ws, key = _buyer(store)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    _place(book, "ord-d", ws, key, 10_000)
+    store.update_key(key.hash, {"disabled": True})
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    assert worker.drain() == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
+    assert _available(store, ws) == 1_000_000

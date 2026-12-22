@@ -708,8 +708,9 @@ outlive a request's reservation. What this choice costs:
 - The buyer's balance shows the hold as gone, not as reserved, until the
   order ends. The order screen has to show held money from the exchange's
   own rows.
-- The hold does not pass through an API key, so a key's spending limits do
-  not see it. Until they do, an order from a key with a limit is refused.
+- The hold does not pass through a request's reservation. A key's spend
+  limits see it only through the key hold below (`TR_AUCTION_KEY_BUDGETS`);
+  while that setting is off, an order from a key with a limit is refused.
 - Auction spending is not booked as usage on the buyer's balance, and a
   provider's proceeds arrive as an ordinary credit. Activity, statements
   and the provider's earnings screen come from the requests' own records
@@ -733,6 +734,41 @@ outlive a request's reservation. What this choice costs:
   be paid (the provider's account cannot be credited) therefore keeps that
   order's release waiting until it can; it is logged as an error with what
   an operator needs to act on it.
+
+### Orders from keys with spend limits
+
+With `TR_AUCTION_KEY_BUDGETS` on, the book names a keyed order's hold
+instruction `key-hold:<order_id>` (`book.key_hold_idempotency_key`) instead of
+`hold:<order_id>`. The name is part of the immutable instruction, so the
+worker decides from it, not from live settings, whether the order touches
+the key. A worker that predates key holds refuses the name and leaves it
+pending, so the setting goes on only once every running worker knows it.
+
+- **Hold.** The guarded hold debit takes the workspace's money and then, in
+  the same transaction and after the credit row (every transaction that
+  writes both takes the credit row first), holds the order against the key
+  (`pool_budget.reserve`). A key without an enforced limit is not touched. A
+  lifetime limit is escrowed across the key's counter shards like any hold.
+  A strict-budget key counts every outstanding hold against each daily,
+  weekly and monthly limit. An ordinary key's windows see only usage, so the
+  hold prepays them; otherwise ordinary requests could spend the same window
+  again. When the key cannot hold the order (or is gone, disabled, expired,
+  or no longer the workspace's), the debit rolls back and the refusal is
+  remembered as for a short balance: the order is rejected and nothing moves.
+  The hold marker remembers which shards hold which part and when.
+- **Release.** After the release credit (also for a release of zero), the
+  worker closes the key side once (`settle_pool_key`): each shard's part is
+  released and the order's cost booked as the key's usage. A strict key books
+  the cost to the current windows. An ordinary key returns the unused part
+  of its prepayment to the periods it was taken from, never to a later one.
+  A close that fails leaves the release instruction pending, with an error
+  logged, and the next pass repeats it; the release credit is once-only.
+- **Registration.** The control plane admits keys with limits, and refuses
+  before placing an order whose hold its limits cannot take now: 403
+  `key_limit_exceeded` for the lifetime limit (the gateway does not pass a
+  402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
+  window. The hold decides; this check only gives the buyer the key-limit
+  answer instead of a short balance.
 
 The outbox table bounds what the exchange can ask the ledger for. It allows
 one hold and one release per order and at most one charge per grant,
@@ -1312,7 +1348,7 @@ refusal:
 | the key is disabled or expired | 404 `invalid_api_key` |
 | the key lacks the `inference` scope | 403 `insufficient_scope` |
 | the key belongs to another plane, or to a registered app | 403 `forbidden` |
-| the key has a spend cap of any kind | 403 `pool_key_capped` |
+| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off | 403 `pool_key_capped` |
 | the workspace is missing, or its home is another plane | 403 `forbidden` |
 | the workspace's billing is paused | 403 `forbidden` after abuse, otherwise 503 `service_unavailable` with `Retry-After` |
 
@@ -1325,9 +1361,11 @@ Then the control plane reads the grade's index (none that is fresh: 503
 `pool_index_unavailable`, retryable), sets the order's ceiling price to
 `limit_bps` of it (a ceiling above the largest price is 422), sizes the hold
 as the sum of every request's worst case at the ceiling (all input counted
-as uncached, output at its cap; more than an order may carry is 422), places
-the order, and takes the hold from the workspace's balance before it
-answers.
+as uncached, output at its cap; more than an order may carry is 422), refuses an
+order the key's limits cannot hold (with `TR_AUCTION_KEY_BUDGETS` on: 403
+`key_limit_exceeded`, or 429 `key_window_limit_exceeded` with `Retry-After`),
+places the order, and takes the hold from the workspace's balance (and the
+key's limits) before it answers.
 
 Response `data`:
 
@@ -1745,7 +1783,8 @@ is logged.
 | The control plane answers | The gateway answers the buyer |
 |---|---|
 | `status: "rejected"` | 402, and the batch is not stored as a pool batch |
-| 403, `pool_key_capped` included | 403 with the control plane's message |
+| 403, `pool_key_capped` and `key_limit_exceeded` included | 403 with the control plane's message |
+| 429 with a type, `key_window_limit_exceeded` included | 429 with the control plane's message |
 | 404 with a type | 401 |
 | 409 or 422 | 400 with the control plane's message |
 | 503 `pool_index_unavailable`, 503 `pool_unavailable`, a 404 without a type, a network error | 503, retryable |
