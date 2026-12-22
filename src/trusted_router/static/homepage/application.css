@@ -374,7 +374,7 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 /* Catalog toolbar and columns hold still when the filter changes. The count label keeps one width on desktop (its text changes per tab) and takes its own line below 1000px, where the row is too tight for it; the table uses fixed column widths on desktop so every tab's rows fall into the same columns. */
 .trc .fl .cnt{min-width:24ch;text-align:right;white-space:nowrap}
 @media(max-width:1000px){.trc .fl{flex-wrap:wrap}.trc .fl .cnt{flex-basis:100%;min-width:0;margin:0;text-align:left}}
-@media(min-width:881px){.trc table{table-layout:fixed}.trc th:nth-child(2){width:27%}.trc .tags{flex-wrap:nowrap}.trc th{white-space:nowrap}.trc th:nth-child(3),.trc th:nth-child(4){width:150px}.trc th:nth-child(5){width:100px}}
+@media(min-width:881px){.trc table{table-layout:fixed}.trc th:nth-child(2){width:22%}.trc th{white-space:nowrap}.trc th:nth-child(3),.trc th:nth-child(4){width:150px}.trc th:nth-child(5){width:100px}}
 
 /* No grey dot: when status is unknown or really delayed the dot hides and the Status link stays. */
 
@@ -387,3 +387,5 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 
 /* Wide screens: "Browse all models" starts where the Routes column starts. */
 @media(min-width:1200px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(73% - 388px);margin:0}}
+/* Badge and provider count share a line once the Routes column has room. */
+@media(min-width:1100px){.trc th:nth-child(2){width:27%}.trc .tags{flex-wrap:nowrap}}

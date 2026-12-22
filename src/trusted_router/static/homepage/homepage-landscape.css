@@ -281,6 +281,15 @@ footer{border-top:1px solid var(--tr-legacy-2a3b32, #2a3b32);background:var(--tr
  .page .trc .hm-detail code{font:inherit;color:inherit}
 }
 
+/* Narrowest phones: the longest badge and the price do not fit on one line. */
+@media(max-width:374px){
+ .page .trc tbody tr.hm-row{grid-template-areas:"name name chev" "chip chip chip" "price price price"}
+ .page .trc .hm-in{text-align:left}
+ /* The three tabs stay on one line. */
+ .page .trc .fl{column-gap:12px}
+ .page .trc .fl button{font-size:14px;letter-spacing:.04em}
+}
+
 /* Homepage v2 migration block: two levels. A "Code / Agent prompt" switch comes
    first; labeled language and source pickers only show under Code. */
 .trm .ph2{display:flex;flex-wrap:wrap;align-items:center;gap:16px}
