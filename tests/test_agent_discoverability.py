@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -144,3 +145,60 @@ def test_homepage_links_the_openapi_service_description(client: TestClient) -> N
     html = client.get("/").text
 
     assert 'rel="service-desc" type="application/json" href="https://trustedrouter.com/openapi.json"' in html
+
+
+@pytest.mark.parametrize("path", ["/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"])
+def test_llms_indexes_route_task_questions_to_pages_and_catalog_fields(
+    client: TestClient, path: str
+) -> None:
+    """An agent asked "which model for security work?" found no answer here."""
+    text = client.get(path).text
+    assert text.count("## Choose a model by task\n") == 1
+    section = text.split("## Choose a model by task\n", 1)[1].split("\n## ", 1)[0]
+    assert "no per-task quality tag" in section
+    for task in ("Coding", "Security work", "Long context", "Vision", "Other output types", "Open weights"):
+        assert f"\n- {task}: " in section
+    assert "The API host applies only `output_modalities`" in section
+
+    links = re.findall(r"\]\(https://trustedrouter\.com(/[^)]*)\)", section)
+    for page in (
+        "/best-llm-for-coding", "/uncensored-ai-models", "/choose", "/benchmarks", "/docs/evals",
+        "/docs/agent-setup#codex-skill", "/blog/claude-blocked-cybersecurity-alternatives",
+    ):
+        assert page in links
+    for link in links:
+        target, _, fragment = link.partition("#")
+        response = client.get(target)
+        assert response.status_code == 200, link
+        assert not fragment or f'id="{fragment}"' in response.text, link
+
+
+def test_llms_task_filters_and_fields_work_on_the_catalog(client: TestClient) -> None:
+    section = llms_txt(Settings(environment="test")).split("## Choose a model by task\n", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    rows = client.get("/v1/models").json()["data"]
+
+    def ids(query: str) -> set[str]:
+        return {row["id"] for row in client.get(f"/v1/models?{query}").json()["data"]}
+
+    expected = {
+        "supported_parameters=tools": {r["id"] for r in rows if "tools" in r["supported_parameters"]},
+        "supported_parameters=tools,response_format": {
+            r["id"] for r in rows if {"tools", "response_format"} <= set(r["supported_parameters"])
+        },
+        "open_weights=true": {r["id"] for r in rows if r["trustedrouter"]["open_weights"]},
+    }
+    for query, matches in expected.items():
+        assert query in section
+        assert 0 < len(matches) < len(rows)
+        assert ids(query) == matches, query
+    for modality in ("image", "video", "speech", "transcription", "embeddings"):
+        assert f"`{modality}`" in section
+        assert 0 < len(ids(f"output_modalities={modality}")) < len(rows), modality
+
+    # The section says these have no filter, so a query must not narrow the list.
+    everything = {row["id"] for row in rows}
+    assert ids("input_modalities=image") == ids("context_length=1000000") == everything
+    assert any("image" in row["architecture"]["input_modalities"] for row in rows)
+    assert any(row["context_length"] is None for row in rows)
+    assert any("tiers" in row["pricing"] for row in rows)
