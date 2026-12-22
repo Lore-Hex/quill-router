@@ -371,7 +371,7 @@ def safe_path(value, exchange=False):
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
-    for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
+    for family in ('apps', 'models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
     if path in {'/auth', '/console'} or path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
@@ -393,6 +393,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'leaderboard/ultrafast', 'api/reference', 'fusion', 'synth',
     'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
     'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
+    'encrypted-ai/models', 'app-rankings', 'app-rankings/models',
     'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',

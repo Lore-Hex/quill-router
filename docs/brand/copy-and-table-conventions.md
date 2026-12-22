@@ -36,6 +36,7 @@ whole site in one change.
 | 4 | Models list | `/models` | Not started |
 | 5 | Guide pages | `/abliterated-deepseek` | Not started |
 | 6 | Home | `/` | Not started |
+| 7 | App and model usage rankings | `/encrypted-ai`, `/app-rankings` | In review |
 
 ## Rules
 

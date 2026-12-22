@@ -1,132 +1,195 @@
 {% extends "public/_base.html" %}
-{% set week = view.windows | selectattr("name", "equalto", "week") | first %}
+{% set w = view.selected %}
+{% set suffix = "/models" if view.models_only else "" %}
+{% macro ranking_url(path, window=w.name, category=view.category_filter) -%}
+  {{- path -}}
+  {%- if window != view.default_window %}?window={{ window }}{% if category %}&amp;category={{ category }}{% endif %}
+  {%- elif category %}?category={{ category }}{% endif -%}
+{%- endmacro %}
 {% block hero %}
-<section class="public-hero marketing-hero eai-hero">
-  <div>
-    <div class="kicker">Encrypted AI directory · Confidential compute · Verifiable</div>
-    <h1>Encrypted AI apps, ranked by tokens you can verify.</h1>
-    <p class="lead">Encrypted AI runs your prompt inside attested hardware that the app, the router and the cloud cannot read: a property you can check, not a retention policy you have to trust. This directory ranks apps by the encrypted tokens they actually sent, and links the evidence so you can check it yourself.</p>
-    <div class="hero-actions">
-      <a class="btn primary" href="#get-listed">Get your app listed</a>
-      <a class="btn" href="/docs/receipts#verify">How verification works</a>
-    </div>
-  </div>
-  <div class="eai-headline" aria-live="polite">
-    {% if not view.available %}
-    <strong>Ranking updating</strong>
-    <span>The verified ranking refreshes every 15 minutes. The listings below are current.</span>
-    {% elif week.consumer_count == 0 %}
-    <strong>No consumer agent has verified yet.</strong>
-    <span>Not one personal AI agent sent encrypted tokens through the exchange this week. The first one to do it tops this page.</span>
-    {% else %}
-    <strong>{{ week.consumer_count }} consumer agent{{ "s" if week.consumer_count != 1 else "" }} verified this week.</strong>
-    <span>Ranked below by encrypted tokens.</span>
-    {% endif %}
-    {% if view.available %}
-    <dl class="eai-stats">
-      <div><dt>Apps verified this week</dt><dd>{{ week.apps | length }}</dd></div>
-    </dl>
-    {% endif %}
-  </div>
-</section>
+<header class="eai-hero">
+  <h1>{{ heading }}</h1>
+  <p class="lead">{% if view.all_privacy %}Ranked by tokens across all routes, from Open to Trusted.{% else %}Ranked by tokens served on Confidential and Trusted routes only.{% endif %} Automated monitoring is excluded.</p>
+  <nav class="eai-nav" aria-label="Ranking scope">
+    <a href="{{ ranking_url('/encrypted-ai' ~ suffix) }}"{% if not view.all_privacy %} aria-current="page"{% endif %}>Encrypted only</a>
+    <a href="{{ ranking_url('/app-rankings' ~ suffix) }}"{% if view.all_privacy %} aria-current="page"{% endif %}>All privacy levels</a>
+  </nav>
+</header>
 {% endblock %}
 
 {% block body %}
 <style nonce="{{ csp_nonce() }}">
-  .eai-hero { align-items: center; }
-  .eai-headline { border: 1px solid var(--line, #d9dde3); border-radius: var(--tr-square, 12px); padding: 24px; display: grid; gap: 10px; }
-  .eai-headline strong { font-size: 1.45rem; line-height: 1.2; text-wrap: balance; }
-  .eai-headline span { color: var(--muted, #5b6472); }
-  .eai-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 8px 0 0; }
-  .eai-stats div { border-top: 1px solid var(--line, #d9dde3); padding-top: 10px; }
-  .eai-stats dt { font-size: .78rem; letter-spacing: .04em; text-transform: uppercase; color: var(--muted, #5b6472); }
-  .eai-stats dd { margin: 4px 0 0; font-size: 1.3rem; font-weight: 650; font-variant-numeric: tabular-nums; }
-  .eai-section { margin-top: 56px; }
-  .eai-section > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-  .eai-section > header p { margin: 4px 0 0; color: var(--muted, #5b6472); max-width: 70ch; }
-  .eai-tabs, .eai-filters { display: flex; flex-wrap: wrap; gap: 8px; }
-  .eai-tabs button, .eai-filters button { border: 1px solid var(--line, #d9dde3); background: transparent; border-radius: 999px; padding: 6px 12px; font: inherit; font-size: .88rem; cursor: pointer; color: inherit; }
-  .eai-tabs button[aria-pressed="true"], .eai-filters button[aria-pressed="true"] { background: var(--ink, #111827); color: var(--paper, #fff); border-color: var(--ink, #111827); }
-  .eai-tabs button:focus-visible, .eai-filters button:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 2px; }
-  .eai-filterbar { display: grid; gap: 10px; margin-top: 28px; }
-  .eai-filterbar .label { font-size: .78rem; letter-spacing: .04em; text-transform: uppercase; color: var(--muted, #5b6472); }
-  .eai-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .eai-hero { padding-top: 44px; }
+  .eai-hero h1 { font-size: 46px; line-height: 1.1; font-weight: 400; letter-spacing: 0; margin: 0; }
+  .eai-hero .lead { margin: 14px 0 24px; font-size: 18px; }
+  .eai-nav, .eai-tabs { display: flex; overflow-x: auto; white-space: nowrap; max-width: 100%; }
+  .eai-nav { gap: 24px; border-bottom: 1.5px solid var(--line); }
+  .eai-nav a { color: var(--muted); padding: 10px 0; border-bottom: 3px solid transparent; text-decoration: none; }
+  .eai-nav a[aria-current] { color: var(--ink); border-color: var(--tr-color-accent-base); font-weight: 600; }
+  .eai-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 20px 0; }
+  .eai-tabs a, .eai-controls select { background: var(--bg); border: 1px solid var(--line); border-radius: 0; color: var(--ink); font: inherit; font-size: 14px; min-height: 40px; padding: 6px 12px; cursor: pointer; }
+  .eai-tabs a { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+  .eai-tabs a + a { border-left: none; }
+  .eai-tabs a[aria-current] { background: var(--ink); color: var(--bg); }
+  .eai-tabs a:focus-visible { outline: 2px solid var(--tr-color-accent-base); outline-offset: -3px; }
+  .eai-controls select { width: auto; max-width: 100%; }
+  .eai-summary { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; align-items: center; margin: 20px 0; }
+  .eai-summary h2 { font-size: 22px; line-height: 1.2; margin: 0; }
+  .eai-summary span, .eai-meta, .eai-note { color: var(--muted); font-size: 14px; }
+  .eai-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 15px; }
+  .eai-table :is(th, td) { text-align: left; padding: 14px 10px; overflow-wrap: anywhere; border: 0; }
+  .eai-table code { white-space: normal; overflow-wrap: anywhere; }
+  .eai-table tr { border-bottom: 1.5px solid var(--line); }
+  .eai-table th { color: var(--muted); font-size: 13px; font-weight: 500; }
+  .eai-table tbody tr:hover, .eai-table tr:has([aria-expanded="true"]) { background: var(--tr-color-surface-panel-inset); }
+  .eai-table :is(th, td):first-child { width: 56px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .eai-table a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+  .eai-table small { display: block; color: var(--muted); margin-top: 4px; }
+  .eai-table .eai-num { text-align: right; font: 14px var(--tr-font-family-mono); }
+  .eai-meter { display: flex; justify-content: end; align-items: center; gap: 12px; }
+  .eai-meter span { min-width: 5ch; }
+  .eai-meter progress { appearance: none; width: 68%; height: 7px; border: none; background: var(--line); color: var(--tr-color-accent-base); }
+  .eai-meter progress::-webkit-progress-bar { background: var(--line); }
+  .eai-meter progress::-webkit-progress-value { background: var(--tr-color-accent-base); }
+  .eai-meter progress::-moz-progress-bar { background: var(--tr-color-accent-base); }
+  .eai-toggle { display: none; }
+  .eai-section { margin-top: 48px; }
+  .eai-section > header { margin-bottom: 14px; }
+  .eai-section > header p { margin: 4px 0 0; color: var(--muted); max-width: 70ch; }
+  .eai-note { max-width: 90ch; line-height: 1.55; margin: 16px 0; }
+  [data-eai-hidden] { display: none !important; }
+  @media (max-width: 899px) {
+    .eai-hero { padding-top: 28px; }
+    .eai-hero h1 { font-size: 32px; }
+    .eai-hero .lead { font-size: 16px; }
+    .eai-controls { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .eai-tabs a { padding: 6px; flex: 1; }
+    .eai-table, .eai-table tbody { display: block; }
+    .eai-table thead { display: none; }
+    .eai-table tbody tr { display: grid; grid-template-columns: 3ch minmax(0, 1fr) auto 32px; padding: 12px 0; gap: 6px 8px; cursor: pointer; align-items: center; }
+    .eai-table :is(td, td:first-child) { padding: 0; width: auto; }
+    .eai-table td:nth-child(2) { display: contents; }
+    .eai-table .eai-name { grid-column: 2 / 4; grid-row: 1; }
+    .eai-toggle { display: block; grid-column: 4; grid-row: 1; min-height: 32px; color: inherit; font-size: 22px; background: transparent; border: none; }
+    .eai-toggle::before { content: "+"; }
+    .eai-toggle[aria-expanded="true"]::before { content: "−"; }
+    .eai-table .eai-detail { grid-column: 2 / -1; grid-row: 3; font-size: 14px; }
+    .eai-table tr:has([aria-expanded="false"]) .eai-detail { display: none; }
+    .eai-table .eai-category { grid-column: 2; grid-row: 2; font-size: 13px; color: var(--muted); }
+    .eai-table .eai-num { grid-column: 3 / -1; grid-row: 2; font-size: 12px; }
+    .eai-meter { gap: 4px; }
+    .eai-meter progress { display: none; }
+    .eai-meter::after { content: "encrypted"; font-family: var(--tr-font-family-sans); }
+  }
   .eai-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
-  .eai-card { border: 1px solid var(--line, #d9dde3); border-radius: var(--tr-square, 12px); padding: 18px; display: grid; gap: 8px; align-content: start; }
+  .eai-card { border: 1px solid var(--line, #d9dde3); border-radius: 0; padding: 18px; display: grid; gap: 8px; align-content: start; }
   .eai-card h3 { margin: 0; font-size: 1.05rem; }
   .eai-card h3 a { color: inherit; }
   .eai-card p { margin: 0; color: var(--muted, #5b6472); font-size: .93rem; }
   .eai-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .eai-badge { display: inline-block; border-radius: 999px; padding: 2px 9px; font-size: .74rem; font-weight: 600; letter-spacing: .02em; border: 1px solid currentColor; white-space: nowrap; }
+  .eai-badge { display: inline-block; text-transform: uppercase; padding: 2px 9px; font-size: .74rem; font-weight: 600; letter-spacing: 0; border: 1px solid currentColor; white-space: nowrap; }
   .eai-badge.verified { color: var(--tr-legacy-0f7a4a, #0f7a4a); }
   .eai-badge.self_attested { color: var(--tr-legacy-8a5a00, #8a5a00); }
   .eai-badge.on_device { color: var(--tr-legacy-2457a6, #2457a6); }
   .eai-badge.watchlist { color: var(--tr-legacy-6b7280, #6b7280); }
   .eai-cat { font-size: .8rem; color: var(--muted, #5b6472); }
   .eai-actions { display: flex; flex-wrap: wrap; gap: 12px; font-size: .9rem; margin-top: 4px; }
-  .eai-empty { border: 1px dashed var(--line, #d9dde3); border-radius: var(--tr-square, 12px); padding: 20px; color: var(--muted, #5b6472); }
-  .eai-note { font-size: .88rem; color: var(--muted, #5b6472); max-width: 75ch; }
-  [data-eai-hidden] { display: none !important; }
-  @media (prefers-color-scheme: dark) {
-    .eai-badge.verified { color: var(--tr-legacy-4ade80, #4ade80); }
-    .eai-badge.self_attested { color: var(--tr-legacy-fbbf24, #fbbf24); }
-    .eai-badge.on_device { color: var(--tr-legacy-93c5fd, #93c5fd); }
-    .eai-badge.watchlist { color: var(--tr-legacy-9ca3af, #9ca3af); }
-  }
+  .eai-empty { border: 1px dashed var(--line, #d9dde3); border-radius: 0; padding: 20px; color: var(--muted, #5b6472); }
 </style>
 
-<div class="eai-filterbar" aria-label="Filter listings">
-  <div><span class="label" id="eai-cat-label">Category</span>
-    <div class="eai-filters" role="group" aria-labelledby="eai-cat-label" data-eai-filter="category">
-      <button type="button" data-value="" aria-pressed="true">All</button>
-      {% for slug, label in view.categories %}<button type="button" data-value="{{ slug }}" aria-pressed="false">{{ label }}</button>{% endfor %}
-    </div>
+<section id="verified" aria-label="Token rankings">
+  <div class="eai-controls">
+    <nav class="eai-tabs" aria-label="Ranking">
+      <a href="{{ ranking_url(view.base_path) }}" data-eai-kind="apps"{% if not view.models_only %} aria-current="page"{% endif %}>Apps</a>
+      <a href="{{ ranking_url(view.base_path ~ '/models', category='') }}" data-eai-kind="models"{% if view.models_only %} aria-current="page"{% endif %}>Models</a>
+    </nav>
+    {% if not view.models_only %}
+    <form action="{{ view.base_path }}" method="get">
+      {% if w.name != view.default_window %}<input type="hidden" name="window" value="{{ w.name }}">{% endif %}
+      <select aria-label="App category" id="eai-category" name="category">
+        <option value="">All categories</option>
+        {% for slug, label in view.categories %}<option value="{{ slug }}"{% if slug == view.category_filter %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+      <noscript><button type="submit">Filter</button></noscript>
+    </form>
+    {% endif %}
+    <nav class="eai-tabs" aria-label="Ranking window">
+      {% for period in view.windows %}<a href="{{ ranking_url(view.base_path ~ suffix, period.name) }}" data-eai-window="{{ period.name }}"{% if period.name == w.name %} aria-current="true"{% endif %}>{{ period.label }}</a>{% endfor %}
+    </nav>
   </div>
-  <div><span class="label" id="eai-tier-label">Tier</span>
-    <div class="eai-filters" role="group" aria-labelledby="eai-tier-label" data-eai-filter="tier">
-      <button type="button" data-value="" aria-pressed="true">All</button>
-      {% for slug, label in view.tiers.items() %}<button type="button" data-value="{{ slug }}" aria-pressed="false">{{ label }}</button>{% endfor %}
-    </div>
-  </div>
-</div>
-
-<section class="eai-section" id="verified" data-eai-tier="verified">
-  <header>
-    <div>
-      <h2>Verified encrypted</h2>
-      <p>Apps observed sending tokens to Verified routes on the exchange: an attested gateway to attested provider hardware. Every one of these requests could carry a signed receipt.</p>
-    </div>
-    <div class="eai-tabs" role="group" aria-label="Ranking window">
-      {% for w in view.windows %}<button type="button" data-eai-window="{{ w.name }}" aria-pressed="{{ 'true' if w.name == view.default_window else 'false' }}">{{ w.label }}</button>{% endfor %}
-    </div>
-  </header>
-  {% for w in view.windows %}
-  <div data-eai-window-panel="{{ w.name }}" {% if w.name != view.default_window %}hidden{% endif %}>
-    {% if w.apps %}
-    <div class="table-wrap">
-      <table class="home-table">
-        <thead><tr><th>#</th><th>App</th><th>Category</th><th class="eai-num">Share encrypted</th><th>Evidence</th></tr></thead>
+  <div data-eai-window-panel="{{ w.name }}">
+    {% if not view.available %}
+    <p class="eai-empty" role="status">The ranking is refreshing. Check back in a few minutes.</p>
+    {% elif not view.models_only %}
+    <div data-eai-list="apps">
+      <div class="eai-summary">
+        <h2>Top apps</h2>
+        <span aria-live="polite"><b data-eai-count>{{ w.apps | length }}</b> ranked · {{ w.label }}</span>
+      </div>
+      {% if w.apps %}
+      <table class="eai-table" aria-label="App rankings, {{ w.label }}">
+        <thead><tr><th>#</th><th>App</th><th>Category</th><th class="eai-num">Share encrypted</th></tr></thead>
         <tbody>
           {% for a in w.apps %}
           <tr data-eai-category="{{ a.category }}">
             <td>{{ a.rank }}</td>
-            <td>{% if a.url %}<a href="{{ a.url }}" rel="nofollow ugc noopener" target="_blank">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}{% if a.domain %}<div class="eai-cat">{{ a.domain }}</div>{% endif %}</td>
-            <td>{{ view.category_labels.get(a.category, "Other") }}</td>
-            <td class="eai-num">{{ "<1%" if 0 < a.encrypted_share < 0.01 else "{:.0%}".format(a.encrypted_share) }}</td>
-            <td><a href="/docs/receipts#verify">Verify</a></td>
+            <td>
+              <span class="eai-name">{% if a.profile %}<a href="/apps/{{ a.profile.slug }}">{{ a.profile.name }}</a>{% elif a.url %}<a href="{{ a.url }}" rel="nofollow ugc noopener noreferrer" target="_blank">{{ a.name }} ↗</a>{% else %}{{ a.name }}{% endif %}</span>
+              <button type="button" class="eai-toggle" aria-label="Details for {{ a.name }}" aria-expanded="false" aria-controls="{{ w.name }}-app-{{ a.rank }}"></button>
+              <small class="eai-detail" id="{{ w.name }}-app-{{ a.rank }}">{{ a.domain or "No public domain" }}</small>
+            </td>
+            <td class="eai-category">{{ view.category_labels[a.category] }}</td>
+            <td class="eai-num">
+              <div class="eai-meter">
+                <progress aria-hidden="true" value="{{ a.encrypted_share }}" max="1"></progress>
+                <span>{{ "<1%" if 0 < a.encrypted_share < 0.01 else ">99%" if 0.99 < a.encrypted_share < 1 else "{:.0%}".format(a.encrypted_share) }}</span>
+              </div>
+            </td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
+      {% else %}
+      <p class="eai-empty">No matching apps in this period.</p>
+      {% endif %}
+      <p class="eai-note">Share encrypted is the percentage of each app's tokens served on Confidential or Trusted routes. Apps identify themselves by name or domain. Rankings do not verify app ownership or disclose token counts. <a href="/docs/receipts#verify">How to verify a receipt</a>.</p>
     </div>
     {% else %}
-    <p class="eai-empty">{% if view.available %}No app sent encrypted tokens through the exchange {{ w.label | lower }}.{% else %}The verified ranking is refreshing; check back in a few minutes.{% endif %} <a href="#get-listed">Be the first.</a></p>
+    <div data-eai-list="models">
+      <div class="eai-summary"><h2>Top models</h2><span>{{ w.models | length }} ranked · {{ w.label }}</span></div>
+      {% if w.models %}
+      <table class="eai-table" aria-label="Model rankings, {{ w.label }}">
+        <thead><tr><th>#</th><th>Model</th><th>Model ID</th></tr></thead>
+        <tbody>
+          {% for m in w.models %}
+          <tr>
+            <td>{{ loop.index }}</td>
+            <td><a class="eai-name" href="/models/{{ m.id | urlencode }}">{{ m.name }}</a>
+              <button type="button" class="eai-toggle" aria-expanded="false" aria-label="Model ID for {{ m.name }}" aria-controls="{{ w.name }}-model-{{ loop.index }}"></button>
+            </td>
+            <td class="eai-detail" id="{{ w.name }}-model-{{ loop.index }}"><code>{{ m.id }}</code></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="eai-empty">No model rankings available for this period.</p>
+      {% endif %}
+      <p class="eai-note">Up to 50 catalog models by token volume, including traffic from unnamed apps. <a href="/models">Browse all models</a>.</p>
+    </div>
     {% endif %}
   </div>
-  {% endfor %}
-  <p class="eai-note">Ranked by tokens served on Verified routes. App names and domains are self-reported in request headers, as on other AI routers; we never show a prompt, workspace, key or token count. Share encrypted is the app's encrypted tokens over all its tokens on the exchange in the window. Traffic that names a company listed below is ranked only after that company confirms it.</p>
+  {% if not view.models_only %}<a href="#get-listed">Get your app listed</a>{% endif %}
 </section>
 
+{% if not view.models_only %}
+{% if not view.all_privacy %}
+<div class="eai-controls">
+  <select id="eai-tier" aria-label="Directory section">
+    <option value="">All directory sections</option>
+    {% for slug, label in view.tiers.items() if slug != "verified" %}<option value="{{ slug }}">{{ label }}</option>{% endfor %}
+  </select>
+</div>
 {% set tier_copy = {
   "self_attested": ("Encrypted, self-attested", "Apps that run their own confidential compute, not through the exchange. The claim is theirs; Verify goes to where they publish the evidence."),
   "on_device": ("On-device or local-first", "Apps that keep your model or your data on your own machine, by their own description. Nothing to attest on our side; the claim is theirs."),
@@ -142,11 +205,12 @@
     <article class="eai-card" data-eai-category="{{ l.category }}">
       <div class="eai-meta">
         <span class="eai-badge {{ tier }}">{% if tier == "watchlist" %}Not verified{% elif tier == "on_device" %}Local, self-attested{% else %}Self-attested{% endif %}</span>
-        <span class="eai-cat">{{ view.category_labels.get(l.category, "Other") }}{% if l.yc_batch %} · YC {{ l.yc_batch }}{% endif %}</span>
+        <span class="eai-cat">{{ view.category_labels[l.category] }}{% if l.yc_batch %} · YC {{ l.yc_batch }}{% endif %}</span>
       </div>
-      <h3><a href="{{ l.url }}" rel="nofollow noopener" target="_blank">{{ l.name }}</a></h3>
+      <h3><a href="/apps/{{ l.slug }}">{{ l.name }}</a></h3>
       <p>{{ l.description }}</p>
       <div class="eai-actions">
+        <a href="{{ l.url }}" rel="nofollow noopener" target="_blank">Website ↗</a>
         {% if l.verify_url %}<a href="{{ l.verify_url }}" rel="nofollow noopener" target="_blank">Verify</a>{% endif %}
         <a href="/support?category=other&amp;listing={{ l.name | urlencode }}#support-inquiry">Claim this listing</a>
       </div>
@@ -157,11 +221,12 @@
 {% endif %}
 {% endfor %}
 
+{% endif %}
 <section class="eai-section marketing-split" id="get-listed" aria-label="Get listed">
   <div class="marketing-copy">
     <h2>Get listed: two headers, no application.</h2>
-    <p>Send your requests through a Verified route and name your app. <code>HTTP-Referer</code> is your app's unique id (its URL); <code>X-NYTE-Title</code> is the name we show. <code>X-OpenRouter-Title</code> and <code>X-Title</code> work too. Your app appears in the verified ranking within 15 minutes of its first encrypted request.</p>
-    <p>Already listed on the watchlist or as self-attested? Route through the exchange, then claim your listing and we will move it up to Verified encrypted. To hide your app from the ranking, or to claim and correct a listing, <a href="/support?category=other#support-inquiry">contact support</a>.</p>
+    <p>Name your app{% if not view.all_privacy %} and use a Confidential or Trusted route{% endif %}. <code>HTTP-Referer</code> is your app's unique id (its URL); <code>X-NYTE-Title</code> is the name we show. <code>X-OpenRouter-Title</code> and <code>X-Title</code> work too. The ranking refreshes about every 15 minutes.</p>
+    <p>Apps that match an existing directory listing must confirm ownership before they can rank. To hide your app from the ranking, or to claim and correct a listing, <a href="/support?category=other#support-inquiry">contact support</a>.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Appear in the ranking</span><span>HTTP headers</span></div>
@@ -169,51 +234,39 @@
 HTTP-Referer: https://yourapp.com
 X-NYTE-Title: Your App
 
-{"model": "trustedrouter/confidential", ...}</code></pre>
+{"model": "{{ "trustedrouter/auto" if view.all_privacy else "trustedrouter/confidential" }}", ...}</code></pre>
   </div>
 </section>
 
+{% endif %}
+{% if not view.all_privacy %}
 <section class="eai-section" id="how-we-verify">
-  <header><div><h2>How a listing is verified</h2></div></header>
+  <header><div><h2>How encrypted routes are verified</h2></div></header>
   <div class="eai-cards">
     <article class="eai-card"><h3>Attested gateway</h3><p>The request terminates in an enclave whose code measurement is published and checked by anyone at <a href="/trust">/trust</a>.</p></article>
-    <article class="eai-card"><h3>Attested provider</h3><p>Verified routes run on provider hardware with its own attestation, never on a host that can read the prompt.</p></article>
-    <article class="eai-card"><h3>Signed receipts</h3><p>Any response can carry a receipt binding the request to both attestations. <a href="/docs/receipts#verify">Verify one yourself</a>.</p></article>
+    <article class="eai-card"><h3>Attested provider</h3><p>Confidential and Trusted routes require attested hardware at the provider as well as the gateway.</p></article>
+    <article class="eai-card"><h3>Signed receipts</h3><p>A signed receipt records how a request was served. It is not proof of confidentiality by itself. <a href="/docs/receipts#verify">Verify one yourself</a>.</p></article>
   </div>
 </section>
+{% endif %}
 {% endblock %}
 
 {% block body_scripts %}
 <script nonce="{{ csp_nonce() }}">
 (function () {
-  var filters = { category: "", tier: "" };
-  function apply() {
-    document.querySelectorAll("[data-eai-tier]").forEach(function (section) {
-      var tierOk = !filters.tier || section.getAttribute("data-eai-tier") === filters.tier;
-      if (tierOk) { section.removeAttribute("data-eai-hidden"); } else { section.setAttribute("data-eai-hidden", ""); }
-      section.querySelectorAll("[data-eai-category]").forEach(function (item) {
-        var ok = !filters.category || item.getAttribute("data-eai-category") === filters.category;
-        if (ok) { item.removeAttribute("data-eai-hidden"); } else { item.setAttribute("data-eai-hidden", ""); }
-      });
-    });
-  }
-  document.querySelectorAll("[data-eai-filter]").forEach(function (group) {
-    var key = group.getAttribute("data-eai-filter");
-    group.querySelectorAll("button").forEach(function (button) {
-      button.addEventListener("click", function () {
-        group.querySelectorAll("button").forEach(function (b) { b.setAttribute("aria-pressed", "false"); });
-        button.setAttribute("aria-pressed", "true");
-        filters[key] = button.getAttribute("data-value");
-        apply();
-      });
+  const category = document.getElementById("eai-category");
+  const tier = document.getElementById("eai-tier");
+  if (category) category.addEventListener("change", () => category.form.requestSubmit());
+  if (tier) tier.addEventListener("change", () => {
+    document.querySelectorAll("[data-eai-tier]").forEach(section => {
+      section.toggleAttribute("data-eai-hidden", !!tier.value && section.dataset.eaiTier !== tier.value);
     });
   });
-  document.querySelectorAll("[data-eai-window]").forEach(function (button) {
-    button.addEventListener("click", function () {
-      var name = button.getAttribute("data-eai-window");
-      document.querySelectorAll("[data-eai-window]").forEach(function (b) { b.setAttribute("aria-pressed", String(b === button)); });
-      document.querySelectorAll("[data-eai-window-panel]").forEach(function (panel) { panel.hidden = panel.getAttribute("data-eai-window-panel") !== name; });
-    });
+  document.getElementById("verified").addEventListener("click", event => {
+    const row = event.target.closest("tbody tr");
+    if (!row || event.target.closest("a") || !window.matchMedia("(max-width: 899px)").matches) return;
+    const button = row.querySelector(".eai-toggle");
+    button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
   });
 })();
 </script>
