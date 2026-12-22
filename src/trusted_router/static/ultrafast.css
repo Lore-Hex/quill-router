@@ -4,29 +4,41 @@
 .ultra-results a { text-decoration: underline; text-underline-offset: 3px; }
 .ultra-head, .ultra-row summary {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 8rem 8rem 9rem 1.5rem;
+  grid-template-columns: minmax(0, 1fr) 7rem 8rem 7rem 1.5rem;
   align-items: center;
   gap: 12px;
   padding: 15px 0;
   font-variant-numeric: tabular-nums;
 }
 .ultra-head { margin-top: 22px; font-weight: 600; }
+.ultra-head > :not(:first-child), .ultra-row summary > :not(:first-child) { text-align: right; }
 .ultra-row { border-top: 1.5px solid currentColor; }
 .ultra-row summary { cursor: pointer; list-style: none; }
 .ultra-row summary::-webkit-details-marker { display: none; }
 .ultra-row summary::after { content: "+"; font-size: 22px; text-align: center; }
 .ultra-row[open] summary::after { content: "\2212"; }
 .ultra-id { font-weight: 600; overflow-wrap: anywhere; }
-.ultra-id small { display: block; font-size: 14px; font-weight: 400; }
+.ultra-id small, .ultra-run small { display: block; font-size: 14px; font-weight: 400; }
+.ultra-run {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px 12px;
+  padding: 12px 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+}
 .ultra-info { padding-bottom: 14px; }
 .ultra-info p { margin: 5px 0; font-size: 15px; }
 .ultra-phone { display: none; }
 
 @media (max-width: 899px) {
-  .ultra-head, .ultra-run { display: none; }
-  .ultra-phone { display: inline; }
-  .ultra-row summary { grid-template-columns: minmax(0,1fr) 1.5rem; gap: 6px; }
-  .ultra-row summary::after { grid-column: 2; grid-row: 1; }
-  .ultra-row strong { grid-column: 1; grid-row: 2; }
-  .ultra-row[open] .ultra-run { display: block; grid-column: 1 / -1; }
+  .ultra-head { display: none; }
+  .ultra-phone { display: inline; font-size: 13px; font-weight: 400; }
+  .ultra-phone:first-child { display: block; }
+  .ultra-row summary { grid-template-columns: 1fr 1.4fr 1.4fr; gap: 8px; font-size: 15px; }
+  .ultra-id { grid-column: 1 / -1; grid-row: 1; padding-right: 32px; font-size: 16px; }
+  .ultra-row summary > :not(:first-child) { text-align: left; }
+  .ultra-row summary::after { grid-column: 3; grid-row: 1; justify-self: end; }
+  .ultra-run { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

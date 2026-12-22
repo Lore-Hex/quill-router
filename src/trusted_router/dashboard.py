@@ -5637,20 +5637,28 @@ def public_ultrafast_html(settings: Settings) -> str:
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
+    rows = published_results()
+    samples = [sample for row in rows for sample in row["samples"]]
+    days = sorted({sample["started"][:10] for sample in samples})
     description = (
-        "Compare long-output LLM speed across 20 model and provider routes. "
-        "Two streaming tests per route targeted 10,000 output tokens with a 15,000-token limit."
+        f"Compare {len(rows)} model and provider pairs across {len(samples)} streaming requests. "
+        "Each request targeted 10,000 output tokens with a 15,000-token limit."
     )
     return _env().get_template("public/ultrafast.html").render(
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
-        page_kind="ultrafast-leaderboard", rows=published_results(),
+        page_kind="ultrafast-leaderboard", rows=rows, days=days,
+        finished=sum(row["count"] for row in rows),
+        ranked=sum(row["median"] is not None for row in rows),
+        limited=sum(s["outcome"] in {"capped", "no_text"} for s in samples),
+        short=sum(s["outcome"] == "short" for s in samples),
+        timed_out=sum(s["outcome"] == "timeout" for s in samples),
         json_ld_blob=_json_ld_graph(
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
             _dataset_node(
-                name="Ultrafast LLM benchmark, December 21, 2026",
+                name=f"Ultrafast LLM benchmark through {days[-1]}",
                 url=url, description=description,
                 keywords=("LLM throughput", "time to first token", "long output", "tokens per second"),
             ),

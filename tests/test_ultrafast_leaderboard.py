@@ -1,5 +1,6 @@
 import asyncio
 import json
+from statistics import median
 
 import httpx
 import pytest
@@ -9,8 +10,9 @@ from trusted_router.synthetic import long_output as bench
 
 
 def test_paid_set_and_budget():
-    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 20
-    assert len({p for p, _ in bench.ROUTES}) == 10
+    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 19
+    assert len({p for p, _ in bench.ROUTES}) == 9
+    assert not any(p == "venice" for p, _ in bench.ROUTES)
     assert bench.CAP == 15_000
     assert bench.writing_task(1).count("\n") == 100
     assert bench.writing_task(1) != bench.writing_task(2)
@@ -62,22 +64,47 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
     assert "sample" not in str(result)
 
 
-def test_published_results_are_complete_pairs_and_only_normal_stops_rank():
+def test_excluded_route_cannot_send_a_request(monkeypatch):
+    monkeypatch.setattr(bench, "projected_cost", lambda *_: 5000)
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: pytest.fail("excluded route sent a request"))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await bench.measure(
+                client, provider="venice", model="deepseek/deepseek-v4-1-flash-1017-ultrafast",
+                key="fixture", edition=1, region="test",
+            )
+
+    assert asyncio.run(run()).error_type == "ineligible"
+
+
+def test_published_results_only_rank_multiple_qualifying_stops():
     rows = bench.published_results()
     assert {(row["provider"], row["model"]) for row in rows} == set(bench.ROUTES)
-    assert all([s["run"] for s in row["pair"]] == [1, 2] for row in rows)
-    assert sum(r["count"] for r in rows) == 8
-    assert [round(r["median"]) for r in rows if r["median"]] == [613, 188]
+    assert all([s["run"] for s in row["samples"]] == [1, 2, 3, 4, 5] for row in rows)
+    medians = [row["median"] or 0 for row in rows]
+    assert medians == sorted(medians, reverse=True)
+    assert any(row["count"] > 2 for row in rows)
+    assert any(row["count"] < 2 for row in rows)
     for row in rows:
-        for sample in row["pair"]:
+        speeds = []
+        for sample in row["samples"]:
             assert set(sample) <= {
                 "provider", "model", "started", "input", "output", "first_ms",
-                "elapsed_ms", "outcome", "run", "speed",
+                "elapsed_ms", "outcome", "run", "speed", "stream_ms", "stream_tokens",
             }
+            assert sample["outcome"] in {"complete", "no_text", "capped", "timeout", "short", "error"}
+            if "stream_tokens" in sample:
+                assert sample["run"] >= 3 and sample["stream_tokens"] >= bench.MIN_OUTPUT
+                assert 0 < sample["stream_ms"] <= sample["elapsed_ms"]
             assert ("speed" in sample) == (sample["outcome"] == "complete")
             if "speed" in sample:
                 assert sample["first_ms"] and bench.MIN_OUTPUT <= sample["output"] <= bench.CAP
                 assert sample["speed"] == pytest.approx(1000 * sample["output"] / sample["elapsed_ms"])
+                speeds.append(sample["speed"])
+        assert row["count"] == len(speeds)
+        assert row["median"] == (median(speeds) if len(speeds) >= 2 else None)
+        assert row["best"] == max(speeds, default=None)
 
 
 def test_benchmark_is_indexable_without_javascript(client):
@@ -87,12 +114,16 @@ def test_benchmark_is_indexable_without_javascript(client):
     assert page.status_code == 200
     soup = BeautifulSoup(page.text, "html.parser")
     assert soup.select_one('link[rel="canonical"]')["href"] == url
-    assert len(soup.select("details.ultra-row")) == 20
-    assert len(soup.select(".ultra-run")) == 40
-    assert "613" in soup.select_one(".ultra-row").get_text()
+    assert len(soup.select("details.ultra-row")) == 19
+    assert len(soup.select(".ultra-run")) == 95
+    assert "venice" not in str(soup.select_one(".ultra-results")).lower()
+    assert "Visible:" in soup.select_one(".ultra-results").get_text()
+    assert "Limit, no text" in soup.select_one(".ultra-results").get_text()
+    assert "95 streaming requests" in soup.select_one('meta[name="description"]')["content"]
     assert "noindex" not in page.text
     graph = json.loads(soup.select_one('script[type="application/ld+json"]').string)["@graph"]
-    assert any(n["@type"] == "Dataset" and n["url"] == url for n in graph)
+    dataset = next(n for n in graph if n["@type"] == "Dataset" and n["url"] == url)
+    assert "95 streaming requests" in dataset["description"]
     assert f"<loc>{url}</loc>" in client.get("/sitemap-core.xml").text
     assert url in client.get("/docs/llms.txt").text
     for source in ("/leaderboard", "/ultra-low-latency-llm-api"):

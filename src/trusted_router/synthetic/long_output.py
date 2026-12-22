@@ -36,7 +36,6 @@ ROUTES = (
     ("lithosai", "z-ai/glm-5.3-ultra-chat"),
     ("nebius", "deepseek/deepseek-v4.1-flash-1017-fast"),
     ("primalabs", "nvidia/nemotron-3.5-lightning"),
-    ("venice", "deepseek/deepseek-v4-1-flash-1017-ultrafast"),
     ("wafer", "qwen/qwen3.8-27b"),
     ("wandb", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
 )
@@ -47,23 +46,28 @@ def published_results() -> list[dict[str, Any]]:
     from trusted_router.catalog import MODELS, PROVIDERS, is_publicly_listed
     from trusted_router.public_catalog_aliases import canonical_public_model_id
 
-    path = Path(__file__).parents[1] / "data" / "ultrafast-2026-12-21.json"
+    data = Path(__file__).parents[1] / "data"
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for sample in json.loads(path.read_text(encoding="utf-8")):
-        if sample["outcome"] == "complete":
-            sample["speed"] = 1000 * sample["output"] / sample["elapsed_ms"]
-        grouped.setdefault((sample["provider"], sample["model"]), []).append(sample)
+    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json"):
+        for sample in json.loads((data / snapshot).read_text(encoding="utf-8")):
+            route = sample["provider"], sample["model"]
+            if route not in ROUTES:
+                continue
+            if sample["outcome"] == "complete":
+                sample["speed"] = 1000 * sample["output"] / sample["elapsed_ms"]
+            grouped.setdefault(route, []).append(sample)
     rows = []
-    for (slug, model), pair in grouped.items():
-        speeds = [s["speed"] for s in pair if "speed" in s]
+    for (slug, model), samples in grouped.items():
+        speeds = [s["speed"] for s in samples if "speed" in s]
         canonical = canonical_public_model_id(model, MODELS)
         listed = canonical in MODELS and is_publicly_listed(MODELS[canonical])
         rows.append({
             "provider": slug, "name": PROVIDERS[slug].name if slug in PROVIDERS else slug,
             "model": model, "href": f"/models/{canonical}" if listed else None,
-            "pair": pair, "count": len(speeds), "median": median(speeds) if len(speeds) == 2 else None,
+            "samples": samples, "count": len(speeds), "best": max(speeds, default=None),
+            "median": median(speeds) if len(speeds) >= 2 else None,
         })
-    return sorted(rows, key=lambda r: (-r["count"], -(r["median"] or 0), r["model"], r["provider"]))
+    return sorted(rows, key=lambda r: (-(r["median"] or 0), -r["count"], r["model"], r["provider"]))
 
 
 def writing_task(edition: int) -> str:
