@@ -1714,17 +1714,51 @@ goes is switched off, not only stopped: a machine that is off starts nothing at 
 boot, and its state is the Compute API's to say, whatever its logs do.
 
 **The order, whichever way the flag goes.** The nodes that take over serve
-first. Then each node that goes, one at a time, is marked leaving and drained
-(`fastpathctl leave`, until `fastpathctl closed` exits 0), switched off, and its
-group taken out of the edge's backend before its machine is removed. Ten
-minutes after the last one is off, `tr_lease_quarantine` is read whole and each
-row is dealt with as its `settle_quarantined` says (`fastpath-alerts.md`).
-Nobody is marked while a node without the flag serves. The hand-over of
-December 2026, 17 and 18 to 19 and 20, did this step by step, with its gates and
-the test that held them (`tests/test_fastpath_hand_over.py`); both are in this
-file's history, from #3754 until their removal, and a hand-over in either
-direction starts from a copy of them read again against the releases of its
-time.
+first. Then each node that goes, one at a time:
+
+1. It is marked leaving by its own process (`sudo systemctl kill -s USR1
+   fastpath` on it), and the next waits until `fastpathctl node ADDRESS` exits
+   0, the balancer says `UNHEALTHY` of it, and 24 s more have passed, the
+   authorize route's timeout.
+2. It is switched off (`gcloud compute instances stop`), and its `describe`
+   says `TERMINATED`. Nobody starts it again.
+3. Only then is what it left read, as after a forced exit: `fastpathctl leave
+   ADDRESS`, then `fastpathctl closed ADDRESS` until it exits 0, before the next
+   node is touched. `leave` on a node whose process still runs fences its row,
+   and its next heartbeat can fail and restart it.
+
+Ten minutes after the last of them says `TERMINATED`, `tr_lease_quarantine` is
+read whole, and each row is dealt with as its `settle_quarantined` says
+(`fastpath-alerts.md`). Their groups leave the edge's backend before their
+machines are removed, each machine by a change of its own; after each removal
+`fastpathctl closed ADDRESS` exits 0 again, and ten minutes after the last one
+the table is read whole again. It is read whole once more before the first
+workspace is marked after a hand-over: a process that stays can keep a settle
+of a pack that a node which went finished, and tell of it to nobody. That read
+is still owed for the hand-over of December 2026.
+
+**Marks wait for every auditor to have the flag.** A node without it finishes a
+marked settle's pack with nothing written. So nobody is marked
+(`fastpath_settle_mark_workspaces`, `fastpath_settle_mark_percent`) while a node
+without the flag runs, one that is leaving included, until it is off. Going the
+other way, the marks go off first and the way back of
+`docs/design/fast-admission-terminals.md`, section 4.1 ("To roll back past a
+reader"), is followed to its end, no marked row open and no follow-up row
+pending, before the first node without the flag serves.
+
+**Nor is a router given a setting that a node refuses.** With
+`TR_FASTPATH_MARKED_SETTLES` the routers name a call's row to the front door, for
+a workspace that is not marked as much as for one that is, and with
+`TR_FASTPATH_HEARTBEAT_RULES` a heartbeat carries more. A node of a release
+older than the one whose entry in `infra/fastpath.tf` takes each refuses it, and
+a call that meets that node gets no answer. So each setting is off in every
+region before such a node serves, and is turned on only once none does.
+
+The hand-over of December 2026, 17 and 18 to 19 and 20, did all of this step by
+step, with its gates and the test that held them
+(`tests/test_fastpath_hand_over.py`). Both are in this file's history, from
+#3754 until their removal, and a hand-over in either direction starts from a
+copy of them read again against the releases of its time.
 
 ## Turning the record comparer on
 
