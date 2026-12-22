@@ -282,7 +282,7 @@ class _TagBalance(HTMLParser):
 def test_beta_header_note(client: TestClient) -> None:
     note, = page(client).select("#limits > p#anthropic-beta")
     text = note.get_text(" ", strip=True)
-    assert text.startswith("Claude Code's ordinary calls work")
+    assert "Claude Code's ordinary calls work without it" in text
     assert "does not forward the anthropic-beta header" in text
     assert "leave beta-only fields out of the request body" in text
     assert "thinking.block_binding" in text and "Extra inputs are not permitted" in text
