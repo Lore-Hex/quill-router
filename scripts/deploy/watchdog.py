@@ -123,6 +123,12 @@ TERMINAL_BACKEND_TF = REPO_ROOT / "infra" / "control_terminal_backend.tf"
 # The terminal paths the load balancer sends to that backend (with or without
 # the /v1 prefix); tests pin this list to infra/control_lb_url_map.tf.
 TERMINAL_PATHS = ("/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund")
+SETTLE_PATH = TERMINAL_PATHS[0]
+HEARTBEAT_PATH = TERMINAL_PATHS[1]
+_EDGE_WEIGHT_LOCALS = {
+    SETTLE_PATH: "fastpath_edge_settle_weight",
+    HEARTBEAT_PATH: "fastpath_edge_heartbeat_weight",
+}
 AUTHORIZE_PATH = "/internal/gateway/authorize"
 # Stages a sample depends on when its target_url does not say.
 DEFAULT_STAGES = {
@@ -149,6 +155,7 @@ class Routes(NamedTuple):
     terminal: str | None  # region serving /v1/internal/gateway/settle (and plain terminal paths); None = monitor's region
     hosts: frozenset[str]  # hosts whose requests follow these routes
     unversioned_settle: str | None  # region serving unversioned /internal/gateway/settle; None = monitor's region
+    unversioned_heartbeat: str | None = None  # region serving unversioned /internal/gateway/heartbeat; None = monitor's region
 
 
 def terraform_lb_hosts(path: Path = CONTROL_LB_URL_MAP_TF) -> frozenset[str]:
@@ -245,67 +252,71 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
     hosts = frozenset(h for rule in url_map.get("hostRules", []) if rule.get("pathMatcher") == SURFACE_MATCHER
                       for h in rule.get("hosts", []))
     path_rules = matcher.get("pathRules", [])
-    v1_rules = [r for r in path_rules if f"/v1{TERMINAL_PATHS[0]}" in r.get("paths", [])]
-    unversioned_rules = [r for r in path_rules if TERMINAL_PATHS[0] in r.get("paths", [])]
+    v1_rules = [r for r in path_rules if f"/v1{SETTLE_PATH}" in r.get("paths", [])]
     if len(v1_rules) > 1:
         v1_region: str | None = UNREADABLE
     elif not v1_rules:
         v1_region = None
     else:
         v1_region = rule_region(v1_rules[0])
-    if len(unversioned_rules) > 1:
-        unversioned_region: str | None = UNREADABLE
-    elif not unversioned_rules:
-        unversioned_region = None
-    elif len(v1_rules) == 1 and unversioned_rules[0] is v1_rules[0]:
-        unversioned_region = v1_region
-    else:
+
+    def unversioned_rule_region(path: str) -> str | None:
+        rules = [r for r in path_rules if path in r.get("paths", [])]
+        if len(rules) > 1:
+            return UNREADABLE
+        if not rules:
+            return None
+        if len(v1_rules) == 1 and rules[0] is v1_rules[0]:
+            return v1_region
         try:
-            unversioned_region = rule_region(unversioned_rules[0])
+            return rule_region(rules[0])
         except (RuntimeError, ValueError, subprocess.TimeoutExpired):
             # A failure or timeout describing the edge backend must not hide
             # failures or disagreements on the versioned
             # /v1/internal/gateway/settle probe route.
-            unversioned_region = UNREADABLE
-    return Routes(v1_region, hosts, unversioned_region)
+            return UNREADABLE
+
+    return Routes(
+        v1_region,
+        hosts,
+        unversioned_rule_region(SETTLE_PATH),
+        unversioned_rule_region(HEARTBEAT_PATH),
+    )
 
 
 def load_routes(run: Any = subprocess.run) -> Routes:
     """Live URL map, cross-checked against infra/; cached for the process."""
     if _routes_cache:
         return _routes_cache[0]
-    tf_terminal, tf_unversioned = _terraform_settle_regions()
+    tf_terminal, tf_unv_settle, tf_unv_heartbeat = _terraform_terminal_regions()
     tf_hosts = terraform_lb_hosts()
     if os.environ.get("TR_WATCHDOG_LIVE_ROUTES") == "0":
-        routes = Routes(tf_terminal, tf_hosts, tf_unversioned)
+        routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat)
     else:
         try:
             live = live_routes(run)
         except Exception as exc:  # noqa: BLE001 - any failure falls back to the reviewed Terraform
             print(f"::warning::watchdog: live URL map unreadable ({type(exc).__name__}: {exc}); "
                   "using the routes in infra/", flush=True)
-            routes = Routes(tf_terminal, tf_hosts, tf_unversioned)
+            routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat)
         else:
-            terminal = live.terminal
-            if live.terminal == UNREADABLE:
-                print("::warning::watchdog: the live URL map settle route is unreadable; "
-                      "settle evidence is inconclusive", flush=True)
-                terminal = UNREADABLE
-            elif tf_terminal != UNREADABLE and tf_terminal != live.terminal:
-                print(f"::warning::watchdog: the live URL map serves settle from {live.terminal} but infra/ says "
-                      f"{tf_terminal}; settle evidence is inconclusive until they agree", flush=True)
-                terminal = UNREADABLE
-            unversioned = live.unversioned_settle
-            if live.unversioned_settle == UNREADABLE:
-                print("::warning::watchdog: the live URL map unversioned settle route is unreadable; "
-                      "unversioned settle evidence is inconclusive", flush=True)
-                unversioned = UNREADABLE
-            elif tf_unversioned != UNREADABLE and tf_unversioned != live.unversioned_settle:
-                print(f"::warning::watchdog: the live URL map serves unversioned settle from "
-                      f"{live.unversioned_settle} but infra/ says {tf_unversioned}; "
-                      "unversioned settle evidence is inconclusive until they agree", flush=True)
-                unversioned = UNREADABLE
-            routes = Routes(terminal, live.hosts, unversioned)
+            def check_live(label: str, live_val: str | None, tf_val: str | None) -> str | None:
+                if live_val == UNREADABLE:
+                    print(f"::warning::watchdog: the live URL map {label} route is unreadable; "
+                          f"{label} evidence is inconclusive", flush=True)
+                    return UNREADABLE
+                if tf_val != UNREADABLE and tf_val != live_val:
+                    print(f"::warning::watchdog: the live URL map serves {label} from {live_val} but infra/ says "
+                          f"{tf_val}; {label} evidence is inconclusive until they agree", flush=True)
+                    return UNREADABLE
+                return live_val
+
+            routes = Routes(
+                check_live("settle", live.terminal, tf_terminal),
+                live.hosts,
+                check_live("unversioned settle", live.unversioned_settle, tf_unv_settle),
+                check_live("unversioned heartbeat", live.unversioned_heartbeat, tf_unv_heartbeat),
+            )
     _routes_cache.append(routes)
     return routes
 
@@ -317,6 +328,8 @@ def _strip_tf_comments(text: str) -> str:
 def _edge_backend_region(
     edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
     fastpath_path: Path = FASTPATH_TF,
+    *,
+    weight_local: str = "fastpath_edge_settle_weight",
 ) -> str | None:
     """The single region of fastpath_edge's zonal instance groups, or UNREADABLE."""
     try:
@@ -324,7 +337,7 @@ def _edge_backend_region(
         fastpath_text = _strip_tf_comments(fastpath_path.read_text(encoding="utf-8"))
     except OSError:
         return UNREADABLE
-    weights = re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(-?\d+)\s*$", edge_text, re.MULTILINE)
+    weights = re.findall(rf"^\s*{re.escape(weight_local)}\s*=\s*(-?\d+)\s*$", edge_text, re.MULTILINE)
     if len(weights) != 1 or not 0 <= int(weights[0]) <= 100:
         return UNREADABLE
     if "for_each = google_compute_instance.fastpath_node" not in edge_text:
@@ -348,11 +361,13 @@ def _edge_backend_region(
     return regions.pop() if len(regions) == 1 else UNREADABLE
 
 
-def _tf_settle_block_region(
+def _tf_terminal_block_region(
     block: str,
     c1_region: str,
     edge_backend_path: Path,
     fastpath_path: Path,
+    *,
+    weight_local: str | None = None,
 ) -> str | None:
     if "for_each = local.terminal_c1_route_enabled ? [1] : []" not in block:
         return UNREADABLE
@@ -363,65 +378,73 @@ def _tf_settle_block_region(
         if [s.strip() for s in services] == ["google_compute_backend_service.control_terminal_c1.id"]:
             return c1_region
         return UNREADABLE
-    if has_action and not has_service:
+    if has_action and not has_service and weight_local is not None:
         weighted = re.findall(
             r"weighted_backend_services\s*\{\s*backend_service\s*=\s*([^\n]+?)\s*weight\s*=\s*([^\n]+?)\s*\}",
             block,
         )
         expected = {
-            ("google_compute_backend_service.control_terminal_c1.id", "100 - local.fastpath_edge_settle_weight"),
-            ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
+            ("google_compute_backend_service.control_terminal_c1.id", f"100 - local.{weight_local}"),
+            ("google_compute_backend_service.fastpath_edge.id", f"local.{weight_local}"),
         }
         if len(weighted) != 2 or {(b.strip(), w.strip()) for b, w in weighted} != expected:
             return UNREADABLE
-        edge_region = _edge_backend_region(edge_backend_path, fastpath_path)
+        edge_region = _edge_backend_region(edge_backend_path, fastpath_path, weight_local=weight_local)
         if edge_region == UNREADABLE or edge_region != c1_region:
             return UNREADABLE
         return c1_region
     return UNREADABLE
 
 
-def _terraform_settle_regions(
+def _terraform_terminal_regions(
     path: Path = TERMINAL_BACKEND_TF,
     url_map_path: Path = CONTROL_LB_URL_MAP_TF,
     edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
     fastpath_path: Path = FASTPATH_TF,
-) -> tuple[str | None, str | None]:
-    """Return (versioned terminal region, unversioned settle region) from infra/."""
+) -> tuple[str | None, str | None, str | None]:
+    """Return (versioned terminal, unversioned settle, unversioned heartbeat) regions from infra/."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE
     enabled = re.findall(r"^\s*terminal_c1_route_enabled\s*=\s*(true|false)\s*$", text, re.MULTILINE)
     regions = set(re.findall(r"/regions/([a-z0-9-]+)/networkEndpointGroups/", text))
     if len(enabled) != 1 or len(regions) != 1:
-        return UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE
     if enabled[0] == "false":
-        return None, None
+        return None, None, None
     c1_region = regions.pop()
     try:
         url_map_text = _strip_tf_comments(url_map_path.read_text(encoding="utf-8"))
     except OSError:
-        return UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE
     matcher_match = re.search(r'name\s*=\s*"' + re.escape(SURFACE_MATCHER) + r'"', url_map_text)
     if matcher_match is None:
-        return UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE
     matcher = url_map_text[matcher_match.end():].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
-    v1_blocks = [b for b in blocks if f'"/v1{TERMINAL_PATHS[0]}"' in b]
-    unversioned_blocks = [b for b in blocks if f'"{TERMINAL_PATHS[0]}"' in b]
+    v1_blocks = [b for b in blocks if f'"/v1{SETTLE_PATH}"' in b]
     v1_region = (
-        _tf_settle_block_region(v1_blocks[0], c1_region, edge_backend_path, fastpath_path)
+        _tf_terminal_block_region(v1_blocks[0], c1_region, edge_backend_path, fastpath_path)
         if len(v1_blocks) == 1
         else UNREADABLE
     )
-    if len(unversioned_blocks) != 1:
-        unv_region: str | None = UNREADABLE
-    elif len(v1_blocks) == 1 and unversioned_blocks[0] == v1_blocks[0]:
-        unv_region = v1_region
-    else:
-        unv_region = _tf_settle_block_region(unversioned_blocks[0], c1_region, edge_backend_path, fastpath_path)
-    return v1_region, unv_region
+
+    def tf_unversioned_region(target_path: str) -> str | None:
+        found = [b for b in blocks if f'"{target_path}"' in b]
+        if len(found) != 1:
+            return UNREADABLE
+        if len(v1_blocks) == 1 and found[0] == v1_blocks[0]:
+            return v1_region
+        return _tf_terminal_block_region(
+            found[0],
+            c1_region,
+            edge_backend_path,
+            fastpath_path,
+            weight_local=_EDGE_WEIGHT_LOCALS[target_path],
+        )
+
+    return v1_region, tf_unversioned_region(SETTLE_PATH), tf_unversioned_region(HEARTBEAT_PATH)
 
 
 def terminal_route_region(
@@ -432,7 +455,7 @@ def terminal_route_region(
 ) -> str | None:
     """us-central1 when the versioned terminal route is on, None when off,
     UNREADABLE when its own Terraform rule cannot be read."""
-    return _terraform_settle_regions(path, url_map_path, edge_backend_path, fastpath_path)[0]
+    return _terraform_terminal_regions(path, url_map_path, edge_backend_path, fastpath_path)[0]
 
 
 def unversioned_settle_route_region(
@@ -444,7 +467,19 @@ def unversioned_settle_route_region(
     """us-central1 when unversioned /internal/gateway/settle is on (plain or
     split between control_terminal_c1 and fastpath_edge), None when off,
     UNREADABLE when its Terraform or edge split cannot be read."""
-    return _terraform_settle_regions(path, url_map_path, edge_backend_path, fastpath_path)[1]
+    return _terraform_terminal_regions(path, url_map_path, edge_backend_path, fastpath_path)[1]
+
+
+def unversioned_heartbeat_route_region(
+    path: Path = TERMINAL_BACKEND_TF,
+    url_map_path: Path = CONTROL_LB_URL_MAP_TF,
+    edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
+    fastpath_path: Path = FASTPATH_TF,
+) -> str | None:
+    """us-central1 when unversioned /internal/gateway/heartbeat is on (plain or
+    split between control_terminal_c1 and fastpath_edge), None when off,
+    UNREADABLE when its Terraform or edge split cannot be read."""
+    return _terraform_terminal_regions(path, url_map_path, edge_backend_path, fastpath_path)[2]
 
 
 def normalize_watchdog_status(status: object) -> str:
@@ -528,14 +563,17 @@ def fetch_per_region(
 def sample_stages(check: dict) -> frozenset[str]:
     """Which control-plane stages a sample's status depends on."""
     raw_path = urllib.parse.urlsplit(str(check.get("target_url") or "")).path
-    if raw_path == TERMINAL_PATHS[0]:
-        # Unversioned /internal/gateway/settle follows the weighted split rule.
+    if raw_path == SETTLE_PATH:
+        # Unversioned /internal/gateway/settle follows its weighted split rule.
         return frozenset({"unversioned_settle"})
+    if raw_path == HEARTBEAT_PATH:
+        # Unversioned /internal/gateway/heartbeat follows its weighted split rule.
+        return frozenset({"unversioned_heartbeat"})
     path = raw_path.removeprefix("/v1")
     if path in TERMINAL_PATHS:
-        # /v1/internal/gateway/settle, heartbeats and refunds follow the plain
-        # terminal rule. A settle sample is written only after its authorize
-        # succeeded, so its status is the terminal call's.
+        # /v1/internal/gateway/settle, /v1/internal/gateway/heartbeat and refunds
+        # follow the plain terminal rule. A settle sample is written only after
+        # its authorize succeeded, so its status is the terminal call's.
         return frozenset({"settle"})
     if path == AUTHORIZE_PATH:
         return frozenset({"authorize"})
@@ -566,7 +604,11 @@ def control_plane_region(check: dict, routes: Routes, authorize_up: set[str] | N
     if urllib.parse.urlsplit(str(check.get("target_url") or "")).hostname not in routes.hosts:
         return None
     stages = sample_stages(check)
-    if stages & {"settle", "unversioned_settle"} and authorize_up is not None and monitor not in authorize_up:
+    if (
+        stages & {"settle", "unversioned_settle", "unversioned_heartbeat"}
+        and authorize_up is not None
+        and monitor not in authorize_up
+    ):
         return None
     served = set()
     for stage in stages:
@@ -578,6 +620,10 @@ def control_plane_region(check: dict, routes: Routes, authorize_up: set[str] | N
             if routes.unversioned_settle == UNREADABLE:
                 return None
             served.add(routes.unversioned_settle or str(monitor))
+        elif stage == "unversioned_heartbeat":
+            if routes.unversioned_heartbeat == UNREADABLE:
+                return None
+            served.add(routes.unversioned_heartbeat or str(monitor))
         else:
             served.add(str(monitor))
     # A sample that crossed two regions cannot be blamed on either.
@@ -634,6 +680,9 @@ def control_plane_per_region(checks: Iterable[object], regions: Iterable[str], r
     if routes.unversioned_settle == UNREADABLE and "unversioned_settle" not in _warned_unknown:
         _warned_unknown.add("unversioned_settle")
         print("::warning::watchdog: the unversioned settle route is unknown; unversioned settle evidence is inconclusive", flush=True)
+    if routes.unversioned_heartbeat == UNREADABLE and "unversioned_heartbeat" not in _warned_unknown:
+        _warned_unknown.add("unversioned_heartbeat")
+        print("::warning::watchdog: the unversioned heartbeat route is unknown; unversioned heartbeat evidence is inconclusive", flush=True)
     for region in regions:
         if region in inconclusive:
             print(f"  watchdog: {region}: {', '.join(sorted(inconclusive[region]))} are enclave-only; "

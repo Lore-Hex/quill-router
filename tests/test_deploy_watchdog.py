@@ -57,9 +57,15 @@ def _cp(status: str, monitor: str = "us-central1", probe: str = "gateway_authori
             "monitor_region": monitor, "status": status, "effective_status": status, "age_seconds": 40, **extra}
 
 
-def _routes(watchdog: Any, terminal: Any = "us-central1", unversioned_settle: Any = ...) -> Any:
-    unv = terminal if unversioned_settle is ... else unversioned_settle
-    return watchdog.Routes(terminal, watchdog.terraform_lb_hosts(), unv)
+def _routes(
+    watchdog: Any,
+    terminal: Any = "us-central1",
+    unversioned_settle: Any = ...,
+    unversioned_heartbeat: Any = ...,
+) -> Any:
+    unv_settle = terminal if unversioned_settle is ... else unversioned_settle
+    unv_heartbeat = terminal if unversioned_heartbeat is ... else unversioned_heartbeat
+    return watchdog.Routes(terminal, watchdog.terraform_lb_hosts(), unv_settle, unv_heartbeat)
 
 
 @pytest.fixture(autouse=True)
@@ -1429,7 +1435,7 @@ URL_MAP = {
                   {"hosts": ["exchange.example"], "pathMatcher": "exchange-global"}],
     "pathMatchers": [{"name": "trusted-router-service-surfaces", "pathRules": [
         {"paths": ["/v1/internal/*"], "service": "https://compute/projects/p/global/backendServices/trusted-router-control-backend"},
-        {"paths": ["/internal/gateway/settle", "/v1/internal/gateway/settle"],
+        {"paths": ["/internal/gateway/settle", "/v1/internal/gateway/settle", "/internal/gateway/heartbeat"],
          "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
     ]}],
 }
@@ -1458,7 +1464,7 @@ def test_live_url_map_gives_the_terminal_region_and_hosts() -> None:
     watchdog = _load_watchdog()
     run = _gcloud(URL_MAP, {"trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")]})
     assert watchdog.live_routes(run) == watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1",
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
     )
     assert all("--global" in call for call in run.calls)
 
@@ -1498,6 +1504,7 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
         watchdog.terminal_route_region(),
         watchdog.terraform_lb_hosts(),
         watchdog.unversioned_settle_route_region(),
+        watchdog.unversioned_heartbeat_route_region(),
     )
     assert "live URL map unreadable" in capsys.readouterr().out
 
@@ -1539,7 +1546,7 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
     run = _gcloud(_split_url_map(c1_weight, edge_weight), backends)
     routes = watchdog.load_routes(run)
     assert routes == watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1",
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
     )
     described = {call[4] for call in run.calls if call[2] == "backend-services"}
     expected_described = (
@@ -1794,3 +1801,235 @@ def test_weight_replacement_works_from_any_configured_step() -> None:
     assert _replace_settle_weight(at_fifty, 0) != at_fifty
     assert _replace_settle_weight(at_fifty, 101) != at_fifty
     assert _replace_settle_weight(at_fifty, -1) != at_fifty
+
+
+HEARTBEAT_FIXTURE_DIR = ROOT / "tests" / "fixtures" / "heartbeat_route"
+
+
+def _split_settle_and_heartbeat_url_map(
+    settle_c1: int, settle_edge: int, hb_c1: int, hb_edge: int,
+) -> dict:
+    return {
+        "hostRules": [
+            {"hosts": ["trustedrouter.com", "www.trustedrouter.com"], "pathMatcher": "trusted-router-service-surfaces"},
+            {"hosts": ["exchange.example"], "pathMatcher": "exchange-global"},
+        ],
+        "pathMatchers": [{"name": "trusted-router-service-surfaces", "pathRules": [
+            {"paths": ["/v1/internal/*"], "service": "https://compute/projects/p/global/backendServices/trusted-router-control-backend"},
+            {"paths": ["/internal/gateway/refund", "/v1/internal/gateway/settle", "/v1/internal/gateway/heartbeat", "/v1/internal/gateway/refund"],
+             "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
+            {"paths": ["/internal/gateway/settle"], "routeAction": {
+                "timeout": {"seconds": 24},
+                "weightedBackendServices": [
+                    {"backendService": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend", "weight": settle_c1},
+                    {"backendService": "https://compute/projects/p/global/backendServices/tr-fastpath-edge-backend", "weight": settle_edge},
+                ],
+            }},
+            {"paths": ["/internal/gateway/heartbeat"], "routeAction": {
+                "timeout": {"seconds": 24},
+                "weightedBackendServices": [
+                    {"backendService": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend", "weight": hb_c1},
+                    {"backendService": "https://compute/projects/p/global/backendServices/tr-fastpath-edge-backend", "weight": hb_edge},
+                ],
+            }},
+        ]}],
+    }
+
+
+def _replace_heartbeat_weight(source: str, target: int) -> str:
+    uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    weights = re.findall(r"^\s*fastpath_edge_heartbeat_weight\s*=\s*(-?\d+)\s*$", uncommented, re.MULTILINE)
+    assert len(weights) == 1, weights
+    configured = int(weights[0], 10)
+    updated, count = re.subn(
+        rf"^(\s*fastpath_edge_heartbeat_weight\s*=\s*){configured}(\s*)$",
+        rf"\g<1>{target}\g<2>",
+        source,
+        flags=re.MULTILINE,
+    )
+    assert count == 1
+    if target != configured:
+        assert updated != source
+    return updated
+
+
+@pytest.mark.parametrize(("c1_weight", "edge_weight"), [(100, 0), (95, 5), (50, 50), (0, 100)])
+def test_live_split_heartbeat_route_stays_conclusive_at_any_weight(
+    monkeypatch, capsys, c1_weight: int, edge_weight: int,
+) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+    run = _gcloud(_split_settle_and_heartbeat_url_map(100, 0, c1_weight, edge_weight), backends)
+    routes = watchdog.load_routes(run)
+    assert routes == watchdog.Routes(
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
+    )
+    described = {call[4] for call in run.calls if call[2] == "backend-services"}
+    expected_described = (
+        {"trusted-router-control-terminal-c1-backend"}
+        if edge_weight == 0
+        else {"trusted-router-control-terminal-c1-backend", "tr-fastpath-edge-backend"}
+    )
+    assert described == expected_described
+    assert "::warning::" not in capsys.readouterr().out
+    for path in ("/v1/internal/gateway/heartbeat", "/internal/gateway/heartbeat"):
+        check = _cp("down", "europe-west4", "gateway_settle", target_url=f"https://trustedrouter.com{path}")
+        assert watchdog.control_plane_region(check, routes, {"europe-west4"}) == "us-central1"
+
+
+@pytest.mark.parametrize("bad_case", [
+    "edge-in-other-region",
+    "edge-multi-region",
+    "edge-empty-backends",
+    "edge-describe-error",
+    "edge-describe-timeout",
+    "zero-total-weight",
+    "negative-weight",
+    "missing-weighted-services",
+    "missing-heartbeat-rule",
+])
+def test_unreadable_live_heartbeat_split_keeps_versioned_and_settle_usable(
+    monkeypatch, capsys, bad_case: str,
+) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    url_map = _split_settle_and_heartbeat_url_map(100, 0, 50, 50)
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+    if bad_case == "edge-in-other-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-multi-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-empty-backends":
+        backends["tr-fastpath-edge-backend"] = []
+    elif bad_case == "zero-total-weight":
+        url_map = _split_settle_and_heartbeat_url_map(100, 0, 0, 0)
+    elif bad_case == "negative-weight":
+        url_map = _split_settle_and_heartbeat_url_map(100, 0, 101, -1)
+    elif bad_case == "missing-weighted-services":
+        url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
+    elif bad_case == "missing-heartbeat-rule":
+        url_map["pathMatchers"][0]["pathRules"].pop()
+
+    base_run = _gcloud(url_map, backends)
+    if bad_case == "edge-describe-error":
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                return subprocess.CompletedProcess(args, 1, "", "ERROR: edge backend unavailable")
+            return base_run(args, **kwargs)
+    elif bad_case == "edge-describe-timeout":
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
+            return base_run(args, **kwargs)
+    else:
+        run = base_run
+
+    routes = watchdog.load_routes(run)
+    assert routes.terminal == "us-central1"
+    assert routes.unversioned_settle == "us-central1"
+    assert routes.unversioned_heartbeat == watchdog.UNREADABLE
+    assert "unversioned heartbeat" in capsys.readouterr().out
+    versioned_hb = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/heartbeat",
+    )
+    assert watchdog.control_plane_region(versioned_hb, routes, {"europe-west4"}) == "us-central1"
+    unversioned_hb = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/internal/gateway/heartbeat",
+    )
+    assert watchdog.control_plane_region(unversioned_hb, routes, {"europe-west4"}) is None
+    checks = [
+        _cp("up", "us-central1", "gateway_authorize"),
+        _cp("down", "us-central1", "gateway_settle", target_url="https://trustedrouter.com/internal/gateway/heartbeat"),
+    ]
+    assert watchdog.control_plane_per_region(checks, ["us-central1"], routes) == {"us-central1": "up"}
+    assert "unversioned heartbeat evidence is inconclusive" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("weight", [0, 1, 5, 50, 100])
+def test_terraform_fixture_split_heartbeat_route_is_conclusive_at_any_weight(
+    tmp_path: Path, weight: int,
+) -> None:
+    watchdog = _load_watchdog()
+    edge_tf = tmp_path / "fastpath_edge_backend.tf"
+    source = (HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    edge_tf.write_text(_replace_heartbeat_weight(source, weight), encoding="utf-8")
+    url_map = HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf"
+    assert watchdog.terminal_route_region(url_map_path=url_map, edge_backend_path=edge_tf) == "us-central1"
+    assert watchdog.unversioned_settle_route_region(url_map_path=url_map, edge_backend_path=edge_tf) == "us-central1"
+    assert watchdog.unversioned_heartbeat_route_region(url_map_path=url_map, edge_backend_path=edge_tf) == "us-central1"
+
+
+def test_terraform_disabled_switch_turns_heartbeat_route_off(tmp_path: Path) -> None:
+    watchdog = _load_watchdog()
+    tf = tmp_path / "control_terminal_backend.tf"
+    source = (ROOT / "infra" / "control_terminal_backend.tf").read_text(encoding="utf-8")
+    tf.write_text(source.replace("terminal_c1_route_enabled = true", "terminal_c1_route_enabled = false"), encoding="utf-8")
+    assert watchdog.unversioned_heartbeat_route_region(
+        path=tf,
+        url_map_path=HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf",
+        edge_backend_path=HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf",
+    ) is None
+
+
+@pytest.mark.parametrize("bad_case", [
+    "weight-over-100",
+    "weight-negative",
+    "node-in-other-region",
+    "multi-region-control-in-split",
+    "missing-heartbeat-rule",
+    "missing-fastpath-file",
+])
+def test_terraform_unreadable_heartbeat_split_keeps_versioned_usable(
+    tmp_path: Path, bad_case: str,
+) -> None:
+    watchdog = _load_watchdog()
+    url_map = tmp_path / "control_lb_url_map.tf"
+    edge_tf = tmp_path / "fastpath_edge_backend.tf"
+    fastpath_tf = tmp_path / "fastpath.tf"
+    url_map.write_text((HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    edge_tf.write_text((HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    fastpath_tf.write_text((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    if bad_case == "weight-over-100":
+        edge_tf.write_text(_replace_heartbeat_weight(edge_tf.read_text(encoding="utf-8"), 101), encoding="utf-8")
+    elif bad_case == "weight-negative":
+        edge_tf.write_text(_replace_heartbeat_weight(edge_tf.read_text(encoding="utf-8"), -1), encoding="utf-8")
+    elif bad_case == "node-in-other-region":
+        fastpath_tf.write_text(
+            _replace_changed(fastpath_tf.read_text(encoding="utf-8"), 'zone = "us-central1-b"', 'zone = "europe-west4-a"'),
+            encoding="utf-8",
+        )
+    elif bad_case == "multi-region-control-in-split":
+        raw = url_map.read_text(encoding="utf-8")
+        hb_idx = raw.index('paths = ["/internal/gateway/heartbeat"]')
+        updated = raw[:hb_idx] + _replace_changed(
+            raw[hb_idx:],
+            "backend_service = google_compute_backend_service.control_terminal_c1.id",
+            'backend_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-control-backend"',
+        )
+        url_map.write_text(updated, encoding="utf-8")
+    elif bad_case == "missing-heartbeat-rule":
+        url_map.write_text(
+            _replace_changed(url_map.read_text(encoding="utf-8"), 'paths = ["/internal/gateway/heartbeat"]', 'paths = ["/other"]'),
+            encoding="utf-8",
+        )
+    elif bad_case == "missing-fastpath-file":
+        fastpath_tf = tmp_path / "missing.tf"
+    assert watchdog.terminal_route_region(
+        url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
+    ) == "us-central1"
+    if bad_case in {"weight-over-100", "weight-negative", "multi-region-control-in-split", "missing-heartbeat-rule"}:
+        assert watchdog.unversioned_settle_route_region(
+            url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
+        ) == "us-central1"
+    assert watchdog.unversioned_heartbeat_route_region(
+        url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
+    ) == watchdog.UNREADABLE

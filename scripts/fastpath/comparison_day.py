@@ -22,6 +22,12 @@ Each request that differs also has a line of its own:
 
     <instance> ... fastpath.heartbeat_rules_differ authorization_id=<id> ...
     <instance> ... fastpath.settle_differs authorization_id=<id> ...
+    <instance> ... fastpath.heartbeat_differs authorization_id=<id> ...
+
+For --of edge_heartbeat, the edge writes no per-heartbeat apart lines: owner
+refusals (owner_refused), retries (owner_retry, retry), reconciled row races
+(row_changed), unanswered responses, and pass-throughs are counted on the
+totals line alone.
 
 What the operator must bring:
 
@@ -81,7 +87,8 @@ What is checked:
   timestamped within the day; more is a fault (a differs line was lost).
   Explaining a stop never clears any of these.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason>, and for --of settle, passed.no_rules.
+  failed.<reason>, for --of settle and --of edge_heartbeat passed.no_rules,
+  and for --of edge_heartbeat any gap or gap.<reason>.
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 
@@ -111,18 +118,36 @@ DAY_MS = 24 * 3_600_000
 SILENT = 600_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 COMPARED = ("same", "differs")
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
-APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
-DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
+METRIC = {
+    "heartbeat": "heartbeat_rules",
+    "settle": "edge_settles",
+    "edge_heartbeat": "edge_heartbeats",
+}
+APART_LINE: dict[str, str | None] = {
+    "heartbeat": "fastpath.heartbeat_rules_apart",
+    "settle": "fastpath.settle_apart",
+    "edge_heartbeat": None,
+}
+DIFF_LINE = {
+    "heartbeat": "fastpath.heartbeat_rules_differ",
+    "settle": "fastpath.settle_differs",
+    "edge_heartbeat": "fastpath.heartbeat_differs",
+}
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
+    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "answered"}),
 }
-WRONG_PREFIXES = frozenset({"failed", "asked"})
+WRONG_PREFIXES = {
+    "heartbeat": frozenset({"failed", "asked"}),
+    "settle": frozenset({"failed", "asked"}),
+    "edge_heartbeat": frozenset({"failed", "asked", "gap"}),
+}
 # The words that have a line each. Of a word with a reason after a dot, what is before it.
 APART = {
     "heartbeat": ("no_verdict", "decided", "other_sequence", "not_asked"),
     "settle": ("undecided", "unanswered", "lost", "expired", "no_verdict", "gap", "failed"),
+    "edge_heartbeat": (),
 }
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
@@ -132,10 +157,14 @@ ONE_APART = re.compile(
     r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
-    r"\b(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
+    r"\b(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
-APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
+APART_TAG = {
+    of: re.compile(rf"\b{re.escape(name)}\b")
+    for of, name in APART_LINE.items()
+    if name is not None
+}
 DIFF_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
@@ -238,7 +267,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 if (
                     _parse_timestamp_token(first) is not None
                     or first.startswith("metric=")
-                    or first in {want_apart, want_diff}
+                    or first == want_diff
+                    or (want_apart is not None and first == want_apart)
                 ):
                     instance, log_ts, rest = "", None, ""
                 else:
@@ -268,33 +298,34 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             else:
                 faults.add(f"malformed {want_metric} totals line")
 
-        m_apart = ONE_APART.search(rest) if instance else None
-        if m_apart and m_apart.group(1) == want_apart:
-            _, process, word, num_str, authorization = m_apart.groups()
-            proc_instances[process].add(instance)
-            num = int(num_str)
-            if num <= 0:
-                faults.add(f"process {process} has invalid {word} number {num}")
-            else:
-                existing = apart[process, word].get(num)
-                if existing is not None and existing != authorization:
-                    faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
-                else:
-                    apart[process, word][num] = authorization
-        elif APART_TAG[of].search(text):
-            m_any = ONE_APART.search(text)
-            if m_any and m_any.group(1) == want_apart:
-                _, process, word, num_str, authorization = m_any.groups()
-                faults.add(f"line of {want_apart} for process {process} {word} number {num_str} has no instance")
+        if want_apart is not None:
+            m_apart = ONE_APART.search(rest) if instance else None
+            if m_apart and m_apart.group(1) == want_apart:
+                _, process, word, num_str, authorization = m_apart.groups()
+                proc_instances[process].add(instance)
                 num = int(num_str)
-                if num > 0:
+                if num <= 0:
+                    faults.add(f"process {process} has invalid {word} number {num}")
+                else:
                     existing = apart[process, word].get(num)
                     if existing is not None and existing != authorization:
                         faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
                     else:
                         apart[process, word][num] = authorization
-            else:
-                faults.add(f"malformed {want_apart} line")
+            elif APART_TAG[of].search(text):
+                m_any = ONE_APART.search(text)
+                if m_any and m_any.group(1) == want_apart:
+                    _, process, word, num_str, authorization = m_any.groups()
+                    faults.add(f"line of {want_apart} for process {process} {word} number {num_str} has no instance")
+                    num = int(num_str)
+                    if num > 0:
+                        existing = apart[process, word].get(num)
+                        if existing is not None and existing != authorization:
+                            faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
+                        else:
+                            apart[process, word][num] = authorization
+                else:
+                    faults.add(f"malformed {want_apart} line")
 
         m_diff = ONE_DIFF.search(rest) if instance else None
         if m_diff and m_diff.group(1) == want_diff:
@@ -589,7 +620,7 @@ def day(
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
+        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES[of]
     }
     whole = not faults and not unexplained
     return {
@@ -612,7 +643,7 @@ def day(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--of", choices=sorted(APART), required=True)
+    parser.add_argument("--of", choices=sorted(METRIC), required=True)
     parser.add_argument("--start", type=milliseconds, required=True)
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--apart", type=Path)

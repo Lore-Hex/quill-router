@@ -471,6 +471,42 @@ also counts each answer that went out with no ticket asked for, by why:
 | `unasked.snapshot` | the policy has no edge ticket for the workspace |
 | `unasked.authorization_id` | the authorization's id cannot be carried by a status URL |
 
+### `edge_heartbeats`
+
+For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go`,
+`heartbeat_compare.go`; `docs/design/fast-admission-terminals.md` sections
+5.2 and 8), each node writes two lines to `fastpath_journal` once a minute
+(and a final pair with `last=1` once every in-flight heartbeat comparison has
+ended):
+
+```text
+fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}
+fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...} held_back={}
+```
+
+As `heartbeat_rules` above, the totals line is whole each time (not an
+addition to the line before it) and is written even when no heartbeat arrived
+(`totals={}`). `arrived` counts each heartbeat entering the edge handler, and
+each is counted once more as it ends:
+
+| Word | Meaning |
+|---|---|
+| `same` | the edge's pre-owner verdict matched Python's (exact refusal status and reason, or accepted with matching `seq`, `cap_micro`, `running_micro`, and clamped running total) |
+| `differs` | the edge's pre-owner verdict differed from Python's after row-change reconciliation, or Python's answer could not be parsed; an error line `fastpath.heartbeat_differs` names the authorization and sequence |
+| `owner_refused` | Python's refusal carried `X-TR-Heartbeat-Refusal-By: owner`; counted apart and not a difference |
+| `owner_retry`, `retry` | Python returned the owner-retry 503 (with or without `X-TR-Heartbeat-Refusal-By: owner`); counted apart |
+| `row_changed` | the initial verdict differed, a re-read showed the authorization row changed, and evaluating the fresh row matched Python; counted apart |
+| `unanswered` | Python's response did not arrive, was truncated, could not be decoded, or was a non-retry 5xx; counted apart |
+| `passed.<reason>` | passed through without comparison (`not_marked`, `body`, `content_type`, `row_canceled`, `row_unread`, `row_unreadable`, `no_snapshot`, `boot_unread`, `boot_unchecked`, `usage_overflow`, `other`, or `no_rules`; `passed.no_rules` fails a comparison day) |
+| `gap.body` | Go rejected the request body while Python accepted with 200; fails a comparison day |
+| `failed.<reason>` | comparison failed before an end was known (`panic`, `body`, `busy`); fails a comparison day |
+
+Unlike `heartbeat_rules` and `edge_settles`, `edge_heartbeats` writes no
+per-heartbeat apart lines: only differences have a per-request line
+(`fastpath.heartbeat_differs`). `scripts/fastpath/comparison_day.py --of edge_heartbeat`
+reads the `metric=edge_heartbeats` totals lines and `fastpath.heartbeat_differs`
+lines by the same per-process rules it uses for `--of settle`.
+
 ## What is never in a line
 
 No authorization, workspace, key, endpoint, model, or request id, no
@@ -482,5 +518,6 @@ line is written from nothing the validator does not allow, and the tests
 hold each name to a pattern written out by hand
 (`tests/test_shape_counts.py`, `tests/test_leased_wire.py`). The lines that
 `heartbeat_rules` has beside it, `fastpath.heartbeat_rules_apart` and
-`fastpath.heartbeat_rules_differ`, are the app's ordinary log of one heartbeat, and
-name its authorization.
+`fastpath.heartbeat_rules_differ`, and the difference line that
+`edge_heartbeats` has beside it, `fastpath.heartbeat_differs`, are ordinary
+per-heartbeat logs and name the authorization.

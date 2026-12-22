@@ -422,7 +422,8 @@ def test_pool_orders_aliases_route_to_control_in_both_renderers(
                for rule in _terraform_rule_paths("trusted-router-control-backend"))
 
 
-def _split_settle_rule(
+def _split_terminal_rule(
+    path: str,
     terminal_weight: int = 100,
     edge_weight: int = 0,
     *,
@@ -436,12 +437,28 @@ def _split_settle_rule(
     if reverse:
         entries.reverse()
     return {
-        "paths": ["/internal/gateway/settle"],
+        "paths": [path],
         "routeAction": {
             "timeout": {"seconds": 24} if timeout is None else timeout,
             "weightedBackendServices": entries,
         },
     }
+
+
+def _split_settle_rule(
+    terminal_weight: int = 100,
+    edge_weight: int = 0,
+    *,
+    timeout: dict[str, object] | None = None,
+    reverse: bool = False,
+) -> dict[str, object]:
+    return _split_terminal_rule(
+        "/internal/gateway/settle",
+        terminal_weight,
+        edge_weight,
+        timeout=timeout,
+        reverse=reverse,
+    )
 
 
 def _live_map_with_tests(
@@ -653,5 +670,208 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         rules.append(deepcopy(settle_rule))
     elif bad_case == "edge-on-other-path":
         rules.append({"paths": ["/other"], "service": BASE_LINK + module.EDGE_BACKEND_NAME})
+    with pytest.raises(ValueError, match="ambiguous billing override"):
+        _render(module, live)
+
+
+def test_heartbeat_route_fixture_matches_expected_terraform_shape() -> None:
+    module = _module()
+    source = (ROOT / "tests/fixtures/heartbeat_route/control_lb_url_map.tf").read_text(encoding="utf-8")
+    uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    matcher = uncommented.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
+    dynamics = list(re.finditer(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL))
+    assert len(dynamics) == 3
+    plain_dynamic, settle_dynamic, heartbeat_dynamic = dynamics
+    content = re.fullmatch(
+        r'\s*for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\]\s*content \{\s*'
+        r'paths\s*=\s*\[(.*?)\]\s*service\s*=\s*google_compute_backend_service\.control_terminal_c1\.id\s*\}\s*',
+        plain_dynamic[1], re.DOTALL,
+    )
+    assert content is not None, "Plain terminal rule must have only paths and service"
+    plain_paths = set(re.findall(r'"([^"]+)"', content[1]))
+    assert plain_paths == {
+        "/internal/gateway/refund",
+        "/v1/internal/gateway/settle",
+        "/v1/internal/gateway/heartbeat",
+        "/v1/internal/gateway/refund",
+    }
+    for block, path, weight_local in (
+        (settle_dynamic[1], module.SETTLE_PATH, "fastpath_edge_settle_weight"),
+        (heartbeat_dynamic[1], module.HEARTBEAT_PATH, "fastpath_edge_heartbeat_weight"),
+    ):
+        matched = re.fullmatch(
+            r'\s*for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\]\s*content \{\s*'
+            rf'paths\s*=\s*\["{re.escape(path)}"\]\s*'
+            r'route_action \{\s*'
+            r'timeout \{\s*seconds\s*=\s*24\s*\}\s*'
+            r'weighted_backend_services \{\s*'
+            r'backend_service\s*=\s*google_compute_backend_service\.control_terminal_c1\.id\s*'
+            rf'weight\s*=\s*100 - local\.{weight_local}\s*\}}\s*'
+            r'weighted_backend_services \{\s*'
+            r'backend_service\s*=\s*google_compute_backend_service\.fastpath_edge\.id\s*'
+            rf'weight\s*=\s*local\.{weight_local}\s*\}}\s*'
+            r'\}\s*\}\s*',
+            block, re.DOTALL,
+        )
+        assert matched is not None, (path, block)
+    assert plain_paths | {module.SETTLE_PATH, module.HEARTBEAT_PATH} == set(module.TERMINAL_PATH_PATTERNS) == TERMINAL_PATHS
+
+
+@pytest.mark.parametrize("with_settle_split", [True, False], ids=["settle-and-heartbeat", "heartbeat-only"])
+@pytest.mark.parametrize(
+    ("terminal_weight", "edge_weight", "timeout", "reverse"),
+    [
+        (100, 0, {"seconds": 24}, False),
+        (95, 5, {"seconds": "24"}, False),
+        (50, 50, {"seconds": 24, "nanos": 0}, True),
+        (0, 100, {"seconds": "24", "nanos": 0}, False),
+    ],
+)
+def test_rollout_after_apply_preserves_split_heartbeat_weights_and_tests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_settle_split: bool,
+    terminal_weight: int,
+    edge_weight: int,
+    timeout: dict[str, object],
+    reverse: bool,
+) -> None:
+    """After Terraform applies the heartbeat split, a rollout keeps the
+    remaining plain rule and the weighted heartbeat (and settle) rules verbatim,
+    leaves weighted path map tests untouched, and points the remaining tests at c1."""
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, True)
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    hb_rule = _split_terminal_rule(
+        module.HEARTBEAT_PATH, terminal_weight, edge_weight, timeout=timeout, reverse=reverse,
+    )
+    settle_rule = _split_settle_rule(99, 1)
+    live = _live_map_with_tests(module, split=with_settle_split, settle_rule=settle_rule)
+    rules = live["pathMatchers"][0]["pathRules"]
+    plain_idx = next(i for i, r in enumerate(rules) if r.get("service") == terminal_link)
+    rules[plain_idx]["paths"] = [p for p in rules[plain_idx]["paths"] if p != module.HEARTBEAT_PATH]
+    rules.append(hb_rule)
+    hb_test_service = BASE_LINK + (module.EDGE_BACKEND_NAME if edge_weight == 100 else module.TERMINAL_BACKEND_NAME)
+    live["tests"][3]["service"] = hb_test_service
+    rendered = _render(module, deepcopy(live))
+    rendered_rules = rendered["pathMatchers"][0]["pathRules"]
+    terminal_rules = [r for r in rendered_rules if set(r["paths"]) & TERMINAL_PATHS]
+    expected_plain = [
+        p for p in module.TERMINAL_PATH_PATTERNS
+        if p != module.HEARTBEAT_PATH and (not with_settle_split or p != module.SETTLE_PATH)
+    ]
+    expected_rules = [{"paths": expected_plain, "service": terminal_link}]
+    if with_settle_split:
+        expected_rules.append(settle_rule)
+    expected_rules.append(hb_rule)
+    assert terminal_rules == expected_rules
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    assert tests_by_path[module.HEARTBEAT_PATH] == hb_test_service
+    assert tests_by_path["/v1/internal/gateway/settle"] == terminal_link
+    assert tests_by_path["/v1/internal/gateway/refund"] == terminal_link
+    assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
+
+
+def test_rollout_with_terminal_switch_off_discards_split_settle_and_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, False)
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    live = _live_map_with_tests(module, split=True, settle_rule=_split_settle_rule(50, 50))
+    rules = live["pathMatchers"][0]["pathRules"]
+    plain_idx = next(i for i, r in enumerate(rules) if r.get("service") == terminal_link)
+    rules[plain_idx]["paths"] = [p for p in rules[plain_idx]["paths"] if p != module.HEARTBEAT_PATH]
+    rules.append(_split_terminal_rule(module.HEARTBEAT_PATH, 50, 50))
+    rendered = _render(module, deepcopy(live), internal="internal-backend")
+    assert [r for r in rendered["pathMatchers"][0]["pathRules"] if set(r["paths"]) & TERMINAL_PATHS] == []
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    for path in ("/internal/gateway/settle", "/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/v1/internal/gateway/refund"):
+        assert tests_by_path[path] == "internal-backend"
+
+
+@pytest.mark.parametrize(
+    "bad_case",
+    [
+        "plain-four-without-heartbeat",
+        "heartbeat-without-plain",
+        "plain-five-with-heartbeat-and-split",
+        "multi-region-control-backend",
+        "short-backend-name",
+        "duplicate-backend",
+        "weights-under-100",
+        "weights-over-100",
+        "negative-weight",
+        "bool-weight",
+        "float-weight",
+        "wrong-timeout",
+        "nonzero-nanos",
+        "missing-timeout",
+        "extra-rule-key",
+        "extra-action-key",
+        "extra-weight-key",
+        "service-and-action",
+        "v1-heartbeat-split",
+        "plain-heartbeat-beside-plain-four",
+        "duplicate-heartbeat-split",
+    ],
+)
+def test_renderer_refuses_unknown_or_malformed_heartbeat_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_case: str,
+) -> None:
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, True)
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    live = _live_map_with_tests(module, split=True)
+    rules = live["pathMatchers"][0]["pathRules"]
+    plain_rule = next(r for r in rules if r.get("service") == terminal_link)
+    plain_rule["paths"] = [p for p in plain_rule["paths"] if p != module.HEARTBEAT_PATH]
+    hb_rule = _split_terminal_rule(module.HEARTBEAT_PATH)
+    rules.append(hb_rule)
+    if bad_case == "plain-four-without-heartbeat":
+        rules.pop()
+    elif bad_case == "heartbeat-without-plain":
+        rules.remove(plain_rule)
+    elif bad_case == "plain-five-with-heartbeat-and-split":
+        plain_rule["paths"].append(module.HEARTBEAT_PATH)
+    elif bad_case == "multi-region-control-backend":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["backendService"] = CONTROL
+    elif bad_case == "short-backend-name":
+        hb_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = module.EDGE_BACKEND_NAME
+    elif bad_case == "duplicate-backend":
+        hb_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = terminal_link
+    elif bad_case == "weights-under-100":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
+    elif bad_case == "weights-over-100":
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 1
+    elif bad_case == "negative-weight":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 101
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = -1
+    elif bad_case == "bool-weight":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = True
+    elif bad_case == "float-weight":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case == "wrong-timeout":
+        hb_rule["routeAction"]["timeout"]["seconds"] = 8
+    elif bad_case == "nonzero-nanos":
+        hb_rule["routeAction"]["timeout"]["nanos"] = 1
+    elif bad_case == "missing-timeout":
+        del hb_rule["routeAction"]["timeout"]
+    elif bad_case == "extra-rule-key":
+        hb_rule["description"] = "operator-owned"
+    elif bad_case == "extra-action-key":
+        hb_rule["routeAction"]["retryPolicy"] = {"numRetries": 1}
+    elif bad_case == "extra-weight-key":
+        hb_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    elif bad_case == "service-and-action":
+        hb_rule["service"] = terminal_link
+    elif bad_case == "v1-heartbeat-split":
+        hb_rule["paths"] = ["/v1/internal/gateway/heartbeat"]
+    elif bad_case == "plain-heartbeat-beside-plain-four":
+        rules[-1] = {"paths": [module.HEARTBEAT_PATH], "service": terminal_link}
+    elif bad_case == "duplicate-heartbeat-split":
+        rules.append(deepcopy(hb_rule))
     with pytest.raises(ValueError, match="ambiguous billing override"):
         _render(module, live)

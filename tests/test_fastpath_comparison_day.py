@@ -30,7 +30,11 @@ MINUTE = 60_000
 HOUR = 60 * MINUTE
 START, DAY = 1_798_000_000_000, 86_400_000
 END = START + DAY
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
+METRIC = {
+    "heartbeat": "heartbeat_rules",
+    "settle": "edge_settles",
+    "edge_heartbeat": "edge_heartbeats",
+}
 
 
 def _line(
@@ -84,6 +88,11 @@ def _diff(
     stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
         return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
+    if of == "edge_heartbeat":
+        return (
+            f"{prefix}{stamp}fastpath.heartbeat_differs authorization_id={who} seq={seq} what={what} "
+            f"edge_status={status} edge_reason=accepted python_status=409 python_reason=already_terminal trace=-\n"
+        )
     return (
         f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
@@ -145,15 +154,16 @@ def _day(
     return comparison_day.day(lines, of, START, END, records, explained, earlier)[0]
 
 
-@pytest.mark.parametrize("of", ["heartbeat", "settle"])
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
 def test_a_whole_day(of: str) -> None:
+    others = [other for other in METRIC if other != of]
     lines = [
         *_served("a1", of, had=70),
         # One that stopped within the day, and one that stopped before it.
         _line(START + MINUTE, "b2", of=of, same=5), _line(START + 2 * MINUTE, "b2", last=1, of=of, same=9),
         _line(START - MINUTE, "c3", last=1, of=of, same=400),
-        # Another comparison's lines are nothing to this one.
-        _line(START + MINUTE, "d4", of="settle" if of == "heartbeat" else "heartbeat", differs=3),
+        # Other comparisons' lines are nothing to this one.
+        *(_line(START + MINUTE, f"d{i}", of=other, differs=3) for i, other in enumerate(others, 4)),
     ]
     assert _day(lines, of) == {
         # 1200 and 9, of which the first of a1's, its last and the first five of b2's
@@ -323,9 +333,15 @@ def test_the_edges_ends_that_have_a_line_are_the_ones_it_asks_for() -> None:
 
 
 def test_differs_line_formats_match_edge_and_router() -> None:
-    edge_source = (SCRIPT.parents[2] / "fastpath" / "internal" / "edge" / "settle_compare.go").read_text(encoding="utf-8")
+    edge_root = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    edge_settle_source = (edge_root / "settle_compare.go").read_text(encoding="utf-8")
+    edge_hb_source = (edge_root / "heartbeat.go").read_text(encoding="utf-8")
+    edge_hb_compare_source = (edge_root / "heartbeat_compare.go").read_text(encoding="utf-8")
     router_source = (SCRIPT.parents[2] / "src" / "trusted_router" / "services" / "fastpath_heartbeat.py").read_text(encoding="utf-8")
-    assert comparison_day.DIFF_LINE["settle"] + " authorization_id=" in edge_source
+    assert comparison_day.DIFF_LINE["settle"] + " authorization_id=" in edge_settle_source
+    assert comparison_day.DIFF_LINE["edge_heartbeat"] + " authorization_id=" in edge_hb_compare_source
+    assert f"metric={comparison_day.METRIC['edge_heartbeat']} " in edge_hb_source
+    assert "heartbeat_apart" not in edge_hb_source and "heartbeat_apart" not in edge_hb_compare_source
     assert comparison_day.DIFF_LINE["heartbeat"] + " authorization_id=" in router_source
 
 
@@ -622,7 +638,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
     assert post_found["counts"] and post_found["wrong"] == {} and post_apart == []
 
 
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
 def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     base = _served("a1", of, got=1002)
     lines = [
@@ -746,7 +762,7 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert both_lines["wrong"] == {"differs": 2}
 
 
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
 def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> None:
     """Finding 5 / C8: every in-day test is start <= t < end with millisecond
     flooring, so an event 500 us after midnight belongs only to the next day."""
@@ -806,22 +822,24 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
 def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
     """Finding 5 / C3: answered and every asked.* end within the day are wrong."""
     # Exact Finding 5 scenario: 1,200 same + 80 answered = 1,280 arrivals; for heartbeats too.
-    for of in ("settle", "heartbeat"):
+    for of in ("settle", "heartbeat", "edge_heartbeat"):
         answered_day = _day(_served("a1", of, got=1200, answered=80), of)
         assert answered_day["whole"] and not answered_day["counts"], of
         assert answered_day["wrong"] == {"answered": 80}, of
 
-    for word in ("asked.retry", "asked.failed", "asked.unknown", "asked"):
-        lines = [line.replace('"asked_end"', f'"{word}"') for line in _served("a1", "settle", got=1200, asked_end=3)]
-        found = _day(lines, "settle")
-        assert found["whole"] and not found["counts"]
-        assert found["wrong"] == {word: 3}
+    for of in ("settle", "edge_heartbeat"):
+        for word in ("asked.retry", "asked.failed", "asked.unknown", "asked"):
+            lines = [line.replace('"asked_end"', f'"{word}"') for line in _served("a1", of, got=1200, asked_end=3)]
+            found = _day(lines, of)
+            assert found["whole"] and not found["counts"], (of, word)
+            assert found["wrong"] == {word: 3}, (of, word)
 
     # Pre-day answered or asked.* that does not grow during the day is not wrong.
-    pre_only = _served("a1", "settle", got=1200, answered=5)
-    pre_only[0] = _line(START - MINUTE, "a1", of="settle", same=0, answered=5)
-    pre_only[1] = _line(START + MINUTE, "a1", of="settle", same=1, answered=5)
-    assert _day(pre_only, "settle")["counts"]
+    for of in ("settle", "edge_heartbeat"):
+        pre_only = _served("a1", of, got=1200, answered=5)
+        pre_only[0] = _line(START - MINUTE, "a1", of=of, same=0, answered=5)
+        pre_only[1] = _line(START + MINUTE, "a1", of=of, same=1, answered=5)
+        assert _day(pre_only, of)["counts"], of
 
 
 def test_totals_line_after_last_is_a_fault() -> None:
@@ -1008,6 +1026,124 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
     assert any("malformed edge_settles totals line" in fault for fault in bad["first_of_them"])
 
 
+def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Edge heartbeat days count owner refusals, retries, row_changed, unanswered,
+    and normal pass-throughs apart without apart lines, fail on wrong ends and
+    diffs, and follow the same per-process rules as settles."""
+    # Exact Go edge heartbeat totals format with held_back={}.
+    edge_line = (
+        f"node-a\t{_iso(START + MINUTE)}\tfastpath edge heartbeats total: "
+        f'metric=edge_heartbeats process=a1 last=1 at_ms={START + MINUTE} '
+        'totals={"arrived":4,"owner_refused":1,"same":3} held_back={}\n'
+    )
+    (proc, (parsed_line,)), = comparison_day.read([edge_line], "edge_heartbeat")[0].items()
+    assert proc == "a1" and parsed_line.instance == "node-a"
+    assert parsed_line.totals == {"arrived": 4, "owner_refused": 1, "same": 3}
+
+    # Every non-wrong end written by heartbeat.go and heartbeat_compare.go is
+    # counted apart (in ends, not in wrong, not in compared) with no apart lines.
+    apart_and_passed = {
+        "owner_refused": 12,
+        "owner_retry": 3,
+        "retry": 2,
+        "row_changed": 4,
+        "unanswered": 1,
+        "passed.not_marked": 9,
+        "passed.body": 2,
+        "passed.content_type": 1,
+        "passed.row_canceled": 1,
+        "passed.row_unread": 1,
+        "passed.row_unreadable": 1,
+        "passed.no_snapshot": 1,
+        "passed.boot_unread": 1,
+        "passed.boot_unchecked": 1,
+        "passed.usage_overflow": 1,
+        "passed.other": 1,
+    }
+    raw_lines = _served(
+        "a1", "edge_heartbeat", had=50, got=1002, held_back={},
+        **{k.replace(".", "_"): v for k, v in apart_and_passed.items()},
+    )
+    lines = [
+        line.replace('"passed_', '"passed.')
+        for line in raw_lines
+    ]
+    # Add a second process that started within the day (counted from nothing)
+    # and drained with last=1, plus owner refusals that must not count toward
+    # the required thousand comparisons.
+    lines.extend([
+        _line(START + 3 * MINUTE, "b2", of="edge_heartbeat", held_back={}, same=5, owner_refused=30),
+        _line(START + 4 * MINUTE, "b2", last=1, of="edge_heartbeat", held_back={}, same=6, owner_refused=40),
+    ])
+    found = _day(lines, "edge_heartbeat")
+    assert found["whole"] and found["counts"]
+    assert found["wrong"] == {}
+    assert found["apart"] == 0
+    assert found["compared"] == 1000 + 1
+    assert found["ends"]["same"] == 1002 + 6
+    assert found["ends"]["owner_refused"] == 12 + 40
+    for word, count in apart_and_passed.items():
+        if word != "owner_refused":
+            assert found["ends"][word] == count, word
+
+    # Wrong ends for edge_heartbeat: passed.no_rules, gap.body, failed.*, differs.
+    for word in ("passed.no_rules", "gap.body", "failed.panic", "failed.body", "failed.busy"):
+        key = word.replace(".", "_")
+        bad_lines = [
+            line.replace(f'"{key}"', f'"{word}"')
+            for line in _served("a1", "edge_heartbeat", got=1200, held_back={}, **{key: 1})
+        ]
+        res = _day(bad_lines, "edge_heartbeat")
+        assert res["whole"] and not res["counts"], word
+        assert res["wrong"] == {word: 1}, word
+
+    # Pre-day passed.no_rules and gap.body that do not grow during the day do not spoil it.
+    for word in ("passed.no_rules", "gap.body"):
+        key = word.replace(".", "_")
+        pre_lines = [
+            _line(START - MINUTE, "a1", of="edge_heartbeat", held_back={}, same=0, **{key: 1}),
+            _line(START + MINUTE, "a1", of="edge_heartbeat", held_back={}, same=1, **{key: 1}),
+            *_served("a1", "edge_heartbeat", got=1200, held_back={}, **{key: 1})[2:],
+        ]
+        pre_lines = [line.replace(f'"{key}"', f'"{word}"') for line in pre_lines]
+        assert _day(pre_lines, "edge_heartbeat")["counts"], word
+
+    # Per-process last=1 after-line fault and impossible totals fault apply identically.
+    post_last = [
+        *lines,
+        _line(START + 5 * MINUTE, "b2", last=0, of="edge_heartbeat", held_back={}, same=7, owner_refused=40),
+    ]
+    res_post = _day(post_last, "edge_heartbeat", served=_served_for(lines, "edge_heartbeat"))
+    assert not res_post["whole"] and not res_post["counts"]
+    assert any("after its last=1 line" in fault for fault in res_post["first_of_them"])
+
+    impossible = (
+        f"inst-bad {_iso(START + MINUTE)} fastpath edge heartbeats total: "
+        f'metric=edge_heartbeats process=cc last=1 at_ms={START + MINUTE} '
+        'totals={"arrived":1,"same":2} held_back={}\n'
+    )
+    res_imp = _day([*lines, impossible], "edge_heartbeat", served=_served_for(lines, "edge_heartbeat"))
+    assert not res_imp["whole"] and not res_imp["counts"]
+    assert any("more than 1 arrived" in fault for fault in res_imp["first_of_them"])
+
+    # CLI --of edge_heartbeat: clean day exits 0; adding a diff line exits 1.
+    log, served_file = tmp_path / "heartbeats.log", tmp_path / "served.txt"
+    log.write_text("".join(lines), encoding="utf-8")
+    _write_served(served_file, _served_for(lines, "edge_heartbeat"))
+    args = [
+        "--of", "edge_heartbeat", "--start", "2026-12-23T04:26:40Z",
+        "--served", str(served_file), str(log),
+    ]
+    assert comparison_day.main(args) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["of"] == "edge_heartbeat" and cli_out["counts"] and cli_out["ends"]["owner_refused"] == 52
+
+    log.write_text("".join([*lines, _diff("gwa-hb-1", "edge_heartbeat", instance="inst-a1")]), encoding="utf-8")
+    assert comparison_day.main(args) == 1
+    cli_diff = json.loads(capsys.readouterr().out)
+    assert not cli_diff["counts"] and cli_diff["wrong"] == {"differs": 1}
+
+
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
@@ -1040,12 +1176,26 @@ DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 20
 def _settle_weight_section() -> str:
     text = RUNBOOK.read_text(encoding="utf-8")
     start = text.index("## Raising the settle route weight\n")
-    end = text.index("\n## Turning the edge policy and the decide shadow on\n", start)
+    end = text.index("\n## ", start + 1)
+    return text[start:end]
+
+
+def _heartbeat_weight_section() -> str:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    start = text.index("## Raising the heartbeat route weight\n")
+    end = text.index("\n## ", start + 1)
     return text[start:end]
 
 
 def _counted_day_blocks() -> list[str]:
-    text = RUNBOOK.read_text(encoding="utf-8")
+    text = _settle_weight_section()
+    section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
+    day = section[section.index("The comparison's counted day is a day at `100`") :]
+    return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
+
+
+def _heartbeat_counted_day_blocks() -> list[str]:
+    text = _heartbeat_weight_section()
     section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
     day = section[section.index("The comparison's counted day is a day at `100`") :]
     return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
@@ -2283,3 +2433,336 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     ):
         assert rel_path in step6 and fn_name in step6
         assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")
+
+
+HEARTBEAT_NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs")
+  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
+  --project=quill-cloud-proxy --limit=1000000 \\
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
+"""
+HEARTBEAT_SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$"
+  AND httpRequest.serverIp:*
+  AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \\
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
+(set -o pipefail; awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+    !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { print node[$1], $2 }
+    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
+"""
+HEARTBEAT_WHOLE_LINES = """test "$(wc -l < heartbeats.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+"""
+HEARTBEAT_DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --start 2026-12-23T00:00:00Z \\
+  --served served.txt --earlier 2000 --earlier 2400 heartbeats.log
+"""
+
+
+def test_the_runbooks_counted_day_of_heartbeats_is_held_whole() -> None:
+    blocks = _heartbeat_counted_day_blocks()
+    assert blocks == [
+        HEARTBEAT_NODES_LINES,
+        HEARTBEAT_SERVED_LINES,
+        HEARTBEAT_WHOLE_LINES,
+        HEARTBEAT_DAY_LINES,
+    ]
+    for name in (
+        f"metric={comparison_day.METRIC['edge_heartbeat']}",
+        comparison_day.DIFF_LINE["edge_heartbeat"],
+    ):
+        assert f'jsonPayload.MESSAGE:"{name}"' in HEARTBEAT_NODES_LINES
+    assert "heartbeat_apart" not in HEARTBEAT_NODES_LINES
+    assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
+    start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
+    stamp = "%Y-%m-%dT%H:%M:%SZ"
+    ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
+    assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in HEARTBEAT_NODES_LINES
+    assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in HEARTBEAT_SERVED_LINES
+    assert f"--start {start.strftime(stamp)} " in HEARTBEAT_DAY_LINES
+    assert "--earlier " in HEARTBEAT_DAY_LINES
+    assert HEARTBEAT_NODES_LINES.count("--limit=1000000") == HEARTBEAT_SERVED_LINES.count("--limit=1000000") == 1
+    assert HEARTBEAT_WHOLE_LINES.count("-lt 1000000") == 2
+
+
+def test_the_runbooks_counted_day_of_heartbeats_is_one_the_tool_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    start = comparison_day.milliseconds("2026-12-23T00:00:00Z")
+    end = start + DAY
+
+    def node_lines(node: str, process: str) -> list[str]:
+        said = [(start - MINUTE, 1, 0, 0), (start + MINUTE, 2, 1, 0)]
+        said += [(at, 600, 15, 0) for at in range(start + 5 * MINUTE, end, 5 * MINUTE)]
+        said.append((end + MINUTE, 601, 15, 1))
+        return [
+            f"{node}\t{_iso(at)}\tfastpath edge heartbeats total: metric=edge_heartbeats process={process} last={last} "
+            f'at_ms={at} totals={{"arrived":{same + refused},"owner_refused":{refused},"same":{same}}} held_back={{}}\n'
+            for at, same, refused, last in said
+        ]
+
+    nodes = tmp_path / "nodes.txt"
+    nodes.write_text("node-addr-19\ttr-fastpath-19\nnode-addr-20\ttr-fastpath-20\n", encoding="utf-8")
+    answer = "".join(
+        f"node-addr-{node}\t{_iso(at)}\n" for node in (19, 20) for at in range(start + 2 * MINUTE, end - MINUTE, 7 * MINUTE)
+    )
+    words_awk = shlex.split(
+        HEARTBEAT_SERVED_LINES[
+            HEARTBEAT_SERVED_LINES.index("awk -F") : HEARTBEAT_SERVED_LINES.index("nodes.txt served_raw.txt")
+        ]
+    )
+    made = subprocess.run(  # noqa: S603
+        [*words_awk, str(nodes), "-"],  # noqa: S607
+        input=answer, capture_output=True, text=True, check=False,
+    )
+    assert made.returncode == 0 and made.stderr == ""
+    (tmp_path / "served.txt").write_text(made.stdout, encoding="utf-8")
+
+    words = shlex.split(HEARTBEAT_DAY_LINES.replace("\\\n", " "))
+    assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    monkeypatch.chdir(tmp_path)
+
+    both = node_lines("tr-fastpath-19", "a1") + node_lines("tr-fastpath-20", "b2")
+    (tmp_path / "heartbeats.log").write_text("".join(both), encoding="utf-8")
+    assert comparison_day.main(words[2:]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["of"] == "edge_heartbeat" and found["counts"] and found["whole"]
+    assert found["least"] == 1100 and found["ends"] == {"owner_refused": 30, "same": 1200}
+
+    # A node that served within the day and whose lines are missing fails the day.
+    (tmp_path / "heartbeats.log").write_text("".join(node_lines("tr-fastpath-19", "a1")), encoding="utf-8")
+    assert comparison_day.main(words[2:]) == 1
+    missing = json.loads(capsys.readouterr().out)
+    assert not missing["whole"] and not missing["counts"]
+
+    # A difference line within the day fails the day.
+    diff_line = (
+        f"tr-fastpath-19\t{_iso(start + 10 * MINUTE)}\tfastpath.heartbeat_differs "
+        "authorization_id=gwa-1 seq=2 what=accept_vs_refuse edge_status=200 edge_reason=accepted "
+        "python_status=409 python_reason=already_terminal trace=-\n"
+    )
+    (tmp_path / "heartbeats.log").write_text("".join([*both, diff_line]), encoding="utf-8")
+    assert comparison_day.main(words[2:]) == 1
+    differed = json.loads(capsys.readouterr().out)
+    assert not differed["counts"] and differed["wrong"] == {"differs": 1}
+
+
+def test_runbook_heartbeat_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import textwrap
+
+    bash = shutil.which("bash") or "/bin/bash"
+    section = _heartbeat_weight_section()
+    assert "FROM tr_lease_quarantine" not in section
+
+    # Order: 1 Go already on every node, 2 TR_FASTPATH_EDGE_HEARTBEATS needing
+    # step 12's TR_FASTPATH_MARKED_HEARTBEATS, 3 node stop, 4 watchdog/URL map/
+    # alerts/logging and zero-weight route, 5 steps of weight, 6 way back.
+    for heading in (
+        "### 1. Go on every node",
+        "### 2. The router's policy fields",
+        "### 3. Every node stops after its requests",
+        "### 4. The watchdog, the URL map script, alerts, and the zero-weight route",
+        "### 5. Steps of the weight",
+        "### 6. The way back",
+    ):
+        assert heading in section, heading
+
+    step2 = section[section.index("### 2.") : section.index("### 3.")]
+    assert "TR_FASTPATH_EDGE_HEARTBEATS=true" in step2
+    assert "TR_FASTPATH_MARKED_HEARTBEATS=true" in step2
+    assert "X-TR-Heartbeat-Refusal-By" in step2
+
+    step3 = section[section.index("### 3.") : section.index("### 4.")]
+    assert "Stopping" in step3 and "25 s" in step3 and "TimeoutStopSec" in step3 and "60 s" in step3
+
+    step4 = section[section.index("### 4.") : section.index("### 5.")]
+    step4_blocks = re.findall(r"```bash\n(.*?)```", step4, flags=re.S)
+    post_apply = step4_blocks[-1]
+    assert 'resource.labels.backend_service_name="tr-fastpath-edge-backend"' in post_apply
+    assert 'resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend"' in post_apply
+    assert "/internal/gateway/heartbeat([?].*)?$" in post_apply
+
+    step5 = section[section.index("### 5.") : section.index("### 6.")]
+    step6 = section[section.index("### 6.") :]
+    flat_step5 = " ".join(step5.split())
+    assert "0 -> 1 -> 5 -> 50 -> 100" in flat_step5
+    assert "At or above 6,000, the ramp stops" in flat_step5
+    assert "applied by hand" in flat_step5
+    assert "Hold weight `0` for an hour" in flat_step5
+    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
+    assert "fastpath edge heartbeats total:" in flat_step5
+    assert "fastpath.heartbeat_differs" in flat_step5
+    assert "owner_refused" in flat_step5
+    assert "not from the windows' individual medians" in flat_step5
+    assert "nonzero exit" in flat_step5 and "failed read" in flat_step5
+
+    step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    step6_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step6, flags=re.S)]
+    for block in [*step5_blocks, *step6_blocks]:
+        shell_part = block.split("<<'PY'", 1)[0]
+        assert not re.search(r"\$\(\s*(?:gcloud|curl)\b", shell_part), block
+        if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
+            assert "(set -o pipefail;" in shell_part, block
+
+    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b and "window-*.json" not in b)
+    split_block = next(b for b in step5_blocks if "window-*.json" in b)
+    ceiling_block = next(b for b in step5_blocks if "backend_request_count" in b)
+    rollback_block = next(b for b in step6_blocks if "instance_count" in b)
+    assert "httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$\"" in hourly_block
+
+    # Execute hourly block (clean and truncated fail-closed).
+    jq_dir = tmp_path / "hb_hourly"
+    jq_dir.mkdir()
+    jq_bin = jq_dir / "bin"
+    jq_bin.mkdir()
+    (jq_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'[{"httpRequest":{"status":200,"latency":"0.050s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
+        encoding="utf-8",
+    )
+    (jq_bin / "gcloud").chmod(0o755)
+    ok_hour = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block],
+        cwd=jq_dir, env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_hour.returncode == 0, ok_hour.stderr
+    assert json.loads(ok_hour.stdout)["quick_median_ms"] == 50
+    trunc_hour = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
+        cwd=jq_dir, env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+        capture_output=True, text=True, check=False,
+    )
+    assert trunc_hour.returncode != 0
+
+    # Execute split-window recombination block on /internal/gateway/heartbeat.
+    split_dir = tmp_path / "hb_split"
+    split_dir.mkdir()
+    split_bin = split_dir / "bin"
+    split_bin.mkdir()
+    (split_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "query = sys.argv[3]\n"
+        "assert 'httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$\"' in query, query\n"
+        "if '10:00:00Z' in query:\n"
+        "    print(json.dumps([\n"
+        "        {'httpRequest': {'status': 200, 'latency': '0.010s'}, 'jsonPayload': {'statusDetails': 'response_sent_by_backend'}},\n"
+        "        {'httpRequest': {'status': 200, 'latency': '0.020s'}, 'jsonPayload': {'statusDetails': 'response_sent_by_backend'}},\n"
+        "        {'httpRequest': {'status': 200, 'latency': '0.030s'}, 'jsonPayload': {'statusDetails': 'response_sent_by_backend'}},\n"
+        "    ]))\n"
+        "else:\n"
+        "    print(json.dumps([\n"
+        "        {'httpRequest': {'status': 200, 'latency': '0.500s'}, 'jsonPayload': {'statusDetails': 'response_sent_by_backend'}},\n"
+        "        {'httpRequest': {'status': 200, 'latency': '1.200s'}, 'jsonPayload': {'statusDetails': 'response_sent_by_backend'}},\n"
+        "    ]))\n",
+        encoding="utf-8",
+    )
+    (split_bin / "gcloud").chmod(0o755)
+    split_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", split_block],
+        cwd=split_dir,
+        env={
+            **os.environ,
+            "PATH": f"{split_bin}:{os.environ['PATH']}",
+            "BACKEND": "tr-fastpath-edge-backend",
+            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
+        },
+        capture_output=True, text=True, check=False,
+    )
+    assert split_ok.returncode == 0, split_ok.stdout + split_ok.stderr
+    split_out = json.loads(split_ok.stdout)
+    assert split_out["rows"] == 5 and split_out["quick_median_ms"] == 30 and split_out["slow"] == 1
+
+    # Execute paginated ceiling and rollback Monitoring blocks (token in private mktemp -d).
+    mon_dir = tmp_path / "hb_mon"
+    mon_dir.mkdir()
+    mon_bin = tmp_path / "hb_mon_bin"
+    mon_bin.mkdir()
+    (mon_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "auth" ]; then echo "stub-token"; exit 0; fi\n'
+        'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (mon_bin / "gcloud").chmod(0o755)
+    (mon_bin / "curl").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "is_p2 = 'pageToken=p2' in args\n"
+        "if 'instance_count' in args:\n"
+        "    if not is_p2:\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '1'}}]}]}))\n"
+        "else:\n"
+        "    if not is_p2:\n"
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '4500'}}]}], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
+        encoding="utf-8",
+    )
+    (mon_bin / "curl").chmod(0o755)
+    mon_env = {**os.environ, "PATH": f"{mon_bin}:{os.environ['PATH']}"}
+    ceil_res = subprocess.run([bash, "-c", ceiling_block], cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert ceil_res.returncode == 0 and ceil_res.stdout.strip() == "4500", ceil_res.stdout + ceil_res.stderr
+    rb_res = subprocess.run([bash, "-c", rollback_block], cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert rb_res.returncode == 0, rb_res.stdout + rb_res.stderr
+    assert json.loads(rb_res.stdout[rb_res.stdout.index("[") :]) == [
+        {"region": "us-central1", "revision": "trusted-router-02000-new", "latest_instances": 2},
+        {"region": "europe-west4", "revision": "trusted-router-01999-old", "latest_instances": 1},
+    ]
+
+    # Failing read exits nonzero and emits nothing that looks like a result.
+    fail_dir = tmp_path / "hb_fail_read"
+    fail_dir.mkdir()
+    fail_bin = fail_dir / "bin"
+    fail_bin.mkdir()
+    (fail_bin / "gcloud").write_text("#!/usr/bin/env bash\nprintf '[]\\n'\nexit 1\n", encoding="utf-8")
+    (fail_bin / "gcloud").chmod(0o755)
+    for name, block in (
+        ("nodes", HEARTBEAT_NODES_LINES),
+        ("served", HEARTBEAT_SERVED_LINES),
+        ("hourly", hourly_block),
+        ("split", split_block),
+        ("ceiling", ceiling_block),
+        ("rollback", rollback_block),
+    ):
+        res = subprocess.run(  # noqa: S603
+            [bash, "-c", block],
+            cwd=fail_dir, env={**os.environ, "PATH": f"{fail_bin}:{os.environ['PATH']}"},
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode != 0 and res.stdout.strip() == "", (name, res.returncode, res.stdout)
+
+
+def test_heartbeat_comparison_lines_in_alerts_counts_and_design_docs() -> None:
+    repo = RUNBOOK.parents[2]
+    alerts = (repo / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    counts = (repo / "docs" / "runbooks" / "fastpath-terminal-counts.md").read_text(encoding="utf-8")
+    design = (repo / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8")
+
+    for token in (
+        "fastpath edge heartbeats:",
+        "fastpath edge heartbeats total: metric=edge_heartbeats",
+        "fastpath.heartbeat_differs",
+        "owner_refused",
+        "comparison_day.py --of edge_heartbeat",
+    ):
+        assert token in alerts, token
+        assert token in counts, token
+    assert "gap.body" in counts and "passed.no_rules" in counts
+
+    # Design doc fixes: only unversioned heartbeat gets a weighted route timeout,
+    # and step 13 writes per-request lines for differences alone.
+    assert "Both heartbeat paths get a route" not in design
+    assert "The unversioned heartbeat path gets" in design
+    assert "/v1/internal/gateway/heartbeat` stays on the plain terminal rule" in design
+    assert "Step 13 writes a line of its own for\n  differences alone (`fastpath.heartbeat_differs`)" in design
