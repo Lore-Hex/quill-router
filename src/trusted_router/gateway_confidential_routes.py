@@ -1,6 +1,6 @@
 """Control-plane admission ceiling, not a grant of Confidential status.
 
-Mirror of quill-cloud-proxy #1308 enclave-go/internal/trustedrouter/
+Mirror of quill-cloud-proxy #1310 enclave-go/internal/trustedrouter/
 confidential_routes.go and confidential_ai_multi.go. Expand only after the reviewed gateway route is serving;
 discovery and provider-wide privacy flags cannot authorize a new identity.
 The enclave still checks the entire authorization and each actual dispatch.
@@ -101,8 +101,6 @@ TRUSTED_MAPLE_MODELS = frozenset({DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MOD
 def trusted_identity(endpoint: ModelEndpoint) -> bool:
     if endpoint.provider not in TRUSTED_PROVIDER_SLUGS:
         return False
-    if endpoint.provider == "confidential-ai":
-        return confidential_ai_managed_endpoint(endpoint)
     if endpoint.provider == "maple":
         return (
             endpoint.model_id in TRUSTED_MAPLE_MODELS

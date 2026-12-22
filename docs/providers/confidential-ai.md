@@ -53,12 +53,7 @@ The [v0.23.6 gateway integration](https://github.com/Lore-Hex/quill-cloud-proxy/
 restricts Confidential to managed text requests on
 `deepseek/deepseek-v4.1-flash-1017@confidential-ai/prepaid`. The upstream ID
 must be exactly `deepseek-ai/DeepSeek-V4.1-Flash-1017`. No images, BYOK,
-or other model revisions. The December 21 operator decision admits only this
-managed text identity to Trusted with quill-cloud-proxy #1308. It leaves
-provider-wide E2EE off. This is a TrustedRouter judgment, not a facility
-audit. The host remains outside the guest, the measured guest and approved
-workloads are trusted, and GPU checks are made at boot, not per request.
-To select only this endpoint, set:
+other model revisions or Trusted routing. To select only this endpoint, set:
 
 ```json
 {"provider":{"only":["confidential-ai"],"usage":"credits","min_privacy":"confidential","data_collection":"deny","allow_fallbacks":false}}

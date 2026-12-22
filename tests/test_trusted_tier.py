@@ -113,7 +113,7 @@ def test_unverified_endpoint_never_satisfies_alias(alias, pinned_model, monkeypa
 @pytest.mark.parametrize("provider", [
     {"only": ["openai"]}, {"only": ["phala"]},
     {"order": ["openai"], "allow_fallbacks": False},
-    {"only": ["phala"]}, {"ignore": sorted(TRUSTED_PROVIDER_SLUGS)},
+    {"only": ["confidential-ai"]}, {"ignore": sorted(TRUSTED_PROVIDER_SLUGS)},
 ])
 def test_conflicting_provider_filter_fails_closed(provider) -> None:
     with pytest.raises(HTTPException):
@@ -153,7 +153,7 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
     tr = payload["trustedrouter"]
     assert "nyte/trusted" in tr["aliases"]
     assert tr["route_kind"] == "trusted_pool"
-    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode", "maple", "confidential-ai"]
+    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode", "maple"]
     assert tr["required_privacy_tier"] == PRIVACY_TIER_TRUSTED
     snapshot_model = next(m for m in live_requested_models(Settings()) if m.id == TRUSTED_MODEL_ID)
     assert snapshot_model.overrides.privacy_requirements == (PRIVACY_TIER_TRUSTED,)
@@ -204,7 +204,7 @@ def test_public_labels_and_docs(client: TestClient) -> None:
         card["data-provider-id"] for card in soup.select("[data-provider-row]")
         if card.select('[data-privacy="trusted"]')
     }
-    assert trusted == {"tinfoil", "privatemode", "maple", "confidential-ai"}
+    assert trusted == {"tinfoil", "privatemode", "maple"}
     maple = soup.select_one('[data-provider-id="maple"] [data-privacy="trusted"]')
     assert "select routes" in maple.get_text()
     assert "Inkling 2 Small Uncensored routes qualify" in client.get("/providers/maple").text

@@ -1342,7 +1342,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
 def provider_has_trusted_route(provider: Provider) -> bool:
     if provider.slug not in TRUSTED_PROVIDER_SLUGS:
         return False
-    if provider.slug in {"maple", "confidential-ai"}:
+    if provider.slug == "maple":
         return any(
             endpoint.provider == provider.slug and endpoint.catalog_is_current()
             and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)

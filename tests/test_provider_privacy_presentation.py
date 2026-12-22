@@ -116,7 +116,7 @@ def test_confidential_ai_detail_scopes_verification_and_hq(
     assert f"only for the managed {managed_text.model_id} text route" in soup.get_text()
     assert "does not currently mark Confidential AI as end-to-end" not in response.text
     assert PROVIDERS["confidential-ai"].provider_e2ee is False
-    assert "one route" in soup.select_one('.catalog-privacy-summary [data-privacy="trusted"]').get_text()
+    assert not soup.select('.catalog-privacy-summary [data-privacy="trusted"]')
     assert "one route" in soup.select_one('.catalog-privacy-summary [data-privacy="confidential"]').get_text()
 
 
@@ -161,8 +161,8 @@ def test_provider_cards_show_independent_scoped_privacy_badges(client: TestClien
         if provider.slug == "confidential-ai":
             assert not confidential
             assert "one route" in badges.select_one('[data-privacy="confidential"]').get_text()
-            assert card["data-trusted"] == "true"
-            assert "one route" in badges.select_one('[data-privacy="trusted"]').get_text()
+            assert card["data-trusted"] == "false"
+            assert not badges.select('[data-privacy="trusted"]')
             confidential = True
         assert bool(badges.select('[data-privacy="confidential"]')) is confidential
         assert bool(badges.select('[data-privacy="zdr"]')) is zdr

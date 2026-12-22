@@ -27,7 +27,7 @@ The operator decision supersedes November 27 only for the managed Flash 1214
 stock and uncensored workers and Inkling 2 Small Uncensored in their existing
 qualified GCP regions. It does not qualify Ergo, 1017, BYOK, or any new worker.
 Each route must independently satisfy Confidential and the gateway identity
-checks in quill-cloud-proxy #1308. This is TrustedRouter's operator judgment,
+checks in quill-cloud-proxy #1310. This is TrustedRouter's operator judgment,
 not a facility audit or a new hardware guarantee.
 
 The public [Maple provider page](https://trustedrouter.com/providers/maple#maple-api)

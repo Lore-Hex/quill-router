@@ -1789,7 +1789,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Which providers serve DeepSeek through TrustedRouter?",
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
-             "endpoints from Tinfoil, Privatemode, Maple and Confidential AI, prefers DeepSeek V4.1 Flash, and fails "
+             "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
              "instead of falling back to a less private provider. The trustedrouter/zdr and "
              "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
@@ -7971,7 +7971,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
         "privacy_tier": (
-            f"{'Trusted' if trusted else 'Verified'} (managed {verified_route_model} {route_kind} only)"
+            f"Verified (managed {verified_route_model} {route_kind} only)"
             if verified_route_model
             else _provider_privacy_tier(provider)
         ),

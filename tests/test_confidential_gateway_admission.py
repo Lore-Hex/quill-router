@@ -43,8 +43,8 @@ def test_confidential_ai_pinned_managed_text_only(monkeypatch, region):
         "allow_fallbacks": False, "data_collection": "deny",
     }, region) == [managed.id]
     assert gateway_supports_floor(managed, {PRIVACY_TIER_CONFIDENTIAL})
-    assert gateway_supports_floor(managed, {PRIVACY_TIER_TRUSTED})
-    assert endpoint_meets_privacy_requirement(managed, PRIVACY_TIER_TRUSTED)
+    assert not gateway_supports_floor(managed, {PRIVACY_TIER_TRUSTED})
+    assert not endpoint_meets_privacy_requirement(managed, PRIVACY_TIER_TRUSTED)
     monkeypatch.setenv("TR_SERVING_REGION", region)
     for changed in (
         replace(managed, id="alternate"), replace(managed, usage_type="BYOK"),
