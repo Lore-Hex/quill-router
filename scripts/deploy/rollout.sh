@@ -926,8 +926,9 @@ ENV_VARS=(
   # generator run 0be5c34b0 (#3717) or later, which take both members: an older
   # node refuses them. Way back: TR_FASTPATH_MARKED_HEARTBEATS below goes off
   # first (a router refuses to start with it on and this off); then false here
-  # and in tests/test_fastpath_streams_cohort.py together, deployed in every
-  # region, before any node goes back below 0be5c34b0.
+  # and in the tests that hold it (tests/test_fastpath_streams_cohort.py,
+  # tests/test_fastpath_lists.py) together, deployed in every region, before
+  # any node goes back below 0be5c34b0.
   "TR_FASTPATH_HEARTBEAT_RULES=true"
   # A leased settle sends its full record and where it came from, which the
   # record comparer holds to the rows Python writes (step 7 of
@@ -950,11 +951,12 @@ ENV_VARS=(
   "TR_FASTPATH_SETTLE_FOLLOWUPS=true"
   "TR_FASTPATH_SETTLE_MARK_WORKSPACES=${TR_FASTPATH_SETTLE_MARK_WORKSPACES}"
   "TR_FASTPATH_SETTLE_MARK_PERCENT=${TR_FASTPATH_SETTLE_MARK_PERCENT}"
-  # Step 12 of the same design: leased streams of marked workspaces carry the
-  # second mark at admission so their heartbeats live in the lease instead of
-  # the row, Python sends X-TR-Heartbeat-Refusal-By on heartbeat refusals, and
-  # second-marked reservations expire past the longest stream. On before
-  # anything is second-marked, and marks nobody itself. It waits for every
+  # Step 12 of the same design: leased streams of the workspaces that the
+  # heartbeat mark lists name carry the second mark at admission, but for the
+  # hundredth held back at step 12, so their heartbeats live in the lease
+  # instead of the row; Python sends X-TR-Heartbeat-Refusal-By on heartbeat
+  # refusals, and second-marked reservations expire past the longest stream.
+  # On before anything is second-marked, and marks nobody itself. It waits for every
   # node and the load generator to run the release with step 12's readers
   # (fastpath_heartbeat_mark_workspaces and fastpath_heartbeat_mark_percent in
   # the edge policy, and SettleOf.Endpoint on /v1/settle; f2d71bb2e, #3802, or

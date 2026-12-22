@@ -222,8 +222,13 @@ def test_the_pinned_release_and_tree_read_step_12_policy_and_settle_endpoint() -
     publisher = (ROOT / "src" / "trusted_router" / "services" / "edge_policy_publisher.py").read_text(encoding="utf-8")
     assert '"fastpath_heartbeat_mark_workspaces"' in publisher
     assert '"fastpath_heartbeat_mark_percent"' in publisher
+    # The settle's own body names the endpoint, not only the heartbeat's.
     fd_client = (ROOT / "src" / "trusted_router" / "services" / "fastpath_frontdoor.py").read_text(encoding="utf-8")
-    assert 'body["Endpoint"] = endpoint' in fd_client
+    settle_start = fd_client.index("\n    def settle(\n")
+    settle_end = re.search(r"\n    (?:async )?def |\n(?:def|class) ", fd_client[settle_start + 1:])
+    assert settle_end is not None
+    settle_body = fd_client[settle_start:settle_start + 1 + settle_end.start()]
+    assert 'body["Endpoint"] = endpoint' in settle_body
 
     # Verify infra/fastpath.tf pins a release in fastpath_release_digests that is not pre-step-12.
     tf = FASTPATH_TF.read_text(encoding="utf-8")
