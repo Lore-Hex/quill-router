@@ -21,7 +21,8 @@
       "routable": true,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "missing_since": "2026-12-22"
     },
     {
       "display_name": "DeepSeek V4-Flash",
@@ -369,7 +370,8 @@
       "routable": true,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 2150000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-22"
     },
     {
       "display_name": "NVIDIA Nemotron 3.5 Lightning",
@@ -880,7 +882,7 @@
   ],
   "source": "https://api.inference.wandb.ai/v1/models",
   "pricing_source": "https://wandb.ai/site/pricing/inference/",
-  "generated_at": "2026-12-21T23:03:12Z",
+  "generated_at": "2026-12-22T03:05:45Z",
   "price_scale": "microdollars_per_million",
   "model_count": 38
 }
