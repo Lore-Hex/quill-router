@@ -2407,8 +2407,9 @@
   line-height: 1.3;
 }
 
-/* Desktop: the opening side box is a sidebar and keeps its small heading. */
-@media (min-width: 761px) {
+/* Where the opening block is two columns, its side box is a sidebar and
+   keeps its small heading. Below that it stacks and takes the section size. */
+@media (min-width: 1041px) {
   :root #main.guide-page > .marketing-split > .panel > .panel-head h2 {
     font-size: 18px;
     line-height: 1.2;
@@ -2472,10 +2473,11 @@
   color: var(--tr-color-privacy-verified-text);
 }
 
+/* ZDR is purple on every page, whatever the page's own lead colour. */
 :root main .seo-evidence-stacked .seo-chip-zdr {
   border-color: transparent;
-  background: var(--tr-color-accent-base);
-  color: var(--tr-color-accent-ink);
+  background: var(--nyte-deep-purple);
+  color: var(--nyte-cream);
 }
 
 :root main .seo-evidence-stacked .seo-open {
@@ -2746,8 +2748,10 @@
 /* Related providers: name, then one privacy chip with the model count
    opposite it, as in the table rows. */
 :root main .seo-evidence-stacked .seo-provider-row .provider-identity-copy strong {
+  overflow: visible;
   font-size: 17px;
   font-weight: 600;
+  white-space: normal;
 }
 
 :root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta {
