@@ -21,7 +21,11 @@ import trusted_router.catalog as catalog
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor, shape_counts
-from trusted_router.stage_d import parse_pricing_snapshot
+from trusted_router.stage_d import (
+    billing_pricing_snapshot,
+    parse_pricing_snapshot,
+    pricing_candidate_for_endpoint,
+)
 from trusted_router.storage_gcp_stage_d import (
     HeartbeatReason,
     _selected_provider,
@@ -504,6 +508,35 @@ def _eval_usage_metrics(
     return token_over, total_prompt, used_tokens, token_budget, running_charge, ceiling_micro
 
 
+def _flat_rate_parts(
+    auth: GatewayAuthorization,
+    cat_eps: list[dict[str, Any]],
+    selected_endpoint_id: str,
+    usage: dict[str, int],
+) -> list[int]:
+    """Each priced part of a delivered charge, tokens times its rate per million,
+    before its half-up rounding, as stage_d.endpoint_cost_microdollars_from_candidate
+    splits it. Only a flat-rate candidate is read: no tiers and no prompt-tier count."""
+    by_id = _catalog_map(cat_eps)
+    with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
+        provider = _selected_provider(auth, selected_endpoint_id)
+        ep = by_id.get(selected_endpoint_id)
+        model_id = ep.model_id if ep is not None else auth.model_id
+        uncached, _total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
+    assert auth.pricing_snapshot is not None, "a priced row"
+    # The charge prices from the billing snapshot when there is one (storage_gcp_stage_d).
+    document = billing_pricing_snapshot(auth) or parse_pricing_snapshot(auth.pricing_snapshot)
+    candidate = pricing_candidate_for_endpoint(document, selected_endpoint_id)
+    assert not candidate.get("tiers") and not usage.get("price_tier_input_tokens"), "flat rates only"
+    rates = candidate["rates"]
+    return [
+        uncached * int(rates["input_micro_per_million"]),
+        int(usage["output_tokens"]) * int(rates["output_micro_per_million"]),
+        int(usage["cache_read_input_tokens"]) * int(rates["cached_input_micro_per_million"]),
+        int(usage["cache_creation_input_tokens"]) * int(rates["cache_creation_micro_per_million"]),
+    ]
+
+
 def _assert_clamp_labels(data: dict[str, Any]) -> None:
     """Every case or stream step whose label says clamped must genuinely clamp
     its running total to the cap (running_micro > cap_micro and
@@ -635,7 +668,8 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             elif "prompt_overrun" in leaf:
                 assert ceiling_micro > auth.estimated_microdollars, (label, ceiling_micro, auth.estimated_microdollars)
 
-        # Token-budget refusal must fail token budget and stay within monetary ceiling.
+        # A token-budget refusal must exceed the token budget; its charge may also
+        # be over the monetary ceiling.
         if (
             "exceeds_token_budget" in leaf
             or "over_budget" in leaf
@@ -704,15 +738,8 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
                 f"{label}: one output token less still charges {less[4]} over {less[5]}"
             )
         if "exact_half" in leaf:
-            assert auth is not None and not auth.receipt_fee_basis_points and not auth.app_markup_basis_points, label
-            zero = dict.fromkeys(usage, 0)
-            fee = _eval_usage_metrics(auth, cat_eps, sel_ep, zero)[4]
-            assert fee is not None, label
-            remainders = []
-            for key in ("input_tokens", "output_tokens"):
-                per_million = _eval_usage_metrics(auth, cat_eps, sel_ep, {**zero, key: 1_000_000})[4]
-                assert per_million is not None, label
-                remainders.append(usage[key] * (per_million - fee) % 1_000_000)
+            assert auth is not None, label
+            remainders = [part % 1_000_000 for part in _flat_rate_parts(auth, cat_eps, sel_ep, usage)]
             assert 500_000 in remainders, (f"{label}: no part of the charge is an exact half", remainders)
         if "at_boundary_100" in leaf:
             assert total_prompt == 100, (label, total_prompt)
@@ -1055,14 +1082,22 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
 
     # A case named one output token past the ceiling must be exactly that.
     def _one_more_output(req: dict[str, Any], _vc: dict[str, Any]) -> None:
-        req["usage"]["output_tokens"] += 1
+        u = req["usage"]
+        key = "actual_output_tokens" if u.get("actual_output_tokens") is not None else "output_tokens"
+        u[key] += 1
 
     with pytest.raises(AssertionError):
         _assert_label_invariants(_with_verdict_case("refuse_prompt_overrun_exceeds_ceiling_by_one_output", _one_more_output))
 
-    # A case named an exact half must have a part of its charge on the half.
+    # A case named an exact half must have a part of its charge on the half:
+    # one or two tokens more of every priced count takes each part off it, at
+    # this case's rate of one micro-dollar per million.
     def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
-        req["usage"]["input_tokens"] += 1
+        u = req["usage"]
+        for key in ("input_tokens", "actual_input_tokens", "output_tokens", "actual_output_tokens",
+                    "cache_read_input_tokens", "cache_creation_input_tokens"):
+            if u.get(key):
+                u[key] += 2 if (u[key] + 1) % 1_000_000 == 500_000 else 1
 
     with pytest.raises(AssertionError):
         _assert_label_invariants(_with_verdict_case("accept_rounding_half_up_exact_half", _one_more_input))
@@ -1078,8 +1113,18 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     # Python reads the token budget first.
     def _low_estimate(_req: dict[str, Any], vc: dict[str, Any]) -> None:
         vc["row"]["estimated_microdollars"] = 200
+        payload = json.loads(vc["row"]["payload"])
+        payload["estimated_microdollars"] = 200
+        vc["row"]["payload"] = json.dumps(payload, separators=(",", ":"))
 
-    _assert_label_invariants(_with_verdict_case("refuse_token_budget_prompt_overrun_output_over_by_one", _low_estimate))
+    both_breached = _with_verdict_case("refuse_token_budget_prompt_overrun_output_over_by_one", _low_estimate)
+    case = next(v for v in both_breached["verdict_cases"] if v["name"] == "refuse_token_budget_prompt_overrun_output_over_by_one")
+    req = json.loads(case["request_body"])
+    metrics = _eval_usage_metrics(
+        _auth_from_row_vector(case["row"]), case["catalog_endpoints"], req["selected_endpoint_id"], _usage_dict(req),
+    )
+    assert metrics[4] is not None and metrics[5] is not None and metrics[4] > metrics[5], metrics
+    _assert_label_invariants(both_breached)
 
 
 def test_vector_generator_ignores_real_monotonic_clock(vectors: Any, monkeypatch: pytest.MonkeyPatch) -> None:

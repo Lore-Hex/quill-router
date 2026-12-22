@@ -889,10 +889,17 @@ func implicitAssignPass() PassCause {
 
 type P = PassCause
 type V = Verdict
+type VP = *Verdict
+
+const viaAlias P = "const_" + "aliased_pass"
 
 func aliased() (P, V) {
 	var p P = "aliased_" + "pass"
 	return p, V{Reason: "aliased_" + "reason"}
+}
+
+func setThroughPointerAlias(v VP) {
+	v.Reason = "pointer_" + "reason"
 }
 `
 	fset := token.NewFileSet()
@@ -909,6 +916,7 @@ func aliased() (P, V) {
 		"unkeyed_reason",
 		"elided_reason",
 		"aliased_reason",
+		"pointer_reason",
 	} {
 		if _, ok := reasons[want]; !ok {
 			t.Errorf("missed reason %q; discovered=%v", want, reasons)
@@ -921,10 +929,16 @@ func aliased() (P, V) {
 		"new_pass",
 		"assigned_pass",
 		"aliased_pass",
+		"const_aliased_pass",
 	} {
 		if _, ok := passes[want]; !ok {
 			t.Errorf("missed pass cause %q; discovered=%v", want, passes)
 		}
+	}
+	// A package constant of an alias type is found by its type, under its own
+	// name, not only as an expression.
+	if got := passes["const_aliased_pass"]; got != "viaAlias" {
+		t.Errorf("const_aliased_pass found as %q, want the constant viaAlias", got)
 	}
 }
 
