@@ -300,7 +300,8 @@ def test_the_longest_order_id_closes_its_key_hold(env: LedgerEnv) -> None:
     assert _key(store, key) == (0, 0)
     assert _settled(store, book, order_id) == 0
     assert _available(store, ws) == 1_000_000
-    # A retried release is the same credit, not a second one.
+    # An applied release is not drained again (a release retried before it
+    # was marked is test_failed_key_close_leaves_the_release_pending_then_completes).
     assert worker.drain() == DrainReport()
     assert _available(store, ws) == 1_000_000
 

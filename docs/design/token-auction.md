@@ -748,7 +748,12 @@ closing the key side. The exchange database refuses a `release:<order_id>`
 for an order held as `key-hold:` (trigger
 `auction_ledger_outbox_release_names_its_hold`), so a book that predates key
 holds fails to cancel or expire a keyed order rather than write a release a
-predating worker would apply without the key side. The setting goes on only
+predating worker would apply without the key side. Releases do not run the
+schema job, so until it has installed that trigger a book with the setting
+on still holds every order against the workspace only and logs
+`auction_book.key_holds_waiting_for_schema`, and the control plane refuses
+keys with limits as if the setting were off (`AuctionBook.key_holds_ready`).
+The setting goes on only
 once every process that runs the book or applies ledger instructions (each
 control plane instance as well as the worker) knows the names. Before rolling
 back below that version, turn the setting off and wait until no keyed order
@@ -782,10 +787,16 @@ is open and every keyed release is applied.
   no shard gains headroom the key as a whole does not have. A shard over its
   share because of an open request's hold or BYOK usage keeps that excess,
   which no refund can take; when the refund leaves such a shard beside one
-  with room, the same transaction splits the key's lifetime limit again over
-  what each shard consumes now (`pool_budget.repartition`, with
-  `partition_key_limit` as a limit edit does; only rows that already have a
-  share, so no key gains a first limit). Spanner keeps a deleted key's rows
+  with room, the same transaction moves room between the shares
+  (`pool_budget.repartition`; only rows that already have a share, so no
+  key gains a first limit). Room only moves from a shard that has it, never
+  below what that shard consumes: when the key has room it is split evenly
+  over what each shard consumes (`partition_key_limit`, as a limit edit
+  does); when the key is over its limit, the shards with room give all of
+  it to those over their share and every shard ends with none. The excess
+  stays on the shard of the open request that holds it, so when that
+  request ends below its hold, its refund opens only room the key has, as
+  it would had no Pool order been involved. Spanner keeps a deleted key's rows
   for settlements in flight, so there the refund still reaches them: with
   the key gone, every shard a key may have is read, since a reshard may
   have changed the count after the order was booked. Off each window
@@ -811,9 +822,10 @@ is open and every keyed release is applied.
   again, the buyer gets the key-limit answer instead of a short balance: 403
   `key_limit_exceeded` for the lifetime limit (the gateway does not pass a
   402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
-  window. The order stays rejected either way and nothing moved, so a replay
-  gets the same kind of answer; racing calls cannot turn an accepted order
-  into a refusal. The explanation is best effort: if the key's usage cannot
+  window. The order stays rejected either way and nothing moved: the
+  rejection lasts, while its explanation is worked out again on each call,
+  so a replay after a window has reset may get the rejected order instead
+  of the 429. Racing calls cannot turn an accepted order into a refusal. The explanation is best effort: if the key's usage cannot
   be read, the rejected order is the answer. Postgres does not read typed counters yet, so there a
   refused order comes back rejected without the key-limit answer.
 
@@ -1398,7 +1410,7 @@ refusal:
 | the key is disabled or expired | 404 `invalid_api_key` |
 | the key lacks the `inference` scope | 403 `insufficient_scope` |
 | the key belongs to another plane, or to a registered app | 403 `forbidden` |
-| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off | 403 `pool_key_capped` |
+| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off (or the exchange database lacks the trigger key holds need) | 403 `pool_key_capped` |
 | the workspace is missing, or its home is another plane | 403 `forbidden` |
 | the workspace's billing is paused | 403 `forbidden` after abuse, otherwise 503 `service_unavailable` with `Retry-After` |
 
