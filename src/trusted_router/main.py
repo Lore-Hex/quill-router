@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, Request
@@ -127,6 +127,9 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.types import ErrorType
+
+if TYPE_CHECKING:
+    from trusted_router.services.batch_mount import BatchBindings
 
 # Storage-level 503s leave no other trace: the request log shows a bare 503.
 _storage_error_logger = logging.getLogger(__name__)
@@ -970,6 +973,37 @@ def create_app(
             include_in_schema=False,
         )
     install_operation_servers(app, api)
+    return app
+
+
+def create_internal_batch_app(
+    settings: Settings,
+    *,
+    batch_bindings: BatchBindings,
+    configure_store_arg: bool = True,
+    init_observability: bool = True,
+) -> FastAPI:
+    """Create an internal FastAPI application with signed batch routes mounted."""
+    if type(settings) is not Settings:
+        raise ValueError("invalid batch settings")
+
+    from trusted_router.services.batch_mount import mount_batch_routes, validate_batch_startup
+
+    validate_batch_startup(
+        surface=settings.service_surface,
+        service=settings.internal_gateway_token,
+        bindings=batch_bindings,
+    )
+    app = create_app(
+        settings,
+        configure_store_arg=configure_store_arg,
+        init_observability=init_observability,
+    )
+    mount_batch_routes(
+        app.router,
+        surface=settings.service_surface,
+        bindings=batch_bindings,
+    )
     return app
 
 
