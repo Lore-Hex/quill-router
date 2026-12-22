@@ -203,3 +203,40 @@ def test_agent_indexes_link_to_canonical_uncensored_deepseek_guide(client) -> No
         assert response.status_code == 200
         assert 'https://trustedrouter.com/abliterated-deepseek' in response.text
         assert 'uncensored DeepSeek' in response.text
+
+
+def test_guide_pages_stack_catalog_rows_with_one_privacy_chip(client: TestClient) -> None:
+    """Guide pages: each model row carries one privacy marker, a short price
+    and a toggle for its detail row; related providers use the same marker;
+    questions use the comparison pages' list."""
+    response = client.get("/uncensored-ai-models")
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    evidence = page.select_one('section[aria-labelledby="seo-evidence-heading"]')
+    assert evidence is not None
+    assert "seo-evidence-stacked" in evidence["class"]
+
+    rows = evidence.select("tr.seo-row")
+    assert rows
+    for row in rows:
+        meta = row.select_one(".seo-row-meta")
+        assert meta is not None
+        assert len(meta.select(".seo-chip, .seo-open")) == 1
+        price = meta.select_one(".seo-row-price")
+        if price is not None:
+            assert [unit.get_text() for unit in price.select(".seo-price-unit")][:1] == ["in"]
+        toggle = row.select_one("button.seo-toggle")
+        assert toggle is not None
+        detail = evidence.select_one(f"#{toggle['aria-controls']}")
+        assert detail is not None and "seo-row-detail" in detail["class"]
+        assert detail.select_one(".compare-id code") is not None
+
+    providers = evidence.select(".seo-provider-row")
+    assert providers
+    for provider in providers:
+        assert len(provider.select(".seo-provider-meta .seo-chip, .seo-provider-meta .seo-open")) == 1
+        assert provider.select_one(".provider-identity-copy small") is None
+
+    assert page.select_one(".faq-panel") is None
+    assert page.select_one("section.compare-section") is not None
+    assert "/static/seo-evidence.js" in response.text

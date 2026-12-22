@@ -1,6 +1,19 @@
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_epoch.html" import epoch_note %}
-<section class="seo-evidence" aria-labelledby="seo-evidence-heading">
+{% import "public/_compare_kit.html" as kit %}
+{# Guide pages and /openrouter-alternative: one privacy chip per row (the
+   strongest level), and under 900px each row stacks to name, chip and price
+   and opens on tap. #}
+{% set stacked_rows = guide_page|default(false) or compact_catalog_evidence|default(false) %}
+{% macro privacy_chip(model) -%}
+{% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+{%- endmacro %}
+{# Related providers: the same chip as the table rows. "Verified" is privacy
+   level 2, shown as Confidential; "Policy varies" stays plain text. #}
+{% macro provider_chip(privacy) -%}
+{% if privacy == "Verified" %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif privacy.startswith("ZDR") %}<span class="seo-chip seo-chip-zdr">{{ privacy }}</span>{% elif privacy == "Policy varies" %}<span class="seo-open">{{ privacy }}</span>{% else %}<span class="seo-chip">{{ privacy }}</span>{% endif %}
+{%- endmacro %}
+<section class="seo-evidence{% if stacked_rows %} seo-evidence-stacked{% endif %}" aria-labelledby="seo-evidence-heading">
   <div class="seo-evidence-head">
     <div>
       {% if not compact_catalog_evidence %}<span class="eyebrow">Live catalog evidence</span>{% endif %}
@@ -18,7 +31,7 @@
   </div>
 
   <div class="seo-evidence-table-wrap">
-    <table class="seo-evidence-table">
+    <table class="seo-evidence-table{% if stacked_rows %} seo-rows{% endif %}"{% if stacked_rows %} data-seo-rows{% endif %}>
       <thead>
         <tr>
           <th>Model</th>
@@ -28,12 +41,13 @@
           <th>Output</th>
           <th>Privacy</th>
           {% if not compact_catalog_evidence %}<th>Measured route</th>{% endif %}
+          {% if stacked_rows %}<th class="seo-col-toggle"><span class="seo-sr">Details</span></th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% for model in catalog_evidence.models %}
-        <tr>
-          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}</td>
+        <tr{% if stacked_rows %} class="seo-row"{% endif %}>
+          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}{% if stacked_rows %}<span class="seo-row-meta" aria-hidden="true">{{ privacy_chip(model) }}{% if model.prompt_price_row %}<span class="seo-row-price"><span class="seo-price">{{ model.prompt_price_row }} <span class="seo-price-unit">in</span></span>{% if model.completion_price_row %} <span class="seo-price">{{ model.completion_price_row|replace('from ', '') }} <span class="seo-price-unit">out</span></span>{% endif %}</span>{% endif %}</span>{% endif %}</td>
           <td>
             <div class="provider-logo-list" aria-label="{{ model.provider_count }} providers">
               {% for provider in model.providers[:4] %}
@@ -48,7 +62,7 @@
           <td>{{ model.prompt_price }}</td>
           <td>{{ model.completion_price }}</td>
           <td>
-            {% if model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
+            {% if stacked_rows %}{{ privacy_chip(model) }}{% elif model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
             {% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}
           </td>
           {% if not compact_catalog_evidence %}<td>
@@ -59,7 +73,20 @@
             <span class="muted-copy">No measurements yet</span>
             {% endif %}
           </td>{% endif %}
+          {% if stacked_rows %}<td class="seo-toggle-cell"><button type="button" class="seo-toggle" aria-expanded="false" aria-controls="seo-row-{{ loop.index }}-details"><span class="seo-sr">{{ model.name }} details</span><span class="seo-chev" aria-hidden="true"></span></button></td>{% endif %}
         </tr>
+        {% if stacked_rows %}
+        <tr class="seo-row-detail" id="seo-row-{{ loop.index }}-details">
+          <td colspan="{{ 7 if compact_catalog_evidence else 8 }}">
+            <div class="seo-row-details">
+              <div><p class="seo-detail-label">Model ID</p><p><span class="compare-id"><code id="seo-row-{{ loop.index }}-id">{{ model.id }}</code>{{ kit.copy_icon_button("seo-row-" ~ loop.index ~ "-id", "Copy model id " ~ model.id) }}{{ kit.copy_status("seo-row-" ~ loop.index ~ "-id") }}</span></p>{{ epoch_note(model.id) }}{% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}</div>
+              <div><p class="seo-detail-label">Providers</p>{% for provider in model.providers %}<p class="seo-detail-provider"><a href="{{ provider.detail_href }}"><img class="provider-logo" src="{{ provider.logo_url }}" alt="{{ provider.name }} logo" aria-hidden="true" width="28" height="28" loading="lazy" decoding="async">{{ provider.name }}</a></p>{% endfor %}<p>{{ model.route_count }} routes</p></div>
+              <div><p class="seo-detail-label">Price per 1M tokens</p><p>Input {{ model.prompt_price|replace('/1M', '') }}</p><p>Output {{ model.completion_price|replace('/1M', '') }}</p><p>Context {{ model.context_length }}</p></div>
+              {% if not compact_catalog_evidence %}<div><p class="seo-detail-label">Measured route</p>{% if model.sample_count %}<p>{% if model.p50_ttft_ms is not none %}{{ model.p50_ttft_ms }} ms TTFT{% else %}measured{% endif %}</p><p>{{ model.measurement_provider }}{% if model.p50_tokens_per_second is not none %} · {{ '%.0f'|format(model.p50_tokens_per_second) }} tok/s{% endif %}{% if model.availability is not none %} · {{ '%.2f'|format(model.availability * 100) }}% available{% endif %} · n={{ model.sample_count }}</p>{% else %}<p>No measurements yet</p>{% endif %}</div>{% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endif %}
         {% else %}
         <tr><td colspan="{{ 6 if compact_catalog_evidence else 7 }}">No matching models are currently listed. <a href="/models">Browse the current catalog</a> for alternatives.</td></tr>
         {% endfor %}
@@ -71,8 +98,10 @@
   <div class="seo-provider-strip" aria-label="Related providers">
     {% for provider in catalog_evidence.providers %}
     <div class="seo-provider-row">
-      {{ provider_identity(provider.slug, provider.name, provider.detail_href, subtitle=provider.privacy) }}
-      <span>{{ provider.model_count }} models</span>
+      {% if stacked_rows %}{{ provider_identity(provider.slug, provider.name, provider.detail_href) }}
+      <span class="seo-provider-meta">{{ provider_chip(provider.privacy) }}<span>{{ provider.model_count }} models</span></span>
+      {% else %}{{ provider_identity(provider.slug, provider.name, provider.detail_href, subtitle=provider.privacy) }}
+      <span>{{ provider.model_count }} models</span>{% endif %}
       {% if not compact_catalog_evidence %}{% if provider.sample_count %}<span>{% if provider.p50_ttft_ms is not none %}{{ provider.p50_ttft_ms }} ms p50{% else %}measured{% endif %} · n={{ provider.sample_count }}</span>{% else %}<span>No measurements yet</span>{% endif %}{% endif %}
     </div>
     {% endfor %}
