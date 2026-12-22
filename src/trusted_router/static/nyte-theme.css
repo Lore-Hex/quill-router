@@ -2726,6 +2726,40 @@
   }
 }
 
+/* Catalog facts: a cell is never narrower than its figure. Cells that do not
+   fit move to the next row and the row's cells share its width, so a figure
+   cannot meet the box edge at any screen width. */
+:root #main.guide-page .seo-evidence-stats {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
+  background: var(--line);
+}
+
+:root #main.guide-page .seo-evidence-stats > div {
+  flex: 1 1 192px;
+  min-width: min-content;
+  border: 0;
+}
+
+/* One cell per row: figure on the left, its label on the right. On the
+   narrowest screens the label wraps inside its own half. */
+@container (max-width: 384px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  :root #main.guide-page .seo-evidence-stats > div > span {
+    min-width: 0;
+    margin-top: 0;
+    text-align: right;
+  }
+}
+
 /* Model comparison pages: a short hero with no Band, so the table starts
    sooner. The hero has no button; the closing band carries Start building. */
 :root[data-brand="nyte"] main > .compare-hero {
