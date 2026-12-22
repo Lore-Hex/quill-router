@@ -65,7 +65,7 @@ def test_only_current_verified_admin_owner_can_list() -> None:
     assert spec.confirmation("book1") != replace(spec, workspace=other_ws.id).confirmation("book1")
 
 
-@pytest.mark.parametrize("fault", ["traffic", "image", "seller", "account", "db", ""])
+@pytest.mark.parametrize("fault", ["traffic", "image", "seller", "account", "db", "job", "matcher", ""])
 def test_launcher_requires_unanimous_live_policy(
     monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -87,6 +87,11 @@ def test_launcher_requires_unanimous_live_policy(
         assert verb == "describe"
         fail = fault if region == launcher.REGIONS[-1] else ""
         local = values.copy()
+        local["TR_SERVING_REGION"] = region or launcher.REGIONS[0]
+        if kind == "jobs" and fault == "job":
+            local.pop("TR_SERVING_REGION")
+        if name == "trusted-router-pool-rounds" and fault == "matcher":
+            local["TR_SERVING_REGION"] = "unknown"
         if fail == "seller":
             local.pop("TR_AUCTION_SELLING_PROVIDERS")
         if fail == "db":
@@ -128,5 +133,6 @@ def test_launcher_requires_unanimous_live_policy(
             launcher.verified_environment(image)
     else:
         env = launcher.verified_environment(image)
+        assert env["TR_SERVING_REGION"] == launcher.REGIONS[0]
         assert env["TR_AUCTION_SELLING_PROVIDERS"] == "chutes"
         assert "TR_UNRELATED" not in env

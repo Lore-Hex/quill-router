@@ -149,8 +149,7 @@
       },
       "input_token_price_per_m": 76000,
       "output_token_price_per_m": 228000,
-      "cached_input_token_price_per_m": 38000,
-      "missing_since": "2026-12-21"
+      "cached_input_token_price_per_m": 38000
     },
     {
       "display_name": "Qwen3 30B A3B",
@@ -199,8 +198,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "missing_since": "2026-12-21"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen3 32B",
@@ -249,7 +247,8 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500
+      "cached_input_token_price_per_m": 47500,
+      "missing_since": "2026-12-21"
     },
     {
       "display_name": "Qwen3 8B",
@@ -506,7 +505,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-21T19:47:07Z",
+  "generated_at": "2026-12-21T23:03:12Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

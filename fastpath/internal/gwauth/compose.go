@@ -63,6 +63,9 @@ type ComposeInput struct {
 	// MarksSettles is whether the workspace's settles are to be marked
 	// (EdgePolicy.MarksSettles).
 	MarksSettles bool
+	// MarksHeartbeats is whether the workspace's leased streams are also to
+	// carry the second mark (EdgePolicy.MarksHeartbeats).
+	MarksHeartbeats bool
 
 	// Async is the async-v1 additions' input (async.go), nil for a request
 	// whose 200 adds nothing: Stage then writes the 200 it wrote before G15.
@@ -122,6 +125,9 @@ const (
 	usageCredits = "Credits"
 	// reservationTTL is GATEWAY_RESERVATION_TTL_SECONDS (user_model_rules.py).
 	reservationTTL = 7200 * time.Second
+	// heartbeatMarkExpiryMargin is added to endOfLife for a second-marked
+	// stream's reservation expiry (fastpath_marks.HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS).
+	heartbeatMarkExpiryMargin = 5 * time.Minute
 )
 
 // ErrCompose is the error every Stage and Finish refusal wraps.

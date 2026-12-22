@@ -982,7 +982,7 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		})
 		return commitOutcome{err: err}
 	}
-	committed, refused, malformed := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
+	committed, refused, malformed, drainSeq := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
 	statMu.Lock()
 	gotStat, gotCalls := stat, statsCalls
 	statMu.Unlock()
@@ -999,6 +999,7 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		committedLeases: int64(committed),
 		refusals:        int64(refused),
 		malformed:       int64(malformed),
+		drainSettleSeq:  drainSeq,
 	}
 	if malformed == 0 {
 		rec.successes = 1
@@ -1040,12 +1041,12 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 }
 
 func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest, results []store.CommitResult,
-	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int) {
+	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int, drainSeq drainSeqCounts) {
 	if len(results) != len(reqs) || commitTs.IsZero() {
 		for _, h := range batch {
 			rt.dropLease(h)
 		}
-		return 0, 0, len(reqs)
+		return 0, 0, len(reqs), drainSeqCounts{}
 	}
 	for i, h := range batch {
 		res := results[i]
@@ -1069,15 +1070,17 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 			slices.ContainsFunc(req.Winners, func(w store.Winner) bool { return w.FromDrain })
 		stateOK := res.State == "draining" || (!mustBeDraining && res.State == "open")
 		versionOK := req.ReadVersion < math.MaxInt64 && res.NewVersion == req.ReadVersion+1
+		staged := h.lease.drainSettleSeq
 		if !stateOK || !versionOK || h.lease.Committed(res) != nil {
 			rt.dropLease(h)
 			malformed++
 			continue
 		}
+		drainSeq.add(staged)
 		rt.commitSucceeded(h, res, ackCount(h))
 		committed++
 	}
-	return committed, refused, malformed
+	return committed, refused, malformed, drainSeq
 }
 
 func (rt *Runtime) claimRecovery(ctx context.Context, h *held) bool {

@@ -56,6 +56,10 @@ const (
 	// Invalid: a request no retry makes good: an envelope whose seal does
 	// not hold, or what the owner cannot take.
 	Invalid Status = "invalid"
+	// EndpointMismatch: an owner's refusal of a settle that names an endpoint
+	// the catalog no longer lists when the open hold's heartbeats named
+	// another. Decides nothing and keeps nothing.
+	EndpointMismatch Status = "endpoint_mismatch"
 )
 
 // OwnerAuthorize is an authorize as a front door forwards it to its shard's
@@ -136,6 +140,15 @@ type OwnerTerminal struct {
 	Origin       string    `json:",omitempty"`
 	PublishBegan time.Time `json:",omitzero"`
 	PublishAcked time.Time `json:",omitzero"`
+	// Endpoint is a settle's endpoint when a second-marked open row names one
+	// the catalog no longer lists, so the owner checks it against the endpoint
+	// its open hold's heartbeats named and answers EndpointMismatch if they
+	// differ. Omitted when empty, and not allowed on a refund. An owner from
+	// before this field refuses the whole message because its decoder is
+	// strict, which is safe: such a settle is answered as an owner that cannot
+	// be reached. The field is sent only for second-marked rows, which exist
+	// only once every node runs a release that reads it.
+	Endpoint string `json:",omitempty"`
 }
 
 // OwnerDecided asks an owner what it decided for an authorization, which

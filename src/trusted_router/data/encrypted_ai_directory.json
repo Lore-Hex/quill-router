@@ -1,5 +1,19 @@
 {
   "categories": [
+    {"slug": "coding", "label": "Coding agents"},
+    {"slug": "workspace", "label": "AI workspaces"},
+    {"slug": "chat", "label": "Chat clients"},
+    {"slug": "roleplay", "label": "Character chat and roleplay"},
+    {"slug": "media", "label": "Image and video generation"},
+    {"slug": "video", "label": "Story to video"},
+    {"slug": "api-testing", "label": "API testing"},
+    {"slug": "local-client", "label": "Local integration"},
+    {"slug": "writing", "label": "Writing"},
+    {"slug": "research", "label": "Search and research"},
+    {"slug": "automation", "label": "Automation"},
+    {"slug": "developer-tools", "label": "Developer tools"},
+    {"slug": "evaluation", "label": "Model evaluation"},
+    {"slug": "social", "label": "Social media"},
     {"slug": "assistant", "label": "Personal assistant"},
     {"slug": "family", "label": "Family"},
     {"slug": "bills-and-subscriptions", "label": "Bills and subscriptions"},
@@ -7,7 +21,29 @@
     {"slug": "concierge-calls", "label": "Concierge calls"},
     {"slug": "scheduling", "label": "Scheduling"},
     {"slug": "shopping", "label": "Shopping"},
-    {"slug": "other", "label": "Other"}
+    {"slug": "other", "label": "Category not confirmed"}
+  ],
+  "reviewed_categories": {
+    "video": ["story2video"],
+    "api-testing": ["config api rp (test)"],
+    "social": ["reddit co-pilot"]
+  },
+  "reviewed_apps": [
+    {"slug": "z-code", "name": "Z Code", "category": "coding",
+     "url": "https://github.com/zai-org/zcode", "domains": ["zcode.z.ai"], "titles": ["Z Code@electron"],
+     "description": "Z.ai's coding agent works from a desktop app, a browser or the terminal. Developers can work on a repository and switch between those interfaces."},
+    {"slug": "kilo-code", "name": "Kilo Code", "category": "coding",
+     "url": "https://kilo.ai/", "domains": ["kilocode.ai", "kilo.ai"],
+     "description": "Kilo Code is an open-source coding agent for VS Code, JetBrains, the terminal and the desktop. It can also run coding tasks in the cloud."},
+    {"slug": "cherry-studio", "name": "Cherry Studio", "category": "workspace",
+     "url": "https://github.com/CherryHQ/cherry-studio", "domains": ["cherry-ai.com"],
+     "description": "Cherry Studio brings chats, tools and agents into a desktop workspace. Users can switch between models from different providers in one interface."},
+    {"slug": "chub-ai", "name": "Chub AI", "category": "roleplay",
+     "url": "https://docs.chub.ai/docs/the-basics/just-chatting", "domains": ["chub.ai"],
+     "description": "Chub AI lets people create characters and chat with them. A conversation can branch into different storylines while keeping earlier messages."},
+    {"slug": "sillytavern", "name": "SillyTavern", "category": "roleplay",
+     "url": "https://docs.sillytavern.app/", "domains": ["sillytavern.app"], "titles": ["Silly Tavern"],
+     "description": "SillyTavern is a local interface for character chat. Character cards define how a character speaks and behaves. The model can run locally or remotely."}
   ],
   "consumer_categories": ["assistant", "family", "bills-and-subscriptions", "travel", "concierge-calls", "scheduling", "shopping"],
   "hidden": ["robotrobotandhuman.com", "Robot, Robot, and Human"],

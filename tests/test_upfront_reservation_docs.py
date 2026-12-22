@@ -1,10 +1,13 @@
 """Agents that get 402 on a low balance need the reservation explained in the docs."""
 
+import json
+
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from trusted_router.authorize_candidates import HOLD_OUTPUT_TOKENS
+from trusted_router.money import microdollars_to_decimal
 from trusted_router.routes.internal import gateway
 
 
@@ -29,6 +32,27 @@ def test_docs_explain_the_reservation_and_the_402(client: TestClient) -> None:
     assert toc.select_one('a[href="#upfront-reservation"]').text == "Upfront reservation"
 
 
+def test_docs_explain_how_to_check_the_balance(client: TestClient, user_headers: dict[str, str]) -> None:
+    page = BeautifulSoup(client.get("/docs").text, "html.parser")
+    note, = page.select("#billing-usage p#check-balance")
+    assert "GET https://trustedrouter.com/v1/credits/summary" in note.get_text()
+    command, response = (pre.get_text() for pre in note.find_next_siblings("pre", limit=2))
+    assert "curl https://trustedrouter.com/v1/credits/summary" in command
+    documented = json.loads(response)
+    assert page.select_one("#key-management")
+
+    # An ordinary key with no limits: no cap to report, but a balance to read.
+    created = client.post("/v1/keys", headers=user_headers, json={"name": "balance"})
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+    assert client.get("/v1/key", headers=headers).json()["data"]["limit_remaining"] is None
+    balance = client.get("/v1/credits/summary", headers=headers)
+    assert balance.status_code == 200
+    assert {k: type(v) for k, v in balance.json()["data"].items()} == {
+        k: type(v) for k, v in documented["data"].items()
+    }
+    assert microdollars_to_decimal(documented["data"]["remaining_microdollars"]) == documented["data"]["remaining"]
+
+
 def test_documented_message_matches_the_one_the_router_sends() -> None:
     source = gateway.__file__
     assert source is not None
@@ -46,3 +70,4 @@ def test_agent_indexes_link_the_explanation(client: TestClient, path: str) -> No
     text = client.get(path).text
     assert "/docs#upfront-reservation" in text
     assert f"plus its output-token limit (up to {HOLD_OUTPUT_TOKENS:,} tokens)" in text
+    assert "/v1/credits/summary" in text

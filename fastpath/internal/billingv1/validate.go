@@ -492,9 +492,8 @@ func joinPath(path, name string) string {
 // candidate, including those resellers' other models, is priced with an input
 // count that includes them. The router's settle path applies the same rule.
 //
-// Other native relays exist in the enclave and are outside the rule: azure
-// sends a claude- model through its Anthropic wire client (llm/azure.go,
-// azureUsesAnthropicWire), zero-g does the same for a claude- upstream id or
+// Azure uses Anthropic's wire for the two qualified Foundry 5.6 IDs.
+// Other native relays remain outside the rule: zero-g for a claude- upstream id or
 // an anthropic/ model (llm/zero_g.go, zeroGUsesAnthropicFormat), and the
 // legacy vertex slug reaches the native gcpClient (llm/multi.go). The catalog
 // has no such Credits endpoint, and the router's
@@ -505,6 +504,9 @@ func joinPath(path, name string) string {
 // own convention disagrees with the frozen candidate's (trustedrouter
 // buildAsyncSettlement).
 func PromptConvention(provider, modelID string) string {
+	if provider == "azure" && (modelID == "anthropic/claude-opus-5.6" || modelID == "anthropic/claude-sonnet-5.6") {
+		return "excludes_cache"
+	}
 	if provider == "anthropic" {
 		return "excludes_cache"
 	}

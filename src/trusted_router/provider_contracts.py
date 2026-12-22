@@ -330,6 +330,7 @@ UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
 # An upgraded GCP control plane may also authorize older AWS/Azure gateways.
 BEDROCK_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 BEDROCK_RUNTIME_PROFILES = {
+    "anthropic/claude-sonnet-5.6": "us.anthropic.claude-sonnet-5-6",
     "anthropic/claude-haiku-5.5": "us.anthropic.claude-haiku-5-5",
     "anthropic/claude-sonnet-5.5": "us.anthropic.claude-sonnet-5-5",
     "anthropic/claude-opus-5.5": "us.anthropic.claude-opus-5-5",
@@ -342,6 +343,8 @@ BEDROCK_RUNTIME_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# QCP #1305 is required in addition to the original Runtime adapter.
+BEDROCK_SONNET_56_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 # Clairic needs the native /ai/run adapter. Publish only after the GCP fleet
 # rolls; older AWS/Azure gateways must not send extraction tasks to chat.
 CLAIRIC_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -610,6 +613,9 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    # Maple now maps the old ID to a different checkpoint. Never substitute it.
+    if provider_slug == "maple" and (model_id == MAPLE_MODEL_ID or native_id == MAPLE_NATIVE_ID):
+        return True
     if provider_slug == "near-ai" and (
         model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL
     ):
@@ -685,7 +691,8 @@ def provider_model_uses_passthrough_retail_price(
 # relays Anthropic-native usage: the anthropic slug itself, and the two
 # resellers that dispatch an anthropic/ model to Anthropic's own runtime
 # (enclave-go/internal/llm/multi.go: amazon-bedrock for an upstream id under
-# us.anthropic., google-vertex for a direct model id under claude-). Every
+# us.anthropic., google-vertex for a direct model id under claude-), plus
+# the two Azure Foundry deployments on the native Messages wire. Every
 # other provider's input count includes its cached subset. The synchronous
 # settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
 # path, the async settle boundary, the frozen async billing snapshot
@@ -699,6 +706,7 @@ def provider_model_uses_passthrough_retail_price(
 CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})
 CACHE_EXCLUSIVE_INPUT_RESELLERS = frozenset({"amazon-bedrock", "google-vertex"})
 CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX = "anthropic/"
+AZURE_NATIVE_CLAUDE_MODELS = ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")
 
 
 def provider_input_excludes_cache(provider_slug: str, model_id: str | None = None) -> bool:
@@ -711,6 +719,8 @@ def provider_input_excludes_cache(provider_slug: str, model_id: str | None = Non
     # Equality, not set membership: any value (a slug of another type included)
     # answers as `provider_slug == "anthropic"` did, without raising.
     if any(provider_slug == name for name in CACHE_EXCLUSIVE_INPUT_PROVIDERS):
+        return True
+    if provider_slug == "azure" and model_id in AZURE_NATIVE_CLAUDE_MODELS:
         return True
     return (
         model_id is not None
@@ -743,6 +753,18 @@ def credential_available_from_gateway_region(provider: str, usage_type: str, ori
     return regions is None or origin in regions
 
 
+def bedrock_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == "anthropic/claude-opus-5.6":
+        # Pending account-specific ZDR approval. Never substitute Mantle.
+        return frozenset()
+    if model_id not in BEDROCK_RUNTIME_PROFILES:
+        return BEDROCK_GATEWAY_REGIONS
+    regions = BEDROCK_RUNTIME_GATEWAY_REGIONS
+    if model_id == "anthropic/claude-sonnet-5.6":
+        regions = regions & BEDROCK_SONNET_56_GATEWAY_REGIONS
+    return qualified_gateway_origin_names(regions)
+
+
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
@@ -751,10 +773,7 @@ def provider_model_available_from_gateway_region(
     if provider_slug == "maple":
         return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
-        return gateway_region in (
-            qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
-            else BEDROCK_GATEWAY_REGIONS
-        )
+        return gateway_region in bedrock_gateway_regions(model_id)
     required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
         (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
     )

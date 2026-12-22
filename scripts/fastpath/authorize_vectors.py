@@ -149,11 +149,17 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     admission_workspaces,
     edge_leased,
     edge_streams_on,
+    heartbeat_marks,
     settle_marks,
     ticket_authority,
     typed_records,
 )
-from trusted_router.services.fastpath_shares import STEP_SETTLES, held_back, share  # noqa: E402
+from trusted_router.services.fastpath_shares import (  # noqa: E402
+    STEP_HEARTBEATS,
+    STEP_SETTLES,
+    held_back,
+    share,
+)
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402
@@ -212,8 +218,9 @@ ADMIT = {"Status": "admitted", "Envelope": ENVELOPE, "EndOfLife": END_OF_LIFE}
 # The same from an owner that names its lease, which the row keeps: the only
 # kind whose authorization may have a mark (_run_case opens the lease).
 ADMIT_LEASE = {**ADMIT, "Lease": "lease-e2-marks-0000000"}
-# The edge policy's members that say whose settles are marked.
+# The edge policy's members that say whose settles and heartbeats are marked.
 SETTLE_MARK_MEMBERS = ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent")
+HEARTBEAT_MARK_MEMBERS = ("fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent")
 REFUND_WON = {"Status": "won", "Kind": "refund", "Charge": 0}
 SALT = hashlib.sha256(b"e2 p1 synthetic salt").hexdigest()
 FRONT_DOOR = "10.0.0.1:8080"
@@ -547,14 +554,19 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4), off unless the case's policy names it.
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling", False),
-        # Whose settles are marked (docs/design/fast-admission-terminals.md
-        # section 4.1), nobody's unless the case's policy names a workspace or
-        # a percent.
+        # Whose settles and stream heartbeats are marked (docs/design/
+        # fast-admission-terminals.md sections 4.1 and 5.2), nobody's unless
+        # the case's policy names a workspace or a percent.
         fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
-        fastpath_full_record=any(name in policy for name in SETTLE_MARK_MEMBERS),
-        fastpath_marked_settles=any(name in policy for name in SETTLE_MARK_MEMBERS),
-        fastpath_settle_followups=any(name in policy for name in SETTLE_MARK_MEMBERS),
+        fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
+        fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
+        fastpath_heartbeat_fields=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
+        fastpath_heartbeat_rules=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
+        fastpath_marked_heartbeats=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
+        fastpath_full_record=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
+        fastpath_marked_settles=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
+        fastpath_settle_followups=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
     )
 
 
@@ -613,6 +625,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **({"fastpath_edge_hosted_decide": True} if settings.fastpath_edge_hosted_decide == "on" else {}),
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
         **settle_marks(settings),
+        **heartbeat_marks(settings),
     }
 
 
@@ -1496,6 +1509,56 @@ def settle_mark_cases(add: Any) -> None:
     for percent in (edge, edge + 1, 100):
         mark(f"percent:{percent}", policy={**STREAMS_POLICY, "fastpath_settle_mark_percent": percent}, body=stream)
     mark("named:and_percent", policy={**named, "fastpath_settle_mark_percent": 1}, body=stream)
+
+    # Step 12: second mark beside the first for stream heartbeats (section 5.2).
+    both = {**named, "fastpath_heartbeat_mark_workspaces": [COHORT_WS]}
+
+    def hb_mark(
+        name: str,
+        *,
+        policy: dict[str, Any],
+        body: dict[str, Any],
+        held_settles: bool = False,
+        held_heartbeats: bool = False,
+        **more: Any,
+    ) -> None:
+        tries = (f"answer:mark:hb:{name}:{n}" for n in itertools.count())
+        case = next(
+            c for c in tries
+            if held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held_settles
+            and held_back(case_ids(c)["authorization_id"], STEP_HEARTBEATS) is held_heartbeats
+        )
+        door = more.pop("door", ADMIT_LEASE)
+        add(case, body=body, policy=policy, door=door, **more)
+
+    hb_mark("named", policy=both, body=stream)
+    hb_mark("named:held_back_step12", policy=both, body=stream, held_heartbeats=True)
+    hb_mark("named:held_back_step8", policy=both, body=stream, held_settles=True)
+    hb_mark("named:not_streamed", policy=both, body={"model": GEMINI})
+    hb_mark("named:route_responses", policy=both, body={**stream, "route_type": "responses"})
+    hb_mark("named:read_back", policy=both, body=stream, insert="unknown_landed")
+    hb_mark(
+        "named:end_of_life_offset",
+        policy=both,
+        body=stream,
+        door={**ADMIT_LEASE, "EndOfLife": "2026-10-19T07:00:00.123456+02:00"},
+    )
+    hb_edge = share(COHORT_WS, STEP_HEARTBEATS)
+    for percent in (hb_edge, hb_edge + 1, 100):
+        hb_mark(
+            f"percent:{percent}",
+            policy={
+                **STREAMS_POLICY,
+                "fastpath_settle_mark_percent": 100,
+                "fastpath_heartbeat_mark_percent": percent,
+            },
+            body=stream,
+        )
+    hb_mark(
+        "named:and_percent",
+        policy={**both, "fastpath_settle_mark_percent": 100, "fastpath_heartbeat_mark_percent": 1},
+        body=stream,
+    )
 
 
 def cases() -> list[dict[str, Any]]:

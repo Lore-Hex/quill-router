@@ -31,7 +31,9 @@ from trusted_router.services.async_settle import snapshot_projection
 
 LOGGER = "trusted_router.services.shape_counts"
 # Everything a kind may be: fixed words and classes, and nothing else.
-SETTLE = re.compile(r"settle(_already_decided)? wire=(async-v1|older) age=(live|expired|unknown) seq=(0|1|2-9|10\+)")
+SETTLE = re.compile(
+    r"settle(_already_decided)? wire=(async-v1|older) age=(live|expired|unknown) seq=(0|1|2-9|10\+|lease)"
+)
 AUTHORIZE = re.compile(r"authorize async=(ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)")
 SETTINGS = Settings(environment="test")
 TTL = SETTINGS.async_settle_ticket_ttl_seconds
@@ -56,10 +58,12 @@ def _authorizes() -> dict[str, int]:
     return _counted("authorize")
 
 
-def _hold(*, leased: bool = True, created_at: str | None = CREATED, seq: int | None = 0) -> Any:
+def _hold(
+    *, leased: bool = True, created_at: str | None = CREATED, seq: int | None = 0, lease_mark: str | None = None,
+) -> Any:
     return SimpleNamespace(
         fastpath_envelope="sealed" if leased else None, created_at=created_at, heartbeat_seq=seq,
-        id="gwa-4d2e9a17", workspace_id="ws-31337",
+        lease_mark=lease_mark, id="gwa-4d2e9a17", workspace_id="ws-31337",
     )
 
 
@@ -189,6 +193,51 @@ def test_a_leased_settle_is_counted_by_its_wire_its_age_and_its_streams_length()
     assert shape_counts.LEASED.pending() == {
         "settle wire=async-v1 age=live seq=2-9": 1, "settle wire=older age=expired seq=0": 2,
     }
+
+
+def test_a_second_marked_settle_emits_seq_lease_while_first_marked_and_unmarked_keep_row_seq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    written: list[str] = []
+    monkeypatch.setattr(shape_counts, "emit", lambda text: (written.append(text), len(text))[1])
+
+    # Second-marked rows emit seq=lease on both wires and both settle/already_decided kinds.
+    leased_wire.settled(
+        _hold(seq=0, lease_mark="settle,hb"), wire=leased_wire.WIRE_ASYNC, settings=SETTINGS, arrived_at=_after(10),
+    )
+    leased_wire.settled(
+        _hold(seq=0, lease_mark="settle,hb"),
+        wire=leased_wire.WIRE_OLDER,
+        settings=SETTINGS,
+        arrived_at=_after(900),
+        closed=True,
+    )
+    # First-marked ("settle") and unmarked (None) rows keep 0|1|2-9|10+ from heartbeat_seq.
+    leased_wire.settled(
+        _hold(seq=0, lease_mark="settle"), wire=leased_wire.WIRE_ASYNC, settings=SETTINGS, arrived_at=_after(10),
+    )
+    leased_wire.settled(
+        _hold(seq=1, lease_mark="settle"), wire=leased_wire.WIRE_OLDER, settings=SETTINGS, arrived_at=_after(10),
+    )
+    leased_wire.settled(
+        _hold(seq=5, lease_mark=None), wire=leased_wire.WIRE_OLDER, settings=SETTINGS, arrived_at=_after(10),
+    )
+    leased_wire.settled(
+        _hold(seq=12, lease_mark=None), wire=leased_wire.WIRE_ASYNC, settings=SETTINGS, arrived_at=_after(10),
+    )
+
+    assert _settles() == {
+        "settle wire=async-v1 age=live seq=lease": 1,
+        "settle_already_decided wire=older age=expired seq=lease": 1,
+        "settle wire=async-v1 age=live seq=0": 1,
+        "settle wire=older age=live seq=1": 1,
+        "settle wire=older age=live seq=2-9": 1,
+        "settle wire=async-v1 age=live seq=10+": 1,
+    }
+    shape_counts.LEASED.flush()
+    assert len(written) == 1
+    assert "invalid" not in written[0]
+    assert "seq=lease" in written[0]
 
 
 def test_a_settle_its_closed_lease_had_decided_is_counted_apart() -> None:

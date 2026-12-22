@@ -10044,3 +10044,274 @@ func TestReplayLoadsBeforeApplying(t *testing.T) {
 		}
 	})
 }
+
+// TestAuditorTallyLineUnchangedAndDrainSettleSeqLine checks that Tally.Line()
+// is byte-for-byte unchanged when drain settle counts are set, and that
+// DrainSettleSeqLine formats the exact separate line with no "auditor" token.
+func TestAuditorTallyLineUnchangedAndDrainSettleSeqLine(t *testing.T) {
+	base := Tally{
+		WindowEnd:              time.Date(2026, 12, 16, 1, 2, 0, 0, time.UTC),
+		PeriodSeconds:          60,
+		Rounds:                 12,
+		Attempts:               4,
+		Successes:              3,
+		Failures:               1,
+		FailureClasses:         map[string]int64{"DeadlineExceeded": 1},
+		StatsCallbacks:         3,
+		AcceptedEntries:        3,
+		CommittedLeases:        3,
+		PendingCount:           2,
+		PendingBytes:           512,
+		OldestDeliveryAgeMs:    40,
+		MaxBatch:               2,
+		MaxBatchMs:             15,
+		MaxRoundMs:             25,
+		EstBytesSum:            10000,
+		EstBytesMax:            6000,
+		EstMutSum:              200,
+		EstMutMax:              120,
+		ActualMutSum:           180,
+		ActualMutMax:           110,
+		ShapeChargedAccounting: 1,
+	}
+	before := base.Line()
+	withDrain := base
+	withDrain.DrainSettleSeq0 = 4
+	withDrain.DrainSettleSeq1 = 1
+	withDrain.DrainSettleSeq2To9 = 3
+	withDrain.DrainSettleSeq10Plus = 2
+	after := withDrain.Line()
+	if after != before {
+		t.Fatalf("Tally.Line() changed:\nbefore: %s\nafter:  %s", before, after)
+	}
+	if _, err := parseTallyLine(after); err != nil {
+		t.Fatalf("parseTallyLine(after): %v", err)
+	}
+
+	gotActive := withDrain.DrainSettleSeqLine()
+	wantActive := "fastpath drain_settle_seq: window_end=2026-12-16T01:02:00Z period_s=60 seq_0=4 seq_1=1 seq_2_9=3 seq_10p=2"
+	if gotActive != wantActive {
+		t.Fatalf("active DrainSettleSeqLine:\ngot:  %s\nwant: %s", gotActive, wantActive)
+	}
+	if strings.Contains(gotActive, "auditor") {
+		t.Fatalf("DrainSettleSeqLine must not contain 'auditor': %q", gotActive)
+	}
+
+	loc := time.FixedZone("UTC-5", -5*3600)
+	quiet := Tally{
+		WindowEnd:     time.Date(2026, 12, 16, 1, 1, 0, 0, time.UTC).In(loc),
+		PeriodSeconds: 30,
+	}
+	gotQuiet := quiet.DrainSettleSeqLine()
+	wantQuiet := "fastpath drain_settle_seq: window_end=2026-12-16T01:01:00Z period_s=30 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"
+	if gotQuiet != wantQuiet {
+		t.Fatalf("quiet DrainSettleSeqLine:\ngot:  %s\nwant: %s", gotQuiet, wantQuiet)
+	}
+	if strings.Contains(gotQuiet, "auditor") {
+		t.Fatalf("quiet DrainSettleSeqLine must not contain 'auditor': %q", gotQuiet)
+	}
+}
+
+// TestAuditorRuntimeCountsDrainedSettlesOnce verifies that committed drain-log
+// settles are counted once per sequence class even after a refused commit and
+// retry, that a reloaded lease forgets uncommitted staged counts, and that
+// settles decided by a living owner are never counted by the auditor.
+func TestAuditorRuntimeCountsDrainedSettlesOnce(t *testing.T) {
+	t.Run("drained_lease_and_refused_commit_retry", func(t *testing.T) {
+		ms := newMemStore()
+		clk := &fakeClock{t: fence.Add(5 * time.Second)}
+		ms.now = clk.now
+		r := store.LeaseRef{Workspace: "ws-drain", LeaseID: "L-drain"}
+		ms.addLease(store.Lease{
+			Ref:        r,
+			State:      "draining",
+			Allocation: 1000,
+			Granted:    1000,
+			Expiry:     fence,
+			FenceTime:  spanner.NullTime{Time: fence, Valid: true},
+		})
+		rt, _, _ := newOfflineRuntime(t, ms, clk)
+		rt.InitTally(fence)
+
+		// Deliver owner heartbeats for seq 1, 3, and 10 (a0 has no heartbeat),
+		// then the fence tick to commit boundary S.
+		ownerRecs := []record.Record{
+			hb(1, "a1", 1, 10),
+			hb(2, "a3", 1, 10),
+			hb(3, "a3", 3, 20),
+			hb(4, "a10", 1, 10),
+			hb(5, "a10", 10, 30),
+			tick(1, fence.Add(5*time.Second)),
+		}
+		var deliveries []*fakeDelivery
+		for _, rec := range ownerRecs {
+			rec.Lease = r.LeaseID
+			deliveries = append(deliveries, on(t, r, rec))
+		}
+		handleAll(rt, deliveries...)
+		round(rt)
+		for i, d := range deliveries {
+			if d.acked() != 1 {
+				t.Fatalf("initial delivery %d acked=%d, want 1", i, d.acked())
+			}
+		}
+
+		// Append drain-log settles at seq 0, 1, 3, and 10, plus a losing
+		// duplicate settle and a refund followed by a losing settle.
+		drainSettle := func(auth, id string) store.DrainRow {
+			return store.DrainRow{
+				AuthorizationID: auth, RecordID: id, Kind: "settle",
+				Charge: 10, Estimate: 100, Digest: sum(id),
+				Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+			}
+		}
+		ms.addDrain(r,
+			drainSettle("a0", "d-a0"),
+			drainSettle("a1", "d-a1"),
+			drainSettle("a3", "d-a3"),
+			drainSettle("a10", "d-a10"),
+			drainSettle("a3", "d-a3-dup"),
+			store.DrainRow{
+				AuthorizationID: "r1", RecordID: "d-r1", Kind: "refund",
+				Estimate: 100, Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+			},
+			drainSettle("r1", "d-r1-lose"),
+		)
+
+		// Refuse the first drain-row commit attempt so the lease is dropped
+		// and reloaded before retrying.
+		refuseOnce := true
+		ms.onCommit = func(_ context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			if refuseOnce {
+				refuseOnce = false
+				res := make([]store.CommitResult, len(reqs))
+				for i, req := range reqs {
+					res[i] = store.CommitResult{Ref: req.Ref, Refused: store.RefusedVersion}
+				}
+				return res, clk.now(), nil, true
+			}
+			return nil, time.Time{}, nil, false
+		}
+
+		t2 := tick(2, fence.Add(6*time.Second))
+		t2.Lease = r.LeaseID
+		d2 := on(t, r, t2)
+		handleAll(rt, d2)
+		round(rt)
+		rt.workers.Wait()
+
+		// The refused commit must count zero drain settles, and reloading must
+		// forget what was staged before the refusal.
+		h := rt.held(r.LeaseID)
+		h.mu.Lock()
+		stagedAfterReload := h.lease.drainSettleSeq
+		h.mu.Unlock()
+		if stagedAfterReload != (drainSeqCounts{}) {
+			t.Fatalf("reloaded lease kept staged counts: %+v", stagedAfterReload)
+		}
+		if d2.acked() != 0 {
+			t.Fatalf("refused tick acked=%d, want 0", d2.acked())
+		}
+		tlRefused := rt.TakeTally(minuteEnd(clk.now()), clk.now().Add(time.Minute), 60, false)
+		if tlRefused.Refusals != 1 || tlRefused.CommittedLeases != 1 {
+			t.Fatalf("refused minute refusals=%d committed=%d, want 1 and 1",
+				tlRefused.Refusals, tlRefused.CommittedLeases)
+		}
+		if tlRefused.DrainSettleSeq0 != 0 || tlRefused.DrainSettleSeq1 != 0 ||
+			tlRefused.DrainSettleSeq2To9 != 0 || tlRefused.DrainSettleSeq10Plus != 0 {
+			t.Fatalf("refused minute counted drain settles: (%d, %d, %d, %d)",
+				tlRefused.DrainSettleSeq0, tlRefused.DrainSettleSeq1,
+				tlRefused.DrainSettleSeq2To9, tlRefused.DrainSettleSeq10Plus)
+		}
+
+		// Move to the next minute, deliver tick 3 to drain again on the
+		// reloaded lease, and commit.
+		clk.advance(time.Minute)
+		t3 := tick(3, fence.Add(7*time.Second))
+		t3.Lease = r.LeaseID
+		d3 := on(t, r, t3)
+		handleAll(rt, d3)
+		round(rt)
+		if d3.acked() != 1 {
+			t.Fatalf("committed tick acked=%d, want 1", d3.acked())
+		}
+
+		tl := rt.TakeTally(minuteEnd(clk.now()), clk.now().Add(time.Minute), 60, false)
+		if tl.Refusals != 0 || tl.CommittedLeases != 1 {
+			t.Fatalf("retry minute refusals=%d committed=%d, want 0 and 1", tl.Refusals, tl.CommittedLeases)
+		}
+		if tl.DrainSettleSeq0 != 1 || tl.DrainSettleSeq1 != 1 || tl.DrainSettleSeq2To9 != 1 || tl.DrainSettleSeq10Plus != 1 {
+			t.Fatalf("drain settle seq counts = (%d, %d, %d, %d), want (1, 1, 1, 1)",
+				tl.DrainSettleSeq0, tl.DrainSettleSeq1, tl.DrainSettleSeq2To9, tl.DrainSettleSeq10Plus)
+		}
+		wantLine := fmt.Sprintf("fastpath drain_settle_seq: window_end=%s period_s=60 seq_0=1 seq_1=1 seq_2_9=1 seq_10p=1",
+			minuteEnd(clk.now()).UTC().Format(time.RFC3339))
+		if gotLine := tl.DrainSettleSeqLine(); gotLine != wantLine {
+			t.Fatalf("DrainSettleSeqLine:\ngot:  %s\nwant: %s", gotLine, wantLine)
+		}
+	})
+
+	t.Run("living_owner_settles_not_counted", func(t *testing.T) {
+		ms := newMemStore()
+		clk := &fakeClock{t: fence.Add(5 * time.Second)}
+		ms.now = clk.now
+		r := store.LeaseRef{Workspace: "ws-live", LeaseID: "L-live"}
+		ms.addLease(store.Lease{
+			Ref:        r,
+			State:      "open",
+			Allocation: 1000,
+			Granted:    1000,
+			Expiry:     fence,
+		})
+		rt, _, _ := newOfflineRuntime(t, ms, clk)
+		rt.InitTally(fence)
+
+		adopted := settle(5, "live-adopted", 20, 0)
+		adopted.Drain = "d-adopted"
+		ownerRecs := []record.Record{
+			hb(1, "live-direct", 1, 10),
+			hb(2, "live-direct", 3, 20),
+			settle(3, "live-direct", 30, 0),
+			hb(4, "live-adopted", 1, 10),
+			adopted,
+		}
+		for _, rec := range ownerRecs {
+			rec.Lease = r.LeaseID
+			handleAll(rt, on(t, r, rec))
+		}
+		round(rt)
+
+		// Even if the lease later drains and the drain log carries copies of
+		// those settles, the owner already decided them so the auditor counts 0.
+		ms.mu.Lock()
+		ms.leases[r].lease.State = "draining"
+		ms.leases[r].lease.FenceTime = spanner.NullTime{Time: fence, Valid: true}
+		ms.mu.Unlock()
+		ms.addDrain(r,
+			store.DrainRow{
+				AuthorizationID: "live-adopted", RecordID: "d-adopted", Kind: "settle",
+				Charge: 20, Estimate: 100, Digest: sum("full live-adopted"),
+				Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+			},
+			store.DrainRow{
+				AuthorizationID: "live-direct", RecordID: "d-direct-late", Kind: "settle",
+				Charge: 30, Estimate: 100, Digest: sum("full live-direct"),
+				Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+			},
+		)
+		t1 := tick(1, fence.Add(6*time.Second))
+		t1.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t1))
+		round(rt)
+		t2 := tick(2, fence.Add(7*time.Second))
+		t2.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t2))
+		round(rt)
+
+		tl := rt.TakeTally(minuteEnd(clk.now()), clk.now().Add(time.Minute), 60, false)
+		if tl.DrainSettleSeq0 != 0 || tl.DrainSettleSeq1 != 0 || tl.DrainSettleSeq2To9 != 0 || tl.DrainSettleSeq10Plus != 0 {
+			t.Fatalf("auditor counted living-owner settles: (%d, %d, %d, %d)",
+				tl.DrainSettleSeq0, tl.DrainSettleSeq1, tl.DrainSettleSeq2To9, tl.DrainSettleSeq10Plus)
+		}
+	})
+}

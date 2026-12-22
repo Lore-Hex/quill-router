@@ -198,6 +198,7 @@ SHORT_LINES: dict[str, str] = {
     "llm-data-residency": "EU gateway routing, zero-retention tiers, and an attested gateway.",
     "llm-document-processing": "Run contracts, medical records, and invoices with attested privacy.",
     "llm-failover": "Requests roll over when a provider is down.",
+    "ultra-low-latency-llm-api": "Compare first-token speed, cost, intelligence and throughput.",
     "llm-provider-latency-benchmarks": "Measured time-to-first-token, throughput, uptime, and success rates.",
     "llm-zero-data-retention": "Zero data retention as a structural property of the code.",
     "minimax-m3-api": "MiniMax M3 on attested, verifiable infrastructure.",

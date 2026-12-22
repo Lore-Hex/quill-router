@@ -1,14 +1,17 @@
-"""Which share of a hundred an id falls in at a step, and so whose settles are to
-be marked or answered by the edge (docs/design/fast-admission-terminals.md,
-sections 4.1, 5.1 and 8.1).
+"""Which share of a hundred an id falls in at a step, and so whose settles or
+heartbeats are to be marked or answered by the edge
+(docs/design/fast-admission-terminals.md, sections 4.1, 5.1, 5.2 and 8.1).
 
-The Go edge goes by the same rule (fastpath/internal/marks, EdgePolicy.MarksSettles
-and EdgePolicy.AnswersSettles), and fastpath/testdata/settle_marks_v1.json and
+The Go edge goes by the same rule (fastpath/internal/marks,
+EdgePolicy.MarksSettles, EdgePolicy.MarksHeartbeats and
+EdgePolicy.AnswersSettles), and fastpath/testdata/settle_marks_v1.json,
+fastpath/testdata/heartbeat_marks_v1.json and
 fastpath/testdata/edge_policy_settles_v1.json hold the two to it. The settings
-ask it (config.fastpath_marks_settles_of and config.fastpath_answers_settles_of),
-and whatever loads the catalog loads them, the hourly price refresh too: what is
-imported here is an input of that refresh (scripts/pricing/refresh_inputs.py),
-so no module of the store's is. What marks a row is fastpath_marks.lease_mark.
+ask it (config.fastpath_marks_settles_of, config.fastpath_marks_heartbeats_of
+and config.fastpath_answers_settles_of), and whatever loads the catalog loads
+them, the hourly price refresh too: what is imported here is an input of that
+refresh (scripts/pricing/refresh_inputs.py), so no module of the store's is.
+What marks a row is fastpath_marks.lease_mark.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ import hashlib
 STEP_SETTLES = 8
 # The number of the step where the edge answers settles (section 8).
 STEP_ANSWERS = 11
+# The number of the step that adds the second mark for heartbeats (section 8).
+STEP_HEARTBEATS = 12
 
 
 def share(value: str, step: int) -> int:
@@ -40,6 +45,12 @@ def marks_settles_of(workspace_id: str, *, workspaces: frozenset[str], percent: 
     """Whether a workspace's settles are to be marked: it is named, or it is
     one of the percent of all workspaces."""
     return workspace_id in workspaces or share(workspace_id, STEP_SETTLES) < percent
+
+
+def marks_heartbeats_of(workspace_id: str, *, workspaces: frozenset[str], percent: int) -> bool:
+    """Whether a workspace's leased streams are to get the second mark: it is
+    named, or it is one of the percent of all workspaces at step 12."""
+    return workspace_id in workspaces or share(workspace_id, STEP_HEARTBEATS) < percent
 
 
 def answers_settles_of(workspace_id: str, *, workspaces: frozenset[str], percent: int) -> bool:

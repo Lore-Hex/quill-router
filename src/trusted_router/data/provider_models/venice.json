@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Venice models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.venice.ai/api/v1/models on 2026-06-22.",
   "provider": "venice",
   "source": "https://api.venice.ai/api/v1/models?type=text",
-  "generated_at": "2026-12-21T19:47:07Z",
+  "generated_at": "2026-12-21T23:03:12Z",
   "model_count": 60,
   "models": [
     {
@@ -532,9 +532,9 @@
       ],
       "context_length": 1000000,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 625000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 62500
+      "input_token_price_per_m": 312500,
+      "output_token_price_per_m": 1875000,
+      "cached_input_token_price_per_m": 31250
     },
     {
       "display_name": "Qwen 3.7 Max",
@@ -1168,8 +1168,8 @@
       ],
       "context_length": 262144,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 450000,
-      "output_token_price_per_m": 3200000
+      "input_token_price_per_m": 225000,
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Qwen 3.8 Flash",
@@ -1306,9 +1306,9 @@
       ],
       "context_length": 1000000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 330000,
-      "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 8250
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 660000,
+      "cached_input_token_price_per_m": 4125
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -1390,9 +1390,9 @@
       ],
       "context_length": 1000000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 330000,
-      "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 8250
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 660000,
+      "cached_input_token_price_per_m": 4125
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017 Ultrafast",
@@ -1473,9 +1473,9 @@
       ],
       "context_length": 1048576,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 165000,
-      "output_token_price_per_m": 550000,
-      "cached_input_token_price_per_m": 33000
+      "input_token_price_per_m": 82500,
+      "output_token_price_per_m": 275000,
+      "cached_input_token_price_per_m": 16500
     },
     {
       "display_name": "MiniMax M4",
@@ -1610,8 +1610,8 @@
       "context_length": 128000,
       "max_output_tokens": 4096,
       "routable": true,
-      "input_token_price_per_m": 500000,
-      "output_token_price_per_m": 2000000
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 1000000
     },
     {
       "display_name": "Obliteratus Kimi K3.1 Pro",
@@ -1638,9 +1638,9 @@
       "context_length": 1000000,
       "max_output_tokens": 131072,
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "GLM 4.7 Flash Heretic",
@@ -1666,9 +1666,9 @@
       "context_length": 200000,
       "max_output_tokens": 24000,
       "routable": true,
-      "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 35000
+      "input_token_price_per_m": 35000,
+      "output_token_price_per_m": 200000,
+      "cached_input_token_price_per_m": 17500
     }
   ],
   "price_scale": "microdollars_per_million"

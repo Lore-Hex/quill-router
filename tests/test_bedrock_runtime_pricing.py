@@ -20,6 +20,7 @@ def fixture():
         "Claude Haiku 5.5": ("0.11", "0.55", "0.1375", "0.011"),
         runtime.LONG_CONTEXT_ROW: ("0.55", "2.75", "0.6875", "0.055"),
         "Claude Sonnet 5.5": ("2.2", "11", "2.75", "0.11"),
+        "Claude Sonnet 5.6": ("2.2", "11", "2.75", "0.11"),
         "Claude Opus 5.5": ("4.4", "22", "5.5", "0.22"),
         "Claude Sonnet 5": ("2.2", "11", "2.75", "0.22"),
         "Claude Opus 4.8": ("5.5", "27.5", "6.875", "0.55"),
@@ -62,6 +63,82 @@ def test_same_provider_provisioned_capacity_does_not_match():
     provisioned = page.replace("Price per 1M input tokens", "Price per hour per 1K Input TPM with 1-Month Commitment")
     prices = runtime.parse_prices(provisioned + page, artifacts, CARD)
     assert set(prices) == set(runtime.MODELS.values())
+
+
+@pytest.mark.parametrize("change", [
+    None, "global", "units", "currency", "source", "region", "extra-tier",
+    "duplicate", "missing", "missing-cache", "invalid-write", "identity",
+])
+def test_geo_component_uses_only_reviewed_regional_rates(monkeypatch, change):
+    source = "example"
+    manifest = {"serviceId": "bedrockfoundationmodels", "currencyCode": "USD",
+                "accessType": "publish", "source": source}
+    columns = ["plc:Model", "price", "output:price", "batchInput:price", "batchOutput:price",
+               "cacheWrite5m:price", "cacheWrite1h:price", "cacheRead:price"]
+    config = {
+        "ServicePlanConfig": {"header": runtime.SCOPE,
+                              "servicePlanPathPrefix": f"bedrockfoundationmodels/{source}"},
+        "TableDisplayValues": {"columns": {
+            key: {"label": label, "modelDataField": key}
+            for key, label in zip(columns, runtime.HEADERS, strict=True)
+        }},
+    }
+    metadata = {"manifest": manifest, "primarySelectors": ["Location", "plc:ContextLength"],
+                "secondarySelectors": [], "valueAttributes": {
+                    "Location": [runtime.REGION], "plc:ContextLength": ["Standard", "Long context"]}}
+    standard = {
+        name: {"plc:Model": name, "RegionlessRateCode": name, "price": "2.2",
+               "output:price": "11", "cacheRead:price": "0.11",
+               "cacheWrite5m:price": "2.75", "batchInput:price": "1.1"}
+        for name in runtime.MODELS | runtime.PENDING_MODELS
+    }
+    haiku = "Claude Haiku 5.5"
+    long = {haiku: dict(standard[haiku], price="4.4", **{"cacheWrite5m:price": "5.5"})}
+    base = f"{runtime.ARTIFACT_BASE}/bedrockfoundationmodels/USD/current/{source}"
+    region = f"{base}/US%20East%20%28N.%20Virginia%29"
+    regular = {"manifest": dict(manifest), "regions": {runtime.REGION: standard}}
+    table = {
+        runtime.GEO_CONFIG: config,
+        f"{base}/metadata.json": metadata,
+        f"{region}/Standard/index.json": regular,
+        f"{region}/Long%20context/index.json": {"manifest": manifest, "regions": {runtime.REGION: long}},
+    }
+    if change == "global":
+        config["ServicePlanConfig"]["header"] = "Global Cross-region Inference"
+    elif change == "units":
+        config["TableDisplayValues"]["columns"]["price"]["label"] = "Price per 1K input tokens"
+    elif change == "currency":
+        manifest["currencyCode"] = "EUR"
+    elif change == "source":
+        regular["manifest"]["source"] = "another"
+    elif change == "region":
+        regular["regions"] = {"Global": standard}
+    elif change == "extra-tier":
+        long["Claude Sonnet 5.6"] = standard["Claude Sonnet 5.6"]
+    elif change == "duplicate":
+        standard["other"] = dict(standard[haiku], RegionlessRateCode="other")
+    elif change == "missing":
+        long.clear()
+    elif change == "missing-cache":
+        del standard[haiku]["cacheRead:price"]
+    elif change == "invalid-write":
+        standard[haiku]["cacheWrite5m:price"] = "0.5"
+    elif change == "identity":
+        standard[haiku]["RegionlessRateCode"] = "other"
+    page = f'<iframe data-src="https://c0.b0.p.awsstatic.com/#/apex/{runtime.GEO_WIDGET}"></iframe>'
+    monkeypatch.setattr(runtime, "fetch_json", table.__getitem__)
+    monkeypatch.setattr(runtime, "fetch_html", {runtime.PAGE_URL: page, runtime.CARD_URL: CARD}.__getitem__)
+    if change:
+        with pytest.raises(RuntimeError):
+            runtime.fetch_runtime_prices()
+        return
+    prices = runtime.fetch_runtime_prices()
+    assert [tier.prompt_micro_per_m for tier in prices["anthropic/claude-haiku-5.5"].tiers] == [2_200_000, 4_400_000]
+    for model in ("anthropic/claude-sonnet-5.6", "anthropic/claude-opus-5.6"):
+        tier, = prices[model].tiers
+        assert (tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m) == (
+            2_200_000, 11_000_000, 110_000,
+        )
 
 
 @pytest.mark.parametrize("uncached,read,write", [
@@ -136,7 +213,7 @@ def test_runtime_refresh_keeps_zdr_function_route(monkeypatch, name, pinned):
     assert [endpoint.id for _, endpoint in candidates] == [bedrock.id]
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8"])
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5.6"])
 def test_other_runtime_profiles_do_not_inherit_capabilities(model):
     card = (
         "<ul><li>Context window: 200K tokens</li><li>Max output tokens: 64K</li></ul>"
@@ -161,6 +238,18 @@ def test_runtime_discovery_requires_all_retention_destinations(monkeypatch, mode
     with pytest.raises(RuntimeError, match="retention none"):
         runtime.fetch_runtime_rows("fake")
     assert len(checked) == 2
+
+
+@pytest.mark.parametrize("reported", ["claude-sonnet-5-6", "claude-sonnet-5-5", None])
+def test_sonnet_56_canary_requires_exact_runtime_model(httpx_mock, reported):
+    httpx_mock.add_response(
+        method="POST", url="https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-5-6/invoke",
+        json={"model": reported, "stop_reason": "end_turn", "usage": {"input_tokens": 18, "output_tokens": 5},
+              "content": [{"type": "text", "text": "PONG"}]},
+    )
+    assert runtime.probe_runtime("fake", "anthropic/claude-sonnet-5.6") is (reported == "claude-sonnet-5-6")
+    assert len(httpx_mock.get_requests()) == 1
+    assert set(runtime.PENDING_PROFILES) == {"anthropic/claude-opus-5.6"}
 
 
 @pytest.mark.parametrize("failure", [None, "zero", "boolean", "missing", "stop", "content", "status", "oversize", "json"])

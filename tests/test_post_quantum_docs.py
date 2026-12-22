@@ -22,6 +22,32 @@ def test_docs_summarise_strict_mode_with_its_limits(client: TestClient) -> None:
     assert toc.select_one('a[href="#post-quantum"]').text == "Post-quantum transport"
 
 
+def test_docs_python_recipe_confirms_the_transport_before_writing(client: TestClient) -> None:
+    html = client.get("/docs").text
+    assert html.count("<section") == html.count("</section>")
+    page = BeautifulSoup(html, "html.parser")
+    section, = page.select("section#post-quantum")
+    recipe, = [block.get_text() for block in section.select("pre code")]
+    compile(recipe, "strict-pq-recipe", "exec")
+    # The group can be set and read only from Python 3.15, so the page must say so.
+    assert "only from Python 3.15" in section.get_text(" ", strip=True)
+    for line in (
+        "ctx = ssl.create_default_context()",
+        "ctx.minimum_version = ssl.TLSVersion.TLSv1_3",
+        "ctx.set_groups(GROUP)",
+        "ctx.set_alpn_protocols([ALPN])",
+        'GROUP, ALPN = "X25519MLKEM768", "tr-pq-http11-v1"',
+        '"Idempotency-Key": str(uuid.uuid4()),',
+        "conn.auto_open = 0",
+    ):
+        assert line in recipe
+    check = recipe.index("(tls.version(), tls.group(), tls.selected_alpn_protocol()) != ")
+    assert check < recipe.index("conn.request(")
+    # One socket only: the checked one. No second connect, no ordinary retry.
+    assert recipe.count("create_connection(") == 1
+    assert "/v1/pq/chat/completions" in recipe
+
+
 @pytest.mark.parametrize("path", ["/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"])
 def test_agent_indexes_link_the_strict_guide(client: TestClient, path: str) -> None:
     text = client.get(path).text

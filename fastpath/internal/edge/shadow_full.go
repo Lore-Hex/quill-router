@@ -24,6 +24,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -1619,7 +1620,8 @@ func compareRows(d *Decision, stored store.AuthorizationForCompare, fields []str
 	if !scopeKnown && stored.Reservation != nil {
 		composed.Reservation.IdempotencyScope = stored.Reservation.IdempotencyScope.StringVal
 	}
-	fields = append(fields, reservationDifferences(composed.Reservation, stored.Reservation, latency, moved)...)
+	exactExpiry := marks.HasHeartbeats(composed.Authorization.LeaseMark)
+	fields = append(fields, reservationDifferences(composed.Reservation, stored.Reservation, latency, moved, exactExpiry)...)
 	switch {
 	case len(fields) > before && moved:
 		return "moved_on_differ", fields
@@ -1754,13 +1756,15 @@ var settleStable = map[string]bool{
 	"ws_shard":   true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
 }
 
-// reservationDifferences: every column of tr_reservation; expires_at is
-// Python's at least Go's (Python reads its clock again for it, §5) and at
-// most the request's latency and rowSkew later. created_at is the commit's
-// timestamp on either path (§5), which no reading of Go's names: it is
-// compared as present, not by value.
+// reservationDifferences: every column of tr_reservation; for a second-marked
+// row (exactExpiry), expires_at must match Go's exactly because both sides
+// derive it from the same end_of_life timestamp; for other rows, Python's is
+// at least Go's (Python reads its clock again for it, §5) and at most the
+// request's latency and rowSkew later. created_at is the commit's timestamp on
+// either path (§5), which no reading of Go's names: it is compared as present,
+// not by value.
 func reservationDifferences(g gwauth.ReservationRow, p *store.StoredReservation, latency time.Duration,
-	moved bool) []string {
+	moved, exactExpiry bool) []string {
 	if p == nil {
 		return []string{"row.reservation.missing"}
 	}
@@ -1795,7 +1799,11 @@ func reservationDifferences(g gwauth.ReservationRow, p *store.StoredReservation,
 			out = append(out, "row.reservation."+c.name)
 		}
 	}
-	if !p.ExpiresAt.Valid || p.ExpiresAt.Time.Before(g.ExpiresAt) ||
+	if exactExpiry {
+		if !p.ExpiresAt.Valid || !p.ExpiresAt.Time.Equal(g.ExpiresAt) {
+			out = append(out, "row.reservation.expires_at")
+		}
+	} else if !p.ExpiresAt.Valid || p.ExpiresAt.Time.Before(g.ExpiresAt) ||
 		p.ExpiresAt.Time.After(g.ExpiresAt.Add(latency+rowSkew)) {
 		out = append(out, "row.reservation.expires_at")
 	}

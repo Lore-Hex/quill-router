@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"cloud.google.com/go/spanner"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
@@ -36,22 +38,24 @@ import (
 // TestTheOwnerLineStatesTheTally: the owner's period line states each of
 // the tally's figures, its waits in milliseconds and the acknowledgements'
 // mean among them, and an empty period's mean as zero; then the settle
-// log's calls and hedges.
+// log's calls and hedges; then winning settles by heartbeat sequence class.
 func TestTheOwnerLineStatesTheTally(t *testing.T) {
 	got := ownerTallyLine(owner.Tally{Acks: 4, AcksSlow: 1, AckTotal: 2 * time.Second, AckMax: 1200 * time.Millisecond,
 		DepthMax: 7, PublishFailures: 2, Heartbeats: 9, HeartbeatsSlow: 3, HeartbeatMax: 1400 * time.Millisecond,
-		Terminals: 5, TerminalsSlow: 1, TerminalMax: 1100 * time.Millisecond}, settlelog.Calls{Batches: 60, Hedges: 6, Won: 2,
-		Withheld: 3, WithheldSize: 1})
+		Terminals: 5, TerminalsSlow: 1, TerminalMax: 1100 * time.Millisecond,
+		SettleSeq0: 4, SettleSeq1: 2, SettleSeq2To9: 7, SettleSeq10Plus: 3},
+		settlelog.Calls{Batches: 60, Hedges: 6, Won: 2, Withheld: 3, WithheldSize: 1})
 	want := "fastpath owner: acks=4 ack_avg_ms=500 ack_max_ms=1200 acks_slow=1 depth_max=7 publish_failures=2 " +
 		"heartbeats=9 heartbeat_max_ms=1400 heartbeats_slow=3 terminals=5 terminal_max_ms=1100 terminals_slow=1 " +
-		"publish_calls=60 publish_hedges=6 hedges_won=2 hedges_withheld=3 hedges_withheld_size=1"
+		"publish_calls=60 publish_hedges=6 hedges_won=2 hedges_withheld=3 hedges_withheld_size=1 " +
+		"settle_seq_0=4 settle_seq_1=2 settle_seq_2_9=7 settle_seq_10p=3"
 	if got != want {
 		t.Fatalf("the line:\n%s\nwant\n%s", got, want)
 	}
 	if got := ownerTallyLine(owner.Tally{}, settlelog.Calls{}); got != "fastpath owner: acks=0 ack_avg_ms=0 "+
 		"ack_max_ms=0 acks_slow=0 depth_max=0 publish_failures=0 heartbeats=0 heartbeat_max_ms=0 heartbeats_slow=0 "+
 		"terminals=0 terminal_max_ms=0 terminals_slow=0 publish_calls=0 publish_hedges=0 hedges_won=0 "+
-		"hedges_withheld=0 hedges_withheld_size=0" {
+		"hedges_withheld=0 hedges_withheld_size=0 settle_seq_0=0 settle_seq_1=0 settle_seq_2_9=0 settle_seq_10p=0" {
 		t.Fatalf("an empty period's line: %s", got)
 	}
 }
@@ -502,7 +506,7 @@ func newTestAuditorRuntime(t *testing.T, st auditor.Store, clock func() time.Tim
 		MaxLife:      time.Hour,
 		DrainOverdue: 10 * time.Minute,
 		Records:      stubAuditorRecords{},
-		Wait:         5 * time.Second,
+		Wait:         time.Hour,
 		RetireEvery:  time.Hour,
 		RetireLimit:  10,
 		Clock:        clock,
@@ -603,11 +607,11 @@ func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
 				t.Fatalf("second timer = %v, want 1m", req2.d)
 			}
 			mu.Lock()
-			if len(emitted) != 1 {
+			if len(emitted) != 2 {
 				mu.Unlock()
-				t.Fatalf("emitted = %d, want 1", len(emitted))
+				t.Fatalf("emitted = %d, want 2: %v", len(emitted), emitted)
 			}
-			firstLine := emitted[0]
+			firstLine, seqLine := emitted[0], emitted[1]
 			mu.Unlock()
 			tl, err := parseAuditorTallyLine(firstLine)
 			if err != nil {
@@ -615,6 +619,11 @@ func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
 			}
 			if tl.PeriodSeconds != tc.wantPeriodS || tl.Attempts != 0 {
 				t.Fatalf("startup tally = %+v, want period_s=%d attempts=0", tl, tc.wantPeriodS)
+			}
+			wantSeq := fmt.Sprintf("fastpath drain_settle_seq: window_end=%s period_s=%d seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0",
+				startupEnd.UTC().Format(time.RFC3339), tc.wantPeriodS)
+			if seqLine != wantSeq {
+				t.Fatalf("startup drain_settle_seq = %q, want %q", seqLine, wantSeq)
 			}
 			cancel()
 			close(auditorDone)
@@ -678,16 +687,22 @@ func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
 	mu.Lock()
 	got := slices.Clone(emitted)
 	mu.Unlock()
-	if len(got) != 2 {
-		t.Fatalf("emitted %d lines, want 2: %v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("emitted %d lines, want 4: %v", len(got), got)
 	}
 	t0, err := parseAuditorTallyLine(got[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	t1, err := parseAuditorTallyLine(got[1])
+	if want := "fastpath drain_settle_seq: window_end=2026-12-16T01:10:00Z period_s=30 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"; got[1] != want {
+		t.Fatalf("got[1] = %q, want %q", got[1], want)
+	}
+	t1, err := parseAuditorTallyLine(got[2])
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := "fastpath drain_settle_seq: window_end=2026-12-16T01:11:00Z period_s=60 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"; got[3] != want {
+		t.Fatalf("got[3] = %q, want %q", got[3], want)
 	}
 	if t0.WindowEnd != time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC) || t0.PeriodSeconds != 30 || t0.Attempts != 0 {
 		t.Fatalf("t0 = %+v", t0)
@@ -769,12 +784,15 @@ func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
 	mu.Lock()
 	got := slices.Clone(emitted)
 	mu.Unlock()
-	if len(got) != 1 {
-		t.Fatalf("emitted %d lines, want 1", len(got))
+	if len(got) != 2 {
+		t.Fatalf("emitted %d lines, want 2: %v", len(got), got)
 	}
 	tl, err := parseAuditorTallyLine(got[0])
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := "fastpath drain_settle_seq: window_end=2026-12-16T01:10:00Z period_s=1 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"; got[1] != want {
+		t.Fatalf("got[1] = %q, want %q", got[1], want)
 	}
 	if tl.WindowEnd != startupEnd || tl.PeriodSeconds != 1 || tl.Successes != 1 ||
 		tl.LateAttempts != 0 || tl.LateTotal != 0 {
@@ -899,8 +917,8 @@ func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
 		mu.Lock()
 		midCount := len(emitted)
 		mu.Unlock()
-		if midCount != 1 {
-			t.Fatalf("emitted %d lines before auditorDone closed, want 1", midCount)
+		if midCount != 2 {
+			t.Fatalf("emitted %d lines before auditorDone closed, want 2", midCount)
 		}
 
 		beganFinish := time.Now()
@@ -921,8 +939,8 @@ func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
 		mu.Lock()
 		got := slices.Clone(emitted)
 		mu.Unlock()
-		if len(got) != 3 {
-			t.Fatalf("emitted %d lines, want 3:\n%s", len(got), strings.Join(got, "\n"))
+		if len(got) != 6 {
+			t.Fatalf("emitted %d lines, want 6:\n%s", len(got), strings.Join(got, "\n"))
 		}
 		wantEnds := []time.Time{
 			time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC),
@@ -931,13 +949,18 @@ func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
 		}
 		wantPeriods := []int64{30, 60, 10}
 		wantSucc := []int64{0, 1, 0}
-		for i, line := range got {
-			tl, err := parseAuditorTallyLine(line)
+		for i := range wantEnds {
+			tl, err := parseAuditorTallyLine(got[2*i])
 			if err != nil {
-				t.Fatalf("line %d: %v", i, err)
+				t.Fatalf("line %d: %v", 2*i, err)
 			}
 			if !tl.WindowEnd.Equal(wantEnds[i]) || tl.PeriodSeconds != wantPeriods[i] || tl.Successes != wantSucc[i] {
-				t.Fatalf("line %d = %+v, want end=%v period=%d succ=%d", i, tl, wantEnds[i], wantPeriods[i], wantSucc[i])
+				t.Fatalf("line %d = %+v, want end=%v period=%d succ=%d", 2*i, tl, wantEnds[i], wantPeriods[i], wantSucc[i])
+			}
+			wantSeq := fmt.Sprintf("fastpath drain_settle_seq: window_end=%s period_s=%d seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0",
+				wantEnds[i].UTC().Format(time.RFC3339), wantPeriods[i])
+			if got[2*i+1] != wantSeq {
+				t.Fatalf("line %d = %q, want %q", 2*i+1, got[2*i+1], wantSeq)
 			}
 		}
 	})
@@ -1050,8 +1073,8 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	mu.Lock()
 	got := slices.Clone(emitted)
 	mu.Unlock()
-	if len(got) != 1 {
-		t.Fatalf("emitted %d lines, want 1: %v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("emitted %d lines, want 2: %v", len(got), got)
 	}
 	tl, err := parseAuditorTallyLine(got[0])
 	if err != nil {
@@ -1059,6 +1082,9 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	}
 	if tl.InFlight != 1 || tl.PeriodSeconds != 15 {
 		t.Fatalf("flushed tally = %+v, want in_flight=1 period_s=15", tl)
+	}
+	if want := "fastpath drain_settle_seq: window_end=2026-12-16T01:10:00Z period_s=15 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"; got[1] != want {
+		t.Fatalf("flushed drain_settle_seq = %q, want %q", got[1], want)
 	}
 
 	select {
@@ -1630,4 +1656,541 @@ func formatAlertLine(subject, what string) string {
 	var buf bytes.Buffer
 	writeAlert(&buf, subject, what)
 	return strings.TrimSpace(buf.String())
+}
+
+// TestDrainSettleSeqLineAndAuditorPrefixIsolation checks the exact format of
+// DrainSettleSeqLine for quiet and active buckets, confirms Tally.Line stays
+// byte-for-byte unchanged, and verifies that prefix searches for
+// "fastpath auditor: " ignore the new line.
+func TestDrainSettleSeqLineAndAuditorPrefixIsolation(t *testing.T) {
+	base := auditor.Tally{
+		WindowEnd:       time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC),
+		PeriodSeconds:   60,
+		Rounds:          60,
+		Attempts:        1,
+		Successes:       1,
+		StatsCallbacks:  1,
+		AcceptedEntries: 1,
+		CommittedLeases: 1,
+	}
+	quietSeq := base.DrainSettleSeqLine()
+	wantQuiet := "fastpath drain_settle_seq: window_end=2026-12-16T01:12:00Z period_s=60 seq_0=0 seq_1=0 seq_2_9=0 seq_10p=0"
+	if quietSeq != wantQuiet {
+		t.Fatalf("quiet drain_settle_seq:\ngot:  %s\nwant: %s", quietSeq, wantQuiet)
+	}
+
+	active := base
+	active.DrainSettleSeq0 = 2
+	active.DrainSettleSeq1 = 5
+	active.DrainSettleSeq2To9 = 8
+	active.DrainSettleSeq10Plus = 3
+	if auditorTallyLine(active) != auditorTallyLine(base) {
+		t.Fatalf("auditorTallyLine changed with drain settle counts:\n%s\nvs\n%s",
+			auditorTallyLine(active), auditorTallyLine(base))
+	}
+	activeSeq := active.DrainSettleSeqLine()
+	wantActive := "fastpath drain_settle_seq: window_end=2026-12-16T01:12:00Z period_s=60 seq_0=2 seq_1=5 seq_2_9=8 seq_10p=3"
+	if activeSeq != wantActive {
+		t.Fatalf("active drain_settle_seq:\ngot:  %s\nwant: %s", activeSeq, wantActive)
+	}
+	if strings.Contains(activeSeq, "auditor") {
+		t.Fatalf("drain_settle_seq line must not contain 'auditor': %q", activeSeq)
+	}
+
+	combined := "2026/12/16 01:12:20 " + auditorTallyLine(active) + "\n2026/12/16 01:12:20 " + activeSeq + "\n"
+	raw, parsed, err := extractAuditorTallyLines(combined)
+	if err != nil {
+		t.Fatalf("extractAuditorTallyLines: %v", err)
+	}
+	if len(raw) != 1 || len(parsed) != 1 {
+		t.Fatalf("extractAuditorTallyLines matched %d lines, want 1: %v", len(raw), raw)
+	}
+	if raw[0] != auditorTallyLine(base) {
+		t.Fatalf("extracted line = %q, want %q", raw[0], auditorTallyLine(base))
+	}
+}
+
+type bridgeWaiter struct{}
+
+func (bridgeWaiter) Wait(context.Context) (string, error) { return "m", nil }
+
+type failWaiter struct {
+	onWait func()
+	done   chan struct{}
+	once   sync.Once
+	err    error
+}
+
+func (w *failWaiter) Wait(context.Context) (string, error) {
+	w.once.Do(func() {
+		if w.onWait != nil {
+			w.onWait()
+		}
+		if w.done != nil {
+			close(w.done)
+		}
+	})
+	return "", w.err
+}
+
+type bridgePublisher struct {
+	mu      sync.Mutex
+	ch      chan auditor.Delivery
+	sent    []*stubDelivery
+	now     func() time.Time
+	failing *failWaiter
+}
+
+func (b *bridgePublisher) failAll(onWait func(), err error) <-chan struct{} {
+	done := make(chan struct{})
+	b.mu.Lock()
+	b.failing = &failWaiter{onWait: onWait, done: done, err: err}
+	b.mu.Unlock()
+	return done
+}
+
+func (b *bridgePublisher) Publish(lease string, data []byte) owner.Waiter {
+	b.mu.Lock()
+	failing := b.failing
+	b.mu.Unlock()
+	if failing != nil {
+		return failing
+	}
+	d := &stubDelivery{lease: lease, data: slices.Clone(data), pub: b.now(), acked: make(chan struct{})}
+	b.mu.Lock()
+	b.sent = append(b.sent, d)
+	b.mu.Unlock()
+	b.ch <- d
+	return bridgeWaiter{}
+}
+
+func (b *bridgePublisher) Resume(string) {}
+
+func (b *bridgePublisher) waitAllAcked(t *testing.T, what string) {
+	t.Helper()
+	b.mu.Lock()
+	ds := slices.Clone(b.sent)
+	b.mu.Unlock()
+	for i, d := range ds {
+		d.waitAck(t, fmt.Sprintf("%s #%d", what, i))
+	}
+}
+
+// TestSettleSeqCountedByDeciderAlone exercises a real owner and a real auditor
+// against the Spanner store together to confirm that a settle decided by an
+// owner (direct or adopted from the drain log) is counted by that owner and
+// not by the auditor, while a settle decided by the auditor alone on a killed
+// owner's lease is counted by the auditor and by no owner.
+func TestSettleSeqCountedByDeciderAlone(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	endsWithinAMinute(t)
+	ctx := context.Background()
+	ws := storetest.UniqueID("decider")
+	who := store.Owner{Node: storetest.UniqueID("node"), Epoch: 1}
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member(who.Node, who.Epoch),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0),
+			"total_credits": int64(1_000_000), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.New(shared, store.Config{
+		LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+		PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute,
+		Allowance: 1_000_000, RequiredTier: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant lease 1 first so the injected clock is anchored to its Spanner
+	// expiry rather than real time.Now: any wall-clock pause never moves the
+	// owner past cutoff.
+	id1 := store.NewLeaseID()
+	ref1 := store.LeaseRef{Workspace: ws, LeaseID: id1}
+	g1, err := s.Grant(ctx, store.GrantRequest{
+		Workspace: ws, LeaseID: id1, Region: "us-central1",
+		Owner: who, Amount: 100, KeyStatusVersion: 7,
+	})
+	if err != nil || g1.Refused != "" {
+		t.Fatalf("grant lease 1: %+v %v", g1, err)
+	}
+	startedAt := g1.Expiry.Add(-20 * time.Second).UTC()
+	clock := &stepClock{t: startedAt}
+
+	digestOf := func(label string) []byte {
+		h := sha256.Sum256([]byte(label))
+		return h[:]
+	}
+	src := &stubAuditorSource{ch: make(chan auditor.Delivery, 128)}
+	pub := &bridgePublisher{ch: src.ch, now: clock.now}
+	rt := newTestAuditorRuntime(t, s, clock.now, 10*time.Millisecond, nil)
+	rt.InitTally(startedAt)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = rt.Run(runCtx, src)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		<-runDone
+	})
+
+	newOwner := func() *owner.Owner {
+		t.Helper()
+		o, err := owner.New(owner.Config{
+			Epoch: who.Epoch, Node: who.Node, Spanner: s,
+			RenewEvery: time.Hour, Window: 30 * time.Second, KeyStatus: 7,
+			Skew: 2 * time.Second, AnswerWait: time.Hour,
+			HoldLife: time.Hour, HeartbeatEvery: 30 * time.Second,
+			Clock: clock.now, Enabled: func(string) bool { return true },
+			NewAuthorization: store.NewAuthorizationID,
+		}, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	beatTo := func(l *owner.Lease, auth string, n int64) {
+		t.Helper()
+		var echoed time.Time
+		for seq := int64(1); seq <= n; seq++ {
+			hb := owner.HeartbeatOf{
+				GatewaySeq: seq, Hash: digestOf(fmt.Sprintf("%s-%d", auth, seq)),
+				Usage: seq * 10, Running: seq, Echoed: echoed,
+			}
+			if seq == 1 {
+				hb.Basis = []byte("terms")
+			}
+			d, err := l.Heartbeat(ctx, auth, hb)
+			if err != nil {
+				t.Fatalf("heartbeat %s seq %d: %v", auth, seq, err)
+			}
+			echoed = d
+		}
+	}
+	sendTick := func(leaseID string, num int64, at time.Time) {
+		t.Helper()
+		data, err := record.Encode(record.Record{
+			Version: record.Version, Lease: leaseID,
+			Kind: record.Tick, TickNumber: num, TickAt: at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := &stubDelivery{lease: leaseID, data: data, pub: at, acked: make(chan struct{})}
+		src.ch <- d
+		d.waitAck(t, fmt.Sprintf("tick %d of %s", num, leaseID))
+	}
+
+	// Lease 1: living owner decides one settle directly (seq 2) and adopts
+	// another from the drain log (seq 1).
+	o1 := newOwner()
+	t.Cleanup(o1.Stop)
+	l1, err := o1.Take(id1, ws, 100, g1.Expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aDirect, err := l1.Admit(owner.Admission{Estimate: 20, Stream: true, Boot: []byte("boot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beatTo(l1, aDirect.Auth, 2)
+	if out, err := l1.Settle(ctx, aDirect.Auth, 10, digestOf("direct")); err != nil || out.Kind != record.Settle {
+		t.Fatalf("direct settle: %+v %v", out, err)
+	}
+
+	aAdopt, err := l1.Admit(owner.Admission{Estimate: 20, Stream: true, Boot: []byte("boot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beatTo(l1, aAdopt.Auth, 1)
+	if app, err := s.Append(ctx, store.DrainTerminal{
+		Ref: ref1, AuthorizationID: aAdopt.Auth, RecordID: "d-adopt",
+		Kind: "settle", Charge: 12, Estimate: 20,
+		Digest: digestOf("adopt"), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+	}); err != nil || app.Refused != "" {
+		t.Fatalf("append adopted settle: %+v %v", app, err)
+	}
+	if err := o1.Renew(ctx); err != nil {
+		t.Fatalf("o1.Renew: %v", err)
+	}
+	// Wait for the owner's flusher to acknowledge the adopted settle before stopping o1.
+	if out, ok := l1.Decided(ctx, aAdopt.Auth); !ok || out.Kind != record.Settle {
+		t.Fatalf("adopted settle not acknowledged by owner: %+v ok=%v", out, ok)
+	}
+	o1.Stop()
+	pub.waitAllAcked(t, "lease 1 owner records")
+
+	// Drain lease 1 after o1 stops so the auditor also reads the drain log
+	// containing d-adopt and verifies it does not count what o1 already won.
+	if ok, _, err := s.OwnerMarkDraining(ctx, who, ref1); err != nil || !ok {
+		t.Fatalf("mark lease 1 draining: ok=%v err=%v", ok, err)
+	}
+	row1, _, err := s.ReadLease(ctx, ref1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendTick(id1, 1, row1.FenceTime.Time.Add(time.Minute))
+	sendTick(id1, 2, row1.FenceTime.Time.Add(2*time.Minute))
+
+	// Lease 2: owner takes 10 heartbeats and stops without settling; the
+	// auditor alone decides the drain-log settle.
+	id2 := store.NewLeaseID()
+	ref2 := store.LeaseRef{Workspace: ws, LeaseID: id2}
+	g2, err := s.Grant(ctx, store.GrantRequest{
+		Workspace: ws, LeaseID: id2, Region: "us-central1",
+		Owner: who, Amount: 100, KeyStatusVersion: 7,
+	})
+	if err != nil || g2.Refused != "" {
+		t.Fatalf("grant lease 2: %+v %v", g2, err)
+	}
+	o2 := newOwner()
+	t.Cleanup(o2.Stop)
+	l2, err := o2.Take(id2, ws, 100, g2.Expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aDrain, err := l2.Admit(owner.Admission{Estimate: 20, Stream: true, Boot: []byte("boot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beatTo(l2, aDrain.Auth, 10)
+	o2.Stop()
+	pub.waitAllAcked(t, "lease 2 owner records")
+
+	if ok, _, err := s.OwnerMarkDraining(ctx, who, ref2); err != nil || !ok {
+		t.Fatalf("mark lease 2 draining: ok=%v err=%v", ok, err)
+	}
+	row2, _, err := s.ReadLease(ctx, ref2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendTick(id2, 1, row2.FenceTime.Time.Add(time.Minute))
+	if app, err := s.Append(ctx, store.DrainTerminal{
+		Ref: ref2, AuthorizationID: aDrain.Auth, RecordID: "d-alone",
+		Kind: "settle", Charge: 15, Estimate: 20,
+		Digest: digestOf("alone"), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+	}); err != nil || app.Refused != "" {
+		t.Fatalf("append auditor-only settle: %+v %v", app, err)
+	}
+	sendTick(id2, 2, row2.FenceTime.Time.Add(2*time.Minute))
+
+	cancelRun()
+	<-runDone
+
+	tlO1 := o1.TakeTally()
+	if tlO1.SettleSeq0 != 0 || tlO1.SettleSeq1 != 1 || tlO1.SettleSeq2To9 != 1 || tlO1.SettleSeq10Plus != 0 {
+		t.Fatalf("living owner settle seq counts = (%d, %d, %d, %d), want (0, 1, 1, 0)",
+			tlO1.SettleSeq0, tlO1.SettleSeq1, tlO1.SettleSeq2To9, tlO1.SettleSeq10Plus)
+	}
+	if line := ownerTallyLine(tlO1, settlelog.Calls{}); !strings.HasSuffix(line,
+		" settle_seq_0=0 settle_seq_1=1 settle_seq_2_9=1 settle_seq_10p=0") {
+		t.Fatalf("living owner tally line suffix mismatch: %s", line)
+	}
+
+	tlO2 := o2.TakeTally()
+	if tlO2.SettleSeq0 != 0 || tlO2.SettleSeq1 != 0 || tlO2.SettleSeq2To9 != 0 || tlO2.SettleSeq10Plus != 0 {
+		t.Fatalf("killed owner settle seq counts = (%d, %d, %d, %d), want (0, 0, 0, 0)",
+			tlO2.SettleSeq0, tlO2.SettleSeq1, tlO2.SettleSeq2To9, tlO2.SettleSeq10Plus)
+	}
+
+	var sum0, sum1, sum2To9, sum10Plus int64
+	var activeDrainLine string
+	for _, tl := range rt.FlushTally(clock.now(), startedAt) {
+		sum0 += tl.DrainSettleSeq0
+		sum1 += tl.DrainSettleSeq1
+		sum2To9 += tl.DrainSettleSeq2To9
+		sum10Plus += tl.DrainSettleSeq10Plus
+		if tl.DrainSettleSeq10Plus > 0 {
+			activeDrainLine = tl.DrainSettleSeqLine()
+		}
+	}
+	if sum0 != 0 || sum1 != 0 || sum2To9 != 0 || sum10Plus != 1 {
+		t.Fatalf("auditor drain settle seq counts = (%d, %d, %d, %d), want (0, 0, 0, 1)",
+			sum0, sum1, sum2To9, sum10Plus)
+	}
+	if !strings.HasSuffix(activeDrainLine, " seq_0=0 seq_1=0 seq_2_9=0 seq_10p=1") {
+		t.Fatalf("auditor drain_settle_seq line mismatch: %q", activeDrainLine)
+	}
+}
+
+// TestSettleSeqPublishFailureThroughCutoffCountedOnceInDrainLog verifies that
+// when a stream with 10 acknowledged heartbeats has its owner settle publish
+// fail through the cutoff and the same settle then wins in the drain log, the
+// owner counts 0 and the auditor counts 1 (total 1, never 2).
+func TestSettleSeqPublishFailureThroughCutoffCountedOnceInDrainLog(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	endsWithinAMinute(t)
+	ctx := context.Background()
+	ws := storetest.UniqueID("pubfail")
+	who := store.Owner{Node: storetest.UniqueID("node"), Epoch: 1}
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member(who.Node, who.Epoch),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0),
+			"total_credits": int64(1_000_000), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.New(shared, store.Config{
+		LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+		PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute,
+		Allowance: 1_000_000, RequiredTier: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id := store.NewLeaseID()
+	ref := store.LeaseRef{Workspace: ws, LeaseID: id}
+	g, err := s.Grant(ctx, store.GrantRequest{
+		Workspace: ws, LeaseID: id, Region: "us-central1",
+		Owner: who, Amount: 100, KeyStatusVersion: 7,
+	})
+	if err != nil || g.Refused != "" {
+		t.Fatalf("grant lease: %+v %v", g, err)
+	}
+	startedAt := g.Expiry.Add(-20 * time.Second).UTC()
+	clock := &stepClock{t: startedAt}
+
+	digestOf := func(label string) []byte {
+		h := sha256.Sum256([]byte(label))
+		return h[:]
+	}
+	src := &stubAuditorSource{ch: make(chan auditor.Delivery, 128)}
+	pub := &bridgePublisher{ch: src.ch, now: clock.now}
+	rt := newTestAuditorRuntime(t, s, clock.now, 10*time.Millisecond, nil)
+	rt.InitTally(startedAt)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = rt.Run(runCtx, src)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		<-runDone
+	})
+
+	o, err := owner.New(owner.Config{
+		Epoch: who.Epoch, Node: who.Node, Spanner: s,
+		RenewEvery: time.Hour, Window: 30 * time.Second, KeyStatus: 7,
+		Skew: 2 * time.Second, AnswerWait: time.Hour,
+		HoldLife: time.Hour, HeartbeatEvery: 30 * time.Second,
+		Clock: clock.now, Enabled: func(string) bool { return true },
+		NewAuthorization: store.NewAuthorizationID,
+	}, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(o.Stop)
+	l, err := o.Take(id, ws, 100, g.Expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := l.Admit(owner.Admission{Estimate: 20, Stream: true, Boot: []byte("boot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var echoed time.Time
+	for seq := int64(1); seq <= 10; seq++ {
+		hb := owner.HeartbeatOf{
+			GatewaySeq: seq, Hash: digestOf(fmt.Sprintf("%s-%d", adm.Auth, seq)),
+			Usage: seq * 10, Running: seq, Echoed: echoed,
+		}
+		if seq == 1 {
+			hb.Basis = []byte("terms")
+		}
+		d, err := l.Heartbeat(ctx, adm.Auth, hb)
+		if err != nil {
+			t.Fatalf("heartbeat seq %d: %v", seq, err)
+		}
+		echoed = d
+	}
+	pub.waitAllAcked(t, "10 heartbeats")
+
+	// Fail the settle publish through cutoff: the settle record never reaches
+	// the settle log, and l.Settle returns ErrPastCutoff.
+	failedCh := pub.failAll(func() { clock.set(g.Expiry.UTC()) }, errors.New("settle log unavailable"))
+	settleErr := make(chan error, 1)
+	go func() {
+		_, err := l.Settle(ctx, adm.Auth, 15, digestOf("failed-pub"))
+		settleErr <- err
+	}()
+	select {
+	case <-failedCh:
+	case <-time.After(time.Minute):
+		t.Fatal("settle publish failure did not happen within 1m")
+	}
+	o.Stop()
+	if err := <-settleErr; !errors.Is(err, owner.ErrPastCutoff) {
+		t.Fatalf("settle after failed publish through cutoff: err=%v, want ErrPastCutoff", err)
+	}
+
+	// Front door takes the settle to the drain log; the lease drains and the
+	// auditor applies it as the winning settle.
+	if app, err := s.Append(ctx, store.DrainTerminal{
+		Ref: ref, AuthorizationID: adm.Auth, RecordID: "d-pubfail",
+		Kind: "settle", Charge: 15, Estimate: 20,
+		Digest: digestOf("failed-pub"), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+	}); err != nil || app.Refused != "" {
+		t.Fatalf("append drain settle: %+v %v", app, err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, who, ref); err != nil || !ok {
+		t.Fatalf("mark lease draining: ok=%v err=%v", ok, err)
+	}
+	row, _, err := s.ReadLease(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendTick := func(num int64, at time.Time) {
+		t.Helper()
+		data, err := record.Encode(record.Record{
+			Version: record.Version, Lease: id,
+			Kind: record.Tick, TickNumber: num, TickAt: at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := &stubDelivery{lease: id, data: data, pub: at, acked: make(chan struct{})}
+		src.ch <- d
+		d.waitAck(t, fmt.Sprintf("tick %d", num))
+	}
+	sendTick(1, row.FenceTime.Time.Add(time.Minute))
+	sendTick(2, row.FenceTime.Time.Add(2*time.Minute))
+
+	cancelRun()
+	<-runDone
+
+	tlOwner := o.TakeTally()
+	var sum0, sum1, sum2To9, sum10Plus int64
+	for _, tl := range rt.FlushTally(clock.now(), startedAt) {
+		sum0 += tl.DrainSettleSeq0
+		sum1 += tl.DrainSettleSeq1
+		sum2To9 += tl.DrainSettleSeq2To9
+		sum10Plus += tl.DrainSettleSeq10Plus
+	}
+	if tlOwner.SettleSeq0 != 0 || tlOwner.SettleSeq1 != 0 || tlOwner.SettleSeq2To9 != 0 || tlOwner.SettleSeq10Plus != 0 {
+		t.Fatalf("owner counted failed settle: %+v", tlOwner)
+	}
+	if sum0 != 0 || sum1 != 0 || sum2To9 != 0 || sum10Plus != 1 {
+		t.Fatalf("auditor drain settle seq counts = (%d, %d, %d, %d), want (0, 0, 0, 1)",
+			sum0, sum1, sum2To9, sum10Plus)
+	}
+	if total10Plus := tlOwner.SettleSeq10Plus + sum10Plus; total10Plus != 1 {
+		t.Fatalf("combined 10+ settle count = %d, want 1", total10Plus)
+	}
 }

@@ -1716,6 +1716,20 @@ class Settings(BaseSettings):
     # every auditor the one that writes settles, with its switch on.
     fastpath_settle_mark_workspaces: str = ""
     fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whether this service reads the second mark (stream heartbeats live in the
+    # lease) and permits the heartbeat mark admission switches
+    # (docs/design/fast-admission-terminals.md section 5.2, step 12). Requires
+    # fastpath_heartbeat_rules and fastpath_marked_settles.
+    fastpath_marked_heartbeats: bool = False
+    # Whose leased stream authorizations also get the second mark at admission
+    # (docs/design/fast-admission-terminals.md section 5.2, step 12): the
+    # workspaces named, and a percent of all workspaces, by a hash of the id at
+    # step 12. Read at admission only, by this process and, through the edge
+    # policy, by the Go edge: a row keeps the mark it was admitted with. They
+    # move only once every node runs the release that reads the policy's
+    # members, since an older one refuses the whole policy.
+    fastpath_heartbeat_mark_workspaces: str = ""
+    fastpath_heartbeat_mark_percent: int = Field(default=0, ge=0, le=100)
     # Whether the Go edge works marked async-v1 settles out beside Python, and
     # whose settles it also answers itself (docs/design/
     # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
@@ -1737,6 +1751,7 @@ class Settings(BaseSettings):
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_heartbeat_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_edge_settle_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     stage_d_policy_refresh_seconds: int = 60
     stage_d_policy_cert_identity: str = (
@@ -2301,6 +2316,30 @@ class Settings(BaseSettings):
             if any(self.fastpath_covers(value) for value in exclude.union(self.client_events_synthetic_workspace_ids)):
                 raise ValueError("with settles marked, the fast path covers no probe's workspace and none it excludes")
         self._fastpath_settle_mark_workspace_ids = marked
+        heartbeat_marked = frozenset(
+            part.strip() for part in self.fastpath_heartbeat_mark_workspaces.split(",") if part.strip()
+        )
+        if len(heartbeat_marked) > 32 or any(
+            re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in heartbeat_marked
+        ):
+            raise ValueError("invalid fast path heartbeat mark workspace set")
+        if not all(self.fastpath_covers(value) for value in heartbeat_marked):
+            raise ValueError("a fast path heartbeat mark workspace is one the pilot covers")
+        if heartbeat_marked.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path heartbeat mark workspace is not one async settle shadows")
+        if not all(self.fastpath_marks_settles_of(value) for value in heartbeat_marked):
+            raise ValueError("a fast path heartbeat mark workspace is one whose settles are marked")
+        if self.fastpath_marked_heartbeats:
+            if not self.fastpath_heartbeat_rules:
+                raise ValueError("fast path marked heartbeats require fastpath_heartbeat_rules")
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path marked heartbeats require fastpath_marked_settles")
+        if heartbeat_marked or self.fastpath_heartbeat_mark_percent:
+            if not self.fastpath_marked_heartbeats:
+                raise ValueError("fast path heartbeat marks require fastpath_marked_heartbeats")
+            if self.fastpath_heartbeat_mark_percent and self.fastpath_settle_mark_percent != 100:
+                raise ValueError("fast path heartbeat mark percent requires fastpath_settle_mark_percent of 100")
+        self._fastpath_heartbeat_mark_workspace_ids = heartbeat_marked
         return self
 
     @property
@@ -2319,6 +2358,10 @@ class Settings(BaseSettings):
     def fastpath_settle_mark_workspace_ids(self) -> frozenset[str]:
         return self._fastpath_settle_mark_workspace_ids
 
+    @property
+    def fastpath_heartbeat_mark_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_heartbeat_mark_workspace_ids
+
     def fastpath_marks_settles_of(self, workspace_id: str) -> bool:
         """Whether a leased settle of the workspace is to be marked
         (services/fastpath_shares), as the edge's EdgePolicy.MarksSettles."""
@@ -2327,6 +2370,16 @@ class Settings(BaseSettings):
         return marks_settles_of(
             workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
             percent=self.fastpath_settle_mark_percent,
+        )
+
+    def fastpath_marks_heartbeats_of(self, workspace_id: str) -> bool:
+        """Whether a leased stream of the workspace is to get the second mark
+        (services/fastpath_shares), as the edge's EdgePolicy.MarksHeartbeats."""
+        from trusted_router.services.fastpath_shares import marks_heartbeats_of
+
+        return marks_heartbeats_of(
+            workspace_id, workspaces=self._fastpath_heartbeat_mark_workspace_ids,
+            percent=self.fastpath_heartbeat_mark_percent,
         )
 
     def fastpath_covers(self, workspace_id: str) -> bool:
