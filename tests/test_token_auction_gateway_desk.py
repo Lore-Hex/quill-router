@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import random
@@ -4732,3 +4733,69 @@ def test_pg_desk_instant_verification_error_leaves_the_order_and_no_pause_switch
         assert [(g.offer_id, g.quantity, g.price) for g in grants] == [("off-verr", 1, buyer_limit)]
     finally:
         service.close()
+
+
+def test_a_key_check_refusal_of_an_order_a_racing_call_placed_is_not_final() -> None:
+    """Two calls for one order: the first places it and uses the key's room,
+    the second's key check then refuses. That refusal must not read as final
+    for an order that holds the buyer's money."""
+    now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    ceiling = ceiling_price(10_000_000_000, 10_000)
+    placed = Order(
+        order_id="ord-k",
+        grade="advanced",
+        owner="ws-a",
+        batch_id="batch-k",
+        api_key_hash="key-a",
+        state=OrderState(status=OrderStatus.NEW, quantity=1, open=1, granted=0, done=0),
+        limit_price=ceiling,
+        limit_bps=10_000,
+        deadline=now + timedelta(hours=1),
+        on_deadline=OnDeadline.SPOT,
+        hold_microdollars=order_hold(ceiling, [(1_000, 100)]),
+        charged_microdollars=0,
+        sequence=1,
+        created_at=now,
+        updated_at=now,
+    )
+
+    class _RacedBook:
+        def __init__(self, raced_owner: str | None) -> None:
+            self.reads = 0
+            self.raced_owner = raced_owner
+
+        def get_order(self, order_id: str) -> Order | None:
+            self.reads += 1
+            if self.reads == 1 or self.raced_owner is None:
+                return None
+            return dataclasses.replace(placed, owner=self.raced_owner)
+
+        def place_order(self, **_kwargs: Any) -> Order:
+            raise AssertionError("a refused order is never placed")
+
+    class KeyFull(Exception):
+        pass
+
+    def full(_hold: int) -> None:
+        raise KeyFull
+
+    def register(book: _RacedBook) -> None:
+        GatewayDesk(
+            book=book,  # type: ignore[arg-type]
+            pool=None,  # type: ignore[arg-type]
+            apply_ledger=lambda _oid: None,
+            index_level=lambda _g: 10_000_000_000,
+            grades=("advanced",),
+            fee_bps=550,
+        ).register_order(
+            order_id="ord-k", batch_id="batch-k", owner="ws-a", api_key_hash="key-a",
+            grade="advanced", limit_bps=10_000, lifetime_seconds=3600, on_deadline="spot",
+            requests=[(1_000, 100)], check_hold=full,
+        )
+
+    with pytest.raises(OrderOutcomeUnknown):
+        register(_RacedBook("ws-a"))
+    # Nobody placed it, or another workspace did: the refusal stands.
+    for owner in (None, "ws-b"):
+        with pytest.raises(KeyFull):
+            register(_RacedBook(owner))

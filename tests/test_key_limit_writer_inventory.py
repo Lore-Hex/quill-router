@@ -208,6 +208,18 @@ LIMIT_COLUMN_EXCEPTIONS = {
     ('fastpath/testdata/marked_settle_v1.json', '<file>'): (
         "the statements of one marked settle, which Go tests run on the emulator (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_leased_settle_vectors_book_usage_only)"
     ),
+    # Pool orders booked to the placing key's limits (pool_budget): usage and
+    # window usage only, never reserved or a limit column.
+    ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): (
+        "the Pool key hold's and settle's one-row lock: a hinted no-op UPDATE that assigns usage to itself, "
+        "returned to SpannerStore._pool_counters_tx, which runs it (escape) "
+        "(tests/test_key_limit_writer_exceptions.py::test_the_pool_key_lock_assigns_usage_only)"
+    ),
+    ('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx'): (
+        "runs lock_key_row_statement on each shard it reads, then reads limit_micro with the counters to "
+        "check a Pool order against the key's limit (backstop); it writes nothing else "
+        "(tests/test_key_limit_writer_exceptions.py::test_the_pool_key_counter_read_locks_and_reads_only)"
+    ),
 }
 
 #: The source each exception was reviewed at (tests/key_limit_writers.py,
@@ -244,6 +256,8 @@ REVIEWED_FINGERPRINTS = {
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",
     ('fastpath/testdata/marked_settle_v1.json', '<file>'): "d71d4b566a2cf7a642a976c87494424557aa9eadf998ec3e6afdcfe0cf9f5ce9",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
+    ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "38b37bb35cde2213ab871bb0d435d78e7fdd187d298bebbcd05a1cabaea6e7c6",
+    ('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx'): "69232933e4b351220994fe0263b84f6f04f13240a0e7b0e206119f8510571ea3",
 }
 
 KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
@@ -272,6 +286,22 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key')]
     ),
     ("key_limit.sql", "src/trusted_router/storage_postgres.py", "PostgresStore._release_key_hold_tx"): _COUNTER_DML,
+    ("key_limit.sql", "src/trusted_router/storage_postgres.py", "PostgresStore._write_pool_counters_tx"): (
+        _COUNTER_DML
+    ),
+    ("key_limit.sql", "src/trusted_router/storage_gcp.py", "SpannerStore._write_pool_counters_tx"): _COUNTER_DML,
+    ("key_limit.sql", "src/trusted_router/storage_gcp.py", "SpannerStore._pool_counters_tx"): (
+        "a limit-column exception: "
+        + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx')]
+    ),
+    ("key_limit.sql", "src/trusted_router/storage_gcp_counter_dml.py", "lock_key_row_statement"): (
+        "a limit-column exception: "
+        + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement')]
+    ),
+    ("key_limit.escape", "src/trusted_router/storage_gcp_counter_dml.py", "lock_key_row_statement"): (
+        "a limit-column exception: "
+        + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement')]
+    ),
     ("key_limit.sql", "src/trusted_router/storage_postgres.py",
      "PostgresStore.finalize_gateway_authorization.finalize"): _COUNTER_DML,
     ("key_limit.sql", "src/trusted_router/storage_postgres.py",

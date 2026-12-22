@@ -1,12 +1,14 @@
-"""The ledger worker holds Pool orders against the placing key's limits.
+"""The ledger worker books Pool orders to the placing key's limits.
 
 A real order book (PostgreSQL) and the in-memory store: the key's counters
 must follow the order from hold to release, through refusals, partial and
-full fills, and a close that fails once.
+full fills, and closes that fail.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,13 +25,19 @@ from tests.test_token_auction_ledger import (
 )
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import ApiKey
-from trusted_router.token_auction.book import AuctionBook, OutboxKind, key_hold_idempotency_key
+from trusted_router.token_auction.book import (
+    AuctionBook,
+    OutboxKind,
+    key_hold_idempotency_key,
+    key_release_idempotency_key,
+)
 from trusted_router.token_auction.ledger import (
     AuctionLedgerWorker,
     DrainReport,
     KindReport,
-    LedgerError,
     StoreAuctionLedger,
+    _validate_release,
+    hold_event_id,
 )
 from trusted_router.token_auction.lifecycle import OrderStatus
 from trusted_router.token_auction.pricing import usage_cost_microdollars
@@ -67,6 +75,7 @@ def _available(store: InMemoryStore, ws: str) -> int:
 
 
 def _key(store: InMemoryStore, key: ApiKey) -> tuple[int, int]:
+    """(reserved, usage): a Pool order is booked as usage, never reserved."""
     current = store.api_keys.keys[key.hash]
     return current.reserved_microdollars, current.usage_microdollars
 
@@ -112,7 +121,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     [hold_row] = book.list_order_outbox("ord-a")
     assert hold_row.idempotency_key == key_hold_idempotency_key("ord-a")
     assert worker.drain() == DrainReport(hold=KindReport(applied=1))
-    assert _key(store, key) == (50_000, 0)
+    assert _key(store, key) == (0, 50_000)
     assert _available(store, ws) == 950_000
 
     # The key has 50,000 left: a 60,000 order is refused and moves no money.
@@ -120,7 +129,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert worker.drain() == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
     refused = book.get_order("ord-b")
     assert refused is not None and refused.state.status is OrderStatus.REJECTED
-    assert _key(store, key) == (50_000, 0)
+    assert _key(store, key) == (0, 50_000)
     assert _available(store, ws) == 950_000
 
     # Part of ord-a sells, the rest is canceled: the key keeps only the cost.
@@ -128,6 +137,8 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     book.cancel_order("ord-a")
     cost = usage_cost_microdollars(30_000_000, input_tokens=10_000, output_tokens=1_000)
     assert 0 < cost < 50_000
+    release = [r for r in book.list_order_outbox("ord-a") if r.kind is OutboxKind.RELEASE]
+    assert [r.idempotency_key for r in release] == [key_release_idempotency_key("ord-a")]
     assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
     assert _key(store, key) == (0, cost)
     assert _available(store, ws) == 1_000_000 - cost
@@ -135,11 +146,40 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     # A hold the fill uses up entirely: no wallet release, the key still closes.
     _place(book, "ord-c", ws, key, cost, limit_price=30_000_000)
     assert worker.drain().hold.applied == 1
-    assert _key(store, key) == (cost, cost)
+    assert _key(store, key) == (0, 2 * cost)
     _fill(book, input_tokens=10_000, output_tokens=1_000)
     assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
     assert _key(store, key) == (0, 2 * cost)
     assert _available(store, ws) == 1_000_000 - 2 * cost
+
+
+def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
+    """A key hold's release is a key release, so a worker that predates key
+    holds leaves it pending rather than return the money without closing the
+    key. A release a predating book named release: still closes the key."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    _place(book, "ord-n", ws, key, 10_000)
+    assert AuctionLedgerWorker(book, StoreAuctionLedger(store)).drain().hold.applied == 1
+    book.cancel_order("ord-n")
+    hold, release = book.list_order_outbox("ord-n")
+    order = book.get_order("ord-n")
+    assert release.idempotency_key == key_release_idempotency_key("ord-n")
+    assert _validate_release("ord-n", release, (hold, release), order) == (hold, None)
+
+    older = dataclasses.replace(release, idempotency_key="release:ord-n")
+    assert _validate_release("ord-n", older, (hold, older), order) == (hold, None)
+    plain = dataclasses.replace(hold, idempotency_key="hold:ord-n")
+    assert _validate_release("ord-n", release, (plain, release), order)[1] == "idempotency_key_mismatch"
+
+    # Switching key budgets off later does not rename an open order's release.
+    off = AuctionBook(env.pool)
+    _place(book, "ord-m", ws, key, 10_000)
+    off.cancel_order("ord-m")
+    names = [r.idempotency_key for r in off.list_order_outbox("ord-m")]
+    assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
 
 
 def test_switched_off_book_keeps_the_plain_hold(env: LedgerEnv) -> None:
@@ -154,13 +194,17 @@ def test_switched_off_book_keeps_the_plain_hold(env: LedgerEnv) -> None:
     assert worker.drain() == DrainReport(hold=KindReport(applied=1))
     assert _key(store, key) == (0, 0)
     book.cancel_order("ord-plain")
+    release = [r for r in book.list_order_outbox("ord-plain") if r.kind is OutboxKind.RELEASE]
+    assert [r.idempotency_key for r in release] == ["release:ord-plain"]
     assert worker.drain() == DrainReport(release=KindReport(applied=1))
     assert _key(store, key) == (0, 0)
     assert _available(store, ws) == 1_000_000
 
 
+@pytest.mark.parametrize("failure", ["timeout_before", "timeout_after_commit", "damaged"])
 def test_failed_key_close_leaves_the_release_pending_then_completes(
-    env: LedgerEnv, monkeypatch: pytest.MonkeyPatch
+    env: LedgerEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
     store = InMemoryStore()
     ws, key = _buyer(store, limit_microdollars=100_000)
@@ -173,16 +217,29 @@ def test_failed_key_close_leaves_the_release_pending_then_completes(
 
     real = store.settle_pool_key
 
-    def unavailable(*args: Any, **kwargs: Any) -> None:
-        raise LedgerError("store_error", cause_type="StoreUnavailable")
+    def failing(*args: Any, **kwargs: Any) -> None:
+        # Raw store failures, as the store raises them: the ledger translates.
+        if failure == "timeout_after_commit":
+            real(*args, **kwargs)
+        if failure == "damaged":
+            raise ValueError("Pool key hold mismatch")
+        raise TimeoutError("deadline exceeded")
 
-    monkeypatch.setattr(store, "settle_pool_key", unavailable)
-    assert worker.drain() == DrainReport(release=KindReport(failed=1))
+    monkeypatch.setattr(store, "settle_pool_key", failing)
+    with caplog.at_level(logging.WARNING):
+        assert worker.drain() == DrainReport(release=KindReport(failed=1))
     release = [r for r in book.list_order_outbox("ord-f") if r.kind is OutboxKind.RELEASE]
     assert release[0].applied_at is None
     # The wallet credit already landed once and is not repeated.
     assert _available(store, ws) == 1_000_000
-    assert _key(store, key) == (40_000, 0)
+    assert _key(store, key) == (0, 0 if failure == "timeout_after_commit" else 40_000)
+    mismatch = [r for r in caplog.records if "key_settle_mismatch" in r.getMessage()]
+    if failure == "damaged":
+        [record] = mismatch
+        assert record.levelno == logging.ERROR
+        assert hold_event_id(book.book_id(), "ord-f") in record.getMessage()
+    else:
+        assert mismatch == []
 
     monkeypatch.setattr(store, "settle_pool_key", real)
     assert worker.drain() == DrainReport(release=KindReport(applied=1))

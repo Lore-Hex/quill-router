@@ -739,36 +739,55 @@ outlive a request's reservation. What this choice costs:
 
 With `TR_AUCTION_KEY_BUDGETS` on, the book names a keyed order's hold
 instruction `key-hold:<order_id>` (`book.key_hold_idempotency_key`) instead of
-`hold:<order_id>`. The name is part of the immutable instruction, so the
-worker decides from it, not from live settings, whether the order touches
-the key. A worker that predates key holds refuses the name and leaves it
-pending, so the setting goes on only once every running worker knows it.
+`hold:<order_id>`, and its release `key-release:<order_id>`: the book names a
+release after the order's hold row, never after live settings. The names are
+part of the immutable instructions, so the worker decides from them whether
+the order touches the key. A worker that predates key holds refuses both
+names and leaves them pending, so it can never return the money without
+closing the key side. The setting goes on only once every running worker
+knows the names; rolling back below that version strands the key side of
+open keyed orders (a predating book names their releases `release:`, which a
+predating worker applies without closing the key), so turn the setting off
+and let those orders end first.
 
 - **Hold.** The guarded hold debit takes the workspace's money and then, in
   the same transaction and after the credit row (every transaction that
-  writes both takes the credit row first), holds the order against the key
-  (`pool_budget.reserve`). A key without an enforced limit is not touched. A
-  lifetime limit is escrowed across the key's counter shards like any hold.
-  A strict-budget key counts every outstanding hold against each daily,
-  weekly and monthly limit. An ordinary key's windows see only usage, so the
-  hold prepays them; otherwise ordinary requests could spend the same window
-  again. When the key cannot hold the order (or is gone, disabled, expired,
-  or no longer the workspace's), the debit rolls back and the refusal is
-  remembered as for a short balance: the order is rejected and nothing moves.
-  The hold marker remembers which shards hold which part and when.
+  writes both takes the credit row first), books the whole hold as the key's
+  usage (`pool_budget.reserve`): into its lifetime counter and into the
+  daily, weekly and monthly windows current then, spread over the key's
+  counter shards within each shard's share of the lifetime limit. Usage, not
+  `reserved`: `reserved` must keep equalling the open request holds in
+  `tr_reservation`, which the counter auditor, its repair and the reshard
+  check sum. A key without any limit is not touched; alert-only windows are
+  booked but never refuse. The order is refused when the whole key's
+  lifetime limit or an enforced window (a strict-budget key's outstanding
+  request holds included) cannot take it, or when the key is gone, disabled,
+  expired, or no longer the workspace's: the debit rolls back and the
+  refusal is remembered as for a short balance, so the order is rejected and
+  nothing moves. The hold marker remembers each shard's part and the start
+  of each window it was booked to.
 - **Release.** After the release credit (also for a release of zero), the
-  worker closes the key side once (`settle_pool_key`): each shard's part is
-  released and the order's cost booked as the key's usage. A strict key books
-  the cost to the current windows. An ordinary key returns the unused part
-  of its prepayment to the periods it was taken from, never to a later one.
-  A close that fails leaves the release instruction pending, with an error
-  logged, and the next pass repeats it; the release credit is once-only.
+  worker closes the key side once (`settle_pool_key`): the unused part comes
+  back off the lifetime counter, and off each window only while that window
+  still starts where the order was booked; a later period never gets credit
+  for it, and no window start moves back. The cost stays on the shards with
+  the most lifetime headroom, so after a limit cut the refund lands on the
+  shard that went over its share. A close that fails leaves the release
+  instruction pending, and the next pass repeats it; the release credit is
+  once-only. A marker that cannot be read is an error naming the hold's
+  event id: no retry mends it.
 - **Registration.** The control plane admits keys with limits, and refuses
   before placing an order whose hold its limits cannot take now: 403
   `key_limit_exceeded` for the lifetime limit (the gateway does not pass a
   402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
   window. The hold decides; this check only gives the buyer the key-limit
-  answer instead of a short balance.
+  answer instead of a short balance. A refusal of an order that a racing call
+  for the same order has placed meanwhile becomes an unknown outcome, never
+  a final answer. Postgres does not read typed counters yet, so there the
+  hold alone decides.
+
+A key's usage therefore shows an open order at its full hold until the order
+ends, like the workspace's balance.
 
 The outbox table bounds what the exchange can ask the ledger for. It allows
 one hold and one release per order and at most one charge per grant,

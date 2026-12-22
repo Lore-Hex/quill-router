@@ -170,7 +170,7 @@ from trusted_router.storage_gcp_counter_dml import (
     debit_credit_shard,
     debit_workspace_credit,
     insert_entity_dml_at,
-    lock_key_rows_statement,
+    lock_key_row_statement,
     update_entity_body_dml,
 )
 from trusted_router.storage_gcp_counters import (
@@ -4008,20 +4008,19 @@ class SpannerStore(OperationalAnalyticsReads):
     def _hold_pool_key_tx(
         self, tx: Any, workspace_id: str, key_hash: str, amount: int,
     ) -> dict[str, Any]:
-        """Hold a Pool order against its key in the debit's transaction.
+        """Book a Pool order to its key in the debit's transaction.
 
         Returns the budget the hold marker remembers, or raises KeyRefused to
-        roll the debit back.
+        roll the debit back. Every shard is read (the lifetime limit is
+        checked for the whole key), so every shard is locked first.
         """
         key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
         needed = pool_budget.counters_needed(key, workspace_id, key_hash)
-        rows = self._pool_counters_tx(tx, key_hash, needed) if needed else []
+        rows = self._pool_counters_tx(tx, key_hash, list(range(needed))) if needed else []
         budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
         if budget is None:
             raise pool_budget.KeyRefused
-        self._write_pool_counters_tx(
-            tx, key_hash, rows, {shard for shard, part in enumerate(budget["parts"]) if part},
-        )
+        self._write_pool_counters_tx(tx, key_hash, rows, set(pool_budget.part_shards(budget)))
         return budget
 
     def _remember_refusal_tx(self, tx: Any, workspace_id: str, event_id: str) -> str:
@@ -4042,37 +4041,52 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         return "refused"
 
-    def _pool_counters_tx(self, tx: Any, key_hash: str, count: int) -> list[pool_budget.Counter]:
-        """Lock, then read, the key's counter rows to change them in this
-        transaction (lock_key_rows_statement)."""
+    def _pool_counters_tx(
+        self, tx: Any, key_hash: str, shards: list[int],
+    ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, then read the key's counter rows ``shards``.
+
+        One hinted single-row lock each (lock_key_row_statement), in one batch
+        RPC, so the writes that follow never upgrade a shared lock. A missing
+        row matches nothing; the caller decides what that means.
+        """
+        from trusted_router.storage_gcp_batch_dml import execute_batch_dml
+
         pt = self._param_types
-        sql, params, types = lock_key_rows_statement(pt, key_hash, count)
-        tx.execute_update(sql, params=params, param_types=types)
-        return [pool_budget.Counter.from_row(row) for row in tx.execute_sql(
-            "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
-            "day_start, day_usage, week_start, week_usage, month_start, month_usage "
-            "FROM tr_key_limit WHERE key_hash=@kh AND shard>=0 AND shard<@shard_count "
-            "ORDER BY shard",
-            params={"kh": key_hash, "shard_count": count},
-            param_types={"kh": pt.STRING, "shard_count": pt.INT64},
-        )]
+        execute_batch_dml(
+            tx,
+            [lock_key_row_statement(pt, key_hash, shard) for shard in shards],
+            [(0, 1)] * len(shards),
+        )
+        counters = []
+        for shard in shards:
+            for row in tx.execute_sql(
+                "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+                "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+                "FROM tr_key_limit WHERE key_hash=@kh AND shard=@shard",
+                params={"kh": key_hash, "shard": shard},
+                param_types={"kh": pt.STRING, "shard": pt.INT64},
+            ):
+                counters.append(pool_budget.Counter.from_row(row))
+        return counters
 
     def _write_pool_counters_tx(
         self, tx: Any, key_hash: str, rows: list[pool_budget.Counter], shards: set[int],
     ) -> None:
-        # The preceding bounded read and these writes share a serializable
-        # read-write transaction. Only write the shards that own this order.
+        """Write back usage and window usage of the rows locked and read in
+        this transaction: a Pool order is booked as usage, never as
+        ``reserved`` (pool_budget)."""
         pt = self._param_types
         for row in rows:
             if row.shard not in shards:
                 continue
-            params = {"kh": key_hash, "shard": row.shard, "usage": row.usage, "held": row.reserved}
-            types = {"kh": pt.STRING, "shard": pt.INT64, "usage": pt.INT64, "held": pt.INT64}
+            params: dict[str, Any] = {"kh": key_hash, "shard": row.shard, "usage": row.usage}
+            types = {"kh": pt.STRING, "shard": pt.INT64, "usage": pt.INT64}
             for name in pool_budget.WINDOWS:
                 params[name], params[name + "_usage"] = row.windows[name]
                 types[name], types[name + "_usage"] = pt.TIMESTAMP, pt.INT64
             if tx.execute_update(
-                "UPDATE tr_key_limit SET reserved=@held, usage=@usage, "
+                "UPDATE tr_key_limit SET usage=@usage, "
                 "day_start=@daily, day_usage=@daily_usage, week_start=@weekly, week_usage=@weekly_usage, "
                 "month_start=@monthly, month_usage=@monthly_usage, updated_at=CURRENT_TIMESTAMP() "
                 "WHERE key_hash=@kh AND shard=@shard", params=params, param_types=types,
@@ -4088,8 +4102,8 @@ class SpannerStore(OperationalAnalyticsReads):
             if budget is None:
                 return
             if budget["parts"]:
-                rows = self._pool_counters_tx(tx, key_hash, len(budget["parts"]))
-                changed = pool_budget.settle(rows, budget, actual, pool_budget.clock())
+                rows = self._pool_counters_tx(tx, key_hash, pool_budget.part_shards(budget))
+                changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(tx, key_hash, rows, changed)
             budget["actual"] = actual
             # DML, like every other write here: these transactions never mix

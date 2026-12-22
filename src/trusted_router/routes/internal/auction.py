@@ -28,6 +28,7 @@ from trusted_router.auth import SettingsDep, is_api_key_expired
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
+from trusted_router.money import format_money_display, format_money_precise
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
 from trusted_router.scopes import batch_marked, batch_only
@@ -434,19 +435,21 @@ def _key_room_check(settings: Settings, key: ApiKey) -> Callable[[int], None] | 
     into the key-limit answer the ordinary request path gives. 402 is not
     passed through by the gateway, so the lifetime limit answers 403.
     """
-    if not settings.auction_key_budgets or not pool_budget.has_limit(key):
+    if not settings.auction_key_budgets or not pool_budget.enforces_limit(key):
         return None
 
     def check(hold_microdollars: int) -> None:
         now = pool_budget.clock()
-        refusal = pool_budget.room_refusal(
-            key, STORE.typed_key_usage(key.hash), hold_microdollars, now,
-        )
+        try:
+            usage = STORE.typed_key_usage(key.hash)
+        except NotImplementedError:
+            return  # Postgres does not read typed counters yet: the hold decides
+        refusal = pool_budget.room_refusal(key, usage, hold_microdollars, now)
         if refusal is None:
             return
         window, room, decision = refusal
-        need = _dollars(hold_microdollars)
-        left = _dollars(room)
+        need = _money(hold_microdollars)
+        left = _money(room)
         if decision is None:
             raise api_error(
                 403,
@@ -466,8 +469,11 @@ def _key_room_check(settings: Settings, key: ApiKey) -> Callable[[int], None] | 
     return check
 
 
-def _dollars(microdollars: int) -> str:
-    return f"${microdollars / 1_000_000:,.2f}"
+def _money(microdollars: int) -> str:
+    """Whole cents as "$0.10"; a sub-cent amount keeps its digits."""
+    if microdollars % 10_000 == 0:
+        return format_money_display(microdollars)
+    return format_money_precise(microdollars)
 
 
 def register(router: APIRouter) -> None:

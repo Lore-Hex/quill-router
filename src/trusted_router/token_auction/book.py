@@ -226,8 +226,8 @@ MAX_FREE_TEXT_BYTES = 1_000
 # that stores an event id holds 160 characters. A UTF-8 byte bound is also a
 # character bound.
 MAX_ORDER_ID_BYTES = 128
-# The lookup hash of the API key that placed an order: stored, never read by
-# the auction's rules.
+# The lookup hash of the API key that placed an order. No matching rule reads
+# it; the ledger worker holds a key-hold order against that key's limits.
 MAX_API_KEY_HASH_BYTES = 128
 
 
@@ -240,6 +240,26 @@ def key_hold_idempotency_key(order_id: str) -> str:
     A worker that predates key holds refuses the name and leaves it pending.
     """
     return f"key-hold:{order_id}"
+
+
+def key_release_idempotency_key(order_id: str) -> str:
+    """The release instruction's name for an order whose hold is a key hold.
+
+    Like the hold's, the name keeps a worker that predates key holds from
+    applying the release: it would return the money without closing the key
+    side. The book names the release after the order's hold row
+    (``_RELEASE_NAME_SQL``), never after live settings.
+    """
+    return f"key-release:{order_id}"
+
+
+# The release's name, decided by the order's hold row: a key hold gets a key
+# release. Reads the unique idempotency index; binds the order id twice.
+_RELEASE_NAME_SQL = (
+    "CASE WHEN EXISTS (SELECT 1 FROM auction_ledger_outbox h"
+    " WHERE h.idempotency_key = 'key-hold:' || {oid})"
+    " THEN 'key-release:' ELSE 'release:' END || {oid}"
+)
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -884,21 +904,20 @@ def _insert_release(
     created_at: datetime | None = None,
 ) -> None:
     release_amount = hold_microdollars - charged_microdollars
+    name = _RELEASE_NAME_SQL.format(oid="%(order_id)s")
+    params = {"order_id": order_id, "amount": release_amount, "at": created_at}
     if created_at is None:
         conn.execute(
-            """
-            INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key)
-            VALUES ('release', %s, %s, %s)
-            """,
-            [order_id, release_amount, f"release:{order_id}"],
+            "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "  # noqa: S608
+            f"SELECT 'release', %(order_id)s, %(amount)s, {name}",
+            params,
         )
     else:
         conn.execute(
-            """
-            INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
-            VALUES ('release', %s, %s, %s, %s)
-            """,
-            [order_id, release_amount, f"release:{order_id}", created_at],
+            "INSERT INTO auction_ledger_outbox "  # noqa: S608
+            "(kind, order_id, amount_microdollars, idempotency_key, created_at) "
+            f"SELECT 'release', %(order_id)s, %(amount)s, {name}, %(at)s",
+            params,
         )
 
 
@@ -1122,7 +1141,9 @@ def _expire_orders(
         conn.execute(
             """
             INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
-            SELECT 'release', v.order_id, v.amount, 'release:' || v.order_id, v.at
+            SELECT 'release', v.order_id, v.amount, """  # noqa: S608
+            + _RELEASE_NAME_SQL.format(oid="v.order_id")
+            + """, v.at
             FROM unnest(%s::text[], %s::bigint[], %s::timestamptz[]) WITH ORDINALITY
                 AS v(order_id, amount, at, ord)
             ORDER BY v.ord

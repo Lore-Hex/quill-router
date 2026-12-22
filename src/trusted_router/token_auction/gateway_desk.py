@@ -333,7 +333,9 @@ class GatewayDesk:
                 type(exc).__name__,
             )
 
-    def _refuse_new_order(self, order_id: str, owner: str, refusal: BookStopped) -> NoReturn:
+    def _refuse_new_order(
+        self, order_id: str, owner: str, refusal: Exception, *, reason: str = "raced_stop",
+    ) -> NoReturn:
         """Pass on the refusal of a new order, unless the order rests in the book after all.
 
         Another call for the same order may have placed it since this one
@@ -345,7 +347,7 @@ class GatewayDesk:
         except Exception as exc:
             _raise_outcome_unknown(order_id, "raced_read", exc)
         if placed is not None and placed.owner == owner:
-            _raise_outcome_unknown(order_id, "raced_stop", refusal)
+            _raise_outcome_unknown(order_id, reason, refusal)
         raise refusal
 
     def _record_registration(self, order_id: str) -> bool:
@@ -385,7 +387,9 @@ class GatewayDesk:
         """Place an order (or replay an existing one) and attempt its hold at once.
 
         ``check_hold``, when given, is called with a new order's hold before
-        the order is placed; it raises to refuse the order. Replays skip it.
+        the order is placed; it raises to refuse the order. Replays skip it,
+        and a refusal of an order that a racing call has placed meanwhile
+        becomes ``OrderOutcomeUnknown``, never a final answer.
 
         On a replay, the replayed request list is sized at the ceiling the
         order was originally placed with and checked by ``book.place_order``
@@ -427,7 +431,12 @@ class GatewayDesk:
             ceiling = ceiling_price(level, limit_bps)
             hold = order_hold(ceiling, request_pairs)
             if check_hold is not None:
-                check_hold(hold)
+                try:
+                    check_hold(hold)
+                except Exception as exc:
+                    # The same order placed by a racing call has used the
+                    # key's room this check just read.
+                    self._refuse_new_order(order_id, owner, exc, reason="raced_key_check")
             try:
                 order = self._book.place_order(
                     order_id=order_id,

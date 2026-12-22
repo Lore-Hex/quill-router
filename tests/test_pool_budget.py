@@ -1,4 +1,4 @@
-"""The arithmetic of a Pool order held against its key (pool_budget)."""
+"""The arithmetic of a Pool order booked to its key (pool_budget)."""
 
 from __future__ import annotations
 
@@ -30,30 +30,71 @@ def _key(**fields: object) -> ApiKey:
     return key
 
 
-def _row(shard: int, cap: int | None, *, usage: int = 0, reserved: int = 0) -> Counter:
+def _row(
+    shard: int, cap: int | None, *, usage: int = 0, reserved: int = 0,
+    windows: dict[str, tuple[dt.datetime | None, int]] | None = None,
+) -> Counter:
     return Counter(
-        shard, cap, usage, 0, reserved, True, {w: (None, 0) for w in pool_budget.WINDOWS}
+        shard, cap, usage, 0, reserved, True,
+        {w: (None, 0) for w in pool_budget.WINDOWS} | (windows or {}),
     )
 
 
-def test_lifetime_hold_is_escrowed_across_shards_and_settled_per_shard() -> None:
+DAY = dt.datetime(2030, 3, 5, tzinfo=dt.UTC)
+WEEK = dt.datetime(2030, 3, 4, tzinfo=dt.UTC)
+MONTH = dt.datetime(2030, 3, 1, tzinfo=dt.UTC)
+
+
+def _amounts(budget: dict[str, object]) -> list[tuple[int, int]]:
+    return [(part["shard"], part["amount"]) for part in budget["parts"]]  # type: ignore[attr-defined]
+
+
+def test_lifetime_order_is_spread_over_shard_shares_as_usage() -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=3)
     rows = [_row(0, 400, usage=300), _row(1, 300), _row(2, 300, reserved=100)]
     budget = pool_budget.reserve(key, rows, "ws", "kh", 450, NOW)
     assert budget is not None
-    assert budget["parts"] == [100, 300, 50]
-    assert [r.reserved for r in rows] == [100, 300, 150]
-    # The cost is booked to the shards in order of their parts.
-    assert pool_budget.settle(rows, budget, 250, NOW) == {0, 1, 2}
-    assert [(r.reserved, r.usage) for r in rows] == [(0, 400), (0, 150), (100, 0)]
+    assert _amounts(budget) == [(0, 100), (1, 300), (2, 50)]
+    # Booked as usage; the reservations of ordinary requests are untouched.
+    assert [(r.usage, r.reserved) for r in rows] == [(400, 0), (300, 0), (50, 100)]
+    assert all(r.windows["daily"] == (DAY, r.usage - (300 if r.shard == 0 else 0)) for r in rows)
+    assert pool_budget.part_shards(budget) == [0, 1, 2]
+
+    # The cost stays first where the most lifetime room is left (shard 2, 150
+    # free), then in shard order; the unused 200 comes off shard 1.
+    assert pool_budget.settle(rows, budget, 450, 250) == {1}
+    assert [r.usage for r in rows] == [400, 100, 50]
 
 
-def test_lifetime_hold_beyond_the_shards_room_is_refused() -> None:
+def test_after_a_limit_cut_the_refund_lands_on_the_shard_over_its_share() -> None:
+    key = _key(limit_microdollars=1_000, usage_shard_count=2)
+    rows = [_row(0, 500), _row(1, 500)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 800, NOW)
+    assert budget is not None and _amounts(budget) == [(0, 500), (1, 300)]
+
+    # The limit is cut to 600 while the order is open: the partition takes the
+    # 200 deficit off the larger share (storage_gcp_counters.partition_key_limit).
+    rows[0].cap, rows[1].cap = 300, 300
+    pool_budget.settle(rows, budget, 800, 500)
+    # The order's cost stays where there is room; the 300 unused comes off
+    # the shard that was 200 over, which gains only 100: the key's 600 total
+    # less its 500 spent.
+    assert [r.usage for r in rows] == [200, 300]
+    assert sum(max(0, r.cap - r.consumed()) for r in rows if r.cap is not None) == 100
+
+
+def test_lifetime_order_beyond_the_key_or_the_shards_is_refused() -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=2)
     rows = [_row(0, 500, usage=400), _row(1, 500, reserved=450)]
     assert pool_budget.reserve(key, rows, "ws", "kh", 151, NOW) is None
-    assert [r.reserved for r in rows] == [0, 450]
+    assert [(r.usage, r.reserved) for r in rows] == [(400, 0), (0, 450)]
     assert pool_budget.reserve(key, rows, "ws", "kh", 150, NOW) is not None
+
+    # A shard over its share after a cut does not hide behind another's room.
+    key = _key(limit_microdollars=600, usage_shard_count=2)
+    rows = [_row(0, 300, usage=500), _row(1, 300)]
+    assert pool_budget.reserve(key, rows, "ws", "kh", 101, NOW) is None
+    assert pool_budget.reserve(key, rows, "ws", "kh", 100, NOW) is not None
 
 
 def test_counters_that_do_not_match_the_key_refuse(caplog: pytest.LogCaptureFixture) -> None:
@@ -69,36 +110,81 @@ def test_strict_windows_count_outstanding_reservations() -> None:
     rows = [_row(0, None, reserved=700)]
     assert pool_budget.reserve(key, rows, "ws", "kh", 301, NOW) is None
     budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
-    assert budget is not None and budget["strict"] is True
-    assert rows[0].windows["daily"] == (None, 0)
+    assert budget is not None and _amounts(budget) == [(0, 300)]
+    assert (rows[0].usage, rows[0].reserved, rows[0].windows["daily"]) == (300, 700, (DAY, 300))
 
 
-def test_settle_skips_a_shard_that_lost_its_reservation(caplog: pytest.LogCaptureFixture) -> None:
-    budget = {"key": "kh", "parts": [100, 50], "strict": True, "at": NOW.isoformat()}
-    rows = [_row(0, None, reserved=100)]  # shard 1 is gone
+def test_a_window_a_faster_clock_turned_keeps_its_start() -> None:
+    tomorrow = DAY + dt.timedelta(days=1)
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None, windows={"daily": (tomorrow, 200), "weekly": (WEEK, 50)})]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None
+    # Booked into the newer day, and that start is what the refund matches.
+    assert rows[0].windows == {
+        "daily": (tomorrow, 500), "weekly": (WEEK, 350), "monthly": (MONTH, 300),
+    }
+    pool_budget.settle(rows, budget, 300, 100)
+    assert rows[0].windows == {
+        "daily": (tomorrow, 300), "weekly": (WEEK, 150), "monthly": (MONTH, 100),
+    }
+
+
+def test_settle_never_moves_a_window_start_back() -> None:
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None
+    later = DAY + dt.timedelta(days=1)
+    rows[0].windows["daily"] = (later, 40)  # the next day's usage, booked by a request
+    pool_budget.settle(rows, budget, 300, 100)
+    assert rows[0].windows["daily"] == (later, 40)
+    assert rows[0].windows["weekly"] == (WEEK, 100)
+
+
+def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCaptureFixture) -> None:
+    key = _key(limit_microdollars=1_000, usage_shard_count=2)
+    rows = [_row(0, 100), _row(1, 900)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None and _amounts(budget) == [(0, 100), (1, 200)]
+    rows[0].usage = 30  # a repair or a reshard moved most of it
     with caplog.at_level(logging.ERROR):
-        assert pool_budget.settle(rows, budget, 120, NOW) == {0}
-    assert (rows[0].reserved, rows[0].usage) == (0, 100)
-    assert "pool_budget.reservation_missing" in caplog.text
+        assert pool_budget.settle([rows[0]], budget, 300, 0) == {0}
+    assert rows[0].usage == 0
+    assert caplog.text.count("pool_budget.refund_short") == 2
 
 
 def test_pending_validates_the_marker() -> None:
-    budget = {"key": "kh", "parts": [100], "strict": False, "at": NOW.isoformat()}
+    key = _key(limit_microdollars=1_000)
+    budget = pool_budget.reserve(key, [_row(0, 1_000)], "ws", "kh", 100, NOW)
+    assert budget is not None
     marker = {"workspace_id": "ws", "pool_budget": budget}
     assert pool_budget.pending(marker, "ws", "kh", 100, 40) is budget
     for args in (("ws2", "kh", 100, 40), ("ws", "other", 100, 40), ("ws", "kh", 90, 40),
-                 ("ws", "kh", 100, 101), ("ws", "kh", 100, -1)):
+                 ("ws", "kh", 100, 101), ("ws", "kh", 100, -1), ("ws", "kh", 100, 4.0)):
         with pytest.raises(ValueError):
-            pool_budget.pending(marker, *args)
+            pool_budget.pending(marker, *args)  # type: ignore[arg-type]
     budget["actual"] = 40
     assert pool_budget.pending(marker, "ws", "kh", 100, 40) is None
     with pytest.raises(ValueError):
         pool_budget.pending(marker, "ws", "kh", 100, 41)
-    unlimited = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": [], "strict": False,
+    unlimited = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": [],
                                                        "at": NOW.isoformat()}}
     assert pool_budget.pending(unlimited, "ws", "kh", 100, 40) is not None
     with pytest.raises(ValueError):
         pool_budget.pending({"workspace_id": "ws", "outcome": "refused"}, "ws", "kh", 100, 0)
+
+
+@pytest.mark.parametrize("damage", [
+    {"amount": "100"}, {"amount": 0}, {"shard": -1}, {"shard": True}, {"starts": None},
+    {"starts": {"daily": "x", "weekly": "x", "monthly": "x"}}, {"starts": {"daily": 1}},
+])
+def test_a_damaged_marker_is_a_mismatch_never_a_crash(damage: dict[str, object]) -> None:
+    good = {"shard": 0, "amount": 100, "starts": {w: DAY.isoformat() for w in pool_budget.WINDOWS}}
+    for parts in ([good | damage], [good, good], ["part"], [None]):
+        marker = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": parts}}
+        with pytest.raises(ValueError, match="Pool key hold mismatch"):
+            pool_budget.pending(marker, "ws", "kh", 100 * len(parts), 0)
 
 
 def test_room_refusal_names_the_limit_that_binds() -> None:
@@ -113,3 +199,6 @@ def test_room_refusal_names_the_limit_that_binds() -> None:
     window, room, decision = pool_budget.room_refusal(daily, usage, 101, NOW) or ("", 0, None)
     assert (window, room) == ("daily", 100)
     assert decision is not None and decision.window == "daily" and not decision.allowed
+
+    alert = _key(limit_daily_microdollars=1_000, budget_alert_only=True)
+    assert pool_budget.room_refusal(alert, usage, 10_000, NOW) is None

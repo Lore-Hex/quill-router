@@ -2653,7 +2653,6 @@ class InMemoryStore:
         )]
 
     def _save_pool_counter(self, key: ApiKey, row: pool_budget.Counter) -> None:
-        key.reserved_microdollars = row.reserved
         key.usage_microdollars = row.usage
         self.api_keys.window_usage[key.hash] = {
             w: [start, used] for w, (start, used) in row.windows.items() if start is not None
@@ -2669,7 +2668,7 @@ class InMemoryStore:
             key = self.api_keys.keys.get(key_hash)
             if key is not None and budget["parts"]:
                 rows = self._pool_counters(key)
-                if pool_budget.settle(rows, budget, actual, pool_budget.clock()):
+                if pool_budget.settle(rows, budget, held, actual):
                     self._save_pool_counter(key, rows[0])
             budget["actual"] = actual
 

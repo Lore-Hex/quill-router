@@ -76,6 +76,7 @@ from trusted_router.token_auction.book import (
     OutboxKind,
     RuleError,
     key_hold_idempotency_key,
+    key_release_idempotency_key,
 )
 from trusted_router.token_auction.lifecycle import GrantStatus, OrderStatus, is_whole
 
@@ -717,8 +718,12 @@ def _validate_release(
     # order.owner is immutable once placed.
     if not isinstance(order.owner, str) or not order.owner:
         return None, "order_missing_owner"
-    # idempotency_key is immutable on the outbox row.
-    if instr.idempotency_key != f"release:{order_id}":
+    # idempotency_key is immutable on the outbox row. A key hold's release is
+    # named key-release (the book reads the hold row); a book that predates key
+    # holds names every release release:, which closes the key side as well.
+    if instr.idempotency_key not in (
+        f"release:{order_id}", key_release_idempotency_key(order_id)
+    ):
         return None, "idempotency_key_mismatch"
     # Every earlier row was already committed (serialized on the order lock before the release was
     # written) and applied before pending returned this release first; applied_at only moves NULL -> non-NULL.
@@ -731,6 +736,11 @@ def _validate_release(
     hold = holds[0]
     if hold.idempotency_key != f"hold:{order_id}" and not (
         order.api_key_hash and hold.idempotency_key == key_hold_idempotency_key(order_id)
+    ):
+        return None, "idempotency_key_mismatch"
+    if (
+        instr.idempotency_key == key_release_idempotency_key(order_id)
+        and hold.idempotency_key != key_hold_idempotency_key(order_id)
     ):
         return None, "idempotency_key_mismatch"
     # Hold was created before release and applied before pending returned release first; applied_at only moves one way.
@@ -1252,7 +1262,18 @@ class AuctionLedgerWorker:
                 )
             except Exception as exc:
                 if _is_foreseen_ledger_error(exc):
-                    return self._record_ledger_failure(instr, order.owner, event_id, exc, counts)
+                    key_event_id = hold_event_id(book_id, order_id)
+                    if _ledger_error_fields(exc)[1] == "pool_key_hold_mismatch":
+                        # Retrying cannot mend the marker: the release stays
+                        # pending until an operator reads the hold's marker.
+                        logger.error(
+                            "auction_ledger.key_settle_mismatch outbox_id=%d order_id=%s "
+                            "workspace_id=%s hold_event_id=%s",
+                            instr.outbox_id, order_id, order.owner, key_event_id,
+                        )
+                    return self._record_ledger_failure(
+                        instr, order.owner, key_event_id, exc, counts
+                    )
                 raise
         self._book.mark_ledger_instruction_applied(instr.outbox_id)
         logger.info(

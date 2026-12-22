@@ -5792,14 +5792,15 @@ class PostgresStore(OperationalAnalyticsReads):
 
     @staticmethod
     def _pool_counters_tx(
-        conn: Any, workspace_id: str, key_hash: str, count: int,
+        conn: Any, workspace_id: str, key_hash: str, shards: list[int],
     ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, and read the key's counter rows ``shards``."""
         rows = conn.execute(
             "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
             "day_start, day_usage, week_start, week_usage, month_start, month_usage "
             "FROM tr_key_limit WHERE workspace_id = %s AND key_hash = %s "
-            "AND shard >= 0 AND shard < %s ORDER BY shard FOR UPDATE",
-            (workspace_id, key_hash, count),
+            "AND shard = ANY(%s) ORDER BY shard FOR UPDATE",
+            (workspace_id, key_hash, shards),
         ).fetchall()
         return [pool_budget.Counter.from_row(row) for row in rows]
 
@@ -5808,6 +5809,8 @@ class PostgresStore(OperationalAnalyticsReads):
         conn: Any, workspace_id: str, key_hash: str,
         rows: list[pool_budget.Counter], shards: set[int],
     ) -> None:
+        """Write back usage and window usage only: a Pool order is booked as
+        usage, never as ``reserved`` (pool_budget)."""
         for row in rows:
             if row.shard not in shards:
                 continue
@@ -5816,12 +5819,11 @@ class PostgresStore(OperationalAnalyticsReads):
                 start, used = row.windows[name]
                 windows.extend((start, _int8_param(used)))
             if conn.execute(
-                "UPDATE tr_key_limit SET reserved = %s, usage = %s, day_start = %s, day_usage = %s, "
+                "UPDATE tr_key_limit SET usage = %s, day_start = %s, day_usage = %s, "
                 "week_start = %s, week_usage = %s, month_start = %s, month_usage = %s, "
                 "updated_at = CURRENT_TIMESTAMP "
                 "WHERE workspace_id = %s AND key_hash = %s AND shard = %s",
-                (_int8_param(row.reserved), _int8_param(row.usage), *windows,
-                 workspace_id, key_hash, row.shard),
+                (_int8_param(row.usage), *windows, workspace_id, key_hash, row.shard),
                 prepare=False,
             ).rowcount != 1:
                 raise RuntimeError("lost Pool key counter")
@@ -5837,8 +5839,10 @@ class PostgresStore(OperationalAnalyticsReads):
             # Postgres deletes the typed rows with the key. Never recreate them:
             # a missing row is logged and skipped by settle.
             if budget["parts"]:
-                rows = self._pool_counters_tx(conn, workspace_id, key_hash, len(budget["parts"]))
-                changed = pool_budget.settle(rows, budget, actual, pool_budget.clock())
+                rows = self._pool_counters_tx(
+                    conn, workspace_id, key_hash, pool_budget.part_shards(budget),
+                )
+                changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(conn, workspace_id, key_hash, rows, changed)
             budget["actual"] = actual
             self._write_entity_tx(conn, "stripe_event", event_id, marker)
@@ -5933,20 +5937,22 @@ class PostgresStore(OperationalAnalyticsReads):
     def _hold_pool_key_tx(
         self, conn: Any, workspace_id: str, key_hash: str, amount: int,
     ) -> dict[str, Any]:
-        """Hold a Pool order against its key in the debit's transaction.
+        """Book a Pool order to its key in the debit's transaction.
 
         Returns the budget the hold marker remembers, or raises KeyRefused to
         roll the debit back.
         """
         key = self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True)
         needed = pool_budget.counters_needed(key, workspace_id, key_hash)
-        rows = self._pool_counters_tx(conn, workspace_id, key_hash, needed) if needed else []
+        rows = (
+            self._pool_counters_tx(conn, workspace_id, key_hash, list(range(needed)))
+            if needed else []
+        )
         budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
         if budget is None:
             raise pool_budget.KeyRefused
         self._write_pool_counters_tx(
-            conn, workspace_id, key_hash, rows,
-            {shard for shard, part in enumerate(budget["parts"]) if part},
+            conn, workspace_id, key_hash, rows, set(pool_budget.part_shards(budget)),
         )
         return budget
 

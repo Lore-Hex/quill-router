@@ -147,6 +147,37 @@ def test_the_key_reserve_writes_no_limit(count: int, rows: list[tuple[Any, ...]]
         assert transaction.mutations == []
 
 
+# --- Pool orders booked to the key (pool_budget) ----------------------------
+
+
+def test_the_pool_key_lock_assigns_usage_only() -> None:
+    from trusted_router.storage_gcp_counter_dml import lock_key_row_statement
+
+    sql, params, _types = lock_key_row_statement(_ParamTypes(), "kh", 3)
+    assert written_columns(sql) == {"usage"}
+    assert params == {"kh": "kh", "shard": 3}
+
+
+class _BatchCapture(_Capture):
+    """A capture whose batch DML reports success, as Spanner's status does."""
+
+    def batch_update(self, statements: list[Any], *args: Any, **kwargs: Any) -> tuple[Any, list[int]]:
+        _status, counts = super().batch_update(statements)
+        return SimpleNamespace(code=0, message="", details=()), counts
+
+
+def test_the_pool_key_counter_read_locks_and_reads_only() -> None:
+    from trusted_router.storage_gcp import SpannerStore
+
+    row = (0, 10, 0, 0, 0, True, None, 0, None, 0, None, 0)
+    transaction = _BatchCapture(rows=[row])
+    store = SimpleNamespace(_param_types=_ParamTypes())
+    counters = SpannerStore._pool_counters_tx(store, transaction, "kh", [0, 1])  # type: ignore[arg-type]
+    assert [counter.cap for counter in counters] == [10, 10]
+    assert [written_columns(sql) for sql in transaction.statements] == [{"usage"}, {"usage"}, set(), set()]
+    assert transaction.mutations == []
+
+
 # --- storage_gcp_strict_budget -----------------------------------------------
 
 

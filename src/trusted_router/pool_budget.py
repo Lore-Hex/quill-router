@@ -3,26 +3,27 @@
 A Pool order takes its money up front: the ledger worker debits the buyer's
 workspace by the most the order could cost (its hold) and credits back what is
 left when the order ends. When the key that placed the order has a spend limit,
-the same guarded debit also holds the order against the key, in the same
-transaction as the wallet marker, so the key side exists exactly when the
-money moved.
+the same guarded debit charges the key the same way, in the same transaction as
+the wallet marker, so the key side exists exactly when the money moved:
 
-An order is one purchase, not a new reservation for each grant:
+* The whole hold is booked as the key's usage at once, into its lifetime
+  counter and into the daily, weekly and monthly windows current then. Like
+  any usage it is spread over the key's counter shards within each shard's
+  share of the lifetime limit, and the order is refused, with no debit, when
+  the key's lifetime limit or an enforced window cannot take it.
+* When the order ends, the unused part is taken back off: off the lifetime
+  counter, and off each window only while that window is still the period it
+  was booked to. A new period never gets credit for an earlier period's
+  unused hold, and no window start ever moves back.
 
-* The lifetime limit is escrowed across the key's counter shards like any
-  other hold. The marker remembers which shards own which part; neither a
-  limit edit nor another order changes that.
-* A strict-budget key counts every outstanding reservation against each UTC
-  window, across rollovers, and books the order's actual cost into the
-  windows current when it closes.
-* An ordinary key's windows see only usage, so the order prepays them at
-  entry (otherwise ordinary requests could spend the same window again) and
-  returns the unused part to the *same* periods when it closes. A new period
-  never gets credit for an earlier period's unused hold.
+Booking usage, not ``reserved``, keeps the typed-counter invariant (``reserved``
+equals the open request holds in ``tr_reservation``) that the auditor, its
+repair and the reshard check rely on. A key's usage therefore shows an open
+order at its full hold until the order ends.
 
 Nothing here may keep money from moving. A refusal refuses the order with no
-debit; a damaged counter at close is logged and skipped, because the buyer's
-unused hold is returned by the same release.
+debit; a counter that cannot take its refund at close is logged and skipped,
+because the buyer's unused money is returned by the same release.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from trusted_router.spend_windows import (
     window_floors,
 )
 from trusted_router.storage_gcp_counters import key_usage_shard_count
+from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,10 @@ class Counter:
         start, usage = self.windows[window]
         return usage if start is not None and start >= floor else 0
 
+    def consumed(self) -> int:
+        """What counts against the shard's share of the lifetime limit."""
+        return self.usage + self.reserved + (self.byok if self.include_byok else 0)
+
 
 def _utc(value: Any) -> datetime | None:
     if value is None:
@@ -97,7 +103,7 @@ def clock() -> datetime:
 
 
 class KeyRefused(Exception):
-    """The key cannot hold the order: roll back the debit, remember the refusal."""
+    """The key cannot take the order: roll back the debit, remember the refusal."""
 
 
 def require_pool_hold(kind: str, remember_refusal: bool, key_hash: str) -> None:
@@ -118,15 +124,22 @@ def _usable(key: ApiKey | None, workspace_id: str, key_hash: str) -> bool:
 
 
 def has_limit(key: ApiKey) -> bool:
-    """Whether a Pool order must be held against this key's counters."""
+    """Whether a Pool order is booked to this key's counters: any lifetime or
+    window limit, alert-only windows included, so their alerts and a later
+    switch to enforcement see the order."""
+    return has_spend_limit(key)
+
+
+def enforces_limit(key: ApiKey) -> bool:
+    """Whether some limit of the key can refuse a Pool order."""
     return key.limit_microdollars is not None or bool(enforced_window_limits(key))
 
 
 def counters_needed(key: ApiKey | None, workspace_id: str, key_hash: str) -> int:
     """How many counter rows ``reserve`` needs: 0 when it decides without them.
 
-    A key without an enforced limit keeps today's behaviour: its counters are
-    not read or written, so ordinary keys do not contend with Pool holds.
+    A key without any limit keeps today's behaviour: its counters are not read
+    or written, so ordinary keys do not contend with Pool holds.
     """
     if not _usable(key, workspace_id, key_hash):
         return 0
@@ -145,16 +158,17 @@ def reserve(
 ) -> dict[str, Any] | None:
     """Plan the key side of a hold on transaction-local copies of its rows.
 
-    ``rows`` are the first ``counters_needed`` shards. Returns the budget to
-    remember with the debit, or None to refuse the order. The caller writes
-    the changed rows only if the wallet debit also wins. A budget with no
-    parts means the key had no enforced limit: nothing was held against it.
+    ``rows`` are all ``counters_needed`` shards. Returns the budget to
+    remember with the debit, or None to refuse the order; the shards in its
+    parts are the rows changed. The caller writes them only if the wallet
+    debit also wins. A budget with no parts means the key has no limit:
+    nothing was booked to it.
     """
     if not _usable(key, workspace_id, key_hash):
         return None
     assert key is not None
     if not has_limit(key):
-        return {"key": key_hash, "parts": [], "strict": False, "at": now.isoformat()}
+        return {"key": key_hash, "parts": [], "at": now.isoformat()}
     shard_count = counters_needed(key, workspace_id, key_hash)
     limit = key.limit_microdollars
     if (
@@ -164,8 +178,8 @@ def reserve(
         or any((r.cap is None) != (limit is None) for r in rows)
         or (limit is not None and sum(r.cap or 0 for r in rows) != limit)
     ):
-        # Refusing moves no money; holding against counters that do not
-        # match the key's limits could let it overspend.
+        # Refusing moves no money; booking to counters that do not match the
+        # key's limits could let it overspend.
         logger.error(
             "pool_budget.counters_mismatch key_hash=%s shards=%d rows=%d",
             key_hash, shard_count, len(rows),
@@ -177,25 +191,59 @@ def reserve(
         used = sum(r.current(window, floors[window]) for r in rows)
         if used + outstanding + amount > cap:
             return None
-    # Lifetime headroom is escrowed across shards. Remember which counters
-    # own this hold; neither cap edits nor another order may change that.
-    remaining = amount
+    amounts = [0] * len(rows)
+    if limit is None:
+        amounts[0] = amount  # windows sum over every shard
+    else:
+        # The whole key first (a shard over its share after a limit cut must
+        # not hide behind another's headroom), then each shard's share.
+        if sum(r.consumed() for r in rows) + amount > limit:
+            return None
+        remaining = amount
+        for index, row in enumerate(rows):
+            amounts[index] = min(remaining, max(0, (row.cap or 0) - row.consumed()))
+            remaining -= amounts[index]
+        if remaining:
+            return None
     parts = []
-    for row in rows:
-        available = remaining
-        if row.cap is not None:
-            available = row.cap - row.usage - row.reserved - (row.byok if row.include_byok else 0)
-        part = min(remaining, max(0, available))
-        parts.append(part)
-        remaining -= part
-    if remaining:
-        return None
-    for row, part in zip(rows, parts, strict=True):
-        row.reserved += part
-        if part and not key.budget_strict:
-            for name, floor in floors.items():
-                row.windows[name] = (floor, row.current(name, floor) + part)
-    return {"key": key_hash, "parts": parts, "strict": bool(key.budget_strict), "at": now.isoformat()}
+    for row, part in zip(rows, amounts, strict=True):
+        if not part:
+            continue
+        row.usage += part
+        starts = {}
+        for name, floor in floors.items():
+            start, used = row.windows[name]
+            # As a settle books usage: a stale window rolls to its floor; a
+            # current one (a faster clock's included) keeps its start.
+            row.windows[name] = (
+                (floor, part) if start is None or start < floor else (start, used + part)
+            )
+            starts[name] = row.windows[name][0].isoformat()  # type: ignore[union-attr]
+        parts.append({"shard": row.shard, "amount": part, "starts": starts})
+    return {"key": key_hash, "parts": parts, "at": now.isoformat()}
+
+
+def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str, datetime]]]:
+    """The remembered parts, checked whole before any arithmetic."""
+    try:
+        parsed = []
+        for part in budget["parts"]:
+            shard, held, starts = part["shard"], part["amount"], part["starts"]
+            if (
+                type(shard) is not int or shard < 0 or type(held) is not int or held <= 0
+                or not isinstance(starts, dict) or set(starts) != set(WINDOWS)
+            ):
+                raise ValueError("bad part")
+            parsed.append((shard, held, {
+                name: datetime.fromisoformat(starts[name]).astimezone(UTC) for name in WINDOWS
+            }))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Pool key hold mismatch") from exc
+    shards = [shard for shard, _held, _starts in parsed]
+    if parsed and (sum(held for _shard, held, _starts in parsed) != amount
+                   or len(set(shards)) != len(shards)):
+        raise ValueError("Pool key hold mismatch")
+    return parsed
 
 
 def pending(
@@ -212,11 +260,11 @@ def pending(
     if (
         not isinstance(budget, dict) or budget.get("key") != key_hash
         or not isinstance(budget.get("parts"), list)
+        or type(amount) is not int or type(actual) is not int
         or not 0 <= actual <= amount
-        or (budget["parts"] and sum(budget["parts"]) != amount)
-        or any(not isinstance(part, int) or part < 0 for part in budget["parts"])
     ):
         raise ValueError("Pool key hold mismatch")
+    _parts(budget, amount)
     if "actual" in budget:
         if budget["actual"] != actual:
             raise ValueError("conflicting Pool key settlement")
@@ -224,36 +272,60 @@ def pending(
     return budget
 
 
-def settle(rows: list[Counter], budget: dict[str, Any], actual: int, now: datetime) -> set[int]:
-    """Turn the remembered hold into spend once, a zero refund included.
+def part_shards(budget: dict[str, Any]) -> list[int]:
+    """The shards a ``pending`` budget booked to, in ascending order."""
+    return sorted(part["shard"] for part in budget["parts"])
 
-    Returns the shards it changed. A shard whose row is gone or holds less
-    than its part is logged and skipped: the order's money still has to move.
+
+def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int) -> set[int]:
+    """Take the unused part of a ``pending`` budget back off the key, once.
+
+    ``rows`` are the budget's part shards. The order's cost stays on the
+    shards with the most lifetime headroom, so a shard pushed over its share
+    by a limit cut takes the refund and no other shard gains headroom the
+    key as a whole does not have. Returns the shards it changed. A row that
+    is gone or holds less usage than its refund is logged and skipped as far
+    as it falls short: the key keeps that much extra usage, and the order's
+    money still moves.
     """
-    opened = window_floors(datetime.fromisoformat(budget["at"]).astimezone(UTC))
-    floors = window_floors(now)
+    parts = _parts(budget, amount)
     by_shard = {row.shard: row for row in rows}
-    changed: set[int] = set()
-    remaining = actual
-    for shard, part in enumerate(budget["parts"]):
-        if not part:
-            continue
-        cost = min(remaining, part)
-        remaining -= cost
+
+    def room(shard: int) -> float:
         row = by_shard.get(shard)
-        if row is None or row.reserved < part:
+        if row is None or row.cap is None:
+            return float("inf")
+        return row.cap - row.consumed()
+
+    cost = actual
+    refunds: dict[int, int] = {}
+    for shard, held, _starts in sorted(parts, key=lambda p: (-room(p[0]), p[0])):
+        kept = min(cost, held)
+        cost -= kept
+        refunds[shard] = held - kept
+    changed: set[int] = set()
+    for shard, _held, starts in parts:
+        refund = refunds[shard]
+        if not refund:
+            continue
+        row = by_shard.get(shard)
+        if row is None:
             logger.error(
-                "pool_budget.reservation_missing key_hash=%s shard=%d part=%d",
-                budget.get("key"), shard, part,
+                "pool_budget.refund_short key_hash=%s shard=%d refund=%d left=%d",
+                budget.get("key"), shard, refund, refund,
             )
             continue
-        row.reserved -= part
-        row.usage += cost
-        for name, floor in floors.items():
-            if budget["strict"]:
-                row.windows[name] = (floor, row.current(name, floor) + cost)
-            elif opened[name] == floor:
-                row.windows[name] = (floor, max(0, row.current(name, floor) - (part - cost)))
+        taken = min(refund, row.usage)
+        row.usage -= taken
+        if taken < refund:
+            logger.error(
+                "pool_budget.refund_short key_hash=%s shard=%d refund=%d left=%d",
+                budget.get("key"), shard, refund, refund - taken,
+            )
+        for name in WINDOWS:
+            start, used = row.windows[name]
+            if start == starts[name]:
+                row.windows[name] = (start, max(0, used - refund))
         changed.add(shard)
     return changed
 

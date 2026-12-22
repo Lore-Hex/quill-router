@@ -1,7 +1,9 @@
-"""Pool orders held against the placing key's spend limits, on every backend.
+"""Pool orders booked to the placing key's spend limits, on every backend.
 
-The guarded hold debit takes the key side in the same transaction as the
-money; ``settle_pool_key`` releases it at the order's end and books the cost.
+The guarded hold debit books the whole hold as the key's usage in the same
+transaction as the money; ``settle_pool_key`` takes the unused part back off
+at the order's end. ``reserved`` is never touched: it must keep equalling the
+open request holds the typed-counter auditor sums.
 """
 
 from __future__ import annotations
@@ -93,7 +95,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> type[_Clock]:
     return _Clock
 
 
-def test_lifetime_limit_holds_refuses_and_books_actual(
+def test_lifetime_limit_books_refuses_and_returns_the_unused_part(
     store: Store, workspace_id: str, unique: str
 ) -> None:
     _funded(store, workspace_id, unique)
@@ -102,24 +104,27 @@ def test_lifetime_limit_holds_refuses_and_books_actual(
     second = hold_event_id(unique, "ord-b")
 
     assert _hold(store, workspace_id, key, 600, first) is HoldOutcome.ACCEPTED
-    assert _counters(store, workspace_id, key)["reserved"] == 600
+    assert _counters(store, workspace_id, key) == {
+        "usage": 600, "reserved": 0, "daily": 600, "weekly": 600, "monthly": 600,
+    }
     assert _available(store, workspace_id) == 9_400
 
-    # 600 held + 600 more would pass the 1,000 limit: refused, no money moves,
-    # and the refusal is remembered like a short balance.
+    # 600 booked + 600 more would pass the 1,000 limit: refused, no money moves.
     assert _hold(store, workspace_id, key, 600, second) is HoldOutcome.REFUSED
     assert _available(store, workspace_id) == 9_400
-    assert _counters(store, workspace_id, key)["reserved"] == 600
-    assert _hold(store, workspace_id, key, 600, second) is HoldOutcome.REFUSED
+    assert _counters(store, workspace_id, key)["usage"] == 600
 
     _settle(store, workspace_id, key, first, 600, 250)
     after = _counters(store, workspace_id, key)
-    assert (after["reserved"], after["usage"]) == (0, 250)
+    assert (after["usage"], after["reserved"], after["daily"]) == (250, 0, 250)
 
-    third = hold_event_id(unique, "ord-c")
-    assert _hold(store, workspace_id, key, 751, third) is HoldOutcome.REFUSED
-    fourth = hold_event_id(unique, "ord-d")
-    assert _hold(store, workspace_id, key, 750, fourth) is HoldOutcome.ACCEPTED
+    # The refusal is remembered like a short balance, even now that it fits.
+    # (The workspace's money comes back with the order's release, not here.)
+    assert _hold(store, workspace_id, key, 600, second) is HoldOutcome.REFUSED
+    assert _available(store, workspace_id) == 9_400
+    assert _hold(store, workspace_id, key, 751, hold_event_id(unique, "ord-c")) is HoldOutcome.REFUSED
+    assert _hold(store, workspace_id, key, 750, hold_event_id(unique, "ord-d")) is HoldOutcome.ACCEPTED
+    assert _counters(store, workspace_id, key)["usage"] == 1_000
 
 
 def test_settle_is_once_and_refuses_a_different_cost(
@@ -130,15 +135,18 @@ def test_settle_is_once_and_refuses_a_different_cost(
     ev = hold_event_id(unique, "ord-once")
     assert _hold(store, workspace_id, key, 500, ev) is HoldOutcome.ACCEPTED
 
-    _settle(store, workspace_id, key, ev, 500, 500)
-    _settle(store, workspace_id, key, ev, 500, 500)
+    _settle(store, workspace_id, key, ev, 500, 300)
+    _settle(store, workspace_id, key, ev, 500, 300)
     after = _counters(store, workspace_id, key)
-    assert (after["reserved"], after["usage"]) == (0, 500)
+    assert (after["usage"], after["reserved"]) == (300, 0)
 
     with pytest.raises(LedgerError) as err:
         _settle(store, workspace_id, key, ev, 500, 100)
     assert err.value.reason == "pool_key_hold_mismatch"
-    assert _counters(store, workspace_id, key)["usage"] == 500
+    with pytest.raises(LedgerError) as err:
+        _settle(store, workspace_id, key, ev, 400, 300)
+    assert err.value.reason == "pool_key_hold_mismatch"
+    assert _counters(store, workspace_id, key)["usage"] == 300
 
 
 def test_settle_without_an_accepted_key_hold_is_refused(
@@ -165,7 +173,7 @@ def test_settle_without_an_accepted_key_hold_is_refused(
     }
 
 
-def test_ordinary_window_is_prepaid_and_refunded_to_the_same_period(
+def test_window_refund_goes_only_to_the_period_the_order_was_booked_to(
     store: Store, workspace_id: str, unique: str, clock: type[_Clock]
 ) -> None:
     _funded(store, workspace_id, unique)
@@ -177,15 +185,23 @@ def test_ordinary_window_is_prepaid_and_refunded_to_the_same_period(
     assert (held["daily"], held["weekly"], held["monthly"]) == (800, 800, 800)
     assert _hold(store, workspace_id, key, 300, hold_event_id(unique, "o2")) is HoldOutcome.REFUSED
 
-    # Closed the next day: the day it opened keeps its prepayment, the new
-    # day gets no credit for it, and the week and month keep only the cost.
+    # The next day another order books to the new day before the first one
+    # closes. The first order's unused part comes back to its week and month,
+    # never to the new day, which keeps exactly its own order.
     clock.at = dt.datetime(2030, 3, 6, 1, 0, tzinfo=dt.UTC)
+    new_day = hold_event_id(unique, "ord-new-day")
+    assert _hold(store, workspace_id, key, 300, new_day) is HoldOutcome.ACCEPTED
     _settle(store, workspace_id, key, ev, 800, 200)
-    after = _counters(store, workspace_id, key)
-    assert after == {"usage": 200, "reserved": 0, "daily": 0, "weekly": 200, "monthly": 200}
+    assert _counters(store, workspace_id, key) == {
+        "usage": 500, "reserved": 0, "daily": 300, "weekly": 500, "monthly": 500,
+    }
+    _settle(store, workspace_id, key, new_day, 300, 0)
+    assert _counters(store, workspace_id, key) == {
+        "usage": 200, "reserved": 0, "daily": 0, "weekly": 200, "monthly": 200,
+    }
 
 
-def test_ordinary_window_same_day_refund(
+def test_same_day_refund_frees_the_window(
     store: Store, workspace_id: str, unique: str, clock: type[_Clock]
 ) -> None:
     _funded(store, workspace_id, unique)
@@ -199,7 +215,29 @@ def test_ordinary_window_same_day_refund(
     assert _hold(store, workspace_id, key, 800, hold_event_id(unique, "o2")) is HoldOutcome.ACCEPTED
 
 
-def test_strict_window_counts_the_hold_and_books_cost_when_it_closes(
+def test_an_order_across_a_month_end_keeps_its_cost_in_the_old_periods(
+    store: Store, workspace_id: str, unique: str, clock: type[_Clock]
+) -> None:
+    _funded(store, workspace_id, unique)
+    key = _key(
+        store, workspace_id, limit_microdollars=5_000, limit_daily_microdollars=1_000,
+        limit_weekly_microdollars=1_000, limit_monthly_microdollars=1_000,
+    )
+    clock.at = dt.datetime(2030, 3, 31, 23, 0, tzinfo=dt.UTC)  # a Sunday, the month's last day
+    ev = hold_event_id(unique, "ord-month-end")
+    assert _hold(store, workspace_id, key, 900, ev) is HoldOutcome.ACCEPTED
+
+    # Monday the first: every window has turned. The lifetime counter gets
+    # the unused part back; the new day, week and month owe nothing.
+    clock.at = dt.datetime(2030, 4, 1, 1, 0, tzinfo=dt.UTC)
+    _settle(store, workspace_id, key, ev, 900, 100)
+    assert _counters(store, workspace_id, key) == {
+        "usage": 100, "reserved": 0, "daily": 0, "weekly": 0, "monthly": 0,
+    }
+    assert _hold(store, workspace_id, key, 1_000, hold_event_id(unique, "o2")) is HoldOutcome.ACCEPTED
+
+
+def test_strict_key_books_like_any_other(
     store: Store, workspace_id: str, unique: str, clock: type[_Clock]
 ) -> None:
     _funded(store, workspace_id, unique)
@@ -207,19 +245,20 @@ def test_strict_window_counts_the_hold_and_books_cost_when_it_closes(
     ev = hold_event_id(unique, "ord-strict")
 
     assert _hold(store, workspace_id, key, 800, ev) is HoldOutcome.ACCEPTED
-    held = _counters(store, workspace_id, key)
-    assert (held["reserved"], held["daily"]) == (800, 0)
+    assert _counters(store, workspace_id, key) == {
+        "usage": 800, "reserved": 0, "daily": 800, "weekly": 800, "monthly": 800,
+    }
     assert _hold(store, workspace_id, key, 300, hold_event_id(unique, "o2")) is HoldOutcome.REFUSED
 
     clock.at = dt.datetime(2030, 3, 6, 1, 0, tzinfo=dt.UTC)
     _settle(store, workspace_id, key, ev, 800, 200)
     assert _counters(store, workspace_id, key) == {
-        "usage": 200, "reserved": 0, "daily": 200, "weekly": 200, "monthly": 200,
+        "usage": 200, "reserved": 0, "daily": 0, "weekly": 200, "monthly": 200,
     }
 
 
-def test_alert_only_windows_do_not_hold(
-    store: Store, workspace_id: str, unique: str
+def test_alert_only_windows_count_the_order_without_refusing_it(
+    store: Store, workspace_id: str, unique: str, clock: type[_Clock]
 ) -> None:
     _funded(store, workspace_id, unique)
     key = _key(store, workspace_id, limit_daily_microdollars=100, budget_alert_only=True)
@@ -227,8 +266,12 @@ def test_alert_only_windows_do_not_hold(
     assert _hold(store, workspace_id, key, 5_000, ev) is HoldOutcome.ACCEPTED
     _settle(store, workspace_id, key, ev, 5_000, 4_000)
     assert _counters(store, workspace_id, key) == {
-        "usage": 0, "reserved": 0, "daily": 0, "weekly": 0, "monthly": 0,
+        "usage": 4_000, "reserved": 0, "daily": 4_000, "weekly": 4_000, "monthly": 4_000,
     }
+
+    # Switched to enforcing, the window already holds the order's cost.
+    store.update_key(key.hash, {"budget_alert_only": False})
+    assert _hold(store, workspace_id, key, 1, hold_event_id(unique, "o2")) is HoldOutcome.REFUSED
 
 
 def test_key_without_limits_is_untouched(store: Store, workspace_id: str, unique: str) -> None:
@@ -250,7 +293,9 @@ def test_short_balance_leaves_the_key_untouched(
     _funded(store, workspace_id, unique, amount=100)
     key = _key(store, workspace_id, limit_microdollars=1_000)
     assert _hold(store, workspace_id, key, 500, hold_event_id(unique, "o")) is HoldOutcome.REFUSED
-    assert _counters(store, workspace_id, key)["reserved"] == 0
+    assert _counters(store, workspace_id, key) == {
+        "usage": 0, "reserved": 0, "daily": 0, "weekly": 0, "monthly": 0,
+    }
     assert _available(store, workspace_id) == 100
 
 
