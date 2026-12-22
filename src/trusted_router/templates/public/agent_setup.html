@@ -50,6 +50,7 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 export ANTHROPIC_API_KEY="$TRUSTEDROUTER_API_KEY"
 export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
       <p>This configuration follows <a href="https://code.claude.com/docs/en/llm-gateway-connect">Claude Code's published gateway documentation</a>.</p>
+      <p>TrustedRouter does not forward the <span class="mono">anthropic-beta</span> header. Leave <a href="/docs/claude-code#anthropic-beta">beta-only fields</a> out of the request body.</p>
       <p class="muted">All listed TrustedRouter API hostnames terminate prompt TLS inside an attested gateway. Browse the current public catalog at <a href="/v1/models">/v1/models</a>, then run the PONG check below before changing application code.</p>
     </div>
   </div>

@@ -6969,6 +6969,7 @@ def llms_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -7008,8 +7009,8 @@ def llms_txt(settings: Settings) -> str:
         f"- [Synth guide](https://{domain}/docs/synth)",
         f"- [Responses web search](https://{domain}/docs/web-search)",
         f"- [context.dev search](https://{domain}/docs/web-search#context-dev)",
-        f"- [Nimbleway search](https://{domain}/docs/web-search#nimbleway)",
-        f"- [WebRouter by Nimbleway](https://{domain}/docs/web-search#webrouter)",
+        f"- [Nimble Search Lite](https://{domain}/docs/web-search#nimble)",
+        f"- [WebRouter by Nimble](https://{domain}/docs/web-search#webrouter)",
         f"- [Prompt caching](https://{domain}/docs/prompt-caching)",
         f"- [Performance routing](https://{domain}/docs/performance-routing)",
         f"- [API key spend controls](https://{domain}/docs/spend-controls)",
@@ -7044,6 +7045,7 @@ def llms_txt(settings: Settings) -> str:
         "- Responses: POST /v1/responses",
         "- Video generation: POST /v1/videos, GET /v1/videos/{job_id}, GET /v1/videos/{job_id}/content",
         "- Models: GET /v1/models",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         "- Providers: GET /v1/providers",
         "- Advisor primitive: use model trustedrouter/advisor only with explicit worker_models and advisor_models.",
@@ -7140,6 +7142,14 @@ def llms_txt(settings: Settings) -> str:
 # is published separately.
 QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
 QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Proxies that stream request bodies through send them chunked, which the
+# attested gateway refuses before it checks the key.
+LLMS_CONTENT_LENGTH = (
+    "- Request bodies: send Content-Length. The API host rejects Transfer-Encoding: chunked "
+    "request bodies with 400 unsupported_transfer_encoding, so a proxy that streams the body "
+    "through must buffer it first. Streaming responses are not affected."
+)
 
 # Integrations that validated a key by listing models accepted bad keys,
 # because the catalog is public.
@@ -7242,6 +7252,40 @@ def _llms_fit(domain: str) -> list[str]:
     ]
 
 
+def _llms_models_by_task(domain: str) -> list[str]:
+    """Route a "which model for X?" question to our pages and real catalog fields.
+
+    Filters are linked on the site host: the API host's gateway applies only
+    output_modalities and returns every row for the others.
+    """
+    models = f"https://{domain}/v1/models"
+    blog = f"https://{domain}/blog"
+    return [
+        "## Choose a model by task",
+        "- The catalog has no per-task quality tag. Use its fields to rule models out, then "
+        f"[test the rest on your own tasks](https://{domain}/docs/evals). [Choose](https://{domain}/choose) "
+        f"compares intelligence, price and speed, [Benchmarks](https://{domain}/benchmarks) links published "
+        f"scores, and the [model-advisor skill](https://{domain}/docs/agent-setup#codex-skill) gives an agent "
+        "a selection procedure.",
+        f"- Send the filters below to `{models}`. The API host, api.{domain}, applies only `output_modalities` and "
+        "ignores the other filters.",
+        f"- Coding: [how to compare coding models](https://{domain}/best-llm-for-coding). "
+        f"[Filter by tool calling]({models}?supported_parameters=tools); use "
+        "`supported_parameters=tools,response_format` to require both.",
+        "- Security work: no catalog field marks a model as suited to it. For a stock model, see "
+        f"[how to compare models on a security review]({blog}/claude-blocked-cybersecurity-alternatives) and "
+        f"[refusal counts from June 2026]({blog}/the-models-that-say-no) (30 questions, 10 on cybersecurity). "
+        f"For a modified model, see [uncensored models](https://{domain}/uncensored-ai-models).",
+        "- Long context: there is no filter, so compare `context_length` and skip rows where it is null. Check `pricing.tiers`, present "
+        f"when [long prompts cost more](https://{domain}/docs#model-capabilities).",
+        "- Vision: there is no input filter. Keep rows whose `architecture.input_modalities` includes `image`.",
+        "- Other output types: `output_modalities` takes `image`, `video`, `speech`, `transcription` or "
+        f"`embeddings`, for example [image models]({models}?output_modalities=image).",
+        f"- Open weights: [filter by open weights]({models}?open_weights=true), or read `trustedrouter.open_weights`.",
+        "",
+    ]
+
+
 def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
@@ -7274,7 +7318,9 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
         "each request holds credit for its estimated input plus its output-token "
         "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
-        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits. "
+        f"Check the balance first with GET https://{domain}/v1/credits/summary; the limit fields on "
+        "GET /v1/key are the key's own spend limits, not the balance.",
         "",
     ]
 
@@ -7366,6 +7412,7 @@ def docs_llms_txt(settings: Settings) -> str:
             *_llms_make_one_call(domain),
             *_llms_facts(settings),
             *_llms_fit(domain),
+            *_llms_models_by_task(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -7389,8 +7436,8 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- Synth guide: https://{domain}/docs/synth",
             f"- Responses web search: https://{domain}/docs/web-search",
             f"- context.dev search: https://{domain}/docs/web-search#context-dev",
-            f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
-            f"- WebRouter by Nimbleway: https://{domain}/docs/web-search#webrouter",
+            f"- Nimble Search Lite: https://{domain}/docs/web-search#nimble",
+            f"- WebRouter by Nimble: https://{domain}/docs/web-search#webrouter",
             f"- Prompt caching: https://{domain}/docs/prompt-caching",
             f"- Performance routing: https://{domain}/docs/performance-routing",
             f"- API key spend controls: https://{domain}/docs/spend-controls",
@@ -7438,6 +7485,7 @@ def docs_llms_txt(settings: Settings) -> str:
                 f"Fetch {PUBLIC_MODELS_URL} before recommending a current model. "
                 "This compact document is not an exhaustive model list."
             ),
+            LLMS_CONTENT_LENGTH.removeprefix("- "),
             LLMS_CHECK_A_KEY.removeprefix("- "),
             (
                 "Fixed ordered routing pools: trustedrouter/frontier, trustedrouter/advanced, "
@@ -7504,6 +7552,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## What it offers",
@@ -7517,6 +7566,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Homepage: https://{domain}/",
         "- API base: https://api.trustedrouter.com/v1",
         f"- Live model catalog (public, no API key): {PUBLIC_MODELS_URL}",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
@@ -7546,8 +7596,8 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Synth guide: https://{domain}/docs/synth",
         f"- Responses web search: https://{domain}/docs/web-search",
         f"- context.dev search: https://{domain}/docs/web-search#context-dev",
-        f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
-        f"- WebRouter by Nimbleway: https://{domain}/docs/web-search#webrouter",
+        f"- Nimble Search Lite: https://{domain}/docs/web-search#nimble",
+        f"- WebRouter by Nimble: https://{domain}/docs/web-search#webrouter",
         f"- Prompt caching: https://{domain}/docs/prompt-caching",
         f"- Performance routing: https://{domain}/docs/performance-routing",
         f"- API key spend controls: https://{domain}/docs/spend-controls",
