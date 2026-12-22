@@ -1099,11 +1099,12 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
         u = req["usage"]
         effective = _usage_dict(req)
-        # It relies on the input being the half: no cache counts, output off the
-        # half, and the input the reader reads being input_tokens.
+        # It relies on the input being the half: no cache counts and output off
+        # the half. It moves the input count the reader reads.
         assert not effective["cache_read_input_tokens"] and not effective["cache_creation_input_tokens"], u
-        assert effective["output_tokens"] % 1_000_000 != 500_000 and u.get("actual_input_tokens") is None, u
-        u["input_tokens"] += 1
+        assert effective["output_tokens"] % 1_000_000 != 500_000, u
+        key = "actual_input_tokens" if u.get("actual_input_tokens") is not None else "input_tokens"
+        u[key] += 1
 
     with pytest.raises(AssertionError, match=off_half):
         _assert_label_invariants(_with_verdict_case(half, _one_more_input))
