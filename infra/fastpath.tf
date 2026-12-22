@@ -707,24 +707,36 @@ locals {
   # f2d71bb2e (#3744, #3748, #3751, #3758, #3759, and main's other changes
   #   under fastpath/ since 0be5c34b0): steps 10 and 12 of that design, both
   #   switched off. What it adds on a node:
-  #   - the edge takes POST /internal/gateway/settle and passes each one on to
-  #     Python unchanged; with fastpath_edge_settles in the signed edge policy
-  #     it also prices a marked settle beside Python and compares the two.
-  #     Nothing sends a settle to the edge until the settle route is applied
+  #   - the edge takes POST /internal/gateway/settle and passes it on to Python.
+  #     With fastpath_edge_settles in the signed edge policy it also prices a
+  #     marked settle beside Python and compares the two, and with that
+  #     member's answer lists it answers some itself. Nothing sends a settle to
+  #     the edge until the settle route is applied
   #     (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight"),
-  #     and the routers publish that member only once TR_FASTPATH_EDGE_SETTLES
+  #     and the routers publish the member only once TR_FASTPATH_EDGE_SETTLES
   #     is true, which waits for this release on every node: an older node
-  #     refuses a policy with a member it does not know;
+  #     refuses a policy with a member it does not know. Without them the
+  #     settle worker still runs, with nothing to count, and its last counts
+  #     are written at a stop;
   #   - the policy may name second marks (fastpath_heartbeat_mark_workspaces,
   #     fastpath_heartbeat_mark_percent), which the publisher leaves out while
-  #     they are empty, as they are; a settle to the front door may name its
-  #     endpoint, which a router does only for a second-marked stream;
-  #   - Stopping is 25 s, past the settle route's 24 s timeout; the unit of 19
-  #     and 20 waits longer than that (tests/test_fastpath_p1.py).
+  #     they are empty, as they are. A settle to the front door names its
+  #     endpoint for a second-marked stream, which an older front door
+  #     refuses;
+  #   - Stopping is 25 s, past the settle route's 24 s timeout, and FailStop
+  #     40 s, not 30; the unit of 19 and 20 waits longer than both;
+  #   - unswitched, from main: a request that names stealth/red-dolphin, the
+  #     old name of stealth/eliza-quark (#3714), among its models passes to
+  #     Python, as one with any other old name does, and the Azure Claude 5.6
+  #     models' billing snapshots exclude cache (#3769); neither model is in
+  #     the Azure manifest today.
   #   No flag, permission, startup attribute or table is new. The nodes, one at
   #   a time with the other serving, then the load generator ("Taking a pinned
-  #   release"). The way back, while no router publishes any of the three new
-  #   members and no settle route is applied, is 0be5c34b0, in the same order.
+  #   release"). The way back is 0be5c34b0, in the same order, while no settle
+  #   route is applied and no router has published any of the three new
+  #   members. Once one has published a second mark, also not before the
+  #   policies that carried it have run out and no second-marked stream is
+  #   open, since such a stream names its endpoint until it ends.
   fastpath_release        = "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
