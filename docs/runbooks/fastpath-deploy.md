@@ -3491,11 +3491,22 @@ unchanged until close-off finishes).
    ```
 
    Pass `--start`, `--end`, `hb-comparison.json`, `apart.txt`, and all batch
-   files to `close_off.py heartbeat-apart`:
+   files to `close_off.py heartbeat-apart`, matching the exact `[start, end)`
+   window that step 2 wrote to `hb-comparison.json`. For the 24-hour day
+   example above (ending `2026-12-29T10:30:00Z`):
 
    ```bash
    python3 scripts/fastpath/close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z \
      --end 2026-12-29T10:30:00Z --comparison hb-comparison.json \
+     --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
+   ```
+
+   For the size example above (ending `2026-12-28T16:30:00Z`), pass the same
+   `--end` that `comparison_day.py --size` used:
+
+   ```bash
+   python3 scripts/fastpath/close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z \
+     --end 2026-12-28T16:30:00Z --comparison hb-comparison.json \
      --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
    ```
 
@@ -3511,14 +3522,16 @@ unchanged until close-off finishes).
    authorization has either:
    - a single winner in `tr_lease_winners` (`settle`, `refund`, `release`, or a
      `reap` backed by valid section 8 evidence: either a snapshot reap with
-     `snap > 0`, valid `counts`, and valid `endpoint`, or a drain zero reap
-     with `charge = 0` confirmed by its `tr_lease_drain` row with
+     `snap > 0`, valid `counts`, and valid `endpoint`, confirmed by its matching
+     `tr_lease_drain` row when `from_drain` is true, or a drain zero reap with
+     `charge = 0` confirmed by its `tr_lease_drain` row with
      `snapshot_owner_seq = 0`) with `work_done_at` non-null and no later than
      its envelope's full `end_of_life` plus 15 minutes, or
    - no winner and a lease observed closed by the auditor (`state = 'closed'`,
      `close_kind = 'auditor'`) in the winners export itself with `closed_at` no
-     later than `expiry` plus 2 hours 31 minutes (`MaxLife` 2 h 20 m plus
-     `Grace` 1 m plus `DrainOverdue` 10 m).
+     earlier than `expiry` plus 2 hours 21 minutes (`MaxLife` 2 h 20 m plus
+     `Grace` 1 m) and no later than `expiry` plus 2 hours 31 minutes (+
+     `DrainOverdue` 10 m).
 
    Exit 1 means one or more streams failed the gate; exit 2 means an input file
    was truncated, incomplete, malformed, stale, mismatched to the window or

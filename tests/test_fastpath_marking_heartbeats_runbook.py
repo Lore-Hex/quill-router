@@ -180,6 +180,42 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     assert "FORCE_INDEX=tr_gateway_authorization_by_mark" in spanner_blocks[2]
 
 
+def test_marking_heartbeats_close_off_examples_match_comparison_windows() -> None:
+    """Every heartbeat comparison_day.py example (day and size) in step 2 has a
+    close_off.py heartbeat-apart example in step 3 with the exact same window."""
+    import datetime as dt
+    import shlex
+
+    section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Marking heartbeats")
+    gate = _subsection(section, "Closing off a heartbeat gate day, or a size")
+    blocks = _bash_blocks(gate)
+
+    comp_windows: list[tuple[str, str]] = []
+    apart_windows: list[tuple[str, str]] = []
+    for block in blocks:
+        tokens = shlex.split(block.replace("\\\n", " "))
+        if "scripts/fastpath/comparison_day.py" in tokens:
+            start = tokens[tokens.index("--start") + 1]
+            if "--end" in tokens:
+                end = tokens[tokens.index("--end") + 1]
+            else:
+                end = (
+                    dt.datetime.strptime(start, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+                    + dt.timedelta(hours=24)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            comp_windows.append((start, end))
+        elif "scripts/fastpath/close_off.py" in tokens and "heartbeat-apart" in tokens:
+            start = tokens[tokens.index("--start") + 1]
+            end = tokens[tokens.index("--end") + 1]
+            apart_windows.append((start, end))
+
+    assert comp_windows == [
+        ("2026-12-28T10:30:00Z", "2026-12-29T10:30:00Z"),
+        ("2026-12-28T10:30:00Z", "2026-12-28T16:30:00Z"),
+    ]
+    assert apart_windows == comp_windows
+
+
 def test_marking_heartbeats_documents_mid_minute_size_windows_denominator_and_delayed_work() -> None:
     """Step 4 documents covering windows for a size starting mid-minute, the
     timed-full-record denominator (never --of), and closing off delayed work
