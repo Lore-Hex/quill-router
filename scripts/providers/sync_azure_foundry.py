@@ -36,12 +36,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.pricing.providers.azure import (  # noqa: E402, I001
+    CLAUDE_CCU,
     DECISION_DEPLOYMENTS,
     DISCOVERY_URL,
     MANIFEST_PATH,
     URL as PRICING_URL,
+    admitted_ccu_ids,
     canonical_model_id,
     deployment_name,
+    fetch_ccu_prices,
     fetch_retail_rows,
     parse_retail_prices,
     retail_model_ids,
@@ -335,6 +338,13 @@ def select_deployment_candidates(
         sku = _choose_sku(model, remaining)
         if sku is None:
             continue
+        spec = CLAUDE_CCU.get(canonical_id)
+        if spec and (
+            (native_name, version, model_format, capabilities.get("hostedOn"), sku[0])
+            != (spec.native, spec.version, "Anthropic", spec.host, "GlobalStandard")
+            or model.get("lifecycleStatus") != "GenerallyAvailable"
+        ):
+            continue
         grouped.setdefault(native_name.lower(), []).append((model, sku))
 
     selected: list[DeploymentCandidate] = []
@@ -411,10 +421,20 @@ class AzureManagementClient:
         return key
 
     def marketplace_terms_accepted(self, candidate: DeploymentCandidate) -> bool:
-        if candidate.model_format != "Anthropic":
+        spec = CLAUDE_CCU.get(candidate.canonical_id)
+        if spec:
+            if (candidate.native_name, candidate.version, candidate.model_format,
+                candidate.deployment_name, candidate.sku) != (
+                spec.native, spec.version, "Anthropic", spec.native, "GlobalStandard"
+            ):
+                return False
+            offer = f"{spec.host}-claude-offer"
+            plan = f"claude-ccu-{spec.host}-hosted-plan"
+        elif candidate.model_format != "Anthropic":
             return True
-        offer = f"anthropic-{candidate.native_name}-offer"
-        plan = f"anthropic-{candidate.native_name}-plan-new"
+        else:
+            offer = f"anthropic-{candidate.native_name}-offer"
+            plan = f"anthropic-{candidate.native_name}-plan-new"
         response = self._client.get(
             f"{self._subscription_base}/providers/Microsoft.MarketplaceOrdering"
             "/offerTypes/virtualmachine/publishers/anthropic"
@@ -423,7 +443,11 @@ class AzureManagementClient:
         )
         response.raise_for_status()
         properties = response.json().get("properties")
-        return isinstance(properties, dict) and properties.get("accepted") is True
+        if not isinstance(properties, dict) or properties.get("accepted") is not True:
+            return False
+        return spec is None or (
+            properties.get("publisher"), properties.get("product"), properties.get("plan")
+        ) == ("anthropic", offer, plan)
 
     def deploy(self, candidate: DeploymentCandidate) -> None:
         properties: dict[str, Any] = {
@@ -497,10 +521,12 @@ def _stream_canary(
     lines: Iterable[str],
     *,
     protocol: str,
+    ccu_candidate: DeploymentCandidate | None = None,
 ) -> tuple[str, Any, bool]:
     parts: list[str] = []
     terminal_usage: Any = None
     saw_done = False
+    start: dict[str, Any] | None = None
     for line in lines:
         if not line.startswith("data:"):
             continue
@@ -508,16 +534,40 @@ def _stream_canary(
         if not data:
             continue
         if data == "[DONE]":
+            if ccu_candidate is not None:
+                raise RuntimeError("Expected native Foundry Claude message_stop")
             saw_done = True
             break
         try:
             payload = json.loads(data)
         except json.JSONDecodeError:
+            if ccu_candidate is not None:
+                raise RuntimeError("Invalid Foundry Claude stream JSON") from None
             continue
         if not isinstance(payload, dict):
             continue
         if protocol == "anthropic":
             delta = payload.get("delta")
+            if ccu_candidate is not None:
+                kind = payload.get("type")
+                if kind == "error" or saw_done:
+                    raise RuntimeError("Unexpected Foundry Claude event")
+                if kind == "message_start":
+                    if start is not None or not isinstance(payload.get("message"), dict):
+                        raise RuntimeError("Invalid Foundry Claude message start")
+                    start = payload["message"]
+                elif kind == "message_delta":
+                    if (start is None or terminal_usage is not None
+                            or not isinstance(delta, dict) or delta.get("stop_reason") != "end_turn"
+                            or not isinstance(payload.get("usage"), dict)
+                            or not isinstance(start.get("usage"), dict)):
+                        raise RuntimeError("Invalid Foundry Claude terminal event")
+                    terminal_usage = start["usage"] | payload["usage"]
+                    _validate_ccu_usage(ccu_candidate, start.get("model"), terminal_usage)
+                elif kind == "message_stop":
+                    if terminal_usage is None:
+                        raise RuntimeError("Missing Foundry Claude terminal usage")
+                    saw_done = True
             text = delta.get("text") if isinstance(delta, dict) else None
         elif protocol == "openai":
             if "usage" in payload:
@@ -530,7 +580,15 @@ def _stream_canary(
             raise ValueError(f"unknown Azure canary protocol: {protocol}")
         if isinstance(text, str):
             parts.append(text)
+    if ccu_candidate is not None and (not saw_done or terminal_usage is None):
+        raise RuntimeError("Incomplete Foundry Claude stream")
     return "".join(parts).strip(), terminal_usage, saw_done
+
+
+def _validate_ccu_usage(candidate: DeploymentCandidate, model: object, usage: Any) -> None:
+    if (model != candidate.deployment_name or not isinstance(usage, dict)
+            or any(type(usage.get(k)) is not int or usage[k] <= 0 for k in ("input_tokens", "output_tokens"))):
+        raise RuntimeError("Invalid Foundry Claude model or token usage")
 
 
 def _stream_text(lines: Iterable[str], *, protocol: str) -> str:
@@ -699,7 +757,7 @@ def _tool_canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
                         },
                     }
                 ],
-                "tool_choice": {
+                "tool_choice": {"type": "auto"} if candidate.canonical_id in CLAUDE_CCU else {
                     "type": "tool",
                     "name": "pong",
                     "disable_parallel_tool_use": True,
@@ -707,6 +765,8 @@ def _tool_canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
             },
         )
         _validate_anthropic_tool_use(payload, deployment_name=candidate.deployment_name)
+        if candidate.canonical_id in CLAUDE_CCU:
+            _validate_ccu_usage(candidate, payload.get("model"), payload.get("usage"))
         return
 
     payload = _post_json(
@@ -801,7 +861,8 @@ def _text_canary(candidate: DeploymentCandidate, *, account_key: str) -> None:
         ) as response:
             response.raise_for_status()
             text, _usage, _saw_done = _stream_canary(
-                response.iter_lines(), protocol="anthropic"
+                response.iter_lines(), protocol="anthropic",
+                ccu_candidate=candidate if candidate.canonical_id in CLAUDE_CCU else None,
             )
     else:
         request: dict[str, Any] = {
@@ -1111,7 +1172,7 @@ def _publish_admission(
     failures: list[str],
 ) -> bool:
     """Write only a complete, exact launch set; failed admission is immutable."""
-    expected_ids = retail_model_ids()
+    expected_ids = retail_model_ids() | admitted_ccu_ids()
     candidate_list = list(candidates)
     candidate_ids = {candidate.canonical_id for candidate in candidate_list}
     healthy_ids = {
@@ -1167,6 +1228,8 @@ def main() -> int:
     usage = _load_json(args.usage_json, lambda: fetch_account_usage(location=args.location))
     retail_rows = _load_json(args.prices_json, fetch_retail_rows)
     version_contract = retail_model_versions()
+    admitted = admitted_ccu_ids()
+    version_contract.update({model: frozenset({CLAUDE_CCU[model].version}) for model in admitted})
     candidate_pool = select_deployment_candidates(
         models,
         usage,
@@ -1177,6 +1240,9 @@ def main() -> int:
         retail_rows,
         model_versions={candidate.canonical_id: candidate.version for candidate in candidate_pool},
     )
+    if admitted:
+        ccu = fetch_ccu_prices()
+        prices.update({model: ccu[model] for model in admitted})
     candidates = [
         candidate for candidate in candidate_pool if candidate.canonical_id in prices
     ]

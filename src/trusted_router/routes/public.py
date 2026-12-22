@@ -115,6 +115,7 @@ from trusted_router.dashboard import (
     public_subprocessors_html,
     public_support_html,
     public_terms_html,
+    public_ultrafast_html,
     public_video_leaderboard_html,
     robots_txt,
     sitemap_comparisons_xml,
@@ -1948,6 +1949,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_gemini_flash_alternative() -> str:
         return public_page_html(settings, "gemini-flash-alternative")
 
+    @public_html_route("/ultra-low-latency-llm-api")
+    def seo_ultra_low_latency() -> str:
+        return public_page_html(settings, "ultra-low-latency-llm-api")
+
     @public_html_route("/llm-provider-latency-benchmarks")
     def seo_llm_provider_latency_benchmarks() -> str:
         return public_page_html(settings, "llm-provider-latency-benchmarks")
@@ -2497,6 +2502,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             build=lambda: public_leaderboard_html(
                 settings, _leaderboard_snapshot(settings, window=window)
             ).encode(),
+        )
+
+    @public_html_route("/leaderboard/ultrafast")
+    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+        return await _cached_public_response(
+            settings,
+            key="leaderboard:ultrafast:page",
+            media_type="text/html",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
+            stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks,
+            build=lambda: public_ultrafast_html(settings).encode(),
         )
 
     @public_html_route("/leaderboard/video")

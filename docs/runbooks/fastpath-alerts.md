@@ -991,11 +991,11 @@ fastpath: service: auditor: auditor: a Spanner call ran past its limit, its dead
 and exits, its subscription asking again at once for every record it held,
 so the other members take its leases; systemd starts the unit again five
 seconds later (`Restart=on-failure`). The exit is bounded: a part that
-fails starts a 30 s clock (`service.FailStop`), and if the process has not
+fails starts a 40 s clock (`service.FailStop`), and if the process has not
 exited by then, another part wedged as well, it logs
 
 ```
-service: the process had not stopped 30s after its failure (service: auditor: ...); exiting
+service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
 and exits with code 1 all the same. The Pub/Sub client also stops holding
@@ -1209,6 +1209,28 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `shape_manifest_100` | Counter (sum) | Clean single-callback commits where a committed lease with `HoldsListedSeq != nil` wrote `>= 100` holds (`MaxManifestHolds >= 100`). | Informational only; does **not** gate rollout. Record `"not observed"` unless organically `>= 1` inside reconciled buckets. |
 | `shape_charged_accounting` | Counter (sum) | Clean single-callback commits with at least one winner carrying `Charge > 0` across committed leases (`ChargedWinners >= 1`). | Summed only inside reconciled buckets `B_1..B_K`; required live-gate shape (`>= 1`, or extend up to 60 m and record `"not observed"`). |
 | `shape_return_heavy` | Counter (sum) | Clean single-callback commits with at least 5 executed positive return ops that actually released money in the winning callback, counted once per op even across multiple donors (`ExecutedReturns >= 5`). | Summed only inside reconciled buckets `B_1..B_K`; required live-gate shape (`>= 1`, or extend up to 60 m and record `"not observed"`). |
+
+Right after each `fastpath auditor:` line (including quiet minutes and the
+final `FlushTally` flush at shutdown), the auditor emits a sibling line:
+
+```text
+fastpath drain_settle_seq: window_end=%s period_s=%d seq_0=%d seq_1=%d seq_2_9=%d seq_10p=%d
+```
+
+It counts winning drain-log settles whose commit the auditor accepted for
+leases that no living owner holds (killed or handed-off leases), grouped before
+the hold is dropped by each hold's last gateway heartbeat sequence class: `0`
+(including absent or negative), `1`, `2` to `9`, and `10` and over. Its prefix
+omits `auditor` so `fastpath auditor:` prefix filters and the 34-field canary
+gate parser do not match it. Winning settles decided by a living owner (direct
+settles and drain-log settles it adopts) whose publication the owner saw
+acknowledged are counted instead in the four fields appended at the end of the
+owner's minute line (`fastpath owner:`): `settle_seq_0`, `settle_seq_1`,
+`settle_seq_2_9`, and `settle_seq_10p`, using the same four sequence classes
+before the hold is dropped. A settle whose record was stored but whose
+acknowledgement the owner never saw before its lease ended is counted on
+neither line, so the two lines together can be short of the winners and are
+never over.
 
 ### A goroutine dump of a hung node
 

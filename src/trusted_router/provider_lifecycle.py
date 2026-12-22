@@ -121,6 +121,11 @@ TENCENT_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2027, 1, 2, 16, 0, tzinfo=UTC)
 # kimi-k2.7-code-highspeed from 00:00:00 Beijing Time (UTC+8) on 7 Jan 2027,
 # i.e. 2027-01-06 16:00 UTC.
 TENCENT_KIMI_K2_RETIREMENT_AT = datetime(2027, 1, 6, 16, 0, tzinfo=UTC)
+# Tencent TokenHub decommissions deepseek-v4.1-flash-1017 and
+# deepseek-v4.1-flash from 00:00:00 Beijing Time (UTC+8) on 22 Jan 2027,
+# i.e. 2027-01-21 16:00 UTC; the latest DeepSeek model it names is
+# deepseek-v4.1-flash-1214.
+TENCENT_DEEPSEEK_V41_FLASH_RETIREMENT_AT = datetime(2027, 1, 21, 16, 0, tzinfo=UTC)
 # DeepInfra deprecates tencent/Hy4-preview on 27 Nov 2026 (date only) and redirects it to Hy4.
 DEEPINFRA_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates nvidia/Nemotron-Content-Safety-3.5 on 30 Nov 2026 (date
@@ -1818,6 +1823,22 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"kimi-k2.7-code-highspeed"}),
         effective_at=TENCENT_KIMI_K2_RETIREMENT_AT,
         replacement_model_ids=("moonshotai/kimi-k3.1-pro-highspeed",),
+    ),
+    # Tencent Cloud's December 21 TokenHub notice decommissions
+    # DeepSeek-V4.1-Flash-1017 (deepseek-v4.1-flash-1017) and
+    # DeepSeek-V4.1-Flash (deepseek-v4.1-flash) from 00:00:00 Beijing Time on
+    # January 22, 2027 (UTC+8, so 2027-01-21 16:00 UTC), and names
+    # DeepSeek-V4.1-Flash-1214 (deepseek-v4.1-flash-1214) as the latest
+    # DeepSeek model. TrustedRouter does not route deepseek-v4.1-flash-1017
+    # through Tencent (not in tencent.json; excluded in the Tencent pricing
+    # adapter), so only deepseek/deepseek-v4.1-flash needs an entry. Retire
+    # only Tencent's routes; other providers' routes stay.
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"deepseek/deepseek-v4.1-flash"}),
+        upstream_ids=frozenset({"deepseek-v4.1-flash"}),
+        effective_at=TENCENT_DEEPSEEK_V41_FLASH_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
     ),
     # DeepInfra's November 22 notice: "Model tencent/Hy4-preview is being
     # deprecated on 2026-11-27" (date only, so 00:00 UTC) and requests are then

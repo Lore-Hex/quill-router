@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math"
 	"regexp"
 	"slices"
@@ -41,7 +42,105 @@ const (
 	partnerLibertyModelID         = "parasail/liberty-2.0"
 	partnerLibertyIdempotencyPref = "partner:parasail-liberty-2.0:"
 	nativeBatchIdempotencyPref    = "tr-native-batch:"
+
+	// Streaming bounds enforced on row JSON before decoding slices or maps.
+	// Row writers (gwauth and Python's authorize path) write at most 65
+	// payload fields (38 in gwauth), 50 tags, 6 members per pricing object,
+	// 64 candidates and 64 tiers for async-v1 rows (up to 323 candidates
+	// for the largest non-async routing pool in Python), and nesting depth
+	// 2 in payload or 6 in pricing_snapshot.
+	maxRowJSONDepth         = 16
+	maxRowJSONObjectMembers = 128
+	maxRowJSONArrayElements = 512
 )
+
+type rowJSONStatus int
+
+const (
+	rowJSONOK rowJSONStatus = iota
+	rowJSONInvalid
+	rowJSONOverLimit
+)
+
+type rowJSONFrame struct {
+	isObject  bool
+	count     int
+	expectKey bool
+}
+
+// walkRowJSON walks raw with a streaming json.Decoder without building any
+// slices or maps, refusing arrays past maxRowJSONArrayElements, objects past
+// maxRowJSONObjectMembers, and nesting past maxRowJSONDepth.
+func walkRowJSON(raw string) rowJSONStatus {
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.UseNumber()
+	var stack [maxRowJSONDepth]rowJSONFrame
+	depth := 0
+	rootDone := false
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			if rootDone && depth == 0 {
+				return rowJSONOK
+			}
+			return rowJSONInvalid
+		}
+		if err != nil {
+			return rowJSONInvalid
+		}
+		if rootDone {
+			return rowJSONInvalid
+		}
+		if depth > 0 {
+			if delim, ok := tok.(json.Delim); ok && (delim == '}' || delim == ']') {
+				depth--
+				if depth == 0 {
+					rootDone = true
+				}
+				continue
+			}
+			top := &stack[depth-1]
+			if top.isObject {
+				if top.expectKey {
+					top.count++
+					if top.count > maxRowJSONObjectMembers {
+						return rowJSONOverLimit
+					}
+					top.expectKey = false
+					continue
+				}
+				top.expectKey = true
+			} else {
+				top.count++
+				if top.count > maxRowJSONArrayElements {
+					return rowJSONOverLimit
+				}
+			}
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{':
+				if depth >= maxRowJSONDepth {
+					return rowJSONOverLimit
+				}
+				stack[depth] = rowJSONFrame{isObject: true, expectKey: true}
+				depth++
+			case '[':
+				if depth >= maxRowJSONDepth {
+					return rowJSONOverLimit
+				}
+				stack[depth] = rowJSONFrame{isObject: false}
+				depth++
+			default:
+				return rowJSONInvalid
+			}
+			continue
+		}
+		if depth == 0 {
+			rootDone = true
+		}
+	}
+}
 
 // Ask is what the edge asks the front door for a marked settle, and the 200
 // body Python answers the gateway with once the lease says that settle won.
@@ -87,23 +186,31 @@ func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *re
 		return nil, ReasonUnrecordable
 	}
 	if !row.LeaseMark.Valid {
-		if payloadHasLeaseMark(row.Payload) {
+		hasMark, overLimit := payloadHasLeaseMark(row.Payload)
+		if overLimit {
+			return nil, ReasonRecordTooLarge
+		}
+		if hasMark {
 			return nil, ReasonNotAsWritten
 		}
 		return nil, ReasonNotMarked
 	}
-	if row.LeaseMark.StringVal != marks.Settles {
+	if !marks.HasSettles(row.LeaseMark.StringVal) {
 		return nil, ReasonNotMarked
 	}
 	if row.Settled {
-		if rowHasEndedShape(row) {
+		ended, overLimit := rowHasEndedShape(row)
+		if overLimit {
+			return nil, ReasonRecordTooLarge
+		}
+		if ended {
 			return nil, ReasonSettled
 		}
 		return nil, ReasonNotAsWritten
 	}
-	open, ok := parseOpenMarkedRow(row)
-	if !ok {
-		return nil, ReasonNotAsWritten
+	open, rowReason := parseOpenMarkedRow(row)
+	if rowReason != ReasonNone {
+		return nil, rowReason
 	}
 	if !matchesTicket(s, row) {
 		return nil, ReasonNotTickets
@@ -167,49 +274,61 @@ func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *re
 
 // payloadHasLeaseMark reports whether a non-null payload object carries a
 // non-null lease_mark member, which disagrees with a NULL lease_mark column.
-func payloadHasLeaseMark(payload spanner.NullString) bool {
+func payloadHasLeaseMark(payload spanner.NullString) (bool, bool) {
 	if !payload.Valid {
-		return false
+		return false, false
+	}
+	switch walkRowJSON(payload.StringVal) {
+	case rowJSONOverLimit:
+		return false, true
+	case rowJSONInvalid:
+		return false, false
 	}
 	tree, err := pyjson.Decode([]byte(payload.StringVal))
 	if err != nil {
-		return false
+		return false, false
 	}
 	obj, ok := tree.(pyjson.Object)
 	if !ok {
-		return false
+		return false, false
 	}
 	for _, m := range obj {
 		if m.Key == "lease_mark" {
-			return m.Value != nil
+			return m.Value != nil, false
 		}
 	}
-	return false
+	return false, false
 }
 
 // rowHasEndedShape reports whether a row with Settled true carries the settled
 // columns and payload flag that a settled marked row must have.
-func rowHasEndedShape(row store.SettleRow) bool {
+func rowHasEndedShape(row store.SettleRow) (bool, bool) {
 	if !row.Payload.Valid || !utf8.ValidString(row.Payload.StringVal) ||
 		!row.FinalizationOutcome.Valid || !row.FinalizedCostMicrodollars.Valid ||
 		row.FinalizedCostMicrodollars.Int64 < 0 {
-		return false
+		return false, false
+	}
+	switch walkRowJSON(row.Payload.StringVal) {
+	case rowJSONOverLimit:
+		return false, true
+	case rowJSONInvalid:
+		return false, false
 	}
 	tree, err := pyjson.Decode([]byte(row.Payload.StringVal))
 	if err != nil {
-		return false
+		return false, false
 	}
 	obj, ok := tree.(pyjson.Object)
 	if !ok {
-		return false
+		return false, false
 	}
 	for _, m := range obj {
 		if m.Key == "settled" {
 			b, ok := m.Value.(bool)
-			return ok && b
+			return ok && b, false
 		}
 	}
-	return false
+	return false, false
 }
 
 // openRow holds the validated facts read from an open marked authorization row.
@@ -234,37 +353,43 @@ type openRow struct {
 // parseOpenMarkedRow holds an open marked row to Python's _authorization_of,
 // _hold_marked_row, _not_as_written, not_admitted_so, _let_in_as_written and
 // _ended_as_written, plus the auditor's admission checks in compare_record.go.
-func parseOpenMarkedRow(row store.SettleRow) (openRow, bool) {
+func parseOpenMarkedRow(row store.SettleRow) (openRow, Reason) {
 	if !row.Payload.Valid || !utf8.ValidString(row.Payload.StringVal) ||
 		!row.LeaseID.Valid || row.LeaseID.StringVal == "" || !utf8.ValidString(row.LeaseID.StringVal) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if row.ZeroReapAt.Valid || row.FinalizedGenerationID.Valid ||
 		row.FinalizationOutcome.Valid || row.FinalizedCostMicrodollars.Valid {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if row.UsageType != usageCredits || row.EstimatedMicrodollars < 0 {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	createdUTC := row.CreatedAt.UTC()
 	if createdUTC.Nanosecond()%1000 != 0 || !validPyYear(createdUTC) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if !heartbeatColumnsValid(row) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if !utf8.ValidString(row.AuthorizationID) || !utf8.ValidString(row.WorkspaceID) ||
 		!utf8.ValidString(row.KeyHash) || !utf8.ValidString(row.ModelID) || !utf8.ValidString(row.Provider) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
+	switch walkRowJSON(row.Payload.StringVal) {
+	case rowJSONOverLimit:
+		return openRow{}, ReasonRecordTooLarge
+	case rowJSONInvalid:
+		return openRow{}, ReasonNotAsWritten
+	}
 	tree, err := pyjson.Decode([]byte(row.Payload.StringVal))
 	if err != nil {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	obj, ok := tree.(pyjson.Object)
 	if !ok {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
 	var out openRow
@@ -289,290 +414,291 @@ func parseOpenMarkedRow(row store.SettleRow) (openRow, bool) {
 		case "id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			idVal = s
 			requiredSeen++
 		case "workspace_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			workspaceVal = s
 			requiredSeen++
 		case "key_hash":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			keyHashVal = s
 			requiredSeen++
 		case "model_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			modelVal = s
 			requiredSeen++
 		case "provider":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			providerVal = s
 			requiredSeen++
 		case "usage_type":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			usageVal = s
 			requiredSeen++
 		case "estimated_microdollars":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			estimatedVal = n
 			requiredSeen++
 		case "settled":
 			b, ok := m.Value.(bool)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			settledVal = b
 			requiredSeen++
 		case "created_at":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			createdVal = s
 			requiredSeen++
 		case "app_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.appID = s
 			requiredSeen++
 		case "app_markup_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			appMarkupVal = n
 			requiredSeen++
 		case "app_owner_user_id", "custom_model_owner_user_id":
 			if _, ok := m.Value.(string); !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			requiredSeen++
 		case "receipt_fee_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			receiptFeeVal = n
 			requiredSeen++
 		case "custom_model_markup_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			customMarkupVal = n
 			requiredSeen++
 		case "additional_cost_reservation_microdollars":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			addCostVal = n
 			requiredSeen++
 		case "native_batch_eligible":
 			b, ok := m.Value.(bool)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			nativeBatchVal = b
 			requiredSeen++
 		case "settlement":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			settlementVal = s
 			requiredSeen++
 		case "endpoint_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			endpointIDVal = s
 			requiredSeen++
 		case "candidate_model_ids":
 			list, ok := parseNonEmptyStringList(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.candidateModels = list
 			requiredSeen++
 		case "candidate_endpoint_ids":
 			list, ok := parseNonEmptyStringList(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.candidateEndpoints = list
 			requiredSeen++
 		case "heartbeat_seq":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			heartbeatSeqVal = n
 			requiredSeen++
 		case "pricing_snapshot":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			pricingVal = s
 			requiredSeen++
 		case "stage_d_boot_kid":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.stageDBootKid = s
 			requiredSeen++
 		case "stage_d_reason":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			stageDReasonVal = s
 			requiredSeen++
 		case "stage_d_prompt_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			stageDPromptVal = n
 			requiredSeen++
 		case "stage_d_max_output_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			stageDMaxOutputVal = n
 			requiredSeen++
 		case "fastpath_envelope":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.fastpathEnvelope = s
 			requiredSeen++
 		case "fastpath_end_of_life":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			endOfLifeText = s
 			requiredSeen++
 		case "lease_mark":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			leaseMarkVal = s
 			requiredSeen++
 		case "credit_reservation_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			creditResID, hasCreditResID = s, true
 		case "invocation_nonce":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			invNonce, hasInvNonce = s, true
 		case "idempotency_key":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.idempotencyKey, hasKey = s, true
 		case "idempotency_fingerprint":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.idempotencyFingerprint, hasFingerprint = s, true
 		case "requested_model_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.requestedModelID = s
 		case "region":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.region, out.hasRegion = s, true
 		case "gateway_request_id":
 			s, ok := m.Value.(string)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.gatewayRequestID, out.hasGatewayRequestID = s, true
 		case "tags":
 			tags, ok := parseNonEmptyStringObject(m.Value)
 			if !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 			out.tags = tags
 		case "key_reserved_microdollars", "rampart_fee_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok || n != 0 {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 		case "custom_model_revision", "user_provided_model_revision",
 			"user_model_prompt_price_microdollars_per_m", "user_model_completion_price_microdollars_per_m":
 			if _, ok := parseStrictInt64(m.Value); !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 		case "user_model_owner_user_id", "expires_at":
 			if _, ok := m.Value.(string); !ok {
-				return openRow{}, false
+				return openRow{}, ReasonNotAsWritten
 			}
 		default:
 			// Unknown member, typed-only column, excluded admission field,
 			// heartbeat field or finalization field on an open row.
-			return openRow{}, false
+			return openRow{}, ReasonNotAsWritten
 		}
 	}
 
 	const expectedRequired = 30
 	if requiredSeen != expectedRequired {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
 	// Open marked rows must match json_body(row) byte for byte.
 	canonical, err := pyjson.Canonical(obj)
 	if err != nil || string(canonical) != row.Payload.StringVal {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
 	// Columns must match the payload.
 	if idVal != row.AuthorizationID || workspaceVal != row.WorkspaceID || keyHashVal != row.KeyHash ||
 		modelVal != row.ModelID || providerVal != row.Provider || usageVal != usageCredits ||
 		estimatedVal != row.EstimatedMicrodollars || settledVal ||
-		createdVal != pyjson.ISOFormat(createdUTC) || leaseMarkVal != marks.Settles {
-		return openRow{}, false
+		createdVal != pyjson.ISOFormat(createdUTC) ||
+		leaseMarkVal != row.LeaseMark.StringVal || !marks.HasSettles(leaseMarkVal) {
+		return openRow{}, ReasonNotAsWritten
 	}
 	if !matchNullString(row.ReservationID, creditResID, hasCreditResID) ||
 		!matchNullString(row.IdempotencyFingerprint, out.idempotencyFingerprint, hasFingerprint) ||
@@ -580,7 +706,7 @@ func parseOpenMarkedRow(row store.SettleRow) (openRow, bool) {
 		!matchNullString(row.GatewayRequestID, out.gatewayRequestID, out.hasGatewayRequestID) ||
 		!row.PricingSnapshot.Valid || pricingVal != row.PricingSnapshot.StringVal ||
 		!row.StageDBootKid.Valid || out.stageDBootKid != row.StageDBootKid.StringVal {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
 	// Admission invariants from _not_as_written, not_admitted_so and compare_record.go.
@@ -589,30 +715,30 @@ func parseOpenMarkedRow(row store.SettleRow) (openRow, bool) {
 		heartbeatSeqVal != 0 || stageDReasonVal != gwauth.StageDOK ||
 		stageDPromptVal < 0 || stageDMaxOutputVal <= 0 ||
 		out.stageDBootKid == "" || out.fastpathEnvelope == "" {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	eol, ok := parseEndOfLife(endOfLifeText)
 	if !ok {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	out.endOfLife = eol
 	if out.hasGatewayRequestID && !gatewayRequestIDForm.MatchString(out.gatewayRequestID) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if strings.ToLower(strings.TrimFunc(out.requestedModelID, isPySpace)) == partnerLibertyModelID ||
 		strings.HasPrefix(strings.TrimFunc(out.idempotencyKey, isPySpace), partnerLibertyIdempotencyPref) ||
 		strings.HasPrefix(out.idempotencyKey, nativeBatchIdempotencyPref) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 	if !hasKey || !admittedKey(out.idempotencyKey) || !hasFingerprint || !fingerprintForm.MatchString(out.idempotencyFingerprint) {
-		return openRow{}, false
+		return openRow{}, ReasonNotAsWritten
 	}
 
 	// Candidate endpoints, candidate models and frozen pricing snapshot must align.
-	if !candidatesValid(row.ModelID, row.Provider, endpointIDVal, pricingVal, out.candidateEndpoints, out.candidateModels) {
-		return openRow{}, false
+	if reason := candidatesValid(row.ModelID, row.Provider, endpointIDVal, pricingVal, out.candidateEndpoints, out.candidateModels); reason != ReasonNone {
+		return openRow{}, reason
 	}
-	return out, true
+	return out, ReasonNone
 }
 
 func heartbeatColumnsValid(row store.SettleRow) bool {
@@ -642,22 +768,31 @@ func heartbeatColumnsValid(row store.SettleRow) bool {
 	return true
 }
 
-func candidatesValid(modelID, provider, endpointID, pricingSnapshot string, endpoints, models []string) bool {
+func candidatesValid(modelID, provider, endpointID, pricingSnapshot string, endpoints, models []string) Reason {
 	if len(endpoints) == 0 || len(endpoints) != len(models) {
-		return false
+		return ReasonNotAsWritten
 	}
 	firstEndpoint := modelID + "@" + provider + "/prepaid"
 	if endpointID != firstEndpoint || endpoints[0] != firstEndpoint || models[0] != modelID {
-		return false
+		return ReasonNotAsWritten
 	}
 	for i := range endpoints {
 		at := strings.LastIndexByte(endpoints[i], '@')
 		if at <= 0 || endpoints[i][:at] != models[i] || !endpointSuffixForm.MatchString(endpoints[i][at:]) {
-			return false
+			return ReasonNotAsWritten
 		}
 	}
+	switch walkRowJSON(pricingSnapshot) {
+	case rowJSONOverLimit:
+		return ReasonRecordTooLarge
+	case rowJSONInvalid:
+		return ReasonNotAsWritten
+	}
 	frozen := gwauth.FrozenEndpoints(pricingSnapshot)
-	return len(frozen) > 0 && slices.Equal(frozen, endpoints)
+	if len(frozen) == 0 || !slices.Equal(frozen, endpoints) {
+		return ReasonNotAsWritten
+	}
+	return ReasonNone
 }
 
 func matchesTicket(s *Settle, row store.SettleRow) bool {

@@ -384,6 +384,8 @@ pool_build_round_env() {
   )
   local -a round_env_vars=(
     "${POOL_COMMON_ENV_VARS[@]}"
+    # Regional route admission runs at catalog import in the matcher, too.
+    "TR_SERVING_REGION=${TR_POOL_REGION}"
     "TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=true"
     "${round_email_env_vars[@]}"
   )

@@ -9,7 +9,7 @@ once a minute by each process, with the settle and heartbeat kinds
 
     INFO trusted_router.services.shape_counts metric=leased_wire more=<0|1> counts={"<kind>":<n>,...}
 
-- `settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>`,
+- `settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+|lease>`,
   once for each leased settle the lease let win, where its records are
   written: by the request, or by the drain that writes them for it. A marked
   row's are written by the lease's auditor, so it is counted each time the
@@ -26,7 +26,8 @@ once a minute by each process, with the settle and heartbeat kinds
   read `expired` though it arrived live, biasing the estimated `live` share
   downward. `seq` is the last
   heartbeat on the row this settle read, by class: how long a stream it
-  ended. A heartbeat written while the settle ran is not in it.
+  ended, or `lease` for a second-marked row whose heartbeats live in the lease.
+  A heartbeat written while the settle ran is not in it.
 - `settle_already_decided wire=... age=... seq=...`, the same, for a settle
   whose answer was the authorization's disposition, with a booking, and not a
   win of its own. Most often an earlier try of the same settle won. The lease
@@ -140,10 +141,15 @@ def settled(
         if authorization.fastpath_envelope is None:
             return
         age = ticket_age(authorization, settings, arrived_at=arrived_at)
+        seq = (
+            "lease"
+            if fastpath_marks.marks_heartbeats(getattr(authorization, "lease_mark", None))
+            else heartbeats(authorization.heartbeat_seq)
+        )
         shape_counts.LEASED.add(
             f"{'settle_already_decided' if closed else 'settle'}"
             f" wire={WIRE_ASYNC if wire == WIRE_ASYNC else WIRE_OLDER} age={age}"
-            f" seq={heartbeats(authorization.heartbeat_seq)}"
+            f" seq={seq}"
         )
         if not closed and fastpath_marks.held_back_of(settings, authorization):
             admitted = _instant(authorization.created_at)

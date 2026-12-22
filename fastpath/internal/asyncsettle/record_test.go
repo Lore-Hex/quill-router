@@ -21,6 +21,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -302,13 +303,17 @@ func TestComposeVectors(t *testing.T) {
 	cases := loadSettleCases(t)
 	var goodCount, refusedCount int
 	for _, c := range cases {
+		if c.Expect.Ask != nil {
+			goodCount++
+		} else {
+			refusedCount++
+		}
 		t.Run(c.Name, func(t *testing.T) {
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
 			read, readReason := Read([]byte(c.Body), c.Rules.toRules(), c.Now)
 
 			if c.Expect.Ask != nil {
-				goodCount++
 				if readReason != ReasonNone || read == nil {
 					t.Fatalf("Read refused good case: reason=%q", readReason)
 				}
@@ -381,7 +386,6 @@ func TestComposeVectors(t *testing.T) {
 				return
 			}
 
-			refusedCount++
 			if c.Expect.Refusal == nil {
 				t.Fatalf("vector has neither ask nor refusal")
 			}
@@ -768,6 +772,45 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 		}
 	})
 
+	t.Run("settle_and_heartbeats_lease_mark", func(t *testing.T) {
+		r := rewritePayloadField(t, baseRow, "lease_mark", marks.SettlesAndHeartbeats, false)
+		r.LeaseMark = spanner.NullString{StringVal: marks.SettlesAndHeartbeats, Valid: true}
+		s := baseSettle
+		ask, reason := Compose(&s, r, baseProvider)
+		if ask == nil || reason != "" {
+			t.Fatalf("got ask=%v reason=%q, want acceptance", ask, reason)
+		}
+		var full struct {
+			Authorization struct {
+				Payload string `json:"payload"`
+			} `json:"authorization"`
+		}
+		if err := json.Unmarshal(ask.Settle.Full, &full); err != nil {
+			t.Fatalf("decode full record: %v", err)
+		}
+		if !strings.Contains(full.Authorization.Payload, `"lease_mark":"settle,hb"`) {
+			t.Fatalf("settled payload did not carry second mark: %s", full.Authorization.Payload)
+		}
+	})
+
+	t.Run("lease_mark_column_payload_mismatch", func(t *testing.T) {
+		for _, pair := range []struct {
+			name    string
+			col     string
+			payload string
+		}{
+			{"settle_col_hb_payload", marks.Settles, marks.SettlesAndHeartbeats},
+			{"hb_col_settle_payload", marks.SettlesAndHeartbeats, marks.Settles},
+		} {
+			r := rewritePayloadField(t, baseRow, "lease_mark", pair.payload, false)
+			r.LeaseMark = spanner.NullString{StringVal: pair.col, Valid: true}
+			s := baseSettle
+			if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonNotAsWritten {
+				t.Errorf("%s: got ask=%v reason=%q, want %q", pair.name, ask, reason, ReasonNotAsWritten)
+			}
+		}
+	})
+
 	t.Run("ticket_id_and_generation_id_mismatch", func(t *testing.T) {
 		s := baseSettle
 		s.AuthorizationID = "gwa-other"
@@ -829,15 +872,43 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 	})
 
 	t.Run("let_in_identity_over_128_runes", func(t *testing.T) {
-		s := baseSettle
-		s.Endpoint = strings.Repeat("e", 129)
-		if ask, reason := Compose(&s, baseRow, baseProvider); ask != nil || reason != ReasonNotLetIn {
-			t.Errorf("endpoint over 128: got ask=%v reason=%q, want %q", ask, reason, ReasonNotLetIn)
+		// Admit a 128-rune endpoint (accepted) and a 129-rune endpoint (refused
+		// only by letIn's 128-rune length check, since the row admits it and
+		// endpoint == model+"@"+provider+"/prepaid" holds).
+		withAdmittedModel := func(model string) (Settle, store.SettleRow) {
+			ep := model + "@" + baseRow.Provider + "/prepaid"
+			prices := fmt.Sprintf(
+				`{"candidates":[{"endpoint_id":%q,"price_history_version":1,"rates":{"cache_creation_micro_per_million":1250000,"cached_input_micro_per_million":500000,"input_micro_per_million":1000000,"output_micro_per_million":2000000},"request_fee_micro":0,"rounding":"half_up_per_million","tiers":[]}],"kind":"endpoint","v":1}`,
+				ep,
+			)
+			r := baseRow
+			r.ModelID = model
+			r.PricingSnapshot = spanner.NullString{StringVal: prices, Valid: true}
+			r = rewritePayloadField(t, r, "model_id", model, false)
+			r = rewritePayloadField(t, r, "endpoint_id", ep, false)
+			r = rewritePayloadField(t, r, "candidate_model_ids", []any{model}, false)
+			r = rewritePayloadField(t, r, "candidate_endpoint_ids", []any{ep}, false)
+			r = rewritePayloadField(t, r, "pricing_snapshot", prices, false)
+			s := baseSettle
+			s.Model = model
+			s.Endpoint = ep
+			return s, r
 		}
-		s = baseSettle
-		s.Model = strings.Repeat("m", 129)
-		if ask, reason := Compose(&s, baseRow, baseProvider); ask != nil || reason != ReasonNotLetIn {
-			t.Errorf("model over 128: got ask=%v reason=%q, want %q", ask, reason, ReasonNotLetIn)
+		// Endpoint length = len(model) + 1 + len(provider) + len("/prepaid").
+		suffixLen := 1 + len(baseRow.Provider) + len("/prepaid")
+		sAt128, rAt128 := withAdmittedModel(strings.Repeat("m", 128-suffixLen))
+		if len(sAt128.Endpoint) != 128 {
+			t.Fatalf("expected 128-rune endpoint, got %d", len(sAt128.Endpoint))
+		}
+		if ask, reason := Compose(&sAt128, rAt128, baseProvider); ask == nil || reason != "" {
+			t.Fatalf("endpoint at 128 runes: got ask=%v reason=%q, want acceptance", ask, reason)
+		}
+		sOver128, rOver128 := withAdmittedModel(strings.Repeat("m", 129-suffixLen))
+		if len(sOver128.Endpoint) != 129 {
+			t.Fatalf("expected 129-rune endpoint, got %d", len(sOver128.Endpoint))
+		}
+		if ask, reason := Compose(&sOver128, rOver128, baseProvider); ask != nil || reason != ReasonNotLetIn {
+			t.Fatalf("endpoint over 128 runes: got ask=%v reason=%q, want %q", ask, reason, ReasonNotLetIn)
 		}
 	})
 
@@ -952,6 +1023,30 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 		}
 	})
 
+	t.Run("full_record_large_tag_values_stopped_before_building", func(t *testing.T) {
+		// Within the streaming object-member limit, large tag values still stop
+		// during size estimation before any payload is built.
+		s := baseSettle
+		const tagCount = 50
+		tags := make(pyjson.Object, tagCount)
+		val := strings.Repeat("x", 20000)
+		for i := range tags {
+			tags[i] = pyjson.Member{Key: fmt.Sprintf("k%02d", i), Value: val}
+		}
+		rLarge := rewritePayloadField(t, baseRow, "tags", tags, false)
+		var stats recordBuildStats
+		ask, reason := composeWithStats(&s, rLarge, baseProvider, &stats)
+		if ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("large tags: got ask!=nil=%v reason=%q, want %q", ask != nil, reason, ReasonRecordTooLarge)
+		}
+		if stats.payloadsBuilt != 0 || stats.bytesBuilt != 0 {
+			t.Fatalf("large tags built before refusing: payloads=%d bytes=%d", stats.payloadsBuilt, stats.bytesBuilt)
+		}
+		if stats.tagEntriesSized == 0 || stats.tagEntriesSized >= tagCount {
+			t.Fatalf("large tags sized %d entries, want between 1 and %d", stats.tagEntriesSized, tagCount-1)
+		}
+	})
+
 	t.Run("full_record_size_estimator_exact_on_all_good_vectors", func(t *testing.T) {
 		for _, c := range loadSettleCases(t) {
 			if c.Expect.Ask == nil {
@@ -959,9 +1054,9 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 			}
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
-			open, ok := parseOpenMarkedRow(row)
-			if !ok {
-				t.Fatalf("%s: parseOpenMarkedRow failed", c.Name)
+			open, reason := parseOpenMarkedRow(row)
+			if reason != ReasonNone {
+				t.Fatalf("%s: parseOpenMarkedRow failed: %q", c.Name, reason)
 			}
 			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
 			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
@@ -1012,6 +1107,184 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 	})
 }
 
+func repeatJSONArray(n int, elem string) string {
+	if n == 0 {
+		return "[]"
+	}
+	var b strings.Builder
+	b.Grow(n*(len(elem)+1) + 2)
+	b.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(elem)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func repeatJSONObject(n int) string {
+	var b strings.Builder
+	b.Grow(n*10 + 2)
+	b.WriteByte('{')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"k%d":1`, i)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func TestWalkRowJSONBounds(t *testing.T) {
+	t.Run("array_limit", func(t *testing.T) {
+		if got := walkRowJSON(repeatJSONArray(maxRowJSONArrayElements, "0")); got != rowJSONOK {
+			t.Fatalf("array at limit %d: got %v, want OK", maxRowJSONArrayElements, got)
+		}
+		if got := walkRowJSON(repeatJSONArray(maxRowJSONArrayElements+1, "0")); got != rowJSONOverLimit {
+			t.Fatalf("array over limit %d: got %v, want OverLimit", maxRowJSONArrayElements+1, got)
+		}
+		nestedOK := `{"a":` + repeatJSONArray(maxRowJSONArrayElements, "{}") + `}`
+		if got := walkRowJSON(nestedOK); got != rowJSONOK {
+			t.Fatalf("nested array at limit: got %v, want OK", got)
+		}
+		nestedOver := `{"a":` + repeatJSONArray(maxRowJSONArrayElements+1, "{}") + `}`
+		if got := walkRowJSON(nestedOver); got != rowJSONOverLimit {
+			t.Fatalf("nested array over limit: got %v, want OverLimit", got)
+		}
+	})
+
+	t.Run("object_limit", func(t *testing.T) {
+		if got := walkRowJSON(repeatJSONObject(maxRowJSONObjectMembers)); got != rowJSONOK {
+			t.Fatalf("object at limit %d: got %v, want OK", maxRowJSONObjectMembers, got)
+		}
+		if got := walkRowJSON(repeatJSONObject(maxRowJSONObjectMembers + 1)); got != rowJSONOverLimit {
+			t.Fatalf("object over limit %d: got %v, want OverLimit", maxRowJSONObjectMembers+1, got)
+		}
+		nestedOK := `{"tags":` + repeatJSONObject(maxRowJSONObjectMembers) + `}`
+		if got := walkRowJSON(nestedOK); got != rowJSONOK {
+			t.Fatalf("nested object at limit: got %v, want OK", got)
+		}
+		nestedOver := `{"tags":` + repeatJSONObject(maxRowJSONObjectMembers+1) + `}`
+		if got := walkRowJSON(nestedOver); got != rowJSONOverLimit {
+			t.Fatalf("nested object over limit: got %v, want OverLimit", got)
+		}
+	})
+
+	t.Run("nesting_limit", func(t *testing.T) {
+		arrAt := strings.Repeat("[", maxRowJSONDepth) + "1" + strings.Repeat("]", maxRowJSONDepth)
+		arrOver := strings.Repeat("[", maxRowJSONDepth+1) + strings.Repeat("]", maxRowJSONDepth+1)
+		if got := walkRowJSON(arrAt); got != rowJSONOK {
+			t.Fatalf("array nesting at limit %d: got %v, want OK", maxRowJSONDepth, got)
+		}
+		if got := walkRowJSON(arrOver); got != rowJSONOverLimit {
+			t.Fatalf("array nesting over limit %d: got %v, want OverLimit", maxRowJSONDepth+1, got)
+		}
+
+		objAt := strings.Repeat(`{"a":`, maxRowJSONDepth-1) + `{"leaf":1}` + strings.Repeat("}", maxRowJSONDepth-1)
+		objOver := strings.Repeat(`{"a":`, maxRowJSONDepth) + `{}` + strings.Repeat("}", maxRowJSONDepth)
+		if got := walkRowJSON(objAt); got != rowJSONOK {
+			t.Fatalf("object nesting at limit %d: got %v, want OK", maxRowJSONDepth, got)
+		}
+		if got := walkRowJSON(objOver); got != rowJSONOverLimit {
+			t.Fatalf("object nesting over limit %d: got %v, want OverLimit", maxRowJSONDepth+1, got)
+		}
+	})
+
+	t.Run("syntax_and_early_stop", func(t *testing.T) {
+		for _, bad := range []string{"", " ", "{", `{"a":`, `{} {}`, `[1,]`} {
+			if got := walkRowJSON(bad); got != rowJSONInvalid {
+				t.Fatalf("walkRowJSON(%q) = %v, want Invalid", bad, got)
+			}
+		}
+		// Truncated input that already exceeds the limit stops with OverLimit.
+		truncatedOver := strings.TrimSuffix(repeatJSONArray(maxRowJSONArrayElements+1, "0"), "]")
+		if got := walkRowJSON(truncatedOver); got != rowJSONOverLimit {
+			t.Fatalf("truncated over limit: got %v, want OverLimit", got)
+		}
+	})
+}
+
+func TestComposeRowJSONLimitsAtEveryDecodeSite(t *testing.T) {
+	baseSettle, baseRow, baseProvider := firstGoodVector(t)
+
+	// Reviewer's example: an otherwise valid marked row with one candidate
+	// endpoint whose pricing_snapshot holds 600,000 empty candidate objects
+	// (about 1.8 MB of text).
+	t.Run("pricing_snapshot_600000_empty_candidates", func(t *testing.T) {
+		s := baseSettle
+		hugePricing := `{"candidates":` + repeatJSONArray(600_000, "{}") + `,"kind":"endpoint","v":1}`
+		r := rewritePayloadField(t, baseRow, "pricing_snapshot", hugePricing, false)
+		r.PricingSnapshot = spanner.NullString{StringVal: hugePricing, Valid: true}
+		if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("600k candidates: got ask=%v reason=%q, want %q", ask, reason, ReasonRecordTooLarge)
+		}
+	})
+
+	// Site 1 (payloadHasLeaseMark): unmarked row whose payload exceeds the
+	// object limit and carries no lease_mark. Without the walk, Compose
+	// returns ReasonNotMarked instead of ReasonRecordTooLarge.
+	t.Run("site_payload_has_lease_mark", func(t *testing.T) {
+		s := baseSettle
+		r := baseRow
+		r.LeaseMark = spanner.NullString{}
+		r.Payload = spanner.NullString{StringVal: repeatJSONObject(maxRowJSONObjectMembers + 1), Valid: true}
+		if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("unmarked over-limit payload: got ask=%v reason=%q, want %q", ask, reason, ReasonRecordTooLarge)
+		}
+	})
+
+	// Site 2 (rowHasEndedShape): settled marked row whose payload carries
+	// settled:true and an over-limit array. Without the walk, Compose returns
+	// ReasonSettled instead of ReasonRecordTooLarge.
+	t.Run("site_row_has_ended_shape", func(t *testing.T) {
+		s := baseSettle
+		r := baseRow
+		r.Settled = true
+		r.FinalizationOutcome = spanner.NullString{StringVal: "settled", Valid: true}
+		r.FinalizedCostMicrodollars = spanner.NullInt64{Int64: 100, Valid: true}
+		r.Payload = spanner.NullString{
+			StringVal: `{"settled":true,"items":` + repeatJSONArray(maxRowJSONArrayElements+1, "0") + `}`,
+			Valid:     true,
+		}
+		if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("settled over-limit payload: got ask=%v reason=%q, want %q", ask, reason, ReasonRecordTooLarge)
+		}
+	})
+
+	// Site 3 (parseOpenMarkedRow): open marked row whose tags object has one
+	// more entry than maxRowJSONObjectMembers while total bytes stay well
+	// under FullRecordMaxBytes and pricing_snapshot stays tiny. Without the
+	// walk, Compose accepts the row.
+	t.Run("site_parse_open_marked_row", func(t *testing.T) {
+		s := baseSettle
+		tags := make(pyjson.Object, maxRowJSONObjectMembers+1)
+		for i := range tags {
+			tags[i] = pyjson.Member{Key: fmt.Sprintf("k%03d", i), Value: "a"}
+		}
+		r := rewritePayloadField(t, baseRow, "tags", tags, false)
+		if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("open over-limit payload: got ask!=nil=%v reason=%q, want %q", ask != nil, reason, ReasonRecordTooLarge)
+		}
+	})
+
+	// Site 4 (candidatesValid): open marked row whose payload is within limits
+	// while pricing_snapshot holds one more candidate than
+	// maxRowJSONArrayElements. Without the walk, Compose returns
+	// ReasonNotAsWritten instead of ReasonRecordTooLarge.
+	t.Run("site_candidates_valid_pricing_snapshot", func(t *testing.T) {
+		s := baseSettle
+		overPricing := `{"candidates":` + repeatJSONArray(maxRowJSONArrayElements+1, "{}") + `,"kind":"endpoint","v":1}`
+		r := rewritePayloadField(t, baseRow, "pricing_snapshot", overPricing, false)
+		r.PricingSnapshot = spanner.NullString{StringVal: overPricing, Valid: true}
+		if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("over-limit pricing snapshot: got ask=%v reason=%q, want %q", ask, reason, ReasonRecordTooLarge)
+		}
+	})
+}
+
 func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "marked_rows_v1.json"))
 	if err != nil {
@@ -1052,6 +1325,14 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 
 	var accepted, notMarked, notTickets int
 	for _, c := range cases {
+		switch {
+		case c.Columns.Mark == nil || !marks.HasSettles(*c.Columns.Mark):
+			notMarked++
+		case c.Columns.Nonce == nil || *c.Columns.Nonce == "":
+			notTickets++
+		default:
+			accepted++
+		}
 		t.Run(c.Name, func(t *testing.T) {
 			col := c.Columns
 			payload := c.Payload
@@ -1110,18 +1391,15 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 
 			ask, reason := Compose(&s, row, "Fixture Provider")
 			switch {
-			case col.Mark == nil || *col.Mark != "settle":
-				notMarked++
+			case col.Mark == nil || !marks.HasSettles(*col.Mark):
 				if ask != nil || reason != ReasonNotMarked {
 					t.Fatalf("got ask=%v reason=%q, want %q", ask, reason, ReasonNotMarked)
 				}
 			case nonce == "":
-				notTickets++
 				if ask != nil || reason != ReasonNotTickets {
 					t.Fatalf("got ask=%v reason=%q, want %q", ask, reason, ReasonNotTickets)
 				}
 			default:
-				accepted++
 				if ask == nil || reason != "" {
 					t.Fatalf("expected acceptance for marked_rows_v1 case, got reason=%q", reason)
 				}

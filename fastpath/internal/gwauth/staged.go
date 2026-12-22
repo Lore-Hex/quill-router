@@ -164,10 +164,19 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	}
 	// Python's fastpath_marks.lease_mark. A row that freezes its prices is a
 	// stream's that Stage D let in, and the edge decides no request whose price
-	// is not of its tokens (RequestCohort).
+	// is not of its tokens (RequestCohort). A second mark is set only beside
+	// the first, when the workspace is marked for heartbeats and the
+	// authorization is not held back at step 12.
 	mark := ""
 	if in.MarksSettles && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
+		if in.MarksHeartbeats && !marks.HeldBack(in.AuthorizationID, marks.StepHeartbeats) {
+			mark = marks.SettlesAndHeartbeats
+		}
+	}
+	expiresAt := in.At.Add(reservationTTL)
+	if marks.HasHeartbeats(mark) {
+		expiresAt = endOfLife.UTC().Truncate(time.Microsecond).Add(heartbeatMarkExpiryMargin)
 	}
 	payload := append(slices.Clone(s.payload),
 		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
@@ -209,7 +218,7 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 			AuthorizationID:        in.AuthorizationID,
 			IdempotencyScope:       in.IdempotencyScope,
 			IdempotencyFingerprint: in.IdempotencyFingerprint,
-			ExpiresAt:              in.At.Add(reservationTTL),
+			ExpiresAt:              expiresAt,
 		},
 		async:    s.async,
 		inserted: s.inserted,

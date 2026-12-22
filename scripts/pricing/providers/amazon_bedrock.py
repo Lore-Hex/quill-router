@@ -27,7 +27,7 @@ from scripts.pricing.manifest import (
 from scripts.pricing.model_ids import mapped_or_canonical_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.providers import amazon_bedrock_runtime as runtime
-from trusted_router.provider_contracts import BEDROCK_RUNTIME_GATEWAY_REGIONS
+from trusted_router.provider_contracts import bedrock_gateway_regions
 
 SLUG = "amazon-bedrock"
 REGION = "us-east-1"
@@ -237,6 +237,12 @@ def fetch() -> ProviderPricingResult:
     # as the similarly named Mantle model. Exact Runtime rows replace that alias.
     prices.update(runtime.fetch_runtime_prices())
     rows.update(runtime.fetch_runtime_rows(key))
+    # Even a held US profile in the serving manifest must be in the reviewed
+    # gateway table. Report the staged inventory without publishing or probing it.
+    staged = sorted(runtime.PENDING_PROFILES.keys() & rows.keys() & prices.keys())
+    for model in runtime.PENDING_PROFILES:
+        rows.pop(model, None)
+        prices.pop(model, None)
     checked = sorted(models_requiring_canary(MANIFEST_PATH, set(prices)) | set(runtime.PROFILES))
     with ThreadPoolExecutor(max_workers=4) as pool:
         outcomes = list(pool.map(lambda model: runtime.probe_runtime(key, model) if model in runtime.PROFILES else probe_openai_chat(
@@ -245,13 +251,14 @@ def fetch() -> ProviderPricingResult:
         ), checked))
     healthy = {model for model, ok in zip(checked, outcomes, strict=True) if ok}
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)
-    if not BEDROCK_RUNTIME_GATEWAY_REGIONS:
-        for model in runtime.PROFILES:
+    for model in runtime.PROFILES:
+        if not bedrock_gateway_regions(model):
             rows[model].update(routable=False, routable_reason="runtime-enclave-rollout-pending")
     UPSTREAM_ID_MAP.update({model: row["upstream_id"] for model, row in rows.items()})
     _DISCOVERED_ROWS = rows
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,
-        notes=[f"{len(prices)} exact-priced models; {len(healthy)}/{len(checked)} canaries passed"])
+        notes=[f"{len(prices)} exact-priced models; {len(healthy)}/{len(checked)} canaries passed",
+               f"Runtime models priced but awaiting admission: {staged}"])
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:

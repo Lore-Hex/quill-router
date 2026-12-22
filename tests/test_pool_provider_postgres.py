@@ -14,6 +14,7 @@ import os
 import re
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 
 import psycopg
 import pytest
@@ -23,7 +24,9 @@ from fastapi.testclient import TestClient
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.storage import STORE
+from trusted_router.token_auction.fence import FenceOutcome
 from trusted_router.token_auction.lifecycle import OfferStatus
+from trusted_router.token_auction.offer_cli import Listing, Refused, run
 from trusted_router.token_auction.service import (
     AuctionUnavailable,
     get_auction_service,
@@ -64,6 +67,61 @@ def pg_pool_env() -> Iterator[tuple[Settings, str]]:
         reset_auction_service_for_tests()
         with psycopg.connect(dsn, autocommit=True) as admin_conn:
             admin_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_operator_listing_against_postgres(pg_pool_env: tuple[Settings, str]) -> None:
+    settings, _ = pg_pool_env
+    service = get_auction_service(settings)
+    user = STORE.ensure_user("seller@example.test", email="seller@example.test",
+                             trial_credit_microdollars=0)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    ws = STORE.list_workspaces_for_user(user.id)[0]
+    spec = Listing("chutes", "moonshotai/kimi-k3", "advanced", user.id, ws.id,
+                   7_940_000, 10, "offer_" + uuid.uuid4().hex)
+    STORE.mark_user_email_verified(user.id)
+    assert service.fence.check().outcome is FenceOutcome.OPEN
+    preview = run(settings, STORE, service, spec)
+    assert preview["input_usd_per_million"] == "0.0794"
+    assert preview["status"] == "preview"
+    book = service.book
+    assert run(settings, STORE, service, spec, inspect=True) == {
+        "status": "absent", "provider_holds": 0,
+    }
+    assert book.get_offer(spec.offer_id) is None
+    token = str(preview["confirmation"])
+    with pytest.raises(Refused, match="inspection"):
+        run(settings, STORE, service, spec, apply=token, inspect=True)
+    with pytest.raises(Refused, match="confirmation"):
+        run(settings, STORE, service, replace(spec, capacity=11), apply=token)
+    STORE.revoke_provider_access(user.id, "chutes")
+    with pytest.raises(Refused, match="admin grant"):
+        run(settings, STORE, service, spec, apply=token)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    assert book.get_offer(spec.offer_id) is None
+    assert run(settings, STORE, service, spec, apply=token)["created"] is True
+    assert run(settings, STORE, service, spec, apply=token)["created"] is False
+    other = replace(spec, offer_id="other")
+    found = run(settings, STORE, service, other, inspect=True)
+    assert found["created"] is False and found["offer_id"] == spec.offer_id
+    changed = run(settings, STORE, service, replace(other, capacity=2), inspect=True)
+    assert changed["status"] == "conflict" and changed["capacity"] == 10
+    assert "confirmation" not in changed
+    with pytest.raises(Refused, match="existing"):
+        run(settings, STORE, service, replace(spec, offer_id="other"))
+    book.place_order(order_id="buyer_order", owner="buyer", batch_id="batch",
+                     grade=spec.grade, quantity=1, limit_price=spec.limit_price,
+                     lifetime_seconds=600, hold_microdollars=100_000)
+    book.record_hold_result("buyer_order")
+    result = book.run_round(spec.grade)
+    assert [(g.offer_id, g.seller, g.price) for g in result.grants] == [
+        (spec.offer_id, ws.id, spec.limit_price)
+    ]
+    book.pause_offer(spec.offer_id)
+    paused = run(settings, STORE, service, other, inspect=True)
+    assert paused["status"] == "conflict" and paused["actual_status"] == "paused"
+    with pytest.raises(Refused, match="not live"):
+        run(settings, STORE, service, spec, apply=token)
+    assert book.get_offer(spec.offer_id).status is OfferStatus.PAUSED
 
 
 def test_provider_pool_end_to_end_against_postgres(

@@ -6,6 +6,7 @@ import json
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from bs4 import BeautifulSoup
@@ -18,7 +19,11 @@ CARD_URL = "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anth
 ARTIFACT_BASE = "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps"
 REGION = "US East (N. Virginia)"
 SCOPE = "Geo and In-region Cross-region Inference"
+# The on-demand widget is separate from the global and reserved-capacity widgets.
+GEO_WIDGET = "a4932e49-01e2-4e6b-9e14-3bb335047353"
+GEO_CONFIG = f"https://b0.p.awsstatic.com/component-config/public/{GEO_WIDGET}.json"
 MODELS = {
+    "Claude Sonnet 5.6": "anthropic/claude-sonnet-5.6",
     "Claude Haiku 5.5": "anthropic/claude-haiku-5.5",
     "Claude Sonnet 5.5": "anthropic/claude-sonnet-5.5",
     "Claude Opus 5.5": "anthropic/claude-opus-5.5",
@@ -26,6 +31,13 @@ MODELS = {
     "Claude Opus 4.8": "anthropic/claude-opus-4.8",
 }
 PROFILES = BEDROCK_RUNTIME_PROFILES
+# Opus 5.6 stays price-only until the account qualifies for ZDR.
+PENDING_MODELS = {
+    "Claude Opus 5.6": "anthropic/claude-opus-5.6",
+}
+PENDING_PROFILES = {
+    "anthropic/claude-opus-5.6": "us.anthropic.claude-opus-5-6",
+}
 # Reviewed against the AWS Runtime model cards and the native Messages adapter.
 # Do not infer capabilities from the model family, a Mantle row or ZDR eligibility.
 TOOL_AND_IMAGE_PROFILES = frozenset({
@@ -81,14 +93,14 @@ def price_references(html: str) -> dict[str, list[tuple[str, str]]]:
     return rows
 
 
-def _micro_price(artifact: object, key: str) -> int:
+def _micro_price(artifact: object, key: str, field: str = "price") -> int:
     try:
         if not isinstance(artifact, dict):
             raise ValueError("invalid artifact")
         row = artifact["regions"][REGION][key]
-        if row["RegionlessRateCode"] != key or not isinstance(row["price"], str):
+        if row["RegionlessRateCode"] != key or not isinstance(row[field], str):
             raise ValueError("invalid rate identity")
-        value = Decimal(row["price"]) * 1_000_000
+        value = Decimal(row[field]) * 1_000_000
         if not value.is_finite() or not 0 < value <= 1_000_000_000 or value != value.to_integral_value():
             raise ValueError("invalid rate")
         return int(value)
@@ -97,6 +109,14 @@ def _micro_price(artifact: object, key: str) -> int:
 
 
 def parse_prices(html: str, artifacts: dict[str, object], card: str) -> dict[str, ModelPrice]:
+    amounts = {
+        name: [_micro_price(artifacts.get(path), key) for path, key in refs]
+        for name, refs in price_references(html).items()
+    }
+    return _checked_prices(amounts, card)
+
+
+def _checked_prices(amounts: dict[str, list[int]], card: str) -> dict[str, ModelPrice]:
     text = BeautifulSoup(card, "html.parser").get_text(" ", strip=True)
     if "Claude Haiku 5.5" not in text or (
         "Prompts of 100,000 tokens or fewer are billed at the standard per-token rates." not in text
@@ -104,8 +124,7 @@ def parse_prices(html: str, artifacts: dict[str, object], card: str) -> dict[str
     ):
         raise RuntimeError("bedrock-runtime: Haiku context-price boundary requires review")
     rates: dict[str, tuple[int, int, int]] = {}
-    for name, refs in price_references(html).items():
-        prompt, completion, write, read = [_micro_price(artifacts.get(path), key) for path, key in refs]
+    for name, (prompt, completion, write, read) in amounts.items():
         # The shared five-minute cache-write ledger uses exactly 1.25x input.
         # A changed upstream tariff must block publication, not lose margin.
         if write * 4 != prompt * 5 or read > prompt:
@@ -113,7 +132,7 @@ def parse_prices(html: str, artifacts: dict[str, object], card: str) -> dict[str
         rates[name] = (prompt, completion, read)
     result = {
         model: ModelPrice(rates[name][0], rates[name][1], prompt_cached_micro_per_m=rates[name][2])
-        for name, model in MODELS.items()
+        for name, model in (MODELS | PENDING_MODELS).items() if name in rates
     }
     standard, high = rates["Claude Haiku 5.5"], rates[LONG_CONTEXT_ROW]
     if any(h < low for low, h in zip(standard, high, strict=True)):
@@ -124,8 +143,65 @@ def parse_prices(html: str, artifacts: dict[str, object], card: str) -> dict[str
     return result
 
 
+def _fetch_geo_amounts() -> dict[str, list[int]]:
+    """Read the current regional widget, never its display defaults or batch rates."""
+    config = fetch_json(GEO_CONFIG)
+    plan = config["ServicePlanConfig"]
+    columns = config["TableDisplayValues"]["columns"]
+    fields = ("plc:Model", "price", "output:price", "batchInput:price", "batchOutput:price",
+              "cacheWrite5m:price", "cacheWrite1h:price", "cacheRead:price")
+    expected = dict(zip(fields, HEADERS, strict=True))
+    source_path = plan["servicePlanPathPrefix"]
+    if (
+        plan["header"] != SCOPE or len(columns) != len(expected)
+        or {c["modelDataField"]: c["label"] for c in columns.values()} != expected
+        or not re.fullmatch(r"bedrockfoundationmodels/[A-Za-z0-9_-]+", source_path)
+    ):
+        raise RuntimeError("bedrock-runtime: changed Geo pricing scope, fields or units")
+    service, source = source_path.split("/")
+    base = f"{ARTIFACT_BASE}/{service}/USD/current/{source}"
+    metadata = fetch_json(f"{base}/metadata.json")
+    manifest = {"serviceId": service, "source": source, "currencyCode": "USD", "accessType": "publish"}
+    contexts = ["Standard", "Long context"]
+    if (
+        metadata["manifest"] != manifest
+        or metadata["primarySelectors"] != ["Location", "plc:ContextLength"]
+        or metadata["secondarySelectors"] != []
+        or REGION not in metadata["valueAttributes"]["Location"]
+        or set(metadata["valueAttributes"]["plc:ContextLength"]) != set(contexts)
+    ):
+        raise RuntimeError("bedrock-runtime: unexpected Geo selectors or currency")
+    amounts: dict[str, list[int]] = {}
+    for context in contexts:
+        table = fetch_json(f"{base}/{quote(REGION)}/{quote(context)}/index.json")
+        if table["manifest"] != manifest or set(table["regions"]) != {REGION}:
+            raise RuntimeError("bedrock-runtime: wrong regional tariff artifact")
+        for key, row in table["regions"][REGION].items():
+            name = row["plc:Model"]
+            if name not in MODELS and name not in PENDING_MODELS:
+                continue
+            if context == "Long context":
+                if name != "Claude Haiku 5.5":
+                    raise RuntimeError(f"bedrock-runtime: unreviewed context tier for {name}")
+                name = LONG_CONTEXT_ROW
+            if name in amounts:
+                raise RuntimeError(f"bedrock-runtime: duplicate Geo price for {name}")
+            amounts[name] = [_micro_price(table, key, field) for field in (
+                "price", "output:price", "cacheWrite5m:price", "cacheRead:price",
+            )]
+    if not {*MODELS, LONG_CONTEXT_ROW} <= amounts.keys():
+        raise RuntimeError("bedrock-runtime: incomplete Geo prices")
+    return amounts
+
+
 def fetch_runtime_prices() -> dict[str, ModelPrice]:
     html = fetch_html(PAGE_URL)
+    widget = f"https://c0.b0.p.awsstatic.com/#/apex/{GEO_WIDGET}"
+    frames = BeautifulSoup(html, "html.parser").find_all("iframe", attrs={"data-src": widget})
+    if frames:
+        if len(frames) != 1:
+            raise RuntimeError("bedrock-runtime: ambiguous Geo widget")
+        return _checked_prices(_fetch_geo_amounts(), fetch_html(CARD_URL))
     paths = {path for refs in price_references(html).values() for path, _ in refs}
     # Paths are restricted identifiers from the public widget, not arbitrary URLs.
     artifacts = {path: fetch_json(f"{ARTIFACT_BASE}/bedrockfoundationmodels/USD/current/{path}.json") for path in paths}
@@ -133,7 +209,7 @@ def fetch_runtime_prices() -> dict[str, ModelPrice]:
 
 
 def model_metadata(html: str, model: str) -> dict[str, Any]:
-    profile = PROFILES[model]
+    profile = (PROFILES | PENDING_PROFILES)[model]
     soup = BeautifulSoup(html, "html.parser")
     if not any(
         "bedrock-runtime" in [cell.get_text(" ", strip=True) for cell in row.find_all("td")]
@@ -156,7 +232,7 @@ def model_metadata(html: str, model: str) -> dict[str, Any]:
     reviewed = profile in TOOL_AND_IMAGE_PROFILES
     return {
         "id": model, "upstream_id": profile,
-        "display_name": next(name for name, model_id in MODELS.items() if model_id == model),
+        "display_name": next(name for name, model_id in (MODELS | PENDING_MODELS).items() if model_id == model),
         **limits, "input_modalities": ["text", "image"] if reviewed else ["text"],
         "output_modalities": ["text"],
         "supported_features": ["streaming", "function-calling", "tool-choice"] if reviewed else ["streaming"],
@@ -180,7 +256,7 @@ def fetch_runtime_rows(api_key: str) -> dict[str, dict[str, Any]]:
             "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-"
             + profile.removeprefix("us.").replace(".", "-") + ".html"
         ), model)
-        for model, profile in PROFILES.items()
+        for model, profile in (PROFILES | PENDING_PROFILES).items()
     }
 
 
@@ -204,6 +280,8 @@ def probe_runtime(api_key: str, model: str) -> bool:
                     if len(data) > 65536:
                         return False
         body = json.loads(data)
+        if model == "anthropic/claude-sonnet-5.6" and body.get("model") != "claude-sonnet-5-6":
+            return False
         usage = body.get("usage", {})
         return (
             body.get("stop_reason") == "end_turn"

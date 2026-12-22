@@ -104,7 +104,10 @@ def test_all_mode_empties_the_pilot_set_and_the_include_list_keeps_its_own() -> 
 
 def test_each_list_is_one_the_settings_accept() -> None:
     # No mark of the environment's, whose workspace the list would leave out.
-    marks = {"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}
+    marks = {
+        "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0,
+        "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 0,
+    }
     for name, value in _assignments().items():
         if "MARK" not in name:
             Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
@@ -290,3 +293,31 @@ def test_no_workspace_that_is_left_out_can_have_its_settles_answered(workspace: 
     with pytest.raises(ValueError, match="none it excludes"):
         settings(fastpath_pilot_all=False, fastpath_pilot_workspaces=f"{covered},{workspace}",
                  fastpath_edge_settle_percent=100)
+
+
+@pytest.mark.parametrize("workspace", _assignments()["TR_FASTPATH_PILOT_EXCLUDE"].split(","))
+def test_no_workspace_that_is_left_out_can_have_its_heartbeats_marked(workspace: str) -> None:
+    """The probes' workspaces and any other that the fast path leaves out: the
+    settings refuse a heartbeat mark list that names one, even when settle
+    marks are at 100 percent, so no edge policy carries it (section 5.2)."""
+    deployed: dict[str, Any] = {
+        "environment": "test", "storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True,
+        "fastpath_pilot_exclude": _assignments()["TR_FASTPATH_PILOT_EXCLUDE"],
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_settle_followups": True,
+        "fastpath_marked_heartbeats": True, "fastpath_pilot_workspaces": "",
+        "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 100,
+        "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 0,
+    }
+    covered = _assignments()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")[0]
+
+    def settings(**changes: Any) -> Settings:
+        return Settings(_env_file=None, **{**deployed, **changes})
+
+    assert settings(fastpath_heartbeat_mark_workspaces=covered)
+    with pytest.raises(ValueError, match="one the pilot covers"):
+        settings(fastpath_heartbeat_mark_workspaces=f"{covered},{workspace}")
+    assert not settings(fastpath_heartbeat_mark_percent=100).fastpath_covers(workspace)
+    with pytest.raises(ValueError, match="none it excludes"):
+        settings(fastpath_pilot_all=False, fastpath_pilot_workspaces=f"{covered},{workspace}",
+                 fastpath_heartbeat_mark_percent=100)

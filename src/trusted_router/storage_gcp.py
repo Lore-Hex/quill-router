@@ -5931,6 +5931,7 @@ class SpannerStore(OperationalAnalyticsReads):
         """
         from google.api_core.exceptions import AlreadyExists
 
+        from trusted_router.services import fastpath_marks
         from trusted_router.storage_gcp_authorize import (
             AuthorizeOutcome,
             AuthorizeVerdict,
@@ -5996,6 +5997,9 @@ class SpannerStore(OperationalAnalyticsReads):
         if fastpath_mark is not None and fastpath_lease_id is not None:
             authorization.lease_mark = fastpath_mark(authorization)
             authorization.lease_id = fastpath_lease_id if authorization.lease_mark is not None else None
+        expires_at = fastpath_marks.reservation_expires_at(
+            authorization, default=expires_at,
+        )
         # Whether a run of the callback has finished its statements. The
         # client sends a commit only after a run returns, so until one has,
         # nothing of ours can have applied and a failure is the request's

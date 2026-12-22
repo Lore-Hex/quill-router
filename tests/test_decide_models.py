@@ -525,6 +525,9 @@ async def _named_candidates(model_id: str, provider: dict[str, Any] | None) -> l
         "route_type": "decide",
         "estimated_input_tokens": 480,
         "max_output_tokens": 700,
+        # The attested gateway always names its region. A GCP one carries
+        # every chain host, including the GCP-only credentials (W&B's).
+        "region": "us-central1",
     }
     if provider is not None:
         body["provider"] = provider
@@ -711,6 +714,38 @@ async def test_a_named_model_authorizes_on_its_chain_in_order(
         == expected
     )
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("region", [None, "eu-west-1", "uaenorth"])
+async def test_a_gateway_outside_gcp_skips_wandb_and_keeps_the_chain_order(
+    region: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W&B's key is on the GCP gateways only (CREDENTIAL_GATEWAY_REGIONS)."""
+    chained = [model_id for model_id in NAMED_IDS if "wandb" in NAMED_DECISION_MODEL_PROVIDERS[model_id]]
+    assert chained, "no named chain carries W&B; this test no longer proves anything"
+    for model_id in chained:
+        _serve_on_fixture_routes(monkeypatch, model_id)
+        expected = [host for host in _serving_chain(model_id) if host != "wandb"]
+        assert "wandb" in _serving_chain(model_id)
+        body: dict[str, Any] = {
+            "model": model_id,
+            "route_type": "decide",
+            "estimated_input_tokens": 480,
+            "max_output_tokens": 700,
+        }
+        if region is not None:
+            body["region"] = region
+        response = await _authorize(body)
+        if not expected:
+            assert response.status_code != 200
+            continue
+        assert response.status_code == 200, response.text
+        payload = response.json().get("data", response.json())
+        assert payload["provider"] == expected[0]
+        candidates = [c["provider"] for c in payload.get("route_candidates", [])]
+        assert candidates == expected
+        assert "wandb" not in candidates
 
 # GLM 5.3 Fast's real upstream ids, so a provider_lifecycle retirement would
 # match them if one ever named Zev's backing model.

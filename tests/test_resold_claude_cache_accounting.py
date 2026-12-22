@@ -105,7 +105,7 @@ def _enclave_relays_anthropic_native_usage(provider: str, upstream_id: str | Non
     azureUsesAnthropicWire); the legacy "vertex" slug's gcpClient
     (multi.go); and zero-g for an upstream id under claude- or a model id
     under anthropic/ (zero_g.go, zeroGUsesAnthropicFormat). The shared rule
-    covers the first three; the catalog has no azure anthropic/ endpoint, no
+    covers the first three and the approved 5.6 Azure pair; the catalog has no
     "vertex" provider and no zero-g Claude endpoint today (zero-g serves
     z-ai/ and its own models), so the equivalence below holds, and the day
     such an endpoint appears this test fails and the rule must grow on both
@@ -203,7 +203,7 @@ def test_the_rule_is_the_enclaves_dispatch_over_the_whole_catalog() -> None:
     anthropic/ model outside claude-, a third reseller relaying native
     usage) fails here, naming it."""
     disagreements = []
-    by_kind = {"anthropic": 0, "amazon-bedrock": 0, "google-vertex": 0, "other_anthropic_publisher": 0}
+    by_kind = {"anthropic": 0, "amazon-bedrock": 0, "google-vertex": 0, "azure": 0, "other_anthropic_publisher": 0}
     for endpoint in MODEL_ENDPOINTS.values():
         rule = provider_input_excludes_cache(endpoint.provider, endpoint.model_id)
         dispatch = _enclave_relays_anthropic_native_usage(endpoint.provider, endpoint.upstream_id, endpoint.model_id)
@@ -238,10 +238,14 @@ def test_the_rule_is_the_enclaves_dispatch_over_the_whole_catalog() -> None:
     # (closed_weight_routes), so no other provider serves an anthropic/ model.
     # Were one admitted, it would relay OpenAI-style counts and stay inclusive.
     assert by_kind["other_anthropic_publisher"] == 0, by_kind
-    # The three relays the rule does not cover are absent from the catalog.
+    # Only the two exact Foundry deployments use the native wire on Azure.
     assert not any(e.provider == "vertex" for e in MODEL_ENDPOINTS.values())
-    assert not any(e.provider == "azure" and (_claude_wire_name(e.upstream_id) or _claude_wire_name(e.model_id))
-                   for e in MODEL_ENDPOINTS.values())
+    for e in MODEL_ENDPOINTS.values():
+        if e.provider == "azure" and (_claude_wire_name(e.upstream_id) or _claude_wire_name(e.model_id)):
+            assert (e.model_id, e.upstream_id) in {
+                ("anthropic/claude-opus-5.6", "claude-opus-5-6"),
+                ("anthropic/claude-sonnet-5.6", "claude-sonnet-5-6"),
+            }
     assert not any(e.provider == "zero-g" and ((e.upstream_id or "").strip().lower().startswith("claude-")
                                                or e.model_id.lower().startswith("anthropic/"))
                    for e in MODEL_ENDPOINTS.values())
@@ -433,6 +437,8 @@ INCLUSIVE_COST = 0 + 1 + 5
 @pytest.mark.parametrize("model_id,provider,upstream_id", [
     (BEDROCK_CLAUDE, "amazon-bedrock", "us.anthropic.claude-sonnet-5"),
     (VERTEX_CLAUDE, "google-vertex", "claude-sonnet-4-6"),
+    ("anthropic/claude-opus-5.6", "azure", "claude-opus-5-6"),
+    ("anthropic/claude-sonnet-5.6", "azure", "claude-sonnet-5-6"),
 ])
 def test_a_resold_claude_settle_bills_the_uncached_input_and_records_the_whole_prompt(
     model_id: str, provider: str, upstream_id: str, monkeypatch: pytest.MonkeyPatch,

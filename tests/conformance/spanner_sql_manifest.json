@@ -5650,7 +5650,8 @@
     "sealed_ready:prepare": "e801fc0a09332f2999164fa611b1ba11eaa56d4d1eb793ca1633e34b30d7de70",
     "sealed_ready:_has_reservation_scope": "6df0d7cc3d366965f872c06c6e89b9931b662240be0d6b864cbca6f9c580d685",
     "sealed_ready:confirm_ready": "f0cb1b2025424b3aefe0edc1819c7ce17e4a693856f0c87a26b79677d50cbf96",
-    "services.batch_creator:_write_admission": "cfa18888032da05078763dc446a9ed5f48d07d6e045ce8ba4635eee312e926d1"
+    "services.batch_creator:_write_admission": "cfa18888032da05078763dc446a9ed5f48d07d6e045ce8ba4635eee312e926d1",
+    "services.batch_provision:_insert_row": "3e3bad6930653d4118b22d8d660337105d43ccfe5fd4328a5530c2a335039696"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {

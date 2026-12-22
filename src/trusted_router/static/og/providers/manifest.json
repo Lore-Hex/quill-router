@@ -55,10 +55,10 @@
   },
   "anthropic": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 16,
     "name": "Anthropic",
     "privacy": "Policy documented",
-    "route_count": 28,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "anthropic"
   },
@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 33,
+    "model_count": 32,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 33,
+    "route_count": 32,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -550,10 +550,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -577,10 +577,10 @@
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 7,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -847,10 +847,10 @@
   },
   "regolo": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 11,
     "name": "Regolo",
     "privacy": "Zero retention",
-    "route_count": 24,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "regolo"
   },
@@ -1090,12 +1090,12 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 24,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 24,
+    "route_mode": "Prepaid",
     "slug": "wandb"
   },
   "xiaomi": {

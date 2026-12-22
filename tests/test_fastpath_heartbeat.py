@@ -37,12 +37,15 @@ from trusted_router.schemas import GatewayHeartbeatRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_heartbeat as fh
 from trusted_router.services import shape_counts
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage import configure_store
+from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_authorize import reap_expired_reservations_result
 from trusted_router.storage_gcp_counter_dml import insert_reservation
 from trusted_router.storage_gcp_request_records import (
     AuthorizationDataError,
     insert_gateway_authorization,
+    mark_gateway_authorization_settled,
 )
 from trusted_router.storage_gcp_stage_d import HeartbeatResult
 from trusted_router.storage_models import GatewayAuthorization
@@ -2086,3 +2089,568 @@ def test_the_route_has_no_lines_while_the_rules_are_off(
     with caplog.at_level("INFO", logger="trusted_router"):
         assert _route(private, boot, _raw(1), _rules_settings(rules=False, fields=True))["accepted"] is True
     assert "fastpath.heartbeat_rules" not in caplog.text and shape_counts.HEARTBEAT_RULES.totals() == {}
+
+
+# -- step 12: second mark, lease-owned heartbeats, refusal header -------------
+
+
+SECOND_MARK_MODEL = "fixture-lab/model-v1"
+SECOND_MARK_ENDPOINT = f"{SECOND_MARK_MODEL}@anthropic/prepaid"
+SECOND_MARK_ALT_ENDPOINT = f"{SECOND_MARK_MODEL}@openai/prepaid"
+SECOND_MARK_PRICES = canonical_pricing_snapshot(
+    endpoint_pricing_document(
+        [
+            SimpleNamespace(
+                id=SECOND_MARK_ENDPOINT,
+                provider="anthropic",
+                prompt_price_microdollars_per_million_tokens=1_000_000,
+                completion_price_microdollars_per_million_tokens=2_000_000,
+                request_price_microdollars=0,
+            ),
+            SimpleNamespace(
+                id=SECOND_MARK_ALT_ENDPOINT,
+                provider="openai",
+                prompt_price_microdollars_per_million_tokens=1_000_000,
+                completion_price_microdollars_per_million_tokens=2_000_000,
+                request_price_microdollars=0,
+            ),
+        ]
+    )
+)
+
+
+def _marked_settings(*, marked_heartbeats: bool = True) -> Settings:
+    if not marked_heartbeats:
+        return Settings(environment="test")
+    return Settings(
+        environment="test",
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_marked_heartbeats=True,
+    )
+
+
+def _store_second_marked(
+    *,
+    settled: bool = False,
+    estimated_microdollars: int = 300,
+    lease_mark: str | None = "settle,hb",
+) -> tuple[FakeSpannerDatabase, Any, Any]:
+    """Seed a valid second-marked row directly (lease_mark='settle,hb',
+    heartbeat_seq=0, other heartbeat columns NULL) without changing admission."""
+    private, boot = _boot("boot-step12", "sha256:" + "cc" * 32)
+    store, db = make_fake_store(request_record_write_mode="typed")
+    db.now = NOW
+    configure_store(store)
+    created_iso = NOW.isoformat().replace("+00:00", "Z")
+    authorization = GatewayAuthorization(
+        id=AUTH_ID,
+        workspace_id="ws-made-up",
+        key_hash="kh-made-up",
+        model_id=SECOND_MARK_MODEL,
+        provider="anthropic",
+        endpoint_id=SECOND_MARK_ENDPOINT,
+        candidate_model_ids=[SECOND_MARK_MODEL, SECOND_MARK_MODEL],
+        candidate_endpoint_ids=[SECOND_MARK_ENDPOINT, SECOND_MARK_ALT_ENDPOINT],
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=estimated_microdollars,
+        credit_reservation_id="reservation-made-up",
+        settled=False,
+        settlement="local",
+        pricing_snapshot=SECOND_MARK_PRICES,
+        heartbeat_seq=0,
+        stage_d_reason="ok",
+        stage_d_prompt_tokens=100,
+        stage_d_max_output_tokens=100,
+        stage_d_boot_kid=boot.kid,
+        fastpath_envelope=ENVELOPE,
+        fastpath_end_of_life="2026-09-02T02:20:30Z",
+        lease_mark=lease_mark,
+        created_at=created_iso,
+    )
+
+    def seed(transaction: Any) -> None:
+        insert_reservation(
+            transaction,
+            _ParamTypes,
+            reservation_id="reservation-made-up",
+            workspace_id="ws-made-up",
+            key_hash="kh-made-up",
+            ws_shard=0,
+            credit_shard=0,
+            key_shard=0,
+            credit_reserved_micro=0,
+            key_reserved_micro=0,
+            hold_usage_type="Credits",
+            authorization_id=AUTH_ID,
+            idempotency_scope=None,
+            idempotency_fingerprint=None,
+            expires_at=NOW + timedelta(seconds=8700),
+        )
+        insert_gateway_authorization(
+            transaction, _ParamTypes, authorization, created_at=NOW, lease_id="lease-made-up",
+        )
+
+    db.run_in_transaction(seed)
+    if settled:
+        authorization.record_finalization(
+            success=False,
+            actual_microdollars=0,
+            selected_usage_type=UsageType.CREDITS,
+            generation=None,
+        )
+        db.run_in_transaction(
+            lambda txn: mark_gateway_authorization_settled(txn, _ParamTypes, authorization)
+        )
+        db.reservations["reservation-made-up"]["settled"] = True
+    store.observe_gateway_boot(boot)
+    return db, private, boot
+
+
+def _raw_marked(
+    seq: int = 1,
+    *,
+    endpoint_id: str = SECOND_MARK_ENDPOINT,
+    output_tokens: int = 10,
+    input_tokens: int = 100,
+    stream: bool = True,
+    started_at_ms: int | None = None,
+    authorization_id: str = AUTH_ID,
+) -> bytes:
+    body = json.loads(_literal("heartbeat_request.json"))
+    body["authorization_id"] = authorization_id
+    body["seq"] = seq
+    body["selected_endpoint_id"] = endpoint_id
+    body["stream"] = stream
+    body["usage"]["input_tokens"] = input_tokens
+    body["usage"]["output_tokens"] = output_tokens
+    if started_at_ms is not None:
+        body["started_at_ms"] = started_at_ms
+    return json.dumps(body, separators=(",", ":")).encode()
+
+
+def _track_writes(
+    monkeypatch: pytest.MonkeyPatch, db: FakeSpannerDatabase,
+) -> dict[str, int]:
+    """Count calls to SpannerStore.heartbeat_gateway_typed and db.run_in_transaction."""
+    counts = {"typed": 0, "txns": 0, "updates_before": db.transaction_execute_update_calls}
+    real_typed = SpannerStore.heartbeat_gateway_typed
+    real_txn = db.run_in_transaction
+
+    def counted_typed(self: SpannerStore, *args: Any, **kwargs: Any) -> Any:
+        counts["typed"] += 1
+        return real_typed(self, *args, **kwargs)
+
+    def counted_txn(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        counts["txns"] += 1
+        return real_txn(fn, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerStore, "heartbeat_gateway_typed", counted_typed)
+    monkeypatch.setattr(db, "run_in_transaction", counted_txn)
+    return counts
+
+
+def _assert_zero_heartbeat_writes(
+    db: FakeSpannerDatabase, counts: dict[str, int], initial_expiry: datetime,
+) -> None:
+    assert counts["typed"] == 0
+    assert counts["txns"] == 0
+    assert db.transaction_execute_update_calls == counts["updates_before"]
+    row = db.gateway_authorizations[AUTH_ID]
+    assert row["heartbeat_seq"] == 0
+    assert row["heartbeat_at"] is None
+    assert row["heartbeat_hash"] is None
+    assert row["delivered_usage"] is None
+    assert row["started_at"] is None
+    assert row["selected_endpoint_id"] is None
+    assert db.reservations["reservation-made-up"]["expires_at"] == initial_expiry
+
+
+def test_forward_replay_and_owner_enforced_divergence_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    authorization = _authorization(leased=True, boot_kid="boot-a")
+    kwargs: dict[str, Any] = {
+        "seq": 2,
+        "digest": b"\x00" * 32,
+        "counts": _COUNTS_10,
+        "running": 120,
+        "selected_endpoint_id": "anthropic/test",
+        "send_fields": True,
+        "tell": True,
+    }
+
+    # replay is True when Hold.Before == seq, False when Hold.Before < seq or Hold is absent.
+    fresh = fh.forward(
+        _client(_Door({
+            "Status": "accepted",
+            "Deadline": DEADLINE,
+            "Hold": {"Before": 1, "Counts": _COUNTS_10, "Endpoint": "anthropic/test"},
+        })),
+        authorization,
+        **kwargs,
+    )
+    assert fresh.accepted and fresh.replay is False
+
+    replayed = fh.forward(
+        _client(_Door({
+            "Status": "accepted",
+            "Deadline": DEADLINE,
+            "Hold": {"Before": 2, "Counts": _COUNTS_10, "Endpoint": "anthropic/test"},
+        })),
+        authorization,
+        **kwargs,
+    )
+    assert replayed.accepted and replayed.replay is True
+
+    without_hold = fh.forward(_client(_Door(ACCEPT)), authorization, **kwargs)
+    assert without_hold.accepted and without_hold.replay is False
+
+    # With owner_enforced=True, owner hold-rule rejections are expected refusals, not divergences.
+    for rule in ("endpoint_mismatch", "usage_regression"):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+            refused = fh.forward(
+                _client(_Door({"Status": "rejected", "Hold": {"Before": 1, "Rule": rule}})),
+                authorization,
+                owner_enforced=True,
+                **kwargs,
+            )
+        assert refused.reason == rule and refused.replay is False
+        assert "fastpath.heartbeat_divergence" not in caplog.text
+
+    # With owner_enforced=True, INVALID and rule-less REJECTED still log heartbeat_divergence.
+    for answer in (
+        {"Status": "invalid"},
+        {"Status": "rejected"},
+        {"Status": "rejected", "Hold": {"Before": 1}},
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+            diverged = fh.forward(
+                _client(_Door(answer)),
+                authorization,
+                owner_enforced=True,
+                **kwargs,
+            )
+        assert diverged.reason == "out_of_cohort"
+        assert "fastpath.heartbeat_divergence" in caplog.text
+
+    # With owner_enforced=False (default), REJECTED with a hold rule still logs heartbeat_divergence.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+        unexpected = fh.forward(
+            _client(_Door({"Status": "rejected", "Hold": {"Before": 1, "Rule": "endpoint_mismatch"}})),
+            authorization,
+            **kwargs,
+        )
+    assert unexpected.reason == "endpoint_mismatch"
+    assert "fastpath.heartbeat_divergence" in caplog.text
+
+
+@pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["switches_on", "switches_off"])
+def test_second_marked_stream_accepts_seq1_replay_seq2_and_prompt_overrun_with_zero_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    marked_heartbeats: bool,
+) -> None:
+    """A second-marked row skips heartbeat_gateway_typed and writes nothing to
+    Spanner, regardless of switches. Seq 1, seq 2, replays, and prompt overrun
+    clamping all reach the owner with fields, tell, and Row."""
+    db, private, boot = _store_second_marked()
+    initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+    counts = _track_writes(monkeypatch, db)
+    counts_20 = {**_COUNTS_10, "output_tokens": 20}
+    counts_overrun = {**_COUNTS_10, "input_tokens": 400, "output_tokens": 20}
+    door = _Door(
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}},
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 1, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}},
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 1, "Counts": counts_20, "Endpoint": SECOND_MARK_ENDPOINT}},
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 2, "Counts": counts_20, "Endpoint": SECOND_MARK_ENDPOINT}},
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 2, "Counts": counts_overrun, "Endpoint": SECOND_MARK_ENDPOINT}},
+    )
+    _use(monkeypatch, _client(door))
+    settings = _marked_settings(marked_heartbeats=marked_heartbeats)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router"):
+        r1 = _route(private, boot, _raw_marked(1, output_tokens=10), settings)
+        r1_replay = _route(private, boot, _raw_marked(1, output_tokens=10), settings)
+        r2 = _route(private, boot, _raw_marked(2, output_tokens=20), settings)
+        r2_replay = _route(private, boot, _raw_marked(2, output_tokens=20), settings)
+        r3_overrun = _route(private, boot, _raw_marked(3, input_tokens=400, output_tokens=20), settings)
+
+    assert r1 == {"accepted": True, "seq": 1, "expires_at_ms": DEADLINE_MS, "cap_micro": 300, "running_micro": 120}
+    assert r1_replay == r1
+    assert r2 == {"accepted": True, "seq": 2, "expires_at_ms": DEADLINE_MS, "cap_micro": 300, "running_micro": 140}
+    assert r2_replay == r2
+    assert r3_overrun == {"accepted": True, "seq": 3, "expires_at_ms": DEADLINE_MS, "cap_micro": 300, "running_micro": 440}
+
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+
+    bodies = door.bodies()
+    assert len(bodies) == 5
+    # Every call sends Counts, Endpoint, Tell, and Row even when switches are off.
+    for body in bodies:
+        assert body["Tell"] is True
+        assert body["Endpoint"] == SECOND_MARK_ENDPOINT
+        assert isinstance(body["Counts"], dict)
+        assert body["Row"]["Lease"] == "lease-made-up"
+    assert "Basis" in bodies[0] and "EchoGranted" not in bodies[0]
+    assert "Basis" in bodies[1] and "EchoGranted" not in bodies[1]
+    assert "Basis" not in bodies[2] and bodies[2]["EchoGranted"] is True
+    assert bodies[4]["Running"] == 300  # clamped to cap_micro for the owner
+
+    assert shape_counts.HEARTBEATS.pending() == {"leased.accepted": 3, "leased.replay": 2}
+    if marked_heartbeats:
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 5, "heartbeat_marked": 5}
+    else:
+        assert shape_counts.HEARTBEAT_RULES.totals() == {}
+    assert _apart(caplog) == []
+    assert "heartbeat_rules_differ" not in caplog.text
+    assert "heartbeat_divergence" not in caplog.text
+
+
+@pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
+@pytest.mark.parametrize(
+    ("owner_answer", "endpoint_id", "expected_reason", "expect_divergence"),
+    [
+        ({"Status": "stale", "Hold": {"Before": 2, "Rule": "stale_seq"}}, SECOND_MARK_ENDPOINT, "stale_seq", False),
+        (
+            {"Status": "rejected", "Hold": {"Before": 1, "Rule": "endpoint_mismatch"}},
+            SECOND_MARK_ALT_ENDPOINT,
+            "endpoint_mismatch",
+            False,
+        ),
+        (
+            {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
+            SECOND_MARK_ENDPOINT,
+            "usage_regression",
+            False,
+        ),
+        ({"Status": "decided"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
+        ({"Status": "deadline_passed"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
+        ({"Status": "invalid"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True),
+    ],
+    ids=["stale_seq", "endpoint_mismatch", "usage_regression", "decided", "deadline_passed", "invalid"],
+)
+def test_second_marked_owner_refusals_and_refusal_header(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    marked_heartbeats: bool,
+    owner_answer: dict[str, Any],
+    endpoint_id: str,
+    expected_reason: str,
+    expect_divergence: bool,
+) -> None:
+    db, private, boot = _store_second_marked()
+    initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+    counts = _track_writes(monkeypatch, db)
+    door = _Door(owner_answer)
+    _use(monkeypatch, _client(door))
+    settings = _marked_settings(marked_heartbeats=marked_heartbeats)
+    _forget()
+
+    with caplog.at_level("WARNING", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+        _route(private, boot, _raw_marked(2, endpoint_id=endpoint_id), settings)
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == _json(f"rejection_{expected_reason}.json")
+    expected_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"} if marked_heartbeats else None
+    assert raised.value.headers == expected_headers
+    assert len(door.seen) == 1
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+    assert ("fastpath.heartbeat_divergence" in caplog.text) is expect_divergence
+    assert shape_counts.HEARTBEATS.pending() == {f"refused.owner.{expected_reason}": 1}
+    if marked_heartbeats:
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+
+
+@pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "token_overrun",
+        "charge_over_ceiling",
+        "pricing_endpoint_mismatch",
+        "settled_row",
+        "non_stream",
+        "double_fault_pure_before_owner",
+        "boot_not_accepted",
+        "unknown_authorization",
+        "non_typed_store",
+        "bad_started_at",
+        "bad_usage",
+    ],
+)
+def test_second_marked_python_refusals_run_before_owner_and_set_refusal_header(
+    monkeypatch: pytest.MonkeyPatch,
+    marked_heartbeats: bool,
+    case: str,
+) -> None:
+    settled = case == "settled_row"
+    est = 10 if case == "charge_over_ceiling" else 300
+    db, private, boot = _store_second_marked(settled=settled, estimated_microdollars=est)
+    initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+    counts = _track_writes(monkeypatch, db)
+    door = _Door(ACCEPT)
+    _use(monkeypatch, _client(door))
+    settings = _marked_settings(marked_heartbeats=marked_heartbeats)
+    _forget()
+
+    signer = private
+    raw = _raw_marked(1)
+    expected_status = 409
+    expected_reason: str | None = None
+
+    if case == "token_overrun":
+        raw = _raw_marked(1, output_tokens=101)
+        expected_reason = "usage_exceeds_cap"
+    elif case == "charge_over_ceiling":
+        raw = _raw_marked(1, output_tokens=10)
+        expected_reason = "usage_exceeds_cap"
+    elif case == "pricing_endpoint_mismatch":
+        raw = _raw_marked(1, endpoint_id="anthropic/unpriced")
+        expected_reason = "endpoint_mismatch"
+    elif case == "settled_row":
+        expected_reason = "already_terminal"
+    elif case == "non_stream":
+        raw = _raw_marked(1, stream=False)
+        expected_reason = "out_of_cohort"
+    elif case == "double_fault_pure_before_owner":
+        # Both an owner rule fault (seq=2 on alt endpoint) and a Python pure fault
+        # (token overrun): Python refuses before the owner is ever called.
+        raw = _raw_marked(2, endpoint_id=SECOND_MARK_ALT_ENDPOINT, output_tokens=101)
+        expected_reason = "usage_exceeds_cap"
+    elif case == "boot_not_accepted":
+        signer = _boot("boot-wrong", "sha256:" + "dd" * 32)[0]
+        expected_status = 401
+        expected_reason = "boot_not_accepted"
+    elif case == "unknown_authorization":
+        raw = _raw_marked(1, authorization_id="gwa-missing-made-up")
+        expected_status = 404
+        expected_reason = "unknown_authorization"
+    elif case == "non_typed_store":
+        monkeypatch.setattr(gateway.STORE.target, "request_record_write_mode", "legacy")
+        expected_reason = "out_of_cohort"
+    elif case == "bad_started_at":
+        raw = _raw_marked(1, started_at_ms=10**17)
+        expected_status = 400
+    elif case == "bad_usage":
+        raw = _raw_marked(1, output_tokens=1 << 63)
+        expected_status = 400
+
+    with pytest.raises(HTTPException) as raised:
+        _route(signer, boot, raw, settings)
+
+    assert raised.value.status_code == expected_status
+    if expected_reason is not None:
+        assert raised.value.detail == _json(f"rejection_{expected_reason}.json")
+    expected_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"} if marked_heartbeats else None
+    assert raised.value.headers == expected_headers
+    assert door.seen == []
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+
+
+def test_refusal_header_absent_on_503s_and_set_on_non_second_marked_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on = _marked_settings(marked_heartbeats=True)
+
+    # 1. Kill switch 503 keeps exact Retry-After header and no refusal header.
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    disabled = on.model_copy(update={"stage_d_heartbeat_enabled": False})
+    with pytest.raises(HTTPException) as kill_503:
+        _route(private, boot, _raw_marked(1), disabled)
+    assert kill_503.value.status_code == 503
+    assert kill_503.value.headers == {"Retry-After": "1"}
+
+    # 2. Unreadable row 503 carries no refusal header.
+    db, private, boot = _store_second_marked()
+    db.gateway_authorizations[AUTH_ID]["lease_mark"] = "settle"
+    with pytest.raises(HTTPException) as unreadable_503:
+        _route(private, boot, _raw_marked(1), on)
+    assert unreadable_503.value.status_code == 503
+    assert gateway.HEARTBEAT_REFUSAL_BY_HEADER not in (unreadable_503.value.headers or {})
+
+    # 3. Owner unavailable 503 on a second-marked row (retry and missing client) carries no refusal header.
+    for client_choice in ("retry", "none"):
+        db, private, boot = _store_second_marked()
+        initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+        counts = _track_writes(monkeypatch, db)
+        _use(monkeypatch, None if client_choice == "none" else _client(_Door(RETRY)))
+        with pytest.raises(HTTPException) as owner_503:
+            _route(private, boot, _raw_marked(1), on)
+        assert owner_503.value.status_code == 503
+        assert owner_503.value.headers == {"Retry-After": "1"}
+        _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+
+    # 4. Non-second-marked leased row: row refusal sets python, owner refusal sets owner, 503 omits header.
+    _db, private, boot = _store(leased=True)
+    _use(monkeypatch, _client(_Door(
+        {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": {**_COUNTS_10, "output_tokens": 20}, "Endpoint": "anthropic/test"}},
+        {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
+        {"Status": "stale", "Hold": {"Before": 1, "Rule": "stale_seq"}},
+    )))
+    assert _route(private, boot, _raw(1, output_tokens=20), on)["accepted"] is True
+    with pytest.raises(HTTPException) as row_refused:
+        _route(private, boot, _raw(2, output_tokens=10), on)
+    assert row_refused.value.status_code == 409
+    assert row_refused.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"}
+
+    with pytest.raises(HTTPException) as owner_refused:
+        _route(private, boot, _raw(2, output_tokens=30), on)
+    assert owner_refused.value.status_code == 409
+    assert owner_refused.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"}
+
+    # 5. Unleased row refusal sets python when fastpath_marked_heartbeats is on.
+    _db, private, boot = _store(leased=False)
+    with pytest.raises(HTTPException) as unleased_refused:
+        _route(private, boot, _raw(1, output_tokens=101), on)
+    assert unleased_refused.value.status_code == 409
+    assert unleased_refused.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"}
+
+
+@pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
+def test_second_marked_heartbeat_seq_wire_range(
+    monkeypatch: pytest.MonkeyPatch,
+    marked_heartbeats: bool,
+) -> None:
+    """seq past signed int64 (9223372036854775808) on a second-marked first
+    heartbeat is refused terminally as endpoint_mismatch (409) before calling
+    the owner and without touching the front door breaker; the largest valid
+    wire value (9223372036854775807) is forwarded to the owner."""
+    max_int64 = (1 << 63) - 1
+    db, private, boot = _store_second_marked()
+    initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+    counts = _track_writes(monkeypatch, db)
+    door = _Door({"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}})
+    client = _client(door)
+    _use(monkeypatch, client)
+    settings = _marked_settings(marked_heartbeats=marked_heartbeats)
+    _forget()
+
+    with pytest.raises(HTTPException) as overflow:
+        _route(private, boot, _raw_marked(max_int64 + 1), settings)
+    assert overflow.value.status_code == 409
+    assert overflow.value.detail == _json("rejection_endpoint_mismatch.json")
+    expected_py_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"} if marked_heartbeats else None
+    assert overflow.value.headers == expected_py_headers
+    assert door.seen == []
+    assert client._breakers == {}
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+    assert shape_counts.HEARTBEATS.pending() == {"refused.python.endpoint_mismatch": 1}
+
+    # Largest valid int64 value is forwarded to the owner.
+    with pytest.raises(HTTPException) as max_valid:
+        _route(private, boot, _raw_marked(max_int64), settings)
+    assert max_valid.value.status_code == 409
+    assert max_valid.value.detail == _json("rejection_endpoint_mismatch.json")
+    expected_owner_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"} if marked_heartbeats else None
+    assert max_valid.value.headers == expected_owner_headers
+    assert len(door.seen) == 1 and door.bodies()[0]["GatewaySeq"] == max_int64
+    assert all(b.failures == 0 for b in client._breakers.values())
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)

@@ -467,6 +467,11 @@ type sent struct {
 	waiter   Waiter
 	done     chan struct{}
 	handedAt time.Time
+	// hasSettleSeq is true for a winning settle record, and settleSeq is its
+	// hold's last gateway heartbeat sequence, captured before the hold is
+	// dropped and counted once publication is acknowledged.
+	hasSettleSeq bool
+	settleSeq    int64
 	// failCounted is whether this publish's failure is in the tally.
 	failCounted  bool
 	acked        bool

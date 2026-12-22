@@ -58,7 +58,11 @@ from trusted_router.storage_gcp_request_records import (
     mark_gateway_authorization_settled,
     read_gateway_authorization,
 )
-from trusted_router.storage_gcp_stage_d import HeartbeatResult, heartbeat_gateway_atomic
+from trusted_router.storage_gcp_stage_d import (
+    HeartbeatResult,
+    evaluate_heartbeat_pure,
+    heartbeat_gateway_atomic,
+)
 from trusted_router.storage_models import GatewayAuthorization, Generation
 from trusted_router.types import UsageType
 
@@ -2169,3 +2173,199 @@ def test_finalize_rejects_invalid_payload_parameter(
             lambda transaction: mark_gateway_authorization_settled(transaction, _ParamTypes, authorization)
         )
     assert db.transaction_execute_update_calls == before
+
+
+def _pure_authorization(
+    *,
+    settled: bool = False,
+    pricing_snapshot: str | None = None,
+    cohort: bool = True,
+    estimated_microdollars: int = 300,
+    stage_d_prompt_tokens: int | None = 100,
+    stage_d_max_output_tokens: int | None = 100,
+    app_markup_basis_points: int = 0,
+    receipt_fee_basis_points: int = 0,
+    lease_mark: str | None = "settle,hb",
+) -> GatewayAuthorization:
+    return GatewayAuthorization(
+        id="gwa-stage-d-pure",
+        workspace_id="ws-made-up",
+        key_hash="key-made-up",
+        model_id="model",
+        provider="anthropic",
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=estimated_microdollars,
+        credit_reservation_id="reservation-made-up",
+        settled=settled,
+        pricing_snapshot=(
+            (pricing_snapshot or _literal("pricing_document.json").decode().strip())
+            if cohort
+            else None
+        ),
+        heartbeat_seq=0 if cohort else None,
+        stage_d_reason="ok" if cohort else "not_streaming",
+        stage_d_prompt_tokens=stage_d_prompt_tokens,
+        stage_d_max_output_tokens=stage_d_max_output_tokens,
+        app_id="app-made-up" if app_markup_basis_points else "",
+        app_markup_basis_points=app_markup_basis_points,
+        app_owner_user_id="owner-made-up" if app_markup_basis_points else "",
+        receipt_fee_basis_points=receipt_fee_basis_points,
+        lease_mark=lease_mark,
+    )
+
+
+def test_evaluate_heartbeat_pure_accepts_and_prices_running_charge() -> None:
+    authorization = _pure_authorization()
+    result = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=100, output_tokens=10),
+        stream=True,
+    )
+    assert result == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)
+
+    # Frozen receipt fee and app markup are priced through the same layers as the row transaction.
+    with_fees = _pure_authorization(app_markup_basis_points=1_250, receipt_fee_basis_points=1_200)
+    base = endpoint_cost_microdollars_from_document(_json("pricing_document.json"), "anthropic/test", 100, 10)
+    receipt = signed_receipt_price_microdollars(base, 1_200)
+    expected = receipt + app_markup_microdollars(receipt, 1_250)
+    fee_result = evaluate_heartbeat_pure(
+        with_fees,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=100, output_tokens=10),
+        stream=True,
+    )
+    assert fee_result == HeartbeatResult(accepted=True, cap_micro=300, running_micro=expected)
+
+
+def test_evaluate_heartbeat_pure_prompt_overrun_allowance_and_output_bound() -> None:
+    authorization = _pure_authorization()
+    # A 400-token prompt with 10 output tokens runs to 420 microdollars, past the
+    # 300 cap but within 300 plus the 300 prompt excess.
+    overrun = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=400, output_tokens=10),
+        stream=True,
+    )
+    assert overrun == HeartbeatResult(accepted=True, cap_micro=300, running_micro=420)
+
+    # Exceeding the output token budget is still refused despite the prompt allowance.
+    past_output = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=400, output_tokens=101),
+        stream=True,
+    )
+    assert past_output == HeartbeatResult(accepted=False, reason="usage_exceeds_cap")
+
+
+@pytest.mark.parametrize(
+    ("label", "authorization", "endpoint_id", "usage", "stream", "expected_reason"),
+    [
+        (
+            "settled_row",
+            _pure_authorization(settled=True),
+            "anthropic/test",
+            _usage(),
+            True,
+            "already_terminal",
+        ),
+        (
+            "non_stream",
+            _pure_authorization(),
+            "anthropic/test",
+            _usage(),
+            False,
+            "out_of_cohort",
+        ),
+        (
+            "missing_pricing_snapshot",
+            _pure_authorization(cohort=False),
+            "anthropic/test",
+            _usage(),
+            True,
+            "out_of_cohort",
+        ),
+        (
+            "token_overrun",
+            _pure_authorization(),
+            "anthropic/test",
+            _usage(input_tokens=100, output_tokens=101),
+            True,
+            "usage_exceeds_cap",
+        ),
+        (
+            "missing_token_limits",
+            _pure_authorization(stage_d_max_output_tokens=None),
+            "anthropic/test",
+            _usage(),
+            True,
+            "usage_exceeds_cap",
+        ),
+        (
+            "unknown_endpoint",
+            _pure_authorization(),
+            "anthropic/unpriced",
+            _usage(),
+            True,
+            "endpoint_mismatch",
+        ),
+        (
+            "charge_over_ceiling",
+            _pure_authorization(estimated_microdollars=110),
+            "anthropic/test",
+            _usage(input_tokens=100, output_tokens=10),
+            True,
+            "usage_exceeds_cap",
+        ),
+    ],
+    ids=lambda item: item if isinstance(item, str) else "",
+)
+def test_evaluate_heartbeat_pure_refusals(
+    label: str,
+    authorization: GatewayAuthorization,
+    endpoint_id: str,
+    usage: dict[str, int],
+    stream: bool,
+    expected_reason: str,
+) -> None:
+    result = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id=endpoint_id,
+        usage=usage,
+        stream=stream,
+    )
+    assert result == HeartbeatResult(accepted=False, reason=expected_reason), label
+
+
+def test_evaluate_heartbeat_pure_seq_wire_range() -> None:
+    authorization = _pure_authorization()
+    max_int64 = (1 << 63) - 1
+
+    over = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64 + 1,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert over == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    zero = evaluate_heartbeat_pure(
+        authorization,
+        seq=0,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert zero == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    largest = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert largest == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)

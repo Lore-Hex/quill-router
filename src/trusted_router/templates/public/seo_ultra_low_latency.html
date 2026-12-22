@@ -1,0 +1,62 @@
+{% extends "public/_base.html" %}
+{% block head_extra %}<link rel="stylesheet" href="/static/ttft.css?v={{ static_version|default('local') }}">{% endblock %}
+{% block body_scripts %}<script src="/static/ttft.js?v={{ static_version|default('local') }}" defer></script>{% endblock %}
+{% block body %}
+<section class="ttft" aria-labelledby="fastest-routes">
+  {% if routes %}
+  {% set first = routes[0] %}
+  <h2 id="fastest-routes">Lowest median time to first token</h2>
+  <p><strong>{{ first.name }} on {{ first.provider }}</strong> started streaming in <strong>{{ first.ttft }} ms</strong> at the median across {{ first.samples }} first-token measurements. {{ routes|length }} of {{ qualified }} qualifying routes shown.</p>
+  <p class="ttft-meta">{{ period }}{% if updated %} · Updated <time datetime="{{ updated }}">{{ updated[:16]|replace("T", " ") }} UTC</time>{% endif %} · Credits rates in USD per million input and output tokens.</p>
+  <table aria-label="Fastest LLM routes by median time to first token">
+    <thead><tr><th scope="col">Model and provider</th><th scope="col">TTFT ↓<small>Median</small></th><th scope="col">p95 TTFT</th><th scope="col">Cost / 1M<small>Input · Output</small></th><th scope="col">Intelligence<small>Epoch AI ECI</small></th><th scope="col">Throughput<small>Tokens / sec</small></th></tr></thead>
+    <tbody>
+    {% for row in routes %}
+      {% set eci = epoch_eci(row.id) %}
+      <tr>
+        <th scope="row">
+          <div class="ttft-name">
+            <span>{{ loop.index }}</span>
+            <img src="{{ provider_logo_url(row.slug) }}" width="26" height="26" loading="lazy" alt="{{ row.provider }} logo">
+            <div><a href="/models/{{ row.id }}">{{ row.name }}</a>
+              <small><a href="/providers/{{ provider_page_slug(row.slug) }}">{{ row.provider }}</a>
+              <span data-tier="{{ row.privacy }}"{% if row.privacy == 'Open' %} title="No additional privacy requirement"{% endif %}>{{ row.privacy }}</span></small>
+            </div>
+            <button hidden type="button" aria-label="Details for {{ row.name }} on {{ row.provider }}" aria-expanded="false"></button>
+          </div>
+        </th>
+        <td class="ttft-start"><strong>{{ row.ttft }} ms</strong><small>{% if row.performance %}<a href="/models/{{ row.id }}/performance">{{ row.samples }} samples</a>{% else %}{{ row.samples }} samples{% endif %}</small></td>
+        <td data-label="p95 TTFT">{{ (row.p95 ~ " ms") if row.p95 else "—" }}</td>
+        <td class="ttft-cost">{{ row.input }} <span>in</span> · {{ row.output }} <span>out</span></td>
+        <td data-label="Intelligence (ECI)">{% if eci %}<a href="/models/{{ row.id }}/benchmarks#epoch-eci">{{ eci.score }}</a>{% else %}—{% endif %}</td>
+        <td data-label="Throughput (tok/s)">{% if row.speed %}{{ "%.1f"|format(row.speed) }}<small>{{ row.speed_samples }} samples</small>{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <h2 id="fastest-routes">Waiting for qualifying route measurements</h2>
+  <p>There are no qualifying routes in the current sample. Check the <a href="/status">provider status page</a> for availability.</p>
+  {% endif %}
+  <p>Compare <a href="/leaderboard">uptime and completion rates</a> or <a href="/choose">choose a model for your workload</a>.</p>
+</section>
+<section class="seo-two-col">
+  <div class="panel">
+    <div class="panel-head"><h2>Which route fits a live conversation?</h2></div>
+    <div class="panel-body">
+      <p>For a voice assistant, shortlist the lowest median waits, then check p95. If two routes start in 400 ms at the median but one takes 2 seconds at p95, users on that route can hear a long pause even when the typical turn feels quick.</p>
+      <p>For a coding agent, compare effective throughput too. At 100 tokens per second, a 500-token response takes about five seconds. This rate already includes startup time.</p>
+      <p>To prefer a first token within half a second, set <code>provider.preferred_max_latency</code> to <code>0.5</code> in a streaming request. This preference allows fallback. <a href="/docs/performance-routing">Configure performance routing</a>.</p>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="panel-head"><h2>How the LLM latency ranking works</h2></div>
+    <div class="panel-body">
+      <p>Each row pairs a chat model with a provider available on Credits. We use one published sample of routed requests and probes. A route needs at least 10 availability samples and three first-token timings. Small samples make p95 particularly uncertain.</p>
+      <p>Median TTFT sets the order. More first-token observations break ties. Geography, prompt length and load can change your results. <a href="/llm-provider-latency-benchmarks">Explore latency benchmarks</a> or compare <a href="/leaderboard/ultrafast">long-output speed in the paired benchmark</a>.</p>
+      <p>Epoch AI’s Capabilities Index measures the model. Higher scores indicate stronger general capabilities. A dash means the metric is unavailable or lacks enough evidence. Effective throughput requires at least two timed completion samples.</p>
+      <p>For 1,000 calls of 800 input and 200 output tokens each, multiply the input rate by 0.8 and the output rate by 0.2, then add them. Check <a href="/pricing">pricing and optional charges</a> before budgeting.</p>
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -5062,3 +5062,42 @@ def test_a_count_line_never_reaches_a_logger_or_the_drain_workers_filter(
         {"authorize async=ticket": 1},
     ]
     assert not any("gwa-" in text or "ws-" in text for text in logs)
+
+
+def test_step12_heartbeat_marked_end_and_leased_seq_lease(
+    logs: list[str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Step 12 adds heartbeat_marked to HEARTBEAT_RULE_ENDS (outside APART) and
+    allows seq=lease in leased_names() alongside the numeric seq classes."""
+    from trusted_router.services import fastpath_heartbeat
+
+    assert "heartbeat_marked" in shape_counts.HEARTBEAT_RULE_ENDS
+    assert "heartbeat_marked" not in fastpath_heartbeat.APART
+
+    shape_counts.HEARTBEAT_RULES.clear()
+    with caplog.at_level(logging.INFO, logger="trusted_router"):
+        with shape_counts.heartbeat_compared(on=True) as compared:
+            assert compared.came_to("heartbeat_marked") == 1
+            assert compared.end == "heartbeat_marked"
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+    assert "fastpath.heartbeat_rules_apart" not in caplog.text
+
+    allowed = shape_counts.leased_names()
+    for name in (
+        "settle wire=older age=live seq=lease",
+        "settle wire=async-v1 age=expired seq=lease",
+        "settle_already_decided wire=older age=unknown seq=lease",
+        "settle_already_decided wire=async-v1 age=live seq=lease",
+    ):
+        assert allowed(name) is True, name
+    for bad in (
+        "settle wire=older age=live seq=leased",
+        "settle wire=older age=live seq=lease0",
+        "settle wire=older age=live seq=",
+    ):
+        assert allowed(bad) is False, bad
+
+    shape_counts.LEASED.clear()
+    shape_counts.LEASED.add("settle wire=async-v1 age=live seq=lease")
+    shape_counts.LEASED.flush()
+    assert _lines(logs, "leased_wire") == [{"settle wire=async-v1 age=live seq=lease": 1}]

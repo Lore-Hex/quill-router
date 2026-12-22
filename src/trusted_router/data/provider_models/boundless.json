@@ -1429,11 +1429,73 @@
       "input_token_price_per_m": 160000,
       "output_token_price_per_m": 480000,
       "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "Claude Opus 5.6",
+      "title": "anthropic/claude-opus-5.6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5.6",
+      "upstream_id": "anthropic/claude-opus-5.6",
+      "supported_features": [
+        "chat",
+        "completion",
+        "streaming",
+        "prompt_caching",
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1000000,
+      "routable": true,
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Claude Sonnet 5.6",
+      "title": "anthropic/claude-sonnet-5.6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.6",
+      "upstream_id": "anthropic/claude-sonnet-5.6",
+      "supported_features": [
+        "chat",
+        "completion",
+        "streaming",
+        "prompt_caching",
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1000000,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000
     }
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-21T10:39:26Z",
+  "generated_at": "2026-12-21T23:03:12Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 47
+  "model_count": 49
 }

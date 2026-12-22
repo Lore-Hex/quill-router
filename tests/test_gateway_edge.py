@@ -624,3 +624,61 @@ def test_terminal_rule_schema_through_all_python_callers(tmp_path, monkeypatch, 
         for path in URL_MAP.TERMINAL_PATH_PATTERNS:
             expected = terminal_link if enabled else (GATEWAY if caller == "gateway" else internal)
             assert _resolve_backend(rendered, "trustedrouter.com", path) == expected
+
+
+@pytest.mark.parametrize("caller", ["gateway", "public", "internal"])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("edge_weight", [0, 50, 100])
+def test_split_settle_rule_through_all_python_callers(tmp_path, monkeypatch, caller, enabled, edge_weight):
+    root = Path(__file__).resolve().parents[1]
+    deploy = tmp_path / "scripts/deploy"
+    deploy.mkdir(parents=True)
+    for name in ("service_surface_url_map.py", "gateway_edge_config.py"):
+        (deploy / name).write_text((root / "scripts/deploy" / name).read_text())
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra/control_terminal_backend.tf").write_text(
+        "locals {\n  terminal_c1_route_enabled = " + str(enabled).lower() + "\n}\n")
+    monkeypatch.setattr(URL_MAP, "terminal_route_enabled", lambda: False)
+    live = live_map()
+    terminal_link = f"{BASE}/global/backendServices/{URL_MAP.TERMINAL_BACKEND_NAME}"
+    edge_link = f"{BASE}/global/backendServices/{URL_MAP.EDGE_BACKEND_NAME}"
+    plain_five = {"paths": list(URL_MAP.PLAIN_TERMINAL_PATH_PATTERNS), "service": terminal_link}
+    settle_split = {
+        "paths": [URL_MAP.SETTLE_PATH],
+        "routeAction": {
+            "timeout": {"seconds": 24},
+            "weightedBackendServices": [
+                {"backendService": terminal_link, "weight": 100 - edge_weight},
+                {"backendService": edge_link, "weight": edge_weight},
+            ],
+        },
+    }
+    live["pathMatchers"][-1]["pathRules"].extend([plain_five, settle_split])
+    live["tests"].extend([
+        {"host": "trustedrouter.com", "path": "/internal/gateway/settle", "service": edge_link},
+        {"host": "trustedrouter.com", "path": "/v1/internal/gateway/settle", "service": terminal_link},
+    ])
+    source = tmp_path / "live.json"
+    source.write_text(json.dumps(live))
+    output = tmp_path / "candidate.json"
+    control = f"{BASE}/global/backendServices/trusted-router-control-backend"
+    internal = f"{BASE}/global/backendServices/trusted-router-internal-backend" if caller == "internal" else control
+    if caller == "gateway":
+        args = [str(deploy / "gateway_edge_config.py"), "candidate", "--input", str(source)]
+    else:
+        args = [str(deploy / "service_surface_url_map.py"), "--input", str(source),
+                "--output", str(output), "--public-backend", f"{BASE}/global/backendServices/trusted-router-public-backend",
+                "--actions-backend", control, "--control-backend", control,
+                "--internal-backend", internal, "--domains", "trustedrouter.com,allyrouter.com,uptimerouter.com",
+                "--preserve-gateway-backend"]
+    result = subprocess.run([sys.executable, *args], capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+    rendered = json.loads(result.stdout if caller == "gateway" else output.read_text())
+    rules = rendered["pathMatchers"][-1]["pathRules"]
+    assert [r for r in rules if set(r["paths"]) & set(URL_MAP.TERMINAL_PATH_PATTERNS)] == (
+        [plain_five, settle_split] if enabled else []
+    )
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    fallback = GATEWAY if caller == "gateway" else internal
+    assert tests_by_path["/internal/gateway/settle"] == (edge_link if enabled else fallback)
+    assert tests_by_path["/v1/internal/gateway/settle"] == (terminal_link if enabled else fallback)

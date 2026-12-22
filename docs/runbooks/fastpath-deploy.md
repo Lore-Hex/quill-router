@@ -492,6 +492,1018 @@ one-line change merged and applied; the balancer takes it at once. Keep
 the shadow's comparison counts from before the step apart from those
 after it.
 
+## Raising the settle route weight
+
+`fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) is the
+share, in percent, of the enclave's unversioned `/internal/gateway/settle`
+calls that the control load balancer sends through `tr-fastpath-edge-backend`.
+The remainder stays on `trusted-router-control-terminal-c1-backend`, never on
+the multi-region `trusted-router-control-backend`, because only some regions
+accept `async-v1`. `/v1/internal/gateway/settle`, both heartbeats, and both
+refunds stay on the plain `trusted-router-control-terminal-c1-backend` rule.
+Both sides of the split serve from `us-central1`, so raising this weight
+moves no settle across regions.
+
+Follow step 10 of `docs/design/fast-admission-terminals.md` (section 5.1 and
+section 8) in strict order. Do not raise `fastpath_edge_settle_weight` above
+`0` until steps 1 through 4 are complete.
+
+The step comes as two changes, and the second is not merged before the first
+has rolled out, since each rolls out by itself as soon as it is merged
+(`deploy-production.yml` for the routers and the scripts, `infra-apply.yml`
+for `infra/`, whatever else has or has not happened):
+
+1. Everything but the route: Go (steps 1 and 3 below), the router's policy
+   fields (step 2), which publish nothing until their setting is on, and what
+   watches the route (step 4, up to "Before applying"): the watchdog, the URL
+   map script, the 5xx gate, the alert, and both backends' request logs kept
+   in full for what fails. These read the map as it is today and as it will
+   be.
+2. The route itself, at weight 0 (`infra/control_lb_url_map.tf` and
+   `fastpath_edge_settle_weight`; the rest of step 4). Merged only once the
+   first change's deploy has ended in every region, its alert has been
+   reconciled and its infra applied: the route's 24 s holds for every settle
+   from its apply on, also at weight 0, and nothing before the first change
+   pages or fails a deploy for a settle that the balancer cut off there.
+
+### 1. Go on every node
+
+Pin and roll out the Go release that accepts `fastpath_edge_settles` in the
+signed edge policy, prices marked settles beside Python, and raises
+`Stopping` (`fastpath/internal/service/service.go`) past the 24 s settle
+route timeout. Use "Pinning a release" and "Taking a pinned release" below,
+one node at a time, with the other serving.
+
+Before starting:
+
+- Verify the release's `SHA256SUMS` and `fastpath` digests in
+  `gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/`.
+- Confirm every serving node reports `HEALTHY`:
+
+  ```bash
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+After each node rolls:
+
+- Confirm `/opt/fastpath/release` names the pinned commit and the running
+  process matches `/opt/fastpath/fastpath`:
+
+  ```bash
+  cat /opt/fastpath/release
+  sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+  ```
+
+- Confirm the node serves and the balancer sees it `HEALTHY`:
+
+  ```bash
+  fastpathctl -database projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router node ADDRESS
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+### 2. The router's policy fields
+
+Deploy the control-plane change (`scripts/deploy/rollout.sh` via
+`.github/workflows/deploy-production.yml`) that turns on
+`TR_FASTPATH_EDGE_SETTLES=true` (leaving `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+empty and `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` so Go only compares beside
+Python during step 10) and stops tying `decide_route` to hosted decide.
+
+Before deploying:
+
+- Confirm step 1 is complete on every fast-path node. The edge policy parser
+  refuses unknown fields, so publishing `fastpath_edge_settles` before every
+  node runs the reader release breaks policy refreshes on older nodes.
+
+After deploying:
+
+- Confirm every region serves the new `trusted-router` revision:
+
+  ```bash
+  gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+  ```
+
+- Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
+  parse errors) and no open `TR Fast path` alert.
+
+### 3. Every node stops after its requests
+
+A settle may take 24 s, so a node that stops waits longer than that for its requests
+(`Stopping`), its unit for longer than that (`TimeoutStopSec`), and the balancer
+drains it for as long. A running node keeps the startup script it was made with
+(`ignore_changes = [metadata_startup_script]` in `infra/fastpath.tf`), so the unit's
+part came with the nodes made for step 8 (19 and 20). Confirm it on each node that
+serves, and replace one that says less, as 17 and 18 were:
+
+```bash
+systemctl show fastpath -p TimeoutStopUSec
+gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+```
+
+Both are a minute (`1min`, `60`).
+
+### 4. The watchdog, the URL map script, alerts, and the zero-weight route
+
+Deploy the control-plane scripts that read the split route and edge settle
+5xx before applying the split URL map:
+
+- `scripts/deploy/watchdog.py` (reads both sides of the settle split in
+  `us-central1` from the live URL map and `infra/`).
+- `scripts/deploy/service_surface_url_map.py` (preserves the live settle
+  split pair verbatim once applied while still accepting the six-path plain
+  rule between merge and apply).
+- `scripts/deploy/assert_no_billing_5xx.sh` and
+  `scripts/deploy/billing_5xx_lease_headroom.py` (count edge-originated and
+  balancer-originated settle 5xx on `tr-fastpath-edge-backend`, excluding
+  Cloud Run 5xx passed on by the edge).
+- `scripts/deploy/gateway-alerts/billing-5xx.yaml` (reconciled live via
+  `bash scripts/deploy/gateway_reliability.sh --apply` or
+  `.github/workflows/gateway-reliability.yml`).
+
+Before applying the zero-weight route in `infra/control_lb_url_map.tf`:
+
+- Confirm `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`
+  and `terminal_c1_route_enabled = true` in `infra/control_terminal_backend.tf`.
+- Confirm `"TR Gateway: billing path 5xx"` has been reconciled with the
+  `tr-fastpath-edge-backend` settle clause.
+- Check live Cloud Armor 429s and per-IP request rates on
+  `tr-fastpath-edge-backend` against the 12,000 requests/min per-IP limit
+  (`google_compute_security_policy.legacy_edge`, rule 1150 in
+  `infra/cloud_armor.tf`):
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status=429' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.remoteIp,httpRequest.requestUrl,jsonPayload.statusDetails)'
+  ```
+
+After `infra-apply.yml` applies the route (plan: `0 to add, 1 to change, 0 to destroy`
+on `google_compute_url_map.control`, removing `/internal/gateway/settle` from
+rule 4 and appending the weighted settle rule at index 7):
+
+- Read back the live URL map and confirm `/v1/internal/gateway/settle`, both
+  heartbeats, and both refunds stay on the plain
+  `trusted-router-control-terminal-c1-backend` rule, while
+  `/internal/gateway/settle` has `routeAction.timeout.seconds = 24` and
+  weights `100` on `trusted-router-control-terminal-c1-backend` and `0` on
+  `tr-fastpath-edge-backend` (never `trusted-router-control-backend`):
+
+  ```bash
+  gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+  ```
+
+- Confirm zero balancer timeout (504 `backend_timeout`), other
+  balancer-generated 5xx, or edge 502 entries appear for
+  `/internal/gateway/settle` on either backend. At weight `0` all unversioned
+  settles still go to `trusted-router-control-terminal-c1-backend`, so reading
+  both backends catches a 24 s `backend_timeout` there too. A nonzero exit of
+  the read is a failed read; if 50 rows are returned, rerun in smaller windows
+  so nothing is cut off by the limit:
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND (resource.labels.backend_service_name="tr-fastpath-edge-backend" OR resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend") AND httpRequest.status>=500 AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,resource.labels.backend_service_name,httpRequest.status,jsonPayload.statusDetails,httpRequest.latency,trace)'
+  ```
+
+### 5. Steps of the weight
+
+Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
+step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
+merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
+`0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
+with the 24 s route timeout untouched.
+
+Before each step:
+
+- Confirm every node is `HEALTHY` in `tr-fastpath-edge-backend`.
+- Confirm no `"TR Gateway: billing path 5xx"`,
+  `"TR Gateway: settle 503 not marked retryable"`, or `"TR Fast path"` alert
+  is open.
+- Confirm that the step leaves room under the edge's request ceiling. Cloud
+  Armor throttles one source past 12,000 requests a minute on
+  `tr-fastpath-edge-backend` (rule 1150 in `infra/cloud_armor.tf`), and at
+  weight 100 a source's settles are added to its authorizes there. The
+  balancer's metrics do not tell paths or sources apart, so the check is of
+  more than is needed: the busiest minute of the last day, of every request
+  to either backend from every source, is under half the ceiling:
+
+  ```bash
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/ceiling_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=metric.type="loadbalancing.googleapis.com/https/backend_request_count" AND resource.labels.backend_target_name=one_of("tr-fastpath-edge-backend","trusted-router-control-terminal-c1-backend")' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | max' "$work/ceiling_pages.jsonl") || exit 1
+  ) || exit 1
+  ```
+
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). It prints one number, under 6,000. At or above 6,000,
+  the ramp stops: do not raise the weight.
+
+Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
+so neither the 1,000 settles nor the latency gate is read at weight `0`),
+and hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000
+settles through the edge: the sum, over the nodes, of what `arrived` grew by
+in their `fastpath edge settles total:` lines of the hour. Then read the gates
+of that hour. The balancer's metrics are of a whole backend, and the edge's
+backend has the authorizes too, so each gate is read from the two backends'
+request logs, by the path. Both logs keep every answer of 400 or more, every
+call of a second or longer and every answer that the backend did not send, and
+a tenth of the quick successes (`infra/logging_sampling.tf`). With `BACKEND`
+each of `tr-fastpath-edge-backend` and
+`trusted-router-control-terminal-c1-backend`, and the hour's start in place of
+the time:
+
+```bash
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="BACKEND"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
+  --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
+(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+  | length as $rows
+  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+  | {rows: $rows,
+     truncated: ($rows >= 100000),
+     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+     throttled: ([.[] | select(.s == 429)] | length),
+     slow: ([.[] | select(.l >= 1)] | length),
+     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}
+  | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
+```
+
+A nonzero exit of the read is a failed read. Check that `rows` is strictly
+under 100,000 (`truncated: false`): an hour that returns its limit of 100,000
+entries fails and is incomplete. When an hour is truncated, read that hour
+again in smaller disjoint windows in a fresh directory made for that backend
+and hour (`mktemp -d`), so window files from one backend or hour never mix
+with another's. Set `BACKEND` to that backend and `WINDOWS` to its disjoint
+`START,END` spans, repeating with smaller spans until no window reaches
+100,000 rows, and compute the hour's `quick_median_ms`, `slow`, `all`,
+`failed`, and `throttled` from the underlying entries of that directory's
+windows only, not from the windows' individual medians:
+
+```bash
+(
+  win_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$win_dir"' EXIT
+  i=0
+  for span in ${WINDOWS:-2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z}; do
+    i=$((i + 1))
+    w_start="${span%,*}"
+    w_end="${span#*,}"
+    [ -n "$w_start" ] && [ -n "$w_end" ] && [ "$w_start" != "$span" ] || exit 1
+    (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+      AND resource.labels.backend_service_name=\"${BACKEND:-BACKEND}\"
+      AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+      AND timestamp>=\"${w_start}\" AND timestamp<\"${w_end}\"" \
+      --project=quill-cloud-proxy --limit=100000 --format=json > "${win_dir}/window-${i}.json") || exit 1
+    (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "array")' "${win_dir}/window-${i}.json" >/dev/null) || exit 1
+  done
+  (set -o pipefail; jq -s '
+    if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
+    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+    | length as $rows
+    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+    | {rows: $rows,
+       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+       throttled: ([.[] | select(.s == 429)] | length),
+       slow: ([.[] | select(.l >= 1)] | length),
+       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
+) || exit 1
+```
+
+Only once no window reaches the limit are `failed`, `throttled`, and `slow`
+exact. `all` is an estimate, ten for each quick success that the log kept, and
+`quick_median_ms` is the median of all those quick-success latencies across
+the hour.
+
+- Hard: on the edge's backend `failed` has nothing but 503s with
+  `response_sent_by_backend` (Python's own, which the 503 alerts read), and
+  `throttled` is 0; on the other backend `failed` has nothing that the
+  backend did not send (a 504 `backend_timeout` there is the route's 24 s).
+- Latency: at weight `0` no settle goes through the edge, so the latency gate
+  is not read at weight `0`; like the 1,000 settles, it is read from the first
+  positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the edge's
+  `quick_median_ms` is within 1.2 times the other backend's, and its `slow`
+  over its `all` within 1.5 times the other's (with none slow on the other
+  side, at most one in a thousand). At `100` the other backend carries no
+  unversioned settle, so compare with the hour at `50`.
+- Traffic and health: the edge's `all` over both backends' is about the
+  weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
+- The comparison: no `fastpath.settle_differs` line on either node.
+
+The comparison's counted day is a day at `100`, since a settle that does not
+pass the edge is not compared. It is read no sooner than ten minutes after its
+end, from two things, with the day's own times in place of these. A nonzero
+exit of any read below is a failed read and must not be treated as whole.
+
+What the nodes said, from ten minutes before the day to ten minutes after it:
+each node's totals since its process started (`fastpath edge settles total:`),
+and the line of each settle that was counted apart or that differs, each line
+carrying its node's name first and its log timestamp second:
+
+```bash
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 \
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
+```
+
+And which node served a settle within the day, and when, by the balancer's log
+and by nothing that a node says of itself. That log has the address that a
+request went to, so the nodes' addresses are read first:
+
+```bash
+(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND httpRequest.serverIp:*
+  AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
+(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+    !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { print node[$1], $2 }
+    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
+```
+
+The second read keeps a tenth of the quick successes, as the gates above say,
+so `served.txt` is a sample of the day's settles and not all of them. An
+address that no node has ends the command with an error, and so does a list
+with no node: a node was made or removed since the day began, and such a day
+is not read by this text, so the gate takes a later day. Each read is whole
+only if its command exited 0 and it ended under its limit:
+
+```bash
+test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+```
+
+One that is not is read again in parts of the day, and the parts put together.
+Then run `comparison_day.py`, passing `--earlier N` for each earlier counted
+day's `compared` count (repeatable, up to seven; omit `--earlier` only on the
+first counted day when no earlier counted day exists):
+
+```bash
+python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
+  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+```
+
+It exits 0 only if every settle that arrived has its end, none differs, failed,
+answered, asked, or hit `passed.no_rules`, each that was counted apart has its
+line, every node that served within the day reported within ten minutes of
+serving, and `compared` is at least `least` (the larger of 1,000 and half the
+mean of the `--earlier` days). `apart.txt` has the authorization of each settle
+that was counted apart. It names a process whose totals stop without `last=1`:
+see in the node's journal what ended it, and if that was no settle's doing, say
+so with `--explained PROCESS`.
+
+Before turning answers on in step 11, also reconcile every marked settle the
+lease says won against its winning origin on `tr_gateway_authorization` and the
+edge's pass-through counts (`docs/design/fast-admission-terminals.md`, section 8,
+step 10). Every command below must exit 0 (a nonzero exit is a failed read),
+and every Spanner read uses `--priority=low` on a named index or primary key:
+
+1. Confirm no pending winner pack from the day remains and
+   `tr_lease_quarantine` has no quarantined settle. A pack in
+   `tr_lease_winners` does not record when it was won, and every pack of the
+   day that is not done is among those pending after the day's end. Run the
+   first command once after the day's end to page every pending pack's key
+   `(workspace_id, lease_id, commit_version)` through index
+   `tr_lease_winners_by_work` (following each page that returned its limit
+   with the next) and write those keys to `pending_packs.json`:
+
+   ```bash
+   python3 - <<'PY' || exit 1
+   import json, os, re, subprocess
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   PAGE = 500
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   keys: list[list[object]] = []
+   cursor: tuple[str, str, int] | None = None
+   while True:
+       if cursor is None:
+           where = "work_done_at IS NULL"
+       else:
+           ws, lease, ver = cursor
+           where = (
+               "work_done_at IS NULL "
+               f"AND (workspace_id > '{ws}' OR (workspace_id = '{ws}' "
+               f"AND (lease_id > '{lease}' OR (lease_id = '{lease}' AND commit_version > {ver}))))"
+           )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version "
+           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
+           f"WHERE {where} "
+           "ORDER BY workspace_id, lease_id, commit_version "
+           f"LIMIT {PAGE}"
+       )
+       for row in rows:
+           ws = str(row["workspace_id"])
+           lease = str(row["lease_id"])
+           ver = int(str(row["commit_version"]))
+           if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
+               raise SystemExit(f"invalid pending pack key: {(ws, lease, ver)!r}")
+           keys.append([ws, lease, ver])
+       if len(rows) < PAGE:
+           break
+       cursor = (str(keys[-1][0]), str(keys[-1][1]), int(str(keys[-1][2])))
+
+   with open("pending_packs.json.tmp", "w", encoding="utf-8") as handle:
+       json.dump(keys, handle, indent=2)
+   os.replace("pending_packs.json.tmp", "pending_packs.json")
+   print(json.dumps({"pending_snapshot": len(keys)}))
+   PY
+   ```
+
+   Then run the second command until it exits 0: it reads every key in
+   `pending_packs.json` again by primary key `(workspace_id, lease_id, commit_version)`
+   until each has `work_done_at` set, and confirms `tr_lease_quarantine` (via
+   primary key `authorization_id`) is empty. Only then is no pack of the day
+   pending; any quarantined settle holds step 11 until resolved. When the
+   command exits 0, write down `wait_ended_at` as `T` for step 2. It is two
+   minutes after the later of the database's time when the wait ended and the
+   last `work_done_at` it read, in the same format as `DAY_START`:
+   `work_done_at` is written by another machine's clock, and the two minutes
+   are for clocks that differ, so a pack that finished before the wait ended
+   is not left out of step 2:
+
+   ```bash
+   python3 - <<'PY' || exit 1
+   import datetime as dt, json, re, subprocess
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+   CHUNK = 50
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   def ceil_utc(ns: int) -> str:
+       secs, rem = divmod(ns, 1_000_000_000)
+       if rem:
+           secs += 1
+       return (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   with open("pending_packs.json", encoding="utf-8") as handle:
+       raw_keys = json.load(handle)
+   keys: list[tuple[str, str, int]] = []
+   for item in raw_keys:
+       ws, lease, ver = str(item[0]), str(item[1]), int(str(item[2]))
+       if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
+           raise SystemExit(f"invalid key in pending_packs.json: {item!r}")
+       keys.append((ws, lease, ver))
+
+   done: set[tuple[str, str, int]] = set()
+   max_done_ns = 0
+   for i in range(0, len(keys), CHUNK):
+       batch = keys[i : i + CHUNK]
+       pred = " OR ".join(
+           f"(workspace_id = '{ws}' AND lease_id = '{lease}' AND commit_version = {ver})"
+           for ws, lease, ver in batch
+       )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version, work_done_at "
+           f"FROM tr_lease_winners WHERE {pred}"
+       )
+       for row in rows:
+           done_at = row.get("work_done_at")
+           if done_at:
+               done_ns = parse_ts_ns(done_at)
+               if done_ns is None:
+                   raise SystemExit(f"unreadable work_done_at: {done_at!r}")
+               if done_ns > max_done_ns:
+                   max_done_ns = done_ns
+               done.add((str(row["workspace_id"]), str(row["lease_id"]), int(str(row["commit_version"]))))
+
+   still_pending = [list(k) for k in keys if k not in done]
+   quarantined = run_sql(
+       "SELECT authorization_id, reason, quarantined_at "
+       "FROM tr_lease_quarantine ORDER BY authorization_id LIMIT 100"
+   )
+   now_rows = run_sql("SELECT CURRENT_TIMESTAMP() AS now")
+   now_ns = parse_ts_ns(now_rows[0].get("now")) if len(now_rows) == 1 else None
+   if now_ns is None:
+       raise SystemExit("unreadable database time")
+   SKEW_NS = 120 * 1_000_000_000
+   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns) + SKEW_NS)
+   print(json.dumps({
+       "checked": len(keys),
+       "still_pending": len(still_pending),
+       "pending_sample": still_pending[:10],
+       "quarantined": len(quarantined),
+       "quarantined_sample": quarantined[:10],
+       "wait_ended_at": wait_ended_at,
+   }, indent=2))
+   raise SystemExit(1 if (still_pending or quarantined) else 0)
+   PY
+   ```
+
+2. After step 1's wait finishes and you record `T`, read every finished winner
+   pack with `work_done_at >= DAY_START - 120s AND work_done_at <= T` from
+   `tr_lease_winners` via index `tr_lease_winners_by_work` (in keyset pages
+   ordered by `(work_done_at, workspace_id, lease_id, commit_version)`). `T`
+   bounds the read so the paging loop terminates even while new packs go on
+   finishing, and every one of the day's own winners already finished before
+   `T` (step 1). The read starts two minutes before `DAY_START` so that it has
+   every settle of the early band below: a winner's work is done after its
+   settle was acked, and the second minute is for clocks that differ.
+   Integrity checks run over every winner read up to `T`,
+   including winners from just before or after the day: any second winner for
+   the same authorization in any pack (whatever the two origins are), any
+   settle winner with no readable `work.acked`, any missing row, any wrong
+   mark or unsettled marked row, any `edge` origin, any row origin not
+   matching the pack origin, and any unmarked row carrying `settle_origins`
+   are faults. Counts use only the day's settles, decided by each settle
+   winner's `acked` time (`work.acked` in the pack: when Pub/Sub acknowledged
+   the settle's full record, which comes before the edge compares the settle;
+   every settle winner carries it): the day's settles are those with
+   `DAY_START <= acked < DAY_END`. Settles acked within 60 seconds before
+   `DAY_END` (`DAY_END - 60s <= acked < DAY_END`) may be compared after the
+   day ends, and settles acked within 60 seconds before `DAY_START`
+   (`DAY_START - 60s <= acked < DAY_START`) may be compared within it; both
+   bands are printed apart by origin (`late_band`, `early_band`) and for
+   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). Then read
+   every settle winner's row and every authorization in `apart.txt` by primary
+   key from `tr_gateway_authorization` in bounded batches of 500:
+
+   ```bash
+   DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z T=2026-12-24T00:15:00Z python3 - <<'PY' || exit 1
+   import datetime as dt, json, os, re, subprocess
+   from collections import Counter
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+   DAY_NS = 86_400 * 1_000_000_000
+   BAND_NS = 60 * 1_000_000_000
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   DAY_START = os.environ["DAY_START"]
+   DAY_END = os.environ["DAY_END"]
+   T = os.environ["T"]
+   day_start_ns = parse_ts_ns(DAY_START)
+   day_end_ns = parse_ts_ns(DAY_END)
+   t_ns = parse_ts_ns(T)
+   if day_start_ns is None:
+       raise SystemExit(f"invalid DAY_START: {DAY_START!r}")
+   if day_end_ns is None or day_end_ns - day_start_ns != DAY_NS:
+       raise SystemExit(f"invalid DAY_END (must be DAY_START + 24h): {DAY_END!r}")
+   if t_ns is None or t_ns < day_end_ns:
+       raise SystemExit(f"invalid T (must be UTC at or after DAY_END): {T!r}")
+   early_start_ns = day_start_ns - BAND_NS
+   def fmt_ns(ns: int) -> str:
+       secs, frac = divmod(ns, 1_000_000_000)
+       base = (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%S")
+       return f"{base}.{frac:09d}Z" if frac else f"{base}Z"
+
+   READ_START = fmt_ns(day_start_ns - 120 * 1_000_000_000)
+   late_start_ns = day_end_ns - BAND_NS
+   PAGE = 200
+   CHUNK = 500
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   seen_winners: dict[str, tuple[str, str]] = {}
+   winners: dict[str, tuple[str, int | None]] = {}
+   problems: list[str] = []
+   cursor: tuple[str, str, str, int] | None = None
+   while True:
+       if cursor is None:
+           where = (
+               f"work_done_at >= TIMESTAMP '{READ_START}' "
+               f"AND work_done_at <= TIMESTAMP '{T}'"
+           )
+       else:
+           at, ws, lease, ver = cursor
+           where = (
+               f"work_done_at >= TIMESTAMP '{at}' "
+               f"AND work_done_at <= TIMESTAMP '{T}' "
+               f"AND (work_done_at > TIMESTAMP '{at}' OR workspace_id > '{ws}' "
+               f"OR (workspace_id = '{ws}' AND (lease_id > '{lease}' "
+               f"OR (lease_id = '{lease}' AND commit_version > {ver}))))"
+           )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version, work_done_at, "
+           "SAFE_CONVERT_BYTES_TO_STRING(pack) AS pack_json "
+           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
+           f"WHERE {where} "
+           "ORDER BY work_done_at, workspace_id, lease_id, commit_version "
+           f"LIMIT {PAGE}"
+       )
+       for row in rows:
+           pack = json.loads(str(row["pack_json"]))
+           for w in pack["winners"]:
+               aid = str(w["a"])
+               if not ID_RE.fullmatch(aid):
+                   raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
+               kind = str(w.get("kind") or "")
+               work = w.get("work") if isinstance(w.get("work"), dict) else {}
+               origin = str(work.get("origin") or "")
+               if aid in seen_winners:
+                   first_kind, first_origin = seen_winners[aid]
+                   problems.append(
+                       f"{aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
+                       f"second {kind} origin {origin!r})"
+                   )
+                   continue
+               seen_winners[aid] = (kind, origin)
+               if origin == "edge":
+                   problems.append(f"{aid}: unexpected edge origin in its pack during step 10 ({kind})")
+               if kind == "settle":
+                   acked_raw = work.get("acked")
+                   acked_ns = parse_ts_ns(acked_raw)
+                   if acked_ns is None:
+                       problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
+                   winners[aid] = (origin, acked_ns)
+       if len(rows) < PAGE:
+           break
+       last = rows[-1]
+       at_val = str(last["work_done_at"])
+       ws_val = str(last["workspace_id"])
+       lease_val = str(last["lease_id"])
+       ver_val = int(str(last["commit_version"]))
+       if parse_ts_ns(at_val) is None or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
+           raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
+       cursor = (at_val, ws_val, lease_val, ver_val)
+
+   apart_ids: list[str] = []
+   if os.path.exists("apart.txt"):
+       for line in open("apart.txt", encoding="utf-8"):
+           aid = line.strip()
+           if aid and aid != "-":
+               if not ID_RE.fullmatch(aid):
+                   raise SystemExit(f"invalid authorization_id in apart.txt: {aid!r}")
+               apart_ids.append(aid)
+
+   all_ids = sorted(set(winners) | set(apart_ids))
+   auth_rows: dict[str, dict[str, object]] = {}
+   for i in range(0, len(all_ids), CHUNK):
+       batch = ", ".join(f"'{aid}'" for aid in all_ids[i : i + CHUNK])
+       for row in run_sql(
+           "SELECT authorization_id, lease_mark, settled, finalization_outcome, settle_origins "
+           f"FROM tr_gateway_authorization WHERE authorization_id IN ({batch})"
+       ):
+           auth_rows[str(row["authorization_id"])] = row
+
+   marked_by_origin: Counter[str] = Counter()
+   late_band: Counter[str] = Counter()
+   early_band: Counter[str] = Counter()
+   unmarked_winners = 0
+   unmarked_late_band = 0
+   unmarked_early_band = 0
+   out_of_day_winners = 0
+   for aid, (pack_origin, acked_ns) in sorted(winners.items()):
+       row = auth_rows.get(aid)
+       if row is None:
+           problems.append(f"{aid}: missing authorization row")
+           continue
+       mark = row.get("lease_mark")
+       origins = row.get("settle_origins") or []
+       if mark == "settle":
+           if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
+               problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
+           if not isinstance(origins, list) or not origins:
+               problems.append(f"{aid}: marked winner missing settle_origins")
+               continue
+           if "edge" in origins:
+               problems.append(f"{aid}: unexpected edge origin during step 10 ({origins})")
+           if not pack_origin or origins[0] != pack_origin:
+               problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
+           if acked_ns is not None:
+               origin_key = str(origins[0])
+               if day_start_ns <= acked_ns < day_end_ns:
+                   marked_by_origin[origin_key] += 1
+                   if acked_ns >= late_start_ns:
+                       late_band[origin_key] += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       early_band[origin_key] += 1
+       else:
+           if origins:
+               problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
+           if acked_ns is not None:
+               if day_start_ns <= acked_ns < day_end_ns:
+                   unmarked_winners += 1
+                   if acked_ns >= late_start_ns:
+                       unmarked_late_band += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       unmarked_early_band += 1
+
+   apart_summary: Counter[tuple[str, str, str]] = Counter()
+   for aid in apart_ids:
+       row = auth_rows.get(aid)
+       if row is None:
+           apart_summary[("missing", "-", "-")] += 1
+       else:
+           origins = row.get("settle_origins") or []
+           first_origin = str(origins[0]) if isinstance(origins, list) and origins else "-"
+           apart_summary[(str(row.get("lease_mark") or "unmarked"), str(row.get("finalization_outcome") or "open"), first_origin)] += 1
+
+   print(json.dumps({
+       "marked_winners_by_origin": dict(sorted(marked_by_origin.items())),
+       "late_band": dict(sorted(late_band.items())),
+       "early_band": dict(sorted(early_band.items())),
+       "unmarked_winners": unmarked_winners,
+       "unmarked_late_band": unmarked_late_band,
+       "unmarked_early_band": unmarked_early_band,
+       "out_of_day_winners": out_of_day_winners,
+       "apart_rows": {":".join(k): v for k, v in sorted(apart_summary.items())},
+       "problems": problems[:20],
+       "problem_count": len(problems),
+   }, indent=2))
+   raise SystemExit(1 if problems else 0)
+   PY
+   ```
+
+3. Read the edge's per-minute wire counts (`fastpath edge settles:`) for the
+   day from `fastpath_journal` (and confirm it exited 0 and ended under its
+   limit):
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath edge settles: arrived="
+     AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+     --project=quill-cloud-proxy --limit=1000000 \
+     --format='value(jsonPayload.MESSAGE)' > edge_wires.log) || exit 1
+   test "$(wc -l < edge_wires.log)" -lt 1000000 || exit 1
+   echo whole
+   (set -o pipefail; python3 -c '
+   import collections, json, re, sys
+   wires = collections.Counter()
+   with open(sys.argv[1], encoding="utf-8") as handle:
+       for line in handle:
+           m = re.search(r"\bwires=(\{[^{}]*\})", line)
+           if m:
+               wires.update(json.loads(m.group(1)))
+   print(json.dumps(dict(sorted(wires.items())), indent=2))
+   ' edge_wires.log) || exit 1
+   ```
+
+   Reconcile `marked_winners_by_origin`, `late_band`, `early_band`, and
+   `unmarked_winners` (with `unmarked_late_band` and `unmarked_early_band`)
+   from step 2 against `comparison_day.py`'s `ends`, `apart_rows`, and the
+   edge's `wires`:
+   - `problem_count` must be `0` (no authorization has a second winner in any
+     pack read up to `T`, every settle winner has a readable `work.acked`,
+     every marked winner has a matching winning origin in `settle_origins[0]`,
+     never `edge`, and every unmarked row keeps no origin).
+   - Counts from step 2 include only the day's settles
+     (`DAY_START <= acked < DAY_END`), so next-day settles read before `T` are
+     checked for integrity without entering the day's counts. For each count,
+     the reconciliation holds when the day's count less its late band is at
+     most the edge's count, and the edge's count is at most the day's count
+     plus the early band
+     (`day_count - late_band <= edge_count <= day_count + early_band`).
+   - Marked winners with winning origin `async_v1`
+     (`marked_winners_by_origin["async_v1"]`, bounded by
+     `late_band["async_v1"]` and `early_band["async_v1"]`) must reconcile with
+     `comparison_day.py`'s `same` count plus marked `async_v1` settles the edge
+     passed through (`passed.*`, such as expired tickets) or counted apart
+     (`apart_rows`).
+   - Every other marked winner (`older`, `sync`, `drain`) must reconcile by
+     its winning origin on its row and the edge's pass-through counts
+     (`wires` for `older` and `sync`, and the settle drain for `drain`),
+     bounded by its own `late_band` and `early_band`.
+   - Unmarked winners (`lease_mark IS NULL`, `settle_origins IS NULL`,
+     `unmarked_winners` bounded by `unmarked_late_band` and
+     `unmarked_early_band`) must reconcile with why the edge passed them
+     through (`passed.not_marked` and other `passed.*` or non-`async_v1`
+     wires).
+
+Only once both `comparison_day.py` exits 0 and the marked-winner origin
+reconciliation holds go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`).
+
+### 6. The way back
+
+To stop routing settles through the edge at any point:
+
+1. If step 11 has already enabled Go settle answers, clear
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
+   deploy through `.github/workflows/deploy-production.yml`.
+2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
+   merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
+   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   `trusted-router-control-terminal-c1-backend` remains in the weighted rule
+   at weight `0` even when the edge is at `100`, setting
+   `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
+   straight back to `trusted-router-control-terminal-c1-backend` at once
+   without shifting any URL map rule index.
+3. Read back `gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json`
+   to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
+   and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
+   traffic on `tr-fastpath-edge-backend` drops to zero.
+
+That is all that is done in a hurry, and it leaves two things as they were:
+
+- **The policy still has `fastpath_edge_settles`, which a release from before
+  step 1 refuses.** Such a node keeps the policy that it holds and, once that
+  has expired, passes every request to Python. So before any node is given
+  such a release: set `TR_FASTPATH_EDGE_SETTLES=false` in
+  `scripts/deploy/rollout.sh` and deploy every region; confirm every region
+  serves 100% traffic on the new revision and wait until no instance of any
+  earlier revision remains (also compare the revision check in
+  "Backfilling `lease_id` and running the lease census", "1. The old-writer wait"):
+
+  ```bash
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    : > "$work/traffic.txt"
+    for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+      (set -o pipefail; gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy --format='value(status.traffic)' > "$work/traffic-${region}.txt") || exit 1
+      test -s "$work/traffic-${region}.txt" || exit 1
+      awk -v r="$region" '{print r, $0}' "$work/traffic-${region}.txt" >> "$work/traffic.txt" || exit 1
+    done
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/instance_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND metric.type="run.googleapis.com/container/instance_count"' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    cat "$work/traffic.txt"
+    (set -o pipefail; jq -s '[.[].timeSeries[]? | {region: .resource.labels.location, revision: .resource.labels.revision_name, latest_instances: (.points[0].value.int64Value | tonumber)}]' "$work/instance_pages.jsonl") || exit 1
+  ) || exit 1
+  ```
+
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). The Monitoring read follows `nextPageToken` across every
+  page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
+  (or no series remains) for every revision from before the
+  `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
+  node's journal has
+  `fastpath edge policy: poll status=200 outcome=installed` with an
+  `issued_at` later than the end of the last region's deploy. Only then pin
+  the older release ("Pinning a release"). The first node that takes it must
+  then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
+  means that the member is still published: stop there, with the other node
+  serving on the release it has.
+- **The route keeps its 24 s at weight 0**, for the settles that go straight
+  to Python too. The limit is the weighted rule's, so it goes only with the
+  rule: a change of `infra/control_lb_url_map.tf` that puts
+  `/internal/gateway/settle` back among the plain terminal paths, which the
+  watchdog and the URL map script read as they do today's map. Removing the
+  weighted settle rule in `infra/control_lb_url_map.tf` (and
+  `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
+  accompanied in the same change by reversing the route assertions that pin
+  that weighted rule: `tests/test_control_lb_deadlines.py`
+  (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
+  `test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights`),
+  `tests/test_billing_settle_503.py`
+  (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
+  `tests/test_control_lb_url_map_parity.py`
+  (`test_settle_route_parity_paths_backends_and_weighted_rule`), and
+  `tests/test_deploy_watchdog.py`
+  (`test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes`,
+  `test_terraform_split_settle_route_is_conclusive_at_any_weight`,
+  `test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned_unreadable`,
+  `test_weight_replacement_works_from_any_configured_step`). Nothing calls
+  for that while the alert and the gate read both backends.
+
 ## Turning the edge policy and the decide shadow on
 
 The edge polls Python's signed edge policy
@@ -690,6 +1702,684 @@ take stops it before either role starts, on both nodes, restarted into the
 same refusal. So a new flag lands with or after the pin of a release that
 takes it, never before: `tests/test_fastpath_p1.py` holds the unit's flags
 to the command of the release `infra/fastpath.tf` pins.
+
+A node keeps the startup script that it was made with, so a new flag reaches the
+fleet by new nodes alone.
+
+**`-write-settles`, from 19 and 20 on.** A node without it finishes a pack as it
+always did, and knows nothing of `tr_lease_quarantine`. If a node with it kept a
+settle there and stopped before it told of it, and one without it then finished
+the pack, no alert says so. So the two kinds do not part unread, and a node that
+goes is switched off, not only stopped: a machine that is off starts nothing at a
+boot, and its state is the Compute API's to say, whatever its logs do.
+
+**Nobody is marked until the hand-over has ended.** A node with the flag writes
+the rows of a settle only where the authorization was marked when it was
+admitted, and a node without the flag would finish a marked settle's pack with
+nothing written. So no workspace is marked while a node without the flag is
+there: the two settings that mark (`fastpath_settle_mark_workspaces` and
+`fastpath_settle_mark_percent`, `config.py`) move only once every auditor writes
+settles, which is once 6 below has ended. Until then no node settles a row:
+with nobody marked, the settle writer of a node with the flag claims no
+authorization, and what it writes is in `tr_lease_quarantine`, which changes
+nobody's balance. That table is not all that such a node does otherwise. It
+works a pack winner by winner, so it publishes a winner's outcome and writes
+that winner's records (`tr_lease_record`) as soon as that winner's full record
+is staged, where a node without the flag does both for a pack only once every
+winner's is. Those are outcomes and records that a node without the flag
+writes too, later: a terminal that is sent again can find its disposition
+written sooner, and nobody's balance is in them.
+
+**Nor is a router given a setting that an older node refuses.** With
+`TR_FASTPATH_MARKED_SETTLES` the routers name a call's row to the front door,
+for a workspace that is not marked as much as for one that is, and with
+`TR_FASTPATH_HEARTBEAT_RULES` a heartbeat carries more than it does today. A
+node of `f09be9f6d` refuses both (`infra/fastpath.tf` says so at the entry of
+the release that takes each), so a call that met 17 and 18 would get no
+answer, with every gate here green. A deploy gives a router its whole
+environment from the list in `scripts/deploy/rollout.sh` (`--set-env-vars`),
+so no revision keeps a setting from one before it, and a setting that is not
+in the list has its default, which is off for both. Neither is in the list,
+and neither is put there, or anywhere else that could set one, before 6 has
+ended: `tests/test_fastpath_hand_over.py` holds, for as long as this text is
+here, that both defaults are off and that no file of the repository outside
+`docs/` and the tests names either setting, but `infra/fastpath.tf` in its
+comments.
+
+**Going back is 17 and 18 as they run now, and only until one of them is
+touched.** Their metadata names the new release already, so a boot can install
+it under the old unit, and nothing puts the old binary back. So neither is
+reset, stopped or marked leaving before 19 and 20 have served for as long as the
+change is watched. From the moment that 17 or 18 is marked leaving in 3, there
+is no way back to them: a fault after that is mended forward, by a release
+pinned for 19 and 20, which is every later replacement's way too. And it is a
+way back only while what is installed on each is still the release that it runs,
+which is read on the node by the two commands of the gate of 2: a boot since the
+pin was applied can have put the new binary under the old unit, where the
+process's next start would take it.
+
+A new node goes back by being taken out of service, and nothing else is undone.
+A 19 or 20 that fails, in its checks or after them, while 17 and 18 are
+untouched, goes through 1 and 3 below, that machine alone: what `fastpathctl
+node` says of it is written down, it is marked leaving and drained, or is a
+forced exit, it is switched off, and what it left is read. No gate is waited
+for: 17 and 18 served before it and serve after it. Ten minutes after it said
+`TERMINATED` the table is read as 4 reads it, and each row is dealt with. 17
+and 18 write no row of the table, and a new node that stays while the other
+goes back serves on beside them: a row that it writes after this read is read
+when it goes back too, or by 4 when the hand-over comes to it. The machine
+stays off, and nobody starts it. It is not removed, and the pin, the script and
+its entry stay as they are: no change of Terraform is made in a hurry, and this
+text deletes no machine but 17 and 18, in 5. While a new node is off so, no
+other is made, and the hand-over below does not begin. What follows is a change
+of its own, reviewed as one: a release pinned that mends the fault, which a
+node made anew takes ("For each node replaced"), or the removal of the node
+that is off. Whoever begins it asks the machine first what 5 asks of one that
+went: it says `TERMINATED`, by the `describe` of 3.2, `fastpathctl closed
+ADDRESS` exits 0 for it, and `fastpathctl node ADDRESS` says the epoch that 3.3
+wrote down. An address that had no row has none to ask so: of it 3.3 wrote down
+that it has none, and in the place of those two the command of 1 still gives
+that address for the machine, and `fastpathctl node ADDRESS` still says of it
+what 3.3 says of an address with no row. One that does not was started since,
+and goes through 3 and this read again. A machine whose making ended in an
+error goes back the same way, and it holds up more: Terraform would make it
+again in its place, so every apply's plan deletes it and is refused
+(`scripts/deploy/check_terraform_plan.py`) until that change of its own has
+removed it.
+
+**The hand-over is forward: 17 and 18 go, and 19 and 20 stay.** It begins once
+each of 19 and 20 has passed the checks of "For each node replaced", step 1,
+and both have served for as long as the change is watched. One person makes
+it, on a fleet that nobody else touches: from 3 until 6 has ended nobody else
+starts, stops, resets or changes a machine of the four, and no other change
+under `infra/` is merged.
+
+What this text says of a node's process is of the release that the node runs:
+`f09be9f6d` on 17 and 18, and the pin, `0be5c34b0`, on 19 and 20. `fastpathctl`
+is the pin's, run on a node that stays, by its path,
+`/opt/fastpath/fastpathctl`, since a fresh login has not that directory on its
+`PATH`, and with `-database projects/P/instances/I/databases/D` before its
+command: both are meant wherever this text, or a section that it sends its
+reader to, writes the command shorter. Where no node that stays has the pin's,
+as when 19 goes back before 20 is made, it is the one that 17 and 18 have:
+`node`, `leave` and `closed` are the same in both releases (the two files that
+hold those commands and their statements, `fastpath/cmd/fastpathctl/main.go`
+and `fastpath/internal/store/membership.go`, do not differ between the two
+commits). A pin of another release before 6 has ended is a change that this
+text was not written for: the text is read again against that release first.
+`tests/test_fastpath_hand_over.py` holds the pin, this text, and what it relies
+on of Terraform and of the apply workflow, each as it was read, and fails for a
+change to any of them until that is done.
+
+1. Write down for each node of the four its address and what `fastpathctl node
+   ADDRESS` says of it now: `"Found"`, `"State"` and `"Epoch"`. That epoch is
+   the one that the gate of 2 holds the node to. Of a node that serves, nothing
+   that was written down earlier is asked for: what it runs is read from the
+   node, by the gate. The address is the machine's internal one with the port
+   that members are known by, 8080 (8081 is its edge's, which has no row):
+
+   ```bash
+   ip=$(gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
+     --format='value(networkInterfaces[0].networkIP)') && echo "$ip:8080"
+   ```
+
+   A node's epoch is new at every join: a process writes its row, at a new
+   epoch, only once it has reached Spanner and started its edge. So an epoch
+   that is the same later says that no process has joined at that address
+   since. It does not say that the process never stopped: one can end, and what
+   its unit starts in its place can fail before it joins, as often as it does,
+   and the row keeps the epoch. What a node's process is, is read on the node,
+   by the gate of 2.
+
+   On each of the pair that goes, see too that nothing of the pilot's runs
+   from its disk, by the command that 3.1 gives for that: where it finds
+   anything the hand-over does not begin, as 3.1 says. Nobody starts a watch
+   or the audit loop on either after that, so that one of the pair which
+   nobody can get onto later runs none.
+
+   A command of `fastpathctl` exits 0 where what it asks is so, and 3 where it
+   read the store and it is not so. Those two are answers. It exits 2 where the
+   command is not one that it takes, an address with no host among them, and 1
+   where something failed: a read, or the printing of what it read. One that
+   exits 1 or 2 has said nothing of the node: the command is looked at and made
+   again, and no step here is decided by it. An address is taken only where the
+   command above printed a host before the port. It prints nothing where the
+   `describe` did not exit 0, and `:8080` alone where the `describe` gave no
+   address: neither names a machine. The same holds of every other command
+   here. One of `gcloud` that did not exit 0 has said nothing, whatever it
+   printed or did not print, and is made again. So what Compute has no more is
+   asked by a list, and never by a `describe`: a `describe` of what is not
+   there does not exit 0, and says nothing by this rule. Each list here is
+   made with `CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false` before it, as it is
+   written. Without it a list that could not read a zone or a scope exits 0
+   and only warns (`Some requests did not succeed`), and a warning is not
+   shown where a person's settings hide warnings: such a list would print
+   nothing and say that nothing is there. With it such a list does not exit
+   0. A list that exits 0 and prints nothing has said that nothing is there.
+   It can warn then that its filter's keys were in no resource, which is of a
+   list that found nothing. Wherever this text says that a command does not
+   exit 0, that a machine does not say what was written down, or that a list
+   has not a name, that is of an answer that was read whole.
+
+   Where the hand-over goes on after a stop (2), this step is made again of the
+   machines that are there and serve, and of those alone: what each says then
+   is written down anew. What was written down of the others is kept, and is
+   what the later steps go by. Of a machine that 3 switched off, that is its
+   address, when it said `TERMINATED`, and the epoch that 3.3 wrote down last:
+   it is not started to be asked anything, and the gate asks of it what 2 says
+   of such a machine. Of a machine that 5 removed, that is its address, and
+   that 6's reads of it were made: Compute has no address to give for it any
+   more, and nothing more is asked of it.
+2. The gate: the pair that stays serves, both of it, and nothing of it was
+   touched. Of each, `fastpathctl node ADDRESS` says `"State": "serving"` and
+   `"Live": true` at the epoch written down for it, the balancer says `HEALTHY`,
+   and what its process runs is the release expected of it. That is read on the
+   node, and compared with the `fastpath` digest that `fastpath_release_digests`
+   in `infra/fastpath.tf` lists for that release (the pin for 19 and 20,
+   `f09be9f6d` for 17 and 18). What the process runs and what is installed are
+   two things, since a boot can install the pin under a process that began from
+   the file before:
+
+   ```bash
+   sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+   cat /opt/fastpath/release
+   ```
+
+   Both digests are that release's, and the file names it. A 17 or 18 whose
+   installed file is the pin's is no way back: whatever its process is of now,
+   which the first digest says, the next that its unit starts is of the pin.
+
+   And the process of each of the two that stay was started with the writer's
+   flag, once, in the place that the unit gives it. A unit that was changed on
+   its node can start the pin's binary without the flag, and such a node
+   finishes a pack as 17 and 18 do. On each of the two:
+
+   ```bash
+   (set -o pipefail; sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }')
+   ```
+
+   prints `-write-settles` once and exits 0 (it prints every argument of the
+   running command that has `write-settles` in it, and exits nonzero unless
+   there is one, the bare `-write-settles`, in the place that the unit gives
+   it: after the seven flags that the unit passes before it, each with its
+   value). A flag that takes a value takes the next argument whatever that is,
+   so a `-write-settles` in another place can be a value that some flag took,
+   and writes nothing. An argument ends at its NUL, so a line's end within one
+   is made a carriage return before the NULs are made lines' ends: it begins
+   no argument of its own. The line runs in a shell of its own with
+   `pipefail`, so a read of the arguments that failed, also after it gave some
+   of them, makes it exit nonzero. Where it prints anything else, or nothing,
+   or does not exit 0, the gate does not hold.
+
+   The two that stay reach each other and each node that is to go, in the
+   time that a heartbeat has, and each has the roles of a node that goes. On
+   each of the two, of the other's address and of the address of each node of
+   the pair that goes which still runs:
+
+   ```bash
+   curl -sS -o /dev/null --max-time 0.5 -w '%{http_code}\n' http://ADDRESS/owner/ping; echo "exit=$?"
+   ```
+
+   prints `204` and `exit=0`. The half second is what a front door waits for an
+   owner (`OwnerWait`): an answer that takes longer is none to a heartbeat, and
+   curl ends it with `exit=28`. Between the two that stay that is both
+   directions, and not from a node that is about to go, which will not be there
+   to pass a call on between them. A node that goes owns its streams' leases
+   until they end, and once the other of its pair has left, a heartbeat for one
+   of them reaches it from the two that stay.
+   One of those that cannot reach it in time has lost its own way to it, and
+   has the other's left, in the quarter second that passing a call on is given
+   (`PeerWait`); with neither way the heartbeat is answered `retry`. A later
+   send can mend that, and a stream whose heartbeats stay unaccepted is
+   stopped. So each of the two has its own way, and is not left to the other's.
+   `"Roles"` in `fastpathctl node` has `owner`, `frontdoor` and the auditor
+   member, as "For each node replaced", step 1, reads them of a new node. Two
+   nodes that each reach Spanner and the balancer, and not each other, cannot
+   pass on a heartbeat for a lease that the other owns.
+
+   The gate is made before each node that goes, before each change of 5 is
+   merged, before each removal is applied, after the run that applies 5's first
+   change has ended, and once more at the end of 6. If it does not hold, stop
+   where the hand-over stands: retire and remove nothing further, leave serving
+   what serves, and leave off what is off. Two things are not held back by a
+   gate that fails, and are finished first: a removal whose change is on main
+   already, and the run of 5's first change once that change is merged (5 says
+   why of each). Write down when it stopped: the table is read then as 4 says of
+   a stop. The hand-over goes on only from 1, once what failed is mended: what
+   each node that serves says then is written down anew, as 1 says of going on,
+   and the gate is made of that. And a state that no step here names, as a
+   second fault that comes while the first is mended can leave, is not mended
+   from this text: the hand-over stays stopped, what serves goes on serving, and
+   what follows is a change of its own, reviewed as one.
+
+   One case goes on. Everything holds of the two that stay, their pings of
+   each other too, and what fails is a ping of a node of the pair that goes.
+   One ping that fails says little: a busy node can take longer than half a
+   second once. So it is made again from both of the two that stay, six times
+   from each, ten seconds apart. A ping reached the node where it printed
+   `204` and `exit=0`. It did not where it printed `000` and `exit=28` (no
+   answer in time) or `000` and `exit=7` (no connection). One that printed
+   anything else says neither: it is made again, and where it says neither
+   again nothing is forced, and the hand-over stops as above. Where any of the
+   twelve reached the node, nothing is forced: the gate does not hold, and the
+   hand-over stops as above until the way to that node is mended. Where each
+   of the twelve did not, while the two that stay still reach each other, that
+   node answers neither of them. It is come to now: 3 for that machine alone,
+   from the beginning of 3.1. It is drained as any other where its process
+   takes the signal and writes its row, and it is a forced exit only by what
+   3.1 says is one. Then the gate is made again, which has no ping of it now, before
+   anything else is touched.
+
+   Another case goes on the same way. Everything holds of the two that stay,
+   and a machine that 3 has switched off is not as 3 left it: it does not say
+   `TERMINATED`, by the `describe` of 3.2, or `fastpathctl node ADDRESS` says
+   of it another epoch than 3.3 wrote down last. Somebody started it. The
+   gate asks both of each such machine that is still there, every time that
+   it is made; one that 5 has removed is 6's to read. One that
+   is not as 3 left it goes through 3 again, from 3.1 if it runs and from 3.3
+   if it is off, and then the gate is made again before anything else is
+   touched.
+3. Each of the pair that goes, one at a time, once 2 holds, or once 2 sends
+   that machine here alone (and a new node that goes back, alone and with no
+   gate, as said above):
+
+   1. Mark it leaving, and wait for its leases, for the balancer to say
+      `UNHEALTHY` of it, and for 24 s more, which is the authorize route's
+      timeout. The signal is the first of these, on the node that goes; the
+      other two are what is waited by:
+
+      ```bash
+      sudo systemctl kill -s USR1 fastpath
+      /opt/fastpath/fastpathctl -database projects/P/instances/I/databases/D node ADDRESS
+      gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+      ```
+
+      Before the signal, on the node that goes, see that nothing of the
+      pilot's runs from its disk (`fastpath-watch.md`):
+
+      ```bash
+      listing=$(ps -eo pid,etime,user,args) && printf '%s\n' "$listing" | awk '/[f]astpathwatch|[p]ilot-watch-ws|[p]ilot-audit-hourly/ {print; n++} END {print n+0, "found"}'
+      ```
+
+      It prints `0 found` and nothing before it, and the signal is sent only
+      then. Where the listing failed it prints nothing, which is no answer,
+      and it is made again. Where it prints anything before that line,
+      nothing of this step is done to that machine, and the hand-over stops
+      as 2 says of a gate that does not hold: a watch that went down with its
+      machine would leave its workspace on, with nothing to hold it to the
+      watch's ceilings. This text moves nothing of the pilot's. What was
+      found is moved or ended by the pilot's own runbook, as work apart from
+      this, and this search is made again before anything else.
+
+      `node` exits 0 once the node is leaving and owns no open lease ("For each
+      node replaced", step 3, says how long that can take). Just before the
+      signal, read `fastpathctl node ADDRESS` and write down the epoch: that is
+      the epoch that it is marked leaving at. The signal is sent once. The
+      process takes
+      it once: it retires its owner and writes its row as `leaving`, at once,
+      and where that write fails, with each heartbeat after, one a second. A
+      second signal does nothing more. `fastpathctl node` exiting 0 is not
+      enough: a node that is leaving still passes requests on, and finishes
+      packs until its process ends. While it is waited for, what `fastpathctl
+      node ADDRESS` says is read each time, and not only how it exits. It is
+      one of three things:
+
+      - `leaving`, at the epoch written down: it drains, and is waited for.
+      - `serving` or `withdrawn`, at the epoch written down: the row has not
+        been written as leaving since the signal. (`withdrawn` is the row of
+        a node whose front door could not reach two owners that its peers
+        reached.) It is waited for, and not signalled
+        again. One that still says either a minute after the signal is a
+        forced exit, by the last paragraphs of this step.
+      - Another epoch, whatever the state: a process has joined since the
+        signal (one that ends in a failure is started again by its unit five
+        seconds later, and joins), and neither wait ends for it. This step
+        begins again for it at once, with the read and the signal.
+
+      Where the backend has not its group (5 was begun, or, of a new node that
+      goes back, an apply was cut off before its group was made or given), the
+      balancer says nothing of it, and the backend's own list of its groups,
+      without that one, stands for `UNHEALTHY`. That is a list which a
+      `describe` that exited 0 printed:
+
+      ```bash
+      gcloud compute backend-services describe tr-fastpath-edge-backend --global \
+        --project=quill-cloud-proxy --format='value(backends[].group)'
+      ```
+
+      Then `fastpathctl node ADDRESS` still exits 0, at the epoch written down.
+      One that has another epoch joined anew at the end of the wait: this step
+      begins again for it.
+
+      A process that runs and has no row yet is waited for: it joins, and is
+      drained as any other, or it fails and starts over. A machine that cannot
+      be drained so is a forced exit ("A forced exit"): one whose release failed
+      its check, which installed nothing and started no unit (its journal says
+      `failed verification`, and `systemctl status fastpath` knows no unit),
+      one whose process starts over and over, at a new epoch each time if
+      it gets as far as a row, and never takes the signal, and one whose row
+      still says `serving` or `withdrawn` at the epoch written down a minute
+      after the signal. Stop its unit if it
+      has one (`sudo systemctl stop fastpath`, which ends its restarts too),
+      wait for the balancer to say `UNHEALTHY` of it, or to have not its group,
+      and for 24 s more, so that nothing is on its way to its edge, and go on.
+
+      A machine that nobody can get onto has no unit that anybody can stop:
+      its guest is frozen, or it is cut off, and `gcloud compute ssh` gets no
+      shell on it. It needs none. 3.2 switches it off through the Compute API,
+      which asks nothing of the guest: a guest that does not shut down is
+      switched off once Compute has waited for it, so the `stop` can take some
+      minutes, and only `TERMINATED` says that it is off. For such a machine
+      the order is 3.2 first, then the balancer's `UNHEALTHY` of it, or the
+      backend without its group, and 24 s more, and then 3.3. A machine that
+      says `TERMINATED` already when it is first come to, which somebody or
+      its host stopped, goes the same way from the `describe` of 3.2: it is
+      not started, to be drained or for anything else.
+   2. Switch the machine off, and see that it is:
+
+      ```bash
+      gcloud compute instances stop NODE --zone=ZONE --project=quill-cloud-proxy
+      gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy --format='value(status)'
+      ```
+
+      `TERMINATED` is a machine that is off. Write down the time. Nobody starts
+      it again: it stays off until it is removed in 5. (The balancer says
+      `UNHEALTHY` of it for as long as the backend has its group, which is
+      expected.)
+   3. Only now, with nothing of it running, read what it left, and always as
+      after a forced exit, whatever the checks before said. Its process may
+      have started anew in its last moment, taken a lease, and handed it off as
+      the machine went down: `node` exits 0 on that, with the lease draining
+      and nothing to say that it will close.
+
+      ```bash
+      /opt/fastpath/fastpathctl -database projects/P/instances/I/databases/D leave ADDRESS
+      /opt/fastpath/fastpathctl -database projects/P/instances/I/databases/D closed ADDRESS
+      ```
+
+      `leave` marks its row leaving at whatever epoch it has. `closed` exits 0
+      once the node owns no lease open or draining, of any of its epochs. Until
+      it does, the next node is not touched, and a lease that it still lists
+      past the bound of "A forced exit" is that section's page. Once it does,
+      write down the `"Epoch"` that `fastpathctl node ADDRESS` says of it. The
+      machine is off, so that is the last epoch that it had, and a row that
+      says another later is of a process that ran since, however it left.
+
+      Where 3.3 is made of a machine a second time, whatever sent it here again
+      (the gate of 2, or 5, or 6), a process of it ran after it was first off.
+      That process ran beside the nodes that stay: once this machine is closed,
+      and ten minutes after it was last seen to say `TERMINATED`, the table is
+      read again as 4 reads it.
+
+      A machine that never joined wrote no row. Its address can have one all
+      the same, of a machine that had the address before it, and that row is
+      read by the two commands above as any other is. Where the address had no
+      row in 1 and has none now, `leave` says `"found": false`, and
+      `fastpathctl node ADDRESS` says `"Found": false` and `"OpenLeases": 0`
+      and lists nothing `"Unclosed"`: that is taken only of the address that
+      the command of 1 gives for that machine. A row that was there in 1 and is
+      gone is not this runbook's to explain: the hand-over stops.
+4. Ten minutes after the last of the pair said `TERMINATED`, by when a write
+   that a process left behind is over, read the table from its beginning, in
+   pages on its primary key, from `""` on, until one has fewer than a hundred
+   rows:
+
+   ```sql
+   SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine
+   WHERE authorization_id > @after ORDER BY authorization_id LIMIT 100
+   ```
+
+   Nothing writes the table before the first node with the flag, so every row is
+   of this time. Do with each what its `settle_quarantined` would have said
+   (`fastpath-alerts.md`).
+
+   A read is of the rows that are there as its pages pass: one that is written
+   while they are read can be behind the key that a page has passed, and is not
+   in it. This read is made for the rows that nobody was told of. A node of the
+   pair that finished a pack after a node with the flag had kept a settle of it
+   left such a row, and once the pair is off no node finishes a pack so.
+
+   Rows can still come unsaid, after this read or behind it, and with the pair
+   off as much as before. A node that stays tells of what it keeps by its
+   `settle_quarantined`, which is held back past a bound: what is held back is
+   counted in the process, and said as the `untold` of the line that its sweep
+   prints when it ends. Where an alert was held back, and the process finishes
+   the pack and ends before that line, nothing has said the row, and no pass
+   comes to a pack that is done. The same holds of work that a process which
+   stays had loaded while the pair still ran: a sweep reads a lease's packs once
+   and works them in turn, each call under its deadline and the whole under
+   none, and where a node of the pair finished such a pack, and the process
+   keeps a settle of it afterwards and ends before it tells of it, nothing comes
+   to that pack again. No wait shows that such work is over, and the nodes that
+   stay are not started anew to end it: each such start would take a node that
+   serves out and bring it back, for a row that changes nobody's balance while
+   nobody is marked. The row stays in the table, and what says that it is there
+   is a read of the table, and no alert. The table is read from its beginning
+   again at the end of 6, and once more before the first workspace is marked:
+   nobody is marked before that read is made, whatever the text of the change
+   that marks asks besides.
+
+   Wherever the hand-over stops, in 3 as much as later, the table is read all
+   the same: ten minutes after it stopped, from its beginning as above, and each
+   row is dealt with. A row that was written before the stop is read by nobody
+   otherwise: a process that wrote it and lost the answer raised no page for it,
+   and the pack may be finished since. That read is not the one that this step
+   begins with. While a node of the pair still serves, it can finish a pack
+   after it, so the table is read again, the same way, before whatever follows
+   the stop begins, and this step's read and 6's stay owed, and are made when
+   the hand-over goes on.
+
+   A machine of the pair that the gate of 2, or 5, or 6 finds to have run since
+   (it runs, its `closed` exits 3, or its row has another epoch than 3.3 wrote
+   down) was once more a process beside the nodes that stay: when it is closed
+   again, this step's read is made again, ten minutes after it was last seen to
+   say `TERMINATED`.
+5. Remove the pair that went: first its groups from the backend, in one change
+   (`local.fastpath_edge_retiring`), then its instances, one at a time, each by
+   a change of its own and by hand, as "For each node replaced" does. Before a
+   removal's change is merged, Terraform's state has its machine and its group:
+   from a checkout of main, `terraform -chdir=infra state list` names
+   `google_compute_instance.fastpath_node["NODE"]` and
+   `google_compute_instance_group.fastpath_edge["NODE"]`. And Compute has
+   both, which these two lists print, the machine with its state and the group
+   by its name:
+
+   ```bash
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instances list --project=quill-cloud-proxy --zones=ZONE \
+     --filter='name~^NODE$' --format='value(name,status)'
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instance-groups unmanaged list --project=quill-cloud-proxy --zones=ZONE \
+     --filter='name~^NODE-edge$' --format='value(name)'
+   ```
+
+   Here each prints one line: `NODE` with `TERMINATED`, and `NODE-edge`. They
+   are lists so that what is gone is an answer too (1), and the two commands
+   are kept as they were typed here, where they printed both: wherever a later
+   read finds the machine or its group gone, it is by the same two, unchanged,
+   so that a name or a zone typed wrongly is not taken for a machine that is
+   gone.
+
+   One of the two that the state lacks, or a group that Compute lacks, is a
+   state that no step here names (2). The change that names machines as retiring
+   names none but 17 and 18, which `tests/test_fastpath_hand_over.py` holds, and
+   each removal's change takes its machine's name out of the list again. A
+   change that puts a node into the map or takes one out changes with it the two
+   inventories of `tests/test_fastpath_edge_decide_cache_wait.py`, of each
+   node's wait and of its zone and size, which name every node of the map.
+
+   Each change's plan is read before the change is merged, and it is exact.
+   From a checkout of the change's branch with main merged into it, while no
+   run of the apply workflow runs or waits, `terraform -chdir=infra plan` ends
+   in `Plan: 0 to add, 1 to change, 0 to destroy.` for the first change. Its
+   one change is `google_compute_backend_service.fastpath_edge`, updated in
+   place, with the pair's two groups taken out of its backends and nothing else
+   of it changed. For a removal it ends in `Plan: 0 to add, 0 to change, 2 to
+   destroy.`, the machine and its group as named above. Nothing else is let
+   through as harmless: a change in place can stop a machine to make it
+   (`allow_stopping_for_update`), and one of a node that stays would take out a
+   node that serves. A change whose plan is otherwise is not merged: what
+   Terraform would do besides is a state that no step here names (2).
+
+   The first change is applied by the run that its merge starts, and nobody
+   approves that run's plan. So what a person decides is the merge: just before
+   it, the plan above is read, and the checks below are made. Once it is
+   merged, its run is not cancelled and waits for no gate: what it takes out of
+   the backend are the groups of machines that are off, which serve nothing,
+   whatever becomes of the nodes that stay meanwhile. When the run has ended,
+   three things are read: the plan in its log, which ends as the plan above
+   did; the backend's own list, by the `describe` of 3.1, which has no group of
+   the pair (a group's name is its machine's with `-edge`); and the gate of 2.
+   A run that failed is started again as `infra/README.md` says. One whose plan
+   was otherwise than was read before the merge is a state that no step here
+   names (2), whether the run applied that plan or its checks refused it. No
+   instance is removed before the three are as said.
+
+   Just before each change is merged, and again just before a removal is
+   applied, the gate of 2 holds, each machine of the pair that is still there
+   says `TERMINATED`, by the `describe` of 3, and `fastpathctl closed ADDRESS`
+   exits 0 for it (an address that never had a row is as in 3), and `fastpathctl
+   node ADDRESS` says of it the epoch that 3.3 wrote down last. A machine that
+   runs, or whose `closed` exits 3, or whose epoch is another, was started by
+   somebody and joined anew, and nothing more is removed until it is closed.
+   `closed` does not show it alone: a machine that was started and left again
+   with nothing open is closed, at another epoch. One that runs goes through 3
+   again from its beginning. One that is off has no process to mark leaving and
+   is not started for it: it enters at 3.3, after seeing once more that it says
+   `TERMINATED` and writing down the time, so `leave` marks its row at whatever
+   epoch that start gave it, `closed` is waited for, and that epoch is written
+   down. Either way the table is read again after it, as 4 says.
+
+   A removal is by hand because the apply workflow refuses a plan that deletes,
+   and it is applied only once its change is on main. A run of that workflow
+   applies the commit that it was started for, and one of an earlier commit has
+   the machine's entry still: a plan that it made after the machine was removed
+   would make the machine again, and its group, and that machine would join and
+   serve, at an address that 6 does not read. No such plan is applied, and no
+   list of runs is read to see it. Each run asks, after each plan that it makes
+   and before it applies that plan, whether a commit of main after its own has
+   changed `infra/` (`scripts/deploy/check_apply_is_of_main.py`), and does not
+   apply that plan if one has, though a later commit put back what the run's
+   own has. (A run that it refuses starts no other run, and says
+   what a person does: `infra/README.md`. A later plan of main, with the
+   removal's change, deletes until the removal is made and is refused for it,
+   and changes nothing of the machine after.) The removal's change is on main
+   before the removal, so every plan that a run of an earlier commit makes after
+   the removal is refused while main has that change, whenever that run began
+   and however often it is started again, and a plan that was made before the
+   removal has nothing of the machine to make. The same keeps what 5's first
+   change did: once that is on main, no run of an earlier commit gives the
+   backend a group that it took.
+   That check was on main before the change that made 19, which is merged onto
+   it (`tests/test_fastpath_p1.py` holds that the map names a node beyond 17 and
+   18 only where the workflow asks that first), so a run of any commit that
+   names 19 or 20 asks it. A commit from before that check that names 17 or 18
+   has the guard against deletions and names no later node. Those two are
+   removed only once later nodes serve in their place, and while a later node is
+   there such a commit's plan deletes it and is refused.
+
+   Just before a removal is applied, the backend's own list, by the `describe`
+   of 3.1, which exited 0, has moreover no group of its machine: Terraform
+   deletes a group before it changes the backend, and Compute refuses to delete
+   a group that a backend has. A machine whose group the backend has is not
+   removed. Its removal's change, if that is on main, is reverted, and its group
+   leaves the backend first, by a change made as 5's first is made, which the
+   workflow applies.
+
+   The removal is one `terraform apply`, from a checkout of main, and its plan
+   is read before it is approved. From its plan until it ends that apply holds
+   the state's lock, which every plan and apply of the workflow takes as well,
+   so no other apply makes or writes down anything in between. One that cannot
+   take the lock does not wait for it: Terraform waits for a lock only as long
+   as it is told to, and neither the workflow nor this step tells it, so the
+   command that wanted the lock fails at once. A run of the workflow takes the
+   lock anew for each plan and each apply that it makes. One that failed at its
+   first plan made none, came to none of its checks and applied nothing. One
+   that failed later had a plan that its checks let through, and where it
+   planned a second time it had applied a part of the first: what it applied was
+   of main as main was then, and what it left is still to apply. Either way,
+   once the removal has ended, see whether a run of main as it is now has
+   applied or waits, and if none has, what is done with the run that failed is
+   as `infra/README.md` says. A hand apply that failed so is made again, with
+   a new plan, when the run that has the lock has ended. A lock that no apply
+   holds any more is a state that no step here names (2), and it is not forced
+   from this text. With the plan shown, Compute
+   is asked once more for the machine's group, by the second list above, which
+   prints its name, or nothing where an apply of this removal that failed has
+   deleted it already, and the
+   machine is asked once more what this step asked just before the change: it
+   says `TERMINATED`, `fastpathctl closed ADDRESS` exits 0 for it, and
+   `fastpathctl node ADDRESS` says the epoch that 3.3 wrote down last. One that
+   does not was started since: its plan is not approved, and it goes through 3
+   again, as above. The lock keeps other applies out, and no start of the
+   machine. One that is started after these reads is deleted as it runs, which
+   is a forced exit of it ("A forced exit"), and 6 reads what it left. The plan
+   deletes the machine (`google_compute_instance.fastpath_node["NODE"]`) and its
+   group (`google_compute_instance_group.fastpath_edge["NODE"]`), the group
+   unless an apply of this removal that failed has deleted it already, and it is
+   that and nothing more. It ends in `Plan: 0 to add, 0 to change, 2 to
+   destroy.`, as the plan that was read before the merge did (`1 to destroy.`
+   where the group is gone already): it adds nothing, replaces nothing and
+   changes nothing in place, a node that stays least of all. A plan that is
+   otherwise is not approved: the state is not as this step read it before the
+   merge, which is a state that no step here names (2), and the removal's change
+   is reverted on main as below.
+
+   One removal does not wait for the gate: that whose change is on main
+   already when the gate fails. While main lacks the entry of a machine
+   that is there, every apply's plan deletes and the workflow refuses it,
+   so nothing can be mended, forward or back, before that machine is gone.
+   It is off and closed, which this step's other checks ask again before
+   the apply, and nothing that serves goes with it. So that removal is
+   completed and 6's reads of its machine are made, without the gate, and
+   the hand-over stops then as 2 says. A removal that one of those checks
+   refuses is not made: its change is reverted on main, by a change of its
+   own, whose plan deletes nothing, and its machine is again one of the pair
+   that is still there.
+
+   A removal's apply, one that ended with no error as much as one that failed,
+   has removed its instance or has not, which the first list above says
+   (nothing, or `NODE` with `TERMINATED` still), and the second says of its
+   group (nothing, where it is gone). For one that is gone, with its
+   group, go on to 6. One that an apply that failed left is still to be removed:
+   make this step's checks again before the change is applied again. A machine
+   that is there still after an apply that ended with no error is a state that
+   no step here names (2), and the hand-over stops.
+
+   A group that Compute still has when its machine is gone is another case,
+   and nothing is reverted for it: a revert has the machine's entry, and its
+   apply would make the machine again, and start it. The group has no
+   machine, and no backend by the list that was read just before the
+   removal, and it serves nothing: go on to 6 for the machine. The group
+   goes afterwards, by a change of its own, reviewed as one.
+6. Once an instance is gone nothing of it can start again, and only then is what
+   it left read for the last time, whatever was seen before: somebody may have
+   started the machine and stopped it again between the last check and its
+   removal. So after each removal, for that machine's address, `fastpathctl
+   closed ADDRESS`, which changes nothing, exits 0: its row is still leaving,
+   and it owns no lease of any epoch (an address that never had a row is as in
+   3). One that exits 3 is a machine that joined again. Its address is free to
+   be given to a machine made since, and `leave` marks a row by its address
+   alone, whatever machine has it now. So first see that no machine has it
+   (`IP` is the address without its port):
+
+   ```bash
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instances list --project=quill-cloud-proxy \
+     --filter='networkInterfaces[0].networkIP=IP' --format='value(name)'
+   ```
+
+   That says so only where it exits 0 and prints nothing. One that did not
+   exit 0 has said nothing: it is made again, and `leave` is not made before
+   one has said so. One that names a machine stops the hand-over (2): the
+   address is another machine's now, and nothing here marks its row. Then
+   `leave` and `closed` as in 3, until `closed`
+   exits 0, before the other instance is removed. `fastpathctl node ADDRESS`,
+   which changes nothing either, then says the epoch that 3.3 wrote down last.
+   One that says another ran between the last check and its removal, whatever
+   `closed` says of it, beside the nodes that stay: the read that follows is of
+   what it left as well. Ten minutes after the last instance was removed, the
+   table again from its beginning, as in 4, which is a read of what is there
+   then, as every read of it is. Then the gate of 2 once more.
+
+The replacement is complete only then.
 
 ## Turning the record comparer on
 
@@ -2072,7 +3762,10 @@ the row refused by one of those rules.
 3. Read the totals of `heartbeat_rules` for a day
    (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
    `fastpath.heartbeat_rules_differ` line. Each line has everything since its
-   process started, so take the difference of two, not their sum. That day is no gate. Step 12's
+   process started, so take the difference of two, not their sum; a process that
+   started within the day is counted from nothing, also one that has its last line
+   alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
+   day is no gate. Step 12's
    asks, beside it, that every heartbeat that arrived in its day has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`

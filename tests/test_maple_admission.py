@@ -52,9 +52,12 @@ def test_runtime_catalog_uses_real_control_plane_region_settings(monkeypatch, pr
     endpoint = _fixture_route(monkeypatch, provider, model)
     endpoints = {endpoint.id: endpoint}
     apply_gateway_admission_holds({}, endpoints)
-    assert endpoints == {endpoint.id: endpoint}
+    held = model == "anthropic/claude-sonnet-5.6" and region != "southamerica-east1"
+    assert endpoints == ({} if held else {endpoint.id: endpoint})
     # South America is CP-only; AWS/Azure also use native names on the wire.
-    assert provider_model_available_from_gateway_region(provider, model, region) is (region != "southamerica-east1")
+    assert provider_model_available_from_gateway_region(provider, model, region) is (
+        not held and region != "southamerica-east1"
+    )
 
 
 @pytest.mark.parametrize("region", ["eu-west-2", "westus", "future-region", ""])
@@ -102,7 +105,8 @@ def test_release_admission_names_exact_gateway_fleets_without_expanding_mantle()
     for region in expected:
         assert provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, region)
         for model in BEDROCK_RUNTIME_PROFILES:
-            assert provider_model_available_from_gateway_region("amazon-bedrock", model, region)
+            admitted = model != "anthropic/claude-sonnet-5.6" or region in BEDROCK_GATEWAY_REGIONS
+            assert provider_model_available_from_gateway_region("amazon-bedrock", model, region) is admitted
     for unknown in ("", "aws-us-east-1", "azure-westus", "future-region"):
         assert not provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, unknown)
         for model in BEDROCK_RUNTIME_PROFILES:
@@ -247,7 +251,7 @@ def test_qualified_maple_region_admits_only_reviewed_workload(monkeypatch, regio
     ("azure-uaenorth", "uaenorth"), ("azure-australiaeast", "australiaeast"),
 ])
 def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(monkeypatch, provider, model, fleet, native):
-    from trusted_router import provider_contracts, routing_snapshot
+    from trusted_router import provider_contracts
     from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
     from trusted_router.config import Settings
 
@@ -255,8 +259,6 @@ def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(m
     contract = "MAPLE_GATEWAY_REGIONS" if provider == "maple" else "BEDROCK_RUNTIME_GATEWAY_REGIONS"
     for qualified in (frozenset({fleet}), frozenset({"us-central1"}), frozenset()):
         monkeypatch.setattr(provider_contracts, contract, qualified)
-        if provider == "amazon-bedrock":
-            monkeypatch.setattr(routing_snapshot, contract, qualified)
         snapshot = _gateway_regions(endpoint)
         assert snapshot.requires_explicit_origin
         for origin in (fleet, native, None, "", "southamerica-east1", "eu-west-2", "westus", "future-region"):
@@ -270,7 +272,7 @@ def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(m
             )
             plan = plan_route(request, Settings(environment="test"), region="us-central1")
             resolved = resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
-            admitted = fleet in qualified and origin in (fleet, native)
+            admitted = model != "anthropic/claude-sonnet-5.6" and fleet in qualified and origin in (fleet, native)
             assert bool(resolved.candidates) is admitted
             assert (origin in snapshot.only) is admitted
 

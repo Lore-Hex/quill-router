@@ -55,8 +55,36 @@ type Tally struct {
 	ShapeManifest100       int64
 	ShapeChargedAccounting int64
 	ShapeReturnHeavy       int64
+	DrainSettleSeq0        int64
+	DrainSettleSeq1        int64
+	DrainSettleSeq2To9     int64
+	DrainSettleSeq10Plus   int64
 
 	nonLocalFailures int64
+}
+
+type drainSeqCounts struct {
+	seq0, seq1, seq2To9, seq10Plus int64
+}
+
+func (c *drainSeqCounts) record(seq int64) {
+	switch {
+	case seq <= 0:
+		c.seq0++
+	case seq == 1:
+		c.seq1++
+	case seq <= 9:
+		c.seq2To9++
+	default:
+		c.seq10Plus++
+	}
+}
+
+func (c *drainSeqCounts) add(other drainSeqCounts) {
+	c.seq0 += other.seq0
+	c.seq1 += other.seq1
+	c.seq2To9 += other.seq2To9
+	c.seq10Plus += other.seq10Plus
 }
 
 type attemptRecord struct {
@@ -82,6 +110,7 @@ type attemptRecord struct {
 	shapeManifest100       int64
 	shapeChargedAccounting int64
 	shapeReturnHeavy       int64
+	drainSettleSeq         drainSeqCounts
 }
 
 // minuteEnd returns the exclusive UTC end boundary of the 1-minute window
@@ -146,6 +175,18 @@ func (t Tally) Line() string {
 		t.Malformed, t.PendingCount, t.PendingBytes, t.OldestDeliveryAgeMs, t.MaxBatch, t.MaxBatchMs, t.MaxRoundMs,
 		t.EstBytesSum, t.EstBytesMax, t.EstMutSum, t.EstMutMax, t.ActualMutSum, t.ActualMutMax,
 		t.ShapeManifest100, t.ShapeChargedAccounting, t.ShapeReturnHeavy,
+	)
+}
+
+// DrainSettleSeqLine formats the minute count of drain-log settles decided by
+// the auditor, grouped by each hold's last gateway heartbeat sequence class.
+// Its prefix omits "auditor" so prefix filters for the auditor summary line
+// do not match it.
+func (t Tally) DrainSettleSeqLine() string {
+	return fmt.Sprintf(
+		"fastpath drain_settle_seq: window_end=%s period_s=%d seq_0=%d seq_1=%d seq_2_9=%d seq_10p=%d",
+		t.WindowEnd.UTC().Format(time.RFC3339), t.PeriodSeconds,
+		t.DrainSettleSeq0, t.DrainSettleSeq1, t.DrainSettleSeq2To9, t.DrainSettleSeq10Plus,
 	)
 }
 
@@ -215,6 +256,10 @@ func (rt *Runtime) recordAttempt(wantEnd time.Time, rec attemptRecord) {
 	b.ShapeManifest100 += rec.shapeManifest100
 	b.ShapeChargedAccounting += rec.shapeChargedAccounting
 	b.ShapeReturnHeavy += rec.shapeReturnHeavy
+	b.DrainSettleSeq0 += rec.drainSettleSeq.seq0
+	b.DrainSettleSeq1 += rec.drainSettleSeq.seq1
+	b.DrainSettleSeq2To9 += rec.drainSettleSeq.seq2To9
+	b.DrainSettleSeq10Plus += rec.drainSettleSeq.seq10Plus
 }
 
 func (rt *Runtime) recordRound(wantEnd time.Time, tookMs int64) {

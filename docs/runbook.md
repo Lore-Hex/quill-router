@@ -2683,6 +2683,48 @@ read. That includes a release run with the variable back at `0` while the
 serving revision still carries the settings: such a release switches nothing
 off.
 
+### Operator listing: one unnamed fixed-price offer
+
+Confirm written authorization for the exact grade, model, input floor,
+concurrency and payout workspace. The provider must be postpaid and exclude
+Pool usage from ordinary invoices. Use the normal release to enable the seller.
+Wait for all production checks, including the Pool jobs, and take the immutable
+image digest from the successful release. Never use an email as an ID. Verify
+the exact user and workspace IDs privately; the user must own the workspace
+and hold a current provider admin grant. Do not sign in as the seller.
+
+Run from the reviewed checkout with the authorized gcloud deploy account and
+HTTP logging off. Keep the same request UUID for the entire operation.
+
+```bash
+request=$(uuidgen)
+args=(--digest "$digest" --request-id "$request" --provider "$provider"
+      --admin "$admin_id" --workspace "$workspace_id" --model "$model"
+      --grade "$grade" --input-usd-per-million "$floor" --capacity "$capacity")
+python -m scripts.operate_pool_offer "${args[@]}"
+gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="JOB_FROM_OUTPUT" AND logName:"stdout"' \
+  --project quill-cloud-proxy --freshness=15m --format='json(jsonPayload,textPayload)'
+# Check every term of the preview. Only then use its confirmation:
+python -m scripts.operate_pool_offer "${args[@]}" --apply "$confirmation"
+```
+
+Read the second job's receipt the same way. Require `live` and the same offer ID.
+If creation is blocked, use `python -m scripts.operate_pool_offer "${args[@]}" --inspect`.
+This is read-only and checks the provider/model/grade even when the portal
+assigned a different ID. Only an exact live match returns a live receipt.
+Never take a conflict or an absent result as authorization to override a hold.
+Running the preview again reads the existing offer and recent settled deliveries;
+it cannot resume, replace or reprice it. If uncertain, inspect by the same ID
+before any retry. Stop on a changed owner, suspended offer, paused book or
+regional mismatch. For rollback use the provider portal pause action; never
+edit the book or reverse previously granted work. A floor is not a clearing
+price. Verify actual trades against the published minute history.
+
+Each invocation creates an unscheduled, no-retry job with inert defaults and
+deletes it on success. No release executes it or grants a new role. After a
+failure inspect the named execution and remove only that temporary job once
+it is terminal. Cloud Audit Logs identify the invoking operator.
+
 ### First run (once)
 
 The database starts empty, and its login may only use what it owns. So the

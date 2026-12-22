@@ -32,11 +32,13 @@ resource "google_compute_backend_service" "control_terminal_c1" {
     group = "projects/${local.gcp_project_id}/regions/us-central1/networkEndpointGroups/trusted-router-control-neg"
   }
 
-  # Match the control backend's captured settings in
-  # tests/fixtures/gateway-edge/control-backend.fixture.json and _edge_security.sh.
+  # Log every request so balancer-generated failures on /internal/gateway/settle
+  # (such as a 504 at the 24 s route timeout) are never sampled out. Routine fast
+  # successes are sampled down to 10% in infra/logging_sampling.tf
+  # (sample_control_terminal_c1_lb_request_successes), matching the edge backend.
   log_config {
     enable        = true
-    sample_rate   = 0.1
+    sample_rate   = 1.0
     optional_mode = "EXCLUDE_ALL_OPTIONAL"
   }
 }

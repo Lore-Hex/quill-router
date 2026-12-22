@@ -137,7 +137,8 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # its replacement key passed paid-path canaries. Phala (held December 16) was
 # cleared on December 17 after its replacement key passed chat and embeddings.
 # Inceptron (held December 18) was cleared on December 19 after its replacement
-# key passed streamed chat on every model it lists.
+# key passed streamed chat on every model it lists. W&B, now CoreWeave Forge
+# (held December 19), was cleared on December 21 with a CoreWeave key.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
@@ -162,11 +163,6 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
-    # December 19, 2026: W&B (now CoreWeave Forge) has refused our key on every
-    # model since some time after 15:57 UTC with "Invalid Authentication".
-    # Delete this line after a replacement key is on the gateways and passes a
-    # paid-path canary.
-    "wandb": "operator-credential-rejected",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -334,6 +330,7 @@ UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
 # An upgraded GCP control plane may also authorize older AWS/Azure gateways.
 BEDROCK_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 BEDROCK_RUNTIME_PROFILES = {
+    "anthropic/claude-sonnet-5.6": "us.anthropic.claude-sonnet-5-6",
     "anthropic/claude-haiku-5.5": "us.anthropic.claude-haiku-5-5",
     "anthropic/claude-sonnet-5.5": "us.anthropic.claude-sonnet-5-5",
     "anthropic/claude-opus-5.5": "us.anthropic.claude-opus-5-5",
@@ -346,6 +343,8 @@ BEDROCK_RUNTIME_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# QCP #1305 is required in addition to the original Runtime adapter.
+BEDROCK_SONNET_56_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 # Clairic needs the native /ai/run adapter. Publish only after the GCP fleet
 # rolls; older AWS/Azure gateways must not send extraction tasks to chat.
 CLAIRIC_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -523,10 +522,11 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # keys do not use the operator's team, so this is not a provider-wide rule.
 # Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
 # Azure bundles still hold the rejected one. The same goes for Inceptron's
-# (December 19). Drop each entry once those bundles are rebuilt and serving.
+# (December 19) and W&B's (December 21). Drop each entry once those bundles
+# are rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
     (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("friendli", "phala", "inceptron")
+    for slug in ("friendli", "phala", "inceptron", "wandb")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
@@ -688,7 +688,8 @@ def provider_model_uses_passthrough_retail_price(
 # relays Anthropic-native usage: the anthropic slug itself, and the two
 # resellers that dispatch an anthropic/ model to Anthropic's own runtime
 # (enclave-go/internal/llm/multi.go: amazon-bedrock for an upstream id under
-# us.anthropic., google-vertex for a direct model id under claude-). Every
+# us.anthropic., google-vertex for a direct model id under claude-), plus
+# the two Azure Foundry deployments on the native Messages wire. Every
 # other provider's input count includes its cached subset. The synchronous
 # settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
 # path, the async settle boundary, the frozen async billing snapshot
@@ -702,6 +703,7 @@ def provider_model_uses_passthrough_retail_price(
 CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})
 CACHE_EXCLUSIVE_INPUT_RESELLERS = frozenset({"amazon-bedrock", "google-vertex"})
 CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX = "anthropic/"
+AZURE_NATIVE_CLAUDE_MODELS = ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")
 
 
 def provider_input_excludes_cache(provider_slug: str, model_id: str | None = None) -> bool:
@@ -714,6 +716,8 @@ def provider_input_excludes_cache(provider_slug: str, model_id: str | None = Non
     # Equality, not set membership: any value (a slug of another type included)
     # answers as `provider_slug == "anthropic"` did, without raising.
     if any(provider_slug == name for name in CACHE_EXCLUSIVE_INPUT_PROVIDERS):
+        return True
+    if provider_slug == "azure" and model_id in AZURE_NATIVE_CLAUDE_MODELS:
         return True
     return (
         model_id is not None
@@ -746,6 +750,18 @@ def credential_available_from_gateway_region(provider: str, usage_type: str, ori
     return regions is None or origin in regions
 
 
+def bedrock_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == "anthropic/claude-opus-5.6":
+        # Pending account-specific ZDR approval. Never substitute Mantle.
+        return frozenset()
+    if model_id not in BEDROCK_RUNTIME_PROFILES:
+        return BEDROCK_GATEWAY_REGIONS
+    regions = BEDROCK_RUNTIME_GATEWAY_REGIONS
+    if model_id == "anthropic/claude-sonnet-5.6":
+        regions = regions & BEDROCK_SONNET_56_GATEWAY_REGIONS
+    return qualified_gateway_origin_names(regions)
+
+
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
@@ -754,10 +770,7 @@ def provider_model_available_from_gateway_region(
     if provider_slug == "maple":
         return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
-        return gateway_region in (
-            qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
-            else BEDROCK_GATEWAY_REGIONS
-        )
+        return gateway_region in bedrock_gateway_regions(model_id)
     required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
         (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
     )

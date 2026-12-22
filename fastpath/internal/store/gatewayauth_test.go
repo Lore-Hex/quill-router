@@ -561,7 +561,7 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonces, streams, requestIDs, marked := 0, 0, 0, 0
+	nonces, streams, requestIDs, marked, secondMarked := 0, 0, 0, 0, 0
 	leases := map[string]string{}
 	for _, g := range goldenAnswered(t) {
 		if g.Expect.ReservationRow.CreatedAt != "commit_timestamp" {
@@ -583,6 +583,9 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 		}
 		if a.LeaseMark != "" {
 			marked++
+			if a.LeaseMark == "settle,hb" {
+				secondMarked++
+			}
 		}
 		if a.PricingSnapshot != nil && a.HeartbeatSeq != nil && *a.HeartbeatSeq == 0 {
 			streams++
@@ -616,6 +619,9 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 	}
 	if marked == 0 {
 		t.Error("no golden case is marked: lease_mark went untested")
+	}
+	if secondMarked == 0 {
+		t.Error("no golden case is second-marked: settle,hb lease_mark went untested")
 	}
 	if streams == 0 {
 		t.Error("no golden case is a stream's: pricing_snapshot and heartbeat_seq went untested")
@@ -2811,6 +2817,7 @@ func TestIsOursChecksLeaseMark(t *testing.T) {
 	}{
 		{spanner.NullString{}, rowOurs, Landed},
 		{spanner.NullString{StringVal: "auditor", Valid: true}, rowDoubt, Unknown},
+		{spanner.NullString{StringVal: "settle,hb", Valid: true}, rowDoubt, Unknown},
 		{spanner.NullString{Valid: true}, rowDoubt, Unknown}, // an empty mark is still a mark
 		{spanner.NullString{}, rowOurs, Landed},
 	} {

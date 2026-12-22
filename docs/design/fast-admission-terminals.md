@@ -1835,7 +1835,10 @@ difference:
   row's counts and endpoint at that sequence, or both refuse by the same
   rule. A verdict on an open hold that does not say what the owner held, or
   says it in a form that cannot be read, is a difference too: the owner was
-  asked for it. The rest is counted by what it was and is not a difference:
+  asked for it. So is `invalid`, which a front door says of an envelope before
+  any owner is asked, and a refusal that names no hold: the row had the
+  envelope and its hold. The rest is counted by what it was and is not a
+  difference:
   - a heartbeat the row refused by a rule that stays Python's (pricing,
     the token budget, the prompt's overrun): the owner is not asked;
   - a heartbeat the owner gave no verdict on: out of reach, `retry`, or
@@ -2191,11 +2194,14 @@ day is twenty-four hours in a row, and it counts when:
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
   lines on either side of one counts against the day if it differs or failed,
-  and not towards its thousand. A process whose totals stop without that last
-  line, or that has none, was ended by force, and what reached it after its
-  last is not known: the logs of requests keep only a sample. The day counts
-  with such a process only if the platform's log says what ended it and that is
-  nothing that a request compared did, and with no more than five of them.
+  and not towards its thousand. A process that started within the day is
+  counted from nothing, whatever its first line has. Of a process whose totals
+  stop without that last line, or that has none, it is not known how it ended
+  (by force, or with its last line lost, or its writer never started), nor
+  what reached it after its last: the logs of requests keep only a sample. The
+  day counts with such a process only if the platform's log says what became
+  of it and that is nothing that a request compared did, and with no more than
+  five of them.
   What differs, and what is counted apart, has a line of its own besides, with
   the row's authorization id and the sequence of a heartbeat; one counted apart
   gives its number among its process's of that word too, so that one lost is

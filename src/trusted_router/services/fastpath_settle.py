@@ -103,10 +103,12 @@ class Undecided(Exception):
         *,
         frontdoor_failed: bool = False,
         frontdoor_recorded: bool = False,
+        endpoint_mismatch: bool = False,
     ) -> None:
         super().__init__(message)
         self.frontdoor_failed = frontdoor_failed
         self.frontdoor_recorded = frontdoor_recorded
+        self.endpoint_mismatch = endpoint_mismatch
 
 
 class Unrecordable(Undecided):
@@ -526,6 +528,7 @@ def forward_terminal(
     full: bytes | None = None,
     origin: SettleOrigin | None = None,
     budget: frontdoor.CallersBudget | None = None,
+    endpoint: str | None = None,
 ) -> Decision:
     """The terminal sent to the front door and its answer read as a decision.
     A settle goes with `full` and its `origin`, or with today's short record
@@ -552,7 +555,8 @@ def forward_terminal(
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
             sent = hashlib.sha256(full).digest()
             terminal = client.settle(
-                envelope=envelope, charge=charge, full=full, money=money, origin=origin, row=row, budget=budget)
+                envelope=envelope, charge=charge, full=full, money=money, origin=origin, row=row, budget=budget,
+                endpoint=endpoint)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
@@ -650,6 +654,7 @@ def forward_terminal(
             f"{kind}: {terminal.status}",
             frontdoor_failed=terminal.status == frontdoor.FAILED,
             frontdoor_recorded=terminal.status == frontdoor.RECORDED,
+            endpoint_mismatch=terminal.status == frontdoor.ENDPOINT_MISMATCH,
         )
     recorded = _recorded_generation(generation, booked_success=booked_success, booked=booked)
     ours = terminal.digest == sent if booked_success and terminal.digest is not None else None

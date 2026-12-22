@@ -3,8 +3,8 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-21T10:39:26Z",
-  "model_count": 53,
+  "generated_at": "2026-12-21T23:03:12Z",
+  "model_count": 55,
   "models": [
     {
       "id": "google/gemini-3.6-flash",
@@ -1325,6 +1325,62 @@
         "function-calling",
         "tool-choice",
         "reasoning-effort"
+      ]
+    },
+    {
+      "display_name": "Claude Opus 5.6",
+      "title": "claude-opus-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5.6",
+      "upstream_id": "claude-opus-5-6",
+      "routable": false,
+      "routable_reason": "vertex-publisher-policy-review",
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000,
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ]
+    },
+    {
+      "display_name": "Claude Sonnet 5.6",
+      "title": "claude-sonnet-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.6",
+      "upstream_id": "claude-sonnet-5-6",
+      "routable": false,
+      "routable_reason": "vertex-publisher-policy-review",
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000,
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
       ]
     }
   ],

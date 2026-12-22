@@ -19,12 +19,18 @@ def test_gateway_5xx_alert_is_immediate_and_debounced() -> None:
     assert "httpRequest.status < 600" in policy
     assert "httpRequest.status != 501" in policy
     assert "/internal/gateway/(authorize|settle|refund)" in policy
-    # Authorize and settle 503s alone are set aside, for the authorize-503
-    # and settle-503 policies (tests/test_billing_5xx_lease_headroom.py and
-    # tests/test_billing_settle_503.py evaluate the split).
-    assert policy.count("AND NOT (") == 2
+    # Authorize and settle 503s alone are set aside on Cloud Run, backend-sent
+    # settle 503s on the edge load balancer, and backend-sent responses on the
+    # direct terminal load balancer (tests/test_billing_5xx_lease_headroom.py
+    # and tests/test_billing_settle_503.py evaluate the split).
+    assert policy.count("AND NOT (") == 4
     assert 'AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/settle([?].*)?$")' in policy
     assert 'AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")' in policy
+    assert 'resource.type = "http_load_balancer"' in policy
+    assert 'resource.labels.backend_service_name = "tr-fastpath-edge-backend"' in policy
+    assert 'AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend")' in policy
+    assert 'resource.labels.backend_service_name = "trusted-router-control-terminal-c1-backend"' in policy
+    assert 'AND NOT (jsonPayload.statusDetails = "response_sent_by_backend")' in policy
     assert "notificationRateLimit:" in policy
     assert "period: 1800s" in policy
     assert "autoClose: 1800s" in policy

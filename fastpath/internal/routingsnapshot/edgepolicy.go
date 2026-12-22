@@ -44,7 +44,8 @@ var (
 // fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
-// fastpath_settle_mark_percent, fastpath_edge_settles and
+// fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
+// fastpath_heartbeat_mark_percent, fastpath_edge_settles and
 // fastpath_edge_hosted_decide alone may be absent), a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
@@ -142,6 +143,18 @@ type EdgePolicy struct {
 	// node from before refuses the whole policy.
 	FastpathSettleMarkWorkspaces *[]string `json:"fastpath_settle_mark_workspaces,omitempty"`
 	FastpathSettleMarkPercent    *int64    `json:"fastpath_settle_mark_percent,omitempty"`
+	// FastpathHeartbeatMarkWorkspaces and FastpathHeartbeatMarkPercent are
+	// optional, each for itself: whose leased stream authorizations also carry
+	// the second mark at admission, so that their heartbeats live in the lease
+	// (docs/design/fast-admission-terminals.md, section 5.2 and section 8,
+	// step 12): the workspaces named, 1 to maxHeartbeatMarks of them, sorted
+	// and unique, and 1 to 100 percent of all workspaces, by marks.Share at
+	// step 12. Absent is none, the only form of none: an empty list and 0 are
+	// refused. Go ships first (MarksHeartbeats): the settings that publish
+	// them move only once every node reads them, as a node from before refuses
+	// the whole policy.
+	FastpathHeartbeatMarkWorkspaces *[]string `json:"fastpath_heartbeat_mark_workspaces,omitempty"`
+	FastpathHeartbeatMarkPercent    *int64    `json:"fastpath_heartbeat_mark_percent,omitempty"`
 	// FastpathEdgeSettles is optional: present while the edge works marked
 	// async-v1 settles out beside Python (docs/design/
 	// fast-admission-terminals.md, section 5.1), carrying the ticket-verifying
@@ -152,6 +165,9 @@ type EdgePolicy struct {
 
 // maxSettleMarks bounds fastpath_settle_mark_workspaces as Settings does.
 const maxSettleMarks = 32
+
+// maxHeartbeatMarks bounds fastpath_heartbeat_mark_workspaces as Settings does.
+const maxHeartbeatMarks = 32
 
 // maxEdgeSettleWorkspaces bounds fastpath_edge_settles.answer_workspaces as
 // Settings does.
@@ -214,6 +230,18 @@ func (p *EdgePolicy) MarksSettles(workspace string) bool {
 	}
 	percent := p.FastpathSettleMarkPercent
 	return percent != nil && int64(marks.Share(workspace, marks.StepSettles)) < *percent
+}
+
+// MarksHeartbeats is whether the workspace's leased stream authorizations are
+// also to carry the second mark, Python's marks_heartbeats_of
+// (src/trusted_router/services/fastpath_shares.py). False when the publisher
+// carries neither member.
+func (p *EdgePolicy) MarksHeartbeats(workspace string) bool {
+	if named := p.FastpathHeartbeatMarkWorkspaces; named != nil && slices.Contains(*named, workspace) {
+		return true
+	}
+	percent := p.FastpathHeartbeatMarkPercent
+	return percent != nil && int64(marks.Share(workspace, marks.StepHeartbeats)) < *percent
 }
 
 // SettleRules is what the edge reads an async-v1 settle by, and false when the policy has none.
@@ -708,6 +736,9 @@ func (p *EdgePolicy) validate() error {
 	if err := p.validateSettleMarks(); err != nil {
 		return err
 	}
+	if err := p.validateHeartbeatMarks(); err != nil {
+		return err
+	}
 	if s := p.FastpathEdgeSettles; s != nil {
 		if p.AsyncSettle == nil || !p.AsyncSettle.AdmissionEnabled {
 			return errors.New("fastpath_edge_settles requires async_settle.admission_enabled")
@@ -785,6 +816,31 @@ func (p *EdgePolicy) validateSettleMarks() error {
 	for _, value := range *named {
 		if !workspaceID.MatchString(value) {
 			return fmt.Errorf("fastpath_settle_mark_workspaces: %q", value)
+		}
+	}
+	return nil
+}
+
+// validateHeartbeatMarks holds each of the two members to one encoding of what
+// it says, as parse_edge_policy does. A workspace that is named can be one of
+// the percent too.
+func (p *EdgePolicy) validateHeartbeatMarks() error {
+	if percent := p.FastpathHeartbeatMarkPercent; percent != nil && (*percent < 1 || *percent > 100) {
+		return errors.New("fastpath_heartbeat_mark_percent is 1 to 100, and absent for none")
+	}
+	named := p.FastpathHeartbeatMarkWorkspaces
+	if named == nil {
+		return nil
+	}
+	if len(*named) < 1 || len(*named) > maxHeartbeatMarks {
+		return fmt.Errorf("fastpath_heartbeat_mark_workspaces names 1 to %d workspaces, and is absent for none", maxHeartbeatMarks)
+	}
+	if !sortedUnique(*named) {
+		return errors.New("fastpath_heartbeat_mark_workspaces must be sorted and unique")
+	}
+	for _, value := range *named {
+		if !workspaceID.MatchString(value) {
+			return fmt.Errorf("fastpath_heartbeat_mark_workspaces: %q", value)
 		}
 	}
 	return nil

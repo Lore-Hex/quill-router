@@ -383,6 +383,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
             scope.setattr(module, "_is_web_search_restricted_model", reference_search_model)
             scope.setattr(module, "_is_web_search_restricted_provider", reference_search_provider)
             old_chat = module.chat_route_endpoint_candidates
+            credential_only: set[tuple[str, str]] = set()
 
             def reference_chat(*args: Any, **kwargs: Any) -> Any:
                 try:
@@ -401,16 +402,30 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                 admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
                 # The frozen provider-only region predicate cannot distinguish
                 # a customer's key from a managed one. Check the raw origin here.
-                return RoutingCandidates([
+                regional = [
                     (m, e) for m, e in admitted
                     if (e.provider, e.usage_type) not in CREDENTIAL_REGIONS
                     or body.region in CREDENTIAL_REGIONS[e.provider, e.usage_type]
-                ], admitted.effective_preferences)
+                ]
+                if admitted and not regional:
+                    # Every host left is a managed credential this origin
+                    # lacks (W&B's GCP-only key is Granite 4.2 8B's only host
+                    # once DeepInfra's retires). The frozen route would call
+                    # that "unsupported" here, before its tier and region
+                    # checks; today's gateway reaches those checks first and
+                    # drops these hosts at the region check. No BYOK entry
+                    # survives to be dropped with them: BYOK is never in
+                    # CREDENTIAL_REGIONS, so it would have kept `regional`.
+                    credential_only.update((e.provider, e.model_id) for _, e in admitted)
+                    return admitted
+                return RoutingCandidates(regional, admitted.effective_preferences)
 
             scope.setattr(module, "chat_route_endpoint_candidates", reference_chat)
             old_available = module.provider_model_available_from_gateway_region
 
             def reference_available(provider: str, model: str, region: str) -> bool:
+                if (provider, model) in credential_only:
+                    return False
                 if provider == "maple":
                     if model in {
                         "amazon/ergo", "benthecarman/inkling-2-small-uncensored",

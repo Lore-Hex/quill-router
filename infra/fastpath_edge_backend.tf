@@ -18,9 +18,12 @@
 # local.fastpath_edge_port is infra/fastpath.tf's; the nodes' unit reads it too.
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
-  # Each node of infra/fastpath.tf has a group here and is a backend; none
-  # is retiring (15 and 16 left once 17 and 18 served and reported HEALTHY,
-  # one apply before their removal).
+  # Each node of infra/fastpath.tf has a group here and is a backend, but a
+  # retiring one's group is not a backend. 17 and 18 retire: 19 and 20 serve
+  # in their place, and the hand-over ("A flag the unit passes" in
+  # docs/runbooks/fastpath-deploy.md) drained and switched them off. Their
+  # groups left the backend one apply before their removals, and each
+  # removal takes its machine's name out of this list.
   fastpath_edge_retiring = []
   # The share, in percent, of the enclave's authorize calls the control load
   # balancer sends through the edge (infra/control_lb_url_map.tf). 1 once
