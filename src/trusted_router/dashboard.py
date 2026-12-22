@@ -5633,7 +5633,11 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
 
 
 def public_ultrafast_html(settings: Settings) -> str:
-    from trusted_router.synthetic.long_output import published_results
+    from trusted_router.synthetic.long_output import (
+        MIN_STREAM_MS,
+        MIN_STREAM_TOKENS,
+        published_results,
+    )
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
@@ -5641,16 +5645,19 @@ def public_ultrafast_html(settings: Settings) -> str:
     samples = [sample for row in rows for sample in row["samples"]]
     days = sorted({sample["started"][:10] for sample in samples})
     description = (
-        f"Compare {len(rows)} model and provider pairs across {len(samples)} streaming requests. "
-        "Each request targeted 10,000 output tokens with a 15,000-token limit."
+        f"Compare sustained text speed for {len(rows)} model and provider pairs across "
+        f"{len(samples)} streaming requests targeting 10,000 output tokens each."
     )
     return _env().get_template("public/ultrafast.html").render(
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
         page_kind="ultrafast-leaderboard", rows=rows, days=days,
+        min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
+        streams=sum(row["stream_count"] for row in rows),
+        ranked=sum(row["stream_median"] is not None for row in rows),
         finished=sum(row["count"] for row in rows),
-        ranked=sum(row["median"] is not None for row in rows),
+        no_text=sum(s["outcome"] == "no_text" for s in samples),
         limited=sum(s["outcome"] in {"capped", "no_text"} for s in samples),
         short=sum(s["outcome"] == "short" for s in samples),
         timed_out=sum(s["outcome"] == "timeout" for s in samples),
