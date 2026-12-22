@@ -346,9 +346,10 @@ type heartbeats struct {
 	diffQueued  int
 	lineWriting bool
 	finalQueued bool
-	// finalCtx is the shutdown's context, set when the last=1 pair is queued:
-	// once it has ended, the writer starts no further difference line.
-	finalCtx context.Context
+	// shutdownCtx is the shutdown's context, set as WaitHeartbeats begins,
+	// before it waits for anything: once it has ended, the writer starts no
+	// further difference line.
+	shutdownCtx context.Context
 }
 
 type heartbeatLineKind uint8
@@ -467,7 +468,7 @@ func (h *heartbeats) writeLines(done chan struct{}) {
 		// The writer itself reads the shutdown's context before it takes each
 		// difference line, so none is started once it has ended.
 		for len(h.lineQueue) > 0 && h.lineQueue[0].kind == heartbeatLineDiff &&
-			h.finalCtx != nil && h.finalCtx.Err() != nil {
+			h.shutdownCtx != nil && h.shutdownCtx.Err() != nil {
 			h.lineQueue[0] = heartbeatLine{}
 			h.lineQueue = h.lineQueue[1:]
 			h.diffQueued--
@@ -598,6 +599,11 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		h.lineMu.Lock()
+		if h.shutdownCtx == nil {
+			h.shutdownCtx = ctx
+		}
+		h.lineMu.Unlock()
 		h.inflight.Wait()
 		h.readWG.Wait()
 		if done := h.enqueueFinal(ctx); done != nil {
@@ -625,8 +631,9 @@ func (h *heartbeats) snapshot(ended int) (periodLine, totalLine string) {
 
 // enqueueFinal queues the final period and last=1 totals lines once, behind
 // every line already queued, and returns the channel that closes once the
-// writer has written them. No line is queued after them. Once ctx has ended,
-// the writer skips the difference lines still queued.
+// writer has written them. No line is queued after them. Once the shutdown's
+// context (WaitHeartbeats's, or else ctx) has ended, the writer skips the
+// difference lines still queued.
 func (h *heartbeats) enqueueFinal(ctx context.Context) <-chan struct{} {
 	h.flushMu.Lock()
 	defer h.flushMu.Unlock()
@@ -641,7 +648,9 @@ func (h *heartbeats) enqueueFinal(ctx context.Context) <-chan struct{} {
 	h.lineMu.Lock()
 	defer h.lineMu.Unlock()
 	h.finalQueued = true
-	h.finalCtx = ctx
+	if h.shutdownCtx == nil {
+		h.shutdownCtx = ctx
+	}
 	h.lineQueue = append(h.lineQueue,
 		heartbeatLine{kind: heartbeatLineFinal, text: periodLine},
 		heartbeatLine{kind: heartbeatLineFinal, text: totalLine},

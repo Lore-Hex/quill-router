@@ -4306,6 +4306,76 @@ func TestHeartbeatShutdownOrderAndCtxSkip(t *testing.T) {
 		})
 	})
 
+	t.Run("ctx_ended_while_a_row_read_unwinds_skips_the_queued_diff", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var mu sync.Mutex
+			var lines []string
+			first := true
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) {
+					mu.Lock()
+					isFirst := first
+					first = false
+					lines = append(lines, "<3>"+line)
+					mu.Unlock()
+					if isFirst {
+						close(entered)
+						<-release
+					}
+				},
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				mu.Lock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			}
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(diffBody))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 1: got %+v", ev)
+			}
+			<-entered
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 2: got %+v", ev)
+			}
+			h.waitInflight()
+
+			// A row read is still unwinding when the shutdown begins with a
+			// context that has already ended.
+			h.edge.heartbeats.readWG.Add(1)
+			endedCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				h.edge.WaitHeartbeats(endedCtx)
+			}()
+			synctest.Wait()
+			// Difference 1 returns before the read has unwound and before the
+			// last=1 pair is queued: difference 2 must not be started.
+			close(release)
+			synctest.Wait()
+			h.edge.heartbeats.readWG.Done()
+			<-waitDone
+
+			mu.Lock()
+			got := append([]string(nil), lines...)
+			mu.Unlock()
+			if len(got) != 3 || !strings.HasPrefix(got[0], hbDiffPref) ||
+				!strings.HasPrefix(got[1], "fastpath edge heartbeats: arrived=2 ") ||
+				!strings.HasPrefix(got[2], heartbeatsTotalPrefix) || !strings.Contains(got[2], " last=1 ") ||
+				!strings.Contains(got[2], `totals={"arrived":2,"differs":2}`) {
+				t.Fatalf("lines = %v, want difference 1, the final period line and last=1 totals", got)
+			}
+		})
+	})
+
 	t.Run("minute_lines_do_not_queue_behind_a_paused_sink", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			sink := newSteppedHeartbeatSink()
