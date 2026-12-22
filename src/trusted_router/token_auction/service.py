@@ -23,6 +23,12 @@ the guarantee ends.
    for example) is the driver's text and is not sanitized. It can contain
    the driver's and the server's error text for an established connection. It
    does not contain a password, a token or a connection string.
+5. The budget-alert check run after a hold booked to a key
+   (``_budget_alerts``) is the control plane's own, the one an ordinary
+   request's settle runs (``services.budget_alerts``). What it logs about its
+   own failures (a mail that could not be sent, a follow-up it could not
+   write) it logs as it does there, traceback included. Only a failure that
+   escapes it is logged by the ledger, with its type name and a code location.
 """
 
 from __future__ import annotations

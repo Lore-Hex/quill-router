@@ -356,24 +356,26 @@ def settle_shards(
 
 
 def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
-    """Move the key's lifetime room between its shards after a refund, when
-    one shard is over its share while another has room; returns the shards
-    whose share changed.
+    """Split the key's lifetime limit over its shards again after a refund,
+    when one shard is over its share while another has room; returns the
+    shards whose share changed.
 
     A refund cannot take back an excess that is BYOK usage or an open
     request's hold, so after a limit cut it can leave a shard with room the
-    key as a whole does not have. Room only moves: a shard gives at most the
-    room it has, so no share falls below what its shard consumes, and the
-    shares still sum to the limit. A shard that gave room keeps none it did
-    not have, so later reservations and refunds can open no more room than
-    they would have without the move. When the key has room, it is split
-    evenly over what each shard consumes (``partition_key_limit``, as a
-    limit edit does). When the key is over its limit, the shards with room
-    give all of it to the shards over their share, most over first, and every
-    shard ends at or below its share; the excess stays on the shards that
-    hold it, so a request on them that later refunds opens room only up to
-    what the key has. Only a key whose every row already has a share: a
-    strict key never gains a first limit here.
+    key as a whole does not have. When the key has room, every share is
+    what its shard consumes plus an even part of that room
+    (``partition_key_limit``, as a limit edit does). When it has not, every
+    share is what its shard has spent for good (usage, and BYOK usage when
+    it counts); the room left beyond that goes to the shards whose open
+    requests hold the most, never more than they hold, or, when there is
+    none, the excess comes off the shards that spent the most. No shard is
+    left with room, and once every open request has ended without being
+    charged the shards have exactly the room the key has. Each share is
+    within what the shards' requests can still end as, which a split made
+    once cannot be for every way they may end (some charged, some not):
+    that approximation is the one every key spread over shards has after a
+    limit cut. Only a key whose every row already has a share: a strict key
+    never gains a first limit here.
     """
     if key is None or key.limit_microdollars is None or len(rows) < 2:
         return set()
@@ -394,22 +396,32 @@ def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
     ):
         logger.error("pool_budget.repartition_skipped key_hash=%s", key.hash)
         return set()
-    room = [int(r) for r in rooms if r is not None]
-    if sum(room) >= 0:
+    limit = key.limit_microdollars
+    shares: list[int | None]
+    if sum(row.consumed() for row in rows) <= limit:
         shares = list(partition_key_limit(
-            key.limit_microdollars,
+            limit,
             usage_parts=[row.usage for row in rows],
             byok_usage_parts=[row.byok for row in rows],
             reserved_parts=[row.reserved for row in rows],
             include_byok=include.pop(),
         ))
     else:
-        shares = [row.cap - max(r, 0) for row, r in zip(rows, room, strict=True)]  # type: ignore[operator]
-        spare = sum(r for r in room if r > 0)
-        for i in sorted((i for i, r in enumerate(room) if r < 0), key=lambda i: room[i]):
-            given = min(spare, -room[i])
-            shares[i] += given  # type: ignore[operator]
-            spare -= given
+        spent = [row.consumed() - row.reserved for row in rows]
+        fixed = list(spent)
+        left = limit - sum(spent)
+        if left >= 0:
+            # Less than the open requests hold: to those holding the most.
+            for i in sorted(range(len(rows)), key=lambda i: (-rows[i].reserved, rows[i].shard)):
+                given = min(left, rows[i].reserved)
+                fixed[i] += given
+                left -= given
+        else:
+            for i in sorted(range(len(rows)), key=lambda i: (-spent[i], rows[i].shard)):
+                cut = min(-left, spent[i])
+                fixed[i] -= cut
+                left += cut
+        shares = list(fixed)
     changed = set()
     for row, share in zip(rows, shares, strict=True):
         if share != row.cap:
@@ -481,6 +493,13 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
         for shard, held, starts in sorted(parts):
             portion = min(want, held)
             want -= portion
+            own = by_shard.get(shard)
+            own_start = None if own is None else own.windows[name][0]
+            if own_start is not None and starts[name] is not None and own_start > starts[name]:
+                # The period ended on this shard and its usage went with it:
+                # what other rows still count for that period is not this
+                # order's, so nothing comes back.
+                continue
             take(others([shard]), portion, name, starts[name])  # a passed period keeps it
     over = sorted(
         (row for row in rows if row.cap is not None and row.cap < row.consumed()),
@@ -520,6 +539,11 @@ def room_refusal(
         return None
     reserved = int(usage.get("reserved") or 0)
     windows = enforced_window_limits(key)
+    starts = usage.get("window_starts")
+    if windows and isinstance(starts, dict):
+        floors = window_floors(now)
+        if any(starts.get(w) != floors[w] for w in windows):
+            return None  # read in another period than ``now``: no explanation
     if windows:
         outstanding = reserved if key.budget_strict else 0
         used = {w: int(usage["windows"].get(w) or 0) + outstanding for w in windows}

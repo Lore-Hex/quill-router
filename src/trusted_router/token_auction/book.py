@@ -189,7 +189,7 @@ SELECT EXISTS (
     SELECT 1 FROM pg_trigger
     WHERE tgrelid = to_regclass('auction_ledger_outbox')
       AND tgname = 'auction_ledger_outbox_release_names_its_hold'
-      AND tgenabled <> 'D'
+      AND tgenabled IN ('O', 'A')
 )
 """
 _INSTANT_COLUMN_SQL = """
@@ -1587,7 +1587,6 @@ class AuctionBook:
         self._offerable_now = offerable_now
         self._key_budgets = key_budgets
         self._instant_column_seen = False
-        self._release_guard_seen = False
 
     def _matchable(self, live_offers: dict[str, Offer]) -> dict[str, Offer]:
         """The live offers that may sell today (see ``offerable_now``)."""
@@ -1628,29 +1627,27 @@ class AuctionBook:
         key holds from releasing such an order (``_has_release_guard``)."""
         if not self._key_budgets:
             return False
-        if self._release_guard_seen:
-            return True
         with self._pool.connection() as conn:
             return self._has_release_guard(conn)
 
     def _has_release_guard(self, conn: psycopg.Connection[Any]) -> bool:
         """Whether the outbox has its ``auction_ledger_outbox_release_names_its_hold``
-        trigger, enabled.
+        trigger, firing for ordinary sessions (enabled, or enabled always; not
+        disabled, nor kept for replication sessions only).
 
         The schema job installs it; releases do not run that job. Without it
         an older book could write a plain release for a keyed order, which an
-        older worker would apply without closing the key side, so until it is
-        seen the book holds every order against the workspace only (and the
-        control plane refuses keys with limits, as with the setting off).
-        Asks the catalog on each call until it is seen, then never again."""
-        if self._release_guard_seen:
-            return True
+        older worker would apply without closing the key side, so without it
+        the book holds every order against the workspace only (and the control
+        plane refuses keys with limits, as with the setting off). Asked on
+        every keyed order, in its transaction: a trigger disabled later stops
+        new key holds at once. It must stay enabled while keyed orders are
+        open, since it guards their releases."""
         row = conn.execute(_RELEASE_GUARD_SQL).fetchone()
         if row is not None and bool(row[0]):
-            self._release_guard_seen = True
-        else:
-            logger.error("auction_book.key_holds_waiting_for_schema")
-        return self._release_guard_seen
+            return True
+        logger.error("auction_book.key_holds_waiting_for_schema")
+        return False
 
     # 1. Schema and grades ----------------------------------------------------
 

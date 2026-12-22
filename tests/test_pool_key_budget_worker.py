@@ -253,6 +253,24 @@ def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.Log
     assert [r.idempotency_key for r in book.list_order_outbox("ord-guarded")] == [
         key_hold_idempotency_key("ord-guarded")
     ]
+    # A trigger kept for replication sessions only, or disabled after it was
+    # seen, guards nothing the book writes: new orders go back to plain holds.
+    for mode in ("ENABLE REPLICA", "DISABLE"):
+        with env.pool.connection() as conn:
+            conn.execute(
+                f"ALTER TABLE auction_ledger_outbox {mode} TRIGGER "
+                "auction_ledger_outbox_release_names_its_hold"
+            )
+        assert book.key_holds_ready() is False
+        order_id = f"ord-{mode.split()[-1].lower()}"
+        _place(book, order_id, ws, key, 10_000)
+        assert [r.idempotency_key for r in book.list_order_outbox(order_id)] == [f"hold:{order_id}"]
+    with env.pool.connection() as conn:
+        conn.execute(
+            "ALTER TABLE auction_ledger_outbox ENABLE ALWAYS TRIGGER "
+            "auction_ledger_outbox_release_names_its_hold"
+        )
+    assert book.key_holds_ready() is True
 
 
 def test_a_book_predating_key_holds_cannot_release_a_keyed_order(

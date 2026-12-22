@@ -71,10 +71,10 @@ def _settle(store, reservation: dict[str, Any], actual: int) -> None:  # type: i
     assert settled["outcome"] == "settled"
 
 
-def _open_room(rows: dict[Any, dict[str, Any]], key_hash: str) -> int:
+def _open_room(rows: dict[Any, dict[str, Any]], key_hash: str, shards: int = 2) -> int:
     return sum(
         max(0, row["limit_micro"] - row["usage"] - row["byok_usage"] - row["reserved"])
-        for row in (rows[(key_hash, s)] for s in (0, 1))
+        for row in (rows[(key_hash, s)] for s in range(shards))
     )
 
 
@@ -119,6 +119,45 @@ def test_an_open_request_refunded_after_a_cut_opens_only_the_keys_room(middle: s
     assert _open_room(rows, key.hash) == 150
     for shard in (0, 1):
         assert _reserve(store, key, 151, f"after-{shard}", shard)["outcome"] == (
+            AuthorizeOutcome.KEY_LIMIT_EXCEEDED
+        )
+
+
+@pytest.mark.parametrize("pool_order", [True, False])
+def test_room_given_after_a_cut_goes_to_the_open_request_not_to_spent_usage(pool_order: bool) -> None:
+    """Three shards, a limit cut below what is spent and held: BYOK usage on
+    one, an open request on another, a Pool order on the third. Once the
+    order and the request have ended unfilled, the key has just the room its
+    limit leaves beyond the BYOK usage, as it has with no Pool order at all."""
+    store, database, key = _ready(3)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_500})
+    rows = database.typed[KEY_LIMIT_TABLE]
+    rows[(key.hash, 1)]["byok_usage"] = 500
+    request = _reserve(store, key, 500, "request", 0)
+    assert request["outcome"] == AuthorizeOutcome.ACCEPTED
+    event = hold_event_id(BOOK, "ord-three")
+    ledger = StoreAuctionLedger(store)
+    if pool_order:
+        assert ledger.hold(
+            workspace_id=key.workspace_id, amount_microdollars=300, event_id=event,
+            pool_key_hash=key.hash,
+        ) is HoldOutcome.ACCEPTED
+        assert rows[(key.hash, 2)]["usage"] == 300
+
+    store.api_keys.update(key.hash, {"limit_microdollars": 600})
+    if pool_order:
+        ledger.settle_key(
+            workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+            hold_microdollars=300, actual_microdollars=0,
+        )
+        assert _open_room(rows, key.hash, 3) == 0  # 1,000 consumed against 600
+    _settle(store, request, 0)
+
+    # 500 of BYOK usage against 600: 100 is all the key may still spend.
+    assert sum(rows[(key.hash, s)]["limit_micro"] for s in range(3)) == 600
+    assert _open_room(rows, key.hash, 3) == 100
+    for shard in range(3):
+        assert _reserve(store, key, 101, f"after-{shard}", shard)["outcome"] == (
             AuthorizeOutcome.KEY_LIMIT_EXCEEDED
         )
 

@@ -231,6 +231,23 @@ def test_settle_never_moves_a_window_start_back() -> None:
     assert rows[0].windows["weekly"] == (WEEK, 100)
 
 
+def test_a_period_that_ended_on_the_orders_shard_takes_nothing_from_another() -> None:
+    """A faster clock rolled the order's shard into the next day, which
+    dropped the order's usage for its day with it. Another shard still in
+    that day counts only other requests' usage, which the refund leaves."""
+    key = _key(limit_daily_microdollars=1_000, usage_shard_count=2)
+    rows = [_row(0, None), _row(1, None)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 500, NOW)
+    assert budget is not None and pool_budget.part_shards(budget) == [0]
+    later = DAY + dt.timedelta(days=1)
+    rows[0].windows["daily"] = (later, 100)  # the next day's, booked by another order
+    rows[1].windows["daily"] = (DAY, 500)  # this day's, another request's
+    pool_budget.settle(rows, budget, 500, 0)
+    assert [r.windows["daily"] for r in rows] == [(later, 100), (DAY, 500)]
+    # The week has not ended on the order's shard: its part comes back there.
+    assert rows[0].windows["weekly"] == (WEEK, 0)
+
+
 def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCaptureFixture) -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=2)
     rows = [_row(0, 100), _row(1, 900)]

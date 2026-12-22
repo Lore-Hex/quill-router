@@ -486,8 +486,7 @@ def pool_key_share_statement(
     Pool refund (``pool_budget.repartition``).
 
     The rows were locked and read in the same transaction, and the new
-    shares, which sum to the key's limit, come from ``partition_key_limit``
-    over what they read. Only a row that already has a share is changed, so
+    shares, which sum to the key's limit, are computed from what they read. Only a row that already has a share is changed, so
     no key (a strict key above all) gains a first limit here; a row whose
     share was cleared matches nothing and the caller fails the transaction.
     """

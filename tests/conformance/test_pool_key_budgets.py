@@ -389,3 +389,44 @@ def test_a_refusal_that_loses_to_an_acceptance_answers_accepted(
     assert _hold(store, workspace_id, key, 400, event) is HoldOutcome.ACCEPTED
     assert _counters(store, workspace_id, key)["usage"] == 400
     assert _available(store, workspace_id) == 10_000 - 800 - 400
+
+
+def _damage_marker(store: Store, event_id: str, body: Any) -> None:
+    """Overwrite the hold's stored marker with ``body``, as each backend stores it."""
+    import json
+
+    from trusted_router.storage import InMemoryStore
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_postgres import PostgresStore
+
+    if isinstance(store, InMemoryStore):
+        store._pool_holds[event_id] = body
+    elif isinstance(store, SpannerStore):
+        store._write_entity("stripe_event", event_id, body)
+    else:
+        assert isinstance(store, PostgresStore)
+        with store._pool.connection() as conn:
+            assert conn.execute(
+                "UPDATE tr_entities SET body = %s::jsonb WHERE kind = %s AND id = %s",
+                (json.dumps(body), "stripe_event", event_id),
+            ).rowcount == 1
+
+
+@pytest.mark.parametrize("body", [7, True, [["workspace_id", "x"], ["pool_budget", "x"]]])
+def test_a_damaged_marker_is_named_never_coerced(
+    store: Store, workspace_id: str, unique: str, body: Any,
+) -> None:
+    """A stored marker that is not an object (a number, or a list a dict()
+    could make into one) fails the close as a mismatch, and leaves the key
+    as it was."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=1_000)
+    event = hold_event_id(unique, "ord-damaged")
+    assert _hold(store, workspace_id, key, 400, event) is HoldOutcome.ACCEPTED
+    _damage_marker(store, event, body)
+    with pytest.raises(LedgerError) as failed:
+        _settle(store, workspace_id, key, event, 400, 0)
+    # The worker logs the hold's event id with this reason (key_settle_mismatch).
+    assert failed.value.reason == "pool_key_hold_mismatch"
+    assert _counters(store, workspace_id, key)["usage"] == 400
+
