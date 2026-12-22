@@ -3384,7 +3384,14 @@ unchanged until close-off finishes).
    Take the logs from ten minutes before S to ten minutes after E, and run the
    reader only if each read exited 0 and returned fewer lines than its limit
    (if a read hits its limit, raise `--limit` and the number in `test` and read
-   again):
+   again). Always read logs up to `E + 10m` for the specific window being closed
+   off rather than reusing a longer full-day export, because
+   `comparison_day.py` takes each process's first complete post-end line and a
+   process starting after `E` in a longer export can fail the earlier size.
+
+   For the 24-hour gate day example (`2026-12-28T10:30:00Z` to
+   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:40:00Z` and served
+   timestamps over `[S, E)`:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
@@ -3411,6 +3418,31 @@ unchanged until close-off finishes).
      && test "$(wc -l < hb_served.txt)" -lt 200000
    ```
 
+   For the six-hour size example ending at `2026-12-28T16:30:00Z`, cut off the
+   logs at `2026-12-28T16:40:00Z` and the served timestamps at
+   `2026-12-28T16:30:00Z` into their own size files:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
+     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
+     && test "$(wc -l < hb_rules_size.txt)" -lt 200000
+   ```
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND httpRequest.requestMethod="POST"
+     AND httpRequest.requestUrl:"/internal/gateway/heartbeat"
+     AND timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-28T16:30:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp)' > hb_served_size.txt \
+     && test "$(wc -l < hb_served_size.txt)" -lt 200000
+   ```
+
 2. **Check completeness, zero errors, and traffic counts.**
    For a gate day (24 hours from `--start`), pass repeatable `--earlier N` (up
    to seven prior gate days once the comparison has run a day) and
@@ -3435,12 +3467,13 @@ unchanged until close-off finishes).
    numbered without gaps, and at least 1,000 heartbeats (and half the mean of
    up to seven earlier days) were compared.
 
-   For a size from S to E, run the same reader with `--size --end`:
+   For a size from S to E, run the same reader with `--size --end` on the
+   size-specific log (`16:40` cutoff) and served (`16:30` cutoff) exports:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of heartbeat --size \
      --start 2026-12-28T10:30:00Z --end 2026-12-28T16:30:00Z \
-     --served hb_served.txt --apart apart.txt hb_rules.txt > hb-comparison.json
+     --served hb_served_size.txt --apart apart.txt hb_rules_size.txt > hb-comparison.json
    ```
 
    It enforces every completeness, vocabulary, held-back increment, clock-skew,
@@ -3476,17 +3509,17 @@ unchanged until close-off finishes).
    `tr_lease`, `tr_lease_winners`, and any reap rows in `tr_lease_drain` in one
    strong read by primary key (up to 50 leases per file, low priority).
    Returning the lease's own `state`, `close_kind`, `expiry`, `closed_at`,
-   `lease_commit_version`, `pack_count`, raw `p.pack` bytes, and all
-   `kind = 'reap'` drain rows in one read binds pack enumeration to the lease's
-   closure and commit version, preserves pack version and winner work for
-   strict decoding as Go `decodePackStrict` does, and supplies the drain
-   evidence to cross-check every auditor reap (both snapshot reaps and zero
-   reaps):
+   `lease_commit_version`, `holds_listed_seq`, `pack_count`, raw `p.pack` bytes,
+   and all `kind = 'reap'` drain rows in one read binds pack enumeration to the
+   lease's closure, listing state, and commit version, preserves pack version
+   and winner work for strict decoding as Go `decodePackStrict` does, and
+   supplies the drain evidence to cross-check every auditor reap (both snapshot
+   reaps and zero reaps):
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
-     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap'" \
+     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version, holds_listed_seq FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, l.holds_listed_seq, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap'" \
      > apart-winners-1.json
    ```
 
@@ -3527,11 +3560,11 @@ unchanged until close-off finishes).
      `charge = 0` confirmed by its `tr_lease_drain` row with
      `snapshot_owner_seq = 0`) with `work_done_at` non-null and no later than
      its envelope's full `end_of_life` plus 15 minutes, or
-   - no winner and a lease observed closed by the auditor (`state = 'closed'`,
-     `close_kind = 'auditor'`) in the winners export itself with `closed_at` no
-     earlier than `expiry` plus 2 hours 21 minutes (`MaxLife` 2 h 20 m plus
-     `Grace` 1 m) and no later than `expiry` plus 2 hours 31 minutes (+
-     `DrainOverdue` 10 m).
+   - no winner and an unlisted lease (`holds_listed_seq IS NULL`) observed
+     closed by the auditor (`state = 'closed'`, `close_kind = 'auditor'`) in
+     the winners export itself with `closed_at` no earlier than `expiry` plus
+     2 hours 21 minutes (`MaxLife` 2 h 20 m plus `Grace` 1 m) and no later than
+     `expiry` plus 2 hours 31 minutes (+ `DrainOverdue` 10 m).
 
    Exit 1 means one or more streams failed the gate; exit 2 means an input file
    was truncated, incomplete, malformed, stale, mismatched to the window or

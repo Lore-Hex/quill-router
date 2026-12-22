@@ -139,6 +139,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z",
         "--end 2026-12-29T10:30:00Z --comparison hb-comparison.json",
         "lease_commit_version",
+        "holds_listed_seq",
+        "holds_listed_seq IS NULL",
         "payload_lease_mark",
         "idempotency_key",
         "pack_count",
@@ -173,6 +175,9 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     assert "WHERE a.authorization_id IN (" in spanner_blocks[0]
     assert "WITH leases AS (" in spanner_blocks[1]
     assert "FROM tr_lease WHERE (workspace_id = " in spanner_blocks[1]
+    assert "holds_listed_seq" in spanner_blocks[1]
+    assert "l.holds_listed_seq" in spanner_blocks[1]
+    assert "CAST(NULL AS INT64) AS holds_listed_seq" in spanner_blocks[1]
     assert "LEFT JOIN tr_lease_winners p" in spanner_blocks[1]
     assert "JOIN tr_lease_drain d" in spanner_blocks[1]
     assert "WHERE d.kind = 'reap'" in spanner_blocks[1]
@@ -214,6 +219,41 @@ def test_marking_heartbeats_close_off_examples_match_comparison_windows() -> Non
         ("2026-12-28T10:30:00Z", "2026-12-28T16:30:00Z"),
     ]
     assert apart_windows == comp_windows
+
+
+def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutoffs() -> None:
+    """The six-hour size example ending at 16:30 exports its own logs through
+    16:40 and served timestamps before 16:30 instead of reusing the full-day
+    export, because comparison_day.py takes each process's first complete
+    post-end line."""
+    import shlex
+
+    section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Marking heartbeats")
+    gate = _subsection(section, "Closing off a heartbeat gate day, or a size")
+    blocks = _bash_blocks(gate)
+
+    size_rules_blocks = [
+        b for b in blocks
+        if "gcloud logging read" in b and "hb_rules_size.txt" in b
+    ]
+    size_served_blocks = [
+        b for b in blocks
+        if "gcloud logging read" in b and "hb_served_size.txt" in b
+    ]
+    assert len(size_rules_blocks) == 1, size_rules_blocks
+    assert len(size_served_blocks) == 1, size_served_blocks
+    assert 'timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' in size_rules_blocks[0]
+    assert 'timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-28T16:30:00Z"' in size_served_blocks[0]
+
+    size_comp_blocks = [
+        b for b in blocks
+        if "scripts/fastpath/comparison_day.py" in b and "--size" in b
+    ]
+    assert len(size_comp_blocks) == 1, size_comp_blocks
+    tokens = shlex.split(size_comp_blocks[0].replace("\\\n", " "))
+    assert tokens[tokens.index("--served") + 1] == "hb_served_size.txt"
+    assert "hb_rules_size.txt" in tokens
+    assert "hb_rules.txt" not in tokens and "hb_served.txt" not in tokens
 
 
 def test_marking_heartbeats_documents_mid_minute_size_windows_denominator_and_delayed_work() -> None:

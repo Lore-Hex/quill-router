@@ -204,11 +204,15 @@ _CANONICAL_INT64 = re.compile(r"0|[1-9][0-9]{0,18}")
 # winner within hold end_of_life + 15 minutes; winnerless auditor release
 # between expiry + MaxLife (2h20m) + Grace (1m) = 2h21m and
 # expiry + MaxLife + Grace + DrainOverdue (10m) = 2h31m
-# (fastpath/internal/service/service.go, store/close.go:49-54,
-# auditor/runtime.go:844-859).
+# (fastpath/internal/service/service.go:207-208,528-532, store/lease.go:393-394,
+# store/close.go:49-54, auditor/runtime.go:844-859).
 APART_WINNER_ALLOWANCE_SECONDS = 900
 APART_MAX_LIFE_SECONDS = 2 * 3600 + 20 * 60
-APART_CLOSED_MIN_SECONDS = APART_MAX_LIFE_SECONDS + 60
+APART_GRACE_SECONDS = 60
+APART_SKEW_SECONDS = 2
+APART_PUBLISH_DEADLINE_SECONDS = 5
+APART_FENCE_SECONDS = APART_SKEW_SECONDS + APART_PUBLISH_DEADLINE_SECONDS
+APART_CLOSED_MIN_SECONDS = APART_MAX_LIFE_SECONDS + APART_GRACE_SECONDS
 APART_CLOSED_ALLOWANCE_SECONDS = APART_CLOSED_MIN_SECONDS + 10 * 60
 APART_WINNER_KINDS = frozenset({"settle", "refund", "reap", "release"})
 APART_DRAIN_WINNER_KINDS = frozenset({"settle", "refund", "reap"})
@@ -244,6 +248,7 @@ APART_WINNER_COLUMNS = (
     ("expiry", "TIMESTAMP"),
     ("closed_at", "TIMESTAMP"),
     ("lease_commit_version", "INT64"),
+    ("holds_listed_seq", "INT64"),
     ("pack_count", "INT64"),
     ("commit_version", "INT64"),
     ("winner_count", "INT64"),
@@ -262,6 +267,8 @@ APART_WINNER_COLUMNS = (
 _ENVELOPE_REQUIRED = frozenset({"a", "w", "l", "o", "e", "s", "eol"})
 _ENVELOPE_ALLOWED = _ENVELOPE_REQUIRED | {"r"}
 _ADMISSION_HEX = re.compile(r"[0-9a-f]{64}")
+_DRAIN_SETTLE_ID = re.compile(r"settle-[0-9a-f]{32}")
+_DRAIN_REFUND_ID = re.compile(r"refund-[0-9a-f]{32}")
 _PACK_KEYS = ("v", "winners")
 _WINNER_KEYS = ("a", "kind", "charge", "from_drain", "record_id", "work")
 _WORK_KEYS = (
@@ -1329,6 +1336,30 @@ def _decode_pack_strict(body: bytes, winner_count: int) -> list[dict[str, Any]] 
     return winners
 
 
+def _valid_completed_winner_work(winner: Mapping[str, Any]) -> bool:
+    """Validate a completed pack winner's pending work against
+    fastpath/internal/auditor/pending.go:530-566,585-591 before MarkPackDone."""
+    work_raw = winner.get("work")
+    if not isinstance(work_raw, bytes) or not work_raw:
+        return False
+    f = _scan_strict_object(work_raw, known=_WORK_KEYS)
+    if f is None or _parse_strict_uint63(f.get("v")) != 1:
+        return False
+    if "est" in f and _parse_strict_uint63(f["est"]) is None:
+        return False
+    for key in ("digest", "boot", "money"):
+        if key in f:
+            text = _decode_strict_string(f[key])
+            if text is None or _decode_std_b64(text) is None:
+                return False
+    if winner.get("kind") in {"settle", "reap"}:
+        digest_str = _decode_strict_string(f.get("digest"))
+        digest_bytes = _decode_std_b64(digest_str) if digest_str is not None else None
+        if digest_bytes is None or len(digest_bytes) != 32:
+            return False
+    return True
+
+
 def _valid_reap_winner(
     lease_key: tuple[str, str],
     lease_auth: str,
@@ -1576,11 +1607,11 @@ def _parse_lease_fields(
         if close_kind == "auditor":
             if lease_commit_version < 2:
                 raise Refused(f"{what}: an auditor-closed lease must have lease_commit_version >= 2")
-            # fastpath/internal/store/lease.go:308,363,373 and auditor/member.go:889:
-            # fence_time is after expiry, boundary_seq follows the fence tick,
-            # and close.go:50,128 closes only after boundary_seq is stored.
-            if parsed_closed <= parsed_expiry:
-                raise Refused(f"{what}: an auditor-closed lease cannot close at or before expiry")
+            # fastpath/internal/store/lease.go:308,393-394, auditor/member.go:907-910,
+            # and store/close.go:50,128: the boundary commit follows the fence tick
+            # past expiry + Skew + PublishDeadline, and closure follows the boundary.
+            if _delta_ns(parsed_closed, parsed_expiry) < APART_FENCE_SECONDS * 1_000_000_000:
+                raise Refused(f"{what}: an auditor-closed lease cannot close before expiry plus fence")
     else:
         if closed_at is not None or close_kind is not None:
             raise Refused(f"{what}: an unclosed lease carrying closed_at or close_kind")
@@ -1691,15 +1722,42 @@ ApartWinners = dict[tuple[str, str, str], dict[int, tuple[dict[str, Any], tuple[
 ApartDrainReaps = dict[tuple[str, str, str, str], dict[str, Any]]
 
 
-def _winner_owner_seq(winner: Mapping[str, Any]) -> int | None:
-    """Return the owner sequence number of an owner winner's o<seq> record_id."""
-    if winner.get("from_drain"):
-        return None
+def _classify_winner_record_id(winner: Mapping[str, Any], lease_auth: str) -> tuple[str, int | None]:
+    """Validate a winner's record_id against Go's owner, adoption, and drain
+    formats (fastpath/internal/auditor/member.go:426-463,
+    frontdoor/frontdoor.go:739-746, record/record.go:363-375).
+    Returns ('drain', None), ('owner_seq', seq), or ('adopted', None)."""
+    kind = winner.get("kind")
     record_id = winner.get("record_id")
-    if not isinstance(record_id, str) or not record_id.startswith("o"):
-        return None
-    seq = _canonical_int64(record_id[1:])
-    return seq if seq is not None and seq >= 1 else None
+    if not isinstance(kind, str) or kind not in APART_WINNER_KINDS:
+        raise Refused(f"unknown winner kind {kind!r}")
+    if not isinstance(record_id, str) or not record_id:
+        raise Refused("winner is missing its record_id")
+    if winner.get("from_drain"):
+        if kind not in APART_DRAIN_WINNER_KINDS:
+            raise Refused(f"a from_drain winner cannot have kind {kind!r}")
+        if kind == "settle":
+            if _DRAIN_SETTLE_ID.fullmatch(record_id) is None:
+                raise Refused("from_drain settle winner carries an invalid record_id")
+        elif kind == "refund":
+            if _DRAIN_REFUND_ID.fullmatch(record_id) is None:
+                raise Refused("from_drain refund winner carries an invalid record_id")
+        elif record_id != f"reap-{lease_auth}":
+            raise Refused("from_drain reap winner carries an invalid record_id")
+        return "drain", None
+    if record_id.startswith("o"):
+        seq = _canonical_int64(record_id[1:])
+        if seq is not None and seq >= 1:
+            return "owner_seq", seq
+    if kind == "release":
+        raise Refused("release winner must carry a canonical o<seq> owner record_id")
+    if kind == "reap":
+        raise Refused("owner reap winner must carry a canonical o<seq> owner record_id")
+    if kind == "settle" and _DRAIN_SETTLE_ID.fullmatch(record_id) is not None:
+        return "adopted", None
+    if kind == "refund" and _DRAIN_REFUND_ID.fullmatch(record_id) is not None:
+        return "adopted", None
+    raise Refused(f"owner {kind} winner carries an invalid record_id")
 
 
 def _winner_reap_snap_seq(winner: Mapping[str, Any]) -> int | None:
@@ -1720,13 +1778,19 @@ def _winner_reap_snap_seq(winner: Mapping[str, Any]) -> int | None:
 def _check_lease_owner_sequences(
     winners: ApartWinners,
     drain_reaps: ApartDrainReaps,
+    *,
+    lease_snapshots: ApartLeaseSnapshots | None = None,
+    pack_orders: Mapping[tuple[str, str], Mapping[int, Sequence[tuple[str, Mapping[str, Any]]]]] | None = None,
 ) -> None:
-    """Enforce per-lease winner kind, sequence uniqueness, commit-version
-    ordering, and drain-boundary separation
-    (fastpath/schema/fastpath.sql:485, record/record.go:365,
-    auditor/member.go:426-463,675-706,729-732,976-979, store/commit.go:575,586)."""
+    """Enforce per-lease winner kind, record_id format, sequence uniqueness,
+    adoption sequence-space reservation, commit-version ordering, and
+    drain-boundary separation (fastpath/schema/fastpath.sql:485,
+    record/record.go:363-375, owner/adopt.go:315-325, owner/requests.go:748-767,
+    frontdoor/frontdoor.go:739-746, auditor/member.go:426-463,675-706,729-732,
+    870-883,976-979, store/commit.go:575,586)."""
     claimed: dict[tuple[str, str, int], tuple[str, str, int | None]] = {}
-    owner_seqs_by_pack: dict[tuple[str, str], dict[int, list[int]]] = {}
+    blocked: dict[tuple[str, str], set[int]] = {}
+    owner_items_by_pack: dict[tuple[str, str], dict[int, list[int | None]]] = {}
     max_owner_ver: dict[tuple[str, str], int] = {}
     min_drain_ver: dict[tuple[str, str], int] = {}
 
@@ -1736,10 +1800,18 @@ def _check_lease_owner_sequences(
         prior = claimed.get(key)
         if prior is None:
             claimed[key] = entry
+            if role != "terminal":
+                blocked.setdefault(lease_key, set()).add(seq)
             return
         if role == "hb" and prior == entry:
             return
         raise Refused("conflicting owner sequence claims on one lease")
+
+    if lease_snapshots is not None:
+        for lease_key, snapshot in lease_snapshots.items():
+            listed_seq = snapshot.get("holds_listed_seq")
+            if type(listed_seq) is int and listed_seq >= 1:
+                claim(lease_key, listed_seq, "listed", "", None)
 
     for (ws, lease, auth), packs in winners.items():
         lease_key = (ws, lease)
@@ -1747,10 +1819,8 @@ def _check_lease_owner_sequences(
             kind = winner["kind"]
             if kind in {"refund", "release"} and winner["charge"] != 0:
                 raise Refused(f"{kind} winner carries a non-zero charge")
-            owner_seq: int | None = None
-            if winner["from_drain"]:
-                if kind not in APART_DRAIN_WINNER_KINDS:
-                    raise Refused(f"a from_drain winner cannot have kind {kind!r}")
+            id_kind, owner_seq = _classify_winner_record_id(winner, auth)
+            if id_kind == "drain":
                 prev_min = min_drain_ver.get(lease_key)
                 if prev_min is None or version < prev_min:
                     min_drain_ver[lease_key] = version
@@ -1758,33 +1828,171 @@ def _check_lease_owner_sequences(
                 prev_max = max_owner_ver.get(lease_key)
                 if prev_max is None or version > prev_max:
                     max_owner_ver[lease_key] = version
-                owner_seq = _winner_owner_seq(winner)
-                if kind == "release" and owner_seq is None:
-                    raise Refused("release winner must carry a canonical o<seq> owner record_id")
                 if owner_seq is not None:
                     claim(lease_key, owner_seq, "terminal", auth, version)
-                    owner_seqs_by_pack.setdefault(lease_key, {}).setdefault(version, []).append(owner_seq)
+                if pack_orders is None:
+                    owner_items_by_pack.setdefault(lease_key, {}).setdefault(version, []).append(owner_seq)
             snap_seq = _winner_reap_snap_seq(winner)
             if snap_seq is not None and snap_seq != owner_seq:
                 claim(lease_key, snap_seq, "hb", auth, None)
 
-    for by_version in owner_seqs_by_pack.values():
-        prev_max_seq = 0
-        for version in sorted(by_version):
-            seqs = by_version[version]
-            if min(seqs) <= prev_max_seq:
-                raise Refused("owner terminal sequences must strictly increase with commit_version")
-            prev_max_seq = max(seqs)
+    for (ws, lease, auth, _rid), drain_row in drain_reaps.items():
+        snap_seq = drain_row.get("snapshot_owner_seq")
+        if type(snap_seq) is int and snap_seq > 0:
+            claim((ws, lease), snap_seq, "hb", auth, None)
+
+    if pack_orders is not None:
+        for lease_key, ordered_by_version in pack_orders.items():
+            blocked_seqs = blocked.get(lease_key, set())
+            min_seq = 0
+            for version in sorted(ordered_by_version):
+                pack_start_seq = min_seq
+                for ordered_auth, ordered_winner in ordered_by_version[version]:
+                    id_kind, owner_seq = _classify_winner_record_id(ordered_winner, ordered_auth)
+                    if id_kind == "drain":
+                        continue
+                    if owner_seq is not None:
+                        if owner_seq <= pack_start_seq:
+                            raise Refused("owner terminal sequences must strictly increase with commit_version")
+                        if owner_seq <= min_seq:
+                            raise Refused("owner terminal sequences must strictly increase within a pack")
+                        min_seq = owner_seq
+                    else:
+                        cand = min_seq + 1
+                        while cand in blocked_seqs:
+                            cand += 1
+                        if cand >= (1 << 63):
+                            raise Refused("owner terminal sequences exceed INT64 range")
+                        min_seq = cand
+    else:
+        for lease_key, items_by_version in owner_items_by_pack.items():
+            blocked_seqs = blocked.get(lease_key, set())
+            min_seq = 0
+            for version in sorted(items_by_version):
+                items = items_by_version[version]
+                explicit = [x for x in items if x is not None]
+                adopted_count = sum(1 for x in items if x is None)
+                if explicit and min(explicit) <= min_seq:
+                    raise Refused("owner terminal sequences must strictly increase with commit_version")
+                used = blocked_seqs | set(explicit)
+                last_placed = min_seq
+                for _ in range(adopted_count):
+                    cand = last_placed + 1
+                    while cand in used:
+                        cand += 1
+                    if cand >= (1 << 63):
+                        raise Refused("owner terminal sequences exceed INT64 range")
+                    last_placed = cand
+                    used.add(cand)
+                min_seq = max(max(explicit, default=0), last_placed)
 
     for lease_key, drain_v in min_drain_ver.items():
         owner_v = max_owner_ver.get(lease_key)
         if owner_v is not None and owner_v >= drain_v:
             raise Refused("owner winner cannot appear in or after a drain-winner pack")
 
-    for (ws, lease, auth, _rid), drain_row in drain_reaps.items():
-        snap_seq = drain_row.get("snapshot_owner_seq")
-        if isinstance(snap_seq, int) and snap_seq > 0:
-            claim((ws, lease), snap_seq, "hb", auth, None)
+
+def _check_lease_packs_and_boundary(
+    lease_snapshots: ApartLeaseSnapshots,
+    winners: ApartWinners,
+    drain_reaps: ApartDrainReaps,
+    *,
+    max_open_by_lease: Mapping[tuple[str, str], int] | None = None,
+) -> None:
+    """Enforce listed-lease consistency, completed-pack pending work, and
+    feasible boundary commit existence (fastpath/internal/store/lease.go:308,
+    393-394, auditor/member.go:838-883,907-910, store/commit.go:581-590,
+    store/reap.go:87-90,147-149, store/close.go:50-52,
+    auditor/pending.go:530-566)."""
+    max_owner_ver: dict[tuple[str, str], int] = {}
+    min_drain_ver: dict[tuple[str, str], int] = {}
+    winner_done_by_lease: dict[tuple[str, str], dict[int, tuple[dt.datetime, int] | None]] = {}
+    zero_drain_reap_leases: set[tuple[str, str]] = set()
+    drain_reap_leases: set[tuple[str, str]] = set()
+
+    for (ws, lease, _auth, _rid), drain_row in drain_reaps.items():
+        lease_key = (ws, lease)
+        drain_reap_leases.add(lease_key)
+        if drain_row.get("snapshot_owner_seq") == 0:
+            zero_drain_reap_leases.add(lease_key)
+
+    for (ws, lease, _auth), packs in winners.items():
+        lease_key = (ws, lease)
+        for version, (w, done_at) in packs.items():
+            if done_at is not None and not _valid_completed_winner_work(w):
+                raise Refused("completed pack winner lacks valid version-1 pending work")
+            lease_done = winner_done_by_lease.setdefault(lease_key, {})
+            if version in lease_done and lease_done[version] != done_at:
+                raise Refused("conflicting work_done_at values within one pack")
+            lease_done[version] = done_at
+            if w["from_drain"]:
+                prev_min = min_drain_ver.get(lease_key)
+                if prev_min is None or version < prev_min:
+                    min_drain_ver[lease_key] = version
+                if w["kind"] == "reap" and _winner_reap_snap_seq(w) is None:
+                    zero_drain_reap_leases.add(lease_key)
+            else:
+                prev_max = max_owner_ver.get(lease_key)
+                if prev_max is None or version > prev_max:
+                    max_owner_ver[lease_key] = version
+
+    for lease_key, snapshot in lease_snapshots.items():
+        if "holds_listed_seq" not in snapshot:
+            raise Refused("winners input lacks holds_listed_seq")
+        listed_seq = snapshot["holds_listed_seq"]
+        if listed_seq is not None and (type(listed_seq) is not int or listed_seq < 1):
+            raise Refused("winners input has an invalid holds_listed_seq")
+        if listed_seq is not None and snapshot["lease_commit_version"] < 1:
+            raise Refused("a lease with holds_listed_seq must have lease_commit_version >= 1")
+        if lease_key in zero_drain_reap_leases and listed_seq is None:
+            raise Refused("a zero drain reap requires a listed lease with non-null holds_listed_seq")
+
+        state = snapshot["state"]
+        close_kind = snapshot["close_kind"]
+        expiry = snapshot["expiry"]
+        lease_ver = snapshot["lease_commit_version"]
+        if state == "closed" and close_kind == "auditor":
+            if lease_ver < 2:
+                raise Refused("winners input shows auditor close below lease_commit_version 2")
+            if _delta_ns(snapshot["closed_at"], expiry) < APART_FENCE_SECONDS * 1_000_000_000:
+                raise Refused("winners input shows auditor close before expiry plus fence")
+        expected_packs = lease_ver - 1 if state == "closed" and close_kind == "auditor" else lease_ver
+        drain_v = min_drain_ver.get(lease_key)
+        has_drain_reap = lease_key in drain_reap_leases
+        needs_boundary = (state == "closed" and close_kind == "auditor") or drain_v is not None or has_drain_reap
+        if not needs_boundary:
+            continue
+        if state == "open":
+            raise Refused("a lease with drain evidence or auditor close cannot be open")
+        max_open = max_open_by_lease.get(lease_key) if max_open_by_lease is not None else None
+        if state == "closed" and close_kind == "auditor" and max_open is not None and lease_ver < max_open + 2:
+            raise Refused("winners input shows auditor close without advancing lease_commit_version")
+        lo = 1
+        if max_open is not None:
+            lo = max(lo, max_open + 1)
+        owner_v = max_owner_ver.get(lease_key)
+        if owner_v is not None:
+            lo = max(lo, owner_v)
+        hi = expected_packs
+        if drain_v is not None:
+            hi = min(hi, drain_v - 1)
+        if lo > hi:
+            raise Refused("a lease has no commit version that can hold the boundary commit")
+        done_map: dict[int, tuple[dt.datetime, int] | None] = dict(snapshot.get("pack_done_at", {}))
+        for version, done_at in winner_done_by_lease.get(lease_key, {}).items():
+            if version in done_map and done_map[version] != done_at:
+                raise Refused("conflicting work_done_at values for one pack")
+            done_map[version] = done_at
+        # Every pack at or after the boundary commit was committed after the
+        # fence tick, so a feasible boundary commit exists in [lo, hi] iff
+        # every pack in [hi, expected_packs] finished no earlier than expiry +
+        # fence or is still pending.
+        for version in range(hi, expected_packs + 1):
+            done_at = done_map.get(version)
+            if done_at is not None and _delta_ns(done_at, expiry) < APART_FENCE_SECONDS * 1_000_000_000:
+                if version == hi:
+                    raise Refused("boundary pack work_done_at cannot be before lease expiry plus fence")
+                raise Refused("a from_drain winner work_done_at cannot be before lease expiry plus fence")
 
 
 def read_apart_winners(
@@ -1797,6 +2005,8 @@ def read_apart_winners(
     zero_pack_leases: set[tuple[str, str]] = set()
     seen_packs: set[tuple[str, str, int]] = set()
     packs_by_lease: dict[tuple[str, str], set[int]] = {}
+    pack_done_by_lease: dict[tuple[str, str], dict[int, tuple[dt.datetime, int] | None]] = {}
+    pack_orders: dict[tuple[str, str], dict[int, list[tuple[str, Mapping[str, Any]]]]] = {}
     winners: ApartWinners = {}
     drain_reaps: ApartDrainReaps = {}
     seen_drain_reap_auths: set[tuple[str, str, str]] = set()
@@ -1818,6 +2028,7 @@ def read_apart_winners(
                 expiry,
                 closed_at,
                 lease_commit_version_raw,
+                holds_listed_seq_raw,
                 pack_count_raw,
                 commit_version,
                 winner_count_raw,
@@ -1845,6 +2056,7 @@ def read_apart_winners(
                         expiry,
                         closed_at,
                         lease_commit_version_raw,
+                        holds_listed_seq_raw,
                         pack_count_raw,
                         commit_version,
                         winner_count_raw,
@@ -1920,10 +2132,17 @@ def read_apart_winners(
                 required=True,
             )
             assert lease_info is not None
+            holds_listed_seq: int | None = None
+            if holds_listed_seq_raw is not None:
+                holds_listed_seq = _canonical_int64(holds_listed_seq_raw)
+                if holds_listed_seq is None or holds_listed_seq < 1:
+                    raise Refused(f"{what}: a lease without a positive canonical INT64 holds_listed_seq")
+                if lease_info["lease_commit_version"] < 1:
+                    raise Refused(f"{what}: a lease with holds_listed_seq must have lease_commit_version >= 1")
             pack_count = _canonical_int64(pack_count_raw)
             if pack_count is None:
                 raise Refused(f"{what}: a lease without a canonical INT64 pack_count")
-            snapshot = {**lease_info, "pack_count": pack_count}
+            snapshot = {**lease_info, "holds_listed_seq": holds_listed_seq, "pack_count": pack_count}
             prior_snapshot = lease_snapshots.get(lease_key)
             if prior_snapshot is not None and prior_snapshot != snapshot:
                 raise Refused(f"{what}: conflicting lease snapshot values for one lease")
@@ -1968,11 +2187,12 @@ def read_apart_winners(
                 raise Refused(f"{what}: duplicate pack row for one commit_version")
             seen_packs.add(pack_key)
             packs_by_lease.setdefault(lease_key, set()).add(version)
+            pack_done_by_lease.setdefault(lease_key, {})[version] = done
             decoded_winners = _decode_pack_strict(pack_bytes, winner_count)
             if decoded_winners is None:
                 raise Refused(f"{what}: malformed pack body rejected by strict pack decoder")
             pack_auths: set[str] = set()
-            prev_pack_owner_seq = 0
+            order_list = pack_orders.setdefault(lease_key, {}).setdefault(version, [])
             for w in decoded_winners:
                 lease_auth = w["a"]
                 if _lease_of_auth_id(lease_auth) != lease:
@@ -1984,20 +2204,10 @@ def read_apart_winners(
                     # winners require a boundary stored by an earlier commit.
                     if version < 2:
                         raise Refused(f"{what}: a from_drain winner requires an earlier boundary commit")
-                    # fastpath/internal/store/lease.go:308,363,373 and close.go:255:
-                    # boundary commit follows fence_time > expiry, and expiry is
-                    # frozen once draining, so work_done_at is strictly after expiry.
-                    if done is not None and done <= lease_info["expiry"]:
-                        raise Refused(f"{what}: a from_drain winner work_done_at cannot be at or before lease expiry")
-                else:
-                    pack_owner_seq = _winner_owner_seq(w)
-                    if pack_owner_seq is not None:
-                        if pack_owner_seq <= prev_pack_owner_seq:
-                            raise Refused(f"{what}: owner terminal sequences must strictly increase within a pack")
-                        prev_pack_owner_seq = pack_owner_seq
                 if lease_auth in pack_auths:
                     raise Refused(f"{what}: a pack decides one lease authorization twice")
                 pack_auths.add(lease_auth)
+                order_list.append((lease_auth, w))
                 winners.setdefault((workspace, lease, lease_auth), {})[version] = (w, done)
 
     for ws, lease, auth, rid in drain_reaps:
@@ -2047,7 +2257,14 @@ def read_apart_winners(
             and (min(seen_versions) != 1 or max(seen_versions) != expected_packs)
         ):
             raise Refused("winners input does not include every pack of a queried lease")
-    _check_lease_owner_sequences(winners, drain_reaps)
+        snapshot["pack_done_at"] = pack_done_by_lease.get(lease_key, {})
+    _check_lease_owner_sequences(
+        winners,
+        drain_reaps,
+        lease_snapshots=lease_snapshots,
+        pack_orders=pack_orders,
+    )
+    _check_lease_packs_and_boundary(lease_snapshots, winners, drain_reaps)
     return lease_snapshots, winners, drain_reaps
 
 
@@ -2062,8 +2279,8 @@ def _check_lease_binding(auth_row: Mapping[str, Any], win_lease: Mapping[str, An
     if w_state == "closed" and win_lease["close_kind"] == "auditor":
         if w_ver < 2:
             raise Refused("winners input shows auditor close below lease_commit_version 2")
-        if win_lease["closed_at"] <= win_lease["expiry"]:
-            raise Refused("winners input shows auditor close at or before expiry")
+        if _delta_ns(win_lease["closed_at"], win_lease["expiry"]) < APART_FENCE_SECONDS * 1_000_000_000:
+            raise Refused("winners input shows auditor close before expiry plus fence")
     if a_state == "closed":
         if (
             w_state != "closed"
@@ -2116,7 +2333,7 @@ def close_heartbeat_apart(
     drain_reaps: ApartDrainReaps,
 ) -> dict[str, Any]:
     """Verify every stream in apart_ids ended in its lease's books in time."""
-    _check_lease_owner_sequences(winners_by_auth, drain_reaps)
+    _check_lease_owner_sequences(winners_by_auth, drain_reaps, lease_snapshots=lease_snapshots)
     auth_rows_by_lease: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for auth_row in auths.values():
         if auth_row["lease_id"] and auth_row["state"] is not None:
@@ -2139,12 +2356,16 @@ def close_heartbeat_apart(
         win_lease = lease_snapshots.get(lease_key)
         max_open_ver = max_open_by_lease.get(lease_key)
         min_drain_ver = max_open_ver + 2 if max_open_ver is not None else 2
-        for version, (w, done_at) in packs.items():
+        for version, (w, _done_at) in packs.items():
             if w["from_drain"]:
                 if (win_lease is not None and win_lease["state"] == "open") or version < min_drain_ver:
                     raise Refused("a from_drain winner requires a non-open lease and an earlier boundary commit")
-                if win_lease is not None and done_at is not None and done_at <= win_lease["expiry"]:
-                    raise Refused("a from_drain winner work_done_at cannot be at or before lease expiry")
+    _check_lease_packs_and_boundary(
+        lease_snapshots,
+        winners_by_auth,
+        drain_reaps,
+        max_open_by_lease=max_open_by_lease,
+    )
     counts = {
         "apart": len(apart_ids),
         "winners": 0,
@@ -2211,11 +2432,12 @@ def close_heartbeat_apart(
         if win_lease is None:
             raise Refused("winners input does not cover every lease named by the apart authorizations")
         _check_lease_binding(row, win_lease)
-        # fastpath/internal/owner/owner.go:605-607 and requests.go:161,177:
-        # holds are admitted only while now + Skew < expiry with
-        # end_of_life = now + MaxLife, and expiry never decreases.
-        if _delta_ns(env_eol, row["expiry"]) >= APART_MAX_LIFE_SECONDS * 1_000_000_000:
-            raise Refused("envelope end_of_life is not before lease expiry plus MaxLife")
+        # fastpath/internal/owner/owner.go:605-607, requests.go:161,177, and
+        # service/service.go:207-208,528-532: holds are admitted only while
+        # now + Skew < expiry with end_of_life = now + MaxLife, and expiry
+        # never decreases.
+        if _delta_ns(env_eol, row["expiry"]) >= (APART_MAX_LIFE_SECONDS - APART_SKEW_SECONDS) * 1_000_000_000:
+            raise Refused("envelope end_of_life is not before lease expiry plus MaxLife minus Skew")
         packs = winners_by_auth.get((row["workspace_id"], lease_id, lease_auth), {})
         if len(packs) > 1:
             counts["duplicate_winner"] += 1
@@ -2239,6 +2461,12 @@ def close_heartbeat_apart(
                 raise Refused("auditor-closed lease has a drain_reap row without a matching drain reap winner")
             if done_at is None:
                 counts["winner_pending"] += 1
+            elif _delta_ns(done_at, env_eol) < -(APART_MAX_LIFE_SECONDS + APART_SKEW_SECONDS) * 1_000_000_000:
+                # fastpath/internal/owner/requests.go:177 and
+                # service/service.go:207-208,528-532: admission was at
+                # env_eol - MaxLife on the owner clock, so work_done_at cannot
+                # predate env_eol - MaxLife - Skew.
+                raise Refused("winner work_done_at predates hold admission beyond clock tolerance")
             elif winner["kind"] == "reap" and not _valid_reap_winner(
                 lease_key, lease_auth, env_estimate, row["estimated_microdollars"], winner, drain_reaps
             ):
@@ -2247,13 +2475,14 @@ def close_heartbeat_apart(
                 winner["from_drain"]
                 and winner["kind"] == "reap"
                 and _winner_reap_snap_seq(winner) is None
-                and done_at <= env_eol
+                and _delta_ns(done_at, env_eol) < (APART_GRACE_SECONDS - APART_SKEW_SECONDS) * 1_000_000_000
             ):
-                # fastpath/internal/owner/handoff.go:155, store/reap.go:138,
-                # store/store.go:138: a listed hold with no snapshot has
-                # deadline = end_of_life and is reaped only after deadline + Grace
-                # (with Grace > 2*Skew), so work_done_at is strictly after end_of_life.
-                raise Refused("a drain zero reap cannot complete at or before hold end_of_life")
+                # fastpath/internal/owner/handoff.go:155, store/reap.go:137-139,
+                # and service/service.go:207-208,528-532: a listed hold with no
+                # snapshot has deadline = end_of_life and is reaped only at a
+                # tick >= end_of_life + Grace, so Spanner work_done_at cannot
+                # precede end_of_life + Grace - Skew.
+                raise Refused("a drain zero reap cannot complete before hold end_of_life plus Grace minus Skew")
             elif _within(done_at, env_eol, APART_WINNER_ALLOWANCE_SECONDS):
                 counts["winners"] += 1
             else:
@@ -2267,6 +2496,12 @@ def close_heartbeat_apart(
             for ws, lease, d_auth, _rid in drain_reaps
         ):
             raise Refused("auditor-closed lease has a drain_reap row with no stored winner")
+        elif win_lease["holds_listed_seq"] is not None:
+            # fastpath/internal/owner/handoff.go:141-166,
+            # auditor/member.go:838-883, and store/close.go:73-77: a listed
+            # lease enumerated every open hold under lock and closure requires
+            # none remaining, so it cannot earn winnerless release credit.
+            raise Refused("auditor-closed listed lease cannot earn winnerless release credit")
         elif _delta_ns(win_lease["closed_at"], win_lease["expiry"]) < APART_CLOSED_MIN_SECONDS * 1_000_000_000:
             # fastpath/internal/store/close.go:49-54 and auditor/runtime.go:844-859:
             # a winnerless hold can only come from an unlisted lease whose owner
