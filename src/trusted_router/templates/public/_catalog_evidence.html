@@ -1,5 +1,11 @@
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_epoch.html" import epoch_note %}
+{# Guide pages: one privacy chip per row (the strongest level), and under
+   900px each row stacks to name, chip and price and opens on tap. #}
+{% set stacked_rows = guide_page|default(false) %}
+{% macro privacy_chip(model) -%}
+{% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+{%- endmacro %}
 <section class="seo-evidence" aria-labelledby="seo-evidence-heading">
   <div class="seo-evidence-head">
     <div>
@@ -18,7 +24,7 @@
   </div>
 
   <div class="seo-evidence-table-wrap">
-    <table class="seo-evidence-table">
+    <table class="seo-evidence-table{% if stacked_rows %} seo-rows{% endif %}"{% if stacked_rows %} data-seo-rows{% endif %}>
       <thead>
         <tr>
           <th>Model</th>
@@ -28,12 +34,13 @@
           <th>Output</th>
           <th>Privacy</th>
           {% if not compact_catalog_evidence %}<th>Measured route</th>{% endif %}
+          {% if stacked_rows %}<th class="seo-col-toggle"><span class="seo-sr">Details</span></th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% for model in catalog_evidence.models %}
-        <tr>
-          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}</td>
+        <tr{% if stacked_rows %} class="seo-row"{% endif %}>
+          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}{% if stacked_rows %}<span class="seo-row-meta" aria-hidden="true">{{ privacy_chip(model) }}{% if model.prompt_price_row %}<span class="seo-row-price">{{ model.prompt_price_row }} in{% if model.completion_price_row %} · {{ model.completion_price_row|replace('from ', '') }} out{% endif %}</span>{% endif %}</span>{% endif %}</td>
           <td>
             <div class="provider-logo-list" aria-label="{{ model.provider_count }} providers">
               {% for provider in model.providers[:4] %}
@@ -48,7 +55,7 @@
           <td>{{ model.prompt_price }}</td>
           <td>{{ model.completion_price }}</td>
           <td>
-            {% if model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
+            {% if stacked_rows %}{{ privacy_chip(model) }}{% elif model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
             {% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}
           </td>
           {% if not compact_catalog_evidence %}<td>
@@ -59,7 +66,20 @@
             <span class="muted-copy">No measurements yet</span>
             {% endif %}
           </td>{% endif %}
+          {% if stacked_rows %}<td class="seo-toggle-cell"><button type="button" class="seo-toggle" aria-expanded="false" aria-controls="seo-row-{{ loop.index }}-details"><span class="seo-sr">{{ model.name }} details</span><span class="seo-chev" aria-hidden="true"></span></button></td>{% endif %}
         </tr>
+        {% if stacked_rows %}
+        <tr class="seo-row-detail" id="seo-row-{{ loop.index }}-details">
+          <td colspan="{{ 7 if compact_catalog_evidence else 8 }}">
+            <div class="seo-row-details">
+              <div><p class="seo-detail-label">Model ID</p><p><code>{{ model.id }}</code></p>{{ epoch_note(model.id) }}{% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}</div>
+              <div><p class="seo-detail-label">Providers</p>{% for provider in model.providers %}<p class="seo-detail-provider"><a href="{{ provider.detail_href }}"><img class="provider-logo" src="{{ provider.logo_url }}" alt="" width="28" height="28" loading="lazy" decoding="async">{{ provider.name }}</a></p>{% endfor %}<p>{{ model.route_count }} routes</p></div>
+              <div><p class="seo-detail-label">Price per 1M tokens</p><p>Input {{ model.prompt_price|replace('/1M', '') }}</p><p>Output {{ model.completion_price|replace('/1M', '') }}</p><p>Context {{ model.context_length }}</p></div>
+              {% if not compact_catalog_evidence %}<div><p class="seo-detail-label">Measured route</p>{% if model.sample_count %}<p>{% if model.p50_ttft_ms is not none %}{{ model.p50_ttft_ms }} ms TTFT{% else %}measured{% endif %}</p><p>{{ model.measurement_provider }}{% if model.p50_tokens_per_second is not none %} · {{ '%.0f'|format(model.p50_tokens_per_second) }} tok/s{% endif %}{% if model.availability is not none %} · {{ '%.2f'|format(model.availability * 100) }}% available{% endif %} · n={{ model.sample_count }}</p>{% else %}<p>No measurements yet</p>{% endif %}</div>{% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endif %}
         {% else %}
         <tr><td colspan="{{ 6 if compact_catalog_evidence else 7 }}">No matching models are currently listed. <a href="/models">Browse the current catalog</a> for alternatives.</td></tr>
         {% endfor %}
@@ -78,5 +98,6 @@
     {% endfor %}
   </div>
 
+  {% if stacked_rows %}<script defer src="/static/seo-evidence.js?v={{ static_version|default('local') }}"></script>{% endif %}
   <p class="seo-evidence-foot"><a href="/models">Browse every model</a><a href="/providers">Review provider policies</a>{% if not compact_catalog_evidence %}<a href="/leaderboard">Open the full leaderboard</a>{% endif %}{% if catalog_evidence.generated_at %}<span>Snapshot {{ catalog_evidence.generated_at }}</span>{% endif %}</p>
 </section>
