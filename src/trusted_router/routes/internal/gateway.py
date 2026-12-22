@@ -873,6 +873,8 @@ def _heartbeat_gateway_sync(
             "cap_micro": cap_micro,
             "running_micro": running_micro,
         }
+    if fastpath_marks.heartbeat_held_back_of(settings, authorization):
+        compared.mark_held_back()
     result = heartbeat(
         authorization_id=body.authorization_id,
         seq=body.seq,

@@ -369,19 +369,27 @@ class RunningTotals:
         self.last = False
         self._lock = threading.Lock()
         self._totals: dict[str, int] = {}
+        self._held_back: dict[str, int] = {}
 
-    def add(self, name: str) -> int:
+    def add(self, name: str, *, held_back: bool = False) -> int:
         """Count one, and say how many of its name there are now."""
         with self._lock:
             self._totals[name] = number = self._totals.get(name, 0) + 1
+            if held_back:
+                self._held_back[name] = self._held_back.get(name, 0) + 1
             if self.keep is not None and len(self._totals) > self.keep:
                 for old in sorted(self._totals)[: len(self._totals) - self.keep]:
                     del self._totals[old]
+                    self._held_back.pop(old, None)
             return number
 
     def totals(self) -> dict[str, int]:
         with self._lock:
             return dict(self._totals)
+
+    def held_back(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._held_back)
 
     def flush(self) -> None:
         """Write the one line, if this process compares or has counted anything.
@@ -389,17 +397,22 @@ class RunningTotals:
         # The time and the totals under the lock that a count takes: none comes
         # between the two, so a line has exactly what was counted by its time.
         with self._lock:
-            last, at_ms, totals = self.last, time.time_ns() // 1_000_000, dict(self._totals)
+            last = self.last
+            at_ms = time.time_ns() // 1_000_000
+            totals = dict(self._totals)
+            held = dict(self._held_back)
         if self.on or totals:
+            extra = f" held_back={json.dumps(held, separators=(',', ':'))}" if held else ""
             emit(
                 f"{PREFIX}metric={self.metric} process={PROCESS} last={int(last)} "
-                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}\n"
+                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}{extra}\n"
             )
 
     def clear(self) -> None:
         """Forget everything (a test's to call)."""
         with self._lock:
             self._totals = {}
+            self._held_back = {}
         self.on = self.last = False
 
 
@@ -701,6 +714,12 @@ class Compared:
         self._on = on
         self._lock = threading.Lock()
         self.end = ""
+        self.held_back = False
+
+    def mark_held_back(self) -> None:
+        """Note that this heartbeat is of step 12's hundredth."""
+        with self._lock:
+            self.held_back = True
 
     def came_to(self, word: str) -> int:
         """Count it by what it came to, and say how many of that word there are
@@ -711,7 +730,7 @@ class Compared:
             if self.end:
                 return 0
             self.end = word if word in HEARTBEAT_RULE_ENDS else "failed"
-            return HEARTBEAT_RULES.add(self.end) if self._on else 0
+            return HEARTBEAT_RULES.add(self.end, held_back=self.held_back) if self._on else 0
 
 
 @contextmanager

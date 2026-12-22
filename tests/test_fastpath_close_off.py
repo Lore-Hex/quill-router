@@ -1612,18 +1612,32 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         # With each command, the files that its block's own read writes, and what the block sets for the shell.
         made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
         asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
-    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 5
-    assert sorted(command.split()[0] for command in commands) == ["age", "held-back", "waiting", "windows", "windows"]
+    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 6
+    assert sorted(command.split()[0] for command in commands) == [
+        "age", "heartbeat-apart", "held-back", "waiting", "windows", "windows",
+    ]
     empty = tmp_path / "nothing"
     empty.write_text("", encoding="utf-8")
     # How each ends for a file with nothing in it, once every argument before the file is taken: a
     # reader of lines finds none and says what is missing, and a reader of an answer finds no JSON.
     # An argument that it does not take ends it otherwise: refused in other words, or by argparse.
-    ends = {"windows": (1, ""), "held-back": (1, ""), "age": (2, "refused: the answer: not JSON\n"),
-            "waiting": (2, "refused: the first read: not JSON\n")}
-    # The files that the runbook's reads write, by the redirection that writes each.
+    ends = {
+        "windows": (1, ""),
+        "held-back": (1, ""),
+        "age": (2, "refused: the answer: not JSON\n"),
+        "waiting": (2, "refused: the first read: not JSON\n"),
+        "heartbeat-apart": (2, "refused: auths file 1: not JSON\n"),
+    }
+    # The files that the runbook's reads write, by the redirection that writes each (plus
+    # apart.txt written by comparison_day.py --apart).
     written = set(re.findall(rf"> ({A_FILE})(?= \\\n|\n)", runbook))
-    assert written == {"held.txt", "age.json", "closeoff-1.json", "windows.txt"}, written
+    assert written == {
+        "held.txt", "age.json", "closeoff-1.json", "windows.txt",
+        "apart-auths-1.json", "apart-winners-1.json",
+    }, written
+    apart_written = set(re.findall(rf"--apart ({A_FILE})", runbook))
+    assert apart_written == {"apart.txt"}, apart_written
+    all_written = written | apart_written
     assert [command for command, _, _ in asked] == commands
     for command, made, sets in asked:
         assert command.isascii(), command
@@ -1632,12 +1646,17 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         words = [sets[word[1:]] if word.startswith("$") else word for word in as_written]
         assert not any("$" in word for word in words) and (words != as_written) == bool(sets), as_written
         files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
-        assert files and files == list(range(len(words) - len(files), len(words))), words
+        if words[0] == "heartbeat-apart":
+            assert files and all(words[i - 1] in {"--apart", "--auths", "--winners"} for i in files), words
+        else:
+            assert files and files == list(range(len(words) - len(files), len(words))), words
         # A file is named as a read of the runbook writes it, with nothing else in its name.
-        assert all(_is_a_reads_file(words[i], written) for i in files), words
+        assert all(_is_a_reads_file(words[i], all_written) for i in files), words
         # And it is the file of the reader's own read: another read's would be refused, or read as nothing.
         assert _reads_its_own(words, made), (words, made)
-        code = close_off.main([*words[: files[0]], *[str(empty)] * len(files)])
+        file_indices = set(files)
+        argv = [str(empty) if i in file_indices else word for i, word in enumerate(words)]
+        code = close_off.main(argv)
         said = capsys.readouterr()
         assert (code, said.err) == ends[words[0]], (words, code, said.err)
         assert code == 2 or json.loads(said.out)["faults"], words
@@ -1685,14 +1704,22 @@ A_FILE = r"[a-z0-9][a-z0-9-]*\.(?:txt|json)"
 
 
 # The files that each reader is given, as the read of its kind writes them.
-READS = {"windows": ["windows.txt"], "held-back": ["held.txt"], "age": ["age.json"],
-         "waiting": ["closeoff-1.json", "closeoff-1.json"]}
+READS = {
+    "windows": ["windows.txt"],
+    "held-back": ["held.txt"],
+    "age": ["age.json"],
+    "waiting": ["closeoff-1.json", "closeoff-1.json"],
+    "heartbeat-apart": ["apart.txt", "apart-auths-1.json", "apart-winners-1.json"],
+}
 
 
 def _reads_its_own(words: list[str], made: list[str]) -> bool:
-    """Whether a reader's command ends in the files of its own kind's read, those and in that
+    """Whether a reader's command uses the files of its own kind's read, those and in that
     order, and, where its block makes a file, in that one."""
     files = READS[words[0]]
+    if words[0] == "heartbeat-apart":
+        named = [word for word in words if word.endswith((".txt", ".json"))]
+        return named == files and (not made or set(made) <= set(files))
     return words[-len(files):] == files and (not made or set(made) == set(files))
 
 
@@ -2547,3 +2574,265 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     assert "a short record that only it sent is named by nobody and cannot be allowed" in flat
     # A size's end is chosen, and the list stays until the size is closed off.
     assert "E is a later time that a person chooses, and is written down before anything is read" in flat
+
+
+def _make_b64_id(raw16: bytes) -> str:
+    import base64
+
+    assert len(raw16) == 16
+    return base64.urlsafe_b64encode(raw16).rstrip(b"=").decode("ascii")
+
+
+def _make_envelope(lease_auth: str, workspace: str, lease: str, eol: str) -> str:
+    import base64
+
+    body = json.dumps(
+        {"a": lease_auth, "w": workspace, "l": lease, "o": "node:8080", "e": 1000, "s": True, "eol": eol},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    p = base64.urlsafe_b64encode(body).rstrip(b"=").decode("ascii")
+    m = base64.urlsafe_b64encode(b"\x11" * 32).rstrip(b"=").decode("ascii")
+    return f"v1.{p}.{m}"
+
+
+def _result_set(columns: tuple[tuple[str, str], ...], rows: list[list[Any]]) -> str:
+    return json.dumps({
+        "metadata": {
+            "rowType": {"fields": [{"name": name, "type": {"code": code}} for name, code in columns]},
+            "transaction": {},
+            "undeclaredParameters": {},
+        },
+        "rows": rows,
+    })
+
+
+def test_heartbeat_apart_allowance_matches_service_go() -> None:
+    """APART_CLOSED_ALLOWANCE_SECONDS equals Store.MaxLife + Store.Grace +
+    Runtime.DrainOverdue in fastpath/internal/service/service.go (2h31m)."""
+    service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    assert "maxLife := 2*time.Hour + 20*time.Minute" in service
+    assert "MaxLife: maxLife, Grace: time.Minute" in service
+    assert "DrainOverdue: 10 * time.Minute" in service
+    assert close_off.APART_CLOSED_ALLOWANCE_SECONDS == (2 * 3600 + 20 * 60) + 60 + (10 * 60)
+    assert close_off.APART_WINNER_ALLOWANCE_SECONDS == 15 * 60
+
+
+def test_heartbeat_apart_passes_for_empty_and_valid_winners_and_closed_leases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Empty apart exits 0; all four winner kinds at exact eol+15m and an
+    auditor-closed lease with no winner at exact expiry+2h31m pass across
+    batched files, printing counts with zero ids."""
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    assert close_off.main(["heartbeat-apart", "--apart", str(empty)]) == 0
+    out_empty = json.loads(capsys.readouterr().out)
+    assert out_empty["apart"] == 0 and out_empty["faults"] == []
+
+    lease_w = _make_b64_id(b"lease-winners-01")
+    lease_c = _make_b64_id(b"lease-closed--02")
+    eol = "2026-12-28T12:00:00.123456789Z"
+    done_exact = "2026-12-28T12:15:00.123456789Z"
+    expiry = "2026-12-28T10:00:00.500000000Z"
+    closed_exact = "2026-12-28T12:31:00.500000000Z"
+
+    kinds = ("settle", "refund", "reap", "release")
+    auth_rows_1: list[list[Any]] = []
+    winner_rows_1: list[list[Any]] = []
+    apart_ids: list[str] = []
+    for idx, kind in enumerate(kinds):
+        row_id = f"row-win-{idx}"
+        apart_ids.append(row_id)
+        la = "gwa-" + lease_w + _make_b64_id(f"rand-winner-{idx:04d}".encode("ascii"))
+        env = _make_envelope(la, "ws-alpha", lease_w, eol)
+        auth_rows_1.append([row_id, "ws-alpha", lease_w, env, eol, "open", None, expiry, None])
+        winner_rows_1.append(["ws-alpha", lease_w, str(idx + 1), done_exact, la, kind])
+    # An unrelated winner in the same lease is ignored cleanly.
+    other_la = "gwa-" + lease_w + _make_b64_id(b"rand-unrelated-9")
+    winner_rows_1.append(["ws-alpha", lease_w, "99", "2026-12-28T23:59:59Z", other_la, "settle"])
+
+    # Closed lease with zero packs (released from closed lease alone).
+    closed_row_id = "row-closed-0"
+    apart_ids.append(closed_row_id)
+    closed_la = "gwa-" + lease_c + _make_b64_id(b"rand-closed-0001")
+    closed_env = _make_envelope(closed_la, "ws-beta", lease_c, eol)
+    auth_rows_2 = [[closed_row_id, "ws-beta", lease_c, closed_env, eol, "closed", "auditor", expiry, closed_exact]]
+    winner_rows_2 = [["ws-beta", lease_c, None, None, None, None]]
+
+    apart_file = tmp_path / "apart.txt"
+    apart_file.write_text("".join(f"{one}\n" for one in apart_ids), encoding="utf-8")
+    a1 = tmp_path / "a1.json"
+    a2 = tmp_path / "a2.json"
+    w1 = tmp_path / "w1.json"
+    w2 = tmp_path / "w2.json"
+    a1.write_text(_result_set(close_off.APART_AUTH_COLUMNS, auth_rows_1), encoding="utf-8")
+    a2.write_text(_result_set(close_off.APART_AUTH_COLUMNS, auth_rows_2), encoding="utf-8")
+    w1.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows_1), encoding="utf-8")
+    w2.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows_2), encoding="utf-8")
+
+    code = close_off.main([
+        "heartbeat-apart", "--apart", str(apart_file),
+        "--auths", str(a1), "--auths", str(a2),
+        "--winners", str(w1), "--winners", str(w2),
+    ])
+    captured = capsys.readouterr()
+    assert code == 0 and captured.err == ""
+    out = json.loads(captured.out)
+    assert out["apart"] == 5 and out["winners"] == 4 and out["closed_released"] == 1 and out["faults"] == []
+    # Never print any authorization, workspace, or lease id.
+    for secret in (*apart_ids, "ws-alpha", "ws-beta", lease_w, lease_c, closed_la):
+        assert secret not in captured.out
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_key"),
+    [
+        ("winner_late_1ns", "winner_late"),
+        ("winner_pending", "winner_pending"),
+        ("duplicate_winner", "duplicate_winner"),
+        ("still_open", "still_open"),
+        ("still_draining", "still_open"),
+        ("operator_closed", "operator_closed"),
+        ("closed_late_1ns", "closed_late"),
+        ("missing_auth", "missing_auth"),
+        ("missing_lease", "missing_lease"),
+        ("bad_envelope_ws", "bad_envelope"),
+        ("bad_envelope_eol", "bad_envelope"),
+        ("bad_envelope_corrupt", "bad_envelope"),
+    ],
+)
+def test_heartbeat_apart_fails_on_every_gate_violation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, expected_key: str,
+) -> None:
+    lease = _make_b64_id(b"lease-fail-case1")
+    la = "gwa-" + lease + _make_b64_id(b"rand-fail-case01")
+    eol = "2026-12-28T12:00:00.123456789Z"
+    expiry = "2026-12-28T10:00:00.500000000Z"
+    env = _make_envelope(la, "ws-fail", lease, eol)
+
+    auth_rows: list[list[Any]] = [[
+        "row-1", "ws-fail", lease, env, eol, "open", None, expiry, None,
+    ]]
+    winner_rows: list[list[Any]] = [["ws-fail", lease, None, None, None, None]]
+
+    if case == "winner_late_1ns":
+        winner_rows = [["ws-fail", lease, "1", "2026-12-28T12:15:00.123456790Z", la, "settle"]]
+    elif case == "winner_pending":
+        winner_rows = [["ws-fail", lease, "1", None, la, "settle"]]
+    elif case == "duplicate_winner":
+        winner_rows = [
+            ["ws-fail", lease, "1", "2026-12-28T12:05:00Z", la, "settle"],
+            ["ws-fail", lease, "2", "2026-12-28T12:06:00Z", la, "reap"],
+        ]
+    elif case == "still_draining":
+        auth_rows[0][5] = "draining"
+    elif case == "operator_closed":
+        auth_rows[0][5] = "closed"
+        auth_rows[0][6] = "operator"
+        auth_rows[0][8] = "2026-12-28T11:00:00Z"
+    elif case == "closed_late_1ns":
+        auth_rows[0][5] = "closed"
+        auth_rows[0][6] = "auditor"
+        auth_rows[0][8] = "2026-12-28T12:31:00.500000001Z"
+    elif case == "missing_auth":
+        auth_rows = []
+    elif case == "missing_lease":
+        auth_rows[0][5:] = [None, None, None, None]
+    elif case == "bad_envelope_ws":
+        auth_rows[0][3] = _make_envelope(la, "ws-other", lease, eol)
+    elif case == "bad_envelope_eol":
+        auth_rows[0][4] = "2026-12-28T12:00:01Z"
+    elif case == "bad_envelope_corrupt":
+        auth_rows[0][3] = "v2.bad.sig"
+
+    apart_file = tmp_path / "apart.txt"
+    apart_file.write_text("row-1\n", encoding="utf-8")
+    a_file = tmp_path / "auths.json"
+    w_file = tmp_path / "winners.json"
+    a_file.write_text(_result_set(close_off.APART_AUTH_COLUMNS, auth_rows), encoding="utf-8")
+    w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows), encoding="utf-8")
+
+    code = close_off.main([
+        "heartbeat-apart", "--apart", str(apart_file),
+        "--auths", str(a_file), "--winners", str(w_file),
+    ])
+    captured = capsys.readouterr()
+    assert code == 1
+    out = json.loads(captured.out)
+    assert out[expected_key] == 1 and len(out["faults"]) == 1
+    assert "row-1" not in captured.out and "ws-fail" not in captured.out and lease not in captured.out
+
+
+def test_heartbeat_apart_refuses_incomplete_or_malformed_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing leases in --winners, bad columns, duplicate apart ids, violated
+    tr_lease constraints, unknown winner kinds, and conflicting batch rows all
+    refuse with exit 2."""
+    lease = _make_b64_id(b"lease-refuse-001")
+    la = "gwa-" + lease + _make_b64_id(b"rand-refuse-0001")
+    eol = "2026-12-28T12:00:00Z"
+    expiry = "2026-12-28T10:00:00Z"
+    env = _make_envelope(la, "ws-refuse", lease, eol)
+
+    apart_file = tmp_path / "apart.txt"
+    apart_file.write_text("row-1\n", encoding="utf-8")
+    valid_auths = _result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [["row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, "2026-12-28T11:00:00Z"]],
+    )
+    a_file = tmp_path / "auths.json"
+    w_file = tmp_path / "winners.json"
+    a_file.write_text(valid_auths, encoding="utf-8")
+
+    # 1. Non-empty apart without --auths or --winners is refused.
+    assert close_off.main(["heartbeat-apart", "--apart", str(apart_file)]) == 2
+    assert "refused:" in capsys.readouterr().err
+
+    # 2. Lease missing from --winners is refused (prevents false closed_released pass).
+    w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, []), encoding="utf-8")
+    assert close_off.main(["heartbeat-apart", "--apart", str(apart_file), "--auths", str(a_file), "--winners", str(w_file)]) == 2
+    assert "does not cover every lease" in capsys.readouterr().err
+
+    # 3. Duplicate or whitespace apart lines refused.
+    for bad_apart in ("row-1\nrow-1\n", "row-1 extra\n"):
+        apart_file.write_text(bad_apart, encoding="utf-8")
+        w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, None, None, None, None]]), encoding="utf-8")
+        assert close_off.main(["heartbeat-apart", "--apart", str(apart_file), "--auths", str(a_file), "--winners", str(w_file)]) == 2
+        capsys.readouterr()
+    apart_file.write_text("row-1\n", encoding="utf-8")
+
+    # 4. Violated tr_lease constraints or wrong metadata columns refused.
+    for bad_auth_json in (
+        _result_set(close_off.APART_AUTH_COLUMNS[:-1], []),
+        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "closed", None, expiry, None]]),
+        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "open", "auditor", expiry, "2026-12-28T11:00:00Z"]]),
+        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "bogus", None, expiry, None]]),
+    ):
+        a_file.write_text(bad_auth_json, encoding="utf-8")
+        w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, None, None, None, None]]), encoding="utf-8")
+        assert close_off.main(["heartbeat-apart", "--apart", str(apart_file), "--auths", str(a_file), "--winners", str(w_file)]) == 2
+        capsys.readouterr()
+    a_file.write_text(valid_auths, encoding="utf-8")
+
+    # 5. Malformed winners rows (unknown kind, wrong lease_auth, non-canonical int64, commit_version null with kind).
+    other_lease_la = "gwa-" + _make_b64_id(b"other-lease-9999") + _make_b64_id(b"rand-other-99999")
+    for bad_winners_json in (
+        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "2026-12-28T11:00:00Z", la, "bogus"]]),
+        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "2026-12-28T11:00:00Z", other_lease_la, "settle"]]),
+        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "01", "2026-12-28T11:00:00Z", la, "settle"]]),
+        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, None, None, None, "settle"]]),
+    ):
+        w_file.write_text(bad_winners_json, encoding="utf-8")
+        assert close_off.main(["heartbeat-apart", "--apart", str(apart_file), "--auths", str(a_file), "--winners", str(w_file)]) == 2
+        capsys.readouterr()
+
+    # 6. Conflicting rows across two --winners files for the same pack and authorization are refused.
+    w2_file = tmp_path / "winners2.json"
+    w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "2026-12-28T11:00:00Z", la, "settle"]]), encoding="utf-8")
+    w2_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "2026-12-28T11:01:00Z", la, "settle"]]), encoding="utf-8")
+    assert close_off.main([
+        "heartbeat-apart", "--apart", str(apart_file),
+        "--auths", str(a_file), "--winners", str(w_file), "--winners", str(w2_file),
+    ]) == 2
+    assert "conflicting winner rows" in capsys.readouterr().err
