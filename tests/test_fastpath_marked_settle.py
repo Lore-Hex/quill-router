@@ -694,6 +694,12 @@ def test_an_unmarked_row_of_a_workspace_with_marks_is_its_envelopes_own(
     assert marked.settle(streamed=body["stream"])["settled"] is True
     (_path, sent) = lease.seen[-1]
     assert sent["Row"] == {"Admission": lease.sealed["Admission"], "Unmarked": True} and lease.winner is not None
+    # The hundredth is a stream that its id alone kept unmarked, and its settle says so
+    # in the totals that a size's gate reads. Another's does not.
+    counted = shape_counts.LEASED.pending()
+    hour = dt.datetime.fromisoformat(marked.row().created_at).astimezone(dt.UTC)
+    assert shape_counts.HELD_BACK.totals() == ({f"step=8 admitted={hour:%Y-%m-%dT%H}": 1} if body["stream"] else {})
+    assert sum(count for name, count in counted.items() if name.startswith("settle wire=")) == 1
 
 
 def test_an_unmarked_row_with_a_marked_ones_envelope_is_never_settled_or_refunded(
@@ -711,6 +717,9 @@ def test_an_unmarked_row_with_a_marked_ones_envelope_is_never_settled_or_refunde
             caplog.clear()
             data = terminal(unmarked)
             assert data["disposition"] == "intent_durable" and not unmarked.row().settled
+            # And it is not told of as a marked row's, which it is not: an unmarked row's
+            # terminal that the lease calls invalid stays as it was before marks.
+            assert not [each for each in caplog.records if "marked row's envelope" in each.getMessage()]
             assert _drain(unmarked) == "pending" and lease.winner is None
             assert not _beat(unmarked).accepted
             assert not unmarked.database.generation_records

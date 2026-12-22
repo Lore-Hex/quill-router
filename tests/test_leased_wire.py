@@ -19,6 +19,7 @@ import pytest
 from starlette.requests import Request
 
 from tests import test_async_settle_handler as async_harness
+from tests import test_fastpath_marks as marks
 from tests import test_fastpath_pilot_route as pilot
 from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
@@ -193,6 +194,83 @@ def test_a_leased_settle_is_counted_by_its_wire_its_age_and_its_streams_length()
     assert shape_counts.LEASED.pending() == {
         "settle wire=async-v1 age=live seq=2-9": 1, "settle wire=older age=expired seq=0": 2,
     }
+
+
+def _of_a_marked_workspace(*, held: bool = True, **changes: Any) -> Any:
+    """A leased stream that froze its prices, of a workspace whose settles are marked."""
+    return marks._authorization(
+        marks._first_of_share(zero=held), **{"fastpath_envelope": "sealed", "created_at": CREATED, **changes})
+
+
+def test_a_settle_of_the_hundredth_is_counted_beside_its_settle() -> None:
+    """Step 8 leaves a hundredth of what it would mark with Python, and a size's gate
+    counts those (section 8.1): nothing else says whose a settle was."""
+    assert leased_wire.HELD_BACK_STEP == "step=8"
+    for count in (1, 2):
+        leased_wire.settled(
+            _of_a_marked_workspace(), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(), arrived_at=_after(1))
+        # In totals of its own, from the process's start, and not in the minute's
+        # counts, which are carried from one line to the next. By the hour in
+        # which its request was admitted, whenever its settle is written.
+        assert shape_counts.HELD_BACK.totals() == {"step=8 admitted=2026-12-12T10": count}
+        assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=0": count}
+    assert shape_counts.LEASED.names is not None
+    assert shape_counts.LEASED.names()("settle_held_back step=8") is False
+
+
+@pytest.mark.parametrize(("created", "name"), [
+    ("2026-12-12T10:59:59.999999Z", "step=8 admitted=2026-12-12T10"),
+    ("2026-12-12T11:00:00Z", "step=8 admitted=2026-12-12T11"),
+    # The hour is UTC's, whatever offset the time was written with.
+    ("2026-12-12T01:30:00+02:00", "step=8 admitted=2026-12-11T23"),
+    ("2026-12-31T23:30:00-01:00", "step=8 admitted=2027-01-01T00"),
+    ("2026-12-12T10:00:00", "step=8 admitted=2026-12-12T10"),
+    # Of one width, so the names are in the order of their hours.
+    ("0999-01-02T03:04:05Z", "step=8 admitted=0999-01-02T03"),
+])
+def test_the_hundredths_settle_is_counted_under_the_hour_of_its_admission(created: str, name: str) -> None:
+    """A size's gate takes the hours after its start (scripts/fastpath/close_off.py):
+    a settle that was admitted before it may have been compared before it."""
+    from scripts.fastpath import close_off
+
+    leased_wire.settled(
+        _of_a_marked_workspace(created_at=created), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(),
+        arrived_at=_after(90_000))
+    assert shape_counts.HELD_BACK.totals() == {name: 1}
+    assert close_off.HELD_BACK_NAME.fullmatch(name)
+
+
+@pytest.mark.parametrize("created", [None, "", "soon", "2026-12-12"[:7]])
+def test_a_hundredths_settle_that_says_no_time_of_admission_is_in_no_hour(created: str | None) -> None:
+    """No hour is guessed for it: the gate's count is of what was surely admitted after the size began."""
+    leased_wire.settled(
+        _of_a_marked_workspace(created_at=created), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(),
+        arrived_at=_after(1))
+    assert shape_counts.HELD_BACK.totals() == {} and sum(shape_counts.LEASED.pending().values()) == 1
+
+
+@pytest.mark.parametrize(("held", "changes", "options", "closed"), [
+    # Not the hundredth's id.
+    (False, {}, {}, False),
+    # A marked row is the auditor's, whatever its id.
+    (True, {"lease_mark": "settle"}, {}, False),
+    # Nobody's settles are marked, or not this workspace's.
+    (True, {}, {"fastpath_settle_mark_workspaces": ""}, False),
+    (True, {"workspace_id": marks.OTHER}, {}, False),
+    # One that no mark would have been given: no stream that froze its prices.
+    (True, {"stage_d_reason": "not_streaming"}, {}, False),
+    (True, {"pricing_snapshot": None}, {}, False),
+    # One whose answer was the authorization's disposition: it is counted as decided before, and not as the
+    # hundredth's, whether or not an earlier try counted it.
+    (True, {}, {}, True),
+], ids=["another id", "marked", "no marks", "another workspace", "no stream", "no prices", "decided before"])
+def test_no_other_settle_is_counted_as_the_hundredths(
+    held: bool, changes: dict[str, Any], options: dict[str, Any], closed: bool,
+) -> None:
+    leased_wire.settled(
+        _of_a_marked_workspace(held=held, **changes), wire=leased_wire.WIRE_OLDER,
+        settings=marks._settings(**options), arrived_at=_after(1), closed=closed)
+    assert shape_counts.HELD_BACK.totals() == {} and sum(shape_counts.LEASED.pending().values()) == 1
 
 
 def test_a_second_marked_settle_emits_seq_lease_while_first_marked_and_unmarked_keep_row_seq(

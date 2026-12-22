@@ -57,24 +57,24 @@ Fixed output budget per process:
 
 - Ordinary passes run at most once every 60 seconds, scheduled 60 seconds
   after the last pass finished so missed ticks do not accumulate. Each pass
-  writes at most one line per tally, and one of running totals (below): at
-  most 4 lines, each under 3,500 encoded bytes, so under 14,000 bytes a
-  minute a process.
+  writes at most one line per tally, and one of each of the two running totals
+  (below): at most 5 lines, each under 3,500 encoded bytes, so under 17,500
+  bytes a minute a process.
 - Shutdown asking adds at most 2 extra passes in the life of a process: one
   non-waiting ask before the server drains requests in flight, and one
   waiting ask (at most 0.5 seconds) only with positive evidence that the
   drain completed cleanly (connections and tasks drained without
   `force_exit` or graceful-timeout cancellation, lifespan shutdown completed
   without failure, and every dedicated settle-drain worker started by the
-  process finished). That adds at most 8 lines, under 28,000 bytes, once at
+  process finished). That adds at most 10 lines, under 35,000 bytes, once at
   shutdown. Even a clean drain writes at most two extra lines per tally, so
   a large backlog (such as 500 long signatures) cannot be emptied at exit.
 
 Counting does no output and starts no thread on a request's thread. The
 writer holds no lock a request takes while it validates, formats, or
-writes. It adds under 14,000 bytes a minute a process to standard error,
+writes. It adds under 17,500 bytes a minute a process to standard error,
 which every request's own log lines already write to synchronously, and at
-most 28,000 more at shutdown. That can add to the backpressure on request
+most 35,000 more at shutdown. That can add to the backpressure on request
 logging when the log's reader is behind; it is bounded traffic, not
 isolation.
 
@@ -375,6 +375,9 @@ answer. The lease may be closed or still draining. A zero reap
 met by a settle is recorded as a refund (not a successful settle) and is not
 counted here, nor is a snapshot reap.
 
+A settle of the hundredth that step 8 leaves with Python is counted beside its
+`settle`, in a line of another kind (`settle_held_back`, below).
+
 `age` is an estimate of whether a ticket would still have verified when the
 settle arrived. `leased_wire.py` compares the hold's elapsed time from the
 row's creation time (`authorization.created_at`) to `arrived_at` (read
@@ -403,6 +406,57 @@ heartbeat written while the settle ran is not in it.
 
 `authorize` is counted once for each leased hold Python's authorize
 answered, by what it said of a ticket.
+
+### `settle_held_back`
+
+While settles can be marked (`TR_FASTPATH_MARKED_SETTLES`), each process also
+writes, once a minute, how many settles of a step's hundredth it has written
+since it started: a row of a workspace whose settles are marked, which would
+have been marked but for its id (`services/fastpath_marks.py`, `held_back_of`).
+Each is counted under the UTC hour in which its request was admitted (the row's
+`created_at`), whenever its settle is written. As `heartbeat_rules` above, the
+line is whole each time and is written though nothing was counted, and `last=1`
+says that the server had drained:
+
+```text
+INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8 admitted=2026-12-21T14":<n>,"step=8 admitted=2026-12-21T15":<n>}
+```
+
+A process keeps its last 48 hours' names, by their text, and drops the ones
+before: the line stays under its limit however long the process lives, and a
+size reads no hour that old. A row that says no time of admission is counted
+under no hour.
+
+A row admitted before its workspace was marked, and settled after, is counted
+too: Python wrote it the same. One counted as `settle_already_decided` is not
+counted, though that write was its row's first. The settle drain's worker writes
+most leased settles' records, and counts by the marks of the router's revision
+that it was deployed from (`scripts/deploy/settle_drain_config.py`): between a
+size's deploy of the routers and of the worker it counts by the list before,
+which leaves some out and adds none.
+
+A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
+its numbers"). The comparer's windows are by when a lease's pack was done, and
+a settle's row may be written long after that, so the time at which a settle
+was counted says nothing of the window that it is in. Its admission does:
+a lease lets a settle win only after it admitted the request, so one admitted
+after a size began is in a window of that size.
+`scripts/fastpath/close_off.py held-back` takes, for each process, its last
+line before the size's end, and of it the hours that began ten minutes or more
+after the size's start (the ten minutes are for a router's clock) and before
+its end. It refuses the read if any line is not whole, if a name is not a
+step's and an hour's, or if a process's totals fall, but for the oldest hours,
+which a process drops. A settle admitted in the hour in which the size began
+is left out: with every line there the sum is of no more than were held back
+in that size, never a share. A record that Python sent short was not
+compared, and no line says whose it was: it may be one of those, or a settle's
+that was not held back. So the sum less every record that Python sent short
+(`--short`, the `python_short` of the `windows` command; left at 0 it takes
+none off) is the least that were held back and compared, and no count of
+them. A
+read that lost a line can have
+lost the one that shows a total to have fallen, so the reader is run only
+after a read that is whole (`fastpath-deploy.md`).
 
 ## The edge's line
 

@@ -34,6 +34,22 @@ once a minute by each process, with the settle and heartbeat kinds
   may be closed or still draining. A settle
   that finds the auditor's reap at the hold's end of life records a refund
   or the reap's snapshot, and is in neither count.
+- `step=8 admitted=<the UTC hour, as 2026-12-21T14>` in a line of its own
+  (`metric=settle_held_back`, the totals from the process's start,
+  shape_counts.HELD_BACK), beside `settle`, for one of the hundredth that step
+  8 leaves with Python (section 8.1): a row that would have been marked but for
+  its id (fastpath_marks.held_back_of). A size's gate counts them, since the
+  lease's auditor takes each as it does any other, comparing it unless its
+  record came short, and keeps no count of its own of whose they are. The hour is the one in which the request was admitted
+  (the row's `created_at`), not the one in which this was written: the lease
+  let the settle win after it admitted the request, so one that was admitted
+  after a size began is in a window of that size, however long this
+  write took (scripts/fastpath/close_off.py). A row with no such time is not
+  counted. One counted as `settle_already_decided`
+  is not counted, though this write was its row's first: the count is of no more
+  than were written. The settle drain's worker, which writes most of them,
+  counts by the marks of the router's revision that it was deployed from
+  (scripts/deploy/settle_drain_config.py).
 - `authorize async=<outcome>`, once for each leased hold Python's authorize
   answered (the edge's own answers are in its minute line's `tickets`, and
   Python's `async_settle_edge_ticket` line says why it declined one the
@@ -59,6 +75,7 @@ from trusted_router.storage_models import GatewayAuthorization
 
 WIRE_ASYNC = "async-v1"
 WIRE_OLDER = "older"
+HELD_BACK_STEP = "step=8"
 
 
 def _instant(value: str | None) -> dt.datetime | None:
@@ -104,12 +121,22 @@ def heartbeats(seq: int | None) -> str:
     return "1" if seq == 1 else "2-9" if seq < 10 else "10+"
 
 
+def held_back_name(admitted: dt.datetime) -> str:
+    """The name that a held-back settle is counted under: the step, and the UTC
+    hour in which its request was admitted. Of one width, so that the names are
+    in the order of their hours."""
+    hour = admitted.astimezone(dt.UTC)
+    return f"{HELD_BACK_STEP} admitted={hour.year:04d}-{hour.month:02d}-{hour.day:02d}T{hour.hour:02d}"
+
+
 def settled(
     authorization: GatewayAuthorization, *, wire: str, settings: Settings,
     arrived_at: dt.datetime | str | None = None, closed: bool = False,
 ) -> None:
-    """A leased settle whose records were just written: one the lease let
-    win, or, `closed`, one its lease's books already held."""
+    """A leased settle, counted where the module's text says: one the lease
+    let win, or, `closed`, one whose answer was the authorization's
+    disposition and no win of its own. A marked one's records are the
+    auditor's to write, and need not be written yet."""
     try:
         if authorization.fastpath_envelope is None:
             return
@@ -124,6 +151,10 @@ def settled(
             f" wire={WIRE_ASYNC if wire == WIRE_ASYNC else WIRE_OLDER} age={age}"
             f" seq={seq}"
         )
+        if not closed and fastpath_marks.held_back_of(settings, authorization):
+            admitted = _instant(authorization.created_at)
+            if admitted is not None:
+                shape_counts.HELD_BACK.add(held_back_name(admitted))
     except Exception:  # noqa: BLE001, S110 - a count never fails a settle
         pass
 

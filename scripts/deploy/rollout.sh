@@ -37,9 +37,9 @@ source "${SCRIPT_DIR}/_lib.sh"
 source "${SCRIPT_DIR}/deploy_mutex.sh"
 # shellcheck source=scripts/deploy/_cloud_run_revision_probe.sh
 source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
-# The fast path's workspace lists (TR_FASTPATH_PILOT_WORKSPACES, empty in
-# all mode, and TR_FASTPATH_PILOT_EXCLUDE), shared with the enabler job's
-# script.
+# The fast path's workspace lists (TR_FASTPATH_PILOT_WORKSPACES, empty in all
+# mode, TR_FASTPATH_PILOT_EXCLUDE, and whose settles are marked), shared with
+# the enabler job's script.
 # shellcheck source=scripts/deploy/fastpath_lists.sh
 source "${SCRIPT_DIR}/fastpath_lists.sh"
 # Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
@@ -924,6 +924,17 @@ ENV_VARS=(
   # (tests/test_fastpath_full_record.py), and the drain deployed again, before any
   # node goes back (docs/runbooks/fastpath-deploy.md, "Turning the full record on").
   "TR_FASTPATH_FULL_RECORD=true"
+  # Step 8 of the same design: the lease's auditor writes the rows of a settle
+  # that was marked when it was admitted, and the control plane makes the checks
+  # that follow it (refills, budget emails, milestones). Both are on before
+  # anything is marked, and mark nothing themselves. The drain copies them, as
+  # above. They need every node on the release that docs/runbooks/fastpath-deploy.md
+  # names ("Marking settles"), which also has the way back: the marks go first,
+  # then the wait, then these.
+  "TR_FASTPATH_MARKED_SETTLES=true"
+  "TR_FASTPATH_SETTLE_FOLLOWUPS=true"
+  "TR_FASTPATH_SETTLE_MARK_WORKSPACES=${TR_FASTPATH_SETTLE_MARK_WORKSPACES}"
+  "TR_FASTPATH_SETTLE_MARK_PERCENT=${TR_FASTPATH_SETTLE_MARK_PERCENT}"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only

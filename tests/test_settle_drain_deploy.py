@@ -20,7 +20,8 @@ from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = "scripts/deploy/settle_drain_worker.sh"
-worker_plan = runpy.run_path(str(ROOT / "scripts/deploy/settle_drain_config.py"))["worker_plan"]
+CONFIG = runpy.run_path(str(ROOT / "scripts/deploy/settle_drain_config.py"))
+worker_plan = CONFIG["worker_plan"]
 
 
 def router_revision():
@@ -72,57 +73,139 @@ def test_worker_plan_rejects_ambiguous_or_unreleased_router(mutation):
         worker_plan(revision)
 
 
+# Each switch that the worker takes from the router's revision.
+COPIED_SWITCHES = ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS")
+
+
+def test_the_worker_copies_these_switches_alone():
+    assert CONFIG["OPTIONAL_COPIED_BOOLS"] == COPIED_SWITCHES
+
+
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
 @pytest.mark.parametrize(
-    ("raw_value", "expected_env", "expected_bool"),
-    [
-        (None, "false", False),
-        ("", "false", False),
-        ("false", "false", False),
-        ("true", "true", True),
-    ],
+    ("raw_value", "expected"),
+    [(None, "false"), ("", "false"), ("false", "false"), ("true", "true")],
 )
-def test_worker_plan_copies_optional_fastpath_full_record(raw_value, expected_env, expected_bool):
+def test_worker_plan_copies_each_optional_switch(name, raw_value, expected):
     revision = router_revision()
     env_list = revision["spec"]["containers"][0]["env"]
+    # A marked settle needs the full record, in the worker as in the router.
+    others = {"TR_FASTPATH_FULL_RECORD": "true"} if name == "TR_FASTPATH_MARKED_SETTLES" else {}
+    env_list += [{"name": other, "value": value} for other, value in others.items()]
     if raw_value is not None:
-        env_list.append({"name": "TR_FASTPATH_FULL_RECORD", "value": raw_value})
+        env_list.append({"name": name, "value": raw_value})
     plan = worker_plan(revision)
-    assert plan["env"]["TR_FASTPATH_FULL_RECORD"] == expected_env
+    assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == {
+        **dict.fromkeys(COPIED_SWITCHES, "false"), **others, name: expected}
     cfg = Settings(
         sentry_dsn="https://public@example.com/1",
-        **{name.removeprefix("TR_").lower(): value for name, value in plan["env"].items()},
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )
-    assert cfg.fastpath_full_record is expected_bool
+    assert getattr(cfg, name.removeprefix("TR_").lower()) is (expected == "true")
 
 
-def test_worker_plan_copies_the_setting_named_in_any_case():
+def test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark():
+    """What the routers of every region are given before the first mark
+    (scripts/deploy/rollout.sh): the worker's settings start with the three too."""
     revision = router_revision()
-    revision["spec"]["containers"][0]["env"].append({"name": "tr_fastpath_full_record", "value": "true"})
-    assert worker_plan(revision)["env"]["TR_FASTPATH_FULL_RECORD"] == "true"
-    revision["spec"]["containers"][0]["env"].append({"name": "TR_FASTPATH_FULL_RECORD", "value": "false"})
-    with pytest.raises(ValueError, match="ambiguous plain setting: TR_FASTPATH_FULL_RECORD"):
+    revision["spec"]["containers"][0]["env"] += [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
+    plan = worker_plan(revision)
+    assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == dict.fromkeys(COPIED_SWITCHES, "true")
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+    )
+    assert cfg.fastpath_full_record and cfg.fastpath_marked_settles and cfg.fastpath_settle_followups
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    for name in COPIED_SWITCHES:
+        assert f'  "{name}=true"\n' in rollout, name
+
+
+# Whose settles the routers mark, which the worker has to count the hundredth by.
+MARK_LIST, MARK_PERCENT = "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"
+ALL_ON = [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
+
+
+def test_the_worker_copies_these_marks_alone():
+    assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT)
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ({}, ("", "0")),
+    ({MARK_LIST: "", MARK_PERCENT: ""}, ("", "0")),
+    ({MARK_LIST: "ws-one", MARK_PERCENT: "0"}, ("ws-one", "0")),
+    ({MARK_LIST: "ws-one,ws.two:3", MARK_PERCENT: "10"}, ("ws-one,ws.two:3", "10")),
+    ({MARK_PERCENT: "100"}, ("", "100")),
+    ({MARK_LIST.lower(): "ws-one"}, ("ws-one", "0")),
+])
+def test_worker_plan_copies_whose_settles_are_marked(given, expected):
+    """And the worker starts with them, with no list of the pilot's: it counts by
+    them whose settle was left with Python, and marks nothing."""
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [*ALL_ON, *({"name": n, "value": v} for n, v in given.items())]
+    plan = worker_plan(revision)
+    assert (plan["env"][MARK_LIST], plan["env"][MARK_PERCENT]) == expected
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+    )
+    assert cfg.service_surface == "settle-drain"
+    assert cfg.fastpath_settle_mark_workspace_ids == frozenset(filter(None, expected[0].split(",")))
+    assert str(cfg.fastpath_settle_mark_percent) == expected[1]
+    assert cfg.fastpath_marks_settles_of("ws-one") is (expected != ("", "0"))
+
+
+@pytest.mark.parametrize("entries", [
+    [{"name": MARK_LIST, "value": "ws-one, ws-two"}],
+    [{"name": MARK_LIST, "value": "ws-one|TR_ENVIRONMENT=dev"}],
+    [{"name": MARK_LIST, "value": "ws-one,"}],
+    [{"name": MARK_LIST, "value": ",".join(f"ws-{n}" for n in range(33))}],
+    [{"name": MARK_LIST, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
+    [{"name": MARK_LIST, "value": "ws-one"}, {"name": MARK_LIST.lower(), "value": "ws-two"}],
+    [{"name": MARK_PERCENT, "value": "101"}],
+    [{"name": MARK_PERCENT, "value": "010"}],
+    [{"name": MARK_PERCENT, "value": "10%"}],
+    [{"name": MARK_PERCENT, "value": "-1"}],
+    [{"name": MARK_PERCENT, "value": 10}],
+    [{"name": MARK_PERCENT, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
+])
+def test_worker_plan_rejects_marks_it_cannot_read(entries):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [*ALL_ON, *entries]
+    with pytest.raises(ValueError, match="TR_FASTPATH_SETTLE_MARK"):
         worker_plan(revision)
 
 
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
+def test_worker_plan_copies_the_setting_named_in_any_case(name):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"].append({"name": name.lower(), "value": "true"})
+    assert worker_plan(revision)["env"][name] == "true"
+    revision["spec"]["containers"][0]["env"].append({"name": name, "value": "false"})
+    with pytest.raises(ValueError, match=f"ambiguous plain setting: {name}"):
+        worker_plan(revision)
+
+
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
 @pytest.mark.parametrize(
     "entry",
     [
-        {"name": "TR_FASTPATH_FULL_RECORD", "value": "1"},
-        {"name": "TR_FASTPATH_FULL_RECORD", "value": "true|TR_ENVIRONMENT=dev"},
-        {"name": "TR_FASTPATH_FULL_RECORD", "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}},
+        {"value": "1"},
+        {"value": "true|TR_ENVIRONMENT=dev"},
+        {"valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}},
     ],
 )
-def test_worker_plan_rejects_invalid_fastpath_full_record(entry):
+def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
     revision = router_revision()
-    revision["spec"]["containers"][0]["env"].append(entry)
-    with pytest.raises(ValueError, match="TR_FASTPATH_FULL_RECORD"):
+    revision["spec"]["containers"][0]["env"].append({"name": name, **entry})
+    with pytest.raises(ValueError, match=name):
         worker_plan(revision)
 
 
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
 @pytest.mark.parametrize("failure,network,subnet", [
     ("", None, None), ("", "worker-network", "worker-subnet"), ("", "", ""),
-    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region")),
+    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
 ])
 def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, failure, network, subnet, hotfix):
     harness = DeployScriptHarness(tmp_path)
@@ -144,9 +227,15 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
     namespace = {}
     exec(compile(plan_config, "settle_drain_config.py", "exec"), namespace)  # noqa: S102 - repository config
     plan = namespace["worker_plan"](router)
+    # As Cloud Run describes the revision: a plain entry that is empty has no
+    # "value" member (the marks' workspaces, while nobody is marked).
+    assert plan["env"]["TR_FASTPATH_SETTLE_MARK_WORKSPACES"] == ""
+    lost = {"lost_value": "TR_RELEASE", "lost_bool": "TR_FASTPATH_MARKED_SETTLES"}.get(failure)
     actual = {"spec": {"serviceAccountName": plan["service_account"], "containers": [
-        {"image": plan["image"], "env": [{"name": k, "value": v} for k, v in plan["env"].items()] +
+        {"image": plan["image"], "env": [{"name": k, **({"value": v} if v and k != lost else {})}
+                                         for k, v in plan["env"].items()] +
          [{"name": k, "valueFrom": {"secretKeyRef": v}} for k, v in plan["secrets"].items()]}]}}
+    assert {"name": "TR_FASTPATH_SETTLE_MARK_WORKSPACES"} in actual["spec"]["containers"][0]["env"]
     def service(name):
         return json.dumps({"status": {"traffic": [{"percent": 100, "revisionName": name}]}})
     responses = (
@@ -183,11 +272,13 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         assert "held: settle-drain worker not deployed" in run.stdout
         assert not run.calls, summarise(run)
         return
-    if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud"} or (
+    if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud", "lost_value", "lost_bool"} or (
         failure in {"ci", "ci_pending", "ci_pull_request"} and hotfix != "true"
     ):
         assert run.returncode != 0, summarise(run)
-        assert len(deploys) == (1 if failure == "public" else 0)
+        # What is checked of the worker after it is deployed fails the deploy:
+        # a setting that came back empty where the plan has a value, too.
+        assert len(deploys) == (1 if failure in {"public", "lost_value", "lost_bool"} else 0)
         if failure in {"missing_mutex", "wrong_cloud"}:
             assert not run.calls, summarise(run)
         return

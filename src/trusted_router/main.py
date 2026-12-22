@@ -392,6 +392,9 @@ def create_app(
             # One that compares says so each minute, and when it has drained,
             # though no heartbeat reached it.
             shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules
+            # And one that can hold a settle back: a size's gate reads the last
+            # of its lines before the size's end, so it writes them from its start.
+            shape_counts.HELD_BACK.on = settings.fastpath_marked_settles
             shape_counts.start()
 
     if surface in {"combined", "internal"} and settings.speculative_provider_shadow_enabled:
