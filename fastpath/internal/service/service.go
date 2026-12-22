@@ -840,17 +840,15 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// no periodic retry or flush can race WaitSettles or write after last=1.
 		stopEdgeRun()
 		<-edgeRunDone
-		// Bound the final retry of pending settle differences and all shutdown
-		// output writes (heartbeat lines, settle flush, totals, and pass counts)
-		// under one bound shorter than FailStop so a wedged shared output sink
-		// cannot hold shutdown until FailStop exits the process.
-		retryBound := settleDrainBound(p.failStop, cfg.Stopping)
-		writeBound := shutdownWriteBound(p.failStop, cfg.Stopping, retryBound)
-		writeCtx, cancelWrite := context.WithTimeout(context.Background(), writeBound)
-		retryCtx, cancelRetry := context.WithTimeout(writeCtx, retryBound)
-		e.WaitEdgeShutdown(retryCtx, writeCtx)
-		cancelRetry()
-		cancelWrite()
+		// Bound the final retry of pending settle differences so the drain and
+		// last totals line finish well inside FailStop.
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), settleDrainBound(p.failStop, cfg.Stopping))
+		e.WaitSettles(drainCtx)
+		e.WaitHeartbeats(drainCtx)
+		cancelDrain()
+		// The timed passes' last counts, after their queued lines, once no
+		// handler can time another (pass_timing.go).
+		e.FlushPasses()
 		close(followed)
 		transport.CloseIdleConnections()
 		return nil
@@ -1025,30 +1023,6 @@ func settleDrainBound(failStop, stopping time.Duration) time.Duration {
 		bound = def
 	}
 	return bound
-}
-
-// shutdownWriteBound is the single bound shorter than FailStop covering both
-// pending settle retries and all shutdown output writes (heartbeat lines,
-// settle flush, totals, and pass counts). When retryBound spends its budget on
-// Spanner RPCs, a brief tail gives a healthy output sink room to finish writing
-// final lines while a wedged sink still ends well before FailStop.
-func shutdownWriteBound(failStop, stopping, retryBound time.Duration) time.Duration {
-	if failStop <= 0 {
-		failStop = FailStop
-	}
-	if stopping <= 0 {
-		stopping = defaultStopping
-	}
-	rem := failStop - stopping
-	if rem <= 0 {
-		return 0
-	}
-	spare := rem - retryBound
-	if spare <= 0 {
-		return retryBound
-	}
-	grace := min(time.Second, spare/2)
-	return retryBound + grace
 }
 
 // fail ends the process with err, the first failure kept; the first arms

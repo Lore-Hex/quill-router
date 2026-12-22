@@ -467,7 +467,7 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 }
 
 func (s *settles) logDiff(authID, what string, pyStatus int, members string) {
-	s.writeDiff(fmt.Sprintf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",
+	s.logDiffLine(fmt.Sprintf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",
 		authID, what, pyStatus, members))
 }
 

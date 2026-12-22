@@ -93,11 +93,6 @@ func newSettleTally() settleTally {
 	}
 }
 
-type settleLogEntry struct {
-	line       string
-	countApart bool
-}
-
 type settles struct {
 	cfg             SettleConfig
 	clock           func() time.Time
@@ -111,7 +106,7 @@ type settles struct {
 	dispositionWait time.Duration
 
 	// Lock order for settles: flushMu before mu, and mu before apartMu.
-	// diffMu is an independent leaf lock never held across network or store I/O.
+	// No path acquires a lock earlier in this order while holding a later one.
 	flushMu     sync.Mutex
 	flushedLast bool
 
@@ -133,23 +128,14 @@ type settles struct {
 	// queueing its line: a test's.
 	beforeApart func()
 
-	// The lines of settles counted apart (and final shutdown flush lines) wait
-	// here for the journal, and one goroutine at a time writes them in order,
-	// off the requests' own: a journal that is slow to take a line never holds
-	// the answer that a request passes on to its caller, which is complete only
-	// once its handler has returned.
+	// The lines of settles counted apart wait here for the journal, and one
+	// goroutine at a time writes them in order, off the requests' own: a journal
+	// that is slow to take a line never holds the answer that a request passes on
+	// to its caller, which is complete only once its handler has returned.
 	apartMu      sync.Mutex
-	apartDone    chan struct{}
-	apartQueue   []settleLogEntry
-	apartQueued  int
+	apartIdle    *sync.Cond
+	apartQueue   []string
 	apartWriting bool
-
-	// Difference error lines wait here so a wedged diff sink never blocks
-	// settle comparisons or shutdown Spanner drains.
-	diffMu      sync.Mutex
-	diffDone    chan struct{}
-	diffQueue   []string
-	diffWriting bool
 }
 
 func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...any),
@@ -191,6 +177,7 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		totals:          map[string]int64{},
 		heldBack:        map[string]int64{},
 	}
+	s.apartIdle = sync.NewCond(&s.apartMu)
 	return s, nil
 }
 
@@ -231,113 +218,39 @@ func (r *settleReq) finish(authID, end string) {
 func (s *settles) writeApart(line string) {
 	s.apartMu.Lock()
 	defer s.apartMu.Unlock()
-	if s.apartQueued >= maxSettleApartQueued {
+	if len(s.apartQueue) >= maxSettleApartQueued {
 		return
 	}
-	s.apartQueue = append(s.apartQueue, settleLogEntry{line: line, countApart: true})
-	s.apartQueued++
+	s.apartQueue = append(s.apartQueue, line)
 	if !s.apartWriting {
 		s.apartWriting = true
-		s.apartDone = make(chan struct{})
-		go s.writeAparts(s.apartDone)
+		go s.writeAparts()
 	}
 }
 
 // writeAparts writes the queued lines in order until none is left.
-func (s *settles) writeAparts(done chan struct{}) {
+func (s *settles) writeAparts() {
 	for {
 		s.apartMu.Lock()
 		if len(s.apartQueue) == 0 {
 			s.apartWriting = false
-			close(done)
+			s.apartIdle.Broadcast()
 			s.apartMu.Unlock()
 			return
 		}
-		entry := s.apartQueue[0]
+		line := s.apartQueue[0]
 		s.apartQueue = s.apartQueue[1:]
-		if entry.countApart {
-			s.apartQueued--
-		}
 		s.apartMu.Unlock()
-		s.logf("%s", entry.line)
+		s.logf("%s", line)
 	}
 }
 
-func (s *settles) apartDoneCh() <-chan struct{} {
+// waitAparts returns once every line queued so far has been written.
+func (s *settles) waitAparts() {
 	s.apartMu.Lock()
 	defer s.apartMu.Unlock()
-	if !s.apartWriting {
-		return nil
-	}
-	return s.apartDone
-}
-
-// writeDiff queues a settle difference line for the journal and returns at once.
-func (s *settles) writeDiff(line string) {
-	s.diffMu.Lock()
-	defer s.diffMu.Unlock()
-	if len(s.diffQueue) >= maxSettleApartQueued {
-		return
-	}
-	s.diffQueue = append(s.diffQueue, line)
-	if !s.diffWriting {
-		s.diffWriting = true
-		s.diffDone = make(chan struct{})
-		go s.writeDiffs(s.diffDone)
-	}
-}
-
-func (s *settles) writeDiffs(done chan struct{}) {
-	for {
-		s.diffMu.Lock()
-		if len(s.diffQueue) == 0 {
-			s.diffWriting = false
-			close(done)
-			s.diffMu.Unlock()
-			return
-		}
-		line := s.diffQueue[0]
-		s.diffQueue = s.diffQueue[1:]
-		s.diffMu.Unlock()
-		s.logDiffLine(line)
-	}
-}
-
-func (s *settles) diffDoneCh() <-chan struct{} {
-	s.diffMu.Lock()
-	defer s.diffMu.Unlock()
-	if !s.diffWriting {
-		return nil
-	}
-	return s.diffDone
-}
-
-func (s *settles) waitDiffs(ctx context.Context) {
-	done := s.diffDoneCh()
-	if done == nil {
-		return
-	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-}
-
-// waitAparts returns once every apart and diff line queued so far has been written.
-func (s *settles) waitAparts() {
-	for {
-		done := s.apartDoneCh()
-		if done == nil {
-			break
-		}
-		<-done
-	}
-	for {
-		done := s.diffDoneCh()
-		if done == nil {
-			break
-		}
-		<-done
+	for s.apartWriting {
+		s.apartIdle.Wait()
 	}
 }
 
@@ -461,41 +374,21 @@ func (s *settles) run(ctx context.Context) {
 // store's client closes.
 func (e *Edge) WaitSettles(ctx context.Context) {
 	if s := e.settles; s != nil {
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		s.inflight.Wait()
-		hadBudget := ctx.Err() == nil
+		s.waitAparts()
 		s.retryPendingDiffs(ctx, true)
-		flushDone := s.flushAsync(true)
-		diffDone := s.diffDoneCh()
-		waitCtx := ctx
-		if hadBudget && ctx.Err() != nil {
-			var cancel context.CancelFunc
-			waitCtx, cancel = context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-		}
-		if diffDone != nil {
-			select {
-			case <-diffDone:
-			case <-waitCtx.Done():
-				return
-			}
-		}
-		if flushDone != nil {
-			select {
-			case <-flushDone:
-			case <-waitCtx.Done():
-			}
-		}
+		s.flush(true)
 	}
 }
 
-func (s *settles) snapshotFlush(last bool) (periodLine, totalLine string, ok bool) {
+// flush writes the period's counts, which start again, and the totals, which are
+// whole in every line: the next has what a lost one had. After last=1 is written,
+// no further line is written.
+func (s *settles) flush(last bool) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	if s.flushedLast {
-		return "", "", false
+		return
 	}
 	// The time, totals and held-back counts are taken under the lock that a
 	// count takes: none comes between them, so a line has exactly what was
@@ -507,55 +400,15 @@ func (s *settles) snapshotFlush(last bool) (periodLine, totalLine string, ok boo
 	totals := jsonOf(s.totals)
 	heldBack := jsonOf(s.heldBack)
 	s.mu.Unlock()
+	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
+		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
 	ended := 0
 	if last {
 		ended = 1
 		s.flushedLast = true
 	}
-	periodLine = fmt.Sprintf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
-		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
-	totalLine = fmt.Sprintf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s",
+	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s",
 		s.process, ended, at, totals, heldBack)
-	return periodLine, totalLine, true
-}
-
-// flush writes the period's counts, which start again, and the totals, which are
-// whole in every line: the next has what a lost one had. After last=1 is written,
-// no further line is written.
-func (s *settles) flush(last bool) {
-	if !last {
-		periodLine, totalLine, ok := s.snapshotFlush(false)
-		if !ok {
-			return
-		}
-		s.logf("%s", periodLine)
-		s.logf("%s", totalLine)
-		return
-	}
-	if done := s.flushAsync(true); done != nil {
-		<-done
-	}
-	s.waitDiffs(context.Background())
-}
-
-func (s *settles) flushAsync(last bool) <-chan struct{} {
-	periodLine, totalLine, ok := s.snapshotFlush(last)
-	if !ok {
-		return s.apartDoneCh()
-	}
-	s.apartMu.Lock()
-	s.apartQueue = append(s.apartQueue,
-		settleLogEntry{line: periodLine},
-		settleLogEntry{line: totalLine},
-	)
-	if !s.apartWriting {
-		s.apartWriting = true
-		s.apartDone = make(chan struct{})
-		go s.writeAparts(s.apartDone)
-	}
-	done := s.apartDone
-	s.apartMu.Unlock()
-	return done
 }
 
 func settleWire(h http.Header) string {

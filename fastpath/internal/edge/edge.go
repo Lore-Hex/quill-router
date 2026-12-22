@@ -900,56 +900,6 @@ func ParseBootHeader(value string) (kid string, sig []byte, ok bool) {
 	return kid, sig, true
 }
 
-// WaitEdgeShutdown drains pending settle comparisons, heartbeat comparisons,
-// and all shutdown output writes (heartbeat diff lines, settle apart and diff
-// lines, final settle and heartbeat totals, and pass counts). Spanner work
-// completes before returning (with pending settle retries bounded by retryCtx)
-// so the store can safely close, and all output writes share the single bound
-// writeCtx so one wedged output sink cannot hold shutdown past the bound.
-func (e *Edge) WaitEdgeShutdown(retryCtx, writeCtx context.Context) {
-	if retryCtx == nil {
-		retryCtx = context.Background()
-	}
-	if writeCtx == nil {
-		writeCtx = context.Background()
-	}
-	if s := e.settles; s != nil {
-		s.inflight.Wait()
-		s.retryPendingDiffs(retryCtx, true)
-	}
-	if h := e.heartbeats; h != nil {
-		h.inflight.Wait()
-		h.readWG.Wait()
-	}
-	var waits []<-chan struct{}
-	if s := e.settles; s != nil {
-		if d := s.flushAsync(true); d != nil {
-			waits = append(waits, d)
-		}
-		if d := s.diffDoneCh(); d != nil {
-			waits = append(waits, d)
-		}
-	}
-	if h := e.heartbeats; h != nil {
-		if d := h.flushAsync(true); d != nil {
-			waits = append(waits, d)
-		}
-		if d := h.lineDoneCh(); d != nil {
-			waits = append(waits, d)
-		}
-	}
-	if d := e.flushPassesAsync(); d != nil {
-		waits = append(waits, d)
-	}
-	for _, ch := range waits {
-		select {
-		case <-ch:
-		case <-writeCtx.Done():
-			return
-		}
-	}
-}
-
 // Digest is what the enclave signs (boot_auth_digest): the SHA-256 of the
 // domain, the method in upper case, the path and the SHA-256 of the exact
 // body bytes.
