@@ -7,6 +7,7 @@ docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
     close_off.py waiting FIRST LAST
     close_off.py windows --from S --through R (--day-end E | --of N) [--too-large N] FILE
     close_off.py held-back --from S --to E [--short N] [--need N] FILE
+    close_off.py heartbeat-apart --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
 `age` reads Cloud Monitoring's answer for the `auditor` subscription's
 `oldest_unacked_message_age` in the given project (production by default), and
@@ -57,11 +58,22 @@ which refuses the read: the runbook runs this only after a read that is whole.
 An input that is not whole, or says what cannot be, refuses the read (exit 2):
 nothing is summed around it. Exit 1 is a read that was made and does not pass;
 0 is one that does.
+
+`heartbeat-apart` checks step 12's gate for streams counted apart by
+`comparison_day.py --of heartbeat --apart` (no_verdict, decided, other_sequence,
+not_asked): each authorization must end in its lease's books within 15 minutes
+of its hold's end of life (a finished winner in `tr_lease_winners`), or with no
+winner as released from an auditor-closed lease within 2 hours 31 minutes of
+its lease's expiry (`MaxLife + Grace + DrainOverdue`). It reads batched gcloud
+`--format=json` answers for the authorizations and their leases' winners,
+refuses incomplete or contradictory answers (exit 2), and prints counts with no
+ids.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import re
@@ -185,6 +197,45 @@ READ_COLUMNS = (
 )
 READ_FIELDS = tuple(name for name, _ in READ_COLUMNS)
 READ_KINDS = ("undecided", "waiting")
+_CANONICAL_INT64 = re.compile(r"0|[1-9][0-9]{0,18}")
+# docs/design/fast-admission-terminals.md, section 8, step 12:
+# winner within hold end_of_life + 15 minutes; closed-lease release within
+# expiry + MaxLife (2h20m) + Grace (1m) + DrainOverdue (10m) = 2h31m
+# (fastpath/internal/service/service.go).
+APART_WINNER_ALLOWANCE_SECONDS = 900
+APART_CLOSED_ALLOWANCE_SECONDS = 2 * 3600 + 20 * 60 + 60 + 10 * 60
+APART_WINNER_KINDS = frozenset({"settle", "refund", "reap", "release"})
+APART_LEASE_STATES = frozenset({"open", "draining", "closed"})
+APART_CLOSE_KINDS = frozenset({"auditor", "operator"})
+APART_AUTH_COLUMNS = (
+    ("authorization_id", "STRING"),
+    ("workspace_id", "STRING"),
+    ("lease_id", "STRING"),
+    ("fastpath_envelope", "STRING"),
+    ("fastpath_end_of_life", "STRING"),
+    ("state", "STRING"),
+    ("close_kind", "STRING"),
+    ("expiry", "TIMESTAMP"),
+    ("closed_at", "TIMESTAMP"),
+)
+APART_WINNER_COLUMNS = (
+    ("workspace_id", "STRING"),
+    ("lease_id", "STRING"),
+    ("pack_count", "INT64"),
+    ("commit_version", "INT64"),
+    ("winner_count", "INT64"),
+    ("pack_winner_count", "INT64"),
+    ("work_done_at", "TIMESTAMP"),
+    ("w_pos", "INT64"),
+    ("lease_auth", "STRING"),
+    ("kind", "STRING"),
+)
+_ENVELOPE_REQUIRED = frozenset({"a", "w", "l", "o", "e", "s", "eol"})
+_ENVELOPE_ALLOWED = _ENVELOPE_REQUIRED | {"r"}
+_ADMISSION_HEX = re.compile(r"[0-9a-f]{64}")
+_ROW_EOL = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{6}))?(Z|([+-])(\d{2}):(\d{2})(?::(\d{2}))?)$"
+)
 
 
 class Refused(Exception):
@@ -650,8 +701,14 @@ Waiting = tuple[int, set[tuple[str, str, int]]]
 READ_METADATA_EMPTY = ("transaction", "undeclaredParameters")
 
 
-def read_store(text: str, what: str) -> Waiting:
-    """How many rows of the close-off's read say `undecided`, and the packs that wait."""
+def _read_result_set(
+    text: str,
+    what: str,
+    columns: Sequence[tuple[str, str]],
+    *,
+    columns_error: str,
+) -> list[list[Any]]:
+    """Parse one whole gcloud Spanner ResultSet JSON answer with exact columns."""
     data = _json(text, what)
     if not isinstance(data, dict):
         raise Refused(f"{what}: not a JSON object")
@@ -663,23 +720,45 @@ def read_store(text: str, what: str) -> Waiting:
     extra = sorted(set(data) - {"metadata", "rows"})
     if extra:
         raise Refused(f"{what}: not a whole result: it has {extra[0]}, which the read's answer has not")
-    # And its metadata is the read's, whole: the five columns with their
+    # And its metadata is the read's, whole: the expected columns with their
     # types and nothing beside them at any depth, and the two members that
     # the command prints beside them, each empty as it prints it for a read
     # with no parameter and no transaction of its own. A member more, or
     # one of the two fewer, is of an answer that is not this read's as the
     # command prints it, whatever it says.
     metadata = data.get("metadata")
-    columns = {"fields": [{"name": name, "type": {"code": code}} for name, code in READ_COLUMNS]}
-    if metadata != {"rowType": columns, **dict.fromkeys(READ_METADATA_EMPTY, {})}:
-        raise Refused(f"{what}: not an answer of the close-off's read, with its five columns and types")
+    row_type = {"fields": [{"name": name, "type": {"code": code}} for name, code in columns]}
+    if metadata != {"rowType": row_type, **dict.fromkeys(READ_METADATA_EMPTY, {})}:
+        raise Refused(columns_error)
     rows = data.get("rows", [])
     if not isinstance(rows, list):
         raise Refused(f"{what}: rows that are not a list")
+    width = len(columns)
+    for row in rows:
+        if not isinstance(row, list) or len(row) != width:
+            raise Refused(f"{what}: a row that is not one of the read's")
+    return rows
+
+
+def _canonical_int64(raw: Any) -> int | None:
+    if not isinstance(raw, str) or not _CANONICAL_INT64.fullmatch(raw):
+        return None
+    value = int(raw)
+    return value if value < (1 << 63) else None
+
+
+def read_store(text: str, what: str) -> Waiting:
+    """How many rows of the close-off's read say `undecided`, and the packs that wait."""
+    rows = _read_result_set(
+        text,
+        what,
+        READ_COLUMNS,
+        columns_error=f"{what}: not an answer of the close-off's read, with its five columns and types",
+    )
     undecided = 0
     waiting: set[tuple[str, str, int]] = set()
     for row in rows:
-        if not isinstance(row, list) or len(row) != len(READ_FIELDS) or row[0] not in READ_KINDS:
+        if row[0] not in READ_KINDS:
             raise Refused(f"{what}: a row that is not one of the read's")
         kind, workspace, lease, authorization, version = row
         if not all(isinstance(value, str) and value for value in (workspace, lease)):
@@ -688,15 +767,10 @@ def read_store(text: str, what: str) -> Waiting:
             if not isinstance(authorization, str) or not authorization or version is not None:
                 raise Refused(f"{what}: an undecided row without its authorization")
             undecided += 1
-        elif (
-            authorization is not None
-            or not isinstance(version, str)
-            or not re.fullmatch(r"0|[1-9][0-9]{0,18}", version)
-            or int(version) >= 1 << 63
-        ):
+        elif authorization is not None or (parsed := _canonical_int64(version)) is None:
             raise Refused(f"{what}: a pack that waits without its canonical INT64 version")
         else:
-            pack = (workspace, lease, int(version))
+            pack = (workspace, lease, parsed)
             if pack in waiting:
                 raise Refused(f"{what}: a pack that waits twice")
             waiting.add(pack)
@@ -728,13 +802,429 @@ def close_waiting(first: Waiting, last: Waiting) -> dict[str, Any]:
     }
 
 
-def _moment(raw: Any) -> tuple[dt.datetime, int]:
+def _moment(raw: Any, *, error: str = "a point without its time or its age in whole seconds") -> tuple[dt.datetime, int]:
     """An RFC 3339 UTC timestamp with up to nine ASCII fractional digits, as
     (whole second, nanoseconds)."""
     found = ENTRY_TIME.fullmatch(raw) if isinstance(raw, str) else None
     if not found:
-        raise Refused("a point without its time or its age in whole seconds")
+        raise Refused(error)
     return instant(found[1] + "Z"), int(f"{found[2] or '':0<9}")
+
+
+def _within(
+    done: tuple[dt.datetime, int],
+    base: tuple[dt.datetime, int],
+    allowance_seconds: int,
+) -> bool:
+    """Whether `done` is no later than `base` plus `allowance_seconds`, to the nanosecond."""
+    delta_ns = ((done[0] - base[0]) // dt.timedelta(seconds=1)) * 1_000_000_000 + (done[1] - base[1])
+    return delta_ns <= allowance_seconds * 1_000_000_000
+
+
+def _b64url_canonical(part: str, expected_len: int | None = None) -> bytes | None:
+    """Decode unpadded base64url only in its canonical encoding."""
+    if not part or "=" in part or not re.fullmatch(r"[A-Za-z0-9_-]+", part):
+        return None
+    pad = "=" * (-len(part) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(part + pad)
+    except ValueError:
+        return None
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != part:
+        return None
+    if expected_len is not None and len(raw) != expected_len:
+        return None
+    return raw
+
+
+def _lease_of_auth_id(lease_auth: str) -> str | None:
+    """Return the 22-char lease id embedded in a 48-char gwa- lease auth id
+    (fastpath/internal/store/ids.go), or None."""
+    if len(lease_auth) != 48 or not lease_auth.startswith("gwa-"):
+        return None
+    lease_part = lease_auth[4:26]
+    rand_part = lease_auth[26:48]
+    if _b64url_canonical(lease_part, 16) is None or _b64url_canonical(rand_part, 16) is None:
+        return None
+    return lease_part
+
+
+def _ends_at(row_eol: str, env_eol: tuple[dt.datetime, int]) -> bool:
+    """Whether `row_eol` equals `env_eol` truncated to microseconds in the exact
+    format written by both admission writers (gwauth.EndOfLifeText and
+    compare_record.go endsAt)."""
+    match = _ROW_EOL.fullmatch(row_eol)
+    if match is None:
+        return False
+    base_str, frac, zone, sign, tz_h, tz_m, tz_s = match.groups()
+    if frac == "000000":
+        return False
+    try:
+        local = dt.datetime.strptime(base_str, "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    if zone == "Z":
+        offset_seconds = 0
+    else:
+        hh = int(tz_h)
+        mm = int(tz_m)
+        ss = int(tz_s) if tz_s is not None else 0
+        if hh > 23 or mm > 59 or ss > 59:
+            return False
+        if tz_s is not None and ss == 0:
+            return False
+        offset_seconds = hh * 3600 + mm * 60 + ss
+        if offset_seconds == 0:
+            return False
+        if sign == "-":
+            offset_seconds = -offset_seconds
+    utc_second = (local - dt.timedelta(seconds=offset_seconds)).replace(tzinfo=dt.UTC)
+    row_micros = int(frac) if frac is not None else 0
+    return utc_second == env_eol[0] and row_micros == env_eol[1] // 1000
+
+
+def _decode_envelope(raw: str) -> tuple[str, str, str, tuple[dt.datetime, int]] | None:
+    """Decode the v1 stream envelope's unsealed middle JSON and validate all
+    required fields and invariants (fastpath/internal/frontdoor/envelope.go)."""
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return None
+    payload_bytes = _b64url_canonical(parts[1])
+    if payload_bytes is None or _b64url_canonical(parts[2], 32) is None:
+        return None
+    try:
+        body = _json(payload_bytes.decode("utf-8"), "envelope")
+    except (Refused, UnicodeDecodeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    keys = set(body)
+    if not (_ENVELOPE_REQUIRED <= keys <= _ENVELOPE_ALLOWED):
+        return None
+    lease_auth = body["a"]
+    workspace = body["w"]
+    lease = body["l"]
+    owner = body["o"]
+    estimate = body["e"]
+    stream = body["s"]
+    eol_raw = body["eol"]
+    if not all(isinstance(v, str) and v for v in (lease_auth, workspace, lease, owner, eol_raw)):
+        return None
+    if type(estimate) is not int or not (0 <= estimate < (1 << 63)):
+        return None
+    if stream is not True:
+        return None
+    if "r" in body:
+        admission = body["r"]
+        if not isinstance(admission, str) or _ADMISSION_HEX.fullmatch(admission) is None:
+            return None
+    assert isinstance(lease_auth, str) and isinstance(workspace, str) and isinstance(lease, str)
+    if _lease_of_auth_id(lease_auth) != lease:
+        return None
+    try:
+        eol = _moment(eol_raw, error="envelope eol")
+    except Refused:
+        return None
+    if eol[0].year < 1970:
+        return None
+    return lease_auth, workspace, lease, eol
+
+
+def read_heartbeat_comparison(text: str, what: str = "comparison") -> int:
+    """Read the successful comparison_day.py --of heartbeat JSON output and
+    return its reported count of apart authorizations."""
+    data = _json(text, what)
+    if not isinstance(data, dict):
+        raise Refused(f"{what}: not a JSON object")
+    if data.get("of") != "heartbeat":
+        raise Refused(f"{what}: not a heartbeat comparison result")
+    if data.get("whole") is not True or data.get("counts") is not True:
+        raise Refused(f"{what}: comparison did not pass")
+    if data.get("faults") != 0 or data.get("wrong") != {}:
+        raise Refused(f"{what}: comparison reported faults or wrong ends")
+    apart_count = data.get("apart")
+    if type(apart_count) is not int or apart_count < 0:
+        raise Refused(f"{what}: missing non-negative apart count")
+    return apart_count
+
+
+def read_apart_ids(lines: Iterable[str]) -> list[str]:
+    """Read one authorization id per line from comparison_day.py --apart."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for number, raw in enumerate(lines, 1):
+        text = raw.rstrip("\r\n")
+        if not text:
+            raise Refused(f"apart line {number}: empty line")
+        if not re.fullmatch(r"[!-~]{1,128}", text):
+            raise Refused(f"apart line {number}: not a single authorization id")
+        if text in seen:
+            raise Refused("apart file names an authorization twice")
+        seen.add(text)
+        ids.append(text)
+    return ids
+
+
+def read_apart_auths(files: Sequence[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    """Read batched authorization + lease answers for heartbeat-apart."""
+    out: dict[str, dict[str, Any]] = {}
+    for what, text in files:
+        rows = _read_result_set(
+            text,
+            what,
+            APART_AUTH_COLUMNS,
+            columns_error=f"{what}: not an answer of the heartbeat-apart authorizations read",
+        )
+        for row in rows:
+            auth_id, workspace, lease, envelope, end_of_life, state, close_kind, expiry, closed_at = row
+            if not (isinstance(auth_id, str) and auth_id and isinstance(workspace, str) and workspace):
+                raise Refused(f"{what}: a row without its authorization or workspace")
+            for optional in (lease, envelope, end_of_life, state, close_kind, expiry, closed_at):
+                if optional is not None and not isinstance(optional, str):
+                    raise Refused(f"{what}: a column value of the wrong type")
+            if state is None:
+                if any(v is not None for v in (close_kind, expiry, closed_at)):
+                    raise Refused(f"{what}: lease fields present with no lease state")
+                parsed_expiry = None
+                parsed_closed = None
+            else:
+                if state not in APART_LEASE_STATES or not lease:
+                    raise Refused(f"{what}: invalid lease state or missing lease id")
+                if expiry is None:
+                    raise Refused(f"{what}: a lease row without its expiry")
+                parsed_expiry = _moment(expiry, error=f"{what}: invalid lease expiry timestamp")
+                if state == "closed":
+                    if closed_at is None or close_kind not in APART_CLOSE_KINDS:
+                        raise Refused(f"{what}: a closed lease without its closed_at or valid close_kind")
+                    parsed_closed = _moment(closed_at, error=f"{what}: invalid lease closed_at timestamp")
+                else:
+                    if closed_at is not None or close_kind is not None:
+                        raise Refused(f"{what}: an unclosed lease carrying closed_at or close_kind")
+                    parsed_closed = None
+            entry = {
+                "workspace_id": workspace,
+                "lease_id": lease,
+                "envelope": envelope,
+                "end_of_life": end_of_life,
+                "state": state,
+                "close_kind": close_kind,
+                "expiry": parsed_expiry,
+                "closed_at": parsed_closed,
+            }
+            if auth_id in out:
+                raise Refused(f"{what}: duplicate or conflicting rows for one authorization")
+            out[auth_id] = entry
+    return out
+
+
+ApartWinners = dict[tuple[str, str, str], dict[int, tuple[str, tuple[dt.datetime, int] | None]]]
+
+
+def read_apart_winners(
+    files: Sequence[tuple[str, str]],
+) -> tuple[set[tuple[str, str]], ApartWinners]:
+    """Read batched lease + pack + winner answers for heartbeat-apart,
+    verifying complete pack coverage per lease and complete winner coverage per
+    pack while distinguishing verified empty packs from malformed ones."""
+    lease_pack_counts: dict[tuple[str, str], int] = {}
+    zero_pack_leases: set[tuple[str, str]] = set()
+    pack_meta: dict[tuple[str, str, int], tuple[int, tuple[dt.datetime, int] | None]] = {}
+    pack_positions: dict[tuple[str, str, int], dict[int, tuple[str, str]]] = {}
+    pack_auths: dict[tuple[str, str, int], set[str]] = {}
+    empty_packs: set[tuple[str, str, int]] = set()
+    winners: ApartWinners = {}
+    for what, text in files:
+        rows = _read_result_set(
+            text,
+            what,
+            APART_WINNER_COLUMNS,
+            columns_error=f"{what}: not an answer of the heartbeat-apart winners read",
+        )
+        for row in rows:
+            (
+                workspace,
+                lease,
+                pack_count_raw,
+                commit_version,
+                winner_count_raw,
+                pack_winner_count_raw,
+                work_done_at,
+                w_pos_raw,
+                lease_auth,
+                kind,
+            ) = row
+            if not (isinstance(workspace, str) and workspace and isinstance(lease, str) and lease):
+                raise Refused(f"{what}: a winner row without its lease")
+            pack_count = _canonical_int64(pack_count_raw)
+            if pack_count is None:
+                raise Refused(f"{what}: a lease without a canonical INT64 pack_count")
+            lease_key = (workspace, lease)
+            prior_pack_count = lease_pack_counts.get(lease_key)
+            if prior_pack_count is not None and prior_pack_count != pack_count:
+                raise Refused(f"{what}: conflicting pack_count values for one lease")
+            lease_pack_counts[lease_key] = pack_count
+            if pack_count == 0:
+                if any(
+                    v is not None
+                    for v in (
+                        commit_version,
+                        winner_count_raw,
+                        pack_winner_count_raw,
+                        work_done_at,
+                        w_pos_raw,
+                        lease_auth,
+                        kind,
+                    )
+                ):
+                    raise Refused(f"{what}: pack or winner fields present for a zero-pack lease")
+                if lease_key in zero_pack_leases:
+                    raise Refused(f"{what}: duplicate zero-pack row for one lease")
+                zero_pack_leases.add(lease_key)
+                continue
+            version = _canonical_int64(commit_version)
+            if version is None:
+                raise Refused(f"{what}: a pack without a canonical INT64 commit_version")
+            winner_count = _canonical_int64(winner_count_raw)
+            if winner_count is None:
+                raise Refused(f"{what}: a pack without a canonical INT64 winner_count")
+            pack_winner_count = _canonical_int64(pack_winner_count_raw)
+            if pack_winner_count is None or pack_winner_count != winner_count:
+                raise Refused(f"{what}: malformed pack or pack winner count mismatch")
+            done = (
+                _moment(work_done_at, error=f"{what}: invalid winner work_done_at timestamp")
+                if work_done_at is not None
+                else None
+            )
+            pack_key = (workspace, lease, version)
+            meta = (winner_count, done)
+            prior_meta = pack_meta.get(pack_key)
+            if prior_meta is not None and prior_meta != meta:
+                raise Refused(f"{what}: conflicting pack metadata for one pack")
+            pack_meta[pack_key] = meta
+            if winner_count == 0:
+                if any(v is not None for v in (w_pos_raw, lease_auth, kind)):
+                    raise Refused(f"{what}: winner fields present in an empty pack")
+                if pack_key in empty_packs:
+                    raise Refused(f"{what}: duplicate empty pack row")
+                empty_packs.add(pack_key)
+                continue
+            pos = _canonical_int64(w_pos_raw)
+            if pos is None or pos >= winner_count:
+                raise Refused(f"{what}: a winner without a valid w_pos within winner_count")
+            if not isinstance(lease_auth, str) or _lease_of_auth_id(lease_auth) != lease:
+                raise Refused(f"{what}: a winner whose lease_auth does not belong to its lease")
+            if kind not in APART_WINNER_KINDS:
+                raise Refused(f"{what}: a winner with an unknown kind")
+            positions = pack_positions.setdefault(pack_key, {})
+            if pos in positions:
+                raise Refused(f"{what}: duplicate or conflicting winner rows for one pack position")
+            seen_auths = pack_auths.setdefault(pack_key, set())
+            if lease_auth in seen_auths:
+                raise Refused(f"{what}: a pack decides one lease authorization twice")
+            positions[pos] = (lease_auth, kind)
+            seen_auths.add(lease_auth)
+            winners.setdefault((workspace, lease, lease_auth), {})[version] = (kind, done)
+
+    packs_by_lease: dict[tuple[str, str], set[int]] = {}
+    for ws, lease, version in pack_meta:
+        packs_by_lease.setdefault((ws, lease), set()).add(version)
+    for lease_key, expected_packs in lease_pack_counts.items():
+        seen_versions = packs_by_lease.get(lease_key, set())
+        if len(seen_versions) != expected_packs:
+            raise Refused("winners input does not include every pack of a queried lease")
+        for version in seen_versions:
+            pack_key = (lease_key[0], lease_key[1], version)
+            expected_winners, _done = pack_meta[pack_key]
+            if expected_winners > 0:
+                positions = pack_positions.get(pack_key, {})
+                if len(positions) != expected_winners or set(positions) != set(range(expected_winners)):
+                    raise Refused("winners input does not include every winner of a pack")
+    return set(lease_pack_counts), winners
+
+
+def close_heartbeat_apart(
+    apart_ids: Sequence[str],
+    auths: Mapping[str, Mapping[str, Any]],
+    queried_leases: set[tuple[str, str]],
+    winners_by_auth: Mapping[tuple[str, str, str], Mapping[int, tuple[str, tuple[dt.datetime, int] | None]]],
+) -> dict[str, Any]:
+    """Verify every stream in apart_ids ended in its lease's books in time."""
+    counts = {
+        "apart": len(apart_ids),
+        "winners": 0,
+        "closed_released": 0,
+        "missing_auth": 0,
+        "bad_envelope": 0,
+        "missing_lease": 0,
+        "duplicate_winner": 0,
+        "winner_pending": 0,
+        "winner_late": 0,
+        "still_open": 0,
+        "operator_closed": 0,
+        "closed_late": 0,
+    }
+    claimed_lease_auths: set[str] = set()
+    for auth_id in apart_ids:
+        row = auths.get(auth_id)
+        if row is None:
+            counts["missing_auth"] += 1
+            continue
+        envelope_raw = row["envelope"]
+        eol_raw = row["end_of_life"]
+        lease_id = row["lease_id"]
+        if not (envelope_raw and eol_raw and lease_id):
+            counts["bad_envelope"] += 1
+            continue
+        decoded = _decode_envelope(envelope_raw)
+        if decoded is None:
+            counts["bad_envelope"] += 1
+            continue
+        lease_auth, env_ws, env_lease, env_eol = decoded
+        if env_ws != row["workspace_id"] or env_lease != lease_id or not _ends_at(eol_raw, env_eol):
+            counts["bad_envelope"] += 1
+            continue
+        if lease_auth in claimed_lease_auths:
+            raise Refused("more than one apart authorization claims the same lease authorization")
+        claimed_lease_auths.add(lease_auth)
+        if row["state"] is None:
+            counts["missing_lease"] += 1
+            continue
+        lease_key = (row["workspace_id"], lease_id)
+        if lease_key not in queried_leases:
+            raise Refused("winners input does not cover every lease named by the apart authorizations")
+        packs = winners_by_auth.get((row["workspace_id"], lease_id, lease_auth), {})
+        if len(packs) > 1:
+            counts["duplicate_winner"] += 1
+        elif len(packs) == 1:
+            _kind, done_at = next(iter(packs.values()))
+            if done_at is None:
+                counts["winner_pending"] += 1
+            elif _within(done_at, env_eol, APART_WINNER_ALLOWANCE_SECONDS):
+                counts["winners"] += 1
+            else:
+                counts["winner_late"] += 1
+        elif row["state"] != "closed":
+            counts["still_open"] += 1
+        elif row["close_kind"] != "auditor":
+            counts["operator_closed"] += 1
+        elif _within(row["closed_at"], row["expiry"], APART_CLOSED_ALLOWANCE_SECONDS):
+            counts["closed_released"] += 1
+        else:
+            counts["closed_late"] += 1
+
+    fault_labels = (
+        ("missing_auth", "apart authorizations were not found in tr_gateway_authorization"),
+        ("bad_envelope", "apart authorizations lacked a matching envelope and end_of_life"),
+        ("missing_lease", "apart authorizations named no row in tr_lease"),
+        ("duplicate_winner", "apart authorizations had more than one winner pack in their lease"),
+        ("winner_pending", "apart authorizations had a winner whose work_done_at is still null"),
+        ("winner_late", "apart authorizations had a winner done past end_of_life plus 15 minutes"),
+        ("still_open", "apart authorizations had no winner and an unclosed lease"),
+        ("operator_closed", "apart authorizations had no winner and an operator-closed lease"),
+        ("closed_late", "apart authorizations had no winner and a lease closed past expiry plus 2h31m"),
+    )
+    faults = [f"{counts[key]} {label}" for key, label in fault_labels if counts[key]]
+    return {**counts, "faults": faults}
 
 
 def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dict[str, Any]:
@@ -865,6 +1355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--short", type=_count, default=0)
     held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
     held.add_argument("file")
+    hb_apart = commands.add_parser("heartbeat-apart")
+    hb_apart.add_argument("--comparison", required=True)
+    hb_apart.add_argument("--apart", required=True)
+    hb_apart.add_argument("--auths", action="append", default=[])
+    hb_apart.add_argument("--winners", action="append", default=[])
     args = parser.parse_args(argv)
 
     def text(path: str) -> str:
@@ -887,7 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 of=args.of,
                 too_large=args.too_large,
             )
-        else:
+        elif args.command == "held-back":
             result = close_held_back(
                 read_held_back(text(args.file).split("\n")),
                 start=instant(args.start),
@@ -895,6 +1390,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 short=args.short,
                 need=args.need,
             )
+        else:
+            expected_apart = read_heartbeat_comparison(text(args.comparison), "comparison")
+            apart_ids = read_apart_ids(text(args.apart).splitlines())
+            if len(apart_ids) != expected_apart:
+                raise Refused(
+                    f"apart file has {len(apart_ids)} authorizations, but comparison reported {expected_apart}"
+                )
+            if apart_ids and (not args.auths or not args.winners):
+                raise Refused("apart is not empty: --auths and --winners are needed")
+            auths = read_apart_auths([(f"auths file {i}", text(p)) for i, p in enumerate(args.auths, 1)])
+            queried_leases, winners_by_auth = read_apart_winners(
+                [(f"winners file {i}", text(p)) for i, p in enumerate(args.winners, 1)]
+            )
+            result = close_heartbeat_apart(apart_ids, auths, queried_leases, winners_by_auth)
     except (Refused, OSError, UnicodeDecodeError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

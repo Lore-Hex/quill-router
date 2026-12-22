@@ -302,7 +302,12 @@ reason Python maps it to (`stale_seq`, `already_terminal`,
 `out_of_cohort`), so `already_terminal` covers both a decided hold and a
 deadline that passed, or, once owners are asked by which rule
 (`TR_FASTPATH_HEARTBEAT_RULES`), by that rule: `stale_seq`,
-`endpoint_mismatch` or `usage_regression`.
+`endpoint_mismatch` or `usage_regression`. For a second-marked stream
+(`lease_mark = 'settle,hb'`, step 12), Python skips the row's transaction and
+runs its pure checks before forwarding to the owner, so `leased.accepted`,
+`leased.replay`, `leased.owner_unavailable`, `refused.python.<reason>` (for
+Python's pure checks), and `refused.owner.<reason>` (for owner-enforced rules)
+are counted directly without a row write.
 
 ### `heartbeat_rules`
 
@@ -320,6 +325,16 @@ looked up.
 INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}
 ```
 
+Once a process has ended at least one compared heartbeat (`same` or `differs`)
+for a stream in step 12's hundredth (`fastpath_marks.heartbeat_held_back_hour`),
+the line appends a second JSON object on the same line, keyed by end word and
+the stream's UTC admission hour (`<word>@YYYY-MM-DDTHH`, keeping the 28 most
+recent admission hours):
+
+```text
+INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...} held_back={"same@YYYY-MM-DDTHH":<n>,"differs@YYYY-MM-DDTHH":<n>,...}
+```
+
 `arrived` counts each heartbeat past the checks that `heartbeat_verdicts` names
 first, before anything is decided of it. Each is counted once more as it ends, by
 one word, so what `arrived` has above the sum of the others was in flight. One
@@ -331,11 +346,24 @@ that fails before it is known what it comes to ends `failed`.
 | `differs` | both held one sequence before and that is not so, or the owner did not say what it holds in a form that can be read; an error line `fastpath.heartbeat_rules_differ` names the authorization |
 | `other_sequence` | the two held another sequence before, so nothing is compared |
 | `decided` | the hold had its terminal already |
-| `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed |
-| `not_asked` | the row refused it by a rule that stays Python's |
+| `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed (also for a second-marked stream whose owner returned 503 with no verdict) |
+| `not_asked` | Python refused it by a rule that stays Python's (the row transaction or, on a second-marked stream, Python's pure checks before asking the owner) |
 | `not_leased` | no owner has the stream, whatever became of the heartbeat |
 | `not_taken` | refused before the row's transaction |
+| `heartbeat_marked` | the stream carries the second mark (`lease_mark = 'settle,hb'`), Python's pure checks passed, and the lease's owner returned a verdict (accepted or rejected) directly without a row transaction (step 12) |
 | `failed` | ended before any of these was known: a read or a transaction that broke |
+
+`held_back` counts only compared ends (`same` and `differs`) of heartbeats
+belonging to step 12's hundredth (a leased stream carrying `lease_mark =
+'settle'` alone whose workspace is second-marked, whose authorization id is
+held back at step 12, and whose `created_at` admission time is readable). Each
+key names the end word and UTC admission hour (`<word>@YYYY-MM-DDTHH`). Every
+count in `held_back` is also in `totals` (both cumulatively and per step
+between lines) and never includes `arrived`.
+`scripts/fastpath/comparison_day.py --of heartbeat --size` reads
+`heartbeat_marked` from `totals` and `same` plus `differs` from `held_back`
+entries whose admission hours fall within `[S, E)` to check a step 12 size's
+thousand owner verdicts and ten held-back compared.
 
 The four from `other_sequence` to `not_asked` are no differences, but step 12's
 gate asks what became of the stream of each, so each has a line of its own,
@@ -358,8 +386,8 @@ heartbeat did (section 8.1 of that design).
 ### `leased_wire`
 
 ```text
-settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
-settle_already_decided wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
+settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+|lease>
+settle_already_decided wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+|lease>
 authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_header>
 ```
 
@@ -401,8 +429,12 @@ that arrived just inside the ticket's window and waited in that queue can
 read `expired`, which makes the estimated `live` share look smaller rather
 than larger.
 
-`seq` is the last heartbeat on the row the settle read, by class. A
-heartbeat written while the settle ran is not in it.
+`seq` is the last heartbeat on the row the settle read, by class, or `lease`
+(`seq=lease`) when the authorization carried the second mark
+(`lease_mark = 'settle,hb'`, step 12), because second-marked heartbeats live in
+the lease and are not written to the row (their sequence classes are counted on
+the nodes' `fastpath owner:` and `fastpath drain_settle_seq:` lines in
+`fastpath-alerts.md`). A heartbeat written while the settle ran is not in it.
 
 `authorize` is counted once for each leased hold Python's authorize
 answered, by what it said of a ticket.

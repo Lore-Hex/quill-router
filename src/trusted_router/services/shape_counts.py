@@ -183,6 +183,11 @@ OWNER_RULE_VERDICTS = frozenset({"no_verdict", "decided", "other_sequence", "sam
 HEARTBEAT_RULE_ENDS = OWNER_RULE_VERDICTS | {
     "not_leased", "not_taken", "not_asked", "heartbeat_marked", "failed",
 }
+# Ends recorded in heartbeat_rules held_back={...} by UTC admission hour.
+HEARTBEAT_HELD_BACK_ENDS = frozenset({"same", "differs"})
+# Keep 28 UTC admission hours (a full 24-hour day plus margin) so worst-case
+# held_back + totals always stay strictly under LINE_BYTES.
+HEARTBEAT_HELD_BACK_HOURS = 28
 # A heartbeat the route answered and never gave to the row's transaction.
 HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at", "bad_usage"})
 
@@ -362,26 +367,47 @@ class RunningTotals:
     under LINE_BYTES. A name that was dropped is of longer ago than any reader
     takes."""
 
-    def __init__(self, metric: str, *, keep: int | None = None) -> None:
+    def __init__(
+        self,
+        metric: str,
+        *,
+        keep: int | None = None,
+        held_back_keep_hours: int | None = None,
+    ) -> None:
         self.metric = metric
         self.keep = keep
+        self._held_back_keep_hours = held_back_keep_hours
         self.on = False
         self.last = False
         self._lock = threading.Lock()
         self._totals: dict[str, int] = {}
+        self._held_back: dict[str, int] = {}
 
-    def add(self, name: str) -> int:
+    def add(self, name: str, *, held_back_key: str | None = None) -> int:
         """Count one, and say how many of its name there are now."""
         with self._lock:
             self._totals[name] = number = self._totals.get(name, 0) + 1
+            if held_back_key is not None:
+                self._held_back[held_back_key] = self._held_back.get(held_back_key, 0) + 1
+                if self._held_back_keep_hours is not None:
+                    hours = sorted({key.partition("@")[2] for key in self._held_back})
+                    if len(hours) > self._held_back_keep_hours:
+                        drop = set(hours[: len(hours) - self._held_back_keep_hours])
+                        for key in [k for k in self._held_back if k.partition("@")[2] in drop]:
+                            del self._held_back[key]
             if self.keep is not None and len(self._totals) > self.keep:
                 for old in sorted(self._totals)[: len(self._totals) - self.keep]:
                     del self._totals[old]
+                    self._held_back.pop(old, None)
             return number
 
     def totals(self) -> dict[str, int]:
         with self._lock:
             return dict(self._totals)
+
+    def held_back(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._held_back)
 
     def flush(self) -> None:
         """Write the one line, if this process compares or has counted anything.
@@ -389,17 +415,22 @@ class RunningTotals:
         # The time and the totals under the lock that a count takes: none comes
         # between the two, so a line has exactly what was counted by its time.
         with self._lock:
-            last, at_ms, totals = self.last, time.time_ns() // 1_000_000, dict(self._totals)
+            last = self.last
+            at_ms = time.time_ns() // 1_000_000
+            totals = dict(self._totals)
+            held = dict(self._held_back)
         if self.on or totals:
+            extra = f" held_back={json.dumps(held, separators=(',', ':'))}" if held else ""
             emit(
                 f"{PREFIX}metric={self.metric} process={PROCESS} last={int(last)} "
-                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}\n"
+                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}{extra}\n"
             )
 
     def clear(self) -> None:
         """Forget everything (a test's to call)."""
         with self._lock:
             self._totals = {}
+            self._held_back = {}
         self.on = self.last = False
 
 
@@ -701,6 +732,13 @@ class Compared:
         self._on = on
         self._lock = threading.Lock()
         self.end = ""
+        self.held_back_hour: str | None = None
+
+    def mark_held_back(self, admitted_hour: str) -> None:
+        """Note that this heartbeat is of step 12's hundredth, carrying its
+        stream's UTC admission hour ('YYYY-MM-DDTHH')."""
+        with self._lock:
+            self.held_back_hour = admitted_hour
 
     def came_to(self, word: str) -> int:
         """Count it by what it came to, and say how many of that word there are
@@ -711,7 +749,12 @@ class Compared:
             if self.end:
                 return 0
             self.end = word if word in HEARTBEAT_RULE_ENDS else "failed"
-            return HEARTBEAT_RULES.add(self.end) if self._on else 0
+            held_key = (
+                f"{self.end}@{self.held_back_hour}"
+                if self.held_back_hour is not None and self.end in HEARTBEAT_HELD_BACK_ENDS
+                else None
+            )
+            return HEARTBEAT_RULES.add(self.end, held_back_key=held_key) if self._on else 0
 
 
 @contextmanager
@@ -969,7 +1012,10 @@ def _once(make: Callable[[], Callable[[str], bool]]) -> Callable[[], Callable[[s
 
 # Names this process's running totals, among those of the others.
 PROCESS = secrets.token_hex(8)
-HEARTBEAT_RULES = RunningTotals("heartbeat_rules")
+HEARTBEAT_RULES = RunningTotals(
+    "heartbeat_rules",
+    held_back_keep_hours=HEARTBEAT_HELD_BACK_HOURS,
+)
 # services/leased_wire.py: the settles of a step's hundredth that this process
 # wrote, by the hour in which each was admitted. A size's gate takes a
 # process's last line before the size's end (scripts/fastpath/close_off.py),

@@ -2137,6 +2137,7 @@ def _store_second_marked(
     settled: bool = False,
     estimated_microdollars: int = 300,
     lease_mark: str | None = "settle,hb",
+    authorization_id: str = AUTH_ID,
 ) -> tuple[FakeSpannerDatabase, Any, Any]:
     """Seed a valid second-marked row directly (lease_mark='settle,hb',
     heartbeat_seq=0, other heartbeat columns NULL) without changing admission."""
@@ -2146,7 +2147,7 @@ def _store_second_marked(
     configure_store(store)
     created_iso = NOW.isoformat().replace("+00:00", "Z")
     authorization = GatewayAuthorization(
-        id=AUTH_ID,
+        id=authorization_id,
         workspace_id="ws-made-up",
         key_hash="kh-made-up",
         model_id=SECOND_MARK_MODEL,
@@ -2184,7 +2185,7 @@ def _store_second_marked(
             credit_reserved_micro=0,
             key_reserved_micro=0,
             hold_usage_type="Credits",
-            authorization_id=AUTH_ID,
+            authorization_id=authorization_id,
             idempotency_scope=None,
             idempotency_fingerprint=None,
             expires_at=NOW + timedelta(seconds=8700),
@@ -2654,3 +2655,158 @@ def test_second_marked_heartbeat_seq_wire_range(
     assert len(door.seen) == 1 and door.bodies()[0]["GatewaySeq"] == max_int64
     assert all(b.failures == 0 for b in client._breakers.values())
     _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+
+
+def test_second_marked_pure_refusals_and_owner_503_do_not_count_as_heartbeat_marked(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only actual owner verdicts count as heartbeat_marked. Python pure-check
+    refusals on a second-marked row end as not_asked, and owner-unavailable
+    503s end as no_verdict, each with its numbered apart line and zero
+    heartbeat_marked counts."""
+    settings = _marked_settings(marked_heartbeats=True)
+
+    # 1. Python pure-check refusals (token overrun, charge over ceiling, pricing
+    # mismatch, settled row, non-stream, seq overflow) count as not_asked, never heartbeat_marked.
+    pure_cases = [
+        ("token_overrun", False, 300, _raw_marked(1, output_tokens=101)),
+        ("charge_over_ceiling", False, 10, _raw_marked(1, output_tokens=10)),
+        ("pricing_mismatch", False, 300, _raw_marked(1, endpoint_id="anthropic/unpriced")),
+        ("settled_row", True, 300, _raw_marked(1)),
+        ("non_stream", False, 300, _raw_marked(1, stream=False)),
+        ("seq_overflow", False, 300, _raw_marked(1 << 63)),
+    ]
+    for label, settled, est, raw in pure_cases:
+        _db, private, boot = _store_second_marked(settled=settled, estimated_microdollars=est)
+        door = _Door(ACCEPT)
+        _use(monkeypatch, _client(door))
+        _forget()
+        caplog.clear()
+        with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as exc:
+            _route(private, boot, raw, settings)
+        assert exc.value.status_code == 409, label
+        assert door.seen == [], label
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "not_asked": 1}, label
+        assert _apart(caplog) == [
+            f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+            f"end=not_asked number=1 authorization_id={AUTH_ID} seq={1 << 63 if label == 'seq_overflow' else 1}"
+        ], label
+
+    # 2. Owner-unavailable 503s (retry and missing front door client) end as
+    # no_verdict with an apart line, never heartbeat_marked.
+    for client_choice in ("retry", "none"):
+        _db, private, boot = _store_second_marked()
+        _use(monkeypatch, None if client_choice == "none" else _client(_Door(RETRY)))
+        _forget()
+        caplog.clear()
+        with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as exc:
+            _route(private, boot, _raw_marked(1), settings)
+        assert exc.value.status_code == 503, client_choice
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "no_verdict": 1}, client_choice
+        assert _apart(caplog) == [
+            f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+            f"end=no_verdict number=1 authorization_id={AUTH_ID} seq=1"
+        ], client_choice
+
+
+def test_step_12_held_back_stream_counts_in_held_back_and_others_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leased stream with lease_mark='settle' in a second-marked workspace
+    whose id is in step 12's hundredth is counted in HEARTBEAT_RULES.held_back()
+    keyed by <word>@<UTC admission hour> beside totals(); a non-held-back
+    stream, a second-marked stream, and one with an unreadable admission time
+    are not."""
+    from trusted_router.services import fastpath_shares
+
+    held_id = next(
+        f"gwa-held12-{n:08d}"
+        for n in range(2000)
+        if fastpath_shares.held_back(f"gwa-held12-{n:08d}", fastpath_shares.STEP_HEARTBEATS)
+    )
+    regular_id = next(
+        f"gwa-reg12-{n:08d}"
+        for n in range(2000)
+        if not fastpath_shares.held_back(f"gwa-reg12-{n:08d}", fastpath_shares.STEP_HEARTBEATS)
+    )
+    admitted_hour = NOW.strftime("%Y-%m-%dT%H")
+
+    def seed_with_id(auth_id: str, lease_mark: str) -> tuple[FakeSpannerDatabase, Any, Any]:
+        return _store_second_marked(authorization_id=auth_id, lease_mark=lease_mark)
+
+    settings = Settings(
+        environment="test",
+        fastpath_pilot_enabled=True,
+        fastpath_pilot_workspaces="ws-made-up",
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_settle_mark_workspaces="ws-made-up",
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_heartbeat_mark_workspaces="ws-made-up",
+    )
+
+    # 1. Step-12 held-back stream (lease_mark="settle"): counted in both totals
+    # and held_back under its UTC admission hour.
+    _db, private, boot = seed_with_id(held_id, "settle")
+    _use(
+        monkeypatch,
+        _client(
+            _Door(
+                {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}},
+                {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
+            )
+        ),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    with pytest.raises(HTTPException) as regressed:
+        _route(private, boot, _raw_marked(2, authorization_id=held_id, output_tokens=5), settings)
+    assert regressed.value.status_code == 409
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 2, "same": 2}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {f"same@{admitted_hour}": 2}
+
+    # 2. Non-held-back stream with lease_mark="settle": counted in totals alone.
+    _db, private, boot = seed_with_id(regular_id, "settle")
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=regular_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "same": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
+
+    # 3. Second-marked stream (lease_mark="settle,hb"): counted as heartbeat_marked, not held_back.
+    _db, private, boot = seed_with_id(held_id, "settle,hb")
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
+
+    # 4. Held-back stream whose created_at cannot be read fails closed (not counted in held_back).
+    _db, private, boot = seed_with_id(held_id, "settle")
+    real_get = SpannerStore.get_gateway_authorization
+
+    def get_without_created_at(self: SpannerStore, authorization_id: str) -> Any:
+        row = real_get(self, authorization_id)
+        if row is not None and row.id == held_id:
+            row.created_at = ""
+        return row
+
+    monkeypatch.setattr(SpannerStore, "get_gateway_authorization", get_without_created_at)
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "same": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
