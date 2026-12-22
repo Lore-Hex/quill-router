@@ -542,6 +542,27 @@ def test_synth_docs_publish_current_gateway_shape(client: TestClient) -> None:
     assert legacy.headers["location"] == "/docs/synth"
 
 
+def test_synth_docs_samples_configure_the_generic_model(client: TestClient) -> None:
+    # The gateway rejects a bare trustedrouter/synth with 400: it needs a
+    # preset or analysis_models. Every runnable sample must send one.
+    response = client.get("/docs/synth")
+
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    samples = [
+        block.get_text()
+        for block in page.select("pre code")
+        if '"trustedrouter/synth"' in block.get_text()
+    ]
+    assert len(samples) == 3
+    for sample in samples:
+        assert "trustedrouter:synth" in sample
+        assert re.search(r"preset\W+quality", sample)
+    assert "extra_body={" in samples[1]
+    assert "as unknown as OpenAI.Chat.ChatCompletionTool" in samples[2]
+    assert "Without one the gateway returns 400." in response.text
+
+
 def test_homepage_and_nav_link_to_choose(client: TestClient) -> None:
     assert 'href="/choose"' in client.get("/").text
     assert 'href="/choose"' in client.get("/models").text  # _base nav

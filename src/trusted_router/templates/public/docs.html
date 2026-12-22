@@ -74,7 +74,7 @@ const r = await client.chat.completions.create({
 
 <section style="margin-top:48px" id="trusted-tier">
   <h2 id="trusted-selected-operators-confidential-inference">{{ topic("trusted-tier", "Trusted: selected operators, confidential inference") }}</h2>
-  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Verified endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Verified, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
+  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Verified endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">DeepSeek V4.1 Flash 1214 Uncensored</a> route qualifies for Verified, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
   <p>Every eligible endpoint must also meet the Verified requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
   <pre><code>{
   "model": "trustedrouter/trusted",
@@ -115,7 +115,51 @@ response = client.chat.completions.create(
     <li>Supported: text chat on Chat Completions, Messages and Responses (JSON and streaming, with functions your application runs), embeddings and rerank. Bring-your-own-key, remote media, hosted tools, web search, batch and video are refused.</li>
     <li>Providers without a verified strict path are refused, not downgraded. Set <code>provider.only</code> to choose the provider yourself.</li>
   </ul>
-  <p>Strict mode is a transport policy, not another privacy level. The gateway and the chosen provider still read the request, TLS authentication still uses ordinary web certificates, and hardware attestation still depends on each cloud's existing roots. Client support is the other limit: the published example is in <a href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/examples/strict-pq">Go</a>, and Python's <code>ssl</code> module can offer this group only when built against OpenSSL 3.5 or later.</p>
+  <p>Strict mode is a transport policy, not another privacy level. The gateway and the chosen provider still read the request, TLS authentication still uses ordinary web certificates, and hardware attestation still depends on each cloud's existing roots. Client support is the other limit. The published example is in <a href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/examples/strict-pq">Go</a>. Python's <code>ssl</code> module can set and read the key-exchange group only from Python 3.15, built against OpenSSL 3.5 or later. Earlier versions cannot confirm the group, so do not use them for strict mode.</p>
+  <p id="post-quantum-python">A Python 3.15 client that uses only the standard library. It checks the TLS version, the group and the ALPN identifier before it writes anything, and it never reconnects.</p>
+  <pre><code>import http.client
+import json
+import os
+import socket
+import ssl
+import uuid
+
+HOST = "api.trustedrouter.com"
+GROUP, ALPN = "X25519MLKEM768", "tr-pq-http11-v1"
+
+ctx = ssl.create_default_context()  # verifies the certificate and hostname
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.set_groups(GROUP)
+ctx.set_alpn_protocols([ALPN])
+
+raw = socket.create_connection((HOST, 443), timeout=10)
+tls = ctx.wrap_socket(raw, server_hostname=HOST)  # raises if the group is refused
+if (tls.version(), tls.group(), tls.selected_alpn_protocol()) != ("TLSv1.3", GROUP, ALPN):
+    tls.close()
+    raise SystemExit("strict transport not negotiated; nothing was sent")
+tls.settimeout(180)
+
+conn = http.client.HTTPSConnection(HOST)
+conn.sock = tls  # send on the checked socket
+conn.auto_open = 0  # never reconnect on another socket
+conn.request(
+    "POST",
+    "/v1/pq/chat/completions",
+    body=json.dumps({
+        "model": "anthropic/claude-sonnet-5",
+        "messages": [{"role": "user", "content": "Reply PONG."}],
+        "max_tokens": 16,
+    }),
+    headers={
+        "Authorization": "Bearer " + os.environ["TRUSTEDROUTER_API_KEY"],
+        "Content-Type": "application/json",
+        "Idempotency-Key": str(uuid.uuid4()),
+        "Connection": "close",
+    },
+)
+response = conn.getresponse()
+print(response.status, response.read().decode())</code></pre>
+  <p>If the gateway cannot use the group, the handshake raises <code>ssl.SSLError</code> and no request is sent. The client verifies the web certificate, not hardware attestation. To retry the same request after a dropped connection, send the same <code>Idempotency-Key</code> again.</p>
 </section>
 
 <section style="margin-top:48px">
