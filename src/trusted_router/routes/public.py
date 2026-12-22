@@ -2072,6 +2072,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def encrypted_ai() -> str:
         return public_encrypted_ai_html(settings, view=directory_view(_encrypted_ai_snapshot(settings)))
 
+    @public_html_route("/app-rankings")
+    def app_rankings() -> str:
+        return public_encrypted_ai_html(
+            settings, view=directory_view(_encrypted_ai_snapshot(settings), all_privacy=True)
+        )
+
     @public_html_route("/resources")
     def resources() -> str:
         return public_page_html(settings, "resources")

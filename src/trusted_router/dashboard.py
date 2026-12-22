@@ -410,6 +410,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/pricing",
     "/api/reference",
     "/apps",
+    "/app-rankings",
     "/encrypted-ai",
     "/resources",
     "/customers/robot-robot-human",
@@ -2636,14 +2637,22 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "only, never prompts or keys."
         ),
     ),
+    "app-rankings": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="AI app and model rankings by token usage",
+        description=(
+            "See the most used apps and models across all privacy levels on TrustedRouter, "
+            "ranked by token volume for the last 24 hours, 7 days or 30 days."
+        ),
+    ),
     "encrypted-ai": PublicPage(
         template="public/encrypted_ai.html",
         og_card="apps.png",
-        title="Encrypted AI apps, ranked by tokens you can verify",
+        title="Encrypted AI apps and models by token usage",
         description=(
-            "The directory of encrypted AI apps: ranked weekly by tokens served on "
-            "confidential compute, with the attestation and receipts linked so anyone "
-            "can check. Self-attested apps and a watchlist of personal AI agents."
+            "Compare apps and models by encrypted token volume on Confidential and Trusted routes "
+            "over the last 24 hours, 7 days or 30 days."
         ),
     ),
     "token-exchange": PublicPage(
@@ -3684,15 +3693,15 @@ def public_apps_html(settings: Settings, *, apps: dict[str, object]) -> str:
 
 
 def public_encrypted_ai_html(settings: Settings, *, view: dict[str, object]) -> str:
-    """Render /encrypted-ai: the verified ranking joined to the curated tiers
-    (see trusted_router.encrypted_ai.directory_view)."""
-    page = PUBLIC_PAGES["encrypted-ai"]
+    """Both rankings share a layout, but have distinct metadata and canonical URLs."""
+    slug = "app-rankings" if view["all_privacy"] else "encrypted-ai"
+    page = PUBLIC_PAGES[slug]
     return (
         _env()
         .get_template(page.template)
         .render(
             api_base_url=settings.api_base_url,
-            site_url=f"https://{settings.trusted_domain}/encrypted-ai",
+            site_url=f"https://{settings.trusted_domain}/{slug}",
             title=f"{page.title} | TrustedRouter",
             heading=page.title,
             description=page.description,

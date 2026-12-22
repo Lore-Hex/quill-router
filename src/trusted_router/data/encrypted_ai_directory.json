@@ -1,5 +1,19 @@
 {
   "categories": [
+    {"slug": "coding", "label": "Coding agents"},
+    {"slug": "workspace", "label": "AI workspaces"},
+    {"slug": "chat", "label": "Chat clients"},
+    {"slug": "roleplay", "label": "Character chat and roleplay"},
+    {"slug": "media", "label": "Image and video generation"},
+    {"slug": "video", "label": "Story to video"},
+    {"slug": "api-testing", "label": "API testing"},
+    {"slug": "local-client", "label": "Local integration"},
+    {"slug": "writing", "label": "Writing"},
+    {"slug": "research", "label": "Search and research"},
+    {"slug": "automation", "label": "Automation"},
+    {"slug": "developer-tools", "label": "Developer tools"},
+    {"slug": "evaluation", "label": "Model evaluation"},
+    {"slug": "social", "label": "Social media"},
     {"slug": "assistant", "label": "Personal assistant"},
     {"slug": "family", "label": "Family"},
     {"slug": "bills-and-subscriptions", "label": "Bills and subscriptions"},
@@ -7,8 +21,16 @@
     {"slug": "concierge-calls", "label": "Concierge calls"},
     {"slug": "scheduling", "label": "Scheduling"},
     {"slug": "shopping", "label": "Shopping"},
-    {"slug": "other", "label": "Other"}
+    {"slug": "other", "label": "Category not confirmed"}
   ],
+  "reviewed_categories": {
+    "coding": ["kilocode.ai", "kilo.ai", "kilo code", "zcode.z.ai", "z code@electron"],
+    "workspace": ["cherry-ai.com", "cherry studio"],
+    "roleplay": ["chub.ai", "chub ai", "sillytavern", "sillytavern.app", "silly tavern"],
+    "video": ["story2video"],
+    "api-testing": ["config api rp (test)"],
+    "social": ["reddit co-pilot"]
+  },
   "consumer_categories": ["assistant", "family", "bills-and-subscriptions", "travel", "concierge-calls", "scheduling", "shopping"],
   "hidden": ["robotrobotandhuman.com", "Robot, Robot, and Human"],
   "listings": [

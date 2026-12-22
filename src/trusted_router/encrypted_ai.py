@@ -1,11 +1,10 @@
-"""The encrypted AI app directory: ranked by encrypted tokens anyone can verify.
+"""App and model rankings for Confidential traffic and for all privacy levels.
 
 Mechanic (OpenRouter's /rankings, kept): an app names itself with headers
 on its own requests -- HTTP-Referer is its unique id, X-NYTE-Title (or
 X-OpenRouter-Title / X-Title) its display name. No application, no review.
-Unlike OpenRouter, the ranking counts only tokens served on Confidential
-routes: attested gateway to attested provider hardware, the same evidence a
-visitor can check at /trust and /docs/receipts.
+/encrypted-ai counts only tokens served on Confidential or Trusted routes.
+/app-rankings counts tokens across all privacy levels.
 
 Three kinds of listing:
 - verified: observed on the exchange with encrypted tokens in the window.
@@ -18,8 +17,8 @@ Three kinds of listing:
 - watchlist: curated, "Not verified" -- a statement about our evidence, never
   "not encrypted", which would be a claim about their stack.
 
-Privacy: the snapshot carries app names, referer domains and token counts
-only, never a workspace, key or prompt. ``hidden`` in the listing data drops
+Privacy: public catalog IDs rank separately, never paired with an app.
+No workspace, key or prompt enters either ranking. ``hidden`` in the listing data drops
 an app from the verified ranking (OpenRouter's opt-out); exchange-wide
 totals still count its tokens.
 """
@@ -27,9 +26,10 @@ totals still count its tokens.
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -44,10 +44,25 @@ LISTINGS_PATH = Path(__file__).parent / "data" / "encrypted_ai_directory.json"
 # (window name, label, snapshot field suffix). The builder sums each window.
 WINDOWS: tuple[tuple[str, str, str], ...] = (
     ("day", "Last 24 hours", "1"),
-    ("week", "This week", "7"),
-    ("month", "This month", "30"),
+    ("week", "Last 7 days", "7"),
+    ("month", "Last 30 days", "30"),
 )
-DEFAULT_WINDOW = "week"
+DEFAULT_WINDOW = "month"
+MODEL_LIMIT = 50
+
+_CATEGORY_ALIASES = {
+    "code": "coding", "code-gen": "coding", "programming": "coding",
+    "coding-agent": "coding", "ide": "coding", "cli-agent": "coding",
+    "chatbot": "chat", "chat-ui": "chat", "chat-client": "chat",
+    "role-play": "roleplay", "character": "roleplay", "rp": "roleplay",
+    "video": "media", "image": "media", "image-gen": "media", "video-gen": "media",
+    "creative-writing": "writing", "translation": "writing",
+    "search": "research", "rag": "research", "data-analysis": "research",
+    "workflow": "automation", "workflows": "automation",
+    "cli": "developer-tools", "sdk": "developer-tools", "api": "developer-tools",
+    "benchmark": "evaluation", "evals": "evaluation", "social-media": "social",
+    "personal-assistant": "assistant",
+}
 
 # Gateway and first-party labels, not apps: the attested gateway stamps
 # "attested-gateway" on every request that names no app.
@@ -100,6 +115,7 @@ class Directory:
     consumer_categories: frozenset[str]
     listings: tuple[Listing, ...]
     hidden: frozenset[str]
+    reviewed_categories: Mapping[str, str] = field(default_factory=dict)
 
 
 @cache
@@ -108,6 +124,15 @@ def directory() -> Directory:
     tiers = {slug for slug, _label in TIERS}
     categories = tuple((str(c["slug"]), str(c["label"])) for c in raw["categories"])
     known = {slug for slug, _label in categories}
+    hints: dict[str, str] = {}
+    for category, names in raw.get("reviewed_categories", {}).items():
+        if category not in known:
+            raise ValueError(f"unknown app category: {category}")
+        for name in names:
+            key = _domain(name)
+            if key in hints:
+                raise ValueError(f"duplicate app category assignment: {key}")
+            hints[key] = category
     listings = []
     for item in raw["listings"]:
         listing = Listing(
@@ -133,6 +158,7 @@ def directory() -> Directory:
         consumer_categories=frozenset(str(c) for c in raw["consumer_categories"]),
         listings=tuple(listings),
         hidden=frozenset(_domain(str(h)) for h in raw.get("hidden", ())),
+        reviewed_categories=hints,
     )
 
 
@@ -195,6 +221,39 @@ def _placement(directory_: Directory, title: str, domain: str) -> tuple[bool, Li
     return by_title is None, None
 
 
+def _app_category(data: Directory, app: Mapping[str, Any], labels: Mapping[str, str]) -> str:
+    # Editorial labels describe a product, not proof that the caller owns it.
+    # Use exact matches, never a substring match or a guess based on usage.
+    for key in (app["domain"], _domain(app["name"])):
+        if key in data.reviewed_categories:
+            return data.reviewed_categories[key]
+    for tag in app.get("categories") or ():
+        category = _CATEGORY_ALIASES.get(tag, tag)
+        if category != "other" and category in labels:
+            return category
+    return "local-client" if app["domain"].endswith(".local") else "other"
+
+
+def _public_app(title: str, domain: str, hidden: frozenset[str]) -> bool:
+    # Never turn local addresses or personal email headers into public listings.
+    if domain and (
+        not re.fullmatch(r"(?:[a-z0-9-]{1,63}\.)+[a-z]{2,63}", domain)
+        or domain.endswith((".localhost", ".internal", ".lan", ".home", ".localdomain"))
+    ):
+        return False
+    title_key = _domain(title)
+    if domain.endswith(".local") and (title_key == domain or title_key in _NOT_APPS):
+        return False
+    if title_key.endswith((".local", ".lan", ".localhost", ".internal", ".home")):
+        return False
+    if re.search(r"\S+@\S+\.\S+", title) or "://" in title or re.fullmatch(r"[\d.]+", title):
+        return False
+    return not any(
+        title_key == entry or _domain_matches(title_key, entry) or _domain_matches(domain, entry)
+        for entry in hidden
+    )
+
+
 def aggregate_encrypted_ai(rows: Iterable[Mapping[str, Any]], *, generated_at: str) -> dict[str, Any]:
     """Rank apps by encrypted tokens per window from builder rows.
 
@@ -206,17 +265,29 @@ def aggregate_encrypted_ai(rows: Iterable[Mapping[str, Any]], *, generated_at: s
     hidden = directory().hidden
     per_app: dict[str, dict[str, Any]] = {}
     exchange = {name: {"tokens": 0, "requests": 0} for name, _label, _suffix in WINDOWS}
+    # Reuse the same bounded organic scan. Only publish the order of catalog
+    # models, never the per-app/model combination or the underlying volumes.
+    volumes: dict[str, dict[str, dict[str, int]]] = {
+        name: {"models": defaultdict(int), "all_models": defaultdict(int)}
+        for name, _label, _suffix in WINDOWS
+    }
     for row in rows:
         title = str(row.get("app") or "").strip()
         domain = _domain(str(row.get("ref") or ""))
-        confidential = is_confidential_route(str(row.get("provider") or ""), str(row.get("model") or ""))
-        if confidential:
-            for name, _label, suffix in WINDOWS:
-                exchange[name]["tokens"] += int(row.get(f"t{suffix}") or 0)
+        model = str(row.get("model") or "")
+        confidential = is_confidential_route(str(row.get("provider") or ""), model)
+        for name, _label, suffix in WINDOWS:
+            tokens = int(row.get(f"t{suffix}") or 0)
+            if tokens > 0 and model in MODELS:
+                volumes[name]["all_models"][model] += tokens
+                if confidential:
+                    volumes[name]["models"][model] += tokens
+            if confidential:
+                exchange[name]["tokens"] += tokens
                 exchange[name]["requests"] += int(row.get(f"r{suffix}") or 0)
         if title.casefold() in _NOT_APPS and not domain:
             continue
-        if _domain(title) in hidden or (domain and domain in hidden):
+        if not _public_app(title, domain, hidden):
             continue
         key = domain or title.casefold()
         app = per_app.setdefault(key, {
@@ -235,10 +306,11 @@ def aggregate_encrypted_ai(rows: Iterable[Mapping[str, Any]], *, generated_at: s
 
     windows: dict[str, Any] = {}
     for name, label, suffix in WINDOWS:
-        ranked = []
+        ranked: list[dict[str, Any]] = []
         for key, app in per_app.items():
             encrypted = app[f"enc_t{suffix}"]
-            if encrypted <= 0:
+            total = app[f"all_t{suffix}"]
+            if total <= 0:
                 continue
             titles = app["titles"]
             display = max(titles, key=lambda t: (titles[t], t)) if titles else app["domain"] or key
@@ -249,19 +321,34 @@ def aggregate_encrypted_ai(rows: Iterable[Mapping[str, Any]], *, generated_at: s
                 "categories": sorted(app["categories"]),
                 "encrypted_tokens": encrypted,
                 "encrypted_requests": app[f"enc_r{suffix}"],
-                "encrypted_share": round(encrypted / app[f"all_t{suffix}"], 4) if app[f"all_t{suffix}"] else 1.0,
+                "encrypted_share": encrypted / total,
+                "total_tokens": total,
             })
-        ranked.sort(key=lambda a: (-a["encrypted_tokens"], a["name"].casefold()))
+        ranked.sort(key=lambda a: (-a["total_tokens"], a["name"].casefold(), a["key"]))
+        for entry in ranked:
+            del entry["total_tokens"]
+        encrypted_apps = sorted(
+            (a for a in ranked if a["encrypted_tokens"] > 0),
+            key=lambda a: (-a["encrypted_tokens"], a["name"].casefold(), a["key"]),
+        )
         windows[name] = {
             "label": label,
-            "apps": ranked,
+            "apps": encrypted_apps,
+            "all_apps": [
+                {k: a[k] for k in ("name", "domain", "categories", "encrypted_share")}
+                for a in ranked
+            ],
+            **{
+                kind: sorted(counts, key=lambda mid: (-counts[mid], mid))[:MODEL_LIMIT]
+                for kind, counts in volumes[name].items()
+            },
             "exchange_encrypted_tokens": exchange[name]["tokens"],
             "exchange_encrypted_requests": exchange[name]["requests"],
         }
     return {"generated_at": generated_at, "windows": windows}
 
 
-def directory_view(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = False) -> dict[str, Any]:
     """Everything the page renders: the observed ranking per window, the
     curated tiers, and the headline counts.
 
@@ -272,29 +359,38 @@ def directory_view(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     """
     directory_ = directory()
     labels = dict(directory_.categories)
+    app_field = "all_apps" if all_privacy else "apps"
+    model_field = "all_models" if all_privacy else "models"
+    # Older workers publish only the encrypted table during a rolling release.
+    published = (snapshot or {}).get("windows") or {}
+    available = all(app_field in published.get(n, {}) for n, _, _ in WINDOWS)
     windows: list[dict[str, Any]] = []
     for name, label, _suffix in WINDOWS:
-        window = ((snapshot or {}).get("windows") or {}).get(name) or {}
+        window = published[name] if available else {}
         apps: list[dict[str, Any]] = []
-        for app in window.get("apps") or []:
+        for app in window.get(app_field) or []:
+            if not _public_app(app["name"], app["domain"], directory_.hidden):
+                continue
             ranks, listing = _placement(directory_, str(app.get("name") or ""), str(app.get("domain") or ""))
             if not ranks:
                 continue
-            category = listing.category if listing else next(
-                (c for c in app.get("categories") or () if c in labels), "other"
-            )
+            category = listing.category if listing else _app_category(directory_, app, labels)
+            domain = app["domain"] if not app["domain"].endswith(".local") else ""
             apps.append({
-                **app,
+                "name": app["name"],
+                "domain": domain,
+                "encrypted_share": app["encrypted_share"],
                 "rank": len(apps) + 1,
                 "listing": listing,
                 "category": category,
-                "url": f"https://{app['domain']}" if app.get("domain") else None,
+                "url": f"https://{domain}" if domain else None,
                 "consumer": category in directory_.consumer_categories,
             })
         windows.append({
             "name": name,
             "label": label,
             "apps": apps,
+            "models": [MODELS[mid] for mid in window.get(model_field, ()) if mid in MODELS],
             "consumer_count": sum(1 for a in apps if a["consumer"]),
             "exchange_encrypted_tokens": int(window.get("exchange_encrypted_tokens") or 0),
         })
@@ -304,12 +400,17 @@ def directory_view(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
         for tier, _label in TIERS if tier != "verified"
     }
     return {
-        "available": snapshot is not None,
+        "available": available,
+        "all_privacy": all_privacy,
         "generated_at": (snapshot or {}).get("generated_at"),
         "windows": windows,
         "default_window": DEFAULT_WINDOW,
         "tiers": dict(TIERS),
         "curated": curated,
-        "categories": directory_.categories,
+        "categories": [
+            (slug, label) for slug, label in directory_.categories
+            if any(a["category"] == slug for w in windows for a in w["apps"])
+            or (not all_privacy and any(item.category == slug for item in directory_.listings))
+        ],
         "category_labels": labels,
     }
