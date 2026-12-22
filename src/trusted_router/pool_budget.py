@@ -168,7 +168,7 @@ def reserve(
         return None
     assert key is not None
     if not has_limit(key):
-        return {"key": key_hash, "parts": [], "at": now.isoformat()}
+        return {"key": key_hash, "parts": [], "booked": 0, "at": now.isoformat()}
     shard_count = counters_needed(key, workspace_id, key_hash)
     limit = key.limit_microdollars
     if (
@@ -220,17 +220,34 @@ def reserve(
             )
             starts[name] = row.windows[name][0].isoformat()  # type: ignore[union-attr]
         parts.append({"shard": row.shard, "amount": part, "starts": starts})
-    return {"key": key_hash, "parts": parts, "at": now.isoformat()}
+    return {
+        "key": key_hash, "parts": parts, "booked": amount, "shards": shard_count,
+        "at": now.isoformat(),
+    }
 
 
 def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str, datetime]]]:
-    """The remembered parts, checked whole before any arithmetic."""
+    """The remembered parts, checked whole before any arithmetic.
+
+    ``booked`` is what the hold put on the key: the whole hold, or 0 for a
+    key without limits, whose budget has no parts and no shard count.
+    """
     try:
+        booked, raw = budget["booked"], budget["parts"]
+        if type(booked) is not int or booked not in (0, amount) or not isinstance(raw, list):
+            raise ValueError("bad budget")
+        if booked:
+            shard_count = budget["shards"]
+            if type(shard_count) is not int or shard_count < 1:
+                raise ValueError("bad shard count")
+        elif raw or "shards" in budget:
+            raise ValueError("parts without a booking")
         parsed = []
-        for part in budget["parts"]:
+        for part in raw:
             shard, held, starts = part["shard"], part["amount"], part["starts"]
             if (
-                type(shard) is not int or shard < 0 or type(held) is not int or held <= 0
+                type(shard) is not int or not 0 <= shard < shard_count
+                or type(held) is not int or held <= 0
                 or not isinstance(starts, dict) or set(starts) != set(WINDOWS)
             ):
                 raise ValueError("bad part")
@@ -240,8 +257,7 @@ def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Pool key hold mismatch") from exc
     shards = [shard for shard, _held, _starts in parsed]
-    if parsed and (sum(held for _shard, held, _starts in parsed) != amount
-                   or len(set(shards)) != len(shards)):
+    if sum(held for _shard, held, _starts in parsed) != booked or len(set(shards)) != len(shards):
         raise ValueError("Pool key hold mismatch")
     return parsed
 
@@ -266,67 +282,109 @@ def pending(
         raise ValueError("Pool key hold mismatch")
     _parts(budget, amount)
     if "actual" in budget:
-        if budget["actual"] != actual:
+        if type(budget["actual"]) is not int or budget["actual"] != actual:
             raise ValueError("conflicting Pool key settlement")
         return None
     return budget
 
 
+def settle_shards(
+    key: ApiKey | None, budget: dict[str, Any], amount: int, actual: int,
+) -> list[int]:
+    """The counter shards ``settle`` needs now: all of the key's, or none
+    when there is nothing to refund or the key (and its rows) is gone."""
+    if not budget["parts"] or actual == amount:
+        return []
+    if key is None:
+        logger.info("pool_budget.key_gone key_hash=%s", budget.get("key"))
+        return []
+    try:
+        return list(range(key_usage_shard_count(key)))
+    except ValueError:
+        logger.error("pool_budget.refund_short key_hash=%s refund=%d left=%d",
+                     budget.get("key"), amount - actual, amount - actual)
+        return []
+
+
 def part_shards(budget: dict[str, Any]) -> list[int]:
-    """The shards a ``pending`` budget booked to, in ascending order."""
+    """The shards a budget booked to, in ascending order."""
     return sorted(part["shard"] for part in budget["parts"])
 
 
 def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int) -> set[int]:
     """Take the unused part of a ``pending`` budget back off the key, once.
 
-    ``rows`` are the budget's part shards. The order's cost stays on the
-    shards with the most lifetime headroom, so a shard pushed over its share
-    by a limit cut takes the refund and no other shard gains headroom the
-    key as a whole does not have. Returns the shards it changed. A row that
-    is gone or holds less usage than its refund is logged and skipped as far
-    as it falls short: the key keeps that much extra usage, and the order's
-    money still moves.
+    ``rows`` are all the key's counter shards now (a reshard may have moved
+    the order's usage since it was booked). The lifetime refund comes off a
+    shard pushed over its share of the limit (a limit cut while the order
+    was open) first, as far as its usage allows, then off the order's own
+    shards, then off any other, so no shard gains headroom the key as a
+    whole does not have. Each window's refund comes off rows still in the
+    period the order was booked to, its own shard first. Returns the shards
+    it changed. What no row can take is logged and skipped: the key keeps
+    that much extra usage, and the order's money still moves.
     """
     parts = _parts(budget, amount)
+    if not parts or actual == amount:
+        return set()
     by_shard = {row.shard: row for row in rows}
-
-    def room(shard: int) -> float:
-        row = by_shard.get(shard)
-        if row is None or row.cap is None:
-            return float("inf")
-        return row.cap - row.consumed()
-
-    cost = actual
-    refunds: dict[int, int] = {}
-    for shard, held, _starts in sorted(parts, key=lambda p: (-room(p[0]), p[0])):
-        kept = min(cost, held)
-        cost -= kept
-        refunds[shard] = held - kept
     changed: set[int] = set()
-    for shard, _held, starts in parts:
-        refund = refunds[shard]
-        if not refund:
-            continue
-        row = by_shard.get(shard)
-        if row is None:
-            logger.error(
-                "pool_budget.refund_short key_hash=%s shard=%d refund=%d left=%d",
-                budget.get("key"), shard, refund, refund,
-            )
-            continue
-        taken = min(refund, row.usage)
-        row.usage -= taken
-        if taken < refund:
-            logger.error(
-                "pool_budget.refund_short key_hash=%s shard=%d refund=%d left=%d",
-                budget.get("key"), shard, refund, refund - taken,
-            )
-        for name in WINDOWS:
-            start, used = row.windows[name]
-            if start == starts[name]:
-                row.windows[name] = (start, max(0, used - refund))
-        changed.add(shard)
+
+    def take(order: list[Counter], want: int, field: str, start: datetime | None = None) -> int:
+        """Take up to ``want`` off ``field`` (usage, or a window by name) of
+        the rows in ``order``; return what was left over."""
+        for row in order:
+            if not want:
+                break
+            if field == "usage":
+                taken = min(want, row.usage)
+                row.usage -= taken
+            else:
+                row_start, used = row.windows[field]
+                if row_start != start:
+                    continue
+                taken = min(want, used)
+                row.windows[field] = (row_start, used - taken)
+            if taken:
+                changed.add(row.shard)
+                want -= taken
+        return want
+
+    def others(first: list[int]) -> list[Counter]:
+        rest = [row for row in rows if row.shard not in first]
+        return [by_shard[s] for s in first if s in by_shard] + sorted(rest, key=lambda r: r.shard)
+
+    # The refund is taken part by part, in shard order, each part's own shard
+    # first: off each window still in the period that part was booked to,
+    # and off the lifetime counter after any shard over its share.
+    refund = amount - actual
+    for name in WINDOWS:
+        want = refund
+        for shard, held, starts in sorted(parts):
+            portion = min(want, held)
+            want -= portion
+            take(others([shard]), portion, name, starts[name])  # a passed period keeps it
+    over = sorted(
+        (row for row in rows if row.cap is not None and row.cap < row.consumed()),
+        key=lambda row: (row.cap - row.consumed(), row.shard),  # type: ignore[operator]
+    )
+    left = refund
+    for row in over:
+        excess = min(left, row.consumed() - row.cap, row.usage)  # type: ignore[operator]
+        row.usage -= excess
+        left -= excess
+        if excess:
+            changed.add(row.shard)
+    short = 0
+    for shard, held, _starts in sorted(parts):
+        portion = min(left, held)
+        left -= portion
+        short += take(others([shard]), portion, "usage")
+    if short:
+        logger.error(
+            "pool_budget.refund_short key_hash=%s refund=%d left=%d",
+            budget.get("key"), refund, short,
+        )
     return changed
 
 

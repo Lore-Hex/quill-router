@@ -267,8 +267,8 @@ def _sample_order(
     status: OrderStatus = OrderStatus.NEW,
 ) -> Order:
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    if status is OrderStatus.CANCELED:
-        state = OrderState(status=OrderStatus.CANCELED, quantity=2, open=0, granted=0, done=0)
+    if status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+        state = OrderState(status=status, quantity=2, open=0, granted=0, done=0)
     else:
         state = OrderState(status=status, quantity=2, open=2, granted=0, done=0)
     return Order(
@@ -6479,24 +6479,22 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
 def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With key budgets on, a key with limits may order; an order its limits
-    cannot hold is refused before it is placed, with the key-limit answer."""
-    holds: list[int] = []
+    """With key budgets on, a key with limits may order. When the order's
+    hold was refused and the key's limits explain it, the buyer gets the
+    key-limit answer; otherwise the rejected order goes back as it is."""
 
-    class _CheckingDesk:
-        hold = 100_000
+    class _Desk:
+        status = OrderStatus.NEW
 
         def register_order(self, **kwargs: Any) -> RegisteredOrder:
-            check = kwargs["check_hold"]
-            holds.append(-1 if check is None else self.hold)
-            if check is not None:
-                check(self.hold)
             return RegisteredOrder(
-                order=_sample_order(order_id=kwargs["order_id"], owner=kwargs["owner"]),
+                order=_sample_order(
+                    order_id=kwargs["order_id"], owner=kwargs["owner"], status=self.status
+                ),
                 created=True,
             )
 
-    desk = _CheckingDesk()
+    desk = _Desk()
     monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
     monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
     settings = _make_settings(
@@ -6525,13 +6523,19 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     _, life = _seed_workspace_and_key(
         user_id="u-kb1", email="kb1@example.com", ws_name="ws-kb1", limit_microdollars=500_000
     )
-    assert post(life.lookup_hash, "ord-kb-fits").status_code == 200
-    assert holds[-1] == 100_000
+    assert post(life.lookup_hash, "ord-kb-fits").json()["data"]["status"] == "new"
 
+    # The sample order's hold is $0.10. Rejected, with the room to explain it:
+    desk.status = OrderStatus.REJECTED
+    resp = post(life.lookup_hash, "ord-kb-room")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
     STORE.api_keys.add_usage(life.hash, 450_000, is_byok=False)
     err = _assert_typed_error(post(life.lookup_hash, "ord-kb-life"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
     assert "$0.10" in err["message"] and "$0.05" in err["message"]
     assert "Nothing was charged" in err["message"]
+    STORE.api_keys.add_usage(life.hash, 49_999, is_byok=False)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-cent"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
+    assert "$0.000001" in err["message"]
 
     _, daily = _seed_workspace_and_key(
         user_id="u-kb2", email="kb2@example.com", ws_name="ws-kb2", limit_daily_microdollars=60_000
@@ -6541,7 +6545,7 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     assert "daily" in err["message"] and "$0.06" in err["message"]
     assert int(resp.headers["retry-after"]) > 0
 
-    # Alert-only windows and keys without limits get no check at all.
+    # Alert-only windows and keys without limits never explain a refusal.
     _, alert = _seed_workspace_and_key(
         user_id="u-kb3",
         email="kb3@example.com",
@@ -6551,5 +6555,5 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     )
     _, free = _seed_workspace_and_key(user_id="u-kb4", email="kb4@example.com", ws_name="ws-kb4")
     for key, order_id in ((alert, "ord-kb-alert"), (free, "ord-kb-free")):
-        assert post(key.lookup_hash, order_id).status_code == 200
-        assert holds[-1] == -1
+        resp = post(key.lookup_hash, order_id)
+        assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"

@@ -26,6 +26,7 @@ from tests.test_token_auction_ledger import (
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import ApiKey
 from trusted_router.token_auction.book import (
+    MAX_ORDER_ID_BYTES,
     AuctionBook,
     OutboxKind,
     key_hold_idempotency_key,
@@ -34,6 +35,7 @@ from trusted_router.token_auction.book import (
 from trusted_router.token_auction.ledger import (
     AuctionLedgerWorker,
     DrainReport,
+    HoldOutcome,
     KindReport,
     StoreAuctionLedger,
     _validate_release,
@@ -78,6 +80,39 @@ def _key(store: InMemoryStore, key: ApiKey) -> tuple[int, int]:
     """(reserved, usage): a Pool order is booked as usage, never reserved."""
     current = store.api_keys.keys[key.hash]
     return current.reserved_microdollars, current.usage_microdollars
+
+
+def _settled(store: InMemoryStore, book: AuctionBook, order_id: str) -> int | None:
+    """The cost the key side of an order's hold was closed with, if it was."""
+    budget = store._pool_holds[hold_event_id(book.book_id(), order_id)]["pool_budget"]
+    actual = budget.get("actual")
+    assert actual is None or type(actual) is int
+    return actual
+
+
+class _OlderBookRelease:
+    """The real book, except that releases read as a book that predates key
+    holds names them: release:<order_id>."""
+
+    def __init__(self, book: AuctionBook) -> None:
+        self._book = book
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._book, name)
+
+    @staticmethod
+    def _older(rows: tuple[Any, ...]) -> tuple[Any, ...]:
+        return tuple(
+            dataclasses.replace(row, idempotency_key=f"release:{row.order_id}")
+            if row.kind is OutboxKind.RELEASE else row
+            for row in rows
+        )
+
+    def pending_ledger_instructions(self, **kwargs: Any) -> tuple[Any, ...]:
+        return self._older(self._book.pending_ledger_instructions(**kwargs))
+
+    def list_order_outbox(self, order_id: str) -> tuple[Any, ...]:
+        return self._older(self._book.list_order_outbox(order_id))
 
 
 def _place(book: AuctionBook, order_id: str, ws: str, key: ApiKey, hold: int, **kw: Any) -> None:
@@ -142,6 +177,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
     assert _key(store, key) == (0, cost)
     assert _available(store, ws) == 1_000_000 - cost
+    assert _settled(store, book, "ord-a") == cost
 
     # A hold the fill uses up entirely: no wallet release, the key still closes.
     _place(book, "ord-c", ws, key, cost, limit_price=30_000_000)
@@ -151,6 +187,8 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert worker.drain() == DrainReport(charge=KindReport(applied=1), release=KindReport(applied=1))
     assert _key(store, key) == (0, 2 * cost)
     assert _available(store, ws) == 1_000_000 - 2 * cost
+    # Nothing came back, and the key side still closed (once).
+    assert _settled(store, book, "ord-c") == cost
 
 
 def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
@@ -169,10 +207,16 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     assert release.idempotency_key == key_release_idempotency_key("ord-n")
     assert _validate_release("ord-n", release, (hold, release), order) == (hold, None)
 
-    older = dataclasses.replace(release, idempotency_key="release:ord-n")
-    assert _validate_release("ord-n", older, (hold, older), order) == (hold, None)
     plain = dataclasses.replace(hold, idempotency_key="hold:ord-n")
     assert _validate_release("ord-n", release, (plain, release), order)[1] == "idempotency_key_mismatch"
+
+    # A release:<order_id> that a predating book wrote is applied, with the
+    # wallet credit under its usual id, and the key side closes.
+    worker = AuctionLedgerWorker(_OlderBookRelease(book), StoreAuctionLedger(store))  # type: ignore[arg-type]
+    assert worker.drain() == DrainReport(release=KindReport(applied=1))
+    assert _key(store, key) == (0, 0)
+    assert _settled(store, book, "ord-n") == 0
+    assert _available(store, ws) == 1_000_000
 
     # Switching key budgets off later does not rename an open order's release.
     off = AuctionBook(env.pool)
@@ -180,6 +224,29 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     off.cancel_order("ord-m")
     names = [r.idempotency_key for r in off.list_order_outbox("ord-m")]
     assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
+
+
+def test_the_longest_order_id_closes_its_key_hold(env: LedgerEnv) -> None:
+    """A key release's wallet credit uses the order's usual release id, so
+    the longest order id the book takes still gets its money back."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    order_id = "o" * MAX_ORDER_ID_BYTES
+    _place(book, order_id, ws, key, 10_000)
+    worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    assert worker.drain().hold.applied == 1
+    assert _key(store, key) == (0, 10_000)
+    book.cancel_order(order_id)
+    assert book.list_order_outbox(order_id)[1].idempotency_key == key_release_idempotency_key(order_id)
+    assert worker.drain() == DrainReport(release=KindReport(applied=1))
+    assert _key(store, key) == (0, 0)
+    assert _settled(store, book, order_id) == 0
+    assert _available(store, ws) == 1_000_000
+    # A retried release is the same credit, not a second one.
+    assert worker.drain() == DrainReport()
+    assert _available(store, ws) == 1_000_000
 
 
 def test_switched_off_book_keeps_the_plain_hold(env: LedgerEnv) -> None:
@@ -257,3 +324,43 @@ def test_key_disabled_before_the_hold_refuses_the_order(env: LedgerEnv) -> None:
     worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
     assert worker.drain() == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
     assert _available(store, ws) == 1_000_000
+
+
+def test_a_key_booking_runs_the_budget_alert_check_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pool usage counts toward an alert-only key's budget, so booking an
+    order to the key runs the same alert check an ordinary settle does:
+    after the hold commits, once per hold, never for a refusal."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_daily_microdollars=5_000, budget_alert_only=True)
+    calls: list[tuple[str, str]] = []
+    ledger = StoreAuctionLedger(store, on_key_booked=lambda w, k: calls.append((w, k)))
+    event = hold_event_id("0123456789ab", "ord-alert")
+    for _ in range(2):
+        assert ledger.hold(
+            workspace_id=ws, amount_microdollars=6_000, event_id=event, pool_key_hash=key.hash
+        ) is HoldOutcome.ACCEPTED
+    assert calls == [(ws, key.hash)]
+    # A plain hold (no key) and a failing check change nothing.
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=1, event_id=hold_event_id("0123456789ab", "ord-plain")
+    ) is HoldOutcome.ACCEPTED
+    assert len(calls) == 1
+
+    def broken(_w: str, _k: str) -> None:
+        raise RuntimeError("mail down")
+
+    failing = StoreAuctionLedger(store, on_key_booked=broken)
+    assert failing.hold(
+        workspace_id=ws, amount_microdollars=1_000,
+        event_id=hold_event_id("0123456789ab", "ord-mail"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+
+    # The service wires the hook to the budget alert email check.
+    from trusted_router.services import budget_alerts
+    from trusted_router.token_auction import service as service_mod
+
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", lambda **kw: seen.append(kw))
+    settings = object()
+    service_mod._budget_alerts(settings)(ws, key.hash)  # type: ignore[arg-type]
+    assert seen == [{"api_key_hash": key.hash, "workspace_id": ws, "settings": settings}]

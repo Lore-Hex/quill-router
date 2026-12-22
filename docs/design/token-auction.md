@@ -766,25 +766,37 @@ and let those orders end first.
   refusal is remembered as for a short balance, so the order is rejected and
   nothing moves. The hold marker remembers each shard's part and the start
   of each window it was booked to.
-- **Release.** After the release credit (also for a release of zero), the
-  worker closes the key side once (`settle_pool_key`): the unused part comes
-  back off the lifetime counter, and off each window only while that window
-  still starts where the order was booked; a later period never gets credit
-  for it, and no window start moves back. The cost stays on the shards with
-  the most lifetime headroom, so after a limit cut the refund lands on the
-  shard that went over its share. A close that fails leaves the release
+- **Release.** The release credit keeps the order's usual event id
+  (`auction:<identity>:release:<order id>`, whichever name its instruction
+  has), so it fits the ledger's columns and a release a predating book
+  named `release:` is still the same credit. After it (also for a release of
+  zero), the worker closes the key side once (`settle_pool_key`): it reads
+  every counter shard the key has now, since a reshard may have moved the
+  order's usage, and takes the unused part back off the lifetime counter:
+  first off any shard over its share of the limit (a limit cut while the
+  order was open), then off the order's own shards, then off any other, so
+  no shard gains headroom the key as a whole does not have. Off each window
+  it comes back only while that window still starts where the order was
+  booked; a later period never gets credit for it, and no window start moves
+  back. What no shard can take is logged (`pool_budget.refund_short`) and
+  the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
-  once-only. A marker that cannot be read is an error naming the hold's
-  event id: no retry mends it.
-- **Registration.** The control plane admits keys with limits, and refuses
-  before placing an order whose hold its limits cannot take now: 403
+  once-only. A marker that does not add up (its parts must sum to the
+  booked amount, on shards the key had) is an error naming the hold's event
+  id: no retry mends it.
+- **Budget alerts.** After an accepted hold the worker runs the key's
+  budget-alert check, as a settle does for an ordinary request, so Pool
+  usage that crosses an alert-only window emails the owner.
+- **Registration.** The control plane admits keys with limits. Registering
+  applies the hold at once, and the hold decides. When it was refused and the
+  key's enforced limits explain the refusal when the control plane looks
+  again, the buyer gets the key-limit answer instead of a short balance: 403
   `key_limit_exceeded` for the lifetime limit (the gateway does not pass a
   402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
-  window. The hold decides; this check only gives the buyer the key-limit
-  answer instead of a short balance. A refusal of an order that a racing call
-  for the same order has placed meanwhile becomes an unknown outcome, never
-  a final answer. Postgres does not read typed counters yet, so there the
-  hold alone decides.
+  window. The order stays rejected either way and nothing moved, so a replay
+  gets the same kind of answer; racing calls cannot turn an accepted order
+  into a refusal. Postgres does not read typed counters yet, so there a
+  refused order comes back rejected without the key-limit answer.
 
 A key's usage therefore shows an open order at its full hold until the order
 ends, like the workspace's balance.

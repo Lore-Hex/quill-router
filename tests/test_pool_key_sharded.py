@@ -1,0 +1,96 @@
+"""Pool key holds on a key whose usage is spread over counter shards.
+
+The refund at an order's end must leave no shard more headroom than the key
+as a whole has, whatever happened to the shards while the order was open: a
+limit cut, or a reshard that moved the order's usage.
+"""
+
+from __future__ import annotations
+
+from tests.test_key_usage_row_sharding import _auth_body, _seed
+from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
+from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+from trusted_router.storage_gcp_key_shard_admin import reshard_key_usage
+from trusted_router.token_auction.ledger import HoldOutcome, StoreAuctionLedger, hold_event_id
+
+BOOK = "0123456789ab"
+
+
+def _ready(key_shards: int):  # type: ignore[no-untyped-def]
+    store, database, key = _seed(key_shards=key_shards)
+    workspace = store.get_workspace(key.workspace_id)
+    workspace.billing_paused = False
+    store._write_entity("workspace", workspace.id, workspace)
+    return store, database, key
+
+
+def _authorize(store, key, estimate: int, scope: str) -> str:  # type: ignore[no-untyped-def]
+    return authorize_atomic(
+        store._database,
+        store._param_types,
+        workspace_id=key.workspace_id,
+        key_hash=key.hash,
+        estimate=estimate,
+        has_credit_candidate=True,
+        reservation_usage_type="Credits",
+        idempotency_scope=scope,
+        idempotency_fingerprint="same-body",
+        expires_at="2026-12-01T00:00:00Z",
+        build_auth_body=_auth_body,
+        key_shard_candidates=(0, 1),
+    )["outcome"]
+
+
+def test_a_refund_after_a_limit_cut_gives_no_shard_extra_room() -> None:
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    rows = database.typed[KEY_LIMIT_TABLE]
+    assert [rows[(key.hash, s)]["limit_micro"] for s in (0, 1)] == [500, 500]
+    rows[(key.hash, 0)]["usage"] = 500  # shard 0 spent its share
+
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-cut")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=300, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    assert [rows[(key.hash, s)]["usage"] for s in (0, 1)] == [500, 300]
+
+    # The owner cuts the limit to 600 while the order is open, then the order
+    # ends unfilled: 500 is spent, so 100 is all the key may still spend.
+    store.api_keys.update(key.hash, {"limit_microdollars": 600})
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=300, actual_microdollars=0,
+    )
+    assert sum(rows[(key.hash, s)]["usage"] for s in (0, 1)) == 500
+    assert all(rows[(key.hash, s)]["reserved"] == 0 for s in (0, 1))
+    assert _authorize(store, key, 101, "after-cut-over") == AuthorizeOutcome.KEY_LIMIT_EXCEEDED
+    assert _authorize(store, key, 100, "after-cut-fits") == AuthorizeOutcome.ACCEPTED
+
+
+def test_a_refund_after_a_reshard_comes_back_off_every_shard() -> None:
+    store, database, key = _ready(1)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-reshard")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+
+    split = reshard_key_usage(store, key.hash, 4, apply=True)
+    assert split.ready and split.applied
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
+    assert sum(row["usage"] for row in rows) == 800
+
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=800, actual_microdollars=100,
+    )
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
+    assert sum(row["usage"] for row in rows) == 100
+    assert sum(row["day_usage"] for row in rows) == 100
+    assert sum(row["month_usage"] for row in rows) == 100
+    headroom = sum(max(0, row["limit_micro"] - row["usage"] - row["reserved"]) for row in rows)
+    assert headroom == 900

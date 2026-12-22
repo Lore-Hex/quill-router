@@ -5838,10 +5838,12 @@ class PostgresStore(OperationalAnalyticsReads):
                 return
             # Postgres deletes the typed rows with the key. Never recreate them:
             # a missing row is logged and skipped by settle.
-            if budget["parts"]:
-                rows = self._pool_counters_tx(
-                    conn, workspace_id, key_hash, pool_budget.part_shards(budget),
-                )
+            shards = pool_budget.settle_shards(
+                self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True),
+                budget, held, actual,
+            )
+            if shards:
+                rows = self._pool_counters_tx(conn, workspace_id, key_hash, shards)
                 changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(conn, workspace_id, key_hash, rows, changed)
             budget["actual"] = actual

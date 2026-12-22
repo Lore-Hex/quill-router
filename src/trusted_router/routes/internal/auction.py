@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -38,9 +38,11 @@ from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
 from trusted_router.token_auction import is_open_grade
 from trusted_router.token_auction.access import workspace_allowed
+from trusted_router.token_auction.lifecycle import OrderStatus
 from trusted_router.types import ErrorType
 
 if TYPE_CHECKING:
+    from trusted_router.token_auction.book import Order
     from trusted_router.token_auction.gateway_desk import ClaimedGrant, GatewayDesk
     from trusted_router.token_auction.overload import Announce, OverloadWatch
     from trusted_router.token_auction.service import AuctionService
@@ -427,46 +429,48 @@ def _claimed_grant_payload(item: ClaimedGrant) -> dict[str, Any]:
     return payload
 
 
-def _key_room_check(settings: Settings, key: ApiKey) -> Callable[[int], None] | None:
-    """Refuse, before it is placed, an order the key's limits cannot hold.
+def _key_limit_refusal(settings: Settings, key: ApiKey, order: Order) -> HTTPException | None:
+    """The key-limit answer for an order whose hold the key's limits refused.
 
-    The hold itself is authoritative (it checks again, atomically, with the
-    debit); this turns a refusal the gateway would report as a short balance
-    into the key-limit answer the ordinary request path gives. 402 is not
-    passed through by the gateway, so the lifetime limit answers 403.
+    Registration applies the hold at once, and the hold decides: a refused
+    hold leaves the order rejected with nothing moved, and every call for
+    the order (a replay included) finds it so. When the key's limits explain
+    the refusal now, the buyer gets the answer the ordinary request path
+    gives instead of a short balance; otherwise the rejected order goes back
+    as it is. 402 is not passed through by the gateway, so the lifetime limit
+    answers 403.
     """
-    if not settings.auction_key_budgets or not pool_budget.enforces_limit(key):
+    if (
+        not settings.auction_key_budgets
+        or order.state.status is not OrderStatus.REJECTED
+        or not pool_budget.enforces_limit(key)
+    ):
         return None
-
-    def check(hold_microdollars: int) -> None:
-        now = pool_budget.clock()
-        try:
-            usage = STORE.typed_key_usage(key.hash)
-        except NotImplementedError:
-            return  # Postgres does not read typed counters yet: the hold decides
-        refusal = pool_budget.room_refusal(key, usage, hold_microdollars, now)
-        if refusal is None:
-            return
-        window, room, decision = refusal
-        need = _money(hold_microdollars)
-        left = _money(room)
-        if decision is None:
-            raise api_error(
-                403,
-                f"API key spend limit exceeded: this Pool order can cost up to {need} "
-                f"and the key has {left} of its limit left. Nothing was charged.",
-                ErrorType.KEY_LIMIT_EXCEEDED,
-            )
-        raise api_error(
-            429,
-            f"{spend_window_limit_error_message(decision)}: this Pool order can cost "
-            f"up to {need} and the key has {left} of its {window} limit left. "
-            "Nothing was charged.",
-            ErrorType.KEY_WINDOW_LIMIT_EXCEEDED,
-            headers=spend_window_headers(decision, retry_after=True),
+    try:
+        usage = STORE.typed_key_usage(key.hash)
+    except NotImplementedError:
+        return None  # Postgres does not read typed counters yet
+    hold = order.hold_microdollars
+    refusal = pool_budget.room_refusal(key, usage, hold, pool_budget.clock())
+    if refusal is None:
+        return None
+    window, room, decision = refusal
+    need, left = _money(hold), _money(room)
+    if decision is None:
+        return api_error(
+            403,
+            f"API key spend limit exceeded: this Pool order can cost up to {need} "
+            f"and the key has {left} of its limit left. Nothing was charged.",
+            ErrorType.KEY_LIMIT_EXCEEDED,
         )
-
-    return check
+    return api_error(
+        429,
+        f"{spend_window_limit_error_message(decision)}: this Pool order can cost "
+        f"up to {need} and the key has {left} of its {window} limit left. "
+        "Nothing was charged.",
+        ErrorType.KEY_WINDOW_LIMIT_EXCEEDED,
+        headers=spend_window_headers(decision, retry_after=True),
+    )
 
 
 def _money(microdollars: int) -> str:
@@ -490,7 +494,6 @@ def register(router: APIRouter) -> None:
             key = _authorize_register_key(settings, body.api_key_lookup_hash)
             desk = _auction_desk(settings)
             result = desk.register_order(
-                check_hold=_key_room_check(settings, key),
                 order_id=body.order_id,
                 batch_id=body.batch_id,
                 owner=key.workspace_id,
@@ -503,6 +506,9 @@ def register(router: APIRouter) -> None:
                 instant=body.instant,
             )
         order = result.order
+        refusal = _key_limit_refusal(settings, key, order)
+        if refusal is not None:
+            raise refusal
         return {
             "data": {
                 "order_id": order.order_id,

@@ -529,6 +529,18 @@ def _gcp_iam_token_provider(
     return _get_token
 
 
+def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
+    """Email a key's alert-only budget crossings once a Pool order is booked
+    to it, as a settle does for an ordinary request."""
+
+    def check(workspace_id: str, key_hash: str) -> None:
+        from trusted_router.services.budget_alerts import maybe_send_budget_alerts
+
+        maybe_send_budget_alerts(api_key_hash=key_hash, workspace_id=workspace_id, settings=settings)
+
+    return check
+
+
 def _offerable_triples() -> frozenset[tuple[str, str, str]]:
     """What Pool may sell now, as (grade, provider, model): the grades follow the
     index each day, so a live offer can fall outside its grade (AuctionBook)."""
@@ -1504,7 +1516,7 @@ def build_auction_service(
             if isinstance(store, _UnavailableCreditStore)
             else AuctionLedgerWorker(
                 book,
-                StoreAuctionLedger(store),
+                StoreAuctionLedger(store, on_key_booked=_budget_alerts(settings)),
                 on_charge=BuyerUsageRecorder(book, GrantUsageLog(book_pool), store),
             )
         )

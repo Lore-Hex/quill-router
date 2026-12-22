@@ -4101,8 +4101,11 @@ class SpannerStore(OperationalAnalyticsReads):
             budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
             if budget is None:
                 return
-            if budget["parts"]:
-                rows = self._pool_counters_tx(tx, key_hash, pool_budget.part_shards(budget))
+            shards = pool_budget.settle_shards(
+                self._read_entity_tx(tx, "api_key", key_hash, ApiKey), budget, held, actual,
+            )
+            if shards:
+                rows = self._pool_counters_tx(tx, key_hash, shards)
                 changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(tx, key_hash, rows, changed)
             budget["actual"] = actual

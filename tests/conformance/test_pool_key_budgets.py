@@ -8,7 +8,9 @@ open request holds the typed-counter auditor sums.
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
+import threading
 import types
 from typing import Any
 
@@ -324,3 +326,26 @@ def test_settle_after_the_key_is_deleted_still_closes(
     assert store.delete_key(key.hash) is True
     _settle(store, workspace_id, key, ev, 500, 100)
     _settle(store, workspace_id, key, ev, 500, 100)
+
+
+def test_racing_orders_share_the_key_exactly(store: Store, workspace_id: str, unique: str) -> None:
+    """Orders placed at once against one key's room: the key and the wallet
+    take exactly the ones that fit, and each order id answers once."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=1_000)
+    events = [hold_event_id(unique, f"ord-race-{n}") for n in range(4)]
+    calls = events + events  # every order twice, as a retrying worker would
+    barrier = threading.Barrier(len(calls))
+
+    def place(ev: str) -> HoldOutcome:
+        barrier.wait()
+        return _hold(store, workspace_id, key, 400, ev)
+
+    with concurrent.futures.ThreadPoolExecutor(len(calls)) as pool:
+        outcomes = list(pool.map(place, calls))
+    by_event = {ev: {o for e, o in zip(calls, outcomes, strict=True) if e == ev} for ev in events}
+    assert all(len(answers) == 1 for answers in by_event.values())
+    accepted = sum(answers == {HoldOutcome.ACCEPTED} for answers in by_event.values())
+    assert accepted == 2
+    assert _counters(store, workspace_id, key)["usage"] == 800
+    assert _available(store, workspace_id) == 10_000 - 800

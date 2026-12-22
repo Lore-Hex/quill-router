@@ -60,10 +60,11 @@ def test_lifetime_order_is_spread_over_shard_shares_as_usage() -> None:
     assert all(r.windows["daily"] == (DAY, r.usage - (300 if r.shard == 0 else 0)) for r in rows)
     assert pool_budget.part_shards(budget) == [0, 1, 2]
 
-    # The cost stays first where the most lifetime room is left (shard 2, 150
-    # free), then in shard order; the unused 200 comes off shard 1.
-    assert pool_budget.settle(rows, budget, 450, 250) == {1}
-    assert [r.usage for r in rows] == [400, 100, 50]
+    # No shard is over its share: the unused 200 comes off the order's parts
+    # in shard order, the lifetime counter and the windows alike.
+    assert pool_budget.settle(rows, budget, 450, 250) == {0, 1}
+    assert [r.usage for r in rows] == [300, 200, 50]
+    assert [r.windows["daily"][1] for r in rows] == [0, 200, 50]
 
 
 def test_after_a_limit_cut_the_refund_lands_on_the_shard_over_its_share() -> None:
@@ -81,6 +82,33 @@ def test_after_a_limit_cut_the_refund_lands_on_the_shard_over_its_share() -> Non
     # less its 500 spent.
     assert [r.usage for r in rows] == [200, 300]
     assert sum(max(0, r.cap - r.consumed()) for r in rows if r.cap is not None) == 100
+
+
+def test_a_refund_after_a_limit_cut_fixes_a_shard_outside_the_order_first() -> None:
+    key = _key(limit_microdollars=1_000, usage_shard_count=2)
+    rows = [_row(0, 500, usage=500), _row(1, 500)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None and _amounts(budget) == [(1, 300)]
+    rows[0].cap, rows[1].cap = 300, 300  # cut to 600 (partition_key_limit)
+    assert pool_budget.settle(rows, budget, 300, 0) == {0, 1}
+    # 500 spent of 600: 100 of headroom, and no shard has more.
+    assert [r.usage for r in rows] == [300, 200]
+    assert [r.cap - r.consumed() for r in rows if r.cap is not None] == [0, 100]
+
+
+def test_a_refund_after_a_reshard_comes_off_wherever_the_usage_went() -> None:
+    key = _key(limit_microdollars=1_000, usage_shard_count=1)
+    one = [_row(0, 1_000)]
+    budget = pool_budget.reserve(key, one, "ws", "kh", 800, NOW)
+    assert budget is not None and budget["shards"] == 1
+    # Resharded to two: usage and the windows split between the rows.
+    rows = [
+        _row(0, 500, usage=400, windows={w: (one[0].windows[w][0], 400) for w in pool_budget.WINDOWS}),
+        _row(1, 500, usage=400, windows={w: (one[0].windows[w][0], 400) for w in pool_budget.WINDOWS}),
+    ]
+    assert pool_budget.settle(rows, budget, 800, 100) == {0, 1}
+    assert sum(r.usage for r in rows) == 100
+    assert sum(r.windows["monthly"][1] for r in rows) == 100
 
 
 def test_lifetime_order_beyond_the_key_or_the_shards_is_refused() -> None:
@@ -151,7 +179,7 @@ def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCapt
     with caplog.at_level(logging.ERROR):
         assert pool_budget.settle([rows[0]], budget, 300, 0) == {0}
     assert rows[0].usage == 0
-    assert caplog.text.count("pool_budget.refund_short") == 2
+    assert "pool_budget.refund_short key_hash=kh refund=300 left=270" in caplog.text
 
 
 def test_pending_validates_the_marker() -> None:
@@ -168,7 +196,10 @@ def test_pending_validates_the_marker() -> None:
     assert pool_budget.pending(marker, "ws", "kh", 100, 40) is None
     with pytest.raises(ValueError):
         pool_budget.pending(marker, "ws", "kh", 100, 41)
-    unlimited = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": [],
+    budget["actual"] = 40.0
+    with pytest.raises(ValueError):
+        pool_budget.pending(marker, "ws", "kh", 100, 40)
+    unlimited = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": [], "booked": 0,
                                                        "at": NOW.isoformat()}}
     assert pool_budget.pending(unlimited, "ws", "kh", 100, 40) is not None
     with pytest.raises(ValueError):
@@ -176,15 +207,32 @@ def test_pending_validates_the_marker() -> None:
 
 
 @pytest.mark.parametrize("damage", [
-    {"amount": "100"}, {"amount": 0}, {"shard": -1}, {"shard": True}, {"starts": None},
-    {"starts": {"daily": "x", "weekly": "x", "monthly": "x"}}, {"starts": {"daily": 1}},
+    {"amount": "100"}, {"amount": 0}, {"shard": -1}, {"shard": True}, {"shard": 2},
+    {"starts": None}, {"starts": {"daily": "x", "weekly": "x", "monthly": "x"}},
+    {"starts": {"daily": 1}},
 ])
 def test_a_damaged_marker_is_a_mismatch_never_a_crash(damage: dict[str, object]) -> None:
     good = {"shard": 0, "amount": 100, "starts": {w: DAY.isoformat() for w in pool_budget.WINDOWS}}
     for parts in ([good | damage], [good, good], ["part"], [None]):
-        marker = {"workspace_id": "ws", "pool_budget": {"key": "kh", "parts": parts}}
+        booked = 100 * len(parts)
+        marker = {"workspace_id": "ws", "pool_budget": {
+            "key": "kh", "parts": parts, "booked": booked, "shards": 2}}
         with pytest.raises(ValueError, match="Pool key hold mismatch"):
-            pool_budget.pending(marker, "ws", "kh", 100 * len(parts), 0)
+            pool_budget.pending(marker, "ws", "kh", booked, 0)
+
+
+@pytest.mark.parametrize("budget", [
+    {"parts": [], "booked": 100, "shards": 1},  # a booking whose parts were lost
+    {"parts": [], "booked": 0, "shards": 1},
+    {"parts": [], "booked": 50},
+    {"parts": [], "booked": 100.0},
+    {"parts": []},
+    {"parts": [{"shard": 0, "amount": 100, "starts": {}}], "booked": 100, "shards": 0},
+])
+def test_a_marker_that_does_not_add_up_is_a_mismatch(budget: dict[str, object]) -> None:
+    marker = {"workspace_id": "ws", "pool_budget": {"key": "kh", **budget}}
+    with pytest.raises(ValueError, match="Pool key hold mismatch"):
+        pool_budget.pending(marker, "ws", "kh", 100, 0)
 
 
 def test_room_refusal_names_the_limit_that_binds() -> None:

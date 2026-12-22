@@ -364,8 +364,13 @@ def _innermost_frame_location(exc: BaseException) -> str:
 class StoreAuctionLedger:
     """``AuctionLedger`` adapter backed by a ``CreditStore`` instance."""
 
-    def __init__(self, store: CreditStore) -> None:
+    def __init__(
+        self, store: CreditStore, *, on_key_booked: Callable[[str, str], None] | None = None,
+    ) -> None:
         self._store = store
+        # Called with (workspace_id, key_hash) after a hold booked an order to
+        # its key, outside the money transaction: the key's budget alerts.
+        self._on_key_booked = on_key_booked
 
     def settle_key(
         self,
@@ -437,6 +442,13 @@ class StoreAuctionLedger:
         # in the dedicated ``auction_hold:<book_id>:<order_id>`` namespace that
         # nothing else uses.
         if result in ("accepted", "duplicate"):
+            if result == "accepted" and pool_key_hash is not None and self._on_key_booked:
+                try:
+                    self._on_key_booked(workspace_id, pool_key_hash)
+                except Exception:
+                    logger.exception(
+                        "auction_ledger.key_booked_hook_failed workspace_id=%s", workspace_id
+                    )
             return HoldOutcome.ACCEPTED
         if result == "refused":
             return HoldOutcome.REFUSED
@@ -1227,7 +1239,10 @@ class AuctionLedgerWorker:
             return self._record_invariant_failure(instr, reason or "invalid_release", counts)
         assert order is not None
 
-        event_id = ledger_event_id(book_id, instr.idempotency_key)
+        # The wallet credit is named release:<order_id> whatever the instruction
+        # is named (a key release is longer): the hold preflight checked that
+        # this id fits, and a worker that predates key releases names it so too.
+        event_id = ledger_event_id(book_id, f"release:{order_id}")
         if len(event_id) > MAX_LEDGER_EVENT_ID_CHARS:
             return self._record_invariant_failure(instr, "event_id_too_long", counts)
         if hold.refused or instr.amount_microdollars == 0:

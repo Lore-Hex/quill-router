@@ -2666,7 +2666,7 @@ class InMemoryStore:
             if budget is None:
                 return
             key = self.api_keys.keys.get(key_hash)
-            if key is not None and budget["parts"]:
+            if key is not None and pool_budget.settle_shards(key, budget, held, actual):
                 rows = self._pool_counters(key)
                 if pool_budget.settle(rows, budget, held, actual):
                     self._save_pool_counter(key, rows[0])
