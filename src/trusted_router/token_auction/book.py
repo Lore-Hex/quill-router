@@ -2242,6 +2242,7 @@ class AuctionBook:
         if not isinstance(on_deadline, OnDeadline):
             raise RuleError("on_deadline must be an OnDeadline member")
         _require_bool(instant, "instant")
+        _require_bool(key_limits, "key_limits")
 
         with self._pool.connection() as conn, conn.transaction():
             _require_running(conn)
