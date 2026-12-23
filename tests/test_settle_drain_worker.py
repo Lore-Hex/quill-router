@@ -880,6 +880,28 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
                     and "register_exchange_not_found(app)" in [ast.unparse(b) for b in s.body]]
     relay, = [s for s in public_only.body if ast.unparse(s) == "register_exchange_not_found(app)"]
     public_only.body.remove(relay)
+    # And the retirement-notice loop's hourly passes (#3828): only its import
+    # and the timing of its loop differ from main's daily sleep.
+    notices_loop, = [s for s in node.body if isinstance(s, ast.If) and ast.unparse(s.test)
+                     == "surface in {'combined', 'control'} and settings.retirement_notices_mode != 'off'"]
+    notices_started, = notices_loop.body
+    assert ast.unparse(notices_started.body[3]) == (
+        "from trusted_router.services.retirement_notices import "
+        "PASS_OFFSET_SECONDS, pass_now, run_retirement_notice_pass, seconds_to_next_pass")
+    notices_started.body[3] = ast.parse(
+        "from trusted_router.services.retirement_notices import run_retirement_notice_pass").body[0]
+    loop_body = notices_started.body[4].body
+    assert len(loop_body) == 3
+    assert ast.unparse(loop_body[1]) == "offset = _random.uniform(*PASS_OFFSET_SECONDS)"
+    del loop_body[1]
+    forever = loop_body[1]
+    assert isinstance(forever, ast.While) and len(forever.body) == 3
+    assert ast.unparse(forever.body[0]) == "started = pass_now()"
+    assert isinstance(forever.body[1], ast.Try)
+    assert ast.unparse(forever.body[2]) == (
+        "await _asyncio.sleep(seconds_to_next_pass(started, pass_now(), offset))")
+    daily, = ast.parse("async def loop():\n    await _asyncio.sleep(24 * 60 * 60)\n").body[0].body
+    forever.body = [forever.body[1], daily]
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

@@ -41,9 +41,39 @@ Index:
 
 `TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
 production `scripts/deploy/rollout.sh` sets it to `preview`. The
-control/combined service runs the same in-process startup loop used by
-activation reminders: an initial pass after 5 to 30 seconds, then every 24
-hours. No additional cron or public route is needed.
+control/combined service runs an in-process loop: an initial pass after 5 to
+30 seconds, then one in every UTC hour at the instance's own time in it (1 to
+15 minutes past, drawn when it starts). A pass that runs past that time in the
+next hour is followed at once, so an instance misses an hour only when one of
+its passes, or a wakeup, runs until that hour has ended; the other instances
+still pass in it. No additional cron or public route is needed.
+Every instance runs that loop, so each pass claims the current UTC hour (per
+mode and set of due routes) before it reads analytics, and one instance
+discovers in each hour. The pass that holds the hour retries itself if it
+fails, a minute apart, three attempts in all. Each route's read that
+succeeded is kept for the pass's retries, so a retry reads only the routes not
+yet read, and claims and sends only once every route has been read, as of when
+the retry began (measured from the pass's own time): a notice whose window has
+closed by then is not sent. Notices it claimed stay claimed, so nothing is sent
+twice. In a rollout, a revision
+that knows of other routes discovers once more in the same hour, and a
+discovery still running when the next hour begins can overlap the next one.
+Discovery reads what operational analytics holds, which takes in use
+asynchronously, from whichever ClickHouse replica answers the read
+(`clickhouse_endpoints.py`), which can be behind the others. A workspace is
+told when its use of the route is on the replica that answers an hour's
+discovery, that pass completes (its sends included), and that hour is before
+the notices stop, an hour before the cutover. Use not yet on the replica that
+answers the last discovery before they stop is not told: a first use in the
+last hour or so before then, or one held up in ingestion or replication. A pass whose process ends before it completes,
+or whose three attempts fail, leaves the next hour to try, which in the last
+hour before the notices stop is too late. Discovery at every start would catch some of
+that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so an hour
+whose attempts all failed leaves the next one to try again without losing the
+oldest use. In preview
+mode a pass after the day's preview was sent reads nothing. The claims below
+keep every notice and the daily preview to one
+(`services/retirement_notices.py`).
 
 Preview sends one summary per UTC day to
 `TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
@@ -55,7 +85,7 @@ Customer notice claims are untouched. After Joseph reviews the preview,
 change the checked-in mode to `send` through the normal release workflow.
 
 The worker queries the existing operational ClickHouse activity table for
-each exact provider/model pair in `[run time - 30 days, run time)`. It considers
+each exact provider/model pair in `[run time - 30 days - 2 hours, run time)`. It considers
 cutovers between one hour and 45 days away, inclusive; past retirements never
 produce catch-up mail. It delivers one grouped message per eligible owner or
 admin per workspace. Deleted workspaces, foreign-plane shadows, unverified,

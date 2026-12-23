@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import itertools
 import json
 import re
 import sqlite3
@@ -315,6 +316,8 @@ def consumer_snapshots(monkeypatch, query_log, *, now=None):
         raise AssertionError("unverified cohort must not receive a notice")
 
     notice_email = SimpleNamespace(can_receive_product_email=lambda _: True, send=no_send)
+    # One discovery per UTC hour for the fleet: each snapshot discovers in its own hour.
+    discovery_hour = itertools.count()
     source = SimpleNamespace(
         fetch=lambda **kw: list(rows),
         delete=lambda batch: rows.clear(),
@@ -481,7 +484,8 @@ def consumer_snapshots(monkeypatch, query_log, *, now=None):
             "delivery repair": repairs.durable_repaired,
             "delivery reconciliation and fingerprints": (verified, hashes),
             "retirement discovery": notices.run_retirement_notice_pass(
-                notice_settings, now=now, analytics=database.client, email_service=notice_email
+                notice_settings, now=now + dt.timedelta(hours=next(discovery_hour)),
+                analytics=database.client, email_service=notice_email, sleep=lambda _seconds: None,
             ).workspaces,
             "all-traffic coverage": client_section["all_traffic"],
             "synthetic samples": samples,
