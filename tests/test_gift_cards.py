@@ -150,6 +150,28 @@ def test_checkout_send_redeem_refund(shop):
     assert balance(recipient) == balance(ws) == 0
 
 
+def test_dispute_and_reinstatement_follow_recipient_without_reissuing_code(shop):
+    client, settings, _, ws, _, payments, _ = shop
+    code = buy(client, ws)
+    user, recipient = identity(client, "friend")
+    assert gifts.redeem(settings, user, recipient, code) == 25
+    for kind, status, expected in (("created", "needs_response", 0), ("closed", "won", 25_000_000)):
+        event = {
+            "id": "evt_gift_" + kind, "type": "charge.dispute." + kind,
+            "created": 1795000300 if kind == "created" else 1795000400,
+            "data": {"object": {
+                "id": "dp_gift", "payment_intent": PI, "status": status,
+                "amount": payments[PI]["amount"],
+            }},
+        }
+        for _ in range(2):
+            _handle_stripe_event(event, settings, BackgroundTasks())
+        assert balance(ws) == 0
+        assert balance(recipient) == expected
+        assert STORE.credit_event_recorded("gift_card:" + PI)
+    assert post(client, recipient, "redeem", gift_code=code).status_code == 409
+
+
 def test_gift_adds_to_existing_balance_with_normal_transfer_rules(shop):
     client, _, _, ws, *_ = shop
     code = buy(client, ws)
