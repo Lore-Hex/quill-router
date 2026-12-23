@@ -338,9 +338,31 @@ def test_the_last_discovery_before_notices_stop_tells_a_workspace_seen_since_the
     assert run(case, now=NOW + timedelta(hours=1, minutes=50)) == notices.RetirementNoticePassResult()
     assert run(case, now=NOW + timedelta(hours=2, minutes=20)).sent == 1
     assert len(case.email.messages) == 1
+    # The closing hours are like any other: another pass in the hour reads nothing.
+    assert run(case, now=NOW + timedelta(hours=2, minutes=25)) == notices.RetirementNoticePassResult()
     # Once notices stop, a pass reads nothing.
     assert run(case, now=NOW + timedelta(hours=3, minutes=5)) == notices.RetirementNoticePassResult()
     assert case.analytics.route_workspaces.call_count == 2
+
+
+def test_a_revision_that_knows_other_routes_discovers_in_the_same_hour(setup_notice, monkeypatch):
+    case = setup_notice
+    case.analytics.route_workspaces.return_value = []
+    assert run(case) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 1
+    # A rollout brings a retirement added at short notice: the new revision
+    # discovers in the same hour, once, and the old one does not again.
+    added = _Retirement("near-ai", frozenset({MODEL}), frozenset({"upstream"}), NOW + timedelta(hours=3))
+    old = provider_lifecycle._RETIREMENTS
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (*old, added))
+    case.analytics.route_workspaces.return_value = [case.workspace.id]
+    assert run(case, now=NOW + timedelta(minutes=20)).sent == 1
+    calls = case.analytics.route_workspaces.call_count
+    assert calls == 3
+    assert run(case, now=NOW + timedelta(minutes=40)) == notices.RetirementNoticePassResult()
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", old)
+    assert run(case, now=NOW + timedelta(minutes=50)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == calls
 
 
 def test_preview_reads_nothing_after_the_days_preview(setup_notice):

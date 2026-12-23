@@ -42,16 +42,21 @@ Index:
 `TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
 production `scripts/deploy/rollout.sh` sets it to `preview`. The
 control/combined service runs an in-process loop: an initial pass after 5 to
-30 seconds, then every hour on a fixed cadence (a slow pass does not skip an
-hour). No additional cron or public route is needed.
+30 seconds, then every hour on a fixed cadence (a pass's own time counts
+toward its hour, and one longer than an hour is followed by the next at once).
+No additional cron or public route is needed.
 Every instance runs that loop, so each pass claims the current UTC hour (per
-mode) before it reads analytics, and one instance discovers in each hour; a
-discovery still running when the next hour begins can overlap one more.
-Notices stop an hour before a cutover, so a workspace first seen in one hour
-is told in the next while that hour is before the notices stop; a workspace
-whose first use falls after the last discovery before they stop is not told.
-Discovery at every start would catch some of those, but that is what
-overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so a failed
+mode and set of due routes) before it reads analytics, and one instance
+discovers in each hour. In a rollout, a revision that knows of other routes
+discovers once more in the same hour, and a discovery still running when the
+next hour begins can overlap the next one.
+Discovery reads what operational analytics holds, which takes in use
+asynchronously. A workspace is told when its use of the route is there by an
+hour's discovery and that hour is before the notices stop, an hour before the
+cutover. Use that reaches operational analytics after the last discovery
+before they stop is not told: a first use in the last hour or so before then,
+or one held up in ingestion. Discovery at every start would catch some of
+that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so a failed
 hour leaves the next one to try again without losing the oldest use. In preview
 mode a pass after the day's preview was sent reads nothing. The claims below
 keep every notice and the daily preview to one

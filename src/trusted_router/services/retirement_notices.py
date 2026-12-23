@@ -8,6 +8,7 @@ and never consumes customer claims.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 import time
@@ -342,16 +343,30 @@ def run_retirement_notice_pass(
         return RetirementNoticePassResult()
     # Every control instance runs this pass when it starts and then hourly,
     # and a deploy or a scale-out starts dozens at once. Discovery scans 30
-    # days of activity per due model, so a pass claims the UTC hour (per mode)
-    # before it reads, and one instance discovers in each hour. Sends stay
-    # claimed at most once (the preview per day, each notice per workspace);
-    # a failed or cut-short pass leaves the next hour to try again. The
-    # preview needs one discovery a day.
+    # days of activity per due model, so a pass claims the UTC hour (per mode
+    # and set of due routes) before it reads, and one instance discovers in
+    # each hour. Sends stay claimed at most once (the preview per day, each
+    # notice per workspace); a failed or cut-short pass leaves the next hour
+    # to try again. The preview needs one discovery a day.
     if settings.retirement_notices_mode == "preview" and STORE.webhook_event_recorded(
         "retirement_notice_preview", current.date().isoformat()
     ):
         return RetirementNoticePassResult()
-    hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}"
+    routes = [
+        (retirement, sorted(retirement.model_ids | {
+            endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()
+            if endpoint.provider == retirement.provider and endpoint.upstream_id in retirement.upstream_ids
+        }))
+        for retirement in sorted(due, key=lambda item: (item.effective_at, item.provider))
+    ]
+    # The routes are part of the hour's claim: in a rollout, a revision that
+    # knows of other routes (a retirement added at short notice) discovers in
+    # the same hour as the one it replaces, and not again.
+    inventory = hashlib.sha256("\n".join(
+        f"{retirement.provider}|{retirement.effective_at.astimezone(UTC).isoformat()}|{','.join(models)}"
+        for retirement, models in routes
+    ).encode()).hexdigest()[:16]
+    hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}|{inventory}"
     if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
         return RetirementNoticePassResult()
     reader = analytics or OperationalAnalyticsClient(
@@ -364,12 +379,8 @@ def run_retirement_notice_pass(
     by_workspace: dict[str, list[RouteNotice]] = {}
     # Complete discovery before claiming anything. An analytics outage can be
     # retried without consuming notices or delivering a partial summary.
-    for retirement in sorted(due, key=lambda item: (item.effective_at, item.provider)):
-        models = retirement.model_ids | {
-            endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()
-            if endpoint.provider == retirement.provider and endpoint.upstream_id in retirement.upstream_ids
-        }
-        for model in sorted(models):
+    for retirement, models in routes:
+        for model in models:
             workspace_ids = reader.route_workspaces(
                 provider=retirement.provider, model=model,
                 start_at=(current - _ROUTE_WINDOW).isoformat(), end_at=current.isoformat(),
