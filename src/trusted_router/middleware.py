@@ -199,9 +199,6 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         max_concurrent_bodies=settings.max_concurrent_request_bodies,
         read_timeout_seconds=settings.request_body_read_timeout_seconds,
     )
-    # Outside the body limit, so an answer the limit replaced (a 413, a 408) is
-    # not logged as the 400 the application had built.
-    app.add_middleware(AuthorizeRefusalLog)
     ingress_rate_limits = InMemoryRateLimits(lock=threading.RLock())
     federation_settlement_tokens = tuple(
         parse_settlement_inbound_tokens(settings.federation_settlement_inbound_tokens)
@@ -479,12 +476,17 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 )
         return response
 
-    # Registered last, therefore outermost in Starlette. It never rejects or
+    # Registered last but one, therefore outermost in Starlette but for the
+    # authorize refusal log, which only watches. It never rejects or
     # admits a request itself: the source limiter still counts framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
     # unread request body on a reusable HTTP/1 backend connection, or from being
     # lost to the reset that closing over one sends.
     app.add_middleware(UnreadRequestBodyCloseMiddleware)
+    # Outside even that, so the status it logs is the one sent: an answer a
+    # layer replaced (a 413 or 408 from the body limit) is not logged as the
+    # 400 the application had built.
+    app.add_middleware(AuthorizeRefusalLog)
 
 
 #: Per-request CSP nonce. A ContextVar rather than a template global because

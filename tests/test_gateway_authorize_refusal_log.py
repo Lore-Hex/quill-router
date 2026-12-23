@@ -8,6 +8,7 @@ request.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from trusted_router.authorize_refusal_log import schema_site
+from trusted_router.authorize_refusal_log import AuthorizeRefusalLog, schema_site
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 
@@ -145,3 +146,81 @@ def test_another_status_answering_an_authorize_logs_no_refusal(caplog: pytest.Lo
     })
     assert unknown.status_code not in (200, 400), unknown.text
     assert _refusals(caplog) == []
+
+
+def _raw(app: Any, method: str, path: str, headers: list[tuple[bytes, bytes]], body: bytes = b"",
+         send: Any = None) -> list[dict[str, Any]]:
+    """Drive the app with a request a client library would not frame so."""
+    sent: list[dict[str, Any]] = []
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+             "root_path": "", "headers": [(b"host", b"testserver"), *headers],
+             "client": ("127.0.0.1", 1234), "server": ("testserver", 80), "state": {}}
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+    async def record(message: dict[str, Any]) -> None:
+        if send is not None:
+            await send(message)
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, record))
+    return sent
+
+
+def test_the_refusal_log_is_the_outermost_middleware() -> None:
+    app = create_app(Settings(environment="test"), init_observability=False)
+    assert app.user_middleware[0].cls is AuthorizeRefusalLog
+
+
+def test_a_400_no_handler_noted_is_logged_as_unknown_and_only_for_a_post(caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app(Settings(environment="test"), init_observability=False)
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    framing = [(b"content-type", b"application/json"), (b"content-length", b"2"), (b"content-length", b"2")]
+    posted = _raw(app, "POST", "/internal/gateway/authorize", framing, b"{}")
+    assert posted[0]["status"] == 400
+    assert _refusals(caplog) == ["gateway.authorize_refused status=400 type=unknown at=unknown"]
+    caplog.clear()
+    got = _raw(app, "GET", "/internal/gateway/authorize", framing, b"{}")
+    assert got[0]["status"] == 400
+    assert _refusals(caplog) == []
+
+
+def test_a_start_that_was_not_sent_logs_no_refusal(caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app(Settings(environment="test"), init_observability=False)
+    caplog.set_level(logging.INFO, logger="trusted_router")
+
+    async def gone(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            raise OSError("the caller is gone")
+
+    framing = [(b"content-type", b"application/json"), (b"content-length", b"2"), (b"content-length", b"2")]
+    with pytest.raises(OSError, match="the caller is gone"):
+        _raw(app, "POST", "/internal/gateway/authorize", framing, b"{}", send=gone)
+    assert _refusals(caplog) == []
+
+
+class _BrokenHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise OSError("the log cannot be written")
+
+
+def test_a_line_that_cannot_be_written_leaves_the_answer_as_it_was() -> None:
+    client, key_hash = _client()
+    body = {"api_key_hash": key_hash, "model": "openai/gpt-4o-mini", "user": MARKER * 20}
+    before = _authorize(client, "/internal/gateway/authorize", body)
+    log = logging.getLogger("trusted_router.authorize_refusal_log")
+    broken = _BrokenHandler()
+    log.addHandler(broken)
+    level = log.level
+    log.setLevel(logging.INFO)
+    try:
+        after = _authorize(client, "/internal/gateway/authorize", body)
+    finally:
+        log.removeHandler(broken)
+        log.setLevel(level)
+    assert (after.status_code, after.content) == (before.status_code, before.content) == (400, before.content)
+    same = {"content-type", "content-length", "connection"}
+    assert {k: v for k, v in after.headers.items() if k in same} == {k: v for k, v in before.headers.items() if k in same}
