@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -57,13 +57,13 @@ def setup_notice(monkeypatch, test_settings):
     email = CapturingEmailService(settings)
     return SimpleNamespace(
         settings=settings, retirement=retirement, endpoints=endpoints, user=user,
-        workspace=workspace, analytics=analytics, email=email,
+        workspace=workspace, analytics=analytics, email=email, sleep=Mock(),
     )
 
 
 def run(case, *, now=NOW):
     return notices.run_retirement_notice_pass(
-        case.settings, now=now, analytics=case.analytics, email_service=case.email,
+        case.settings, now=now, analytics=case.analytics, email_service=case.email, sleep=case.sleep,
     )
 
 
@@ -377,26 +377,24 @@ def test_preview_reads_nothing_after_the_days_preview(setup_notice):
     assert case.analytics.route_workspaces.call_count == 2
 
 
-def test_a_failed_discovery_leaves_the_hour_to_the_next_pass(setup_notice):
+def test_a_failed_pass_retries_itself_in_its_hour(setup_notice):
     case = setup_notice
     case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]
-    with pytest.raises(RuntimeError, match="analytics unavailable"):
-        run(case)
-    # The next pass in the hour, on any instance, discovers again; once one
-    # has, the hour's others read nothing.
-    assert run(case, now=NOW + timedelta(minutes=7)).sent == 1
-    assert case.analytics.route_workspaces.call_count == 2
+    assert run(case).sent == 1
+    assert case.sleep.call_args_list == [call(60.0)]
+    # It held the hour, so the hour's other passes read nothing.
     assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
     assert case.analytics.route_workspaces.call_count == 2
 
 
-def test_an_hour_starts_at_most_three_discoveries(setup_notice):
+def test_a_pass_tries_three_times_then_leaves_the_next_hour(setup_notice):
     case = setup_notice
     case.analytics.route_workspaces.side_effect = RuntimeError("analytics unavailable")
-    for minute in range(3):
-        with pytest.raises(RuntimeError, match="analytics unavailable"):
-            run(case, now=NOW + timedelta(minutes=minute))
-    assert run(case, now=NOW + timedelta(minutes=30)) == notices.RetirementNoticePassResult()
+    with pytest.raises(RuntimeError, match="analytics unavailable"):
+        run(case)
+    assert case.analytics.route_workspaces.call_count == 3
+    assert case.sleep.call_args_list == [call(60.0), call(60.0)]
+    assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
     assert case.analytics.route_workspaces.call_count == 3
     case.analytics.route_workspaces.side_effect = None
     assert run(case, now=NOW + timedelta(hours=1)).sent == 1
@@ -417,10 +415,8 @@ def test_a_pass_that_fails_after_its_claims_sends_nothing_twice(setup_notice, mo
         return claim(workspace_id, *args, **kwargs)
 
     monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_second_claim)
-    with pytest.raises(RuntimeError, match="store unavailable"):
-        run(case)
-    assert len(case.email.messages) == 1
-    assert run(case, now=NOW + timedelta(minutes=10)).sent == 1
+    # The retry finds the first workspace's notices claimed and sends the rest.
+    assert run(case).sent == 1
     assert sorted(message.to for message in case.email.messages) == ["owner@example.com", "second@example.com"]
 
 
@@ -429,10 +425,11 @@ def test_partial_analytics_discovery_is_not_sent_or_claimed(setup_notice, monkey
     monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (
         case.retirement, replace(case.retirement, provider="near-ai"),
     ))
-    case.analytics.route_workspaces.side_effect = [[case.workspace.id], RuntimeError("query failed")]
+    # Each of the pass's three attempts reads the first route and fails on the second.
+    case.analytics.route_workspaces.side_effect = [[case.workspace.id], RuntimeError("query failed")] * 3
     with pytest.raises(RuntimeError, match="query failed"):
         run(case)
-    assert case.analytics.route_workspaces.call_count == 2
+    assert case.analytics.route_workspaces.call_count == 6
     assert case.email.messages == []
     assert STORE.in_memory_target.retirement_notices == {}
 
