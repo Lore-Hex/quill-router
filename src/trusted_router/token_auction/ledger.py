@@ -53,7 +53,10 @@ back to the exchange database, the next pass converges with exact balances:
 * ``release``: the buyer workspace is already credited the leftover hold
   under ``auction:<book_id>:release:<order_id>``, while the release row stays
   pending. The next pass replays ``release`` with the same event id (which
-  moves nothing) and marks the release row applied.
+  moves nothing) and marks the release row applied. For an order held against
+  its key (``key-release:<order_id>``), the key's refund (``settle_key``) runs
+  between the two, once per hold: a pass that stopped after either one
+  repeats both, and the row is marked applied only after both.
 """
 
 from __future__ import annotations

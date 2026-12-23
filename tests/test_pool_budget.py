@@ -249,6 +249,27 @@ def test_a_period_that_ended_on_the_orders_shard_takes_nothing_from_another() ->
     assert rows[0].windows["weekly"] == (WEEK, 0)
 
 
+def test_after_a_reshard_a_period_ended_on_the_orders_shard_keeps_what_moved() -> None:
+    """A reshard spread the order's day over two rows; then a faster clock
+    rolled the order's own row into the next day. The other row's part of
+    that day cannot be told from other requests' usage, so it stays: the key
+    counts too much for the rest of that day (a refusal too early, never a
+    spend past its limit). The lifetime refund still comes back in full.
+    Only a key whose windows are not strict can be resharded."""
+    key = _key(limit_daily_microdollars=1_000, limit_microdollars=10_000)
+    one = [_row(0, 10_000)]
+    budget = pool_budget.reserve(key, one, "ws", "kh", 800, NOW)
+    assert budget is not None and pool_budget.part_shards(budget) == [0]
+    later = DAY + dt.timedelta(days=1)
+    rows = [
+        _row(0, 5_000, usage=400, windows={"daily": (later, 50)}),
+        _row(1, 5_000, usage=400, windows={"daily": (DAY, 400)}),
+    ]
+    pool_budget.settle(rows, budget, 800, 0)
+    assert [r.windows["daily"] for r in rows] == [(later, 50), (DAY, 400)]
+    assert [r.usage for r in rows] == [0, 0]
+
+
 def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCaptureFixture) -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=2)
     rows = [_row(0, 100), _row(1, 900)]

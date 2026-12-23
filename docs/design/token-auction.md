@@ -754,7 +754,11 @@ sessions (checked in each keyed order's transaction), a book with the
 setting on holds every order against the workspace only and logs
 `auction_book.key_holds_waiting_for_schema`, and the control plane refuses
 keys with limits as if the setting were off (`AuctionBook.key_holds_ready`).
-The trigger must stay enabled while keyed orders are open.
+Registration also tells the book that the key has limits, so if the trigger
+stopped firing after that check, the book rolls the placement back
+(`KeyHoldUnavailable`, the same 403 `pool_key_capped`) rather than hold the
+order against the workspace only. The trigger must stay enabled while keyed
+orders are open.
 The setting goes on only
 once every process that runs the book or applies ledger instructions (each
 control plane instance as well as the worker) knows the names. Before rolling
@@ -783,25 +787,19 @@ is open and every keyed release is applied.
   named `release:` is still the same credit. After it (also for a release of
   zero), the worker closes the key side once (`settle_pool_key`): it reads
   every counter shard the key has now, since a reshard may have moved the
-  order's usage, and takes the unused part back off the lifetime counter:
-  first off any shard over its share of the limit (a limit cut while the
-  order was open), then off the order's own shards, then off any other, so
-  no shard gains headroom the key as a whole does not have. A shard over its
-  share because of an open request's hold or BYOK usage keeps that excess,
-  which no refund can take; when the refund leaves such a shard beside one
-  with room, the same transaction splits the key's lifetime limit over the
-  shards again (`pool_budget.repartition`; only rows that already have a
-  share, so no key gains a first limit). When the key has room, each share
-  is what its shard consumes plus an even part of that room
-  (`partition_key_limit`, as a limit edit does). When it is over its limit,
-  each share is what its shard has spent for good (usage, and BYOK usage
-  when it counts), and the room the limit leaves beyond that goes to the
-  shards whose open requests hold the most, never more than they hold: no
-  shard has room, and once those requests end unfilled the key has exactly
-  the room its limit leaves. A split made once cannot fit every way the
-  open requests may end (some charged in full, some not at all); that
-  approximation is the one every key spread over shards has after a limit
-  cut. Spanner keeps a deleted key's rows
+  order's usage, and takes the unused part back off the lifetime counter of
+  the shards the order was booked to, as an ordinary request's unused hold
+  comes off its shard when it settles: of those shards, the ones furthest
+  over their share of the limit (a limit cut while the order was open) get
+  theirs first. What a shard no longer holds, because a reshard moved it,
+  comes off the other shards. The limit's split over the shards is left as
+  it is. So a Pool order leaves the key exactly as ordinary requests of the
+  same sizes on the same shards would (a differential test compares the
+  two), including after a limit cut while requests are open: a key spread
+  over shards can then admit, on one shard, room the key as a whole no
+  longer has, with ordinary requests and Pool orders alike, until a
+  whole-key check covers that case for both. A key on one shard, the
+  default, has none of this: its one share is its limit. Spanner keeps a deleted key's rows
   for settlements in flight, so there the refund still reaches them: with
   the key gone, every shard a key may have is read, since a reshard may
   have changed the count after the order was booked. Off each window
@@ -810,7 +808,11 @@ is open and every keyed release is applied.
   back. Once the period has ended on the shard the order was booked to (a
   faster clock rolled it), its usage for that period went with it, and
   nothing comes back off another shard still in that period: what that
-  shard counts is other requests' usage. What no shard can take is logged (`pool_budget.refund_short`) and
+  shard counts is other requests' usage. After a reshard spread the order's
+  period over several shards, that may keep some of the order's usage
+  counted for the rest of the period: the key refuses too early, never
+  spends past its limit (only keys whose windows are not strict can be
+  resharded). What no shard can take is logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
   once-only. A marker that does not add up (its parts must sum to the
@@ -827,7 +829,7 @@ is open and every keyed release is applied.
 - **Registration.** The control plane admits keys with limits. Registering
   applies the hold at once, and the hold decides. When it was refused and the
   key's enforced limits explain the refusal when the control plane looks
-  again, the buyer gets the key-limit answer instead of a short balance: 403
+  again (reading the key's limits and usage as they are then), the buyer gets the key-limit answer instead of a short balance: 403
   `key_limit_exceeded` for the lifetime limit (the gateway does not pass a
   402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
   window. The order stays rejected either way and nothing moved: the

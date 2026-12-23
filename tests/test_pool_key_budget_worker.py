@@ -425,10 +425,17 @@ def test_a_key_booking_runs_the_budget_alert_check_once(
             workspace_id=ws, amount_microdollars=6_000, event_id=event, pool_key_hash=key.hash
         ) is HoldOutcome.ACCEPTED
     assert calls == [(ws, key.hash)]
-    # A plain hold (no key) and a failing check change nothing.
+    # A plain hold (no key), a refused key hold and a failing check change nothing.
     assert ledger.hold(
         workspace_id=ws, amount_microdollars=1, event_id=hold_event_id("0123456789ab", "ord-plain")
     ) is HoldOutcome.ACCEPTED
+    _, capped = store.create_api_key(
+        workspace_id=ws, creator_user_id=None, name="capped", limit_microdollars=100
+    )
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=1_000,
+        event_id=hold_event_id("0123456789ab", "ord-refused"), pool_key_hash=capped.hash,
+    ) is HoldOutcome.REFUSED
     assert len(calls) == 1
 
     def broken(_w: str, _k: str) -> None:
