@@ -2051,7 +2051,9 @@ earlier grants still count. The store refuses that when the owner has as many
 workspaces as `TR_MAX_WORKSPACES_PER_OWNER` allows. The claim stays open then, until
 the owner has deleted one of their choice, or, when they need them all, until the
 service's operator agrees to restore it with that setting one higher in this one
-process. Never delete one for them.
+process. The setting has a largest value of its own: where it cannot go higher, the
+claim stays open and the operator settles it with the owner. Never delete a workspace
+for them.
 
 A grant does not count toward the lifetime top-up and does not change the key's own
 spend limit. It repays what the workspace owes first, so the available balance can

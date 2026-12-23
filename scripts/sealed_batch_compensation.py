@@ -33,8 +33,8 @@ authorization is held but not settled, or settled with what it took from the
 workspace's credits. For an item that ran on the customer's own provider key that
 is the fee of a scanned request or nothing, although its record names a cost.
 
-The ledger is production's unless the environment names another; the first line says
-which it is. Dry-run is the default, and shows what each earlier grant of the job gave
+The ledger is production's unless the environment names another, by the upper-case
+names of the settings; the first line says which it is. Dry-run is the default, and shows what each earlier grant of the job gave
 this workspace. --apply writes one more, which never counts toward a lifetime top-up, or
 none when the items took nothing. It is refused when the number of the earlier
 grants is not the one that --after gives (0 without it), and for an agreed amount
@@ -421,7 +421,8 @@ def main(
                 return 2
             print(
                 f"ledger: {settings.gcp_project_id}/{settings.spanner_instance_id}/"
-                f"{settings.spanner_database_id}"
+                f"{settings.spanner_database_id}",
+                flush=True,  # it is seen before the store is opened, in a pipe too
             )
             store = create_store(settings)
         workspace = store.get_workspace(args.workspace_id)

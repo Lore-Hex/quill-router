@@ -10,6 +10,8 @@ tool's lookup there is the typed replay read the authorize route makes.
 
 from __future__ import annotations
 
+import io
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -418,6 +420,7 @@ def test_a_grant_is_the_one_after_as_many_as_the_command_says(
 
     code, out, err = ledger.run(capsys, *command)
     assert code == 0 and f"DRY-RUN: nothing given back; --apply would be refused: {refused}" in out, err
+    assert "pass --apply" not in out, "what would be refused is not asked for"
     assert ledger.given_back() == given_back
 
 
@@ -1101,6 +1104,23 @@ def test_the_store_is_opened_with_the_settings_that_were_checked(
     assert [settings.storage_backend for settings in opened] == [LEDGER]
     # The operator sees which ledger it is, however the environment names it.
     assert capsys.readouterr().out == "ledger: a-project/an-instance/a-database\n"
+
+
+def test_the_ledger_is_shown_before_its_store_is_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also to somebody who sees the output through a pipe."""
+    pipe, shown = io.BytesIO(), []
+
+    def open_store(_settings: Settings) -> Untouchable:
+        shown.append(pipe.getvalue())
+        return Untouchable()
+
+    monkeypatch.setattr(compensation, "create_store", open_store)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(pipe))
+    monkeypatch.setenv("TR_STORAGE_BACKEND", LEDGER)
+    monkeypatch.setenv("TR_GCP_PROJECT_ID", "a-project")
+    with pytest.raises(AssertionError, match="the store was used: get_workspace"):
+        compensation.main(COMMAND)
+    assert len(shown) == 1 and shown[0].startswith(b"ledger: a-project/")
 
 
 @pytest.mark.parametrize(
