@@ -711,9 +711,10 @@ and the read of the request's headers fall outside every phase: a small
   writes no totals line. The node takes its ring row, and the edge serves,
   only once its writes of the three start lines have returned; a write of
   one that has not returned by `StartStall` fails the process before the
-  node takes its ring row, unless systemd is already stopping it (a
-  `SIGUSR1` leave does not count), and it then exits as a stalled start
-  does, whether or not its standard error still drains.
+  node takes its ring row, and it then exits as a stalled start does,
+  whether or not its standard error still drains. A stop (`SIGTERM` or
+  `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and
+  the node takes no ring row.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -1239,17 +1240,9 @@ process whose start stalls anywhere exits within the
 sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
 the edge's start lines' `StartStall` and `service.FailStop`, with a second
 more if its standard error does not drain): under seven minutes for a
-node's two or three secret reads. A warming or a parts' start that stalls
-while the process is stopping fails nothing: the parts are cancelled,
-and a start that still does not end is ended `service.FailStop` after its
-stall, with code 0 and the line
-
-```
-service: the process had not stopped 40s after its start stalled in a stop (service: ...); exiting
-```
-
-unless systemd's stop timeout (`TimeoutStopSec`, 60 s) ends it first; a
-`SIGTERM` sent by hand has no stop timeout behind it. Without these bounds a stalled read held the start
+node's two or three secret reads. A stop is bounded by systemd's stop
+timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with
+`systemctl`, not with a signal sent by hand. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,

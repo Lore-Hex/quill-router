@@ -179,6 +179,10 @@ type Config struct {
 	// lines ends, before start looks at its contexts again: a test's stop
 	// at that moment.
 	edgeLinesWaited func()
+	// stallRanOut, when set, runs as a watchdog's stall (WarmStall's, the
+	// parts' StartStall's) runs out, before it fails the process: a test's
+	// hold on it.
+	stallRanOut func()
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
@@ -644,6 +648,7 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
 	p.exit, p.failStop = cfg.Exit, cmp.Or(cfg.failStop, FailStop)
+	p.stallRanOut = cfg.stallRanOut
 	// The client's session before anything else uses it: no session take
 	// of the process's ever waits, so none is served on an ended context
 	// (which ends the client's session worker for good) and none blocks the
@@ -1013,18 +1018,17 @@ type parts struct {
 	// is made so start waits for its start lines before admission joins the
 	// ring.
 	edgeStarted <-chan struct{}
-	// exit, when set, ends the process failStop after its first failure,
-	// or after a start that stalled in a stop, unless it has ended by then
-	// (Config.Exit, FailStop). Set before any part runs.
-	exit      func(code int)
-	failStop  time.Duration
-	exitArmed sync.Once
+	// exit, when set, ends the process failStop after its first failure
+	// unless it has ended by then (Config.Exit, FailStop). Set before any
+	// part runs.
+	exit     func(code int)
+	failStop time.Duration
+	// stallRanOut, when set, runs as a watchdog's stall runs out, before it
+	// fails the process (Config.stallRanOut).
+	stallRanOut func()
 
 	mu  sync.Mutex
 	err error
-	// stalledInStop is the stall of a start that ran out of time in a
-	// stop: no failure, but the process still ends.
-	stalledInStop error
 }
 
 // serving is the edge's answer to the balancer: the node serves until the
@@ -1089,55 +1093,24 @@ func (p *parts) fail(err error) {
 		p.err = err
 	}
 	p.mu.Unlock()
-	if first {
-		p.armExit()
-	}
-	p.cancel()
-}
-
-// stallInStop ends the parts of a start that ran out of time in a stop:
-// it fails nothing, but arms the process's exit as a failure does, so a
-// stop that no stop timeout ends (a SIGTERM sent by hand) still ends it.
-func (p *parts) stallInStop(err error) {
-	p.mu.Lock()
-	if p.stalledInStop == nil {
-		p.stalledInStop = err
-	}
-	p.mu.Unlock()
-	p.armExit()
-	p.cancel()
-}
-
-// armExit ends the process failStop from now unless it has ended by then,
-// armed once: with code 1 if it has failed by then, else 0.
-func (p *parts) armExit() {
-	if p.exit == nil {
-		return
-	}
-	p.exitArmed.Do(func() {
+	if first && p.exit != nil {
 		exit, stop := p.exit, p.failStop
 		time.AfterFunc(stop, func() {
-			p.mu.Lock()
-			failed, stalled := p.err, p.stalledInStop
-			p.mu.Unlock()
-			code, line := 0, fmt.Sprintf("service: the process had not stopped %v after its start stalled in a stop (%v); exiting", stop, stalled)
-			if failed != nil {
-				code, line = 1, fmt.Sprintf("service: the process had not stopped %v after its failure (%v); exiting", stop, failed)
-			}
 			// The line goes beside the exit, not before it: a process whose
 			// standard error has stopped draining still exits.
 			logged := make(chan struct{})
 			go func() {
-				log.Print(line)
+				log.Printf("service: the process had not stopped %v after its failure (%v); exiting", stop, err)
 				close(logged)
 			}()
 			select {
 			case <-logged:
 			case <-time.After(failStopLogWait):
 			}
-			exit(code)
+			exit(1)
 		})
-	})
+	}
+	p.cancel()
 }
 
 // StartDeadline bounds each Spanner call a process makes as it starts,
@@ -1218,20 +1191,15 @@ func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, 
 	return false
 }
 
-// watching fails the process with why once stall has passed, unless the
-// caller has ended by then: a stop fails nothing, as a start call's error
-// in a stop does not (startFailed), but the parts are cancelled and the
-// process's exit is armed all the same (stallInStop). What it returns notes
-// the work watched ended. Set p.exit first, so that either arms the
-// process's exit.
+// watching fails the process with why once stall has passed; what it
+// returns notes the work watched ended. Set p.exit first, so that the
+// failure arms the process's exit.
 func (p *parts) watching(stall time.Duration, why error) (ended func()) {
 	t := time.AfterFunc(stall, func() {
-		err := fmt.Errorf("%w (%v)", why, stall)
-		if p.caller != nil && p.caller.Err() != nil {
-			p.stallInStop(err)
-			return
+		if p.stallRanOut != nil {
+			p.stallRanOut()
 		}
-		p.fail(err)
+		p.fail(fmt.Errorf("%w (%v)", why, stall))
 	})
 	return func() { t.Stop() }
 }

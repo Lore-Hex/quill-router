@@ -1437,16 +1437,8 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
     ) in stalled
     assert "whose own line may then reach the journal late or not at all" in stalled
     assert (
-        "A warming or a parts' start that stalls while the process is stopping fails nothing: the parts are "
-        "cancelled, and a start that still does not end is ended `service.FailStop` after its stall, with code 0 "
-        "and the line"
-    ) in normalized
-    assert (
-        "service: the process had not stopped 40s after its start stalled in a stop (service: ...); exiting"
-    ) in stalled
-    assert (
-        "unless systemd's stop timeout (`TimeoutStopSec`, 60 s) ends it first; a `SIGTERM` sent by hand has no "
-        "stop timeout behind it."
+        "A stop is bounded by systemd's stop timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with "
+        "`systemctl`, not with a signal sent by hand."
     ) in normalized
 
 
@@ -1477,8 +1469,9 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     assert (
         "The node takes its ring row, and the edge serves, only once its writes of the three start lines have "
         "returned; a write of one that has not returned by `StartStall` fails the process before the node takes "
-        "its ring row, unless systemd is already stopping it (a `SIGUSR1` leave does not count), and it then "
-        "exits as a stalled start does, whether or not its standard error still drains."
+        "its ring row, and it then exits as a stalled start does, whether or not its standard error still "
+        "drains. A stop (`SIGTERM` or `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and the "
+        "node takes no ring row."
     ) in normalized
 
     totals_entries = [

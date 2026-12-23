@@ -3826,25 +3826,32 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
 			cfg.failStop, cfg.startStall = 100*time.Millisecond, 300*time.Millisecond
+			// Making the edge takes 100 ms, so the edge's own wait for its
+			// lines runs out 100 ms after the parts' StartStall does.
+			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
+			// The parts' watchdog is held as its stall runs out, as while its
+			// goroutine has yet to run: what fails the process at the
+			// deadline is start itself.
+			held, release := make(chan struct{}, 1), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			cfg.stallRanOut = func() {
+				held <- struct{}{}
+				<-release
+			}
 
 			callerCtx, cancelCaller := context.WithCancel(context.Background())
 			p := &parts{caller: callerCtx, armed: make(chan struct{})}
-			// The parts' cancel is held back, as it is while the watchdog's
-			// goroutine has yet to run: the parts' context stays live, so
-			// only the stall's deadline can keep the node from its ring row,
-			// whichever of the two the scheduler takes up first.
-			var cancelParts context.CancelFunc
-			p.ctx, cancelParts = context.WithCancel(context.Background())
-			p.cancel = func() {}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
 			startDone := make(chan struct{})
 			go func() {
 				defer close(startDone)
 				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
 			}()
 			t.Cleanup(func() {
+				releaseOnce()
 				cancelCaller()
 				stderr.open()
-				cancelParts()
+				p.cancel()
 				_ = edgeLn.Close()
 				_ = admLn.Close()
 				<-startDone
@@ -3855,6 +3862,11 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 			stderr.open()
 			synctest.Wait()
+			select {
+			case <-held:
+			default:
+				t.Fatal("the parts' watchdog did not run out at 300ms")
+			}
 			select {
 			case <-startDone:
 			default:
@@ -3867,7 +3879,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			err := p.err
 			p.mu.Unlock()
 			if !errors.Is(err, ErrStartStalled) {
-				t.Fatalf("the process's failure is %v, want ErrStartStalled", err)
+				t.Fatalf("start's failure is %v, want ErrStartStalled", err)
 			}
 		})
 	})
@@ -3926,29 +3938,6 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			p.mu.Unlock()
 			if err != nil {
 				t.Fatalf("a stop as the start lines were written failed the process: %v", err)
-			}
-		})
-	})
-
-	t.Run("the_parts_start_stall_in_a_stop_fails_nothing", func(t *testing.T) {
-		bubble.Test(t, func(t *testing.T) {
-			ring, p, cfg := stopAsTheLinesAreWritten(t, [2]int{19146, 19147}, func(cancel context.CancelFunc) {
-				// The stop comes, and the parts' StartStall ends, before start
-				// returns to stop its watchdog.
-				cancel()
-				time.Sleep(time.Second)
-			})
-			p.mu.Lock()
-			err := p.err
-			p.mu.Unlock()
-			if err != nil {
-				t.Fatalf("the parts' StartStall in a stop failed the process: %v", err)
-			}
-			if p.ctx.Err() == nil {
-				t.Fatal("the parts' StartStall in a stop left the parts running")
-			}
-			if ring.hasRow(cfg.Address) {
-				t.Fatal("the node took its ring row in a stop")
 			}
 		})
 	})
