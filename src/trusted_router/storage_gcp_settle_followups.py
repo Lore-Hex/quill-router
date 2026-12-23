@@ -168,27 +168,35 @@ class SpannerSettleFollowups:
 
     def claim(self, key: Key) -> Claim | None:
         """None if it may not be claimed any more: another worker has it, or has ended
-        its check."""
+        its check. Reads due_at and claimed_until from a strong snapshot first, without
+        locks, so workers whose due list is behind another's claim do not open a locking
+        transaction on a row the winner or a settle batch is writing; the transaction
+        checks again in case another worker takes the row in between."""
         now = self.clock()
-        claim_id = secrets.token_hex(16)
-        until = now + timedelta(seconds=CLAIM_SECONDS)
-
-        def txn(transaction: Any) -> Followup | None:
-            row = self._read(transaction, key)
-            if row is None or row["due_at"] is None or row["due_at"] > now or (
-                row["claimed_until"] is not None and row["claimed_until"] > now
-            ):
-                return None
-            self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
-            return Followup(
-                workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
-                window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
-                pending_since=row["pending_since"],
-                refill_generation=row["refill_generation"], model=row["model"] or "",
-                provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
-            )
-
         try:
+            with self._database.snapshot() as snapshot:
+                found = [tuple(row) for row in snapshot.read(_TABLE, ("due_at", "claimed_until"), self._keys([key]))]
+            if not found:
+                return None
+            due_at, claimed_until = found[0]
+            if not _claimable(due_at, claimed_until, now):
+                return None
+            claim_id = secrets.token_hex(16)
+            until = now + timedelta(seconds=CLAIM_SECONDS)
+
+            def txn(transaction: Any) -> Followup | None:
+                row = self._read(transaction, key)
+                if row is None or not _claimable(row["due_at"], row["claimed_until"], now):
+                    return None
+                self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
+                return Followup(
+                    workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
+                    window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
+                    pending_since=row["pending_since"],
+                    refill_generation=row["refill_generation"], model=row["model"] or "",
+                    provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
+                )
+
             row = self._run(txn)
         except Exception:
             self._refused[key] = now
@@ -247,6 +255,10 @@ class SpannerSettleFollowups:
     @staticmethod
     def _write(transaction: Any, row: dict[str, Any]) -> None:
         transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN]])
+
+
+def _claimable(due_at: datetime | None, claimed_until: datetime | None, now: datetime) -> bool:
+    return due_at is not None and due_at <= now and (claimed_until is None or claimed_until <= now)
 
 
 def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:

@@ -607,6 +607,153 @@ def burst_followups_across_turned_days_drain_cleanly(table: Table) -> None:
     }
 
 
+class _CountingDatabase:
+    """Wrap a database (Rows or Spanner Database) to count strong single-use
+    snapshots and read-write transactions."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        before_transaction: Callable[[], None] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._before_transaction = before_transaction
+        self.snapshots = 0
+        self.snapshot_options: list[dict[str, Any]] = []
+        self.transactions = 0
+
+    def snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        self.snapshots += 1
+        self.snapshot_options.append(dict(kwargs))
+        return self._inner.snapshot(*args, **kwargs)
+
+    def run_in_transaction(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._before_transaction is not None:
+            self._before_transaction()
+        self.transactions += 1
+        return self._inner.run_in_transaction(func, *args, **kwargs)
+
+
+def _is_strong_single_use(options: dict[str, Any]) -> bool:
+    return not options.get("multi_use") and all(
+        options.get(name) is None
+        for name in ("read_timestamp", "min_read_timestamp", "max_staleness", "exact_staleness")
+    )
+
+
+def a_row_claimed_by_another_worker_is_refused_without_a_transaction(table: Table) -> None:
+    """A worker whose due list is behind another's claim sees claimed_until > now in
+    its snapshot read and returns None without starting a read-write transaction or
+    recording a refusal."""
+    table.batch(windows={("daily", TODAY): 7})
+    won = table.claims()
+    assert set(won) == {"", "daily"}
+    before = table.rows()
+    counting = _CountingDatabase(table.database)
+    late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    # Just after the claim, and one microsecond before it runs out.
+    for at in (NOW, NOW + LEASE - dt.timedelta(microseconds=1)):
+        table.now = at
+        for claim in won.values():
+            assert late.claim(claim.row.key) is None
+    assert counting.transactions == 0
+    assert counting.snapshots == 4
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not late._refused
+    assert table.rows() == before
+    assert all(table.queue.holds(claim) for claim in won.values())
+
+
+def a_free_due_row_is_claimed_with_one_transaction(table: Table) -> None:
+    """A free, due row (never claimed, or with an expired claim) passes the snapshot
+    check and is claimed in one read-write transaction."""
+    table.batch(model="b/y", provider="b")
+    key = (table.workspace, "", "", EPOCH)
+    counting = _CountingDatabase(table.database)
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    first = worker.claim(key)
+    assert first is not None
+    assert (first.at, first.until) == (NOW, NOW + LEASE)
+    assert first.row == Followup(
+        table.workspace, "", "", EPOCH, 1, NOW, NOW,
+        refill_generation=1, model="b/y", provider="b", called_at=NOW,
+    )
+    assert counting.snapshots == 1 and counting.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not worker._refused
+    assert table.queue.holds(first)
+
+    # Once the claim runs out (claimed_until == now), another worker claims it in one transaction.
+    table.now = first.until
+    counting_next = _CountingDatabase(table.database)
+    next_worker = SpannerSettleFollowups(counting_next, param_types, clock=lambda: table.now)
+    second = next_worker.claim(key)
+    assert second is not None and second.id != first.id and second.row == first.row
+    assert counting_next.snapshots == 1 and counting_next.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting_next.snapshot_options)
+    assert not next_worker._refused
+    assert table.queue.holds(second) and not table.queue.holds(first)
+
+
+def a_row_claimed_between_snapshot_and_transaction_is_refused(table: Table) -> None:
+    """When the snapshot read finds a row free but another worker claims it before this
+    worker's transaction runs, the transaction still refuses it and leaves the first
+    worker's claim standing."""
+    table.batch()
+    key = (table.workspace, "", "", EPOCH)
+    first: list[Claim] = []
+
+    def other_worker_claims() -> None:
+        assert counting.snapshots == 1
+        if not first:
+            won = table.queue.claim(key)
+            assert won is not None
+            first.append(won)
+
+    counting = _CountingDatabase(table.database, before_transaction=other_worker_claims)
+    late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    assert late.claim(key) is None
+    assert len(first) == 1
+    assert counting.snapshots == 1 and counting.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not late._refused
+    assert table.queue.holds(first[0])
+    row = table.row()
+    assert row is not None and row["claim_id"] == first[0].id and row["claimed_until"] == first[0].until
+
+
+def a_row_not_yet_due_or_missing_is_refused_without_a_transaction(table: Table) -> None:
+    """A missing row, a row not yet due (due_at > now), and a finished row (due_at null)
+    are all refused by the snapshot read with no read-write transaction."""
+    counting = _CountingDatabase(table.database)
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+
+    # No row in the table.
+    missing = (table.workspace, "kh-missing", "daily", TODAY)
+    assert worker.claim(missing) is None
+    assert counting.snapshots == 1 and counting.transactions == 0
+
+    # A row put off until NOW + LATER is not yet due one microsecond before then.
+    table.batch()
+    put_off_claim = table.claimed()
+    assert table.queue.finish(put_off_claim, Checked("pending", LATER)) == "put_off"
+    table.now = NOW + LATER - dt.timedelta(microseconds=1)
+    assert worker.claim(put_off_claim.row.key) is None
+    assert counting.snapshots == 2 and counting.transactions == 0
+
+    # A finished row has due_at = NULL.
+    table.batch(windows={("daily", TODAY): 7}, workspace=False)
+    finished_claim = table.claimed()
+    assert finished_claim.row.window == "daily"
+    assert table.queue.finish(finished_claim, Checked()) == "finished"
+    assert worker.claim(finished_claim.row.key) is None
+    assert counting.snapshots == 3 and counting.transactions == 0
+
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not worker._refused
+
+
 CASES = (
     a_claim_takes_what_has_waited_longest, a_claim_holds_its_row_until_it_runs_out,
     a_claim_has_no_other_row_of_its_key,
@@ -619,4 +766,8 @@ CASES = (
     a_row_that_is_gone_is_nobodys,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
     burst_followups_across_turned_days_drain_cleanly,
+    a_row_claimed_by_another_worker_is_refused_without_a_transaction,
+    a_free_due_row_is_claimed_with_one_transaction,
+    a_row_claimed_between_snapshot_and_transaction_is_refused,
+    a_row_not_yet_due_or_missing_is_refused_without_a_transaction,
 )
