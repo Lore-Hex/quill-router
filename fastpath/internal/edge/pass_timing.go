@@ -486,13 +486,10 @@ type passTrace struct {
 	// own.
 	tunnelBroke, answerDropped bool
 	ended                      time.Time
-	// connWriteFailRead is whether the attempt's write on its connection
-	// failed, and connWriteFailGone whether the caller had gone then (see
-	// endConnWrite).
+	// connWriteFailRead is whether the attempt's write failed, on its
+	// connection or as WroteRequest reported, and connWriteFailGone whether
+	// the caller had gone then (see endConnWrite and keepWriteFailLocked).
 	connWriteFailRead, connWriteFailGone bool
-	// bodyFailFrom and bodyFailTo bound the first failed read of Python's
-	// answer, whose time is Python's (see phasesLocked).
-	bodyFailFrom, bodyFailTo time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -537,15 +534,9 @@ type passResponseBody struct {
 }
 
 func (b *passResponseBody) Read(p []byte) (int, error) {
-	start := b.pass.now()
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
 		b.pass.sampleCallerDone(b.ctx)
-		b.pass.at(func(now time.Time) {
-			if b.pass.bodyFailFrom.IsZero() {
-				b.pass.bodyFailFrom, b.pass.bodyFailTo = start, now
-			}
-		})
 	}
 	return n, err
 }
@@ -594,9 +585,7 @@ func (p *passTrace) endConnWrite(attempt uint64, now time.Time, failed, gone boo
 		p.activeWrites--
 		if failed {
 			p.failWriteLocked()
-			if !p.connWriteFailRead {
-				p.connWriteFailRead, p.connWriteFailGone = true, gone
-			}
+			p.keepWriteFailLocked(gone)
 		}
 		if !p.headers.IsZero() && now.After(p.headers) {
 			now = p.headers
@@ -606,6 +595,14 @@ func (p *passTrace) endConnWrite(attempt uint64, now time.Time, failed, gone boo
 		}
 	}
 	p.mu.Unlock()
+}
+
+// keepWriteFailLocked keeps the caller's state at the attempt's first
+// failed write: gone, read before the time was taken and before the lock.
+func (p *passTrace) keepWriteFailLocked(gone bool) {
+	if !p.connWriteFailRead {
+		p.connWriteFailRead, p.connWriteFailGone = true, gone
+	}
 }
 
 // failWriteLocked counts the attempt's failed write once, whether
@@ -832,12 +829,22 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			})
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			p.at(func(now time.Time) {
-				// A write that failed has no end: its time stays the write's.
-				if info.Err != nil {
+			if info.Err != nil {
+				// The request's writer can fail with no failed write on the
+				// connection (a broken incoming body): the caller is read
+				// then, as at a failed connection write.
+				p.mu.Lock()
+				done := p.reqDone
+				p.mu.Unlock()
+				gone := p.callerWriteFailed.Load() || isClosed(done)
+				p.at(func(time.Time) {
+					// A write that failed has no end: its time stays the write's.
 					p.failWriteLocked()
-					return
-				}
+					p.keepWriteFailLocked(gone)
+				})
+				return
+			}
+			p.at(func(now time.Time) {
 				if !p.gotConn.IsZero() {
 					p.wrote = now
 				}
@@ -999,21 +1006,6 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 		f := min(p.interimWithin(wrote, to), s.python)
 		s.python -= f
 		s.response += f
-	}
-	// A failed read of Python's answer waited on Python and then on Go's
-	// transport closing the connection, which it does before it reports the
-	// failure (a TLS close can take seconds): that time is Python's.
-	if !p.bodyFailFrom.IsZero() && !pythonEnd.IsZero() {
-		from, to := p.bodyFailFrom, p.bodyFailTo
-		if from.Before(pythonEnd) {
-			from = pythonEnd
-		}
-		if to.After(done) {
-			to = done
-		}
-		f := min(span(from, to), s.response)
-		s.response -= f
-		s.python += f
 	}
 	s.slowest = PassPhaseEdge
 	longest := s.edge
@@ -1220,6 +1212,10 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	if pt == nil || p == nil {
 		return
 	}
+	// A write to the caller that fails from here on did not end the pass: the
+	// flag is read before the caller's state is (which reads it again), so a
+	// failure the reading missed does not make the pass aborted.
+	callerWriteFailed := p.callerWriteFailed.Load()
 	// Read the caller's state if no earlier failure already recorded it, before
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
@@ -1246,6 +1242,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	done := pt.now()
 	p.ended = done
 	s := p.phasesLocked(done)
+	s.callerWriteFailed = callerWriteFailed
 	p.mu.Unlock()
 	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke || s.answerDropped)
 }

@@ -11620,28 +11620,32 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 }
 
 // TestATunnelBreakIsMarkedWhileItsReadingIsInFlight checks that the mark of
-// a tunnel break is made while its copier's reading of the caller still
-// counts as in flight, so a pass's end that waits for the reading sees the
-// mark: with nothing else failed and the proxy returned cleanly, the pass is
-// aborted and cut.
+// a tunnel break is made after its copier's reading of the caller began and
+// while that reading still counts as in flight, so a pass's end that waits
+// for the reading sees the mark: with nothing else failed and the proxy
+// returned cleanly, the pass is aborted and cut.
 func TestATunnelBreakIsMarkedWhileItsReadingIsInFlight(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 		e := &Edge{passes: pt}
 		t.Cleanup(e.FlushPasses)
 		now := time.Now()
-		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
-			headers: now, status: http.StatusSwitchingProtocols}
+		newPass := func() *passTrace {
+			return &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+				headers: now, status: http.StatusSwitchingProtocols}
+		}
+		probe := newPass()
 		inFlight := -1
-		p.knowCallerAnd(context.Background(), func() {
-			p.callerMu.Lock()
-			inFlight = p.callerReading
-			p.callerMu.Unlock()
+		probe.knowCallerAnd(context.Background(), func() {
+			probe.callerMu.Lock()
+			inFlight = probe.callerReading
+			probe.callerMu.Unlock()
 		})
 		if inFlight != 1 {
 			t.Fatalf("readings in flight when marked = %d, want 1", inFlight)
 		}
-		python := &heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}
+		p := newPass()
+		python := &markSeen{heldReading: heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}, p: p}
 		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
 		go func() { _, _ = side.Read(make([]byte, 1)) }()
 		<-python.read
@@ -11653,8 +11657,57 @@ func TestATunnelBreakIsMarkedWhileItsReadingIsInFlight(t *testing.T) {
 		synctest.Wait()
 		close(python.release)
 		<-counted
+		if python.marked {
+			t.Fatal("the break was marked before its reading of the caller began")
+		}
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
 			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
+		}
+	})
+}
+
+// markSeen is a held reading of the caller that notes whether the pass's
+// tunnel break was already marked when the caller was read.
+type markSeen struct {
+	heldReading
+	p      *passTrace
+	marked bool
+}
+
+func (m *markSeen) Err() error {
+	m.p.mu.Lock()
+	m.marked = m.p.tunnelBroke
+	m.p.mu.Unlock()
+	return m.heldReading.Err()
+}
+
+// writeFailsLate is a caller whose write fails just after the pass's end
+// read it: the flag is set inside that reading, after the flag was read.
+type writeFailsLate struct {
+	context.Context
+	p *passTrace
+}
+
+func (w writeFailsLate) Err() error {
+	w.p.markCallerWriteFailed()
+	return nil
+}
+
+// TestACallerWriteFailingAfterThePassEndsIsNotItsOutcome checks that a write
+// to the caller that fails once the pass's end has read the caller does not
+// make the pass aborted: the caller was read as present, so counting the
+// failure would count a cut the edge did not make.
+func TestACallerWriteFailingAfterThePassEndsIsNotItsOutcome(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		pt.finish(p, writeFailsLate{Context: context.Background(), p: p}, false)
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
+			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
 		}
 	})
 }
@@ -11678,10 +11731,12 @@ func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
 		name    string
 		answer  bool
 		retry   bool
+		writer  bool
 		aborted bool
 		cut     int64
 	}{
 		{name: "no answer", cut: 1},
+		{name: "a failed writer", writer: true, cut: 1},
 		{name: "an early answer", answer: true, aborted: true, cut: 0},
 		{name: "a retry", retry: true, cut: 0},
 	} {
@@ -11707,9 +11762,23 @@ func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
 					local, remote := net.Pipe()
 					defer remote.Close()
 					trace.GetConn("python.internal:80")
-					wc := &writeTimedConn{Conn: failingWrites{local}}
-					trace.GotConn(httptrace.GotConnInfo{Conn: wc, Reused: c.retry})
-					_, err := wc.Write([]byte("POST"))
+					var wc *writeTimedConn
+					var err error
+					if c.writer {
+						// The headers go out; the incoming body breaks, so the
+						// request's writer fails with no failed connection write.
+						go func() { _, _ = io.Copy(io.Discard, remote) }()
+						wc = &writeTimedConn{Conn: local}
+						trace.GotConn(httptrace.GotConnInfo{Conn: wc})
+						if _, werr := wc.Write([]byte("POST")); werr != nil {
+							t.Error(werr)
+						}
+						err = errors.New("malformed chunked encoding from the caller")
+					} else {
+						wc = &writeTimedConn{Conn: failingWrites{local}}
+						trace.GotConn(httptrace.GotConnInfo{Conn: wc, Reused: c.retry})
+						_, err = wc.Write([]byte("POST"))
+					}
 					trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 					if c.answer {
 						return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Header: http.Header{}, Body: http.NoBody}, nil
@@ -11765,29 +11834,35 @@ func (b slowFailingBody) Read([]byte) (int, error) {
 
 func (slowFailingBody) Close() error { return nil }
 
-// TestAFailedReadOfTheAnswerIsPythonsTime checks that the time inside a
-// failed read of Python's answer, which Go's transport fails only after
-// closing the connection, counts in python_ms and not in response_ms: the
-// headers at 1.5 s, the read failing 1.2 s later.
-func TestAFailedReadOfTheAnswerIsPythonsTime(t *testing.T) {
+// TestAFailedReadOfTheAnswerCountsAsAdded checks that the time inside a
+// failed read of Python's answer counts in response_ms, and so in added: the
+// edge cannot tell it from its own, and counting it as Python's could
+// subtract it twice where the caller's upload overlaps it. The connection
+// takes 1.1 s, Python answers early, the caller's upload takes 600 ms more
+// and the answer's read fails 900 ms after the headers.
+func TestAFailedReadOfTheAnswerCountsAsAdded(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 		e := &Edge{passes: pt}
 		t.Cleanup(e.FlushPasses)
 		now := time.Now()
-		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now}
-		time.Sleep(1500 * time.Millisecond)
-		p.at(func(now time.Time) { p.headers, p.status = now, http.StatusOK })
-		b := &passResponseBody{ReadCloser: slowFailingBody{took: 1200 * time.Millisecond}, pass: p, ctx: context.Background()}
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now}
+		time.Sleep(1100 * time.Millisecond)
+		p.at(func(now time.Time) { p.gotConn = now })
+		p.at(func(now time.Time) { p.headers, p.status = now, http.StatusRequestEntityTooLarge })
+		b := &passResponseBody{ReadCloser: slowFailingBody{took: 900 * time.Millisecond}, pass: p, ctx: context.Background()}
 		if _, err := b.Read(make([]byte, 1)); err == nil {
 			t.Fatal("the read succeeded")
 		}
+		p.mu.Lock()
+		p.body = 600 * time.Millisecond
+		p.mu.Unlock()
 		pt.finish(p, context.Background(), true)
 		p.mu.Lock()
 		s := p.phasesLocked(p.ended)
 		p.mu.Unlock()
-		if s.python != 2700*time.Millisecond || s.response != 0 {
-			t.Fatalf("python %v, response %v, want 2.7s and 0", s.python, s.response)
+		if added := s.total - s.python - s.body; s.python != 0 || s.response != 900*time.Millisecond || added != 1400*time.Millisecond {
+			t.Fatalf("python %v, response %v, added %v, want 0, 900ms and 1.4s", s.python, s.response, added)
 		}
 	})
 }
