@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/http/httputil"
 	"net/textproto"
 	"net/url"
 	"regexp"
@@ -493,7 +494,7 @@ func TestASlowPythonIsThePythonPhase(t *testing.T) {
 	}
 }
 
-func TestA1xxReachesTheCallerAndDoesNotEndThePythonPhase(t *testing.T) {
+func TestA1xxReachesTheCallerAndEndsThePythonPhase(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		late bool
@@ -531,8 +532,11 @@ func TestA1xxReachesTheCallerAndDoesNotEndThePythonPhase(t *testing.T) {
 					t.Fatalf("the 103 or the 402 did not reach the caller: hints=%d status=%d", hints.Load(), resp.StatusCode)
 				}
 				f := fields(t, logs.with(slowPrefix)[0])
-				if f["phase"] != PassPhasePython || ms(t, f, "python_ms") != 200 {
-					t.Fatalf("Python's time after its 1xx: %v", f)
+				if f["phase"] != PassPhaseResponse || ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 200 {
+					t.Fatalf("time after Python's 1xx: %v", f)
+				}
+				if counts := h.edge.PassCounts(); counts.Added["le_250ms"] != 1 || counts.Added["le_5ms"] != 0 {
+					t.Fatalf("counts after 1xx: %+v, want added[le_250ms]=1", counts)
 				}
 			})
 		})
@@ -5246,8 +5250,8 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 				t.Fatalf("held final writes = %d, want 1", heldWrites.Load())
 			}
 			c := e.SettlePassCounts()
-			if c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
-				t.Fatalf("settle counts during split 103: %+v, want le_100ms=1 le_5ms=0", c)
+			if c.Passes != 1 || c.Added["le_250ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("settle counts during split 103: %+v, want le_250ms=1 le_5ms=0", c)
 			}
 			slowLines := logs.with(settleSlowPrefix)
 			if len(slowLines) != 1 {
@@ -5255,7 +5259,7 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 			}
 			f := fields(t, slowLines[0])
 			if ms(t, f, "conn_ms") != 2 || ms(t, f, "write_ms") != 80 ||
-				ms(t, f, "python_ms") != 20 || ms(t, f, "total_ms") != 102 {
+				ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 20 || ms(t, f, "total_ms") != 102 {
 				t.Fatalf("settle slow line during split 103: %v", f)
 			}
 		})
@@ -5447,19 +5451,48 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 
 type holdWriteConn struct {
 	net.Conn
-	holdAfter *atomic.Bool
-	release   <-chan struct{}
-	entered   func()
+	limit   int64
+	mu      sync.Mutex
+	written int64
+	release <-chan struct{}
+	entered func()
+	onDone  func()
+	err     error
 }
 
 func (c *holdWriteConn) Write(p []byte) (int, error) {
-	if c.holdAfter.Load() {
+	c.mu.Lock()
+	rem := c.limit - c.written
+	c.mu.Unlock()
+	if rem > 0 {
+		chunk := p
+		if int64(len(chunk)) > rem {
+			chunk = p[:rem]
+		}
+		n, err := c.Conn.Write(chunk)
+		c.mu.Lock()
+		c.written += int64(n)
+		c.mu.Unlock()
+		if err != nil || n < len(chunk) || len(chunk) == len(p) {
+			return n, err
+		}
 		if c.entered != nil {
 			c.entered()
 		}
 		<-c.release
+		if c.onDone != nil {
+			c.onDone()
+		}
+		return n, c.err
 	}
-	return c.Conn.Write(p)
+	if c.entered != nil {
+		c.entered()
+	}
+	<-c.release
+	if c.onDone != nil {
+		c.onDone()
+	}
+	return 0, c.err
 }
 
 type signalResponseWriter struct {
@@ -8466,10 +8499,11 @@ func (b *gatedBody) Close() error { return nil }
 
 // TestPassConnectionReuseMatchesMain checks that timed HTTP/1 passes match
 // main's connection reuse and 100 Continue behavior across every body drain
-// case, while charging caller body wait time to body_ms rather than added.
-// The untimed forward path (/internal/gateway/other with the token, where
-// pass is nil and forward calls e.proxy.ServeHTTP directly with no response
-// or timedBody wrapper) is used as the oracle for main's forward path.
+// case, and that an early answer before the caller's body ends charges the
+// server's wait for the rest of the body to added. The untimed forward path
+// (/internal/gateway/other with the token, where pass is nil and forward
+// calls e.proxy.ServeHTTP directly with no response or timedBody wrapper)
+// is used as the oracle for main's forward path.
 func TestPassConnectionReuseMatchesMain(t *testing.T) {
 	type outcome struct {
 		status1    int
@@ -9283,4 +9317,1240 @@ func TestCallerStateReadWhenOutcomeFirstKnown(t *testing.T) {
 		})
 	})
 
+}
+
+func TestBlocked1xxForwardCountsInAdded(t *testing.T) {
+	type timerSpec struct {
+		name       string
+		path       string
+		slowPrefix string
+		timer      func(*Edge) *passTimer
+		counts     func(*Edge) PassCounts
+	}
+	timers := []timerSpec{
+		{"authorize", authorizePath, slowPrefix, func(e *Edge) *passTimer { return e.passes }, (*Edge).PassCounts},
+		{"settle", settlePath, settleSlowPrefix, func(e *Edge) *passTimer { return e.settlePasses }, (*Edge).SettlePassCounts},
+		{"heartbeat", heartbeatPath, heartbeatSlowPrefix, func(e *Edge) *passTimer { return e.heartbeatPasses }, (*Edge).HeartbeatPassCounts},
+	}
+
+	for i, spec := range timers {
+		t.Run(spec.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upPipe := newPipeListener(10600 + i*2)
+				t.Cleanup(func() { _ = upPipe.Close() })
+
+				upDone := make(chan error, 1)
+				go func() {
+					conn, err := upPipe.Accept()
+					if err != nil {
+						upDone <- err
+						return
+					}
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						upDone <- err
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					_ = req.Body.Close()
+					// Send 103 and 200 together at once so any delay in the
+					// caller reading the 103 holds ReverseProxy inside
+					// Got1xxResponse before the transport reads the 200.
+					_, err = io.WriteString(conn,
+						"HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n"+
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+					upDone <- err
+				}()
+
+				target, err := url.Parse("http://" + upPipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := NewTransport(upPipe.dial)
+				t.Cleanup(tr.CloseIdleConnections)
+
+				logs := &logLines{}
+				e, err := New(Config{
+					Token:     token,
+					Upstream:  target,
+					Boots:     &boots{},
+					Transport: tr,
+					Logf:      logs.logf,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+				spec.timer(e).slow = -1
+
+				srv, edgePipe := newPipeServer(10600+i*2+1, false, nil, e)
+				t.Cleanup(srv.Close)
+
+				rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rawConn.Close()
+
+				reqBytes := "POST " + spec.path + " HTTP/1.1\r\n" +
+					"Host: edge.internal\r\n" +
+					TokenHeader + ": " + token + "\r\n" +
+					"Content-Length: 2\r\n\r\n{}"
+				if _, err := io.WriteString(rawConn, reqBytes); err != nil {
+					t.Fatal(err)
+				}
+
+				// Wait until the edge is durably blocked forwarding the 103
+				// to rawConn, then hold the caller's read for 1.2 s.
+				synctest.Wait()
+				time.Sleep(1200 * time.Millisecond)
+
+				br := bufio.NewReader(rawConn)
+				resp103, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read 103 response: %v", err)
+				}
+				_ = resp103.Body.Close()
+				if resp103.StatusCode != http.StatusEarlyHints || resp103.Header.Get("Link") != "</x>; rel=preload" {
+					t.Fatalf("103 response = status=%d Link=%q, want 103 and preload link",
+						resp103.StatusCode, resp103.Header.Get("Link"))
+				}
+
+				resp200, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read 200 response: %v", err)
+				}
+				body, err := io.ReadAll(resp200.Body)
+				_ = resp200.Body.Close()
+				if err != nil {
+					t.Fatalf("read 200 body: %v", err)
+				}
+				if resp200.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+					t.Fatalf("200 response = status=%d body=%q, want 200 {\"ok\":true}", resp200.StatusCode, body)
+				}
+				if err := <-upDone; err != nil {
+					t.Fatalf("upstream error: %v", err)
+				}
+
+				_ = rawConn.Close()
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := spec.counts(e)
+				if c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 ||
+					c.Added["gt_1s"] != 1 || c.Added["le_5ms"] != 0 || c.Status["200"] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 added[gt_1s]=1 le_5ms=0 status[200]=1", c)
+				}
+				slowLines := logs.with(spec.slowPrefix)
+				if len(slowLines) != 1 {
+					t.Fatalf("slow lines = %v, want 1", slowLines)
+				}
+				f := fields(t, slowLines[0])
+				if f["status"] != "200" || f["phase"] != PassPhaseResponse ||
+					ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 1200 ||
+					ms(t, f, "total_ms") != 1200 || ms(t, f, "body_ms") != 0 {
+					t.Fatalf("slow line = %v, want phase=response python_ms=0 response_ms=1200 total_ms=1200 body_ms=0", f)
+				}
+			})
+		})
+	}
+}
+
+type wrapConnListener struct {
+	net.Listener
+	wrap func(net.Conn) net.Conn
+}
+
+func (l *wrapConnListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return l.wrap(c), nil
+}
+
+type captureWriteConn struct {
+	net.Conn
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *captureWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.buf.Write(p)
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *captureWriteConn) written() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.buf.Bytes())
+}
+
+type delayWriteConn struct {
+	net.Conn
+	delay time.Duration
+	once  sync.Once
+}
+
+func (c *delayWriteConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { time.Sleep(c.delay) })
+	return c.Conn.Write(p)
+}
+
+type errWriteConn struct {
+	net.Conn
+	err error
+}
+
+func (c *errWriteConn) Write([]byte) (int, error) {
+	return 0, c.err
+}
+
+// newMainProxy builds the untimed ReverseProxy from main's edge.go
+// (FlushInterval -1, DisableCompression true, same Rewrite and Location
+// rewrite, no passResponseWriter and no post-proxy flush).
+func newMainProxy(upstream *url.URL, tr http.RoundTripper) *httputil.ReverseProxy {
+	up := *upstream
+	up.Path, up.RawPath = "", ""
+	return &httputil.ReverseProxy{
+		Transport:     tr,
+		FlushInterval: -1,
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&up)
+			r.Out.Host = up.Host
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.Out.Header.Del(VerdictHeader)
+			r.Out.Header.Set(VerdictHeader, string(Absent))
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			location := resp.Header.Get("Location")
+			if location == "" || resp.Request == nil {
+				return nil
+			}
+			target, err := url.Parse(location)
+			if err != nil || target.Host != up.Host {
+				return nil
+			}
+			caller, ok := resp.Request.Context().Value(callerKey{}).(callerAuthority)
+			if !ok {
+				return nil
+			}
+			target.Scheme, target.Host = caller.scheme, caller.host
+			resp.Header.Set("Location", target.String())
+			return nil
+		},
+	}
+}
+
+func TestEmptyAnswerHeaderWriteIsInsidePass(t *testing.T) {
+	type emptyCase struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		respond    func(w http.ResponseWriter)
+	}
+	cases := []emptyCase{
+		{
+			name:       "204_no_content",
+			method:     http.MethodPost,
+			path:       settlePath,
+			wantStatus: http.StatusNoContent,
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("X-Empty", "204")
+				w.WriteHeader(http.StatusNoContent)
+			},
+		},
+		{
+			name:       "304_not_modified",
+			method:     http.MethodPost,
+			path:       settlePath,
+			wantStatus: http.StatusNotModified,
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("ETag", `"v1"`)
+				w.WriteHeader(http.StatusNotModified)
+			},
+		},
+		{
+			name:       "content_length_0",
+			method:     http.MethodPost,
+			path:       settlePath,
+			wantStatus: http.StatusOK,
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "0")
+				w.WriteHeader(http.StatusOK)
+			},
+		},
+		{
+			name:       "head_with_content_length",
+			method:     http.MethodHead,
+			path:       authorizePath,
+			wantStatus: http.StatusOK,
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "42")
+				w.WriteHeader(http.StatusOK)
+			},
+		},
+		{
+			name:       "head_without_content_length",
+			method:     http.MethodHead,
+			path:       authorizePath,
+			wantStatus: http.StatusOK,
+			respond: func(w http.ResponseWriter) {
+				w.Header().Set("X-Empty", "head")
+				w.WriteHeader(http.StatusOK)
+			},
+		},
+	}
+
+	makeEdge := func(t *testing.T, target *url.URL, upPipe *pipeListener, logs *logLines, tc emptyCase) (*Edge, func(*Edge) PassCounts, string) {
+		t.Helper()
+		tr := NewTransport(upPipe.dial)
+		t.Cleanup(tr.CloseIdleConnections)
+		e, err := New(Config{
+			Token:     token,
+			Upstream:  target,
+			Boots:     &boots{},
+			Transport: tr,
+			Logf:      logs.logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		if tc.path == authorizePath {
+			e.passes.match = func(r *http.Request) bool { return r.URL.Path == authorizePath }
+			e.passes.slow = -1
+			return e, (*Edge).PassCounts, slowPrefix
+		}
+		e.settlePasses.slow = -1
+		return e, (*Edge).SettlePassCounts, settleSlowPrefix
+	}
+
+	rawRequest := func(tc emptyCase) string {
+		req := tc.method + " " + tc.path + " HTTP/1.1\r\n" +
+			"Host: edge.internal\r\n" +
+			TokenHeader + ": " + token + "\r\n"
+		if tc.method == http.MethodPost {
+			req += "Content-Length: 2\r\n\r\n{}"
+		} else {
+			req += "\r\n"
+		}
+		return req
+	}
+
+	for i, tc := range cases {
+		basePort := 10620 + i*10
+		t.Run(tc.name+"/raw_bytes_match_main", func(t *testing.T) {
+			runCapture := func(t *testing.T, port int, timed bool) []byte {
+				t.Helper()
+				var captured []byte
+				bubble.Test(t, func(t *testing.T) {
+					upstream, upPipe := newPipeServer(port, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.Copy(io.Discard, r.Body)
+						tc.respond(w)
+					}))
+					t.Cleanup(upstream.Close)
+					target, err := url.Parse(upstream.URL)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					var handler http.Handler
+					var e *Edge
+					var countsFn func(*Edge) PassCounts
+					if timed {
+						logs := &logLines{}
+						e, countsFn, _ = makeEdge(t, target, upPipe, logs, tc)
+						handler = e
+					} else {
+						mainTr := &http.Transport{
+							DialContext:        upPipe.dial,
+							DisableCompression: true,
+						}
+						t.Cleanup(mainTr.CloseIdleConnections)
+						proxy := newMainProxy(target, mainTr)
+						handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							proxy.ServeHTTP(w, r.WithContext(withCaller(r)))
+						})
+					}
+
+					var wireConn atomic.Pointer[captureWriteConn]
+					srv, edgePipe := newPipeServer(port+1, false, func(ln net.Listener) net.Listener {
+						return &wrapConnListener{Listener: ln, wrap: func(c net.Conn) net.Conn {
+							cw := &captureWriteConn{Conn: c}
+							wireConn.Store(cw)
+							return cw
+						}}
+					}, handler)
+
+					rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.WriteString(rawConn, rawRequest(tc)); err != nil {
+						t.Fatal(err)
+					}
+					br := bufio.NewReader(rawConn)
+					resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+					if err != nil {
+						t.Fatalf("read response: %v", err)
+					}
+					body, err := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if err != nil {
+						t.Fatalf("read body: %v", err)
+					}
+					if resp.StatusCode != tc.wantStatus || len(body) != 0 {
+						t.Fatalf("response = status=%d body=%q, want status=%d empty body", resp.StatusCode, body, tc.wantStatus)
+					}
+					_ = rawConn.Close()
+					srv.Close()
+					synctest.Wait()
+
+					if timed {
+						e.FlushPasses()
+						c := countsFn(e)
+						if c.Passes != 1 || c.Aborted != 0 || c.Status[strconv.Itoa(tc.wantStatus)] != 1 {
+							t.Fatalf("timed counts = %+v, want passes=1 aborted=0 status=%d", c, tc.wantStatus)
+						}
+					}
+					cw := wireConn.Load()
+					if cw == nil {
+						t.Fatal("wire connection was not captured")
+					}
+					captured = cw.written()
+				})
+				return captured
+			}
+
+			wantRaw := runCapture(t, basePort, false)
+			gotRaw := runCapture(t, basePort+2, true)
+			if len(wantRaw) == 0 {
+				t.Fatal("main proxy wrote no bytes")
+			}
+			if !bytes.Equal(gotRaw, wantRaw) {
+				t.Fatalf("raw wire bytes differ from main:\n got: %q\nwant: %q", gotRaw, wantRaw)
+			}
+		})
+
+		t.Run(tc.name+"/blocked_header_write_counts_over_1s", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(basePort+4, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					tc.respond(w)
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				logs := &logLines{}
+				e, countsFn, prefix := makeEdge(t, target, upPipe, logs, tc)
+				srv, edgePipe := newPipeServer(basePort+5, false, func(ln net.Listener) net.Listener {
+					return &wrapConnListener{Listener: ln, wrap: func(c net.Conn) net.Conn {
+						return &delayWriteConn{Conn: c, delay: 1200 * time.Millisecond}
+					}}
+				}, e)
+				t.Cleanup(srv.Close)
+
+				rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rawConn.Close()
+				if _, err := io.WriteString(rawConn, rawRequest(tc)); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(rawConn)
+				resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+				if err != nil {
+					t.Fatalf("read response: %v", err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					t.Fatalf("read body: %v", err)
+				}
+				if resp.StatusCode != tc.wantStatus || len(body) != 0 {
+					t.Fatalf("response = status=%d body=%q, want status=%d empty body", resp.StatusCode, body, tc.wantStatus)
+				}
+
+				_ = rawConn.Close()
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := countsFn(e)
+				wantStatus := strconv.Itoa(tc.wantStatus)
+				if c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 ||
+					c.Added["gt_1s"] != 1 || c.Added["le_5ms"] != 0 || c.Status[wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 added[gt_1s]=1 le_5ms=0 status[%s]=1", c, wantStatus)
+				}
+				slowLines := logs.with(prefix)
+				if len(slowLines) != 1 {
+					t.Fatalf("slow lines = %v, want 1", slowLines)
+				}
+				f := fields(t, slowLines[0])
+				if f["status"] != wantStatus || f["phase"] != PassPhaseResponse ||
+					ms(t, f, "response_ms") != 1200 || ms(t, f, "total_ms") != 1200 || ms(t, f, "python_ms") != 0 {
+					t.Fatalf("slow line = %v, want status=%s phase=response response_ms=1200 total_ms=1200 python_ms=0", f, wantStatus)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/failed_header_write_counts_aborted", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(basePort+6, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					tc.respond(w)
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				logs := &logLines{}
+				e, countsFn, prefix := makeEdge(t, target, upPipe, logs, tc)
+				handlerDone := make(chan struct{})
+				var doneOnce sync.Once
+				srv, edgePipe := newPipeServer(basePort+7, false, func(ln net.Listener) net.Listener {
+					return &wrapConnListener{Listener: ln, wrap: func(c net.Conn) net.Conn {
+						return &errWriteConn{Conn: c, err: errors.New("broken pipe")}
+					}}
+				}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer doneOnce.Do(func() { close(handlerDone) })
+					e.ServeHTTP(w, r)
+				}))
+				t.Cleanup(srv.Close)
+
+				rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rawConn.Close()
+				if _, err := io.WriteString(rawConn, rawRequest(tc)); err != nil {
+					t.Fatal(err)
+				}
+				<-handlerDone
+				_ = rawConn.Close()
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := countsFn(e)
+				wantStatus := strconv.Itoa(tc.wantStatus)
+				if c.Passes != 1 || c.Aborted != 1 || c.Cut != 0 || c.Status[wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=0 status[%s]=1", c, wantStatus)
+				}
+				slowLines := logs.with(prefix)
+				if len(slowLines) != 1 {
+					t.Fatalf("slow lines = %v, want 1", slowLines)
+				}
+				f := fields(t, slowLines[0])
+				if f["status"] != wantStatus || f["aborted"] != "true" || f["cut"] != "false" {
+					t.Fatalf("slow line = %v, want status=%s aborted=true cut=false", f, wantStatus)
+				}
+			})
+		})
+	}
+}
+
+type closeWriteHeldFinalConn struct {
+	heldFinalWriteConn
+}
+
+func (c *closeWriteHeldFinalConn) CloseWrite() error { return nil }
+
+func TestUpgradeHalfCloseMatchesMain(t *testing.T) {
+	upgradeHandler := func(upErr chan<- error) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.EqualFold(r.Header.Get("Upgrade"), "echo") {
+				upErr <- fmt.Errorf("unexpected upgrade header %q", r.Header.Get("Upgrade"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			conn, brw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				upErr <- err
+				return
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				upErr <- err
+				return
+			}
+			if _, err := brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"); err != nil {
+				upErr <- err
+				return
+			}
+			if err := brw.Flush(); err != nil {
+				upErr <- err
+				return
+			}
+			// Wait for the caller's half-close (EOF) before sending the reply,
+			// so dropping CloseWrite loses the reply.
+			cmd, err := io.ReadAll(brw)
+			if err != nil {
+				upErr <- err
+				return
+			}
+			if _, err := io.WriteString(conn, "reply:"+string(cmd)); err != nil {
+				upErr <- err
+				return
+			}
+			upErr <- nil
+		})
+	}
+
+	t.Run("tcp_101_half_close_reads_upstream_reply", func(t *testing.T) {
+		upErr := make(chan error, 1)
+		upSrv := httptest.NewServer(upgradeHandler(upErr))
+		t.Cleanup(upSrv.Close)
+
+		target, err := url.Parse(upSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := NewTransport(nil)
+		t.Cleanup(tr.CloseIdleConnections)
+		e, err := New(Config{
+			Token:     token,
+			Upstream:  target,
+			Boots:     &boots{},
+			Transport: tr,
+			Logf:      func(string, ...any) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+
+		edgeSrv := httptest.NewServer(e)
+		t.Cleanup(edgeSrv.Close)
+
+		conn, err := net.Dial("tcp", edgeSrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		tcpConn, ok := conn.(*net.TCPConn)
+		if !ok {
+			t.Fatalf("dialed conn = %T, want *net.TCPConn", conn)
+		}
+		if err := tcpConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
+			"Host: edge.internal\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: echo\r\n\r\n"
+		if _, err := io.WriteString(tcpConn, req); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(tcpConn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read 101 response: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		if _, err := io.WriteString(tcpConn, "hello-tcp\n"); err != nil {
+			t.Fatalf("write command: %v", err)
+		}
+		if err := tcpConn.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		reply, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("read reply after half-close: %v", err)
+		}
+		if string(reply) != "reply:hello-tcp\n" {
+			t.Fatalf("reply = %q, want %q", reply, "reply:hello-tcp\n")
+		}
+		if err := <-upErr; err != nil {
+			t.Fatalf("upstream error: %v", err)
+		}
+	})
+
+	t.Run("tls_101_half_close_reads_upstream_reply", func(t *testing.T) {
+		upErr := make(chan error, 1)
+		upSrv := httptest.NewTLSServer(upgradeHandler(upErr))
+		t.Cleanup(upSrv.Close)
+
+		target, err := url.Parse(upSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := NewTransport(nil)
+		tr.TLSClientConfig = upSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		t.Cleanup(tr.CloseIdleConnections)
+		e, err := New(Config{
+			Token:     token,
+			Upstream:  target,
+			Boots:     &boots{},
+			Transport: tr,
+			Logf:      func(string, ...any) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+
+		edgeSrv := httptest.NewTLSServer(e)
+		t.Cleanup(edgeSrv.Close)
+
+		clientTLS := edgeSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		tlsConn, err := tls.Dial("tcp", edgeSrv.Listener.Addr().String(), clientTLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tlsConn.Close()
+		if err := tlsConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
+			"Host: edge.internal\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: echo\r\n\r\n"
+		if _, err := io.WriteString(tlsConn, req); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(tlsConn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read 101 response over TLS: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		if _, err := io.WriteString(tlsConn, "hello-tls\n"); err != nil {
+			t.Fatalf("write command over TLS: %v", err)
+		}
+		if err := tlsConn.CloseWrite(); err != nil {
+			t.Fatalf("TLS CloseWrite: %v", err)
+		}
+		reply, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("read reply after TLS half-close: %v", err)
+		}
+		if string(reply) != "reply:hello-tls\n" {
+			t.Fatalf("reply = %q, want %q", reply, "reply:hello-tls\n")
+		}
+		if err := <-upErr; err != nil {
+			t.Fatalf("upstream error: %v", err)
+		}
+	})
+
+	t.Run("wrapper_exposes_close_write_only_when_wrapped_conn_has_it", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			plainPipe := newPipeListener(10680)
+			t.Cleanup(func() { _ = plainPipe.Close() })
+			go func() {
+				if c, err := plainPipe.Accept(); err == nil {
+					_ = c.Close()
+				}
+			}()
+			plainTr := NewTransport(plainPipe.dial)
+			plainConn, err := plainTr.DialContext(context.Background(), "tcp", plainPipe.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = plainConn.Close()
+			if _, ok := plainConn.(interface{ CloseWrite() error }); ok {
+				t.Fatalf("wrapped non-CloseWrite conn %T unexpectedly implements CloseWrite", plainConn)
+			}
+
+			tlsSrv, tlsPipe := newPipeServer(10681, true, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(tlsSrv.Close)
+			tlsTr := NewTransport(tlsPipe.dial)
+			tlsTr.TLSClientConfig = tlsSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			tlsConn, err := tlsTr.DialTLSContext(context.Background(), "tcp", tlsPipe.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = tlsConn.Close()
+			if _, ok := tlsConn.(interface{ CloseWrite() error }); !ok {
+				t.Fatalf("wrapped TLS conn %T does not implement CloseWrite", tlsConn)
+			}
+		})
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		accepted := make(chan struct{})
+		go func() {
+			defer close(accepted)
+			if c, err := ln.Accept(); err == nil {
+				_ = c.Close()
+			}
+		}()
+		tcpTr := NewTransport(nil)
+		tcpConn, err := tcpTr.DialContext(context.Background(), "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tcpConn.Close()
+		<-accepted
+		if _, ok := tcpConn.(interface{ CloseWrite() error }); !ok {
+			t.Fatalf("wrapped TCP conn %T does not implement CloseWrite", tcpConn)
+		}
+	})
+
+	t.Run("close_write_wrapper_still_times_held_final_flush", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10682, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				time.Sleep(20 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var holdFinal atomic.Bool
+			var preFinalWrites, heldCount atomic.Int32
+			tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := upPipe.dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &closeWriteHeldFinalConn{
+					heldFinalWriteConn: heldFinalWriteConn{
+						Conn:           c,
+						holdAfter:      &holdFinal,
+						delay:          80 * time.Millisecond,
+						preWroteWrites: &preFinalWrites,
+						heldWrites:     &heldCount,
+					},
+				}, nil
+			})
+			t.Cleanup(tr.CloseIdleConnections)
+
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      logs.logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+			e.settlePasses.slow = -1
+			e.proxy.Transport = afterTheEdge{RoundTripper: e.proxy.Transport, trace: func() *httptrace.ClientTrace {
+				return &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { holdFinal.Store(true) }}
+			}}
+
+			srv, edgePipe := newPipeServer(10683, false, nil, e)
+			t.Cleanup(srv.Close)
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			largeBody := `{"pad":"` + strings.Repeat("a", 5000) + `"}`
+			req, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, io.NopCloser(strings.NewReader(largeBody)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, token)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+				t.Fatalf("response = status=%d body=%q err=%v", resp.StatusCode, body, err)
+			}
+			synctest.Wait()
+			e.FlushPasses()
+
+			if heldCount.Load() != 1 {
+				t.Fatalf("held final writes = %d, want 1", heldCount.Load())
+			}
+			c := e.SettlePassCounts()
+			if c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("counts = %+v, want added[le_100ms]=1", c)
+			}
+			f := fields(t, logs.with(settleSlowPrefix)[0])
+			if ms(t, f, "write_ms") != 80 || ms(t, f, "python_ms") != 20 || ms(t, f, "total_ms") != 100 {
+				t.Fatalf("slow line = %v, want write_ms=80 python_ms=20 total_ms=100", f)
+			}
+		})
+	})
+}
+
+type stagedEarlyAnswerBody struct {
+	parts          [][]byte
+	partIndex      int
+	waitBeforeLast <-chan struct{}
+	onLastByte     func()
+}
+
+func (b *stagedEarlyAnswerBody) Read(p []byte) (int, error) {
+	if b.partIndex >= len(b.parts) {
+		return 0, io.EOF
+	}
+	if b.partIndex == len(b.parts)-1 && b.waitBeforeLast != nil {
+		<-b.waitBeforeLast
+		b.waitBeforeLast = nil
+		if b.onLastByte != nil {
+			b.onLastByte()
+		}
+	}
+	part := b.parts[b.partIndex]
+	n := copy(p, part)
+	b.parts[b.partIndex] = part[n:]
+	if len(b.parts[b.partIndex]) == 0 {
+		b.partIndex++
+		if b.partIndex == len(b.parts) {
+			return n, io.EOF
+		}
+	}
+	return n, nil
+}
+
+func (b *stagedEarlyAnswerBody) Close() error { return nil }
+
+func TestEarly413WhileUpstreamWriteBlockedMatchesMainAndCountsAdded(t *testing.T) {
+	const want413Body = `{"error":"too large"}`
+	const want200Body = `{"ok":true}`
+
+	type outcome struct {
+		status1       int
+		body1         string
+		resp1Close    bool
+		status2       int
+		body2         string
+		reused        bool
+		answeredAt    time.Duration
+		writeFailedAt time.Duration
+		lastByteAt    time.Duration
+		counts        PassCounts
+		slowLines     []string
+	}
+
+	runMode := func(t *testing.T, portBase int, path string, chunked bool) outcome {
+		t.Helper()
+		baseTime := time.Date(2026, 11, 4, 16, 0, 0, 0, time.UTC)
+		var nowNS atomic.Int64
+		nowNS.Store(baseTime.UnixNano())
+		clock := func() time.Time { return time.Unix(0, nowNS.Load()).UTC() }
+		setAt := func(d time.Duration) { nowNS.Store(baseTime.Add(d).UnixNano()) }
+		sinceStart := func() time.Duration { return time.Duration(nowNS.Load() - baseTime.UnixNano()) }
+
+		var reqNum atomic.Int32
+		writeHeld := make(chan struct{})
+		markWriteHeld := sync.OnceFunc(func() { close(writeHeld) })
+		upstreamAnswered := make(chan struct{})
+		markUpstreamAnswered := sync.OnceFunc(func() { close(upstreamAnswered) })
+		body413Read := make(chan struct{})
+		markBody413Read := sync.OnceFunc(func() { close(body413Read) })
+		releaseWrite := make(chan struct{})
+		unblockWrite := sync.OnceFunc(func() { close(releaseWrite) })
+		t.Cleanup(unblockWrite)
+		wroteReqErr := make(chan struct{})
+		markWroteReqErr := sync.OnceFunc(func() { close(wroteReqErr) })
+		releaseLastByte := make(chan struct{})
+		unblockLastByte := sync.OnceFunc(func() { close(releaseLastByte) })
+		t.Cleanup(unblockLastByte)
+
+		var answeredAt, writeFailedAt, lastByteAt atomic.Int64
+
+		upstream, upPipe := newPipeServer(portBase, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reqNum.Load() == 1 {
+				// Read one body byte so upstream's bufio.Reader drains the
+				// first 512 bytes from upPipe and the next bytes hit
+				// holdWriteConn's limit.
+				if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
+					return
+				}
+				<-writeHeld
+				setAt(10 * time.Millisecond)
+				// Connection: close lets the upstream test server send 413
+				// without draining; ReverseProxy strips hop-by-hop headers.
+				w.Header().Set("Connection", "close")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(want413Body)))
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = io.WriteString(w, want413Body)
+				w.(http.Flusher).Flush()
+				answeredAt.Store(int64(sinceStart()))
+				markUpstreamAnswered()
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, want200Body)
+		}))
+		t.Cleanup(upstream.Close)
+		target, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Drive the exact causal sequence with no real-time sleeps:
+		// 10 ms: 413 headers and body arrive while upstream write is held;
+		// 100 ms: upstream write fails and WroteRequest reports the error;
+		// 1.5 s: caller sends its last byte.
+		coordDone := make(chan struct{})
+		stopCoord := make(chan struct{})
+		go func() {
+			defer close(coordDone)
+			select {
+			case <-body413Read:
+			case <-stopCoord:
+				return
+			}
+			select {
+			case <-upstreamAnswered:
+			case <-stopCoord:
+				return
+			}
+			setAt(100 * time.Millisecond)
+			unblockWrite()
+			select {
+			case <-wroteReqErr:
+			case <-stopCoord:
+				return
+			}
+			setAt(1500 * time.Millisecond)
+			unblockLastByte()
+		}()
+		t.Cleanup(func() {
+			close(stopCoord)
+			unblockWrite()
+			unblockLastByte()
+			<-coordDone
+		})
+
+		tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := upPipe.dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if reqNum.Load() == 1 {
+				return &holdWriteConn{
+					Conn:    c,
+					limit:   512,
+					release: releaseWrite,
+					entered: markWriteHeld,
+					onDone:  func() { writeFailedAt.Store(int64(sinceStart())) },
+					err:     errors.New("upstream write failed"),
+				}, nil
+			}
+			return c, nil
+		})
+		t.Cleanup(tr.CloseIdleConnections)
+
+		logs := &logLines{}
+		e, err := New(Config{
+			Token:     token,
+			Upstream:  target,
+			Boots:     &boots{},
+			Clock:     clock,
+			Transport: tr,
+			Logf:      logs.logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		e.settlePasses.slow = -1
+
+		// Observe when the 413 body has been read to EOF and when
+		// WroteRequest has reported the failed upstream write.
+		origModify := e.proxy.ModifyResponse
+		e.proxy.ModifyResponse = func(resp *http.Response) error {
+			if err := origModify(resp); err != nil {
+				return err
+			}
+			if resp.StatusCode == http.StatusRequestEntityTooLarge {
+				resp.Body = &hookBody{
+					ReadCloser: resp.Body,
+					onAfterRead: func(_ int, err error) {
+						if err == io.EOF {
+							markBody413Read()
+						}
+					},
+				}
+			}
+			return nil
+		}
+		e.proxy.Transport = afterTheEdge{RoundTripper: e.proxy.Transport, trace: func() *httptrace.ClientTrace {
+			return &httptrace.ClientTrace{
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err != nil {
+						markWroteReqErr()
+					}
+				},
+			}
+		}}
+
+		handlerDone := make(chan struct{}, 2)
+		srv, edgePipe := newPipeServer(portBase+1, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() { handlerDone <- struct{}{} }()
+			e.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		clientTr := &http.Transport{
+			DisableCompression: true,
+			DialContext:        edgePipe.dial,
+		}
+		t.Cleanup(clientTr.CloseIdleConnections)
+		client := &http.Client{Transport: clientTr}
+
+		part1 := bytes.Repeat([]byte("a"), 8192)
+		part2 := []byte("z")
+		reqBody := &stagedEarlyAnswerBody{
+			parts:          [][]byte{part1, part2},
+			waitBeforeLast: releaseLastByte,
+			onLastByte:     func() { lastByteAt.Store(int64(sinceStart())) },
+		}
+		req1, err := http.NewRequest(http.MethodPost, srv.URL+path, reqBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chunked {
+			req1.ContentLength = -1
+		} else {
+			req1.ContentLength = int64(len(part1) + len(part2))
+		}
+		req1.Header.Set(TokenHeader, token)
+
+		reqNum.Store(1)
+		resp1, err := client.Do(req1)
+		if err != nil {
+			t.Fatalf("request 1 failed: %v", err)
+		}
+		body1, err := io.ReadAll(resp1.Body)
+		closeErr1 := resp1.Body.Close()
+		if err != nil {
+			t.Fatalf("read request 1 body: %v", err)
+		}
+		if closeErr1 != nil {
+			t.Fatalf("close request 1 body: %v", closeErr1)
+		}
+		<-handlerDone
+
+		var reused, sawConn atomic.Bool
+		req2, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(`{"ok":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req2.Header.Set(TokenHeader, token)
+		req2 = req2.WithContext(httptrace.WithClientTrace(req2.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				sawConn.Store(true)
+				reused.Store(info.Reused)
+			},
+		}))
+		reqNum.Store(2)
+		resp2, err := client.Do(req2)
+		if err != nil {
+			t.Fatalf("request 2 failed: %v", err)
+		}
+		body2, err := io.ReadAll(resp2.Body)
+		closeErr2 := resp2.Body.Close()
+		if err != nil {
+			t.Fatalf("read request 2 body: %v", err)
+		}
+		if closeErr2 != nil {
+			t.Fatalf("close request 2 body: %v", closeErr2)
+		}
+		if !sawConn.Load() {
+			t.Fatal("request 2 did not report GotConn")
+		}
+		<-handlerDone
+
+		e.FlushPasses()
+		return outcome{
+			status1:       resp1.StatusCode,
+			body1:         string(body1),
+			resp1Close:    resp1.Close,
+			status2:       resp2.StatusCode,
+			body2:         string(body2),
+			reused:        reused.Load(),
+			answeredAt:    time.Duration(answeredAt.Load()),
+			writeFailedAt: time.Duration(writeFailedAt.Load()),
+			lastByteAt:    time.Duration(lastByteAt.Load()),
+			counts:        e.SettlePassCounts(),
+			slowLines:     logs.with(settleSlowPrefix),
+		}
+	}
+
+	for i, tc := range []struct {
+		name    string
+		chunked bool
+	}{
+		{"declared_content_length", false},
+		{"chunked", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			untimed := runMode(t, 10690+i*4, "/internal/gateway/other", tc.chunked)
+			timed := runMode(t, 10690+i*4+2, settlePath, tc.chunked)
+
+			for label, got := range map[string]outcome{"untimed": untimed, "timed": timed} {
+				if got.status1 != http.StatusRequestEntityTooLarge || got.body1 != want413Body {
+					t.Fatalf("%s request 1 = status=%d body=%q, want 413 %q", label, got.status1, got.body1, want413Body)
+				}
+				if got.status2 != http.StatusOK || got.body2 != want200Body {
+					t.Fatalf("%s request 2 = status=%d body=%q, want 200 %q", label, got.status2, got.body2, want200Body)
+				}
+				if got.answeredAt != 10*time.Millisecond || got.writeFailedAt != 100*time.Millisecond ||
+					got.lastByteAt != 1500*time.Millisecond {
+					t.Fatalf("%s timings: answered=%v writeFailed=%v lastByte=%v, want 10ms/100ms/1.5s",
+						label, got.answeredAt, got.writeFailedAt, got.lastByteAt)
+				}
+			}
+			if !untimed.reused {
+				t.Fatalf("main oracle did not reuse connection: resp1Close=%v reused=%v", untimed.resp1Close, untimed.reused)
+			}
+			if timed.resp1Close != untimed.resp1Close || timed.reused != untimed.reused {
+				t.Fatalf("timed connection reuse diverged from main: timed(close=%v reused=%v) untimed(close=%v reused=%v)",
+					timed.resp1Close, timed.reused, untimed.resp1Close, untimed.reused)
+			}
+
+			c := timed.counts
+			if c.Passes != 2 || c.Aborted != 0 || c.Cut != 0 ||
+				c.Added["gt_1s"] != 1 || c.Added["le_5ms"] != 1 ||
+				c.Status["413"] != 1 || c.Status["200"] != 1 {
+				t.Fatalf("timed counts = %+v, want passes=2 aborted=0 cut=0 added[gt_1s]=1 le_5ms=1 status 413=1 200=1", c)
+			}
+			if len(timed.slowLines) != 2 {
+				t.Fatalf("slow lines = %v, want 2", timed.slowLines)
+			}
+			f := fields(t, timed.slowLines[0])
+			if f["status"] != "413" || f["aborted"] != "false" || f["cut"] != "false" ||
+				f["phase"] != PassPhaseWrite ||
+				ms(t, f, "total_ms") != 1500 || ms(t, f, "edge_ms") != 0 || ms(t, f, "conn_ms") != 0 ||
+				ms(t, f, "write_ms") != 1500 || ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 0 ||
+				ms(t, f, "body_ms") != 0 || ms(t, f, "write_errors") != 1 {
+				t.Fatalf("first pass slow line = %v, want status=413 phase=write total_ms=1500 write_ms=1500 python_ms=0 response_ms=0 body_ms=0 write_errors=1", f)
+			}
+		})
+	}
 }

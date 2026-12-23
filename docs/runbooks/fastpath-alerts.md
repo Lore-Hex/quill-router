@@ -600,9 +600,10 @@ and the read of the request's headers fall outside every phase: a small
     the totals, below).
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
-    `python_ms` (request written to Python's final response headers; a 1xx
-    does not end it) and `response_ms` (those headers to the answer written
-    back, or to the abort). A phase whose end never came takes the rest.
+    `python_ms` (request written to Python's first response headers, a 1xx
+    or the final ones, and none when a 1xx came before the request was all
+    written) and `response_ms` (those headers to the answer written back,
+    or to the abort, so a 1xx's forwarding to the caller counts in it). A phase whose end never came takes the rest.
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat
@@ -648,7 +649,11 @@ and the read of the request's headers fall outside every phase: a small
     Python's final response headers. The edge's and service's HTTP/1.1 transport
     (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
     when each `Write` returns, so a blocked final buffer flush lands in `write`
-    and `added` rather than `python`.
+    and `added` rather than `python`. It forwards `CloseWrite` where the
+    connection has it, so an upgraded connection half-closes as on main. A
+    proxied answer with headers and no body has its headers flushed to the
+    caller before the pass ends, so a blocked header write counts in
+    `response` and `added`.
 - `fastpath edge settle pass slow: ...`: the same fields as
   `fastpath edge pass slow: ...`, for each settle passed to Python with the
   internal token that took over 1 s in all, at most 30 in each counts period.

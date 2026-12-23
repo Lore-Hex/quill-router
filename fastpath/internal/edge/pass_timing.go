@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ import (
 //   - write: the connection to the end of sending the request (the later of
 //     WroteRequest and the return of the last Write on that connection before
 //     Python's final response headers);
-//   - python: that end to Python's final response headers;
+//   - python: that end to Python's first response headers (interim or final);
 //   - response: those headers to the answer written back, or to the proxy's
 //     abort when the copy broke off (the caller hung up, or Python's answer
 //     stopped short).
@@ -146,6 +147,12 @@ func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) 
 			if err != nil || c == nil {
 				return c, err
 			}
+			if cw, ok := c.(closeWriter); ok {
+				return &writeTimedCloseWriteConn{
+					writeTimedConn: writeTimedConn{Conn: c},
+					cw:             cw,
+				}, nil
+			}
 			return &writeTimedConn{Conn: c}, nil
 		},
 		TLSHandshakeTimeout: 10 * time.Second,
@@ -243,8 +250,25 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// writeTimedCloseWriteConn forwards CloseWrite when the wrapped connection
+// supports half-close (such as *net.TCPConn), while connections without
+// CloseWrite use writeTimedConn directly so they expose no CloseWrite method.
+type writeTimedCloseWriteConn struct {
+	writeTimedConn
+	cw closeWriter
+}
+
+func (c *writeTimedCloseWriteConn) CloseWrite() error {
+	return c.cw.CloseWrite()
+}
+
 // writeTimedTLSConn wraps a *tls.Conn above TLS so TLS's own records never
-// pass writeTimedConn while ConnectionState stays reachable on the conn.
+// pass writeTimedConn while ConnectionState and CloseWrite stay reachable on
+// the conn.
 type writeTimedTLSConn struct {
 	writeTimedConn
 	tls *tls.Conn
@@ -254,10 +278,16 @@ func (c *writeTimedTLSConn) ConnectionState() tls.ConnectionState {
 	return c.tls.ConnectionState()
 }
 
+func (c *writeTimedTLSConn) CloseWrite() error {
+	return c.tls.CloseWrite()
+}
+
 func unwrapWriteTimedConn(c net.Conn) *writeTimedConn {
 	switch c := c.(type) {
 	case *writeTimedConn:
 		return c
+	case *writeTimedCloseWriteConn:
+		return &c.writeTimedConn
 	case *writeTimedTLSConn:
 		return &c.writeTimedConn
 	}
@@ -268,15 +298,15 @@ func unwrapWriteTimedConn(c net.Conn) *writeTimedConn {
 // pass has ended (a dial the transport keeps for its pool), so every field
 // is read and written under mu.
 type passTrace struct {
-	timer                     *passTimer
-	mu                        sync.Mutex
-	entered                   bool
-	arrived, forwarded        time.Time
-	gotConn                   time.Time
-	dnsStart, dnsDone         time.Time
-	connectStart, connectDone time.Time
-	tlsStart, tlsDone         time.Time
-	wrote, headers            time.Time
+	timer                        *passTimer
+	mu                           sync.Mutex
+	entered                      bool
+	arrived, forwarded           time.Time
+	gotConn                      time.Time
+	dnsStart, dnsDone            time.Time
+	connectStart, connectDone    time.Time
+	tlsStart, tlsDone            time.Time
+	wrote, firstHeaders, headers time.Time
 	// reqCtx is the outbound request's context while RoundTrip is running, so
 	// writes that begin after cancellation are not recorded as the request's
 	// write. conn, lastWrite, activeWrites and attempt track writes on the
@@ -411,6 +441,13 @@ func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Unlock()
 }
 
+func (p *passTrace) hasStatus() bool {
+	p.mu.Lock()
+	ok := p.status > 0
+	p.mu.Unlock()
+	return ok
+}
+
 // sampleCallerDone records whether the caller has gone, keeping the first
 // reading once the pass's outcome is known.
 func (p *passTrace) sampleCallerDone(ctx context.Context) {
@@ -431,10 +468,11 @@ func (p *passTrace) at(set func(now time.Time)) {
 
 // hooks are the pass's httptrace hooks. Each records the first instant of
 // its kind and the last end, so a lookup or dial raced over several
-// addresses spans them all. The end of the python phase is not a hook's:
-// GotFirstResponseByte fires on a 1xx too, so the connection stays bound and
-// the transport marks the final headers when RoundTrip returns them
-// (tracedTransport).
+// addresses spans them all. Got1xxResponse marks the first interim response
+// header before ReverseProxy forwards it to the caller so blocked 1xx
+// forwarding lands in response and added rather than python; the connection
+// stays bound until final headers return from RoundTrip (tracedTransport) so
+// request writes that finish during a 1xx still land in write.
 func (p *passTrace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GetConn: func(string) {
@@ -446,7 +484,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.conn = nil
 			p.gotConn = time.Time{}
 			p.reused, p.wasIdle, p.idle = false, false, 0
-			p.wrote, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, 0
+			p.wrote, p.firstHeaders, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, time.Time{}, 0
 			p.priorWriteErrors = p.writeErrors
 			p.attempt++
 			p.mu.Unlock()
@@ -531,6 +569,14 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 				}
 			})
 		},
+		Got1xxResponse: func(int, textproto.MIMEHeader) error {
+			p.at(func(now time.Time) {
+				if p.firstHeaders.IsZero() {
+					p.firstHeaders = now
+				}
+			})
+			return nil
+		},
 	}
 }
 
@@ -605,11 +651,21 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	if !p.headers.IsZero() && p.writeErrors == p.priorWriteErrors && (wrote.IsZero() || p.headers.Before(wrote)) {
 		wrote = p.headers
 	}
+	// The python phase ends at Python's first response headers, interim or
+	// final. If an interim header arrived before the request write ended,
+	// python took no time and the remainder after write goes to response.
+	pythonEnd := p.headers
+	if !p.firstHeaders.IsZero() && (pythonEnd.IsZero() || p.firstHeaders.Before(pythonEnd)) {
+		pythonEnd = p.firstHeaders
+	}
+	if !pythonEnd.IsZero() && !wrote.IsZero() && pythonEnd.Before(wrote) {
+		pythonEnd = wrote
+	}
 	from := p.arrived
 	for _, phase := range []struct {
 		to   time.Time
 		took *time.Duration
-	}{{p.forwarded, &s.edge}, {p.gotConn, &s.conn}, {wrote, &s.write}, {p.headers, &s.python}, {done, &s.response}} {
+	}{{p.forwarded, &s.edge}, {p.gotConn, &s.conn}, {wrote, &s.write}, {pythonEnd, &s.python}, {done, &s.response}} {
 		if phase.to.IsZero() || phase.to.Before(from) {
 			// Its end never came: the rest is this phase's.
 			*phase.took = span(from, done)
@@ -1437,7 +1493,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	w = &passResponseWriter{ResponseWriter: w, pass: pass}
+	pw := &passResponseWriter{ResponseWriter: w, pass: pass}
 	pt := pass.timer
 	if pt == nil {
 		pt = e.passes
@@ -1448,6 +1504,9 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	defer func() {
 		pt.finish(pass, inCtx, !completed)
 	}()
-	e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(inCtx, passKey{}, pass)))
+	e.proxy.ServeHTTP(pw, r.WithContext(context.WithValue(inCtx, passKey{}, pass)))
+	if pw.done && !pw.wrote && !pw.flushed.Load() && pass.hasStatus() {
+		_ = pw.FlushError()
+	}
 	completed = true
 }
