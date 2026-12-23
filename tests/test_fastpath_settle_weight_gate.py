@@ -50,14 +50,26 @@ def _ms_to_iso(ms: int) -> str:
     return f"{base}.{rem:03d}Z" if rem else f"{base}Z"
 
 
-def _wrap_lb(hour_iso: str, entries: list[dict[str, Any]], *, backend: str = gate.EDGE_BACKEND) -> dict[str, Any]:
+def _wrap_lb(
+    hour_iso: str,
+    entries: list[dict[str, Any]],
+    *,
+    backend: str = gate.EDGE_BACKEND,
+    fetched: str | None = "AUTO",
+) -> dict[str, Any]:
     hour_ms = gate.parse_utc_ms(hour_iso)
-    return {
+    end_ms = hour_ms + HOUR
+    obj: dict[str, Any] = {
         "backend": backend,
         "start": _ms_to_iso(hour_ms - 30_000),
-        "end": _ms_to_iso(hour_ms + HOUR),
+        "end": _ms_to_iso(end_ms),
         "entries": entries,
     }
+    if fetched == "AUTO":
+        obj["fetched"] = _ms_to_iso(end_ms + 5 * MINUTE)
+    elif fetched is not None:
+        obj["fetched"] = fetched
+    return obj
 
 
 GATEWAY_HOSTS = (
@@ -1159,10 +1171,33 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
 
     # Missing, empty, non-string, or wrong recorded backend on empty or non-empty files fails.
     bad_backends: dict[str, dict[str, Any]] = {
-        "missing_backend": {"start": "2026-12-22T09:59:30Z", "end": "2026-12-22T11:00:00Z", "entries": []},
-        "empty_backend": {"backend": "", "start": "2026-12-22T09:59:30Z", "end": "2026-12-22T11:00:00Z", "entries": []},
-        "none_backend": {"backend": None, "start": "2026-12-22T09:59:30Z", "end": "2026-12-22T11:00:00Z", "entries": []},
-        "int_backend": {"backend": 123, "start": "2026-12-22T09:59:30Z", "end": "2026-12-22T11:00:00Z", "entries": []},
+        "missing_backend": {
+            "start": "2026-12-22T09:59:30Z",
+            "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
+            "entries": [],
+        },
+        "empty_backend": {
+            "backend": "",
+            "start": "2026-12-22T09:59:30Z",
+            "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
+            "entries": [],
+        },
+        "none_backend": {
+            "backend": None,
+            "start": "2026-12-22T09:59:30Z",
+            "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
+            "entries": [],
+        },
+        "int_backend": {
+            "backend": 123,
+            "start": "2026-12-22T09:59:30Z",
+            "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
+            "entries": [],
+        },
         "wrong_nonempty": _wrap_lb(START_ISO, [_lb()], backend=gate.OTHER_BACKEND),
     }
     for label, obj in bad_backends.items():
@@ -1312,11 +1347,11 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         capsys,
         weight=50,
         scope="pool",
-        start=gap_start,
-        end=gap_end,
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
+        journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
     )
     assert code_pool50 == 0 and out_pool50 is not None and "previous_end" not in out_pool50
 
@@ -1652,24 +1687,28 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T09:59:30Z",
             "end": "2026-12-22T10:30:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [_lb()],
         },
         "half_hour_empty": {
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T09:59:30Z",
             "end": "2026-12-22T10:30:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [],
         },
         "missing_overlap_nonempty": {
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T10:00:00Z",
             "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [_lb()],
         },
         "missing_overlap_empty": {
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T10:00:00Z",
             "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [],
         },
         "bare_array_empty": [],
@@ -1678,20 +1717,28 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T09:59:30Z",
             "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [],
             "extra": 1,
         },
-        "missing_end": {"backend": gate.EDGE_BACKEND, "start": "2026-12-22T09:59:30Z", "entries": []},
+        "missing_end": {
+            "backend": gate.EDGE_BACKEND,
+            "start": "2026-12-22T09:59:30Z",
+            "fetched": "2026-12-22T11:05:00Z",
+            "entries": [],
+        },
         "bad_entries_type": {
             "backend": gate.EDGE_BACKEND,
             "start": "2026-12-22T09:59:30Z",
             "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": {},
         },
         "non_string_start": {
             "backend": gate.EDGE_BACKEND,
             "start": 123,
             "end": "2026-12-22T11:00:00Z",
+            "fetched": "2026-12-22T11:05:00Z",
             "entries": [],
         },
     }
@@ -1764,12 +1811,12 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
         ("other_lb_2026-12-22T100000Z.json", gate.OTHER_BACKEND),
     ):
         recorded = json.loads((work / fname).read_text(encoding="utf-8"))
-        assert recorded == {
-            "backend": expected_backend,
-            "start": "2026-12-22T09:59:30Z",
-            "end": "2026-12-22T11:00:00Z",
-            "entries": [],
-        }
+        assert set(recorded) == {"backend", "start", "end", "fetched", "entries"}
+        assert recorded["backend"] == expected_backend
+        assert recorded["start"] == "2026-12-22T09:59:30Z"
+        assert recorded["end"] == "2026-12-22T11:00:00Z"
+        assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", recorded["fetched"])
+        assert recorded["entries"] == []
 
 
 def test_strict_wide_start_and_narrow_end_boundaries(
@@ -2513,35 +2560,49 @@ def test_lb_hour_grid_coverage_and_span_length_validation(
         )
         assert code_len == 2 and out_len is None, (sc, s_iso, e_iso)
 
-    g_s = "2026-12-22T10:17:00Z"
-    g_h2 = "2026-12-22T11:17:00Z"
-    g_e = "2026-12-22T12:17:00Z"
-    g_s_ms, g_e_ms = gate.parse_utc_ms(g_s), gate.parse_utc_ms(g_e)
-    code_grid_ok, out_grid_ok, _ = _run_gate(
+    code_grid_ok, out_grid_ok, err_grid_ok = _run_gate(
         tmp_path,
         capsys,
         weight=0,
         scope="pool",
-        start=g_s,
-        end=g_e,
-        edge_lb={g_s: [], g_h2: [_lb(200, "1.200s", timestamp="2026-12-22T11:30:00Z")]},
-        other_lb={g_s: [], g_h2: []},
-        journal=_steady_journal(0, 0, start_ms=g_s_ms, end_ms=g_e_ms),
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb={START_ISO: [], HOUR2_ISO: [_lb(200, "1.200s", timestamp="2026-12-22T11:30:00Z")]},
+        other_lb={START_ISO: [], HOUR2_ISO: []},
+        journal=_steady_journal(0, 0, start_ms=START_MS, end_ms=HOUR2_END_MS),
     )
-    assert code_grid_ok == 0 and out_grid_ok is not None and out_grid_ok["edge_lb"]["slow"] == 1
+    assert code_grid_ok == 0 and out_grid_ok is not None and out_grid_ok["edge_lb"]["slow"] == 1, err_grid_ok
 
     code_grid_bad, out_grid_bad, _ = _run_gate(
         tmp_path,
         capsys,
         weight=0,
         scope="pool",
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb={START_ISO: [], "2026-12-22T12:00:00Z": []},
+        other_lb={START_ISO: [], HOUR2_ISO: []},
+        journal=_steady_journal(0, 0, start_ms=START_MS, end_ms=HOUR2_END_MS),
+    )
+    assert code_grid_bad == 2 and out_grid_bad is None
+
+    # Non-zero-minute HOUR=FILE arguments are refused with exit 2.
+    g_s = "2026-12-22T10:17:00Z"
+    g_h2 = "2026-12-22T11:17:00Z"
+    g_e = "2026-12-22T12:17:00Z"
+    g_s_ms, g_e_ms = gate.parse_utc_ms(g_s), gate.parse_utc_ms(g_e)
+    code_noncanon, out_noncanon, err_noncanon = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
         start=g_s,
         end=g_e,
-        edge_lb={g_s: [], "2026-12-22T11:00:00Z": []},
+        edge_lb={g_s: [], g_h2: []},
         other_lb={g_s: [], g_h2: []},
         journal=_steady_journal(0, 0, start_ms=g_s_ms, end_ms=g_e_ms),
     )
-    assert code_grid_bad == 2 and out_grid_bad is None
+    assert code_noncanon == 2 and out_noncanon is None and g_s in err_noncanon
 
     empty_edge = tmp_path / "empty_edge_grid.json"
     empty_edge.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8")
@@ -2567,7 +2628,7 @@ def test_lb_hour_grid_coverage_and_span_length_validation(
 
     full_path = tmp_path / "full.json"
     full_path.write_text(
-        '{"backend":"tr-fastpath-edge-backend","start":"2026-12-22T09:59:30Z","end":"2026-12-22T11:00:00Z","entries":['
+        '{"backend":"tr-fastpath-edge-backend","start":"2026-12-22T09:59:30Z","end":"2026-12-22T11:00:00Z","fetched":"2026-12-22T11:05:00Z","entries":['
         + ",".join("{}" for _ in range(100_000))
         + "]}",
         encoding="utf-8",
@@ -3052,7 +3113,7 @@ def test_cli_and_input_identity_refusals(tmp_path: Path, capsys: pytest.CaptureF
         "",
         "{}",
         "[1]",
-        '{"backend":"tr-fastpath-edge-backend","start":"2026-12-22T09:59:30Z","end":"2026-12-22T11:00:00Z","entries":[{"a":1,"a":2}]}',
+        '{"backend":"tr-fastpath-edge-backend","start":"2026-12-22T09:59:30Z","end":"2026-12-22T11:00:00Z","fetched":"2026-12-22T11:05:00Z","entries":[{"a":1,"a":2}]}',
         json.dumps(_wrap_lb(START_ISO, [{**base_entry, "httpRequest": {**base_entry["httpRequest"], "latency": "bad"}}])),
         json.dumps(_wrap_lb(START_ISO, [{**base_entry, "httpRequest": {**base_entry["httpRequest"], "status": True}}])),
         json.dumps(_wrap_lb(START_ISO, [{**base_entry, "httpRequest": {**base_entry["httpRequest"], "status": -1}}])),
@@ -3760,6 +3821,8 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         scope="pool",
         applied=a_spec,
         end=END_ISO,
+        previous_end=gate.format_utc_ms(a1_plus_p_ms),
+        handoff=f"5,{a_spec}",
         edge_lb=[],
         other_lb=[],
         journal=w5_qual_j,
@@ -5015,6 +5078,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
     a_spec = f"{a0_iso},{a1_iso}"
     a0_ms = gate.parse_utc_ms(a0_iso)
     a1_plus_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_plus_p_iso = gate.format_utc_ms(a1_plus_p_ms)
+    a_handoff = f"5,{a_spec}"
 
     b0_iso = "2026-12-22T11:20:00Z"
     b1_iso = "2026-12-22T11:20:30Z"
@@ -5074,6 +5139,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(r1_timeline, a0_ms, b1_plus_p_ms),
@@ -5133,6 +5200,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(overlap_timeline, a0_ms, b1_plus_p_ms),
@@ -5253,6 +5322,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(fast_after_b, a0_ms, b1_plus_p_ms),
@@ -5290,6 +5361,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=fast_in_margin,
@@ -5316,6 +5389,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=at_lookback,
@@ -5333,6 +5408,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=before_lookback,
@@ -5372,6 +5449,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_plus_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=margin_restarts,
@@ -5393,6 +5472,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
     a0_ms = gate.parse_utc_ms(a0_iso)
     a1_ms = gate.parse_utc_ms(a1_iso)
     a1_p_ms = a1_ms + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
 
     b0_iso = "2026-12-22T11:20:00Z"
     b1_iso = "2026-12-22T11:20:30Z"
@@ -5433,6 +5514,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=p1 + p2_close,
@@ -5453,6 +5536,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb={START_ISO: [_lb(502, "0.100s", timestamp=lb_ts)], HOUR2_ISO: []},
             other_lb={START_ISO: [], HOUR2_ISO: []},
             journal=_steady_journal(
@@ -5492,6 +5577,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=p1 + p2_close,
@@ -5524,6 +5611,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=p1_restart + p2_close,
@@ -5558,6 +5647,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=p1 + p2_close,
@@ -5603,6 +5694,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=p1 + p2_close,
@@ -5623,6 +5716,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb={START_ISO: [], HOUR2_ISO: [_lb(502, "0.100s", timestamp=lb_ts)]},
             other_lb={START_ISO: [], HOUR2_ISO: []},
             journal=_steady_journal(
@@ -5643,6 +5738,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
         scope="pool",
         applied=a_spec,
         next_applied=b_exact_noon,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb={START_ISO: [], HOUR2_ISO: []},
         other_lb={START_ISO: [], HOUR2_ISO: []},
     )
@@ -5657,6 +5754,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
         scope="pool",
         applied=a_spec,
         next_applied=b_past_noon,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb={START_ISO: [], HOUR2_ISO: []},
         other_lb={START_ISO: [], HOUR2_ISO: []},
     )
@@ -5671,6 +5770,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
         scope="pool",
         applied=a_spec,
         next_applied=b_past_noon,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb={START_ISO: [], HOUR2_ISO: [], HOUR2_END_ISO: []},
         other_lb={START_ISO: [], HOUR2_ISO: [], HOUR2_END_ISO: []},
     )
@@ -5704,8 +5805,8 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
         ("malformed_applied_single", {"weight": 5, "scope": "pool", "applied": a0_iso, "end": HOUR2_END_ISO}),
         ("malformed_applied_three", {"weight": 5, "scope": "pool", "applied": f"{a0_iso},{a1_iso},{a1_iso}", "end": HOUR2_END_ISO}),
         ("malformed_applied_space", {"weight": 5, "scope": "pool", "applied": f"{a0_iso}, {a1_iso}", "end": HOUR2_END_ISO}),
-        ("mismatched_lb_grids", {"weight": 5, "scope": "pool", "applied": a_spec, "end": HOUR2_END_ISO, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {"2026-12-22T10:15:00Z": [], "2026-12-22T11:15:00Z": []}}),
-        ("extra_lb_hour_outside_span", {"weight": 5, "scope": "pool", "applied": a_spec, "end": END_ISO, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {START_ISO: [], HOUR2_ISO: []}}),
+        ("mismatched_lb_grids", {"weight": 5, "scope": "pool", "applied": a_spec, "end": HOUR2_END_ISO, "previous_end": a1_p_iso, "handoff": a_handoff, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {"2026-12-22T10:15:00Z": [], "2026-12-22T11:15:00Z": []}}),
+        ("extra_lb_hour_outside_span", {"weight": 5, "scope": "pool", "applied": a_spec, "end": END_ISO, "previous_end": a1_p_iso, "handoff": a_handoff, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {START_ISO: [], HOUR2_ISO: []}}),
     ]
     for label, kwargs in bad_calls:
         rc_b, out_b, _ = _run_gate(tmp_path, capsys, **kwargs)
@@ -5733,6 +5834,7 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
     a_spec = f"{a0_iso},{a1_iso}"
     a0_ms = gate.parse_utc_ms(a0_iso)
     a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
     b0_iso = "2026-12-22T11:20:00Z"
     b1_iso = "2026-12-22T11:20:30Z"
     b_spec = f"{b0_iso},{b1_iso}"
@@ -5758,6 +5860,8 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
         return p1 + p2
 
     for weight, next_w, want_count_state in ((1, 5, "met"), (5, 50, "met"), (50, 100, "not_met")):
+        prev_arg = a1_p_iso if weight > 1 else None
+        ho_arg = f"{weight},{a_spec}" if weight > 1 else None
         rc_close, out_close, err_close = _run_gate(
             tmp_path,
             capsys,
@@ -5767,6 +5871,8 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=prev_arg,
+            handoff=ho_arg,
             edge_lb=[],
             other_lb=[],
             journal=undecided_journal(b0_ms, b1_p_ms),
@@ -5790,6 +5896,8 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
             scope="pool",
             applied=a_spec,
             end=HOUR2_END_ISO,
+            previous_end=prev_arg,
+            handoff=ho_arg,
             edge_lb=[],
             other_lb=[],
             journal=undecided_journal(HOUR2_END_MS, HOUR2_END_MS),
@@ -5810,6 +5918,8 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=f"5,{a_spec}",
         edge_lb={START_ISO: [_lb(502, "0.100s", timestamp="2026-12-22T10:30:00Z")], HOUR2_ISO: []},
         other_lb={START_ISO: [], HOUR2_ISO: []},
         journal=undecided_journal(b0_ms, b1_p_ms),
@@ -5825,6 +5935,8 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
         scope="pool",
         applied=a_spec,
         next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=f"5,{a_spec}",
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
@@ -6054,6 +6166,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
     a_spec = f"{a0_iso},{a1_iso}"
     a0_ms = gate.parse_utc_ms(a0_iso)
     a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
     hold_ms = a0_ms + 72 * HOUR
     hold_iso = gate.format_utc_ms(hold_ms)
     assert hold_iso == "2026-12-25T11:20:00Z"
@@ -6151,6 +6265,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_11_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6174,6 +6290,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6205,6 +6323,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6229,6 +6349,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6250,6 +6372,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[_lb(502, "0.100s", timestamp="2026-12-22T11:30:00Z")],
         other_lb=[],
         journal=make_pool_journal(
@@ -6274,6 +6398,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6299,6 +6425,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6323,6 +6451,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6377,6 +6507,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=restarted,
@@ -6402,6 +6534,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         next_applied=b_after_h,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6439,6 +6573,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         next_applied=b_straddle,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6470,6 +6606,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         next_applied=b_straddle,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6501,6 +6639,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         next_applied=b_exact_h,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6525,6 +6665,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         next_applied=b_past_h_1ms,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=make_pool_journal(
@@ -6566,6 +6708,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             scope="pool",
             applied=a_spec,
             end=read_12_iso,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=make_pool_journal(
@@ -6605,6 +6749,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             scope="pool",
             applied=a_spec,
             end=read_12_iso,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
             edge_lb=[],
             other_lb=[],
             journal=make_pool_journal(
@@ -6642,6 +6788,8 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         scope="pool",
         applied=a_spec,
         end=read_12_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
         journal=j_no_h_snap,
@@ -6652,9 +6800,19 @@ def test_hold_point_72h_keeps_undecided_pool_held(
 def test_handoff_comes_whole_or_not_at_all(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A pool read takes --previous-end and --handoff together or omits both.
-    Passing either flag alone is refused with exit 2 and names the missing flag,
-    while passing both matching or passing neither is accepted."""
+    """On --scope pool, --previous-end and --handoff are both required when
+    --applied is given at weights 5, 50, and 100 (closing reads included), and
+    both are refused at weight 1 and on a restarted pool given --start."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "On `--scope pool`, `--previous-end` and `--handoff` are both required when "
+        "`--applied` is given at weights `5`, `50`, and `100` (closing reads included) "
+        "and both refused on the first step's pool, on weight `1`'s pool after weight `0`, "
+        "and on a fresh pool after a prescribed restart (`--start`)"
+    ) in flat
+
     b0_iso = "2026-12-22T11:20:00Z"
     b1_iso = "2026-12-22T11:20:30Z"
     b_spec = f"{b0_iso},{b1_iso}"
@@ -6662,10 +6820,18 @@ def test_handoff_comes_whole_or_not_at_all(
     b0_ms = gate.parse_utc_ms(b0_iso)
     b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
     b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    c0_iso = "2026-12-22T12:20:00Z"
+    c1_iso = "2026-12-22T12:20:30Z"
+    c_spec = f"{c0_iso},{c1_iso}"
+    c0_ms = gate.parse_utc_ms(c0_iso)
+    c1_p_ms = gate.parse_utc_ms(c1_iso) + 5 * MINUTE
     hour3_iso = "2026-12-22T13:00:00Z"
     hour3_ms = gate.parse_utc_ms(hour3_iso)
     clean_w50_j = _steady_journal(
         500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
+    )
+    clean_close_j = _steady_journal(
+        500, 500, start_ms=b0_ms, end_ms=c1_p_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=c0_ms
     )
 
     # Round 15 case: mistaken --applied start with --previous-end alone is
@@ -6717,31 +6883,96 @@ def test_handoff_comes_whole_or_not_at_all(
     )
     assert rc_ho_only == 2 and out_ho_only is None and "--previous-end" in err_ho_only
 
-    # Both flags together and matching are accepted.
-    rc_both, out_both, err_both = _run_gate(
-        tmp_path,
-        capsys,
-        weight=50,
-        scope="pool",
-        applied=b_spec,
-        end=hour3_iso,
-        previous_end=b1_p_iso,
-        handoff=f"50,{b_spec}",
-        edge_lb=[],
-        other_lb=[],
-        journal=clean_w50_j,
-    )
-    assert rc_both == 0 and out_both is not None, err_both
-    assert out_both["previous_end"] == b1_p_iso
-    assert out_both["handoff"] == {"weight": 50, "applied": [b0_iso, b1_iso]}
+    # Neither flag is refused at weights 5, 50, and 100 with --applied (both
+    # ordinary and closing reads), naming both missing flags, while passing both
+    # matching flags is accepted.
+    for weight in (5, 50, 100):
+        rc_miss, out_miss, err_miss = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_miss == 2 and out_miss is None, (weight, err_miss)
+        assert "--previous-end" in err_miss and "--handoff" in err_miss, (weight, err_miss)
 
-    # Neither flag is accepted: weight 0 first pool, weight 1 pool after weight
-    # 0, and a fresh pool after a prescribed restart.
+        rc_both, out_both, err_both = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=b1_p_iso,
+            handoff=f"{weight},{b_spec}",
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_both == 0 and out_both is not None, (weight, err_both)
+        assert out_both["previous_end"] == b1_p_iso
+        assert out_both["handoff"] == {"weight": weight, "applied": [b0_iso, b1_iso]}
+
+    for close_w, next_w in ((5, 50), (50, 100)):
+        rc_cm, out_cm, err_cm = _run_gate(
+            tmp_path,
+            capsys,
+            weight=close_w,
+            configured_weight=next_w,
+            closing=True,
+            scope="pool",
+            applied=b_spec,
+            next_applied=c_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_close_j,
+        )
+        assert rc_cm == 2 and out_cm is None, (close_w, err_cm)
+        assert "--previous-end" in err_cm and "--handoff" in err_cm, (close_w, err_cm)
+
+        rc_cb, out_cb, err_cb = _run_gate(
+            tmp_path,
+            capsys,
+            weight=close_w,
+            configured_weight=next_w,
+            closing=True,
+            scope="pool",
+            applied=b_spec,
+            next_applied=c_spec,
+            previous_end=b1_p_iso,
+            handoff=f"{close_w},{b_spec}",
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_close_j,
+        )
+        assert rc_cb == 0 and out_cb is not None, (close_w, err_cb)
+        assert out_cb["previous_end"] == b1_p_iso
+        assert out_cb["handoff"] == {"weight": close_w, "applied": [b0_iso, b1_iso]}
+
+    # Neither flag is accepted only on the three exceptions: weight 0 first
+    # pool, weight 1 pool after weight 0 (closing and not), and a fresh pool
+    # after a prescribed restart (closing and not).
     neither_cases: tuple[tuple[str, dict[str, Any]], ...] = (
         ("weight_0_first_pool", {"weight": 0, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(0, 0)}),
         (
             "weight_1_after_weight_0",
             {"weight": 1, "applied": b_spec, "end": hour3_iso, "journal": clean_w50_j},
+        ),
+        (
+            "weight_1_closing",
+            {
+                "weight": 1,
+                "configured_weight": 5,
+                "closing": True,
+                "applied": b_spec,
+                "next_applied": c_spec,
+                "journal": clean_close_j,
+            },
         ),
         (
             "restarted_fresh_pool",
@@ -6752,6 +6983,93 @@ def test_handoff_comes_whole_or_not_at_all(
         rc_n, out_n, err_n = _run_gate(tmp_path, capsys, scope="pool", edge_lb=[], other_lb=[], **kwargs)
         assert rc_n == 0 and out_n is not None, (label, err_n)
         assert "previous_end" not in out_n and "handoff" not in out_n, label
+
+    # Either or both flags are refused at weight 1 (closing and not).
+    for flag_label, prev_v, ho_v in (
+        ("prev_only", b1_p_iso, None),
+        ("handoff_only", None, f"1,{b_spec}"),
+        ("both", b1_p_iso, f"1,{b_spec}"),
+    ):
+        rc_w1, out_w1, _ = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=prev_v,
+            handoff=ho_v,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_w1 == 2 and out_w1 is None, ("w1_pool", flag_label)
+
+        rc_w1c, out_w1c, _ = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            configured_weight=5,
+            closing=True,
+            scope="pool",
+            applied=b_spec,
+            next_applied=c_spec,
+            previous_end=prev_v,
+            handoff=ho_v,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_close_j,
+        )
+        assert rc_w1c == 2 and out_w1c is None, ("w1_closing", flag_label)
+
+    # Either or both flags are refused on any restarted or weight-0 pool given --start.
+    for weight in (0, 1, 5, 50, 100):
+        j_start = _steady_journal(0, 0) if weight == 0 else _steady_journal(500, 500)
+        for flag_label, prev_v, ho_v in (
+            ("prev_only", START_ISO, None),
+            ("handoff_only", None, f"{weight},{b_spec}"),
+            ("both", START_ISO, f"{weight},{b_spec}"),
+        ):
+            rc_st, out_st, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=START_ISO,
+                end=END_ISO,
+                previous_end=prev_v,
+                handoff=ho_v,
+                edge_lb=[],
+                other_lb=[],
+                journal=j_start,
+            )
+            assert rc_st == 2 and out_st is None, ("start_pool", weight, flag_label)
+
+    for close_w, next_w in ((1, 5), (5, 50), (50, 100)):
+        j_sc = _steady_journal(
+            500, 500, start_ms=START_MS, end_ms=c1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=c0_ms
+        )
+        for flag_label, prev_v, ho_v in (
+            ("prev_only", START_ISO, None),
+            ("handoff_only", None, f"{close_w},{b_spec}"),
+            ("both", START_ISO, f"{close_w},{b_spec}"),
+        ):
+            rc_sc, out_sc, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=close_w,
+                configured_weight=next_w,
+                closing=True,
+                scope="pool",
+                start=START_ISO,
+                next_applied=c_spec,
+                previous_end=prev_v,
+                handoff=ho_v,
+                edge_lb=[],
+                other_lb=[],
+                journal=j_sc,
+            )
+            assert rc_sc == 2 and out_sc is None, ("start_closing", close_w, flag_label)
 
 
 def test_handoff_flag_and_runbook_commands(
@@ -6844,8 +7162,27 @@ def test_handoff_flag_and_runbook_commands(
     assert out_w5["handoff"] == {"weight": 5, "applied": [a0_iso, a1_iso]}
     assert out_w5["totals"]["over_1s"] == 1
 
-    # Closing weight 1 reports next_weight 5, and closing weight 50 reports
-    # next_weight 100.
+    # Closing weight 1 reports next_weight 5 without handoff flags; closing
+    # weight 50 requires its handoff flags and reports next_weight 100.
+    close_nw_j = _steady_journal(
+        500, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+    )
+    rc_w50_no_ho, out_w50_no_ho, err_w50_no_ho = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=100,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=close_nw_j,
+    )
+    assert rc_w50_no_ho == 2 and out_w50_no_ho is None
+    assert "--previous-end" in err_w50_no_ho and "--handoff" in err_w50_no_ho
+
     for close_w, next_w in ((1, 5), (50, 100)):
         rc_nw, out_nw, err_nw = _run_gate(
             tmp_path,
@@ -6856,11 +7193,11 @@ def test_handoff_flag_and_runbook_commands(
             scope="pool",
             applied=a_spec,
             next_applied=b_spec,
+            previous_end=a1_p_iso if close_w > 1 else None,
+            handoff=f"{close_w},{a_spec}" if close_w > 1 else None,
             edge_lb=[],
             other_lb=[],
-            journal=_steady_journal(
-                500, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
-            ),
+            journal=close_nw_j,
         )
         assert rc_nw == 0 and out_nw is not None, (close_w, err_nw)
         assert out_nw["next_weight"] == next_w
@@ -7467,3 +7804,490 @@ def test_step_5_uses_one_lb_file_name_and_never_names_overrides(tmp_path: Path) 
     pool_out = json.loads(res_pool.stdout)
     assert pool_out["gates"]["hard"]["state"] == "stop"
     assert pool_out["edge_lb"]["throttled"] == 1
+
+
+def test_lb_fetched_time_required_and_checked_against_read_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every LB file records fetched when its fetch began; any read (hourly,
+    pool, or closing) refuses a file missing fetched or fetched earlier than
+    five minutes after the earlier of the file's end and the read's end."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
+        "before fetching load balancer logs for any read; each load balancer file records `fetched` "
+        "when its fetch began, and the script refuses any file without `fetched` or fetched earlier "
+        "than five minutes after the earlier of the file's end and the read's end."
+    ) in flat
+
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+
+    close_j = _steady_journal(
+        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+    )
+    close_j_path = tmp_path / "j_close_fetched.json"
+    close_j_path.write_text(json.dumps(close_j), encoding="utf-8")
+
+    def run_closing(
+        label: str,
+        *,
+        h10_edge_f: Any = "2026-12-22T11:05:00Z",
+        h10_other_f: Any = "2026-12-22T11:05:00Z",
+        h11_edge_f: Any = "2026-12-22T11:30:30Z",
+        h11_other_f: Any = "2026-12-22T11:30:30Z",
+    ) -> tuple[int, str, str, dict[str, Path]]:
+        sub = tmp_path / f"close_{label}"
+        sub.mkdir()
+        files: dict[str, Path] = {}
+        for key, h_iso, backend, f_val in (
+            ("e10", START_ISO, gate.EDGE_BACKEND, h10_edge_f),
+            ("o10", START_ISO, gate.OTHER_BACKEND, h10_other_f),
+            ("e11", HOUR2_ISO, gate.EDGE_BACKEND, h11_edge_f),
+            ("o11", HOUR2_ISO, gate.OTHER_BACKEND, h11_other_f),
+        ):
+            obj = _wrap_lb(h_iso, [], backend=backend, fetched=None)
+            if f_val is not None:
+                obj["fetched"] = f_val
+            p = sub / f"{key}.json"
+            p.write_text(json.dumps(obj), encoding="utf-8")
+            files[key] = p
+        rc = gate.main([
+            "--weight", "5", "--configured-weight", "50",
+            "--applied", a_spec, "--closing", "--next-applied", b_spec,
+            "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
+            "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
+            "--journal", str(close_j_path),
+        ])
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err, files
+
+    # Round 17 case: closing read ending at 11:25:30 given 11:00 files fetched
+    # at 11:25:00 (before 11:30:30) is refused and names the offending file.
+    rc_r17, out_r17, err_r17, f_r17 = run_closing(
+        "round17", h11_edge_f="2026-12-22T11:25:00Z", h11_other_f="2026-12-22T11:25:00Z"
+    )
+    assert rc_r17 == 2 and out_r17 == "" and str(f_r17["e11"]) in err_r17
+
+    rc_r17_o, out_r17_o, err_r17_o, f_r17_o = run_closing(
+        "round17_other", h11_other_f="2026-12-22T11:25:00Z"
+    )
+    assert rc_r17_o == 2 and out_r17_o == "" and str(f_r17_o["o11"]) in err_r17_o
+
+    # Exact 5-minute boundary on closing read (11:30:30Z) and 1 ms earlier.
+    for lbl, f_ok in (
+        ("exact", "2026-12-22T11:30:30Z"),
+        ("exact_ms", "2026-12-22T11:30:30.000Z"),
+        ("exact_offset", "2026-12-22T11:30:30+00:00"),
+    ):
+        rc_ok, out_ok, err_ok, _ = run_closing(lbl, h11_edge_f=f_ok, h11_other_f=f_ok)
+        assert rc_ok == 0 and json.loads(out_ok)["end"] == b1_p_iso, (lbl, err_ok)
+
+    rc_1ms, out_1ms, err_1ms, f_1ms = run_closing("one_ms_early", h11_edge_f="2026-12-22T11:30:29.999Z")
+    assert rc_1ms == 2 and out_1ms == "" and str(f_1ms["e11"]) in err_1ms
+
+    # Earlier 10:00 file in the closing read uses min(11:00:00Z, 11:25:30Z) + 5m = 11:05:00Z.
+    rc_h10_early, out_h10_early, err_h10_early, f_h10_early = run_closing(
+        "h10_one_ms_early", h10_edge_f="2026-12-22T11:04:59.999Z"
+    )
+    assert rc_h10_early == 2 and out_h10_early == "" and str(f_h10_early["e10"]) in err_h10_early
+
+    # Missing or malformed fetched field is refused and names the file.
+    for lbl, bad_val in (
+        ("missing_edge", None),
+        ("null_fetched", "NULL"),
+        ("int_fetched", 123),
+        ("empty_fetched", ""),
+        ("bad_str_fetched", "not-a-time"),
+        ("non_utc_fetched", "2026-12-22T11:30:30+02:00"),
+    ):
+        sub = tmp_path / f"bad_f_{lbl}"
+        sub.mkdir()
+        e10 = sub / "e10.json"
+        o10 = sub / "o10.json"
+        e11 = sub / "e11.json"
+        o11 = sub / "o11.json"
+        e10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8")
+        o10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
+        o11.write_text(
+            json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.OTHER_BACKEND, fetched="2026-12-22T11:30:30Z")),
+            encoding="utf-8",
+        )
+        bad_obj = _wrap_lb(HOUR2_ISO, [], backend=gate.EDGE_BACKEND, fetched=None)
+        if bad_val == "NULL":
+            bad_obj["fetched"] = None
+        elif bad_val is not None:
+            bad_obj["fetched"] = bad_val
+        e11.write_text(json.dumps(bad_obj), encoding="utf-8")
+        rc_b = gate.main([
+            "--weight", "5", "--configured-weight", "50",
+            "--applied", a_spec, "--closing", "--next-applied", b_spec,
+            "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
+            "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
+            "--journal", str(close_j_path),
+        ])
+        cap_b = capsys.readouterr()
+        assert rc_b == 2 and cap_b.out == "" and str(e11) in cap_b.err, (lbl, cap_b.err)
+
+    rc_mo, out_mo, err_mo, f_mo = run_closing("missing_other", h11_other_f=None)
+    assert rc_mo == 2 and out_mo == "" and str(f_mo["o11"]) in err_mo
+
+    # Non-closing pool reads enforce 5 minutes after min(file_end, read_end):
+    # a 11:00 file fetched at 11:30:30 for a closing read is refused by the noon
+    # pool read (needs 12:05:00Z), and a mid-hour pool ending at 11:40 needs 11:45:00Z.
+    noon_j_path = tmp_path / "j_noon_fetched.json"
+    noon_j_path.write_text(
+        json.dumps(
+            _steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=HOUR2_END_MS, narrow_start_ms=a1_p_ms, narrow_end_ms=HOUR2_END_MS
+            )
+        ),
+        encoding="utf-8",
+    )
+    mid_end_iso = "2026-12-22T11:40:00Z"
+    mid_end_ms = gate.parse_utc_ms(mid_end_iso)
+    mid_j_path = tmp_path / "j_mid_fetched.json"
+    mid_j_path.write_text(
+        json.dumps(
+            _steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=mid_end_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=mid_end_ms
+            )
+        ),
+        encoding="utf-8",
+    )
+    for lbl, end_iso, j_p, f_val, want_rc in (
+        ("noon_from_closing_fetch", HOUR2_END_ISO, noon_j_path, "2026-12-22T11:30:30Z", 2),
+        ("noon_1ms_early", HOUR2_END_ISO, noon_j_path, "2026-12-22T12:04:59.999Z", 2),
+        ("noon_exact", HOUR2_END_ISO, noon_j_path, "2026-12-22T12:05:00Z", 0),
+        ("mid_1ms_early", mid_end_iso, mid_j_path, "2026-12-22T11:44:59.999Z", 2),
+        ("mid_exact", mid_end_iso, mid_j_path, "2026-12-22T11:45:00Z", 0),
+    ):
+        sub = tmp_path / f"pool_f_{lbl}"
+        sub.mkdir()
+        e10 = sub / "e10.json"
+        o10 = sub / "o10.json"
+        e11 = sub / "e11.json"
+        o11 = sub / "o11.json"
+        e10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8")
+        o10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
+        e11.write_text(json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.EDGE_BACKEND, fetched=f_val)), encoding="utf-8")
+        o11.write_text(json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.OTHER_BACKEND, fetched=f_val)), encoding="utf-8")
+        rc_p = gate.main([
+            "--weight", "5", "--configured-weight", "5",
+            "--applied", a_spec, "--end", end_iso,
+            "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
+            "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
+            "--journal", str(j_p),
+        ])
+        cap_p = capsys.readouterr()
+        assert rc_p == want_rc, (lbl, cap_p.err)
+        if want_rc == 2:
+            assert cap_p.out == "" and str(e11) in cap_p.err, (lbl, cap_p.err)
+
+    # Hourly read accepts a file fetched at H + 1h + 5m and refuses 1 ms earlier
+    # or without fetched.
+    hr_j = tmp_path / "j_hr_fetched.json"
+    hr_j.write_text(json.dumps(_steady_journal(0, 0)), encoding="utf-8")
+    hr_cases: tuple[tuple[str, str | None, int], ...] = (
+        ("hr_in_time", "2026-12-22T11:05:00Z", 0),
+        ("hr_1ms_early", "2026-12-22T11:04:59.999Z", 2),
+        ("hr_missing", None, 2),
+    )
+    for lbl, hr_fetched, want_rc in hr_cases:
+        sub = tmp_path / f"hr_f_{lbl}"
+        sub.mkdir()
+        e10 = sub / "e10.json"
+        o10 = sub / "o10.json"
+        e10.write_text(
+            json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND, fetched=hr_fetched)),
+            encoding="utf-8",
+        )
+        o10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
+        rc_h = gate.main([
+            "--weight", "0", "--configured-weight", "0",
+            "--start", START_ISO, "--end", END_ISO,
+            "--scope", "hour", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={e10}",
+            "--other-lb", f"{START_ISO}={o10}",
+            "--journal", str(hr_j),
+        ])
+        cap_h = capsys.readouterr()
+        assert rc_h == want_rc, (lbl, cap_h.err)
+        if want_rc == 2:
+            assert cap_h.out == "" and str(e10) in cap_h.err, (lbl, cap_h.err)
+
+    # Runbook closing block refuses round 17's early fetch without overwriting
+    # handoff files; runbook fetch command writes fetched before calling gcloud.
+    bash = shutil.which("bash") or "/bin/bash"
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
+    closing_block = next(b for b in blocks if "--closing --next-applied" in b)
+
+    work_close = tmp_path / "rb_close_r17"
+    work_close.mkdir()
+    sbin_c = work_close / "bin"
+    sbin_c.mkdir()
+    (sbin_c / "python3").symlink_to(sys.executable)
+    (work_close / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work_close / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work_close / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+    (work_close / "journal.json").write_text(json.dumps(close_j), encoding="utf-8")
+    (work_close / "edge_lb_2026-12-22T100000Z.json").write_text(
+        json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+    )
+    (work_close / "other_lb_2026-12-22T100000Z.json").write_text(
+        json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+    )
+    (work_close / "edge_lb_2026-12-22T110000Z.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.EDGE_BACKEND, fetched="2026-12-22T11:25:00Z")),
+        encoding="utf-8",
+    )
+    (work_close / "other_lb_2026-12-22T110000Z.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.OTHER_BACKEND, fetched="2026-12-22T11:25:00Z")),
+        encoding="utf-8",
+    )
+    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+    res_rb_r17 = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work_close,
+        env={**os.environ, "PATH": f"{sbin_c}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rb_r17.returncode == 2 and res_rb_r17.stdout == ""
+    assert "edge_lb_2026-12-22T110000Z.json" in res_rb_r17.stderr
+    assert (work_close / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work_close / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff
+
+    work_fetch = tmp_path / "rb_fetch_written"
+    work_fetch.mkdir()
+    sbin_f = work_fetch / "bin"
+    sbin_f.mkdir()
+    order_log = work_fetch / "order.log"
+    (sbin_f / "python3").write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "if len(sys.argv) >= 3 and sys.argv[1] == '-c' and 'now(' in sys.argv[2]:\n"
+        "    with open(os.environ['ORDER_LOG'], 'a', encoding='utf-8') as h:\n"
+        "        h.write('fetched\\n')\n"
+        f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    (sbin_f / "python3").chmod(0o755)
+    (sbin_f / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import os\n"
+        "with open(os.environ['ORDER_LOG'], 'a', encoding='utf-8') as h:\n"
+        "    h.write('gcloud\\n')\n"
+        "print('[]')\n",
+        encoding="utf-8",
+    )
+    (sbin_f / "gcloud").chmod(0o755)
+    res_fetch = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_lb_block],
+        cwd=work_fetch,
+        env={
+            **os.environ,
+            "PATH": f"{sbin_f}:{os.environ['PATH']}",
+            "ORDER_LOG": str(order_log),
+            "HOUR": START_ISO,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fetch.returncode == 0, res_fetch.stdout + res_fetch.stderr
+    events = order_log.read_text(encoding="utf-8").splitlines()
+    assert events == ["fetched", "gcloud", "gcloud"], events
+    for fname, backend in (
+        ("edge_lb_2026-12-22T100000Z.json", gate.EDGE_BACKEND),
+        ("other_lb_2026-12-22T100000Z.json", gate.OTHER_BACKEND),
+    ):
+        obj = json.loads((work_fetch / fname).read_text(encoding="utf-8"))
+        assert set(obj) == {"backend", "start", "end", "fetched", "entries"}
+        assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", obj["fetched"])
+        assert gate.read_lb_file(
+            work_fetch / fname,
+            expected_backend=backend,
+            expected_start_ns=gate.parse_utc_ns("2026-12-22T09:59:30Z"),
+            expected_end_ns=gate.parse_utc_ns(END_ISO),
+        ) == []
+
+
+def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An hour is written only as YYYY-MM-DDTHH:00:00Z. Both the runbook's fetch
+    command and the script refuse any other form with exit 2 (the fetch command
+    before calling gcloud, the script naming the bad HOUR), while other time
+    arguments keep accepting their existing forms."""
+    edge_file = tmp_path / "edge_h10.json"
+    other_file = tmp_path / "other_h10.json"
+    edge_file.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8")
+    other_file.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
+    j_file = tmp_path / "j_h10.json"
+    j_file.write_text(json.dumps(_steady_journal(0, 0)), encoding="utf-8")
+
+    # Canonical form is accepted; other time arguments keep accepting fractional
+    # seconds and +00:00 offsets.
+    rc_ok = gate.main([
+        "--weight", "0", "--configured-weight", "0",
+        "--start", "2026-12-22T10:00:00.000Z", "--end", "2026-12-22T11:00:00+00:00",
+        "--previous-end", "2026-12-22T10:00:00+00:00",
+        "--scope", "hour", "--nodes", ",".join(NODES),
+        "--edge-lb", f"{START_ISO}={edge_file}",
+        "--other-lb", f"{START_ISO}={other_file}",
+        "--journal", str(j_file),
+    ])
+    cap_ok = capsys.readouterr()
+    assert rc_ok == 0 and json.loads(cap_ok.out)["gates"]["hard"]["state"] == "met", cap_ok.err
+
+    # Non-canonical HOUR in either --edge-lb or --other-lb is refused (exit 2)
+    # and names the rejected HOUR.
+    bad_hours = (
+        "2026-12-22T10:00:00.000Z",
+        "2026-12-22T10:00:00.5Z",
+        "2026-12-22T10:00:00+00:00",
+        "2026-12-22T10:00:00-00:00",
+        "2026-12-22T10:00:00+02:00",
+        "2026-12-22T10:30:00Z",
+        "2026-12-22T10:00:01Z",
+        "2026-12-22T10:00:00z",
+        "2026-02-30T10:00:00Z",
+    )
+    for bad_hour in bad_hours:
+        for flag_side in ("edge", "other"):
+            e_arg = f"{bad_hour}={edge_file}" if flag_side == "edge" else f"{START_ISO}={edge_file}"
+            o_arg = f"{bad_hour}={other_file}" if flag_side == "other" else f"{START_ISO}={other_file}"
+            rc_b = gate.main([
+                "--weight", "0", "--configured-weight", "0",
+                "--start", START_ISO, "--end", END_ISO,
+                "--scope", "hour", "--nodes", ",".join(NODES),
+                "--edge-lb", e_arg,
+                "--other-lb", o_arg,
+                "--journal", str(j_file),
+            ])
+            cap_b = capsys.readouterr()
+            assert rc_b == 2 and cap_b.out == "" and bad_hour in cap_b.err, (bad_hour, flag_side, cap_b.err)
+
+    # Also refused on an apply-bounded pool read (while --applied and --handoff
+    # keep accepting non-zero minutes, seconds, fractional seconds, and +00:00).
+    a0_iso = "2026-12-22T10:20:00.000Z"
+    a1_iso = "2026-12-22T10:20:30+00:00"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    pool_j = tmp_path / "j_pool_canon.json"
+    pool_j.write_text(
+        json.dumps(
+            _steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=END_MS, narrow_start_ms=a1_p_ms, narrow_end_ms=END_MS
+            )
+        ),
+        encoding="utf-8",
+    )
+    rc_pool_ok = gate.main([
+        "--weight", "5", "--configured-weight", "5",
+        "--applied", a_spec, "--end", END_ISO,
+        "--previous-end", a1_p_iso, "--handoff", f"5,{a_spec}",
+        "--scope", "pool", "--nodes", ",".join(NODES),
+        "--edge-lb", f"{START_ISO}={edge_file}",
+        "--other-lb", f"{START_ISO}={other_file}",
+        "--journal", str(pool_j),
+    ])
+    cap_pok = capsys.readouterr()
+    assert rc_pool_ok == 0 and json.loads(cap_pok.out)["gates"]["count"]["state"] == "met", cap_pok.err
+
+    for bad_hour in ("2026-12-22T10:00:00.000Z", "2026-12-22T10:00:00+00:00", "2026-12-22T10:20:00Z"):
+        rc_pb = gate.main([
+            "--weight", "5", "--configured-weight", "5",
+            "--applied", a_spec, "--end", END_ISO,
+            "--previous-end", a1_p_iso, "--handoff", f"5,{a_spec}",
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{bad_hour}={edge_file}",
+            "--other-lb", f"{START_ISO}={other_file}",
+            "--journal", str(pool_j),
+        ])
+        cap_pb = capsys.readouterr()
+        assert rc_pb == 2 and cap_pb.out == "" and bad_hour in cap_pb.err, (bad_hour, cap_pb.err)
+
+    # Runbook's fetch command refuses any non-canonical HOUR with exit 2 before
+    # calling gcloud, and accepts the canonical form.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
+
+    work = tmp_path / "rb_hour_canon"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    gcloud_calls = work / "gcloud_calls.log"
+    (sbin / "python3").symlink_to(sys.executable)
+    (sbin / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import os\n"
+        "with open(os.environ['GCLOUD_LOG'], 'a', encoding='utf-8') as h:\n"
+        "    h.write('called\\n')\n"
+        "print('[]')\n",
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").chmod(0o755)
+    base_env = {**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}", "GCLOUD_LOG": str(gcloud_calls)}
+
+    for bad_hour in (
+        "2026-12-22T11:00:00.000Z",
+        "2026-12-22T11:00:00+00:00",
+        "2026-12-22T11:30:00Z",
+        "2026-12-22T11:00:01Z",
+        "2026-02-30T11:00:00Z",
+        "",
+    ):
+        res_bad = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_lb_block],
+            cwd=work,
+            env={**base_env, "HOUR": bad_hour},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode == 2 and res_bad.stdout == "", (bad_hour, res_bad.returncode, res_bad.stderr)
+        assert not gcloud_calls.exists(), bad_hour
+        assert not list(work.glob("edge_lb_*.json")), bad_hour
+        assert not list(work.glob("other_lb_*.json")), bad_hour
+
+    res_good = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_lb_block],
+        cwd=work,
+        env={**base_env, "HOUR": HOUR2_ISO},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+    assert len(gcloud_calls.read_text(encoding="utf-8").splitlines()) == 2
+    assert (work / "edge_lb_2026-12-22T110000Z.json").exists()
+    assert (work / "other_lb_2026-12-22T110000Z.json").exists()

@@ -769,7 +769,11 @@ included, no sooner than five minutes after the hour's end once every
 process's closing comparison line at or after `E + 5 minutes` has landed (a
 settle starting just before `E` can run for the 24 s route timeout plus log
 ingestion, and a comparison retry can wait four minutes before writing its
-difference). Record the end of each completed hour read in
+difference). Wait at least five minutes after the read's end (the wide end on a
+pool or closing read) before fetching load balancer logs for any read; each load
+balancer file records `fetched` when its fetch began, and the script refuses any
+file without `fetched` or fetched earlier than five minutes after the earlier of
+the file's end and the read's end. Record the end of each completed hour read in
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}` and pass it as `--previous-end` to
 the next hour read (omit `--previous-end` only on the first hour of the first
 step and on the first hour after a prescribed restart). At every positive
@@ -799,8 +803,10 @@ met nor missed) exits `5` at once for a person to decide. Record the closing
 report's `end` (`B1 + 5 minutes`) in `${LAST_POOL_END_OUT:-last_pool_end.txt}`
 and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}`, and pass them as `--previous-end`
-and `--handoff` on every pool read of the next weight (pass both or neither; omit both only on the first step's pool, on weight `1`'s pool after
-weight `0`, and on a fresh pool after a prescribed restart). For example, if weight `5` applied from
+and `--handoff` on every pool read of the next weight (both are required on
+apply pools at weights `5`, `50`, and `100`, closing reads included, and both
+are refused on the first step's pool, on weight `1`'s pool after weight `0`,
+and on a fresh pool after a prescribed restart). For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -929,31 +935,44 @@ PY
 ) || exit 1
 ```
 
-Single-hour load balancer read (one hour per run; derives the query interval
-`[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR` so every request
-completing in `[HOUR, HOUR + 1 h)` within the 24 s route timeout is fetched,
-and writes distinct JSON object files per hour and backend,
-`edge_lb_${tag}.json` and
-`other_lb_${tag}.json` (where `tag` is `HOUR` with its colons removed), recording `backend`, `start`, `end`,
-and `entries` even when `entries` is empty `[]`; any file holding 100,000
-entries or a mismatched recorded backend or interval fails the read inside
-the script):
+Single-hour load balancer read (one hour per run; `HOUR` must have the form
+`YYYY-MM-DDTHH:00:00Z`, and any other value exits `2` before reading the logs;
+derives the query interval `[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR`
+so every request completing in `[HOUR, HOUR + 1 h)` within the 24 s route
+timeout is fetched, records `fetched` as the UTC time when the fetch began
+before reading the logs, and writes distinct JSON object files per hour and
+backend, `edge_lb_${tag}.json` and `other_lb_${tag}.json` (where `tag` is
+`HOUR` with its colons removed), recording `backend`, `start`, `end`,
+`fetched`, and `entries` even when `entries` is empty `[]`; any file holding
+100,000 entries, missing `fetched`, fetched too early, or with a mismatched
+recorded backend or interval fails the read inside the script):
 
 ```bash
 (
-  hour="${HOUR:-2026-12-22T10:00:00Z}"
+  hour="${HOUR-2026-12-22T10:00:00Z}"
+  python3 -c 'import datetime as d, re, sys
+h = sys.argv[1]
+if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z", h):
+    sys.stderr.write(f"HOUR must have the form YYYY-MM-DDTHH:00:00Z, got {h!r}\n")
+    sys.exit(2)
+try:
+    d.datetime.fromisoformat(h[:-1] + "+00:00")
+except ValueError:
+    sys.stderr.write(f"HOUR is not a valid UTC hour: {h!r}\n")
+    sys.exit(2)' "$hour" || exit $?
   tag="${hour//:/}"
   work="$(mktemp -d)" || exit 1
   trap 'rm -rf "$work"' EXIT
-  lb_start="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) - d.timedelta(seconds=30); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
-  lb_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
+  lb_start="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) - d.timedelta(seconds=30); print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$hour")" || exit 1
+  lb_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$hour")" || exit 1
+  fetched="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
     AND resource.labels.backend_service_name=\"tr-fastpath-edge-backend\"
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
     AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "$work/edge.json") || exit 1
-  (set -o pipefail; jq -s --arg backend "tr-fastpath-edge-backend" --arg start "$lb_start" --arg end "$lb_end" \
-    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+  (set -o pipefail; jq -s --arg backend "tr-fastpath-edge-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
+    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/edge.json" > "$work/edge_out.json") || exit 1
   mv "$work/edge_out.json" "edge_lb_${tag}.json" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
@@ -961,11 +980,11 @@ the script):
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
     AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "$work/other.json") || exit 1
-  (set -o pipefail; jq -s --arg backend "trusted-router-control-terminal-c1-backend" --arg start "$lb_start" --arg end "$lb_end" \
-    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+  (set -o pipefail; jq -s --arg backend "trusted-router-control-terminal-c1-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
+    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/other.json" > "$work/other_out.json") || exit 1
   mv "$work/other_out.json" "other_lb_${tag}.json" || exit 1
-) || exit 1
+) || exit $?
 ```
 
 Journal read covering `S - 5 minutes` through `E + 3 minutes`, where `S` is
@@ -1006,10 +1025,11 @@ the hour's end to `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`.
 At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --end E` after a prescribed restart,
 passing `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
-`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, passing both or neither and
-omitting both only on the
-first step's pool, on weight `1`'s pool after weight `0`, and on a fresh pool
-after a prescribed restart, with contiguous `HOUR=FILE` entries covering the
+`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, which are required on apply
+pools at weights `5`, `50`, and `100`, closing reads included, and refused on
+the first step's pool, on weight `1`'s pool after weight `0`, and on a fresh
+pool after a prescribed restart, with contiguous `HOUR=FILE` entries covering
+the
 whole overage span to `--edge-lb` and `--other-lb`, together with
 `--configured-weight`, the pool's `--journal` starting at `A0 - 5 minutes` or
 `S - 5 minutes`, and optional `--compare`; after applying the next weight
@@ -1229,26 +1249,30 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   pass totals (not `arrived`) reach the step's minimum (`100` at `1`, `500` at
   `5`, `1,000` at `50` and `100`).
 - Coverage and windows: `--edge-lb` and `--other-lb` must give contiguous
-  hourly `HOUR=FILE` entries covering the whole overage span `[S, E)` (exactly
+  hourly `HOUR=FILE` entries (with every `HOUR` written as
+  `YYYY-MM-DDTHH:00:00Z`) covering the whole overage span `[S, E)` (exactly
   one hour for `--scope hour`, a whole number of hours for `--start`/`--end`
   pools, and every hour touching `[A0, E)` or `[A0, B1 + 5 minutes)` for
   apply-bounded pools, with `S` the earliest time read and `E` the overage
   end), with each file recording its queried `backend`
   (`tr-fastpath-edge-backend` for `--edge-lb`,
-  `trusted-router-control-terminal-c1-backend` for `--other-lb`) and exact
-  `[H - 30 s, H + 1 h)` query interval beside `entries` (empty files included)
+  `trusted-router-control-terminal-c1-backend` for `--other-lb`), exact
+  `[H - 30 s, H + 1 h)` query interval, and `fetched` time (at least five
+  minutes after the earlier of the file's end and the read's end) beside
+  `entries` (empty files included)
   and each entry selected into the hour holding its completion time (start plus
   latency, or start when untimed) and kept when its completion time lies in
   `[S, E)`. On `--scope hour`, `--previous-end` must equal `--start` (omitted
   only on the first hour of the first step and on the first hour after a
-  prescribed restart). On `--scope pool`, `--previous-end` and `--handoff`
-  are passed together or omitted together (passing one without the other is
-  refused): `--previous-end` must equal the narrow start (`A1 + 5 minutes`,
-  matching the previous step's closing read end `B1 + 5 minutes`), and
-  `--handoff WEIGHT,B0,B1` (recorded from the previous closing report's
-  `next_weight` and `next_applied`) must match `--weight` and `--applied`
-  exactly; both are omitted only on the first step's pool, on weight `1`'s
-  pool after weight `0`, and on a fresh pool after a prescribed restart.
+  prescribed restart). On `--scope pool`, `--previous-end` and `--handoff` are
+  both required when `--applied` is given at weights `5`, `50`, and `100`
+  (closing reads included) and both refused on the first step's pool, on
+  weight `1`'s pool after weight `0`, and on a fresh pool after a prescribed
+  restart (`--start`): `--previous-end` must equal the narrow start
+  (`A1 + 5 minutes`, matching the previous step's closing read end
+  `B1 + 5 minutes`), and `--handoff WEIGHT,B0,B1` (recorded from the previous
+  closing report's `next_weight` and `next_applied`) must match `--weight` and
+  `--applied` exactly.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start

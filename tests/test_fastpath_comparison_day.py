@@ -1269,6 +1269,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "restart starts both continuity chains afresh: read the fresh pool (`--start` at that hour boundary) "
             "without `--previous-end` or `--handoff`, and read its first hourly read likewise without `--previous-end`.") in flat_step5
     assert "no sooner than five minutes after the hour's end" in flat_step5
+    assert (
+        "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
+        "before fetching load balancer logs for any read; each load balancer file records `fetched` "
+        "when its fetch began, and the script refuses any file without `fetched` or fetched earlier "
+        "than five minutes after the earlier of the file's end and the read's end."
+    ) in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -1363,12 +1369,32 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             capture_output=True, text=True, check=False,
         )
         assert h_res.returncode == 0, h_res.stdout + h_res.stderr
+    bad_hour_marker = lb_dir / "bad_hour_gcloud_called"
+    bad_lb_bin = lb_dir / "bad_bin"
+    bad_lb_bin.mkdir()
+    (bad_lb_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        f'touch "{bad_hour_marker}"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (bad_lb_bin / "gcloud").chmod(0o755)
+    frac_res = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block],
+        cwd=lb_dir,
+        env={**lb_base_env, "PATH": f"{bad_lb_bin}:{os.environ['PATH']}", "HOUR": "2026-12-22T11:00:00.000Z"},
+        capture_output=True, text=True, check=False,
+    )
+    assert frac_res.returncode == 2 and frac_res.stdout == "" and not bad_hour_marker.exists()
     edge_entries = []
     other_entries = []
     for hour_val, exp_start, exp_end in hour_bounds:
         tag = hour_val.replace(":", "")
         exp_start_ns = settle_weight_gate.parse_utc_ns(exp_start)
         exp_end_ns = settle_weight_gate.parse_utc_ns(exp_end)
+        for prefix in ("edge_lb", "other_lb"):
+            rec = json.loads((lb_dir / f"{prefix}_{tag}.json").read_text(encoding="utf-8"))
+            assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", rec.get("fetched", ""))
         edge_entries.extend(
             settle_weight_gate.read_lb_file(
                 lb_dir / f"edge_lb_{tag}.json",

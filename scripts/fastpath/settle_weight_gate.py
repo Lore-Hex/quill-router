@@ -10,10 +10,11 @@
 
 Each journal or compare FILE is one `gcloud logging read --format=json` output.
 Each backend's load balancer evidence is one JSON object file per hour on the
-step's hour grid covering the whole overage span, recording the queried backend
-and query interval [H - 30s, H + 1h) beside its entries and selected by
-completion time (start plus latency, or start when untimed). Any file holding
-100,000 entries fails the read because Cloud Logging truncated it at the limit.
+step's hour grid covering the whole overage span, recording the queried backend,
+query interval [H - 30s, H + 1h), and fetch start time beside its entries and
+selected by completion time (start plus latency, or start when untimed). Any
+file holding 100,000 entries fails the read because Cloud Logging truncated it
+at the limit.
 
 Exit codes:
   0  Every gate read is met.
@@ -51,7 +52,7 @@ MAX_LOG_ENTRIES = 100_000
 HOUR_MS = 3_600_000
 HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
-LB_FILE_KEYS = frozenset({"backend", "start", "end", "entries"})
+LB_FILE_KEYS = frozenset({"backend", "start", "end", "fetched", "entries"})
 START_LINE_WINDOW_MS = 5_000
 # Margin above startBudget plus service.WarmStall covering execve, Go runtime
 # init and flag parsing between systemd's start line and main arming
@@ -126,6 +127,7 @@ UTC_ISO_NS_RE = re.compile(
     r"^(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})T(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})"
     r"(?:\.(?P<frac>[0-9]{1,9}))?(?:Z|\+00:00)$"
 )
+CANONICAL_HOUR_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z$")
 SETTLE_URL_RE = re.compile(r"^https?://[^/?#]+/internal/gateway/settle(?:\?.*)?$")
 LATENCY_RE = re.compile(r"^(?P<whole>[0-9]+)(?:\.(?P<frac>[0-9]+))?s$")
 STATUS_CODE_RE = re.compile(r"^[0-9]{3}$")
@@ -431,6 +433,8 @@ def parse_lb_hour_specs(
         hour_raw, sep, file_raw = raw.partition("=")
         if not sep or not hour_raw or not file_raw:
             raise Refused(f"{label} argument {raw!r} must have the form HOUR=FILE")
+        if not CANONICAL_HOUR_RE.fullmatch(hour_raw):
+            raise Refused(f"{label} hour {hour_raw!r} must have the form YYYY-MM-DDTHH:00:00Z")
         hour_ms = parse_utc_ms(hour_raw)
         if hour_ms in by_hour:
             raise Refused(f"{label} repeats hour {hour_raw!r}")
@@ -471,9 +475,12 @@ def read_lb_file(
     expected_backend: str,
     expected_start_ns: int,
     expected_end_ns: int,
+    read_end_ns: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read one hourly LB file, require its recorded backend and query interval
-    [H - 30s, H + 1h) to match exactly (even when empty), and refuse truncation."""
+    """Read one hourly LB file, require its recorded backend, query interval
+    [H - 30s, H + 1h), and fetch time (at least 5 minutes after the earlier of
+    the file's end and the read's end) to match (even when empty), and refuse
+    truncation."""
     path = Path(raw_path)
     try:
         content = path.read_text(encoding="utf-8")
@@ -495,6 +502,19 @@ def read_lb_file(
         raise Refused(
             f"{path} recorded interval [{start_raw}, {end_raw}) does not match "
             f"the hour's query interval [{expected_start_ns}, {expected_end_ns})"
+        )
+    fetched_raw = data["fetched"]
+    if not isinstance(fetched_raw, str):
+        raise Refused(f"{path} fetched must be a UTC ISO string")
+    try:
+        fetched_ns = parse_utc_ns(fetched_raw)
+    except Refused as exc:
+        raise Refused(f"{path} fetched is {exc}") from exc
+    cutoff_end_ns = expected_end_ns if read_end_ns is None else min(expected_end_ns, read_end_ns)
+    if fetched_ns < cutoff_end_ns + FIVE_MINUTES_NS:
+        raise Refused(
+            f"{path} was fetched at {fetched_raw!r}, earlier than 5 minutes after "
+            f"{format_utc_ms(cutoff_end_ns // 1_000_000)!r}"
         )
     entries = data["entries"]
     if not isinstance(entries, list):
@@ -538,6 +558,7 @@ def read_lb_windows(
             expected_backend=expected_backend,
             expected_start_ns=query_start_ns,
             expected_end_ns=hour_end_ns,
+            read_end_ns=span_end_ns,
         )
         file_ids: set[str] = set()
 
@@ -2020,13 +2041,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.handoff is None:
                     raise Refused("--previous-end on --scope pool requires --handoff")
                 raise Refused("--handoff requires --previous-end")
+            if args.applied is not None and args.weight in NEXT_WEIGHT.values():
+                if args.previous_end is None:
+                    raise Refused(
+                        f"--scope pool with --applied at --weight {args.weight} "
+                        "requires --previous-end and --handoff"
+                    )
+            elif args.previous_end is not None:
+                if args.start is not None:
+                    raise Refused("--previous-end and --handoff are not valid with --start on --scope pool")
+                raise Refused(f"--previous-end and --handoff are not valid for --weight {args.weight}")
 
         if args.handoff is not None:
+            assert a0_ms is not None and a1_ms is not None
             handoff_weight, h0_ms, h1_ms, h0_raw, h1_raw = parse_handoff(args.handoff)
-            if args.weight not in NEXT_WEIGHT.values():
-                raise Refused(f"--handoff is not valid for --weight {args.weight}")
-            if a0_ms is None or a1_ms is None:
-                raise Refused("--handoff requires --applied")
             if handoff_weight != args.weight:
                 raise Refused(
                     f"--handoff {args.handoff!r} is for weight {handoff_weight}, "
