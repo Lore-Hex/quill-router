@@ -1,0 +1,102 @@
+"""An internal authorize refused with a 400 logs where Python refused it.
+
+The edge's decide shadow pages when Python refuses an authorize the edge would
+have answered, and Python's answer is all it sees. The log line names the
+check, so the page can be traced to it; it never carries a value from the
+request.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from trusted_router.config import Settings
+from trusted_router.main import create_app
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+MARKER = "do-not-log-this-value"
+
+
+def _client() -> tuple[TestClient, str]:
+    client = TestClient(create_app(Settings(environment="test"), init_observability=False))
+    created = client.post(
+        "/v1/keys",
+        headers={"x-trustedrouter-user": "alice@example.com"},
+        json={"name": "refusal log"},
+    )
+    assert created.status_code == 201, created.text
+    return client, created.json()["data"]["hash"]
+
+
+def _refusals(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("gateway.authorize_refused")]
+
+
+def _authorize(client: TestClient, path: str, body: dict[str, Any]) -> Any:
+    return client.post(path, json=body)
+
+
+@pytest.mark.parametrize("path", ["/internal/gateway/authorize", "/v1/internal/gateway/authorize"])
+def test_a_schema_refusal_names_the_field_and_not_its_value(
+    caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    client, key_hash = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    refused = _authorize(client, path, {"api_key_hash": key_hash, "model": "openai/gpt-4o-mini",
+                                        "user": MARKER * 20})
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["type"] == "bad_request"
+    assert _refusals(caplog) == ["gateway.authorize_refused status=400 type=bad_request at=schema:user:string_too_long"]
+    assert not any(MARKER in r.getMessage() for r in caplog.records)
+
+
+def test_a_schema_refusal_names_only_a_declared_field(caplog: pytest.LogCaptureFixture) -> None:
+    client, key_hash = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    refused = _authorize(client, "/internal/gateway/authorize", {"api_key_hash": key_hash, "model": "openai/gpt-4o-mini",
+                                                                 "models": ["openai/gpt-4o-mini", {MARKER: 1}]})
+    assert refused.status_code == 400, refused.text
+    assert _refusals(caplog) == ["gateway.authorize_refused status=400 type=bad_request at=schema:models:string_type"]
+    caplog.clear()
+    malformed = client.post("/internal/gateway/authorize", content=b"{" + MARKER.encode(),
+                            headers={"content-type": "application/json"})
+    assert malformed.status_code == 400, malformed.text
+    assert _refusals(caplog) == ["gateway.authorize_refused status=400 type=bad_request at=schema:body:json_invalid"]
+    assert not any(MARKER in r.getMessage() for r in caplog.records)
+
+
+def test_a_refusal_the_handler_raises_names_the_line_that_raised_it(caplog: pytest.LogCaptureFixture) -> None:
+    client, key_hash = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    refused = _authorize(client, "/internal/gateway/authorize", {
+        "api_key_hash": key_hash, "model": "openai/gpt-4o-mini", "route_type": "embeddings",
+        "rampart_applied": True, "user": MARKER,
+    })
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["message"] == "Rampart requires a direct inference route"
+    [line] = _refusals(caplog)
+    match = re.fullmatch(r"gateway\.authorize_refused status=400 type=bad_request at=(\S+):(\d+)", line)
+    assert match is not None, line
+    source = (SRC / match.group(1)).read_text(encoding="utf-8").splitlines()
+    assert "Rampart requires a direct inference route" in source[int(match.group(2)) - 1]
+    assert not any(MARKER in r.getMessage() for r in caplog.records)
+
+
+def test_an_answered_authorize_and_other_routes_log_no_refusal(caplog: pytest.LogCaptureFixture) -> None:
+    client, key_hash = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    answered = _authorize(client, "/internal/gateway/authorize", {
+        "api_key_hash": key_hash, "model": "openai/gpt-4o-mini", "route_type": "chat.completions",
+        "estimated_input_tokens": 10, "max_output_tokens": 10, "idempotency_key": "answered",
+    })
+    assert answered.status_code == 200, answered.text
+    other = client.post("/v1/keys", headers={"x-trustedrouter-user": "alice@example.com",
+                                             "content-type": "application/json"}, content=b"{")
+    assert other.status_code == 400, other.text
+    assert _refusals(caplog) == []
