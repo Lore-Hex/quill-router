@@ -367,12 +367,19 @@ def test_a_refusal_that_loses_to_an_acceptance_answers_accepted(
     remember = getattr(store, "_remember_refusal_tx", None)
     raced: list[HoldOutcome] = []
 
+    def other_worker() -> None:
+        _settle(store, workspace_id, key, blocker, 800, 0)
+        raced.append(_hold(store, workspace_id, key, 400, event))
+
     def racing(*args: Any, **kwargs: Any) -> Any:
         if not raced:
             # After the refused debit rolled back, before its refusal is
-            # recorded: room comes back and another worker takes the order.
-            _settle(store, workspace_id, key, blocker, 800, 0)
-            raced.append(_hold(store, workspace_id, key, 400, event))
+            # recorded (its transaction has read nothing yet): room comes
+            # back and another worker takes the order. On a thread of its
+            # own, as another worker is: a Spanner client refuses to start a
+            # transaction inside another on the same thread.
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                pool.submit(other_worker).result()
         return remember(*args, **kwargs)  # type: ignore[misc]
 
     if remember is not None:
