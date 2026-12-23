@@ -268,7 +268,8 @@
       "routable": true,
       "input_token_price_per_m": 54000,
       "output_token_price_per_m": 324000,
-      "cached_input_token_price_per_m": 2700
+      "cached_input_token_price_per_m": 2700,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "qwen4-35b-a3b-value",
@@ -298,7 +299,8 @@
       "routable": true,
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 180000,
-      "cached_input_token_price_per_m": 1500
+      "cached_input_token_price_per_m": 1500,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "qwen4-35b-a3b-abliterated",
@@ -328,7 +330,8 @@
       "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 150000,
-      "cached_input_token_price_per_m": 5000
+      "cached_input_token_price_per_m": 5000,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "qwen4-35b-a3b-abliterated-fast",
@@ -358,7 +361,8 @@
       "routable": true,
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 262500,
-      "cached_input_token_price_per_m": 8750
+      "cached_input_token_price_per_m": 8750,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "qwen4-35b-a3b-abliterated-value",
@@ -388,7 +392,8 @@
       "routable": true,
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 112500,
-      "cached_input_token_price_per_m": 3750
+      "cached_input_token_price_per_m": 3750,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "qwen4-35b-a3b-fast",
@@ -418,7 +423,8 @@
       "routable": true,
       "input_token_price_per_m": 105000,
       "output_token_price_per_m": 630000,
-      "cached_input_token_price_per_m": 5000
+      "cached_input_token_price_per_m": 5000,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "deepseek-v4.1-flash-abliterated-fast",
@@ -452,7 +458,7 @@
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-23T09:08:02Z",
+  "generated_at": "2026-12-23T09:47:26Z",
   "price_scale": "microdollars_per_million",
   "model_count": 15
 }
