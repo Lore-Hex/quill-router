@@ -42,18 +42,21 @@ Index:
 `TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
 production `scripts/deploy/rollout.sh` sets it to `preview`. The
 control/combined service runs an in-process loop: an initial pass after 5 to
-30 seconds, then every hour on a fixed cadence (a pass's own time counts
-toward its hour, and one longer than an hour is followed by the next at once).
-No additional cron or public route is needed.
+30 seconds, then one in every UTC hour at the instance's own time in it (1 to
+15 minutes past, drawn when it starts). A pass that runs past that time in the
+next hour is followed at once, so an instance misses an hour only when one of
+its passes runs through all of it. No additional cron or public route is
+needed.
 Every instance runs that loop, so each pass claims the current UTC hour (per
 mode and set of due routes) before it reads analytics, and one instance
 discovers in each hour. The pass that holds the hour retries itself if it
-fails, a minute apart, three attempts in all. A discovery that completed is
-kept, so a retry only claims and sends, as of when it began: a notice whose
-window has closed by then is not sent. Notices it claimed stay claimed, so
-nothing is sent twice. An instance whose pass runs
-past an hour misses that hour itself, but the other instances' passes in it
-still discover. In a rollout, a revision
+fails, a minute apart, three attempts in all. Each route's read that
+succeeded is kept for the pass's retries, so a retry reads only the routes not
+yet read, and claims and sends only once every route has been read, as of when
+the retry began (measured from the pass's own time): a notice whose window has
+closed by then is not sent. Notices it claimed stay claimed, so nothing is sent
+twice. The other instances still pass in an hour that one instance's pass runs
+through. In a rollout, a revision
 that knows of other routes discovers once more in the same hour, and a
 discovery still running when the next hour begins can overlap the next one.
 Discovery reads what operational analytics holds, which takes in use

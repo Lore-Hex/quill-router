@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -420,6 +421,9 @@ def test_a_pass_that_fails_after_its_claims_sends_nothing_twice(setup_notice, mo
     assert run(case).sent == 2
     assert sorted(message.to for message in case.email.messages) == ["owner@example.com", "second@example.com"]
     assert case.analytics.route_workspaces.call_count == 1
+    # The second claim failed once and the pass retried: both workspaces were claimed again.
+    assert len(claims) == 4 and claims[:2] == claims[2:]
+    case.sleep.assert_called_once_with(notices._DISCOVERY_RETRY_SECONDS)
 
 
 def test_a_retry_keeps_the_discovery_that_completed(setup_notice, monkeypatch):
@@ -462,18 +466,73 @@ def test_a_retry_after_the_notices_stopped_sends_nothing(setup_notice, monkeypat
     assert case.email.messages == []
 
 
+@pytest.mark.parametrize(("claim_seconds", "sent"), [(1.0, 1), (3.0, 0)])
+def test_a_retry_counts_the_time_before_the_hour_claim(setup_notice, monkeypatch, claim_seconds, sent):
+    case = setup_notice
+    soon = replace(case.retirement, effective_at=NOW + timedelta(hours=1, seconds=62))
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (soon,))
+    elapsed = [0.0]
+    monkeypatch.setattr(notices, "pass_clock", lambda: elapsed[0])
+    case.sleep.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+    hold = STORE.target.record_webhook_event_once
+
+    def slow_hour_claim(*args, **kwargs):
+        elapsed[0] += claim_seconds
+        return hold(*args, **kwargs)
+
+    claim = STORE.target.claim_retirement_notices
+    claims: list[str] = []
+
+    def store_fails_on_the_first_claim(workspace_id, *args, **kwargs):
+        claims.append(workspace_id)
+        if len(claims) == 1:
+            raise RuntimeError("store unavailable")
+        return claim(workspace_id, *args, **kwargs)
+
+    monkeypatch.setattr(STORE.target, "record_webhook_event_once", slow_hour_claim)
+    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_first_claim)
+    # The notices stop 62 s after the pass's time. The retry begins the hour
+    # claim's time plus a minute after it: before the stop after a 1 s claim,
+    # after it after a 3 s one.
+    assert run(case).sent == sent
+    assert len(case.email.messages) == sent
+
+
 def test_partial_analytics_discovery_is_not_sent_or_claimed(setup_notice, monkeypatch):
     case = setup_notice
     monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (
         case.retirement, replace(case.retirement, provider="near-ai"),
     ))
-    # Each of the pass's three attempts reads the first route and fails on the second.
-    case.analytics.route_workspaces.side_effect = [[case.workspace.id], RuntimeError("query failed")] * 3
+    # The first route is read once and kept; each of the pass's three attempts fails on the second.
+    case.analytics.route_workspaces.side_effect = [[case.workspace.id]] + [RuntimeError("query failed")] * 3
     with pytest.raises(RuntimeError, match="query failed"):
         run(case)
-    assert case.analytics.route_workspaces.call_count == 6
+    assert case.analytics.route_workspaces.call_count == 4
     assert case.email.messages == []
     assert STORE.in_memory_target.retirement_notices == {}
+
+
+def test_a_retry_keeps_each_route_read_that_succeeded(setup_notice, monkeypatch):
+    case = setup_notice
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (
+        case.retirement, replace(case.retirement, provider="near-ai"),
+    ))
+    calls: list[str] = []
+
+    def lagging_replica(*, provider, **_kwargs):
+        # The first route read (near-ai) shows the use only on its first read, as a
+        # replica behind on the retry would; the second route's first read fails.
+        calls.append(provider)
+        if provider == case.retirement.provider:
+            if calls.count(provider) == 1:
+                raise RuntimeError("query failed")
+            return []
+        return [case.workspace.id] if calls.count(provider) == 1 else []
+
+    case.analytics.route_workspaces.side_effect = lagging_replica
+    assert run(case).sent == 1
+    assert calls == ["near-ai", case.retirement.provider, case.retirement.provider]
+    assert [message.to for message in case.email.messages] == ["owner@example.com"]
 
 
 def test_impact_last_route_and_named_replacement(setup_notice):
@@ -576,38 +635,59 @@ def test_worker_runs_at_startup_and_hourly(test_settings, monkeypatch):
     [startup] = [callback for callback in app.router.on_startup if callback.__name__ == "_start_retirement_notice_loop"]
     tasks = []
     sleeps = []
-    clock = [1000.0]
-    # A failed pass that took 20 s, then one that took longer than the hour.
-    outcomes = iter([(20.0, RuntimeError("temporary failure")), (4000.0, None)])
+    clock = [datetime(2026, 12, 24, 14, 10, tzinfo=UTC)]
+    starts = []
+    # A failed pass that took 20 s, one that ran past the next hour's time, then one of 10 s.
+    outcomes = iter([(20.0, RuntimeError("temporary failure")), (4000.0, None), (10.0, None)])
 
     def run_pass(_settings):
+        starts.append(clock[0])
         took, error = next(outcomes)
-        clock[0] += took
+        clock[0] += timedelta(seconds=took)
         if error is not None:
             raise error
 
+    def uniform(low, high):
+        return {(5, 30): 12.0, notices.PASS_OFFSET_SECONDS: 300.0}[(low, high)]
+
     passes = Mock(side_effect=run_pass)
     monkeypatch.setattr(notices, "run_retirement_notice_pass", passes)
-    monkeypatch.setattr(notices, "pass_clock", lambda: clock[0])
+    monkeypatch.setattr(notices, "pass_now", lambda: clock[0])
+    monkeypatch.setattr(random, "uniform", uniform)
     monkeypatch.setattr(asyncio, "create_task", tasks.append)
 
     async def sleep(seconds):
         sleeps.append(seconds)
-        if len(sleeps) == 3:
+        if len(sleeps) == 4:
             raise asyncio.CancelledError
+        clock[0] += timedelta(seconds=seconds)
 
     monkeypatch.setattr(asyncio, "sleep", sleep)
     asyncio.run(startup())
     assert len(tasks) == 1
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(tasks[0])
-    assert passes.call_count == 2
-    assert 5 <= sleeps[0] <= 30
     # Notices stop an hour before a cutover and one instance discovers in each
-    # UTC hour for the fleet, so every instance passes hourly, on a fixed
-    # cadence: a pass's time is part of its hour, and one longer than the hour
-    # is followed at once.
-    assert sleeps[1:] == [60 * 60 - 20, 0]
+    # UTC hour for the fleet, so every instance passes once in every hour, at its
+    # own time in it (five minutes here), whatever its last pass took; one that
+    # ran past that time is followed at once, in the hour under way.
+    assert [start.strftime("%H:%M:%S") for start in starts] == ["14:10:12", "15:05:00", "16:11:40"]
+    assert sleeps == [12.0, 3268.0, 0.0, 3190.0]
+
+
+@pytest.mark.parametrize(("last", "at", "expected"), [
+    ("14:10:12", "14:10:32", 3268.0),
+    ("14:59:59", "15:00:01", 299.0),
+    ("15:05:00", "16:11:40", 0.0),
+    ("15:05:00", "16:05:00", 0.0),
+    ("15:05:00", "16:04:59", 1.0),
+    ("15:05:00", "17:30:00", 0.0),
+])
+def test_next_pass_keeps_to_the_hours(last, at, expected):
+    day = "2026-12-24T"
+    assert notices.seconds_to_next_pass(
+        datetime.fromisoformat(f"{day}{last}+00:00"), datetime.fromisoformat(f"{day}{at}+00:00"), 300.0,
+    ) == expected
 
 
 def test_default_is_off_and_production_rollout_previews():

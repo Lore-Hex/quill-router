@@ -45,18 +45,33 @@ _DISCOVERY_ATTEMPTS = 3
 # Notices of a cutover stop this long before it.
 _NOTICES_STOP = timedelta(hours=1)
 _DISCOVERY_RETRY_SECONDS = 60.0
-# Each control instance runs the pass this often, and one discovers in each
-# UTC hour for the fleet. Notices stop an hour before a cutover (see `due`), so
-# a workspace first seen in one hour is told in the next.
-PASS_INTERVAL_SECONDS = 60 * 60
+# Each control instance passes once in every UTC hour, this many seconds into
+# it (drawn once per instance), and one pass discovers in each hour for the
+# fleet. Notices stop an hour before a cutover (see `due`), so a workspace first
+# seen in one hour is told in the next.
+PASS_OFFSET_SECONDS = (60.0, 900.0)
 # Thirty days of use, read two hours wider: one failed hour still sees what the
 # hour before it would have.
 _ROUTE_WINDOW = timedelta(days=30, hours=2)
 
 
 def pass_clock() -> float:
-    """The loop's monotonic clock for its hourly cadence; a test replaces it."""
+    """The monotonic clock a pass measures its retries by; a test replaces it."""
     return time.monotonic()
+
+
+def pass_now() -> datetime:
+    """The loop's wall clock, by which it keeps to UTC hours; a test replaces it."""
+    return datetime.now(UTC)
+
+
+def seconds_to_next_pass(last_start: datetime, at: datetime, offset: float) -> float:
+    """Seconds from at to an instance's next pass: offset seconds into the UTC hour
+    after the one its last pass began in, or none if that has gone by. A pass that
+    runs past its next one is followed at once, and a late wakeup still passes in its
+    hour, so an instance misses an hour only when one pass runs through all of it."""
+    hour = last_start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    return max(0.0, (hour + timedelta(hours=1, seconds=offset) - at).total_seconds())
 _FAILOVER = (
     "Requests fail over automatically to remaining eligible routes when your "
     "provider and credential settings allow them."
@@ -341,6 +356,8 @@ def run_retirement_notice_pass(
     if settings.retirement_notices_mode == "off":
         return RetirementNoticePassResult()
     current = (now or datetime.now(UTC)).astimezone(UTC)
+    # A retry's time is measured from here, where the pass takes its time.
+    started = pass_clock()
     due = [
         retirement for retirement in provider_retirements()
         if _NOTICES_STOP <= retirement.effective_at - current <= timedelta(days=45)
@@ -378,8 +395,7 @@ def run_retirement_notice_pass(
     hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}|{inventory}"
     if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
         return RetirementNoticePassResult()
-    started = pass_clock()
-    found: dict[str, list[RouteNotice]] | None = None
+    reads: dict[tuple[str, str], list[str]] = {}
     counts: Counter[str] = Counter()
     attempt = 1
     while True:
@@ -387,11 +403,11 @@ def run_retirement_notice_pass(
         # has closed since the pass began are not sent.
         at = current if attempt == 1 else current + timedelta(seconds=pass_clock() - started)
         try:
-            # No other pass discovers in this hour, so this one retries. A
-            # discovery that completed is kept: a retry only tells. Notices it
+            # No other pass discovers in this hour, so this one retries. Each
+            # route's read that succeeded is kept, so a retry reads only the
+            # rest, and tells only when every route has been read. Notices it
             # claimed stay claimed, so a retry sends nothing twice.
-            if found is None:
-                found = _discover(settings, current, routes, analytics)
+            found = _discover(settings, current, routes, analytics, reads)
             return _tell(settings, current, at, found, email_service, counts)
         except Exception:
             if attempt >= _DISCOVERY_ATTEMPTS:
@@ -404,7 +420,9 @@ def run_retirement_notice_pass(
 def _discover(
     settings: Settings, current: datetime,
     routes: list[tuple[_Retirement, list[str]]], analytics: OperationalAnalyticsClient | None,
+    reads: dict[tuple[str, str], list[str]],
 ) -> dict[str, list[RouteNotice]]:
+    """Who used each due route, from reads that holds the pass's reads that succeeded."""
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
         user=settings.operational_analytics_clickhouse_user,
@@ -416,10 +434,12 @@ def _discover(
     # retried without consuming notices or delivering a partial summary.
     for retirement, models in routes:
         for model in models:
-            workspace_ids = reader.route_workspaces(
-                provider=retirement.provider, model=model,
-                start_at=(current - _ROUTE_WINDOW).isoformat(), end_at=current.isoformat(),
-            )
+            if (retirement.provider, model) not in reads:
+                reads[(retirement.provider, model)] = list(reader.route_workspaces(
+                    provider=retirement.provider, model=model,
+                    start_at=(current - _ROUTE_WINDOW).isoformat(), end_at=current.isoformat(),
+                ))
+            workspace_ids = reads[(retirement.provider, model)]
             notice = RouteNotice(
                 retirement.notice_id, retirement.provider, model, retirement.effective_at,
                 route_impact(retirement, model, now=current),
