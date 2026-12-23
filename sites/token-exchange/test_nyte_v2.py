@@ -31,7 +31,7 @@ class NyteV2Tests(unittest.TestCase):
             with self.subTest(page=name):
                 page = render_nyte(name)
                 self.assertNotIn("sensitive work", page.lower())
-                self.assertIn("Frontier AI for confidential work", page)
+                self.assertIn("The confidential API for frontier AI", page)
                 self.assertIn("A desktop agent for confidential work", page)
 
     def test_retired_geography_page_is_not_built(self):
@@ -66,7 +66,7 @@ class NyteV2Tests(unittest.TestCase):
     def test_navigation_and_ctas(self):
         for name in ('home', 'api', 'sup', 'providers', 'cowork'):
             page = render_nyte(name)
-            self.assertEqual(page.count('>Confidential API</span>'), 1)
+            self.assertEqual(page.count('>TrustedRouter</span>'), 1)
             self.assertNotIn('Plan a pilot', page)
             self.assertNotIn('data-go=', page)
             self.assertNotIn('/confidential-api', page)
@@ -86,8 +86,8 @@ class NyteV2Tests(unittest.TestCase):
 
         page = render_nyte('api')
         lede = re.search(r'<p class="lede">(.*?)</p>', page).group(1)
-        full_copy = ('For prompts that carry client material, regulated records or your own '
-                     'source code. Every request runs on verified confidential hardware, '
+        full_copy = ('TrustedRouter’s confidential API is for prompts that carry client material, '
+                     'regulated records or your own source code. Every request to it runs on verified confidential hardware, '
                      'encrypted end to end, and is never stored.')
         self.assertEqual(re.sub(r'<[^>]+>', '', lede), full_copy)
         self.assertEqual(re.sub(r'<[^>]+>', '', page).count(full_copy), 1)
@@ -190,7 +190,7 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('>Verified<', page)
         self.assertIn('Published release', page)
         self.assertIn('Browse Tinfoil model routes', page)
-        self.assertIn('api.confidential.nytokenexchange.com/v1', page)
+        self.assertIn('api.confidential.trustedrouter.com/v1', page)
 
     def test_quickstart_requires_confidential_routing(self):
         import ast
@@ -206,8 +206,8 @@ class NyteV2Tests(unittest.TestCase):
         request = next(node for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr == 'create')
         client_args = {item.arg: item.value for item in client.keywords}
         request_args = {item.arg: item.value for item in request.keywords}
-        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.nytokenexchange.com/v1')
-        self.assertEqual(ast.literal_eval(request_args['model']), 'nyte/auto')
+        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.trustedrouter.com/v1')
+        self.assertEqual(ast.literal_eval(request_args['model']), 'trustedrouter/auto')
         self.assertEqual(ast.literal_eval(request_args['extra_body']), {'provider': {'min_privacy': 'confidential'}})
         self.assertNotIn('NYTE address activation is in progress.', page)
 
