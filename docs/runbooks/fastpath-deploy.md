@@ -816,7 +816,11 @@ restart line is verified to fall at or after `B1 + 5 minutes` when the weight
 was surely held and passes from an earlier weight cannot count toward the pool;
 both are refused on the first step's pool and on weight `1`'s pool after weight
 `0`, whether `--applied` or `--start`, because weight `0` sends the edge no
-settles). For example, if weight `5` applied from
+settles). When applying weight `1` after weight `0`, record its apply start and
+completion (`R0,R1`, the same two times as weight `1`'s `--applied`) to
+`${RAMP_OUT:-ramp.txt}`, and pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` on
+every positive-weight `--scope pool` and closing read so evidence from before a
+way back cannot count toward a later ramp. For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -945,6 +949,44 @@ PY
 ) || exit 1
 ```
 
+Ramp record (run once when applying weight `1` after weight `0`, writing that
+apply's start and completion `R0,R1` atomically to `${RAMP_OUT:-ramp.txt}`;
+evidence from before a way back must not count toward a later ramp):
+
+```bash
+(
+  ramp="${RAMP:?set RAMP to R0,R1, the start and completion of the weight 1 apply}"
+  ramp_file="${RAMP_OUT:-ramp.txt}"
+  python3 - "$ramp" "$ramp_file" <<'PY' || exit 1
+import datetime as d, os, re, sys
+raw, out_path = sys.argv[1], sys.argv[2]
+parts = raw.split(",")
+if len(parts) != 2:
+    raise SystemExit("RAMP must have the form R0,R1")
+ts_re = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,3}))?(?:Z|\+00:00)$")
+epoch = d.datetime(1970, 1, 1, tzinfo=d.timezone.utc)
+parsed = []
+for item in parts:
+    m = ts_re.fullmatch(item)
+    if not m:
+        raise SystemExit(f"RAMP is not a UTC ISO time: {item!r}")
+    try:
+        base = d.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
+    except ValueError as exc:
+        raise SystemExit(f"RAMP is not a valid UTC ISO time: {item!r}") from exc
+    delta = base - epoch
+    ms = (delta.days * 86_400 + delta.seconds) * 1000 + int((m.group(3) or "").ljust(3, "0"))
+    parsed.append(ms)
+if parsed[1] < parsed[0]:
+    raise SystemExit(f"RAMP end {parts[1]!r} is before start {parts[0]!r}")
+tmp = out_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    handle.write(f"{raw}\n")
+os.replace(tmp, out_path)
+PY
+) || exit 1
+```
+
 Single-hour load balancer read (one hour per run; `HOUR` must have the form
 `YYYY-MM-DDTHH:00:00Z`, and any other value exits `2` before reading the logs;
 derives the query interval `[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR`
@@ -1065,7 +1107,7 @@ refused on the first step's pool and on weight `1`'s pool after weight `0`,
 whether `--applied` or `--start`, with contiguous `HOUR=FILE` entries covering
 the
 whole overage span to `--edge-lb` and `--other-lb`, together with
-`--configured-weight`, the pool's `--journal` starting at `A0 - 5 minutes` or
+`--configured-weight`, `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`, the pool's `--journal` starting at `A0 - 5 minutes` or
 `S - 5 minutes`, and optional `--compare`; after applying the next weight
 `B0,B1`, run the step's closing pool read no earlier than `E + 7 minutes` (with
 `E = B1 + 5 minutes` and `--journal` covering through `E + 7 minutes` when
@@ -1105,7 +1147,8 @@ Closing pool read after applying the next weight (when `--compare` is omitted,
 run the journal read above no earlier than `E + 7 minutes` covering
 `S - 5 minutes` through `E + 7 minutes`, where `E` is `B1 + 5 minutes`, so for
 the example below `J_START=2026-12-22T10:15:00Z` and
-`J_END=2026-12-22T11:32:30Z`; omit `prev_end`, `handoff`, `--previous-end`, and
+`J_END=2026-12-22T11:32:30Z`; always pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`;
+omit `prev_end`, `handoff`, `--previous-end`, and
 `--handoff` when closing weight `1`; on a restarted pool, use `--start S
 --restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
 `--applied` and omit `prev_end` and `--previous-end`, keeping `--handoff` at
@@ -1125,6 +1168,7 @@ closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
   weight_val="$(cat "$weight_file")" || exit 1
   prev_end="$(cat "$pool_end_file")" || exit 1
   handoff="$(cat "$handoff_file")" || exit 1
+  test -f "${RAMP_OUT:-ramp.txt}" && test -r "${RAMP_OUT:-ramp.txt}" || exit 1
   read -r -a hours_arr <<< "${HOURS:-2026-12-22T10:00:00Z 2026-12-22T11:00:00Z}"
   [ "${#hours_arr[@]}" -gt 0 ] || exit 1
   edge_args=()
@@ -1141,6 +1185,7 @@ closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
     --closing --next-applied "${NEXT_APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
     --previous-end "$prev_end" \
     --handoff "$handoff" \
+    --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
@@ -1179,7 +1224,8 @@ PY
 ) || exit $?
 ```
 
-Pool read of the next weight (passes `--previous-end` from
+Pool read of the next weight (always passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`
+at every positive weight, and passes `--previous-end` from
 `${LAST_POOL_END_OUT:-last_pool_end.txt}` and `--handoff` from
 `${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a weight following a
 closing read; omit `prev_end`, `handoff`, `--previous-end`, and `--handoff`
@@ -1197,6 +1243,7 @@ of `--applied`):
   weight_val="$(cat "$weight_file")" || exit 1
   prev_end="$(cat "$pool_end_file")" || exit 1
   handoff="$(cat "$handoff_file")" || exit 1
+  test -f "${RAMP_OUT:-ramp.txt}" && test -r "${RAMP_OUT:-ramp.txt}" || exit 1
   read -r -a hours_arr <<< "${HOURS:-2026-12-22T11:00:00Z 2026-12-22T12:00:00Z}"
   [ "${#hours_arr[@]}" -gt 0 ] || exit 1
   edge_args=()
@@ -1212,6 +1259,7 @@ of `--applied`):
     --end "${POOL_END:-2026-12-22T13:00:00Z}" \
     --previous-end "$prev_end" \
     --handoff "$handoff" \
+    --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
@@ -1343,7 +1391,19 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   or after `B1 + 5 minutes` (when the weight was surely held) so passes from an
   earlier weight cannot count toward the pool; at weights `0` and `1`,
   `--handoff` is refused with `--start` (weight `0` sends the edge no settles,
-  so no earlier pass can count toward weight `1`).
+  so no earlier pass can count toward weight `1`). Every positive-weight
+  `--scope pool` read (closing reads included) must also pass
+  `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` (`R0,R1`, weight `1`'s apply start
+  and completion after weight `0`, written to `${RAMP_OUT:-ramp.txt}` when
+  weight `1` is applied; refused when missing or malformed, on `--scope hour`,
+  or at weight `0`) so evidence from before a way back cannot count toward a
+  later ramp: at weight `1` with `--applied A0,A1`, `A0,A1` must equal `R0,R1`
+  exactly; at weights `5`, `50`, and `100` with `--applied A0,A1`, `A0` must be
+  at or after `R1`; on any read that takes `--handoff WEIGHT,B0,B1`, `B0` must
+  be at or after `R1`; on any closing read with `--next-applied B0,B1`, `B0`
+  must be at or after `R1`; and with `--start S` at any positive weight, the
+  qualifying restart line must also be at or after `R1 + 5 minutes` (when
+  weight `1` surely held in this ramp).
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -2020,6 +2080,12 @@ To stop routing settles through the edge at any point:
    to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
+4. Once weight `0` is confirmed, remove the ramp and handoff files so a later
+   ramp cannot read either:
+
+   ```bash
+   rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}"
+   ```
 
 That is all that is done in a hurry, and it leaves two things as they were:
 

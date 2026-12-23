@@ -515,6 +515,7 @@ def _run_gate(
     next_applied: str | None = None,
     previous_end: str | None = None,
     handoff: str | None = "AUTO",
+    ramp: str | None = "AUTO",
     closing: bool = False,
     nodes: str = ",".join(NODES),
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
@@ -642,6 +643,37 @@ def _run_gate(
             argv.extend(["--handoff", f"{weight},{_ms_to_iso(auto_b0)},{_ms_to_iso(auto_b1)}"])
     elif handoff is not None:
         argv.extend(["--handoff", handoff])
+    has_extra_ramp = any(a == "--ramp" or a.startswith("--ramp=") for a in (extra_args or ()))
+    if ramp == "AUTO":
+        if scope == "pool" and weight > 0 and not has_extra_ramp:
+            if weight == 1 and applied is not None:
+                try:
+                    gate.parse_applied_window(applied, "--applied")
+                except gate.Refused:
+                    auto_r0 = wide_start_val - 3 * HOUR
+                    argv.extend(["--ramp", f"{_ms_to_iso(auto_r0)},{_ms_to_iso(auto_r0 + 30_000)}"])
+                else:
+                    argv.extend(["--ramp", applied])
+            else:
+                ramp_anchor = wide_start_val
+                if handoff is not None and handoff != "AUTO":
+                    try:
+                        _, h0_val, _, _, _ = gate.parse_handoff(handoff)
+                    except gate.Refused:
+                        pass
+                    else:
+                        ramp_anchor = min(ramp_anchor, h0_val)
+                if next_applied is not None:
+                    try:
+                        na0_val, _, _, _ = gate.parse_applied_window(next_applied, "--next-applied")
+                    except gate.Refused:
+                        pass
+                    else:
+                        ramp_anchor = min(ramp_anchor, na0_val)
+                auto_r0 = ramp_anchor - 3 * HOUR
+                argv.extend(["--ramp", f"{_ms_to_iso(auto_r0)},{_ms_to_iso(auto_r0 + 30_000)}"])
+    elif ramp is not None:
+        argv.extend(["--ramp", ramp])
     if restart_journal == "AUTO":
         if scope == "pool" and start_arg is not None and applied is None:
             first_node = nodes.split(",")[0] or NODES[0]
@@ -1189,10 +1221,11 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
 
     # Finding 3 exact attack at weight 100: pass the empty direct file for both backends.
     w100_handoff = "100,2026-12-22T09:30:00Z,2026-12-22T09:35:00Z"
+    w100_ramp = "2026-12-22T09:00:00Z,2026-12-22T09:00:30Z"
     code_dup = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
-        "--handoff", w100_handoff,
+        "--handoff", w100_handoff, "--ramp", w100_ramp,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_direct}",
         "--other-lb", f"{START_ISO}={empty_direct}",
@@ -1206,7 +1239,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     code_swap = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
-        "--handoff", w100_handoff,
+        "--handoff", w100_handoff, "--ramp", w100_ramp,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_edge}",
@@ -1220,7 +1253,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     code_ok = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
-        "--handoff", w100_handoff,
+        "--handoff", w100_handoff, "--ramp", w100_ramp,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_direct}",
@@ -3822,6 +3855,8 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
             end_2h,
             "--handoff",
             "50,2026-12-22T09:30:00Z,2026-12-22T09:35:00Z",
+            "--ramp",
+            "2026-12-22T09:00:00Z,2026-12-22T09:00:30Z",
             "--scope",
             "pool",
             "--nodes",
@@ -7767,6 +7802,8 @@ def test_handoff_flag_and_runbook_commands(
     assert "HANDOFF_OUT:-handoff.txt" in closing_block and "HANDOFF_OUT:-handoff.txt" in pool_block
     assert "LAST_POOL_END_OUT:-last_pool_end.txt" in closing_block
     assert "LAST_POOL_END_OUT:-last_pool_end.txt" in pool_block
+    assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in closing_block
+    assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in pool_block
 
     closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
     pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
@@ -7785,6 +7822,7 @@ def test_handoff_flag_and_runbook_commands(
             json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
         )
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
     (work / "journal_w5.json").write_text(json.dumps(w5_close_j), encoding="utf-8")
     (work / "journal_w5_1000.json").write_text(json.dumps(w5_1000_j), encoding="utf-8")
     (work / "journal_w50_rev.json").write_text(json.dumps(w50_rev_j), encoding="utf-8")
@@ -7973,6 +8011,184 @@ def test_handoff_flag_and_runbook_commands(
     )
     assert res_c_pool.returncode == 0, res_c_pool.stdout + res_c_pool.stderr
 
+    # Missing ramp.txt fails closed on both closing and pool blocks without
+    # modifying last_pool_end.txt or handoff.txt.
+    ramp_block = next(b for b in blocks if "RAMP_OUT:-ramp.txt" in b and "--scope pool" not in b)
+    step6 = doc[doc.index("### 6. The way back") : doc.index("## Turning the edge policy")]
+    step6_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step6, flags=re.S)]
+    cleanup_block = next(b for b in step6_blocks if "RAMP_OUT:-ramp.txt" in b and "HANDOFF_OUT:-handoff.txt" in b)
+    assert "rm -f" in cleanup_block
+
+    (work / "ramp.txt").unlink()
+    (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
+    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+        res_no_ramp = subprocess.run(  # noqa: S603
+            [bash, "-c", block_cmd],
+            cwd=work,
+            env={**base_env, "JOURNAL_OUT": j_name},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_no_ramp.returncode != 0 and res_no_ramp.stdout == "", j_name
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff_w5
+
+    # Step 5's ramp-record block writes ramp.txt atomically and feeds closing
+    # and pool blocks (including custom RAMP_OUT); an unset, malformed or empty
+    # RAMP exits nonzero without writing, so no example value is ever recorded.
+    unset_env = {k: v for k, v in base_env.items() if k != "RAMP"}
+    res_unset_ramp = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=work,
+        env=unset_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_unset_ramp.returncode != 0 and not (work / "ramp.txt").exists()
+    for bad_ramp_val in ("", "2026-12-22T09:20:30Z,2026-12-22T09:20:00Z"):
+        res_bad_ramp = subprocess.run(  # noqa: S603
+            [bash, "-c", ramp_block],
+            cwd=work,
+            env={**base_env, "RAMP": bad_ramp_val},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_ramp.returncode != 0 and not (work / "ramp.txt").exists(), bad_ramp_val
+
+    # A ramp.txt from a later ramp refuses both closing and pool blocks with
+    # exit 2 without touching last_pool_end.txt or handoff.txt.
+    res_later_ramp = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=work,
+        env={**base_env, "RAMP": "2026-12-22T12:00:00Z,2026-12-22T12:00:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_later_ramp.returncode == 0, res_later_ramp.stdout + res_later_ramp.stderr
+    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+        res_predate = subprocess.run(  # noqa: S603
+            [bash, "-c", block_cmd],
+            cwd=work,
+            env={**base_env, "JOURNAL_OUT": j_name},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_predate.returncode == 2 and res_predate.stdout == "", (j_name, res_predate.stderr)
+        assert "--ramp" in res_predate.stderr, (j_name, res_predate.stderr)
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff_w5
+
+    res_write_ramp = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=work,
+        env={**base_env, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_write_ramp.returncode == 0, res_write_ramp.stdout + res_write_ramp.stderr
+    assert (work / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
+
+    res_ramp_close = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_close.returncode == 0, res_ramp_close.stdout + res_ramp_close.stderr
+    assert json.loads(res_ramp_close.stdout)["ramp"] == ["2026-12-22T09:20:00Z", "2026-12-22T09:20:30Z"]
+
+    res_ramp_pool = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_pool.returncode == 0, res_ramp_pool.stdout + res_ramp_pool.stderr
+    assert json.loads(res_ramp_pool.stdout)["ramp"] == ["2026-12-22T09:20:00Z", "2026-12-22T09:20:30Z"]
+
+    # Step 6's cleanup removes ramp.txt and handoff.txt (and supports custom
+    # RAMP_OUT and HANDOFF_OUT), after which pool and closing blocks fail closed.
+    res_clean = subprocess.run(  # noqa: S603
+        [bash, "-c", cleanup_block],
+        cwd=work,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
+    assert not (work / "ramp.txt").exists()
+    assert not (work / "handoff.txt").exists()
+    # Running cleanup again when already absent still exits 0.
+    res_clean_again = subprocess.run(  # noqa: S603
+        [bash, "-c", cleanup_block],
+        cwd=work,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_clean_again.returncode == 0
+
+    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+        res_after_way_back = subprocess.run(  # noqa: S603
+            [bash, "-c", block_cmd],
+            cwd=work,
+            env={**base_env, "JOURNAL_OUT": j_name},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_after_way_back.returncode != 0 and res_after_way_back.stdout == "", j_name
+
+    # Custom RAMP_OUT override works across ramp write, pool read, and step 6 cleanup.
+    res_custom_ramp = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=work,
+        env={
+            **base_env,
+            "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
+            "RAMP_OUT": "custom_ramp.txt",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_custom_ramp.returncode == 0, res_custom_ramp.stdout + res_custom_ramp.stderr
+    assert (work / "custom_ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
+    assert not (work / "ramp.txt").exists()
+    res_custom_pool = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**custom_env, "RAMP_OUT": "custom_ramp.txt", "JOURNAL_OUT": "journal_w50_clean.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_custom_pool.returncode == 0, res_custom_pool.stdout + res_custom_pool.stderr
+    res_custom_clean = subprocess.run(  # noqa: S603
+        [bash, "-c", cleanup_block],
+        cwd=work,
+        env={**base_env, "RAMP_OUT": "custom_ramp.txt", "HANDOFF_OUT": "custom_handoff.txt"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_custom_clean.returncode == 0
+    assert not (work / "custom_ramp.txt").exists()
+    assert not (work / "custom_handoff.txt").exists()
+
 
 def test_step_5_uses_one_lb_file_name_and_never_names_overrides(tmp_path: Path) -> None:
     """Every command in step 5 writes and reads edge_lb_${tag}.json and
@@ -8067,6 +8283,7 @@ def test_step_5_uses_one_lb_file_name_and_never_names_overrides(tmp_path: Path) 
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (work / "handoff.txt").write_text(f"50,{a_spec}\n", encoding="utf-8")
+    (work / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
     (work / "journal.json").write_text(
         json.dumps(
             _steady_journal(
@@ -8147,6 +8364,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--weight", "5", "--configured-weight", "50",
             "--applied", a_spec, "--closing", "--next-applied", b_spec,
             "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--ramp", "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
             "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
@@ -8216,6 +8434,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--weight", "5", "--configured-weight", "50",
             "--applied", a_spec, "--closing", "--next-applied", b_spec,
             "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--ramp", "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
             "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
@@ -8271,6 +8490,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--weight", "5", "--configured-weight", "5",
             "--applied", a_spec, "--end", end_iso,
             "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--ramp", "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
             "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
@@ -8328,6 +8548,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
     (work_close / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (work_close / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (work_close / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+    (work_close / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
     (work_close / "journal.json").write_text(json.dumps(close_j), encoding="utf-8")
     (work_close / "edge_lb_2026-12-22T100000Z.json").write_text(
         json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
@@ -8486,10 +8707,12 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
         ),
         encoding="utf-8",
     )
+    canon_ramp = "2026-12-22T09:20:00.000Z,2026-12-22T09:20:30+00:00"
     rc_pool_ok = gate.main([
         "--weight", "5", "--configured-weight", "5",
         "--applied", a_spec, "--end", END_ISO,
         "--previous-end", a1_p_iso, "--handoff", f"5,{a_spec}",
+        "--ramp", canon_ramp,
         "--scope", "pool", "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={edge_file}",
         "--other-lb", f"{START_ISO}={other_file}",
@@ -8503,6 +8726,7 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
             "--weight", "5", "--configured-weight", "5",
             "--applied", a_spec, "--end", END_ISO,
             "--previous-end", a1_p_iso, "--handoff", f"5,{a_spec}",
+            "--ramp", canon_ramp,
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{bad_hour}={edge_file}",
             "--other-lb", f"{START_ISO}={other_file}",
@@ -8974,6 +9198,7 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
             "--weight", "5", "--configured-weight", "50",
             "--applied", a_spec, "--closing", "--next-applied", b_spec,
             "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--ramp", "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
             "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
@@ -9070,6 +9295,7 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
             "--weight", "5", "--configured-weight", "5",
             "--applied", a_spec, "--end", END_ISO,
             "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--ramp", "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z",
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}",
             "--other-lb", f"{START_ISO}={o10}",
@@ -9224,6 +9450,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (work / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+    (work / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
 
     all_with_diff = work / "all_with_diff.json"
     all_with_diff.write_text(json.dumps([*clean_j, diff_line]), encoding="utf-8")
@@ -10113,6 +10340,7 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (work / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+    (work / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
 
     all_delayed = work / "all_delayed.json"
     all_delayed.write_text(json.dumps(j_diff_after_e), encoding="utf-8")
@@ -10190,3 +10418,790 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     assert res_ok_cl.returncode == 0, res_ok_cl.stdout + res_ok_cl.stderr
     assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
     assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == f"50,{b_spec}"
+
+
+def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every positive-weight pool read (closing included) requires --ramp R0,R1
+    from weight 1's apply after weight 0, refuses evidence predating the ramp
+    with exact 1 ms boundaries, refuses missing or malformed --ramp and --ramp
+    on hour scope or weight 0, and matches step 5 and step 6 of the runbook."""
+    # Case 1: weight 1 had a real restart at 09:50 and 100 clean passes before
+    # a way back to 0; after weight 1 applies again at 12:20, 100 new passes
+    # include two at 150 ms. Both --start 10:00 pool and its closing read must
+    # be refused instead of counting the 100 old passes to double the allowance.
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    r_c1_0 = "2026-12-22T12:20:00Z"
+    r_c1_1 = "2026-12-22T12:20:30Z"
+    r_c1_spec = f"{r_c1_0},{r_c1_1}"
+    r_c1_0_ms = gate.parse_utc_ms(r_c1_0)
+    r_c1_1_p_ms = gate.parse_utc_ms(r_c1_1) + 5 * MINUTE
+    c1_next_spec = "2026-12-22T13:20:00Z,2026-12-22T13:20:30Z"
+    c1_next_b0 = gate.parse_utc_ms("2026-12-22T13:20:00Z")
+    c1_next_b1_p = gate.parse_utc_ms("2026-12-22T13:20:30Z") + 5 * MINUTE
+    c1_started = START_MS - 10 * MINUTE
+
+    c1_timeline = [
+        _pass_entry(NODES[0], "p1", c1_started, START_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "p1", c1_started, START_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "p1", c1_started, END_MS, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p1", c1_started, r_c1_0_ms - 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p1", c1_started, r_c1_1_p_ms + 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p1", c1_started, hour3_ms - 30_000, added={"le_5ms": 98, "le_250ms": 2}),
+        _pass_entry(NODES[0], "p1", c1_started, hour3_ms + 30_000, added={"le_5ms": 98, "le_250ms": 2}),
+        _pass_entry(NODES[0], "p1", c1_started, c1_next_b0 - 30_000, added={"le_5ms": 98, "le_250ms": 2}),
+        _pass_entry(NODES[0], "p1", c1_started, c1_next_b1_p + 30_000, added={"le_5ms": 98, "le_250ms": 2}),
+        _settle_entry(NODES[0], "p1", START_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "p1", r_c1_0_ms - 30_000, totals={"arrived": 50, "same": 50}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", c1_next_b1_p + 5 * MINUTE + 30_000, totals={"arrived": 100, "same": 100}),
+        _pass_entry(NODES[1], "p2", c1_started, START_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[1], "p2", c1_started, START_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[1], "p2", c1_started, END_MS, added={"le_5ms": 50}),
+        _pass_entry(NODES[1], "p2", c1_started, r_c1_0_ms - 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[1], "p2", c1_started, r_c1_1_p_ms + 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[1], "p2", c1_started, hour3_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", c1_started, hour3_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", c1_started, c1_next_b0 - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", c1_started, c1_next_b1_p + 30_000, added={"le_5ms": 100}),
+        _settle_entry(NODES[1], "p2", START_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[1], "p2", r_c1_0_ms - 30_000, totals={"arrived": 50, "same": 50}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", c1_next_b1_p + 5 * MINUTE + 30_000, totals={"arrived": 100, "same": 100}),
+    ]
+
+    def slice_journal(
+        entries: list[dict[str, Any]], w_start: int, w_end: int, *, tail_min: int = 3
+    ) -> list[dict[str, Any]]:
+        lo_ns = (w_start - 5 * MINUTE) * 1_000_000
+        hi_ns = (w_end + tail_min * MINUTE) * 1_000_000
+        return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
+
+    c1_old_restart = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
+    rc_c1_pool, out_c1_pool, err_c1_pool = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=hour3_iso,
+        ramp=r_c1_spec,
+        handoff=None,
+        restart_journal=c1_old_restart,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c1_timeline, START_MS, hour3_ms),
+    )
+    assert rc_c1_pool == 2 and out_c1_pool is None
+    assert "--ramp" in err_c1_pool and "2026-12-22T12:25:30Z" in err_c1_pool
+
+    rc_c1_close, out_c1_close, err_c1_close = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=c1_next_spec,
+        ramp=r_c1_spec,
+        handoff=None,
+        restart_journal=c1_old_restart,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c1_timeline, START_MS, c1_next_b1_p, tail_min=7),
+    )
+    assert rc_c1_close == 2 and out_c1_close is None
+    assert "--ramp" in err_c1_close and "2026-12-22T12:25:30Z" in err_c1_close
+
+    # Genuine weight-1 pool of the new ramp sees only the 100 new passes and misses.
+    rc_c1_real, out_c1_real, err_c1_real = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        applied=r_c1_spec,
+        end=hour3_iso,
+        ramp=r_c1_spec,
+        handoff=None,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c1_timeline, r_c1_0_ms, hour3_ms),
+    )
+    assert rc_c1_real == 1 and out_c1_real is not None, err_c1_real
+    assert out_c1_real["gates"]["added"]["state"] == "missed"
+    assert out_c1_real["totals"]["narrow_passes"] == 100
+    assert out_c1_real["totals"]["over_100ms"] == 2
+
+    # Case 2: previous ramp's weight-5 handoff (09:00..09:00:30) survives a way
+    # back; the new ramp applies weight 1 at 10:20..10:20:30, restarts under
+    # weight 1 at 10:50 (meeting both 09:05:30 and 10:25:30), records 200 clean
+    # weight-1 passes in [11:00, 11:20), then applies weight 5 at 11:20..11:20:30
+    # with 500 passes including six at 150 ms. Reusing the old handoff must be
+    # refused instead of inflating the >100 ms allowance from 5 to 7.
+    c2_old_handoff = "5,2026-12-22T09:00:00Z,2026-12-22T09:00:30Z"
+    c2_ramp = "2026-12-22T10:20:00Z,2026-12-22T10:20:30Z"
+    c2_w5_0 = "2026-12-22T11:20:00Z"
+    c2_w5_1 = "2026-12-22T11:20:30Z"
+    c2_w5_spec = f"{c2_w5_0},{c2_w5_1}"
+    c2_w5_0_ms = gate.parse_utc_ms(c2_w5_0)
+    c2_w5_1_p_ms = gate.parse_utc_ms(c2_w5_1) + 5 * MINUTE
+    c2_w5_1_p_iso = gate.format_utc_ms(c2_w5_1_p_ms)
+    c2_restart_ms = gate.parse_utc_ms("2026-12-22T10:50:00Z")
+
+    c2_timeline = [
+        _pass_entry(NODES[0], "p1", c2_restart_ms, END_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, END_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, c2_w5_0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, c2_w5_1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, hour3_ms - 30_000, added={"le_5ms": 344, "le_250ms": 6}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, hour3_ms + 30_000, added={"le_5ms": 344, "le_250ms": 6}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, c1_next_b0 - 30_000, added={"le_5ms": 344, "le_250ms": 6}),
+        _pass_entry(NODES[0], "p1", c2_restart_ms, c1_next_b1_p + 30_000, added={"le_5ms": 344, "le_250ms": 6}),
+        _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "p1", c2_w5_0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", c1_next_b1_p + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, END_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, END_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, c2_w5_0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, c2_w5_1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, hour3_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, hour3_ms + 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, c1_next_b0 - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", c2_restart_ms, c1_next_b1_p + 30_000, added={"le_5ms": 350}),
+        _settle_entry(NODES[1], "p2", END_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[1], "p2", c2_w5_0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", c1_next_b1_p + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
+    ]
+    c2_rj = [_systemd_start_entry(NODES[0], c2_restart_ms)]
+
+    rc_c2_pool, out_c2_pool, err_c2_pool = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=hour3_iso,
+        handoff=c2_old_handoff,
+        ramp=c2_ramp,
+        restart_journal=c2_rj,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c2_timeline, END_MS, hour3_ms),
+    )
+    assert rc_c2_pool == 2 and out_c2_pool is None
+    assert "--handoff" in err_c2_pool and "--ramp" in err_c2_pool
+
+    rc_c2_close, out_c2_close, err_c2_close = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=HOUR2_ISO,
+        next_applied=c1_next_spec,
+        handoff=c2_old_handoff,
+        ramp=c2_ramp,
+        restart_journal=c2_rj,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c2_timeline, END_MS, c1_next_b1_p, tail_min=7),
+    )
+    assert rc_c2_close == 2 and out_c2_close is None
+    assert "--handoff" in err_c2_close and "--ramp" in err_c2_close
+
+    # Genuine weight-5 pool of the new ramp sees only the 500 weight-5 passes and misses.
+    rc_c2_real, out_c2_real, err_c2_real = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=c2_w5_spec,
+        end=hour3_iso,
+        previous_end=c2_w5_1_p_iso,
+        handoff=f"5,{c2_w5_spec}",
+        ramp=c2_ramp,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(c2_timeline, c2_w5_0_ms, hour3_ms),
+    )
+    assert rc_c2_real == 1 and out_c2_real is not None, err_c2_real
+    assert out_c2_real["gates"]["added"]["state"] == "missed"
+    assert out_c2_real["totals"]["narrow_passes"] == 500
+    assert out_c2_real["totals"]["over_100ms"] == 6
+
+    # Rule 1: weight 1 --applied must equal --ramp exactly (accepted on match
+    # including equivalent UTC forms, refused when off by 1 ms in either bound).
+    r0_iso = "2026-12-22T10:20:00Z"
+    r1_iso = "2026-12-22T10:20:30Z"
+    r_spec = f"{r0_iso},{r1_iso}"
+    r0_ms = gate.parse_utc_ms(r0_iso)
+    r1_ms = gate.parse_utc_ms(r1_iso)
+    r1_p_ms = r1_ms + 5 * MINUTE
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    w1_j = _steady_journal(50, 50, start_ms=r0_ms, end_ms=HOUR2_END_MS, narrow_start_ms=r1_p_ms, narrow_end_ms=HOUR2_END_MS)
+    w1_close_j = _steady_journal(
+        50, 50, start_ms=r0_ms, end_ms=b1_p_ms, narrow_start_ms=r1_p_ms, narrow_end_ms=b0_ms, compare_close=True
+    )
+
+    for eq_ramp in (r_spec, "2026-12-22T10:20:00+00:00,2026-12-22T10:20:30.000Z"):
+        rc_w1_eq, out_w1_eq, err_w1_eq = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            applied=r_spec,
+            end=HOUR2_END_ISO,
+            ramp=eq_ramp,
+            handoff=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_j,
+        )
+        assert rc_w1_eq == 0 and out_w1_eq is not None, (eq_ramp, err_w1_eq)
+        assert out_w1_eq["ramp"] == eq_ramp.split(",")
+
+        rc_w1c_eq, out_w1c_eq, err_w1c_eq = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            configured_weight=5,
+            closing=True,
+            scope="pool",
+            applied=r_spec,
+            next_applied=b_spec,
+            ramp=eq_ramp,
+            handoff=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_close_j,
+        )
+        assert rc_w1c_eq == 0 and out_w1c_eq is not None, (eq_ramp, err_w1c_eq)
+
+    for off_applied in (
+        "2026-12-22T10:19:59.999Z,2026-12-22T10:20:30Z",
+        "2026-12-22T10:20:00.001Z,2026-12-22T10:20:30Z",
+        "2026-12-22T10:20:00Z,2026-12-22T10:20:29.999Z",
+        "2026-12-22T10:20:00Z,2026-12-22T10:20:30.001Z",
+    ):
+        rc_off, out_off, err_off = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            applied=off_applied,
+            end=HOUR2_END_ISO,
+            ramp=r_spec,
+            handoff=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_j,
+        )
+        assert rc_off == 2 and out_off is None, off_applied
+        assert "--applied" in err_off and "--ramp" in err_off, (off_applied, err_off)
+
+        rc_off_c, out_off_c, err_off_c = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            configured_weight=5,
+            closing=True,
+            scope="pool",
+            applied=off_applied,
+            next_applied=b_spec,
+            ramp=r_spec,
+            handoff=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_close_j,
+        )
+        assert rc_off_c == 2 and out_off_c is None, off_applied
+        assert "--applied" in err_off_c and "--ramp" in err_off_c, (off_applied, err_off_c)
+
+    # Rule 2: weights 5, 50, and 100 --applied A0 accepted at R1 and refused at R1 - 1 ms.
+    a_at_r1 = f"{r1_iso},2026-12-22T10:21:00Z"
+    a_before_r1 = "2026-12-22T10:20:29.999Z,2026-12-22T10:21:00Z"
+    a_at_r1_end_p_ms = gate.parse_utc_ms("2026-12-22T10:21:00Z") + 5 * MINUTE
+    a_at_r1_end_p_iso = gate.format_utc_ms(a_at_r1_end_p_ms)
+    edge_j = _steady_journal(
+        500, 500, start_ms=r1_ms, end_ms=HOUR2_END_MS, narrow_start_ms=a_at_r1_end_p_ms, narrow_end_ms=HOUR2_END_MS
+    )
+    for w in (5, 50, 100):
+        rc_ok, out_ok, err_ok = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            applied=a_at_r1,
+            end=HOUR2_END_ISO,
+            previous_end=a_at_r1_end_p_iso,
+            handoff=f"{w},{a_at_r1}",
+            ramp=r_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=edge_j,
+        )
+        assert rc_ok == 0 and out_ok is not None, (w, err_ok)
+
+        rc_early, out_early, err_early = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            applied=a_before_r1,
+            end=HOUR2_END_ISO,
+            previous_end=a_at_r1_end_p_iso,
+            handoff=f"{w},{a_before_r1}",
+            ramp=r_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=edge_j,
+        )
+        assert rc_early == 2 and out_early is None, w
+        assert "--applied" in err_early and "--ramp" in err_early, (w, err_early)
+
+    # Rule 3: --handoff B0 accepted at R1 and refused at R1 - 1 ms (tested on
+    # --start pools without --applied, and on --applied pool with A0 == R1).
+    ho_ramp = "2026-12-22T09:44:00Z,2026-12-22T09:44:30Z"
+    ho_at_r1_tail = "2026-12-22T09:44:30Z,2026-12-22T09:45:00Z"
+    ho_before_r1_tail = "2026-12-22T09:44:29.999Z,2026-12-22T09:45:00Z"
+    ho_rj = [_systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:50:00Z"))]
+    clean_start_j = _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)
+
+    for w in (5, 50, 100):
+        rc_ho_ok, out_ho_ok, err_ho_ok = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            handoff=f"{w},{ho_at_r1_tail}",
+            ramp=ho_ramp,
+            restart_journal=ho_rj,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_start_j,
+        )
+        assert rc_ho_ok == 0 and out_ho_ok is not None, (w, err_ho_ok)
+
+        rc_ho_early, out_ho_early, err_ho_early = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            handoff=f"{w},{ho_before_r1_tail}",
+            ramp=ho_ramp,
+            restart_journal=ho_rj,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_start_j,
+        )
+        assert rc_ho_early == 2 and out_ho_early is None, w
+        assert "--handoff" in err_ho_early and "--ramp" in err_ho_early, (w, err_ho_early)
+
+    rc_ap_ho_early, out_ap_ho_early, err_ap_ho_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_at_r1,
+        end=HOUR2_END_ISO,
+        previous_end=a_at_r1_end_p_iso,
+        handoff=f"5,{a_before_r1}",
+        ramp=r_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=edge_j,
+    )
+    assert rc_ap_ho_early == 2 and out_ap_ho_early is None
+    assert "--handoff" in err_ap_ho_early and "--ramp" in err_ap_ho_early
+
+    # Rule 4: --next-applied B0 refused at R1 - 1 ms naming --next-applied and
+    # --ramp, and accepted by the ramp check at R1 (proceeding to later window
+    # or restart checks, since closing rules also require B0 > A1 + 5m or B0 > S).
+    na_ramp = "2026-12-22T11:00:00Z,2026-12-22T11:00:30Z"
+    rc_na_early, out_na_early, err_na_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied="2026-12-22T11:00:29.999Z,2026-12-22T11:01:00Z",
+        ramp=na_ramp,
+        handoff=None,
+        restart_journal=c1_old_restart,
+        edge_lb=[],
+        other_lb=[],
+    )
+    assert rc_na_early == 2 and out_na_early is None
+    assert "--next-applied" in err_na_early and "--ramp" in err_na_early
+
+    rc_na_eq, out_na_eq, err_na_eq = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied="2026-12-22T11:00:30Z,2026-12-22T11:01:00Z",
+        ramp=na_ramp,
+        handoff=None,
+        restart_journal=c1_old_restart,
+        edge_lb=[],
+        other_lb=[],
+    )
+    assert rc_na_eq == 2 and out_na_eq is None
+    assert "--next-applied" not in err_na_eq and "restart journal" in err_na_eq
+
+    rc_na_ap_early, out_na_ap_early, err_na_ap_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        applied=r_spec,
+        next_applied="2026-12-22T10:20:29.999Z,2026-12-22T10:21:00Z",
+        ramp=r_spec,
+        handoff=None,
+        edge_lb=[],
+        other_lb=[],
+    )
+    assert rc_na_ap_early == 2 and out_na_ap_early is None
+    assert "--next-applied" in err_na_ap_early and "--ramp" in err_na_ap_early
+
+    rc_na_ap_eq, out_na_ap_eq, err_na_ap_eq = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        applied=r_spec,
+        next_applied="2026-12-22T10:20:30Z,2026-12-22T10:21:00Z",
+        ramp=r_spec,
+        handoff=None,
+        edge_lb=[],
+        other_lb=[],
+    )
+    assert rc_na_ap_eq == 2 and out_na_ap_eq is None
+    assert "--ramp" not in err_na_ap_eq and "after --applied end plus 5 minutes" in err_na_ap_eq
+
+    # Rule 5: restart line at R1 + 5 minutes accepted and 1 ms earlier refused,
+    # naming the ramp (ordinary and closing reads, weight 1 and weight 5).
+    rj_ramp = "2026-12-22T09:44:30Z,2026-12-22T09:45:00Z"
+    r1_plus_5m = gate.parse_utc_ms("2026-12-22T09:50:00Z")
+    w1_start_j = _steady_journal(50, 50, start_ms=START_MS, end_ms=END_MS)
+    w1_start_close_j = _steady_journal(
+        50, 50, start_ms=START_MS, end_ms=b1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=b0_ms, compare_close=True
+    )
+
+    rc_rj_ok, out_rj_ok, err_rj_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_j,
+    )
+    assert rc_rj_ok == 0 and out_rj_ok is not None, err_rj_ok
+
+    rc_rj_early, out_rj_early, err_rj_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_j,
+    )
+    assert rc_rj_early == 2 and out_rj_early is None
+    assert "--ramp" in err_rj_early and "2026-12-22T09:50:00Z" in err_rj_early
+
+    # Mixed restart journal with an earlier line and a qualifying line at R1 + 5m passes.
+    rc_rj_mix, out_rj_mix, err_rj_mix = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[
+            _systemd_start_entry(NODES[0], r1_plus_5m - 1),
+            _systemd_start_entry(NODES[1], r1_plus_5m),
+        ],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_j,
+    )
+    assert rc_rj_mix == 0 and out_rj_mix is not None, err_rj_mix
+
+    # Empty restart journal at weight 1 names the ramp cutoff.
+    rc_rj_empty, out_rj_empty, err_rj_empty = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_j,
+    )
+    assert rc_rj_empty == 2 and out_rj_empty is None
+    assert "--ramp" in err_rj_empty and "2026-12-22T09:50:00Z" in err_rj_empty
+
+    # Closing read with --start enforces the same R1 + 5m edge.
+    rc_rjc_ok, out_rjc_ok, err_rjc_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=b_spec,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_close_j,
+    )
+    assert rc_rjc_ok == 0 and out_rjc_ok is not None, err_rjc_ok
+
+    rc_rjc_early, out_rjc_early, err_rjc_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=b_spec,
+        ramp=rj_ramp,
+        handoff=None,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        edge_lb=[],
+        other_lb=[],
+        journal=w1_start_close_j,
+    )
+    assert rc_rjc_early == 2 and out_rjc_early is None
+    assert "--ramp" in err_rjc_early and "2026-12-22T09:50:00Z" in err_rjc_early
+
+    # Weight 5 with --start and H0 == H1 == R1 also enforces R1 + 5m naming --ramp.
+    rc_w5_rj_ok, out_w5_rj_ok, err_w5_rj_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff="5,2026-12-22T09:45:00Z,2026-12-22T09:45:00Z",
+        ramp=rj_ramp,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_start_j,
+    )
+    assert rc_w5_rj_ok == 0 and out_w5_rj_ok is not None, err_w5_rj_ok
+
+    rc_w5_rj_early, out_w5_rj_early, err_w5_rj_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff="5,2026-12-22T09:45:00Z,2026-12-22T09:45:00Z",
+        ramp=rj_ramp,
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_start_j,
+    )
+    assert rc_w5_rj_early == 2 and out_w5_rj_early is None
+    assert "--ramp" in err_w5_rj_early and "2026-12-22T09:50:00Z" in err_w5_rj_early
+
+    # Missing --ramp on --scope pool is refused at every positive weight
+    # (--applied, --start, ordinary, and closing); weight 0 accepts omitting it
+    # and refuses passing it.
+    for w in (1, 5, 50, 100):
+        rc_miss_st, out_miss_st, err_miss_st = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            ramp=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_start_j,
+        )
+        assert rc_miss_st == 2 and out_miss_st is None and "--ramp" in err_miss_st, (w, err_miss_st)
+
+        rc_miss_ap, out_miss_ap, err_miss_ap = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            applied=a_at_r1,
+            end=HOUR2_END_ISO,
+            previous_end=a_at_r1_end_p_iso if w > 1 else None,
+            handoff=f"{w},{a_at_r1}" if w > 1 else None,
+            ramp=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=edge_j,
+        )
+        assert rc_miss_ap == 2 and out_miss_ap is None and "--ramp" in err_miss_ap, (w, err_miss_ap)
+
+    for cw, nw in ((1, 5), (5, 50), (50, 100)):
+        rc_miss_cl, out_miss_cl, err_miss_cl = _run_gate(
+            tmp_path,
+            capsys,
+            weight=cw,
+            configured_weight=nw,
+            closing=True,
+            scope="pool",
+            applied=r_spec,
+            next_applied=b_spec,
+            previous_end=gate.format_utc_ms(r1_p_ms) if cw > 1 else None,
+            handoff=f"{cw},{r_spec}" if cw > 1 else None,
+            ramp=None,
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_close_j,
+        )
+        assert rc_miss_cl == 2 and out_miss_cl is None and "--ramp" in err_miss_cl, (cw, err_miss_cl)
+
+    rc_w0_no_ramp, out_w0_no_ramp, err_w0_no_ramp = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=None,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0),
+    )
+    assert rc_w0_no_ramp == 0 and out_w0_no_ramp is not None, err_w0_no_ramp
+    assert "ramp" not in out_w0_no_ramp
+
+    rc_w0_with_ramp, out_w0_with_ramp, err_w0_with_ramp = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=rj_ramp,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0),
+    )
+    assert rc_w0_with_ramp == 2 and out_w0_with_ramp is None and "--ramp" in err_w0_with_ramp
+
+    # Malformed --ramp values are refused (exit 2).
+    for bad_ramp, expected_err in (
+        ("", "START,END"),
+        (r0_iso, "START,END"),
+        (f"{r0_iso},{r1_iso},{r1_iso}", "START,END"),
+        (f" {r0_iso},{r1_iso}", "UTC ISO time"),
+        (f"{r0_iso}, {r1_iso}", "UTC ISO time"),
+        (f"not-a-time,{r1_iso}", "UTC ISO time"),
+        ("2026-12-22T10:20:00+02:00,2026-12-22T10:20:30+02:00", "UTC ISO time"),
+        ("2026-02-30T10:20:00Z,2026-02-30T10:20:30Z", "valid UTC ISO time"),
+        (f"{r1_iso},{r0_iso}", "before start"),
+        ("2026-12-22T10:20:30Z,2026-12-22T10:20:29.999Z", "before start"),
+    ):
+        rc_br, out_br, err_br = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            applied=r_spec,
+            end=HOUR2_END_ISO,
+            handoff=None,
+            extra_args=[f"--ramp={bad_ramp}"],
+            edge_lb=[],
+            other_lb=[],
+            journal=w1_j,
+        )
+        assert rc_br == 2 and out_br is None and expected_err in err_br, (bad_ramp, err_br)
+
+    # --ramp on --scope hour is refused at weight 0 and at positive weights.
+    for w in (0, 1, 5, 50, 100):
+        rc_hr, out_hr, err_hr = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            ramp=rj_ramp,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(0, 0) if w == 0 else clean_start_j,
+        )
+        assert rc_hr == 2 and out_hr is None and "--ramp" in err_hr, (w, err_hr)
+
+    # Runbook step 5 and step 6 carry --ramp on every pool and closing read,
+    # write ramp.txt at weight 1's apply after weight 0, state why, and remove
+    # ramp.txt and handoff.txt in step 6.
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    step6 = doc[doc.index("### 6. The way back") : doc.index("## Turning the edge policy")]
+    flat5 = " ".join(step5.split())
+    flat6 = " ".join(step6.split())
+    assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in flat5
+    assert "evidence from before a way back must not count toward a later ramp" in flat5
+    assert "so evidence from before a way back cannot count toward a later ramp" in flat5
+    assert "when applying weight `1` after weight `0`" in flat5.lower()
+    assert "${RAMP_OUT:-ramp.txt}" in flat5
+    assert "rm -f" in step6 and "${RAMP_OUT:-ramp.txt}" in flat6 and "${HANDOFF_OUT:-handoff.txt}" in flat6
+
+    step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    pool_and_closing_blocks = [
+        b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b
+    ]
+    hour_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope hour" in b]
+    assert len(pool_and_closing_blocks) == 2
+    assert len(hour_blocks) == 1
+    for blk in pool_and_closing_blocks:
+        assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in blk, blk
+    assert "--ramp" not in hour_blocks[0]

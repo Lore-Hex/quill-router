@@ -5,7 +5,8 @@
     settle_weight_gate.py --weight W --configured-weight N \\
         (--start S [--restart-journal FILE] | --applied A0,A1) \\
         (--end E | --closing --next-applied B0,B1) \\
-        --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] --nodes NODE,NODE \\
+        --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] \\
+        [--ramp R0,R1] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -372,6 +373,20 @@ def parse_applied_window(text: str, flag: str) -> tuple[int, int, str, str]:
     if end_ms < start_ms:
         raise Refused(f"{flag} end {end_raw!r} is before start {start_raw!r}")
     return start_ms, end_ms, start_raw, end_raw
+
+
+def _check_not_before_ramp(
+    start_ms: int,
+    r1_ms: int,
+    *,
+    flag: str,
+    raw: str,
+    ramp_raw: str,
+    r1_raw: str,
+) -> None:
+    """Refuse evidence whose start precedes the ramp's weight-1 apply end."""
+    if start_ms < r1_ms:
+        raise Refused(f"{flag} {raw!r} starts before --ramp {ramp_raw!r} end {r1_raw!r}")
 
 
 def parse_handoff(text: str) -> tuple[int, int, int, str, str]:
@@ -1337,9 +1352,11 @@ def read_restart_journal(
     start_ms: int,
     nodes: Sequence[str],
     min_restart_ms: int | None = None,
+    ramp_min_restart_ms: int | None = None,
 ) -> None:
-    """Require at least one systemd start line for --nodes in (S - 65m, S - 5m]
-    and, when min_restart_ms is given, at or after min_restart_ms.
+    """Require at least one systemd start line for --nodes in (S - 65m, S - 5m],
+    at or after ramp_min_restart_ms when given, and at or after min_restart_ms
+    when given.
 
     Entries outside that interval or on other nodes are ignored; any entry
     that is not systemd's Started fastpath.service line (with UNIT
@@ -1350,8 +1367,10 @@ def read_restart_journal(
     window_start_ns = start_ns - SIXTY_FIVE_MINUTES_NS
     window_end_ns = start_ns - FIVE_MINUTES_NS
     min_restart_ns = min_restart_ms * 1_000_000 if min_restart_ms is not None else None
+    ramp_min_restart_ns = ramp_min_restart_ms * 1_000_000 if ramp_min_restart_ms is not None else None
     seen_ids: set[str] = set()
     in_window = 0
+    in_ramp = 0
     qualifying = 0
 
     for idx, entry in enumerate(entries):
@@ -1389,17 +1408,39 @@ def read_restart_journal(
 
         if node in allowed_nodes and window_start_ns < ts_ns <= window_end_ns:
             in_window += 1
-            if min_restart_ns is None or ts_ns >= min_restart_ns:
-                qualifying += 1
+            if ramp_min_restart_ns is None or ts_ns >= ramp_min_restart_ns:
+                in_ramp += 1
+                if min_restart_ns is None or ts_ns >= min_restart_ns:
+                    qualifying += 1
 
     if qualifying == 0:
         w_lo = format_utc_ms(start_ms - SIXTY_FIVE_MINUTES_MS)
         w_hi = format_utc_ms(start_ms - FIVE_MINUTES_MS)
-        if min_restart_ms is not None and in_window > 0:
+        if in_window > 0:
+            if ramp_min_restart_ms is not None and in_ramp == 0:
+                raise Refused(
+                    "restart journal Started fastpath.service entries for --nodes in "
+                    f"({w_lo}, {w_hi}] are earlier than --ramp apply end plus 5 minutes "
+                    f"({format_utc_ms(ramp_min_restart_ms)})"
+                )
+            if min_restart_ms is not None:
+                raise Refused(
+                    "restart journal Started fastpath.service entries for --nodes in "
+                    f"({w_lo}, {w_hi}] are earlier than handoff apply end plus 5 minutes "
+                    f"({format_utc_ms(min_restart_ms)})"
+                )
+        if min_restart_ms is not None and ramp_min_restart_ms is not None:
             raise Refused(
-                "restart journal Started fastpath.service entries for --nodes in "
-                f"({w_lo}, {w_hi}] are earlier than handoff apply end plus 5 minutes "
+                "restart journal has no Started fastpath.service entry for --nodes in "
+                f"({w_lo}, {w_hi}] at or after --ramp apply end plus 5 minutes "
+                f"({format_utc_ms(ramp_min_restart_ms)}) and handoff apply end plus 5 minutes "
                 f"({format_utc_ms(min_restart_ms)})"
+            )
+        if ramp_min_restart_ms is not None:
+            raise Refused(
+                "restart journal has no Started fastpath.service entry for --nodes in "
+                f"({w_lo}, {w_hi}] at or after --ramp apply end plus 5 minutes "
+                f"({format_utc_ms(ramp_min_restart_ms)})"
             )
         if min_restart_ms is not None:
             raise Refused(
@@ -1939,6 +1980,7 @@ def evaluate(
     applied: tuple[str, str] | None = None,
     next_applied: tuple[str, str] | None = None,
     handoff: tuple[int, str, str] | None = None,
+    ramp: tuple[str, str] | None = None,
     narrow_start: str | None = None,
     narrow_end: str | None = None,
     hold_totals: SpanTotals | None = None,
@@ -2030,6 +2072,8 @@ def evaluate(
         report["next_applied"] = list(next_applied)
     if handoff is not None:
         report["handoff"] = {"weight": handoff[0], "applied": [handoff[1], handoff[2]]}
+    if ramp is not None:
+        report["ramp"] = list(ramp)
     if narrow_start is not None:
         report["narrow_start"] = narrow_start
     if narrow_end is not None:
@@ -2058,6 +2102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--closing", action="store_true")
     parser.add_argument("--previous-end", default=None)
     parser.add_argument("--handoff", default=None, metavar="WEIGHT,START,END")
+    parser.add_argument("--ramp", default=None, metavar="START,END")
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -2086,8 +2131,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         applied_pair: tuple[str, str] | None = None
         next_applied_pair: tuple[str, str] | None = None
         handoff_value: tuple[int, str, str] | None = None
+        ramp_pair: tuple[str, str] | None = None
         a0_ms: int | None = None
         a1_ms: int | None = None
+        r0_ms: int | None = None
+        r1_ms: int | None = None
+        r1_raw: str | None = None
+        ramp_min_restart_ms: int | None = None
         anchor_start_ms: int | None = None
 
         if args.scope == "hour":
@@ -2097,6 +2147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--next-applied is only valid for --closing")
             if args.handoff is not None:
                 raise Refused("--handoff is only valid for --scope pool")
+            if args.ramp is not None:
+                raise Refused("--ramp is only valid for --scope pool")
             if args.restart_journal is not None:
                 raise Refused("--restart-journal is only valid with --start on --scope pool")
             if args.start is None or args.end is None:
@@ -2120,6 +2172,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--scope pool requires --applied or --start")
             if args.applied is not None and args.weight == 0:
                 raise Refused("--applied is only valid at positive weights")
+            if args.weight == 0:
+                if args.ramp is not None:
+                    raise Refused("--ramp is only valid at positive weights")
+            else:
+                if args.ramp is None:
+                    raise Refused(f"--scope pool at --weight {args.weight} requires --ramp")
+                r0_ms, r1_ms, r0_raw, r1_raw = parse_applied_window(args.ramp, "--ramp")
+                ramp_pair = (r0_raw, r1_raw)
 
             if args.closing:
                 if args.next_applied is None:
@@ -2127,6 +2187,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.end is not None:
                     raise Refused("--closing uses --next-applied, not --end")
                 b0_ms, b1_ms, b0_raw, b1_raw = parse_applied_window(args.next_applied, "--next-applied")
+                assert r1_ms is not None and r1_raw is not None and args.ramp is not None
+                _check_not_before_ramp(
+                    b0_ms,
+                    r1_ms,
+                    flag="--next-applied",
+                    raw=args.next_applied,
+                    ramp_raw=args.ramp,
+                    r1_raw=r1_raw,
+                )
                 next_applied_pair = (b0_raw, b1_raw)
                 narrow_end_ms = b0_ms
                 wide_end_ms = b1_ms + WEIGHT_PROPAGATION_MS
@@ -2145,6 +2214,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.restart_journal is not None:
                     raise Refused("--restart-journal is only valid with --start on --scope pool")
                 a0_ms, a1_ms, a0_raw, a1_raw = parse_applied_window(args.applied, "--applied")
+                assert r0_ms is not None and r1_ms is not None and r1_raw is not None and args.ramp is not None
+                if args.weight == 1:
+                    if (a0_ms, a1_ms) != (r0_ms, r1_ms):
+                        raise Refused(
+                            f"--applied {args.applied!r} at --weight 1 does not match --ramp {args.ramp!r}"
+                        )
+                else:
+                    _check_not_before_ramp(
+                        a0_ms,
+                        r1_ms,
+                        flag="--applied",
+                        raw=args.applied,
+                        ramp_raw=args.ramp,
+                        r1_raw=r1_raw,
+                    )
                 applied_pair = (a0_raw, a1_raw)
                 wide_start_ms = a0_ms
                 narrow_start_ms = a1_ms + WEIGHT_PROPAGATION_MS
@@ -2164,6 +2248,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assert args.start is not None
                 if args.restart_journal is None:
                     raise Refused("--start on --scope pool requires --restart-journal")
+                if r1_ms is not None:
+                    ramp_min_restart_ms = r1_ms + WEIGHT_PROPAGATION_MS
                 start_ms = parse_utc_ms(args.start)
                 anchor_start_ms = start_ms
                 wide_start_ms = start_ms
@@ -2215,6 +2301,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"--handoff {args.handoff!r} is for weight {handoff_weight}, "
                     f"not --weight {args.weight}"
                 )
+            assert r1_ms is not None and r1_raw is not None and args.ramp is not None
+            _check_not_before_ramp(
+                h0_ms,
+                r1_ms,
+                flag="--handoff",
+                raw=args.handoff,
+                ramp_raw=args.ramp,
+                r1_raw=r1_raw,
+            )
             if args.applied is not None:
                 assert a0_ms is not None and a1_ms is not None
                 if (a0_ms, a1_ms) != (h0_ms, h1_ms):
@@ -2265,6 +2360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 start_ms=wide_start_ms,
                 nodes=nodes,
                 min_restart_ms=min_restart_ms,
+                ramp_min_restart_ms=ramp_min_restart_ms,
             )
 
         now_ns = utc_now_ns()
@@ -2357,6 +2453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         applied=applied_pair,
         next_applied=next_applied_pair,
         handoff=handoff_value,
+        ramp=ramp_pair,
         narrow_start=format_utc_ms(narrow_start_ms) if has_apply_bounds else None,
         narrow_end=format_utc_ms(narrow_end_ms) if has_apply_bounds else None,
         hold_totals=hold_totals,

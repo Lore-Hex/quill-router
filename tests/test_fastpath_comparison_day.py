@@ -2383,7 +2383,41 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
 
     # R6 / Finding 16: rollback references only existing sections, documents
-    # revision instance counting, and names existing route tests.
+    # revision instance counting, names existing route tests, and removes
+    # ramp.txt and handoff.txt once weight 0 is confirmed.
+    assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in flat_step5
+    assert "evidence from before a way back must not count toward a later ramp" in flat_step5
+    ramp_block = next(b for b in step5_blocks if "RAMP_OUT:-ramp.txt" in b and "--scope pool" not in b)
+    pool_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b]
+    assert len(pool_blocks) == 2
+    for blk in pool_blocks:
+        assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in blk, blk
+    cleanup_block = next(b for b in step6_blocks if "RAMP_OUT:-ramp.txt" in b and "HANDOFF_OUT:-handoff.txt" in b)
+    ramp_dir = tmp_path / "ramp_lifecycle"
+    ramp_dir.mkdir()
+    res_ramp_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**os.environ, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_write.returncode == 0, res_ramp_write.stdout + res_ramp_write.stderr
+    assert (ramp_dir / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
+    (ramp_dir / "handoff.txt").write_text("5,2026-12-22T10:20:00Z,2026-12-22T10:20:30Z\n", encoding="utf-8")
+    res_ramp_cleanup = subprocess.run(  # noqa: S603
+        [bash, "-c", cleanup_block],
+        cwd=ramp_dir,
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_cleanup.returncode == 0, res_ramp_cleanup.stdout + res_ramp_cleanup.stderr
+    assert not (ramp_dir / "ramp.txt").exists()
+    assert not (ramp_dir / "handoff.txt").exists()
+
     assert "Marking settles" not in step6
     assert "Stopping, and going back" not in step6
     headings = {m.group(1).strip() for m in re.finditer(r"^#{2,4}\s+(.+)$", full_doc, flags=re.M)}
