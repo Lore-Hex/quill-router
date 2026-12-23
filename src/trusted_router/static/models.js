@@ -702,12 +702,24 @@
     help.querySelector(".models-help-link").addEventListener("click", () => closeHelp(false));
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && helpOwner) closeHelp(true);
+      // Keep tab order anchored to the control that opened the popover:
+      // Shift+Tab goes back to it, and Tab past the last item continues from it.
+      if (event.key === "Tab" && helpOwner && help.contains(document.activeElement)) {
+        const link = help.querySelector(".models-help-link");
+        const last = link.hidden ? help : link;
+        if (event.shiftKey) {
+          event.preventDefault();
+          closeHelp(true);
+        } else if (document.activeElement === last) {
+          closeHelp(true);
+        }
+      }
     });
     window.addEventListener("resize", () => closeHelp(false));
     // Typing in search or changing a filter re-renders the rows, which would
     // leave the popover pointing at a row that moved or disappeared.
-    explorer.addEventListener("input", () => closeHelp(false));
-    explorer.addEventListener("change", () => closeHelp(false));
+    document.addEventListener("input", () => closeHelp(false));
+    document.addEventListener("change", () => closeHelp(false));
     // Tabbing out of the dialog closes it.
     help.addEventListener("focusout", (event) => {
       if (helpOwner && event.relatedTarget && !help.contains(event.relatedTarget) && event.relatedTarget !== helpOwner) closeHelp(false);

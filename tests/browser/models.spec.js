@@ -207,8 +207,33 @@ test("filtering the catalog closes an open definition popover", async ({ page })
   const help = page.locator("#models-help");
   await page.locator("[data-model-card] button.models-badge:visible").first().click();
   await expect(help).toBeVisible();
-  await page.locator("[data-model-search]").first().fill("glm");
+  // Dispatch the input event directly, so the popover closes because the rows
+  // changed rather than because focus left it.
+  await page.locator("[data-model-search]").first().evaluate((el) => {
+    el.value = "glm";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   await expect(help).toBeHidden();
+});
+
+test("tabbing out of a definition popover continues from the control that opened it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  const info = page.locator('button.models-info[data-models-help="privacy"]').first();
+  await info.focus();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(help).toBeHidden();
+  await expect(info).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(help.locator(".models-help-link")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(help).toBeHidden();
+  const nextInTable = await page.evaluate(() => Boolean(document.activeElement.closest(".models-table")));
+  expect(nextInTable).toBe(true);
 });
 
 for (const width of [1440, 390, 320]) {

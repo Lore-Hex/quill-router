@@ -17,7 +17,6 @@
 {{ low }}
 {%- endif -%}
 {%- endmacro %}
-{% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
 {#- One definition per label. The privacy legend under the table renders
     from this same dict, and the shared popover in models.js shows it when a
     badge or (i) marker is opened, so the two never drift. Without JavaScript
@@ -27,9 +26,10 @@
   'confidential': {'label': 'Verified', 'title': 'Verified', 'text': 'Attested provider compute, end-to-end encryption and explicit zero retention. Model identity and quantization are verified only when the route evidence identifies them.'},
   'zdr': {'label': 'ZDR', 'title': 'ZDR: zero data retention', 'text': 'Zero data retention: a provider retention commitment, separate from confidential compute.'},
   'open': {'label': 'Open', 'title': 'Open', 'text': "The provider's data policy applies. No zero-retention or verified-compute guarantee."},
-  'origin': {'title': 'Origin', 'text': 'Where the model maker is based. Not where your requests run.'},
-  'privacy': {'title': 'Privacy', 'text': 'The strongest privacy level available on at least one provider route.'},
+  'origin': {'title': 'Origin', 'text': 'Origin is where the model maker is based, which can differ from where your requests are served.'},
+  'privacy': {'title': 'Privacy', 'text': 'The Privacy column shows the strongest level available on at least one provider route.'},
 } %}
+{% set privacy_badge_label = {'trusted': models_help.trusted.label, 'confidential': models_help.confidential.label, 'zdr': models_help.zdr.label} %}
 {% macro privacy_badge(level, extra_class='') -%}
 <button type="button" class="models-badge models-badge-{{ level }}{% if extra_class %} {{ extra_class }}{% endif %}" data-privacy="{{ level }}" data-models-help="{{ level }}" aria-haspopup="dialog" aria-controls="models-help" aria-expanded="false">{{ privacy_badge_label[level] }}</button>
 {%- endmacro %}
@@ -329,7 +329,7 @@
       <div><dt>{{ models_help[level].label }}</dt><dd>{{ models_help[level].text }}</dd></div>
       {%- endfor %}
     </dl>
-    <p>The Privacy column shows the strongest level available on at least one provider route. Origin is where the model maker is based, which can differ from where your requests are served.</p>
+    <p>{{ models_help.privacy.text }} {{ models_help.origin.text }}</p>
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>
   </section>
