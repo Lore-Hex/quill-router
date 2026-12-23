@@ -447,7 +447,9 @@ class StoreAuctionLedger:
         if result in ("accepted", "duplicate"):
             # A duplicate too: its first attempt may have committed and lost
             # its answer before the hook ran. The alerts mark each window they
-            # have told of, so a second check sends nothing twice.
+            # have told of, so a retry after the first check sends nothing
+            # more; two checks at the same moment may both send, as for
+            # ordinary settles.
             if pool_key_hash is not None and self._on_key_booked:
                 try:
                     self._on_key_booked(workspace_id, pool_key_hash)

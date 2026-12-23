@@ -1,11 +1,10 @@
 """Pool key holds and counter shards.
 
-A key whose lifetime limit is split over several shards is not held. The
-refund at an order's end comes back off the shards the order was booked to,
-as an ordinary request's unused hold does, whatever happened to the shards
-while the order was open: a limit cut, a reshard that added shards, or the
-key's deletion. A reshard that would spread the order's usage over the
-shards anew waits until the order has ended.
+A key with limits on several counter shards is not held, and no reshard
+runs while a key's Pool orders are open, so an order's key keeps its one
+shard until the order ends. The refund comes back off that shard, as an
+ordinary request's unused hold does, through a limit cut or the key's
+deletion.
 """
 
 from __future__ import annotations
@@ -69,25 +68,20 @@ def test_a_lifetime_limit_split_over_shards_is_not_held() -> None:
     assert _open_orders(store, key) is None
 
 
-def test_window_limits_alone_are_held_on_a_key_with_several_shards() -> None:
-    """Window limits are checked over every shard, so a key with only those
-    is held whatever its shard count: on its first shard, refunded there."""
+def test_window_limits_on_a_key_with_several_shards_are_not_held() -> None:
+    """Round 10: a key with window limits only on two shards could get a
+    lifetime limit while its order is open, and the shares that limit gets
+    can leave one shard more room than the key has. So no key with limits on
+    several shards is held."""
     store, database, key = _ready(2)
     store.api_keys.update(key.hash, {"limit_daily_microdollars": 5_000})
     before = _usage(database, key, 2)
-    ledger = StoreAuctionLedger(store)
-    event = hold_event_id(BOOK, "ord-windows")
-    assert ledger.hold(
-        workspace_id=key.workspace_id, amount_microdollars=1_000, event_id=event,
-        pool_key_hash=key.hash,
-    ) is HoldOutcome.ACCEPTED
-    assert _usage(database, key, 2) == [before[0] + 1_000, before[1]]
-    ledger.settle_key(
-        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
-        hold_microdollars=1_000, actual_microdollars=200,
-    )
-    assert _usage(database, key, 2) == [before[0] + 200, before[1]]
-    assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["day_usage"] == 200
+    assert StoreAuctionLedger(store).hold(
+        workspace_id=key.workspace_id, amount_microdollars=300,
+        event_id=hold_event_id(BOOK, "ord-windows"), pool_key_hash=key.hash,
+    ) is HoldOutcome.REFUSED
+    assert _usage(database, key, 2) == before
+    assert _open_orders(store, key) is None
 
 
 def test_after_a_refund_an_ordinary_request_has_exactly_the_room_left() -> None:
@@ -117,40 +111,36 @@ def _open_orders(store, key) -> Any:  # type: ignore[no-untyped-def]
     return store._read_entity(POOL_OPEN_KIND, key.hash, dict)
 
 
-def test_a_reshard_that_spreads_usage_waits_for_open_pool_orders() -> None:
-    """An open order's usage is booked to particular shards and its close
-    takes the refund back off them. A reshard that spreads usage over the
-    shards anew would mix it with other usage, so it waits until the key's
-    Pool orders have ended; one that only adds shards may run."""
+def test_no_reshard_runs_while_pool_orders_are_open() -> None:
+    """An open order's usage is booked to the key's one shard and its close
+    takes the refund back off it. Spreading usage over new shards would mix
+    it with other usage, and even a split that keeps every row's usage where
+    it is would give the key shares a limit cut can leave larger than its
+    room (round 10: a 1_300 limit, 300 held, split, 500 spent on the new
+    shard, cut to 600). So both wait until the key's Pool orders end."""
     store, database, key = _ready(1)
-    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_300})
     ledger = StoreAuctionLedger(store)
     event = hold_event_id(BOOK, "ord-reshard")
     assert ledger.hold(
-        workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
+        workspace_id=key.workspace_id, amount_microdollars=300, event_id=event,
         pool_key_hash=key.hash,
     ) is HoldOutcome.ACCEPTED
     assert _open_orders(store, key) == {"open": 1}
 
-    spread = reshard_key_usage(store, key.hash, 4, apply=True)
-    assert not spread.ready and not spread.applied
-    assert any("Pool orders booked to this key are still open" in r for r in spread.reasons)
-    added = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
-    assert added.ready and added.applied
-    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
-    assert [row["usage"] for row in rows] == [800, 0, 0, 0]  # kept where it was booked
+    for preserve in (False, True):
+        waiting = reshard_key_usage(store, key.hash, 2, apply=True, preserve_open_holds=preserve)
+        assert not waiting.ready and not waiting.applied
+        assert "Pool orders booked to this key are still open; reshard after they end" in waiting.reasons
+    assert store.api_keys.get_by_hash(key.hash).usage_shard_count == 1
 
     ledger.settle_key(
         workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
-        hold_microdollars=800, actual_microdollars=100,
+        hold_microdollars=300, actual_microdollars=100,
     )
-    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
-    assert [row["usage"] for row in rows] == [100, 0, 0, 0]
-    assert rows[0]["day_usage"] == 100 and rows[0]["month_usage"] == 100
-    headroom = sum(max(0, row["limit_micro"] - row["usage"] - row["reserved"]) for row in rows)
-    assert headroom == 900
+    assert _usage(database, key, 1) == [100]
     assert _open_orders(store, key) is None
-    assert reshard_key_usage(store, key.hash, 2, apply=True).applied
+    assert reshard_key_usage(store, key.hash, 2, apply=True, preserve_open_holds=True).applied
 
 
 def test_the_open_order_count_follows_each_order_once() -> None:
@@ -192,16 +182,17 @@ def test_a_pool_order_booked_after_the_reshard_check_stops_it(monkeypatch: pytes
 
     store, _database, key = _ready(1)
     store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
-    checked = admin.inspect_key_usage_reshard(store, key.hash, 2)
+    checked = admin.inspect_key_usage_reshard(store, key.hash, 2, preserve_open_holds=True)
     assert checked.ready
     monkeypatch.setattr(admin, "inspect_key_usage_reshard", lambda *_a, **_k: checked)
     assert StoreAuctionLedger(store).hold(
         workspace_id=key.workspace_id, amount_microdollars=600,
         event_id=hold_event_id(BOOK, "ord-late"), pool_key_hash=key.hash,
     ) is HoldOutcome.ACCEPTED
-    late = admin.reshard_key_usage(store, key.hash, 2, apply=True)
-    assert not late.applied
-    assert late.reasons[-1].startswith("Pool orders booked to this key are still open")
+    for preserve in (False, True):
+        late = admin.reshard_key_usage(store, key.hash, 2, apply=True, preserve_open_holds=preserve)
+        assert not late.applied
+        assert late.reasons[-1].startswith("Pool orders booked to this key are still open")
     assert store.api_keys.get_by_hash(key.hash).usage_shard_count == 1
 
 
@@ -221,24 +212,3 @@ def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
     )
     row = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
     assert row["usage"] == 100 and row["day_usage"] == 100
-
-
-def test_a_key_resharded_then_deleted_still_gets_its_whole_refund() -> None:
-    store, database, key = _ready(1)
-    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
-    ledger = StoreAuctionLedger(store)
-    event = hold_event_id(BOOK, "ord-reshard-deleted")
-    assert ledger.hold(
-        workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
-        pool_key_hash=key.hash,
-    ) is HoldOutcome.ACCEPTED
-    split = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
-    assert split.ready and split.applied
-    assert store.api_keys.delete(key.hash)
-    ledger.settle_key(
-        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
-        hold_microdollars=800, actual_microdollars=100,
-    )
-    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
-    assert sum(row["usage"] for row in rows) == 100
-    assert sum(row["month_usage"] for row in rows) == 100

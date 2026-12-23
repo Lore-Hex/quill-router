@@ -51,20 +51,26 @@ def _amounts(budget: dict[str, object]) -> list[tuple[int, int]]:
     return [(part["shard"], part["amount"]) for part in budget["parts"]]  # type: ignore[attr-defined]
 
 
-def test_a_lifetime_limit_split_over_shards_is_refused() -> None:
-    """A key whose lifetime limit is split over several counter shards is
-    not held (pool_budget.holdable); window limits alone may be."""
-    key = _key(limit_microdollars=1_000, usage_shard_count=3)
-    rows = [_row(0, 400), _row(1, 300), _row(2, 300)]
+def test_a_key_with_limits_on_several_shards_is_refused() -> None:
+    """Only a key on one counter shard is held (pool_budget.holdable),
+    window limits alone included: such a key may get a lifetime limit while
+    its order is open."""
+    for fields in ({"limit_microdollars": 1_000}, {"limit_daily_microdollars": 1_000}):
+        key = _key(usage_shard_count=3, **fields)
+        assert not pool_budget.holdable(key)
+        assert pool_budget.counters_needed(key, "ws", "kh") == 0
+        assert pool_budget.reserve(key, [], "ws", "kh", 1, NOW) is None
+    assert pool_budget.holdable(_key(limit_microdollars=1_000))
+
+
+@pytest.mark.parametrize("count", [None, 1.5, 1.0, True, "1", 0, -1])
+def test_a_shard_count_that_is_not_one_plain_integer_is_refused(count: object) -> None:
+    """A stored count that is null, fractional, boolean or text is not read
+    as one shard, and refusing it is an answer, never an exception."""
+    key = _key(limit_microdollars=1_000, usage_shard_count=count)
     assert not pool_budget.holdable(key)
-    assert pool_budget.reserve(key, rows, "ws", "kh", 1, NOW) is None
-    assert [(r.usage, r.windows["daily"]) for r in rows] == [(0, (None, 0))] * 3
-    windows_only = _key(limit_daily_microdollars=1_000, usage_shard_count=3)
-    assert pool_budget.holdable(windows_only)
-    budget = pool_budget.reserve(windows_only, [_row(0, None), _row(1, None), _row(2, None)],
-                                 "ws", "kh", 100, NOW)
-    assert budget is not None and _amounts(budget) == [(0, 100)]
-    assert not pool_budget.holdable(_key(limit_microdollars=1_000, usage_shard_count=0))
+    assert pool_budget.counters_needed(key, "ws", "kh") == 0
+    assert pool_budget.reserve(key, [_row(0, 1_000)], "ws", "kh", 1, NOW) is None
 
 
 def test_lifetime_order_is_booked_as_usage() -> None:
@@ -214,20 +220,19 @@ def test_settle_never_moves_a_window_start_back() -> None:
     assert rows[0].windows["weekly"] == (WEEK, 100)
 
 
-def test_a_period_that_ended_on_the_orders_shard_takes_nothing_from_another() -> None:
+def test_a_period_that_ended_on_the_orders_shard_gives_nothing_back() -> None:
     """A faster clock rolled the order's shard into the next day, which
-    dropped the order's usage for its day with it. Another shard still in
-    that day counts only other requests' usage, which the refund leaves."""
-    key = _key(limit_daily_microdollars=1_000, usage_shard_count=2)
-    rows = [_row(0, None), _row(1, None)]
+    dropped the order's usage for its day with it: what the shard counts now
+    is the next day's, which the refund leaves."""
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None)]
     budget = pool_budget.reserve(key, rows, "ws", "kh", 500, NOW)
     assert budget is not None and pool_budget.part_shards(budget) == [0]
     later = DAY + dt.timedelta(days=1)
     rows[0].windows["daily"] = (later, 100)  # the next day's, booked by another order
-    rows[1].windows["daily"] = (DAY, 500)  # this day's, another request's
     pool_budget.settle(rows, budget, 500, 0)
-    assert [r.windows["daily"] for r in rows] == [(later, 100), (DAY, 500)]
-    # The week has not ended on the order's shard: its part comes back there.
+    assert rows[0].windows["daily"] == (later, 100)
+    # The week has not ended: its part comes back.
     assert rows[0].windows["weekly"] == (WEEK, 0)
 
 
@@ -238,14 +243,41 @@ def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCapt
     assert budget is not None and _amounts(budget) == [(0, 300)]
     rows[0].usage = 30  # a repair took most of it
     with caplog.at_level(logging.ERROR):
-        assert pool_budget.settle(rows, budget, 300, 0) == {0}
-    assert rows[0].usage == 0
-    assert "pool_budget.refund_short key_hash=kh refund=300 left=270" in caplog.text
+        assert pool_budget.settle(rows, budget, 300, 0) == {0}  # the window still gives back
+    assert rows[0].usage == 30
+    assert "pool_budget.counter_below_booking key_hash=kh shard=0 field=usage" in caplog.text
+    assert "pool_budget.refund_short key_hash=kh refund=300 left=300" in caplog.text
     # A row that is gone takes nothing and changes nothing.
     rows = [_row(0, 1_000)]
     budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
     assert budget is not None
     assert pool_budget.settle([], budget, 300, 0) == set()
+
+
+@pytest.mark.parametrize("field", ["usage", "daily"])
+def test_a_counter_a_repair_lowered_keeps_what_the_order_spent(
+    field: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round 10: a 300 hold that cost 200, its counter lowered to 220 by a
+    repair. Taking the 100 unused off would leave 120, less than the order
+    spent; nothing comes off that counter and it is logged. The other
+    counters give their part back as usual."""
+    key = _key(limit_microdollars=1_000, limit_daily_microdollars=1_000)
+    rows = [_row(0, 1_000)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None
+    if field == "usage":
+        rows[0].usage = 220
+    else:
+        rows[0].windows["daily"] = (DAY, 220)
+    with caplog.at_level(logging.ERROR):
+        pool_budget.settle(rows, budget, 300, 200)
+    assert f"pool_budget.counter_below_booking key_hash=kh shard=0 field={field}" in caplog.text
+    if field == "usage":
+        assert rows[0].usage == 220 and rows[0].windows["daily"] == (DAY, 200)
+    else:
+        assert rows[0].usage == 200 and rows[0].windows["daily"] == (DAY, 220)
+    assert rows[0].windows["weekly"] == (WEEK, 200)
 
 
 def test_pending_validates_the_marker() -> None:

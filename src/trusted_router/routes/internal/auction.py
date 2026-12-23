@@ -176,8 +176,8 @@ def _ordinary_buyer(lookup_hash: str) -> ApiKey:
 
 _POOL_KEY_CAPPED_MESSAGE = "API keys with a spend limit cannot place Pool orders"
 _POOL_KEY_SHARDED_MESSAGE = (
-    "This API key's lifetime limit is tracked across several usage counters, "
-    "which Pool orders cannot use yet"
+    "This API key's usage is tracked across several counters, "
+    "which Pool orders cannot use with spend limits yet"
 )
 
 

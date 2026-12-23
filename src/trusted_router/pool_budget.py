@@ -7,10 +7,10 @@ the same guarded debit charges the key the same way, in the same transaction as
 the wallet marker, so the key side exists exactly when the money moved:
 
 * The whole hold is booked as the key's usage at once, into its lifetime
-  counter and into the daily, weekly and monthly windows current then. Like
-  any usage it is spread over the key's counter shards within each shard's
-  share of the lifetime limit, and the order is refused, with no debit, when
-  the key's lifetime limit or an enforced window cannot take it.
+  counter and into the daily, weekly and monthly windows current then, on
+  the key's one counter shard (``holdable``: a key on several is not held),
+  and the order is refused, with no debit, when the key's lifetime limit or
+  an enforced window cannot take it.
 * When the order ends, the unused part is taken back off: off the lifetime
   counter, and off each window only while that window is still the period it
   was booked to. A new period never gets credit for an earlier period's
@@ -43,7 +43,6 @@ from trusted_router.spend_windows import (
 )
 from trusted_router.storage_gcp_counters import (
     MAX_KEY_USAGE_SHARDS,
-    key_usage_shard_count,
 )
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
@@ -139,22 +138,22 @@ def enforces_limit(key: ApiKey) -> bool:
 
 
 def holdable(key: ApiKey) -> bool:
-    """Whether a Pool order can be held against the key's limits.
+    """Whether a Pool order can be held against the key's limits: only while
+    the key has one counter shard.
 
-    Not while its lifetime limit is split over several counter shards: a
-    limit set or cut while requests are open can leave one shard's share
-    larger than the room the key as a whole has, and a Pool order, open far
-    longer than a request, would widen that gap (until ordinary requests
-    check the whole key in that case, Pool holds only keys on one shard, the
-    default). Window limits are checked over every shard, so a key with only
-    those may be on several.
+    On a key with several, a lifetime limit set or cut while requests are
+    open can leave one shard's share larger than the room the whole key has,
+    for ordinary requests too, and a Pool order, open far longer than a
+    request, would widen that gap: even a key with window limits only may
+    get a lifetime limit while its order is open. While a key's Pool orders
+    are open no reshard runs (``POOL_OPEN_KIND``), so the key keeps its one
+    shard, whose share is the whole limit, until they have ended. Until
+    ordinary requests check the whole key in that case, Pool holds only keys
+    on one shard, the default. A shard count that is not a plain integer is
+    refused too.
     """
-    if key.limit_microdollars is None:
-        return True
-    try:
-        return key_usage_shard_count(key) == 1
-    except ValueError:
-        return False
+    count = getattr(key, "usage_shard_count", 1)
+    return type(count) is int and count == 1
 
 
 def counters_needed(key: ApiKey | None, workspace_id: str, key_hash: str) -> int:
@@ -166,12 +165,9 @@ def counters_needed(key: ApiKey | None, workspace_id: str, key_hash: str) -> int
     if not _usable(key, workspace_id, key_hash):
         return 0
     assert key is not None
-    if not has_limit(key):
+    if not has_limit(key) or not holdable(key):
         return 0
-    try:
-        return key_usage_shard_count(key)
-    except ValueError:
-        return 0
+    return 1
 
 
 #: How far ahead of this server's clock another's may have started a window
@@ -395,9 +391,10 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     windows as well as its lifetime counter. A window's portion comes back
     only while its shard is still in the period the order was booked to;
     once that period has ended there, its usage went with it. Returns the shards it
-    changed. What a shard cannot take (a row lost, or usage a repair took)
-    is logged and skipped: the key keeps that much extra usage, never less,
-    and the order's money still moves.
+    changed. A row that is gone, or that counts less than the order booked
+    to it (a repair changed it), gives nothing back and is logged: the key
+    keeps that much extra usage, never less, and the order's money still
+    moves.
     """
     parts = _parts(budget, amount)
     if not parts or actual == amount:
@@ -405,24 +402,33 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     by_shard = {row.shard: row for row in rows}
     changed: set[int] = set()
 
-    def take(shard: int, want: int, field: str, start: datetime | None = None) -> int:
-        """Take up to ``want`` off ``field`` (usage, or a window by name) of
-        the shard's row; return what was left over."""
+    def take(shard: int, held: int, want: int, field: str, start: datetime | None = None) -> int:
+        """Take ``want`` off ``field`` (usage, or a window by name) of the
+        shard's row, which the order booked ``held`` to; return what was not
+        taken. A row counting less than the order booked to it was changed
+        by something else (a repair): nothing comes off it, since what is
+        left there may be what the order did spend, and it is logged."""
         row = by_shard.get(shard)
         if row is None or not want:
             return want
         if field == "usage":
-            taken = min(want, row.usage)
-            row.usage -= taken
+            used = row.usage
         else:
             row_start, used = row.windows[field]
             if row_start != start:
-                return want  # a later period: the order's usage went with the last
-            taken = min(want, used)
-            row.windows[field] = (row_start, used - taken)
-        if taken:
-            changed.add(row.shard)
-        return want - taken
+                return 0  # a later period: the order's usage went with the last
+        if used < held:
+            logger.error(
+                "pool_budget.counter_below_booking key_hash=%s shard=%d field=%s",
+                budget.get("key"), shard, field,
+            )
+            return want
+        if field == "usage":
+            row.usage -= want
+        else:
+            row.windows[field] = (row_start, used - want)
+        changed.add(row.shard)
+        return 0
 
     def over_first(part: tuple[int, int, Any]) -> tuple[int, int]:
         row = by_shard.get(part[0])
@@ -438,10 +444,10 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     for shard, held, _starts in sorted(parts, key=over_first):
         portions[shard] = min(left, held)
         left -= portions[shard]
-    for shard, _held, starts in parts:
+    for shard, held, starts in parts:
         for name in WINDOWS:
-            take(shard, portions[shard], name, starts[name])
-    short = sum(take(shard, portions[shard], "usage") for shard, _held, _starts in parts)
+            take(shard, held, portions[shard], name, starts[name])
+    short = sum(take(shard, held, portions[shard], "usage") for shard, held, _starts in parts)
     refund = amount - actual
     if short:
         logger.error(

@@ -773,15 +773,16 @@ and wait until no keyed order is open and every keyed release is applied.
   the same transaction and after the credit row (every transaction that
   writes both takes the credit row first), books the whole hold as the key's
   usage (`pool_budget.reserve`): into its lifetime counter and into the
-  daily, weekly and monthly windows current then, on the key's first counter
-  shard. A key whose lifetime limit is split over several counter shards is
-  not held (`pool_budget.holdable`; registration answers 403
-  `pool_key_capped`): a limit set or cut while requests are open can leave
-  one shard's share larger than the room the key as a whole has, for
-  ordinary requests too, and an order open far longer than a request would
-  widen that gap. Keys have one shard unless an operator split one for
-  heavy traffic; window limits are checked over every shard, so a key with
-  only those is held whatever its count. Usage, not
+  daily, weekly and monthly windows current then, on the key's one counter
+  shard. A key with limits on several counter shards is not held
+  (`pool_budget.holdable`; registration answers 403 `pool_key_capped`), nor
+  one whose shard count is not a plain integer: on several shards, a
+  lifetime limit set or cut while requests are open can leave one shard's
+  share larger than the room the key as a whole has, for ordinary requests
+  too, and an order open far longer than a request would widen that gap
+  (even a key with window limits only may get a lifetime limit while its
+  order is open). Keys have one shard unless an operator split one for
+  heavy traffic. Usage, not
   `reserved`: `reserved` must keep equalling the open request holds in
   `tr_reservation`, which the counter auditor, its repair and the reshard
   check sum. A key without any limit is not touched; alert-only windows are
@@ -803,19 +804,22 @@ and wait until no keyed order is open and every keyed release is applied.
   marker naming several shards gives back first on those furthest over
   their share). After a limit set or cut while the order was open, the key
   is left with exactly the room its new limit leaves, as after an ordinary
-  request. Booked usage stays on the order's shards while it is open: Spanner
+  request. The key keeps its one shard while the order is open: Spanner
   counts the open Pool orders of each key (`pool_key_open`, written in the
-  hold's and the close's transactions), and a reshard that spreads usage
-  over the shards anew is refused while any are open (checked again in the
-  reshard's transaction); one that only adds shards
-  (`preserve_open_holds`) keeps every row's usage where it is and may run.
+  hold's and the close's transactions), and no reshard runs while any are
+  open (checked again in the reshard's transaction), neither one that
+  spreads usage over the shards anew nor one that only adds shards
+  (`preserve_open_holds`).
   Spanner keeps a deleted key's rows for settlements in flight, so there the
   refund still reaches them. Off each window it comes back only while its
   shard's window still starts where the order was booked; a later period
   never gets credit for it, and no window start moves back. Once the period
   has ended on that shard (a faster clock rolled it), the order's usage for
-  it went with it, and nothing comes back. What no shard can take is logged
-  (`pool_budget.refund_short`) and
+  it went with it, and nothing comes back. A counter that counts less than
+  the order booked to it was changed by something else (a repair): nothing
+  comes off it, since what is left may be what the order did spend, and it
+  is logged (`pool_budget.counter_below_booking`). What no shard can take is
+  logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
   once-only. A marker that does not add up (its parts must sum to the
@@ -1427,7 +1431,7 @@ refusal:
 | the key is disabled or expired | 404 `invalid_api_key` |
 | the key lacks the `inference` scope | 403 `insufficient_scope` |
 | the key belongs to another plane, or to a registered app | 403 `forbidden` |
-| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off (or the exchange database lacks the trigger key holds need), or its lifetime limit is split over several counter shards | 403 `pool_key_capped` |
+| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off (or the exchange database lacks the trigger key holds need), or the key's usage is on several counter shards | 403 `pool_key_capped` |
 | the workspace is missing, or its home is another plane | 403 `forbidden` |
 | the workspace's billing is paused | 403 `forbidden` after abuse, otherwise 503 `service_unavailable` with `Retry-After` |
 

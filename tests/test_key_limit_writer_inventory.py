@@ -120,7 +120,7 @@ LIMIT_COLUMN_EXCEPTIONS = {
         "the Postgres hold: reads the key's limits and assigns reserved only (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_postgres_reserve_writes_no_limit)"
     ),
     ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): (
-        'writes the partitioned limits only through write_key_limit_rows, the chokepoint, and refuses a strict key first; a spreading reshard also waits for open Pool orders on the key, a read before any write (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_key_reshard_writes_limits_only_through_the_chokepoint)'
+        'writes the partitioned limits only through write_key_limit_rows, the chokepoint, and refuses a strict key first; every reshard also waits for open Pool orders on the key, a read before any write (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_key_reshard_writes_limits_only_through_the_chokepoint)'
     ),
     ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): (
         "reads the key's limit rows in a read-only snapshot, and the key's policy fields by computed name "
@@ -234,7 +234,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key'): "9d548d5a2d1fe323bd268a853b5b6b4782bdf13bfa3c604c6a090e840fccab42",
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
-    ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "81fb8ecc842f2d11cf96195a87726ce9936cd68de1b16c59df4d40ce14ee27f0",
+    ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "10ad66628504f1d531e98c10e0a3d8b6c0d37881daa05a1830edefb60647b0aa",
     ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",
     ('scripts/backfill_leased_key_usage.py', 'read_key_counters'): "1442b6c8270aa5edb722f0eb6c045c1d403d9aadb0bed1b74301cdffc99919b5",
     ('src/trusted_router/storage_gcp_key_escrow.py', 'rebalance_key_limit_headroom.read_counters'): "81f77a1f338a4affda0c3e180de41e555d5a596b5cfb8c95630616ce0f74f55a",
