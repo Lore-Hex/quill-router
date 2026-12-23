@@ -29,9 +29,13 @@
         "example_input": "{\n  \"text\": \"My invoice has an incorrect tax amount.\",\n  \"labels\": [\n    {\n      \"name\": \"billing\",\n      \"rubric\": \"Is the request about an invoice?\"\n    },\n    {\n      \"name\": \"technical\",\n      \"rubric\": \"Is the request about broken software?\"\n    }\n  ]\n}",
         "example_output": "{\n  \"top_label\": \"billing\",\n  \"scores\": {\n    \"billing\": 0.99,\n    \"technical\": 0.01\n  }\n}"
       },
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-23T08:24:26Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "ScaleDown Compress",

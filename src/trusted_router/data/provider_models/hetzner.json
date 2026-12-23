@@ -113,7 +113,7 @@
   ],
   "source": "https://inference.hetzner.com/v1/models",
   "pricing_source": "https://www.hetzner.com/_resources/app/data/app/live_data_inference.json",
-  "generated_at": "2026-12-23T06:34:10Z",
+  "generated_at": "2026-12-23T08:24:25Z",
   "price_scale": "microdollars_per_million",
   "model_count": 5
 }
