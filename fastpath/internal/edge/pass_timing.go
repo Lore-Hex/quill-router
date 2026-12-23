@@ -250,13 +250,18 @@ func (c *writeTimedConn) unbind(p *passTrace) {
 func (c *writeTimedConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	pass, attempt := c.pass, c.attempt
-	if pass != nil && !pass.beginConnWrite(attempt) {
-		pass = nil
+	var done <-chan struct{}
+	if pass != nil {
+		var ok bool
+		if ok, done = pass.beginConnWrite(attempt); !ok {
+			pass = nil
+		}
 	}
 	c.mu.Unlock()
 	n, err := c.Conn.Write(p)
 	if pass != nil {
-		pass.endConnWrite(attempt, pass.now(), err != nil)
+		gone := err != nil && (pass.callerWriteFailed.Load() || isClosed(done))
+		pass.endConnWrite(attempt, pass.now(), err != nil, gone)
 	}
 	return n, err
 }
@@ -481,6 +486,13 @@ type passTrace struct {
 	// own.
 	tunnelBroke, answerDropped bool
 	ended                      time.Time
+	// connWriteFailRead is whether the attempt's write on its connection
+	// failed, and connWriteFailGone whether the caller had gone then (see
+	// endConnWrite).
+	connWriteFailRead, connWriteFailGone bool
+	// bodyFailFrom and bodyFailTo bound the first failed read of Python's
+	// answer, whose time is Python's (see phasesLocked).
+	bodyFailFrom, bodyFailTo time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -525,9 +537,15 @@ type passResponseBody struct {
 }
 
 func (b *passResponseBody) Read(p []byte) (int, error) {
+	start := b.pass.now()
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
 		b.pass.sampleCallerDone(b.ctx)
+		b.pass.at(func(now time.Time) {
+			if b.pass.bodyFailFrom.IsZero() {
+				b.pass.bodyFailFrom, b.pass.bodyFailTo = start, now
+			}
+		})
 	}
 	return n, err
 }
@@ -549,25 +567,36 @@ func isClosed(done <-chan struct{}) bool {
 	}
 }
 
-func (p *passTrace) beginConnWrite(attempt uint64) bool {
+// beginConnWrite counts a write on the pass's connection as the request's
+// when it is, and gives the request's Done for reading the caller should the
+// write fail.
+func (p *passTrace) beginConnWrite(attempt uint64) (bool, <-chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// A write from an earlier attempt, or one that begins after the request's
 	// context is done or after final headers have been read, does not belong
 	// to sending this request.
 	if p.attempt != attempt || !p.headers.IsZero() || isClosed(p.reqDone) {
-		return false
+		return false, nil
 	}
 	p.activeWrites++
-	return true
+	return true, p.reqDone
 }
 
-func (p *passTrace) endConnWrite(attempt uint64, now time.Time, failed bool) {
+// endConnWrite ends a write beginConnWrite counted. A failed one is the
+// attempt's failed write, and the caller's state when it failed (gone, read
+// before now was taken and before the lock) is kept for the attempt: Go's
+// transport reports the failure only after closing the connection, and the
+// pass's outcome is known now if no later attempt begins.
+func (p *passTrace) endConnWrite(attempt uint64, now time.Time, failed, gone bool) {
 	p.mu.Lock()
 	if p.attempt == attempt {
 		p.activeWrites--
 		if failed {
 			p.failWriteLocked()
+			if !p.connWriteFailRead {
+				p.connWriteFailRead, p.connWriteFailGone = true, gone
+			}
 		}
 		if !p.headers.IsZero() && now.After(p.headers) {
 			now = p.headers
@@ -607,21 +636,38 @@ func (p *passTrace) markCallerWriteFailed() {
 // on the pass, and none of the pass's locks is held while the context is
 // read. The earliest reading is the one the pass keeps (see callerDone).
 func (p *passTrace) knowCaller(ctx context.Context) {
+	p.knowCallerAnd(ctx, nil)
+}
+
+// knowCallerAnd reads the caller as knowCaller does, then, while the
+// reading is still counted in flight, runs mark (if not nil) under p.mu, so
+// a pass's end that waits for the reading also sees the outcome it marks.
+func (p *passTrace) knowCallerAnd(ctx context.Context, mark func()) {
 	p.callerMu.Lock()
 	p.callerReading++
 	p.callerMu.Unlock()
 	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
-	p.callerMu.Lock()
-	if p.callerDoneKnown {
-		p.callerDone = p.callerDone && gone
-	} else {
-		p.callerDone, p.callerDoneKnown = gone, true
+	if mark != nil {
+		p.mu.Lock()
+		mark()
+		p.mu.Unlock()
 	}
+	p.callerMu.Lock()
+	p.keepReadingLocked(gone)
 	p.callerReading--
 	if p.callerReading == 0 && p.callerKept != nil {
 		p.callerKept.Broadcast()
 	}
 	p.callerMu.Unlock()
+}
+
+// keepReadingLocked keeps one reading of the caller (see callerDone).
+func (p *passTrace) keepReadingLocked(gone bool) {
+	if p.callerDoneKnown {
+		p.callerDone = p.callerDone && gone
+	} else {
+		p.callerDone, p.callerDoneKnown = gone, true
+	}
 }
 
 // awaitCallerReadings waits until every reading of the caller made so far
@@ -652,14 +698,9 @@ func (p *passTrace) knowUpgradeRejected(req *http.Request, resp *http.Response) 
 }
 
 // markTunnelBroke records a failure on Python's side of a 101 tunnel, and
-// the caller's state then, when the pass's outcome is known. The mark comes
-// first, so a pass's end that waits for this reading (see callerReading)
-// sees the failure too.
+// the caller's state then, when the pass's outcome is known.
 func (p *passTrace) markTunnelBroke(ctx context.Context) {
-	p.mu.Lock()
-	p.tunnelBroke = true
-	p.mu.Unlock()
-	p.knowCaller(ctx)
+	p.knowCallerAnd(ctx, func() { p.tunnelBroke = true })
 }
 
 // markAnswerDropped records that the proxy dropped Python's answer and
@@ -667,10 +708,7 @@ func (p *passTrace) markTunnelBroke(ctx context.Context) {
 // hijack or 101 write), and the caller's state then. A call that failed
 // before Python answered has status none, which is never aborted.
 func (p *passTrace) markAnswerDropped(ctx context.Context) {
-	p.knowCaller(ctx)
-	p.mu.Lock()
-	p.answerDropped = true
-	p.mu.Unlock()
+	p.knowCallerAnd(ctx, func() { p.answerDropped = true })
 }
 
 // callerDoneLoad is the caller's state as an outcome took it.
@@ -721,6 +759,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.wrote, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, 0
 			p.interimFrom, p.interims = time.Time{}, nil
 			p.priorWriteErrors, p.writeFailed = p.writeErrors, false
+			p.connWriteFailRead, p.connWriteFailGone = false, false
 			p.attempt++
 			p.mu.Unlock()
 			if prev != nil {
@@ -961,6 +1000,21 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 		s.python -= f
 		s.response += f
 	}
+	// A failed read of Python's answer waited on Python and then on Go's
+	// transport closing the connection, which it does before it reports the
+	// failure (a TLS close can take seconds): that time is Python's.
+	if !p.bodyFailFrom.IsZero() && !pythonEnd.IsZero() {
+		from, to := p.bodyFailFrom, p.bodyFailTo
+		if from.Before(pythonEnd) {
+			from = pythonEnd
+		}
+		if to.After(done) {
+			to = done
+		}
+		f := min(span(from, to), s.response)
+		s.response -= f
+		s.python += f
+	}
 	s.slowest = PassPhaseEdge
 	longest := s.edge
 	for _, phase := range []struct {
@@ -1176,7 +1230,15 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 		p.mu.Unlock()
 		return
 	}
+	// A request whose write to Python failed and that Python never answered
+	// had its outcome when the write failed.
+	writeFailed, writeFailGone := p.connWriteFailRead && p.headers.IsZero(), p.connWriteFailGone
 	p.mu.Unlock()
+	if writeFailed {
+		p.callerMu.Lock()
+		p.keepReadingLocked(writeFailGone)
+		p.callerMu.Unlock()
+	}
 
 	pt.mu.Lock()
 	defer pt.mu.Unlock()

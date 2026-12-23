@@ -620,8 +620,9 @@ and the read of the request's headers fall outside every phase: a small
     read, or a body that breaks off) only after it has closed that
     connection, so the pass takes the caller's state and Python's end when
     Go reports it: a caller that leaves during that close is read as gone and
-    the pass is not `cut`, and the close counts in `python_ms`. That needs
-    Python's answer to fail and the close to be slow (a TLS close
+    the pass is not `cut`, and the close counts in `python_ms` (for a body,
+    the whole failed read of it moves from `response_ms` to `python_ms`).
+    That needs Python's answer to fail and the close to be slow (a TLS close
     notification is a small write the kernel normally takes at once).
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
@@ -721,7 +722,9 @@ and the read of the request's headers fall outside every phase: a small
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
     context not done and no write to it failed) when the pass's outcome was
-    first known: when the call to Python failed, when Python answered with a
+    first known: when the call to Python failed (when a write of the request
+    to Python failed, for a request Python never answered), when Python
+    answered with a
     status that cannot be written or a 101 the proxy will not switch to, when
     a read of Python's answer failed, when the proxy dropped Python's answer,
     or else when the pass ended. `knowCaller` in
@@ -731,12 +734,12 @@ and the read of the request's headers fall outside every phase: a small
     read, a write or a half-close on it fails: on Python's side as a failed
     read of Python's answer, on the caller's side as a failed write to the
     caller. A side's end, a half-close the side cannot do, or a failure after
-    the proxy closed that side, is not a failure. Go's proxy returns when the
-    first side ends, without waiting for the other, and closes Python's side
-    as it returns, so a failure on Python's side that its copier has not
-    marked by the time the pass ends is not counted (a mark made while its
-    reading of the caller is in flight is). The gateway's settles never ask
-    for a tunnel. A 101 the proxy does not
+    the proxy closed that side, is not a failure. Go's proxy returns as soon
+    as either side's copy reports an error (a half-close it cannot do
+    included), without waiting for the other, and closes Python's side as it
+    returns, so a failure on Python's side whose copier has not begun its
+    reading of the caller (which marks the failure) by the time the pass
+    ends is not counted. The gateway's settles never ask for a tunnel. A 101 the proxy does not
     switch to (an `Upgrade` other than the one asked for) or cannot complete
     (a failed hijack, or a 101 it cannot write to the caller) counts the pass
     aborted with Python's status. The proxy answers the first two with its

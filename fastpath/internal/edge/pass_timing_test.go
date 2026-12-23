@@ -11159,16 +11159,19 @@ func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
 		p := &passTrace{timer: pt}
 		hooks := p.hooks()
 		from := time.Now()
-		forward := func() {
+		// Each forward takes a different time, so the spans kept tell which.
+		var first time.Duration
+		for i := range maxInterims + 4 {
 			if err := hooks.Got1xxResponse(http.StatusEarlyHints, nil); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(10 * time.Millisecond)
+			took := time.Duration(10+i) * time.Millisecond
+			if i < maxInterims {
+				first += took
+			}
+			time.Sleep(took)
 			p.endInterim()
 			time.Sleep(90 * time.Millisecond)
-		}
-		for range maxInterims + 4 {
-			forward()
 		}
 		// One more, still being forwarded.
 		if err := hooks.Got1xxResponse(http.StatusEarlyHints, nil); err != nil {
@@ -11179,8 +11182,8 @@ func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
 		p.mu.Lock()
 		kept, within := len(p.interims), p.interimWithin(from, to)
 		p.mu.Unlock()
-		if want := maxInterims * 10 * time.Millisecond; kept != maxInterims || within != want {
-			t.Fatalf("kept %d spans covering %v, want %d covering %v", kept, within, maxInterims, want)
+		if kept != maxInterims || within != first {
+			t.Fatalf("kept %d spans covering %v, want the first %d covering %v", kept, within, maxInterims, first)
 		}
 	})
 }
@@ -11616,11 +11619,12 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 	})
 }
 
-// TestATunnelBreakIsMarkedBeforeTheCallerIsRead checks that Python's side of
-// a tunnel failing marks the pass before its copier reads the caller, so the
-// pass's end, which waits for that reading, counts the failure even when
-// nothing else failed and the proxy returned cleanly: aborted and cut.
-func TestATunnelBreakIsMarkedBeforeTheCallerIsRead(t *testing.T) {
+// TestATunnelBreakIsMarkedWhileItsReadingIsInFlight checks that the mark of
+// a tunnel break is made while its copier's reading of the caller still
+// counts as in flight, so a pass's end that waits for the reading sees the
+// mark: with nothing else failed and the proxy returned cleanly, the pass is
+// aborted and cut.
+func TestATunnelBreakIsMarkedWhileItsReadingIsInFlight(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 		e := &Edge{passes: pt}
@@ -11628,17 +11632,19 @@ func TestATunnelBreakIsMarkedBeforeTheCallerIsRead(t *testing.T) {
 		now := time.Now()
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
+		inFlight := -1
+		p.knowCallerAnd(context.Background(), func() {
+			p.callerMu.Lock()
+			inFlight = p.callerReading
+			p.callerMu.Unlock()
+		})
+		if inFlight != 1 {
+			t.Fatalf("readings in flight when marked = %d, want 1", inFlight)
+		}
 		python := &heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}
 		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
 		go func() { _, _ = side.Read(make([]byte, 1)) }()
 		<-python.read
-		p.mu.Lock()
-		marked := p.tunnelBroke
-		p.mu.Unlock()
-		if !marked {
-			close(python.release)
-			t.Fatal("the copier read the caller before it marked the tunnel broken")
-		}
 		counted := make(chan struct{})
 		go func() {
 			pt.finish(p, context.Background(), false)
@@ -11649,6 +11655,139 @@ func TestATunnelBreakIsMarkedBeforeTheCallerIsRead(t *testing.T) {
 		<-counted
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
 			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
+		}
+	})
+}
+
+// failingWrites is a connection to Python whose writes fail at once, with
+// nothing sent.
+type failingWrites struct{ net.Conn }
+
+func (failingWrites) Write([]byte) (int, error) { return 0, errors.New("connection reset by Python") }
+
+// TestAFailedWriteTakesTheCallerWhenItFails checks that a request whose
+// write on its connection fails, and that Python never answers, takes the
+// caller's state when the write failed: Go's transport does not retry a
+// fresh connection and reports the failure only after closing it, which here
+// takes 1.2 s while the caller leaves at 0.5 s, so the pass is cut. The
+// reading is not kept when Python answered all the same (an early answer
+// whose copy the caller then left), nor across a retry the caller left
+// during.
+func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		answer  bool
+		retry   bool
+		aborted bool
+		cut     int64
+	}{
+		{name: "no answer", cut: 1},
+		{name: "an early answer", answer: true, aborted: true, cut: 0},
+		{name: "a retry", retry: true, cut: 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go func() {
+					time.Sleep(500 * time.Millisecond)
+					cancel()
+				}()
+				req, err := http.NewRequestWithContext(context.WithValue(ctx, passKey{}, p), http.MethodPost,
+					"http://python.internal"+settlePath, http.NoBody)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := tracedTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					trace := httptrace.ContextClientTrace(r.Context())
+					local, remote := net.Pipe()
+					defer remote.Close()
+					trace.GetConn("python.internal:80")
+					wc := &writeTimedConn{Conn: failingWrites{local}}
+					trace.GotConn(httptrace.GotConnInfo{Conn: wc, Reused: c.retry})
+					_, err := wc.Write([]byte("POST"))
+					trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+					if c.answer {
+						return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Header: http.Header{}, Body: http.NoBody}, nil
+					}
+					if c.retry {
+						// Go retries a reused connection that took nothing.
+						again, there := net.Pipe()
+						defer there.Close()
+						go func() { _, _ = io.Copy(io.Discard, there) }()
+						trace.GetConn("python.internal:80")
+						wc = &writeTimedConn{Conn: again}
+						trace.GotConn(httptrace.GotConnInfo{Conn: wc})
+						if _, err := wc.Write([]byte("POST")); err != nil {
+							t.Error(err)
+						}
+						trace.WroteRequest(httptrace.WroteRequestInfo{})
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					// Go closes the connection before it reports the failure.
+					time.Sleep(1200 * time.Millisecond)
+					_ = wc.Close()
+					return nil, err
+				})}
+				resp, err := tr.RoundTrip(req)
+				if c.answer {
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The caller leaves during the answer's copy.
+					<-ctx.Done()
+					_ = resp.Body.Close()
+				} else if err == nil {
+					t.Fatal("the round trip succeeded")
+				}
+				pt.finish(p, ctx, c.aborted)
+				if got := pt.counts(); got.Passes != 1 || got.Cut != c.cut {
+					t.Fatalf("counts = %+v, want one pass, %d cut", got, c.cut)
+				}
+			})
+		})
+	}
+}
+
+// slowFailingBody is Python's answer body whose read fails after a while, as
+// Go's transport fails it after closing the connection.
+type slowFailingBody struct{ took time.Duration }
+
+func (b slowFailingBody) Read([]byte) (int, error) {
+	time.Sleep(b.took)
+	return 0, errors.New("malformed chunked encoding")
+}
+
+func (slowFailingBody) Close() error { return nil }
+
+// TestAFailedReadOfTheAnswerIsPythonsTime checks that the time inside a
+// failed read of Python's answer, which Go's transport fails only after
+// closing the connection, counts in python_ms and not in response_ms: the
+// headers at 1.5 s, the read failing 1.2 s later.
+func TestAFailedReadOfTheAnswerIsPythonsTime(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now}
+		time.Sleep(1500 * time.Millisecond)
+		p.at(func(now time.Time) { p.headers, p.status = now, http.StatusOK })
+		b := &passResponseBody{ReadCloser: slowFailingBody{took: 1200 * time.Millisecond}, pass: p, ctx: context.Background()}
+		if _, err := b.Read(make([]byte, 1)); err == nil {
+			t.Fatal("the read succeeded")
+		}
+		pt.finish(p, context.Background(), true)
+		p.mu.Lock()
+		s := p.phasesLocked(p.ended)
+		p.mu.Unlock()
+		if s.python != 2700*time.Millisecond || s.response != 0 {
+			t.Fatalf("python %v, response %v, want 2.7s and 0", s.python, s.response)
 		}
 	})
 }
