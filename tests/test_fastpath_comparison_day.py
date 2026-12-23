@@ -1231,12 +1231,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert flat_step5.count(alert_name) >= 2, alert_name
     assert "none is open or opened during the span" in flat_step5
     assert "no incident is open or opened during the span" in flat_step5
-    assert "the step's pool (`--scope pool`, every hour of the step so far from the step's own start to the latest hour's end)" in flat_step5
+    assert "the step's pool (`--scope pool`, every hour of the step so far from the step's pool start to the latest hour's end)" in flat_step5
     assert "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
     assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing." in flat_step5
     assert "No rate gate or hourly statistical gate remains." in flat_step5
     assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
-    assert "Every later step's pool starts at its own apply (the infra apply's `Apply complete`), while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat_step5
+    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat_step5
     assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
             "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
             "closing line") in flat_step5

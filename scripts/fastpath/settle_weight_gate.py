@@ -47,8 +47,12 @@ HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
 LB_FILE_KEYS = frozenset({"backend", "start", "end", "entries"})
 START_LINE_WINDOW_MS = 5_000
-SYSTEMD_START_WINDOW_MS = 10_000
+# fastpath/internal/service/service.go WarmStall (store.WarmSessionWait 2 min
+# plus StartDeadline 15 s): started_ms is taken when the edge is created, after
+# Spanner session warmup, and fastpath.service sets no TimeoutStartSec.
+SYSTEMD_START_WINDOW_MS = 135_000
 TWO_MINUTES_MS = 120_000
+THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
 MAX_RESTART_GAP_MS = 60_000
 FIVE_MINUTES_NS = 5 * 60 * 1_000_000_000
@@ -59,6 +63,18 @@ OTHER_BACKEND = "trusted-router-control-terminal-c1-backend"
 BACKEND_SENT = "response_sent_by_backend"
 CLIENT_DISCONNECT = "client_disconnected_before_any_response"
 CLIENT_DISCONNECT_PREFIX = "client_disconnected_"
+LOG_SEVERITY_RANK: dict[str, int] = {
+    "DEFAULT": 0,
+    "DEBUG": 100,
+    "INFO": 200,
+    "NOTICE": 300,
+    "WARNING": 400,
+    "ERROR": 500,
+    "CRITICAL": 600,
+    "ALERT": 700,
+    "EMERGENCY": 800,
+}
+WARNING_SEVERITY_RANK = LOG_SEVERITY_RANK["WARNING"]
 ADDED_BUCKETS = (
     "le_5ms",
     "le_10ms",
@@ -497,7 +513,7 @@ def read_lb_windows(
                     raise Refused(f"{what} has invalid statusDetails {details!r}")
 
             severity = entry.get("severity")
-            if severity is not None and not isinstance(severity, str):
+            if severity is not None and (not isinstance(severity, str) or severity not in LOG_SEVERITY_RANK):
                 raise Refused(f"{what} has invalid severity {severity!r}")
 
             lat_parts = _parse_latency_parts(req.get("latency"), what)
@@ -535,7 +551,7 @@ def read_lb_windows(
 
 
 def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
-    """Classify load balancer entries without reading sampled quick successes."""
+    """Classify unsampled load balancer entries (not backend-sent or WARNING and above)."""
     failed_counts: Counter[tuple[int, str | None]] = Counter()
     unanswered_counts: Counter[str | None] = Counter()
     bad_details_counts: Counter[tuple[int | None, str | None]] = Counter()
@@ -571,8 +587,24 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
         if details is not None and not isinstance(details, str):
             raise Refused(f"{what} has invalid statusDetails {details!r}")
 
+        severity = entry.get("severity")
+        if severity is not None and (not isinstance(severity, str) or severity not in LOG_SEVERITY_RANK):
+            raise Refused(f"{what} has invalid severity {severity!r}")
+        is_warning_or_above = severity is not None and LOG_SEVERITY_RANK[severity] >= WARNING_SEVERITY_RANK
+        backend_sent = details == BACKEND_SENT
+
+        if is_slow:
+            slow += 1
+
+        # infra/logging_sampling.tf samples backend-sent entries below WARNING.
+        # Read the load balancer log only for entries the backend did not send
+        # and entries at WARNING or above; edge answer statuses come whole from
+        # the edge's own pass totals.
+        if backend_sent and not is_warning_or_above:
+            continue
+
         is_disconnect = _is_client_disconnect(details)
-        if not is_disconnect and details != BACKEND_SENT:
+        if not is_disconnect and not backend_sent:
             bad_details_counts[(status, details)] += 1
 
         if status is None:
@@ -584,15 +616,13 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
         elif status >= 400:
             rejected += 1
         else:
-            if details != BACKEND_SENT:
+            if not backend_sent:
                 cut += 1
             if status not in (200, 202):
                 odd += 1
 
         if lat_parts is None:
             untimed += 1
-        elif is_slow:
-            slow += 1
 
     failed = [
         {"status": s, "details": d, "n": n}
@@ -1091,8 +1121,10 @@ def read_journal(
         if lines[0].started_ms >= start_line_floor_ms and not _is_start_line(lines[0]):
             raise Refused(f"process {proc} is missing its start line within 5 seconds of started_ms")
 
-    # Match systemd's "Started fastpath.service" lines 1-to-1 per node against
-    # processes starting within the journal read window (started_ms within 10s after).
+    # Match systemd's "Started fastpath.service" lines per node against
+    # processes starting within the journal read window, within
+    # SYSTEMD_START_WINDOW_MS (service.WarmStall).
+    read_end_ms = end_ms + THREE_MINUTES_MS
     for node in nodes:
         sys_starts = sorted(systemd_starts.get(node, ()))
         proc_starts = sorted(
@@ -1100,27 +1132,56 @@ def read_journal(
             for proc, lines in pass_by_proc.items()
             if lines[0].node == node and lines[0].started_ms >= start_line_floor_ms
         )
-        # A process started less than SYSTEMD_START_WINDOW_MS after the read
-        # begins may have its systemd line just before the read, where it
-        # cannot be seen; such a process is not matched.
-        while (
+        # A leading process started less than SYSTEMD_START_WINDOW_MS after the
+        # read begins may have its systemd line before the read, where it
+        # cannot be seen, provided no systemd line in the read precedes it.
+        if (
             proc_starts
             and proc_starts[0][0] < start_line_floor_ms + SYSTEMD_START_WINDOW_MS
             and (not sys_starts or proc_starts[0][0] < sys_starts[0])
         ):
             proc_starts.pop(0)
-        if len(sys_starts) != len(proc_starts):
-            raise Refused(
-                f"node {node} has {len(sys_starts)} systemd start lines for "
-                f"{len(proc_starts)} processes started in the read"
-            )
-        for sys_ms, (proc_started_ms, proc) in zip(sys_starts, proc_starts, strict=True):
-            delta = proc_started_ms - sys_ms
-            if delta < 0 or delta > SYSTEMD_START_WINDOW_MS:
+
+        # Match each process to the latest unmatched systemd start line at or
+        # before its started_ms within SYSTEMD_START_WINDOW_MS. Scanning
+        # processes from latest to earliest always finds a valid 1-to-1
+        # matching when one exists, even when two restarts are closer than the
+        # startup bound.
+        matched_sys: set[int] = set()
+        for proc_started_ms, proc in reversed(proc_starts):
+            match_idx: int | None = None
+            for idx in range(len(sys_starts) - 1, -1, -1):
+                if idx in matched_sys:
+                    continue
+                sys_ms = sys_starts[idx]
+                if sys_ms > proc_started_ms:
+                    continue
+                if proc_started_ms - sys_ms <= SYSTEMD_START_WINDOW_MS:
+                    match_idx = idx
+                break
+            if match_idx is None:
                 raise Refused(
-                    f"node {node} process {proc} started_ms {proc_started_ms} does not match "
-                    f"systemd start at {sys_ms} within {SYSTEMD_START_WINDOW_MS} ms"
+                    f"node {node} process {proc} started_ms {proc_started_ms} has no matching "
+                    f"systemd start within {SYSTEMD_START_WINDOW_MS} ms"
                 )
+            matched_sys.add(match_idx)
+
+        unmatched_sys = [idx for idx in range(len(sys_starts)) if idx not in matched_sys]
+        # Mirror the read's start: a trailing systemd start line less than
+        # SYSTEMD_START_WINDOW_MS before the read ends, after every process
+        # started in the read, need not yet have a process in the read.
+        if (
+            unmatched_sys
+            and unmatched_sys[-1] == len(sys_starts) - 1
+            and read_end_ms - sys_starts[unmatched_sys[-1]] < SYSTEMD_START_WINDOW_MS
+            and (not proc_starts or sys_starts[unmatched_sys[-1]] > proc_starts[-1][0])
+        ):
+            unmatched_sys.pop()
+
+        if unmatched_sys:
+            raise Refused(
+                f"node {node} has {len(unmatched_sys)} unmatched systemd start lines in the read"
+            )
 
     for proc, slines in settle_by_proc.items():
         if proc in pass_by_proc:
@@ -1448,6 +1509,13 @@ def _evaluate_hard(
     }
     if totals_odd_status:
         stop_reasons.append(f"totals has statuses below 400 other than 200 and 202: {totals_odd_status}")
+    totals_failed_status = {
+        code: count
+        for code, count in totals.status.items()
+        if count > 0 and code != "none" and int(code) >= 500 and int(code) != 503
+    }
+    if totals_failed_status:
+        stop_reasons.append(f"totals has 5xx statuses other than 503: {totals_failed_status}")
 
     reasons = list(stop_reasons)
     if stop_reasons:
@@ -1473,6 +1541,7 @@ def _evaluate_hard(
         "other_failed": other_lb.failed,
         "other_unanswered": other_lb.unanswered,
         "totals_odd_status": totals_odd_status,
+        "totals_failed_status": totals_failed_status,
     }
 
 
@@ -1531,14 +1600,19 @@ def evaluate(
             gates[name] = {"state": "skipped"}
     else:
         no_passes = totals.narrow_passes == 0
+        min_passes = COUNT_MINIMUMS[weight]
 
-        # added: conservative bound for met, opposite bound for missed, not_met between.
+        # added: conservative bound for met; opposite bound for missed uses at
+        # least min_passes so an early overage that the qualifying count could
+        # still absorb stays not_met instead of failing, while an overage past
+        # the allowance at min_passes still fails at once.
+        miss_passes = max(totals.passes, min_passes)
         max_25 = totals.narrow_passes // 10
         max_100 = totals.narrow_passes // 100
         max_250 = totals.narrow_passes // 500
-        miss_max_25 = totals.passes // 10
-        miss_max_100 = totals.passes // 100
-        miss_max_250 = totals.passes // 500
+        miss_max_25 = miss_passes // 10
+        miss_max_100 = miss_passes // 100
+        miss_max_250 = miss_passes // 500
         if (
             not no_passes
             and totals.over_25ms <= max_25
@@ -1578,7 +1652,6 @@ def evaluate(
         }
 
         # count: narrow completed passes reach the step's minimum.
-        min_passes = COUNT_MINIMUMS[weight]
         cnt_state = "met" if totals.narrow_passes >= min_passes else "not_met"
         gates["count"] = {
             "state": cnt_state,
@@ -1653,8 +1726,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.scope == "hour" and span_ms != HOUR_MS:
             raise Refused("--scope hour requires a span of exactly one hour")
         if args.previous_end is not None:
-            if args.scope != "hour":
-                raise Refused("--previous-end is only valid for --scope hour")
             prev_end_ms = parse_utc_ms(args.previous_end)
             if start_ms != prev_end_ms:
                 raise Refused(

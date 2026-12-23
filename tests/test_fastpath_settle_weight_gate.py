@@ -60,10 +60,41 @@ def _wrap_lb(hour_iso: str, entries: list[dict[str, Any]], *, backend: str = gat
     }
 
 
-def _url_map_json(edge_weight: int, other_weight: int | None = None, *, timeout_seconds: Any = "24") -> dict[str, Any]:
+GATEWAY_HOSTS = (
+    "allyrouter.com",
+    "eu.trustedrouter.com",
+    "status-eu.trustedrouter.com",
+    "status-us.trustedrouter.com",
+    "status.allyrouter.com",
+    "status.trustedrouter.com",
+    "status.uptimerouter.com",
+    "trust.allyrouter.com",
+    "trust.trustedrouter.com",
+    "trust.uptimerouter.com",
+    "trustedrouter.com",
+    "uptimerouter.com",
+    "www.allyrouter.com",
+    "www.trustedrouter.com",
+    "www.uptimerouter.com",
+)
+
+
+def _url_map_json(
+    edge_weight: int,
+    other_weight: int | None = None,
+    *,
+    timeout_seconds: Any = "24",
+    host_rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     c1_weight = 100 - edge_weight if other_weight is None else other_weight
+    rules = (
+        [{"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"}]
+        if host_rules is None
+        else host_rules
+    )
     return {
         "name": "trusted-router-control-map",
+        "hostRules": rules,
         "pathMatchers": [
             {
                 "name": "trusted-router-service-surfaces",
@@ -100,7 +131,7 @@ def _lb(
     status: int | None = 200,
     latency: str | None = "0.100s",
     details: str | None = "response_sent_by_backend",
-    severity: str | None = "INFO",
+    severity: str | None = "AUTO",
     preview: bool = False,
     *,
     backend: str | None = gate.EDGE_BACKEND,
@@ -122,7 +153,9 @@ def _lb(
     if preview:
         payload["previewSecurityPolicy"] = {"name": "edge"}
     entry: dict[str, Any] = {"httpRequest": req, "jsonPayload": payload}
-    if severity is not None:
+    if severity == "AUTO":
+        entry["severity"] = "WARNING" if (status is None or status >= 400) else "INFO"
+    elif severity is not None:
         entry["severity"] = severity
     if timestamp is not None:
         entry["timestamp"] = timestamp
@@ -144,7 +177,7 @@ def _other_lb(
     status: int | None = 200,
     latency: str | None = "0.100s",
     details: str | None = "response_sent_by_backend",
-    severity: str | None = "INFO",
+    severity: str | None = "AUTO",
     preview: bool = False,
     *,
     timestamp: str | None = MID_ISO,
@@ -720,6 +753,7 @@ def test_configured_weight_replaces_measured_traffic_share(
         "sum_not_100": _url_map_json(50, 40),
         "bad_timeout": _url_map_json(50, timeout_seconds="8"),
         "wrong_backend": {
+            "hostRules": [{"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"}],
             "pathMatchers": [
                 {
                     "name": "trusted-router-service-surfaces",
@@ -736,7 +770,7 @@ def test_configured_weight_replaces_measured_traffic_share(
                         }
                     ],
                 }
-            ]
+            ],
         },
     }
     for label, obj in bad_maps.items():
@@ -1132,6 +1166,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         )
         assert code_bp == 2 and out_bp is None, bad_prev
 
+    # On --scope pool, --previous-end is accepted when matching --start and refused on a gap.
     code_pool_prev, out_pool_prev, err_pool_prev = _run_gate(
         tmp_path,
         capsys,
@@ -1144,7 +1179,22 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
     )
-    assert code_pool_prev == 2 and out_pool_prev is None and "--scope hour" in err_pool_prev
+    assert code_pool_prev == 0 and out_pool_prev is not None, err_pool_prev
+    assert out_pool_prev["previous_end"] == HOUR2_ISO
+
+    code_pool_gap, out_pool_gap, err_pool_gap = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=gap_start,
+        end=gap_end,
+        previous_end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
+    )
+    assert code_pool_gap == 2 and out_pool_gap is None and "does not match --previous-end" in err_pool_gap
 
     # Continuous apply-holding hour [11:00, 12:00) with --previous-end 11:00 passes when
     # clean (including equivalent +00:00 formatting) and stops (exit 4) when a difference
@@ -1185,7 +1235,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
     assert out_1109["gates"]["comparison"]["differs_delta"] == 1
     assert out_1109["gates"]["comparison"]["differs_lines"] == 1
 
-    # Step 50's pool still starts at its own apply (11:20) without --previous-end.
+    # First step's pool may omit --previous-end.
     code_pool50, out_pool50, _ = _run_gate(
         tmp_path,
         capsys,
@@ -1840,7 +1890,7 @@ def test_systemd_start_lines_match_processes_one_to_one(
         _start_pass_entry(NODES[0], "b", t1 + 50_000),
         _pass_entry(NODES[0], "b", t1 + 50_000, t2, added={"le_5ms": 150}, last=1),
         _settle_entry(NODES[0], "b", t2, totals={"arrived": 150, "same": 150}, last=1),
-        _systemd_start_entry(NODES[0], t2 - 10_000),  # exact 10s before started_ms
+        _systemd_start_entry(NODES[0], t2 - gate.SYSTEMD_START_WINDOW_MS),  # exact startup bound before started_ms
         _start_pass_entry(NODES[0], "c", t2, at_ms=t2 + 5_000),
         _pass_entry(NODES[0], "c", t2, t3, added={"le_5ms": 150}, last=1),
         _settle_entry(NODES[0], "c", t3, totals={"arrived": 150, "same": 150}, last=1),
@@ -1858,7 +1908,7 @@ def test_systemd_start_lines_match_processes_one_to_one(
     # Finding 10 exact case: an intervening process starts inside the 50s gap (systemd logs
     # "Started fastpath.service" at t1 + 10s), crashes before its first minute, and its pass
     # start line is lost -> unmatched systemd start line refuses the read (exit 2).
-    for hidden_at in (t1 + 10_000, t1 + 45_000):  # t1 + 45s is even within 10s of b; 1-to-1 still refuses!
+    for hidden_at in (t1 + 10_000, t1 + 45_000):  # t1 + 45s is even within bound of b; 1-to-1 still refuses!
         hidden_crash = chain + [_systemd_start_entry(NODES[0], hidden_at)]
         code_hc, out_hc, _ = _run_gate(
             tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=hidden_crash + p2
@@ -1880,8 +1930,8 @@ def test_systemd_start_lines_match_processes_one_to_one(
     )
     assert code_wn == 2 and out_wn is None
 
-    # Systemd start line 10,001 ms before started_ms or 1 ms after started_ms -> refused (exit 2).
-    for bad_sys_at in (t2 - 10_001, t2 + 1):
+    # Systemd start line 1 ms past the startup bound before started_ms or 1 ms after started_ms -> refused (exit 2).
+    for bad_sys_at in (t2 - gate.SYSTEMD_START_WINDOW_MS - 1, t2 + 1):
         bad_win = list(chain)
         bad_win[10] = _systemd_start_entry(NODES[0], bad_sys_at)
         code_bw, out_bw, _ = _run_gate(
@@ -1981,7 +2031,7 @@ def test_holding_rules_and_no_hourly_statistical_gates(
     flat = " ".join(step5.split())
     for required in (
         "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once",
-        "The pool, from the step's own start to the latest hour's end, is read every hour",
+        "The pool, from the step's pool start to the latest hour's end, is read every hour",
         "it fails at once when a pool gate is missed (exit `1`)",
         "and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing.",
         "No rate gate or hourly statistical gate remains.",
@@ -2206,10 +2256,12 @@ def test_start_lines_and_unclean_stop_coverage(
     code_ns, out_ns, _ = _run_gate(tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=near_s + p2)
     assert code_ns == 0 and out_ns is not None and out_ns["totals"]["passes"] == 1000
 
-    # A process started less than 10 s after the read begins (S - 5m) may have
-    # its systemd line just before the read; from 10 s on it must be matched.
+    # A process started less than SYSTEMD_START_WINDOW_MS after the read begins
+    # (S - 5m) may have its systemd line just before the read; from the bound on
+    # it must be matched.
+    win = gate.SYSTEMD_START_WINDOW_MS
     for offset_ms, with_systemd, want in (
-        (0, False, 0), (9_999, False, 0), (10_000, False, 2), (10_000, True, 0), (9_999, True, 0),
+        (0, False, 0), (win - 1, False, 0), (win, False, 2), (win, True, 0), (win - 1, True, 0),
     ):
         started = START_MS - 5 * MINUTE + offset_ms
         at_read_start = [
@@ -2291,7 +2343,7 @@ def test_lb_selection_by_completion_across_overlap_and_boundaries(
         capsys,
         weight=0,
         scope="hour",
-        edge_lb=[_lb(200, None, timestamp="2026-12-22T09:59:59Z")],
+        edge_lb=[_lb(200, None, severity="WARNING", timestamp="2026-12-22T09:59:59Z")],
         other_lb=[],
         journal=_steady_journal(0, 0),
     )
@@ -2302,7 +2354,7 @@ def test_lb_selection_by_completion_across_overlap_and_boundaries(
         capsys,
         weight=0,
         scope="hour",
-        edge_lb=[_lb(200, None, timestamp=START_ISO)],
+        edge_lb=[_lb(200, None, severity="WARNING", timestamp=START_ISO)],
         other_lb=[],
         journal=_steady_journal(0, 0),
     )
@@ -2469,7 +2521,7 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
         "fall before the read's five-minute lookback."
     ) in flat
-    assert "Every later step's pool starts at its own apply (the infra apply's `Apply complete`), while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat
+    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat
     assert "only the first step applied after the timing release" not in flat
     assert "at the first hour that begins after that node started it." not in flat
 
@@ -2845,10 +2897,14 @@ def test_lb_classification_ignores_quick_successes_and_counts_adverse(
         _lb(200, "0.300s"),
         _lb(200, "0.499s"),
         _lb(200, "0.320s"),
+        _lb(204, "0.040s"),
         _lb(302, "0.040s"),
+        _lb(200, None, severity="INFO"),
+        _lb(None, "0.050s", "response_sent_by_backend", severity="INFO"),
     ]
     whole = [
-        _lb(200, None),
+        _lb(200, None, severity="WARNING"),
+        _lb(302, "0.040s", severity="WARNING"),
         _lb(None, "0.020s", "client_disconnected_before_any_response"),
         _lb(None, None, "internal_error"),
         _lb(200, "0.010s", severity="WARNING"),
@@ -3223,22 +3279,27 @@ def test_hard_gate_stop_conditions_and_exit_code_precedence(
     assert code_ok == 0 and out_ok is not None and out_ok["gates"]["hard"]["state"] == "met"
 
     stop_cases: list[tuple[str, dict[str, Any]]] = [
-        ("edge_untimed", {"edge_lb": [_lb(200, None)]}),
-        ("edge_odd", {"edge_lb": [_lb(302, "0.050s")]}),
-        ("other_untimed", {"other_lb": [_other_lb(200, None)]}),
-        ("other_odd", {"other_lb": [_other_lb(204, "0.050s")]}),
+        ("edge_untimed_warning", {"edge_lb": [_lb(200, None, severity="WARNING")]}),
+        ("edge_odd_warning", {"edge_lb": [_lb(302, "0.050s", severity="WARNING")]}),
+        ("edge_odd_not_backend_sent", {"edge_lb": [_lb(204, "0.050s", "client_disconnected_after_partial_response", severity="INFO")]}),
+        ("other_untimed_warning", {"other_lb": [_other_lb(200, None, severity="WARNING")]}),
+        ("other_odd_warning", {"other_lb": [_other_lb(204, "0.050s", severity="WARNING")]}),
         ("edge_502", {"edge_lb": [_lb(502, "0.100s", "response_sent_by_backend")]}),
         ("edge_502_disconnect", {"edge_lb": [_lb(502, "0.100s", "client_disconnected_after_partial_response")]}),
         ("edge_balancer_503", {"edge_lb": [_lb(503, "0.100s", "failed_to_pick_backend")]}),
         ("edge_throttled", {"edge_lb": [_lb(429, "0.010s")]}),
         ("edge_unanswered_internal", {"edge_lb": [_lb(None, "0.010s", "internal_error")]}),
-        ("edge_unanswered_backend_sent", {"edge_lb": [_lb(None, "0.010s", "response_sent_by_backend")]}),
+        ("edge_unanswered_backend_sent_warning", {"edge_lb": [_lb(None, "0.010s", "response_sent_by_backend", severity="WARNING")]}),
         ("edge_bad_details_backend_cut", {"edge_lb": [_lb(200, "0.100s", "backend_connection_closed_before_data_sent_to_client")]}),
         ("edge_bad_details_none", {"edge_lb": [_lb(200, "0.100s", None)]}),
         ("edge_bad_details_armor", {"edge_lb": [_lb(403, "0.010s", "denied_by_security_policy")]}),
         ("other_balancer_504", {"other_lb": [_other_lb(504, "24.000s", "backend_timeout")]}),
         ("other_unanswered_internal", {"other_lb": [_other_lb(None, "0.010s", "internal_error")]}),
-        ("totals_odd_status", {"journal": _steady_journal(1, 0, status_n1={"302": 1})}),
+        ("totals_odd_status_204", {"journal": _steady_journal(1, 0, status_n1={"204": 1})}),
+        ("totals_odd_status_302", {"journal": _steady_journal(1, 0, status_n1={"302": 1})}),
+        ("totals_500_status", {"journal": _steady_journal(1, 0, status_n1={"500": 1})}),
+        ("totals_502_status", {"journal": _steady_journal(1, 0, status_n1={"502": 1})}),
+        ("totals_504_status", {"journal": _steady_journal(1, 0, status_n1={"504": 1})}),
     ]
     for label, overrides in stop_cases:
         call_kwargs: dict[str, Any] = {"journal": _steady_journal(0, 0), **overrides}
@@ -3314,11 +3375,11 @@ def test_added_and_count_gate_boundaries(tmp_path: Path, capsys: pytest.CaptureF
 
     for passes, bucket, count, want in (
         (9, "le_50ms", 0, "met"),
-        (9, "le_50ms", 1, "missed"),
+        (9, "le_50ms", 1, "not_met"),
         (10, "le_50ms", 1, "met"),
-        (10, "le_50ms", 2, "missed"),
+        (10, "le_50ms", 2, "not_met"),
         (99, "le_250ms", 0, "met"),
-        (99, "le_250ms", 1, "missed"),
+        (99, "le_250ms", 1, "not_met"),
         (100, "le_250ms", 1, "met"),
         (100, "le_250ms", 2, "missed"),
         (499, "le_1s", 0, "met"),
@@ -3553,3 +3614,687 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         sub.mkdir()
         fres = subprocess.run([bash, "-c", block], cwd=sub, env=fail_env, capture_output=True, text=True, check=False)  # noqa: S603
         assert fres.returncode != 0 and fres.stdout.strip() == "", (name, fres.returncode, fres.stdout, fres.stderr)
+
+
+def test_contiguous_pools_catch_pass_between_qualify_and_apply(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pools are contiguous: each later step starts at the end of the read that
+    qualified the previous step, so slow settles between qualification and the
+    next weight apply fall into the next step's pool and fail it."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert "Pools are contiguous: each step's pool starts at the end of the read that qualified the step before it" in flat
+    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool" in flat
+
+    # Weight 5 qualifies at 11:00 on [10:00, 11:00).
+    code_w5, out_w5, err_w5 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(250, 250, start_ms=START_MS, end_ms=END_MS),
+    )
+    assert code_w5 == 0 and out_w5 is not None, err_w5
+
+    # Weight 50 applies at 11:20. Trying to start its pool at 11:20 with
+    # --previous-end 11:00 is refused because of the gap.
+    apply_start = "2026-12-22T11:20:00Z"
+    apply_end = "2026-12-22T12:20:00Z"
+    apply_s_ms, apply_e_ms = gate.parse_utc_ms(apply_start), gate.parse_utc_ms(apply_end)
+    code_gap, out_gap, err_gap = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=apply_start,
+        end=apply_end,
+        previous_end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(500, 500, start_ms=apply_s_ms, end_ms=apply_e_ms),
+    )
+    assert code_gap == 2 and out_gap is None
+    assert "does not match --previous-end" in err_gap
+
+    # Two settles adding 1.1 s land at 11:09 and 11:10, between 11:00 and 11:20.
+    # All settles after 11:20 are fast. The continuous hourly read [11:00, 12:00)
+    # skips added and passes, while weight 50's contiguous pool [11:00, 12:00)
+    # with --previous-end 11:00 catches both passes and fails with exit 1.
+    started = START_MS - 10 * MINUTE
+    t_1109 = gate.parse_utc_ms("2026-12-22T11:09:00Z")
+    t_1110 = gate.parse_utc_ms("2026-12-22T11:10:00Z")
+    t_1120 = gate.parse_utc_ms("2026-12-22T11:20:00Z")
+    p2_h2 = _steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
+    gap_passes_journal = [
+        _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, t_1109, added={"le_5ms": 350, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1110, added={"le_5ms": 350, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, t_1120, added={"le_5ms": 350, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 848, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 848, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", END_MS + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 850, "same": 850}),
+    ] + p2_h2
+    cmp_h2 = [
+        _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[1], "p2", END_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600}),
+    ]
+
+    code_hr, out_hr, err_hr = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="hour",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        previous_end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=gap_passes_journal,
+        compare=cmp_h2,
+    )
+    assert code_hr == 0 and out_hr is not None, err_hr
+    assert out_hr["gates"]["added"]["state"] == "skipped"
+
+    code_pool, out_pool, err_pool = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        previous_end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=gap_passes_journal,
+    )
+    assert code_pool == 1 and out_pool is not None, err_pool
+    assert out_pool["previous_end"] == END_ISO
+    assert out_pool["gates"]["added"]["state"] == "missed"
+    assert out_pool["gates"]["added"]["narrow_over_1s"] == 2
+
+    # Clean contiguous pool [11:00, 12:00) with --previous-end 11:00 succeeds.
+    code_clean, out_clean, err_clean = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        previous_end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
+    )
+    assert code_clean == 0 and out_clean is not None, err_clean
+    assert out_clean["previous_end"] == END_ISO
+
+
+def test_answer_statuses_from_edge_totals_and_logging_sampling_exclusions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Edge answer statuses come whole from pass totals (odd < 400 and non-503
+    5xx stop, while 503 is allowed); the LB log is read only for entries the
+    backend did not send or entries at WARNING and above; no exclusion in
+    infra/logging_sampling.tf can drop any entry class the gate counts."""
+    from tests import test_logging_sampling as sampling
+
+    # 1. Read infra/logging_sampling.tf directly and compile every exclusion.
+    tf_text = (ROOT / "infra" / "logging_sampling.tf").read_text(encoding="utf-8")
+    exclusion_names = re.findall(r'resource\s+"google_logging_project_exclusion"\s+"([a-z0-9_]+)"', tf_text)
+    assert "sample_edge_lb_request_successes" in exclusion_names
+    assert "sample_control_terminal_c1_lb_request_successes" in exclusion_names
+
+    compiled: list[tuple[str, Any]] = []
+    for name in exclusion_names:
+        start = tf_text.index(f'resource "google_logging_project_exclusion" "{name}"')
+        body_start = tf_text.index("<<-EOT", start) + len("<<-EOT")
+        body_end = tf_text.index("EOT", body_start)
+        compiled.append((name, sampling._Parser(tf_text[body_start:body_end]).parse()))
+
+    def matching_exclusions(log_entry: dict[str, Any]) -> list[str]:
+        hits: list[str] = []
+        for name, ast in compiled:
+            if sampling._eval(ast, log_entry, False) or sampling._eval(ast, log_entry, True):
+                hits.append(name)
+        return hits
+
+    # 2. Verify non-vacuity: sample_edge_lb_request_successes drops fast INFO
+    # backend-sent 204, 302, untimed 200, and unanswered entries.
+    for sampled_case in (
+        _lb(204, "0.050s", "response_sent_by_backend", severity="INFO"),
+        _lb(302, "0.050s", "response_sent_by_backend", severity="INFO"),
+        _lb(200, None, "response_sent_by_backend", severity="INFO"),
+        _lb(None, "0.050s", "response_sent_by_backend", severity="INFO"),
+    ):
+        log_entry = {"logName": sampling.PROJECT_LOGS + "requests", **sampled_case}
+        assert "sample_edge_lb_request_successes" in matching_exclusions(log_entry), sampled_case
+        # Gate ignores every one of these sampled LB entries.
+        assert gate.summarize_lb([sampled_case]) == gate.summarize_lb([]), sampled_case
+
+    # 3. Exhaustive matrix over both backends: any entry that changes LBSummary
+    # or hard-gate evaluation must match ZERO exclusions in logging_sampling.tf.
+    empty_lb = gate.summarize_lb([])
+    clean_totals = gate.SpanTotals(
+        processes=2,
+        passes=100,
+        narrow_passes=100,
+        aborted=0,
+        cut=0,
+        added={b: (100 if b == "le_5ms" else 0) for b in gate.ADDED_BUCKETS},
+        narrow_added={b: (100 if b == "le_5ms" else 0) for b in gate.ADDED_BUCKETS},
+        status={"200": 100},
+        over_25ms=0,
+        over_100ms=0,
+        over_250ms=0,
+        over_1s=0,
+        narrow_over_25ms=0,
+        narrow_over_100ms=0,
+        narrow_over_250ms=0,
+        narrow_over_1s=0,
+    )
+    clean_hard = gate._evaluate_hard(empty_lb, empty_lb, clean_totals)
+
+    statuses: tuple[int | None, ...] = (None, 200, 202, 204, 302, 400, 403, 429, 500, 502, 503, 504)
+    latencies: tuple[str | None, ...] = (None, "0.050s", "1.000s")
+    details_opts: tuple[str | None, ...] = (
+        None,
+        "response_sent_by_backend",
+        "client_disconnected_before_any_response",
+        "client_disconnected_after_partial_response",
+        "backend_timeout",
+        "failed_to_pick_backend",
+        "denied_by_security_policy",
+        "internal_error",
+    )
+    severities: tuple[str | None, ...] = (None, "DEFAULT", "INFO", "NOTICE", "WARNING", "ERROR")
+    counted_classes = 0
+    for backend in (gate.EDGE_BACKEND, gate.OTHER_BACKEND):
+        for status in statuses:
+            for latency in latencies:
+                for details in details_opts:
+                    for severity in severities:
+                        for preview in (False, True):
+                            entry = _lb(
+                                status,
+                                latency,
+                                details,
+                                severity=severity,
+                                preview=preview,
+                                backend=backend,
+                            )
+                            summary = gate.summarize_lb([entry])
+                            hard_as_edge = gate._evaluate_hard(summary, empty_lb, clean_totals)
+                            hard_as_other = gate._evaluate_hard(empty_lb, summary, clean_totals)
+                            if summary != empty_lb or hard_as_edge != clean_hard or hard_as_other != clean_hard:
+                                counted_classes += 1
+                                log_entry = {"logName": sampling.PROJECT_LOGS + "requests", **entry}
+                                hits = matching_exclusions(log_entry)
+                                assert not hits, (
+                                    f"gate-counted entry for {backend} matches sampling exclusions {hits}: {entry}"
+                                )
+    assert counted_classes > 0
+
+    # 4. Every fastpath_journal line type the gate reads matches zero exclusions.
+    journal_entries = [
+        _pass_entry(NODES[0], "p1", START_MS, START_MS + MINUTE),
+        _settle_entry(NODES[0], "p1", START_MS + MINUTE, totals={"arrived": 1, "same": 1}),
+        _systemd_start_entry(NODES[0], START_MS),
+        _differs_entry(NODES[0], START_MS + MINUTE),
+    ]
+    for jentry in journal_entries:
+        jlog = {
+            "logName": sampling.PROJECT_LOGS + "fastpath_journal",
+            "resource": {"type": "gce_instance", "labels": {}},
+            "severity": "INFO",
+            **jentry,
+        }
+        assert not matching_exclusions(jlog), jentry
+
+    # 5. Edge pass totals catch odd statuses (< 400 other than 200/202) and
+    # non-503 5xx whole even when edge_lb is empty; Python 503 is allowed.
+    for code_str, field in (
+        ("204", "totals_odd_status"),
+        ("302", "totals_odd_status"),
+        ("500", "totals_failed_status"),
+        ("502", "totals_failed_status"),
+        ("504", "totals_failed_status"),
+    ):
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(1, 0, status_n1={code_str: 1}),
+        )
+        assert rc == 4 and out is not None, (code_str, err)
+        assert out["gates"]["hard"]["state"] == "stop", code_str
+        assert out["gates"]["hard"][field] == {code_str: 1}, (code_str, out["gates"]["hard"])
+
+    rc_503, out_503, err_503 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="hour",
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(1, 0, status_n1={"503": 1}),
+    )
+    assert rc_503 == 0 and out_503 is not None, err_503
+    assert out_503["gates"]["hard"]["state"] == "met"
+    assert out_503["gates"]["hard"]["totals_failed_status"] == {}
+
+    # 6. Unknown severity string is refused (exit 2).
+    rc_bad_sev, out_bad_sev, err_bad_sev = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="hour",
+        edge_lb=[_lb(200, "0.100s", severity="BOGUS")],
+        other_lb=[],
+        journal=_steady_journal(0, 0),
+    )
+    assert rc_bad_sev == 2 and out_bad_sev is None and "severity" in err_bad_sev
+
+
+def test_early_added_overage_absorbable_by_minimum_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before a pool reaches its step's minimum qualifying count, an added
+    count above the current allowance stays not_met unless it already exceeds
+    the allowance at the minimum count; at or after the minimum count, the
+    existing wide-pass bound governs."""
+    # Exact review scenario at weight 1 (min 100): 20 passes an hour for five
+    # hours, one adding 120 ms (le_250ms), the rest under 25 ms. Hours 1-4 hold
+    # with exit 3 (not_met); hour 5 (100 passes) qualifies with exit 0.
+    for hours, passes, want_code, want_added, want_count in (
+        (1, 20, 3, "not_met", "not_met"),
+        (2, 40, 3, "not_met", "not_met"),
+        (3, 60, 3, "not_met", "not_met"),
+        (4, 80, 3, "not_met", "not_met"),
+        (5, 100, 0, "met", "met"),
+    ):
+        end_h = _ms_to_iso(START_MS + hours * HOUR)
+        end_h_ms = START_MS + hours * HOUR
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=end_h,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(
+                passes,
+                0,
+                added_n1={"le_5ms": passes - 1, "le_250ms": 1},
+                start_ms=START_MS,
+                end_ms=end_h_ms,
+            ),
+        )
+        assert rc == want_code and out is not None, (hours, passes, err)
+        assert out["gates"]["added"]["state"] == want_added, (hours, passes)
+        assert out["gates"]["count"]["state"] == want_count, (hours, passes)
+
+    # Both sides before the minimum qualifying count across weights and buckets:
+    # at or under the minimum-count allowance -> not_met (exit 3);
+    # strictly above the minimum-count allowance -> missed (exit 1).
+    cases: tuple[tuple[int, int, str, int, int, str], ...] = (
+        # weight 1 (min 100): allowances are 10 (>25ms), 1 (>100ms), 0 (>250ms), 1 (>1s)
+        (1, 20, "le_50ms", 10, 3, "not_met"),
+        (1, 20, "le_50ms", 11, 1, "missed"),
+        (1, 20, "le_250ms", 1, 3, "not_met"),
+        (1, 20, "le_250ms", 2, 1, "missed"),
+        (1, 20, "le_1s", 1, 1, "missed"),
+        # weight 5 (min 500): allowances are 50 (>25ms), 5 (>100ms), 1 (>250ms), 1 (>1s)
+        (5, 40, "le_250ms", 5, 3, "not_met"),
+        (5, 40, "le_250ms", 6, 1, "missed"),
+        (5, 40, "le_1s", 1, 3, "not_met"),
+        (5, 40, "le_1s", 2, 1, "missed"),
+        (5, 40, "gt_1s", 1, 3, "not_met"),
+        (5, 40, "gt_1s", 2, 1, "missed"),
+        # weight 50 (min 1000): allowances are 100 (>25ms), 10 (>100ms), 2 (>250ms), 1 (>1s)
+        (50, 40, "le_250ms", 10, 3, "not_met"),
+        (50, 40, "le_250ms", 11, 1, "missed"),
+        (50, 40, "le_1s", 2, 3, "not_met"),
+        (50, 40, "le_1s", 3, 1, "missed"),
+        (50, 40, "gt_1s", 1, 3, "not_met"),
+        (50, 40, "gt_1s", 2, 1, "missed"),
+        # At or after minimum count: wide_passes governs as before.
+        (1, 100, "le_250ms", 2, 1, "missed"),
+        (1, 200, "le_250ms", 2, 0, "met"),
+        (1, 200, "le_250ms", 3, 1, "missed"),
+        (1, 499, "le_1s", 1, 1, "missed"),
+        (5, 500, "le_1s", 1, 0, "met"),
+        (5, 500, "le_1s", 2, 1, "missed"),
+    )
+    for weight, passes, bucket, count, want_code, want_state in cases:
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(passes, 0, added_n1={"le_5ms": passes - count, bucket: count}),
+        )
+        assert rc == want_code and out is not None, (weight, passes, bucket, count, err)
+        assert out["gates"]["added"]["state"] == want_state, (weight, passes, bucket, count)
+
+
+def test_trailing_systemd_start_near_read_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Mirror of the read-start boundary: a trailing systemd start line less
+    than SYSTEMD_START_WINDOW_MS before the read ends (E + 3m) need not yet
+    have a process in the read; every earlier systemd line and every process
+    still must be matched."""
+    read_end_ms = END_MS + 3 * MINUTE
+    win = gate.SYSTEMD_START_WINDOW_MS
+
+    # Exact review case: systemd start at E + 2:59 while the new process's zero
+    # line lands after E + 3:00 (outside the read).
+    j_259 = _steady_journal(500, 500) + [_systemd_start_entry(NODES[0], read_end_ms - 1_000)]
+    rc_259, out_259, err_259 = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_259
+    )
+    assert rc_259 == 0 and out_259 is not None, err_259
+
+    # Exact boundary: (win - 1) ms before read end passes; exact win ms before
+    # read end is refused.
+    for before_end_ms, want in ((win - 1, 0), (win, 2), (win + 1, 2)):
+        j_bound = _steady_journal(500, 500) + [_systemd_start_entry(NODES[0], read_end_ms - before_end_ms)]
+        rc, _, err = _run_gate(tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_bound)
+        assert rc == want, (before_end_ms, err)
+
+    # Two unmatched systemd starts near the read end are refused (the earlier
+    # one must have exited without a process before the second started).
+    j_two_tail = _steady_journal(500, 500) + [
+        _systemd_start_entry(NODES[0], read_end_ms - 10_000),
+        _systemd_start_entry(NODES[0], read_end_ms - 1_000),
+    ]
+    rc_two, out_two, _ = _run_gate(tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_two_tail)
+    assert rc_two == 2 and out_two is None
+
+    # An unmatched systemd start near read end followed by a later matched
+    # process is refused (the earlier systemd line cannot wait past read end).
+    t_crash = read_end_ms - 30_000
+    t_real_sys = read_end_ms - 15_000
+    t_real_start = read_end_ms - 10_000
+    j_before_proc = _steady_journal(500, 500) + [
+        _systemd_start_entry(NODES[0], t_crash),
+        _systemd_start_entry(NODES[0], t_real_sys),
+        _start_pass_entry(NODES[0], "tail_p", t_real_start),
+    ]
+    rc_bp, out_bp, _ = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_before_proc
+    )
+    assert rc_bp == 2 and out_bp is None
+
+    # A process starting near read end without any systemd start line is still
+    # refused (every process must be matched).
+    j_proc_no_sys = _steady_journal(500, 500) + [_start_pass_entry(NODES[0], "tail_nosys", read_end_ms - 1_000)]
+    rc_pns, out_pns, _ = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_proc_no_sys
+    )
+    assert rc_pns == 2 and out_pns is None
+
+
+def test_configured_weight_reader_verifies_gateway_host_rules(tmp_path: Path) -> None:
+    """The configured-weight reader checks hostRules so moving a gateway host
+    to another path matcher (or omitting/wildcarding it) fails closed, while
+    unrelated Token Exchange hostRules still pass."""
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    weight_block = next(b for b in blocks if "url-maps describe trusted-router-control-map" in b)
+
+    # Reader's gateway host list matches infra/control_lb_url_map.tf.
+    tf_text = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    tf_match = re.search(
+        r'host_rule\s*\{\s*hosts\s*=\s*\[([^\]]*)\]\s*path_matcher\s*=\s*"trusted-router-service-surfaces"',
+        tf_text,
+        flags=re.S,
+    )
+    assert tf_match is not None
+    tf_hosts = set(re.findall(r'"([a-z0-9.-]+)"', tf_match.group(1)))
+    assert tf_hosts == set(GATEWAY_HOSTS)
+    for host in tf_hosts:
+        assert f'"{host}"' in weight_block, host
+
+    def run_reader(label: str, obj: dict[str, Any]) -> tuple[subprocess.CompletedProcess[str], Path]:
+        sub = tmp_path / f"hr_{label}"
+        sub.mkdir()
+        sbin = sub / "bin"
+        sbin.mkdir()
+        payload = json.dumps(obj)
+        (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
+        (sbin / "gcloud").chmod(0o755)
+        (sbin / "python3").symlink_to(sys.executable)
+        res = subprocess.run(  # noqa: S603
+            [bash, "-c", weight_block],
+            cwd=sub,
+            env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res, sub / "configured_weight.txt"
+
+    # Valid URL map with an unrelated Token Exchange host rule passes.
+    valid_with_exchange = _url_map_json(
+        50,
+        host_rules=[
+            {"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"},
+            {"hosts": ["nytokenexchange.com"], "pathMatcher": "exchange-new-york"},
+        ],
+    )
+    res_ok, out_ok = run_reader("valid_with_exchange", valid_with_exchange)
+    assert res_ok.returncode == 0 and res_ok.stdout == "", res_ok.stderr
+    assert out_ok.read_text(encoding="utf-8").strip() == "50"
+
+    # Exact review attack: trustedrouter.com moved to another matcher at weight
+    # 100 while trusted-router-service-surfaces still holds weight 50.
+    moved_primary = _url_map_json(
+        50,
+        host_rules=[
+            {
+                "hosts": [h for h in GATEWAY_HOSTS if h != "trustedrouter.com"],
+                "pathMatcher": "trusted-router-service-surfaces",
+            },
+            {"hosts": ["trustedrouter.com"], "pathMatcher": "other-matcher"},
+        ],
+    )
+    moved_primary["pathMatchers"].append(
+        {
+            "name": "other-matcher",
+            "pathRules": [
+                {
+                    "paths": ["/internal/gateway/settle"],
+                    "routeAction": {
+                        "timeout": {"seconds": "24"},
+                        "weightedBackendServices": [
+                            {
+                                "backendService": ".../trusted-router-control-terminal-c1-backend",
+                                "weight": 0,
+                            },
+                            {
+                                "backendService": ".../tr-fastpath-edge-backend",
+                                "weight": 100,
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+
+    bad_host_maps: dict[str, dict[str, Any]] = {
+        "moved_primary": moved_primary,
+        "moved_eu_host": _url_map_json(
+            50,
+            host_rules=[
+                {
+                    "hosts": [h for h in GATEWAY_HOSTS if h != "eu.trustedrouter.com"],
+                    "pathMatcher": "trusted-router-service-surfaces",
+                },
+                {"hosts": ["eu.trustedrouter.com"], "pathMatcher": "other-matcher"},
+            ],
+        ),
+        "missing_host_rules": {k: v for k, v in _url_map_json(50).items() if k != "hostRules"},
+        "empty_host_rules": _url_map_json(50, host_rules=[]),
+        "omitted_primary": _url_map_json(
+            50,
+            host_rules=[
+                {
+                    "hosts": [h for h in GATEWAY_HOSTS if h != "trustedrouter.com"],
+                    "pathMatcher": "trusted-router-service-surfaces",
+                }
+            ],
+        ),
+        "catch_all_other": _url_map_json(
+            50,
+            host_rules=[
+                {"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"},
+                {"hosts": ["*"], "pathMatcher": "other-matcher"},
+            ],
+        ),
+        "wildcard_domain_other": _url_map_json(
+            50,
+            host_rules=[
+                {"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"},
+                {"hosts": ["*.trustedrouter.com"], "pathMatcher": "other-matcher"},
+            ],
+        ),
+        "host_with_port_other": _url_map_json(
+            50,
+            host_rules=[
+                {"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"},
+                {"hosts": ["trustedrouter.com:443"], "pathMatcher": "other-matcher"},
+            ],
+        ),
+        "duplicate_host": _url_map_json(
+            50,
+            host_rules=[
+                {"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"},
+                {"hosts": ["trustedrouter.com"], "pathMatcher": "trusted-router-service-surfaces"},
+            ],
+        ),
+    }
+    for label, obj in bad_host_maps.items():
+        res_bad, out_bad = run_reader(label, obj)
+        assert res_bad.returncode != 0 and res_bad.stdout == "" and not out_bad.exists(), label
+
+
+def test_slow_warmup_and_close_restarts_systemd_matching(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SYSTEMD_START_WINDOW_MS matches service.WarmStall (135 s), so a 12 s
+    Spanner warmup passes while the 5 s start-line rule stays strict, and two
+    restarts closer together than the startup bound match 1-to-1 to their
+    latest unmatched systemd start lines."""
+    # Pin SYSTEMD_START_WINDOW_MS against fastpath/internal/service/service.go
+    # WarmStall (store.WarmSessionWait 2 min + StartDeadline 15 s = 135 s).
+    svc_text = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    store_text = (ROOT / "fastpath" / "internal" / "store" / "gatewayauth.go").read_text(encoding="utf-8")
+    aud_text = (ROOT / "fastpath" / "internal" / "auditor" / "deadline.go").read_text(encoding="utf-8")
+    assert "const WarmStall = store.WarmSessionWait + StartDeadline" in svc_text
+    assert "const StartDeadline = auditor.StoreDeadline" in svc_text
+    assert "const WarmSessionWait = 2 * time.Minute" in store_text
+    assert "const StoreDeadline = 15 * time.Second" in aud_text
+    assert gate.SYSTEMD_START_WINDOW_MS == 135_000
+    assert gate.START_LINE_WINDOW_MS == 5_000
+
+    p2 = _steady_journal(500, 500)[8:]
+    t_stop = START_MS + 20 * MINUTE
+
+    # 12 s warmup (systemd start at t_stop + 1s, edge started_ms at t_stop + 13s)
+    # passes, while a start line more than 5 s after started_ms still fails.
+    j_12s = [
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, t_stop, added={"le_5ms": 300}, last=1),
+        _settle_entry(NODES[0], "a", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "a", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "a", t_stop, totals={"arrived": 300, "same": 300}, last=1),
+        _systemd_start_entry(NODES[0], t_stop + 1_000),
+        _start_pass_entry(NODES[0], "b", t_stop + 13_000, at_ms=t_stop + 13_000 + 5_000),
+        _pass_entry(NODES[0], "b", t_stop + 13_000, END_MS - 30_000, added={"le_5ms": 300}),
+        _pass_entry(NODES[0], "b", t_stop + 13_000, END_MS + 30_000, added={"le_5ms": 300}),
+        _settle_entry(NODES[0], "b", END_MS - 30_000, totals={"arrived": 300, "same": 300}),
+        _settle_entry(NODES[0], "b", END_MS + 30_000, totals={"arrived": 300, "same": 300}),
+    ]
+    rc_12s, out_12s, err_12s = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_12s + p2
+    )
+    assert rc_12s == 0 and out_12s is not None, err_12s
+
+    j_12s_late_zero = list(j_12s)
+    j_12s_late_zero[7] = _start_pass_entry(NODES[0], "b", t_stop + 13_000, at_ms=t_stop + 13_000 + 5_001)
+    rc_lz, out_lz, _ = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_12s_late_zero + p2
+    )
+    assert rc_lz == 2 and out_lz is None
+
+    # Two restarts 30 s apart (closer than SYSTEMD_START_WINDOW_MS = 135 s),
+    # each with a 12 s warmup.
+    sys1 = t_stop + 1_000
+    start1 = sys1 + 12_000
+    stop1 = start1 + 15_000
+    sys2 = stop1 + 3_000  # 30 s after sys1, well inside 135 s
+    start2 = sys2 + 12_000
+    j_close = [
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, t_stop, added={"le_5ms": 200}, last=1),
+        _settle_entry(NODES[0], "a", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "a", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "a", t_stop, totals={"arrived": 200, "same": 200}, last=1),
+        _systemd_start_entry(NODES[0], sys1),
+        _start_pass_entry(NODES[0], "b", start1),
+        _pass_entry(NODES[0], "b", start1, stop1, added={"le_5ms": 100}, last=1),
+        _settle_entry(NODES[0], "b", stop1, totals={"arrived": 100, "same": 100}, last=1),
+        _systemd_start_entry(NODES[0], sys2),
+        _start_pass_entry(NODES[0], "c", start2),
+        _pass_entry(NODES[0], "c", start2, END_MS - 30_000, added={"le_5ms": 200}),
+        _pass_entry(NODES[0], "c", start2, END_MS + 30_000, added={"le_5ms": 200}),
+        _settle_entry(NODES[0], "c", END_MS - 30_000, totals={"arrived": 200, "same": 200}),
+        _settle_entry(NODES[0], "c", END_MS + 30_000, totals={"arrived": 200, "same": 200}),
+    ]
+    rc_close, out_close, err_close = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_close + p2
+    )
+    assert rc_close == 0 and out_close is not None, err_close
+    assert out_close["totals"]["processes"] == 4
+    assert out_close["totals"]["passes"] == 900
+
+    # Missing the second systemd start line must fail even though sys1 is
+    # within 135 s of c's started_ms (1-to-1 matching refuses reuse of sys1).
+    j_close_no_sys2 = [e for i, e in enumerate(j_close) if i != 10]
+    rc_ns2, out_ns2, _ = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_close_no_sys2 + p2
+    )
+    assert rc_ns2 == 2 and out_ns2 is None
+
+    # Adding an intervening crashed systemd start between b and c (still closer
+    # than 135 s) must fail.
+    j_close_crash = j_close + [_systemd_start_entry(NODES[0], stop1 + 1_000)]
+    rc_cr, out_cr, _ = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_close_crash + p2
+    )
+    assert rc_cr == 2 and out_cr is None

@@ -773,8 +773,11 @@ difference). Record the end of each completed hour read in
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}` and pass it as `--previous-end` to
 the next hour read (omit `--previous-end` only on the first hour of the first
 step). At every positive weight (`1`, `5`, `50`, `100`), also read the step's
-pool (`--scope pool`, every hour of the step so far from the step's own start
-to the latest hour's end). At the step's apply and at every read, read the
+pool (`--scope pool`, every hour of the step so far from the step's pool start
+to the latest hour's end). Pools are contiguous: each step's pool starts at
+the end of the read that qualified the step before it (not at the next
+weight's apply; the first step's starts as below), so every pass is in exactly
+one pool. At the step's apply and at every read, read the
 live settle route weights from `trusted-router-control-map`, each backend's
 load balancer request logs (`tr-fastpath-edge-backend` and
 `trusted-router-control-terminal-c1-backend`), the nodes' journal totals and
@@ -783,9 +786,10 @@ and run `scripts/fastpath/settle_weight_gate.py`. A nonzero exit of any read
 is a failed read.
 
 Configured settle route weight read (run at apply and at every read; describes
-`trusted-router-control-map`, confirms the `/internal/gateway/settle` rule in
-`trusted-router-service-surfaces` keeps the 24 s timeout and splits 100 total
-weight between `tr-fastpath-edge-backend` and
+`trusted-router-control-map`, confirms every gateway host in `hostRules` maps
+to `trusted-router-service-surfaces`, confirms the `/internal/gateway/settle`
+rule in `trusted-router-service-surfaces` keeps the 24 s timeout and splits
+100 total weight between `tr-fastpath-edge-backend` and
 `trusted-router-control-terminal-c1-backend`, and writes the edge's configured
 weight to `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`):
 
@@ -799,7 +803,45 @@ weight to `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`):
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     data = json.load(handle)
-matchers = [m for m in data.get("pathMatchers", []) if m.get("name") == "trusted-router-service-surfaces"]
+matcher_name = "trusted-router-service-surfaces"
+gateway_domains = ("trustedrouter.com", "allyrouter.com", "uptimerouter.com")
+gateway_hosts = {
+    "trustedrouter.com", "eu.trustedrouter.com", "allyrouter.com", "uptimerouter.com",
+    "www.trustedrouter.com", "www.allyrouter.com", "www.uptimerouter.com",
+    "status.trustedrouter.com", "status-us.trustedrouter.com", "status-eu.trustedrouter.com",
+    "status.allyrouter.com", "status.uptimerouter.com",
+    "trust.trustedrouter.com", "trust.allyrouter.com", "trust.uptimerouter.com",
+}
+host_rules = data.get("hostRules")
+if not isinstance(host_rules, list) or not host_rules:
+    raise SystemExit("hostRules missing or empty")
+host_matchers = {}
+for rule in host_rules:
+    if not isinstance(rule, dict):
+        raise SystemExit(f"invalid hostRule: {rule!r}")
+    pm = rule.get("pathMatcher")
+    hosts = rule.get("hosts")
+    if not isinstance(pm, str) or not pm or not isinstance(hosts, list) or not hosts:
+        raise SystemExit(f"invalid hostRule: {rule!r}")
+    for raw_host in hosts:
+        if not isinstance(raw_host, str) or not raw_host:
+            raise SystemExit(f"invalid host in hostRule: {raw_host!r}")
+        host = raw_host.strip().lower().rstrip(".")
+        if not host or host in host_matchers:
+            raise SystemExit(f"empty or duplicate hostRule host: {raw_host!r}")
+        host_matchers[host] = pm
+for host in sorted(gateway_hosts):
+    if host_matchers.get(host) != matcher_name:
+        raise SystemExit(f"gateway host {host!r} maps to {host_matchers.get(host)!r}, not {matcher_name!r}")
+for host, pm in host_matchers.items():
+    base = host.split(":", 1)[0].rstrip(".")
+    if pm != matcher_name and (
+        base == "*"
+        or base in gateway_hosts
+        or any(base == f"*.{d}" or base.endswith(f".{d}") for d in gateway_domains)
+    ):
+        raise SystemExit(f"gateway host rule {host!r} maps to {pm!r}, not {matcher_name!r}")
+matchers = [m for m in data.get("pathMatchers", []) if m.get("name") == matcher_name]
 if len(matchers) != 1:
     raise SystemExit("trusted-router-service-surfaces pathMatcher missing or duplicated")
 rules = [r for r in matchers[0].get("pathRules", []) if "/internal/gateway/settle" in r.get("paths", [])]
@@ -906,10 +948,13 @@ file written above, passing `--previous-end` from
 `--previous-end` only on the first hour of the first step, and omit
 `--compare` at weight `0`), and recording the hour's end to
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`. At every positive
-weight, also evaluate the step's pool (`--scope pool`, without
-`--previous-end`, passing every hour's `HOUR=FILE` on the step's hour grid to
-`--edge-lb` and `--other-lb`, together with `--configured-weight`, the pool's
-`--journal`, and optional `--compare`):
+weight, also evaluate the step's pool (`--scope pool`, passing `--previous-end`
+set to the end of the read that qualified the step before it and omitting
+`--previous-end` only on the first step's pool, with every hour's `HOUR=FILE`
+on the step's hour grid to `--edge-lb` and `--other-lb`, together with
+`--configured-weight`, the pool's `--journal`, and optional `--compare`; once
+a step qualifies, its `--end` is the next step's pool `--start` and
+`--previous-end`):
 
 ```bash
 (
@@ -943,21 +988,30 @@ fails. Every threshold, baseline rule, and input check lives in
 `scripts/fastpath/settle_weight_gate.py`:
 
 - Configured weight (read at apply and at every read): `trusted-router-control-map`
-  must configure the settle route's weighted backends to the step's weight,
-  read from `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}` and passed via
+  must map every gateway host in `hostRules` to
+  `trusted-router-service-surfaces` and configure that matcher's settle route
+  weighted backends to the step's weight, read from
+  `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}` and passed via
   `--configured-weight N`. Any read whose configured weight differs from
   `--weight` is refused (exit `2`). No measured traffic share gate is used.
-- `hard` (`stop`, read every hour): no untimed or odd answers on either
-  backend, no edge throttle or non-backend-sent-503 failure, no edge entry
-  whose `statusDetails` is neither `response_sent_by_backend` nor beginning
-  `client_disconnected_`, no edge unanswered entry other than a caller
-  disconnect, no rise in wide `cut` (a pass the edge broke off, or ended with
-  no status from Python, while its caller was still there), no direct balancer
-  failure or unexpected unanswered call, and no pass-total status below 400
-  other than 200 or 202. Pass-total lines mixing entries with and without
-  `cut` fail the read; when no line carries `cut` (before the `#3820` timing
-  release), `hard` reads `not_met`. No gate reads sampled quick successes or
-  estimates a rate from samples.
+- `hard` (`stop`, read every hour): edge answer statuses come whole from the
+  edge's `fastpath edge settle pass total:` `status` counts (per process, on
+  the wide bounds): no status below 400 other than 200 or 202, and no 5xx
+  other than 503. Load balancer request logs (`edge_lb` and `other_lb`) are
+  read only for entries the backend did not send (`statusDetails` other than
+  `response_sent_by_backend`) and entries at `WARNING` or above, which no
+  exclusion in `infra/logging_sampling.tf` samples; backend-sent entries below
+  `WARNING` are ignored there. Among those unsampled load balancer entries: no
+  untimed or odd answers on either backend, no edge throttle or
+  non-backend-sent-503 failure, no edge entry whose `statusDetails` is neither
+  `response_sent_by_backend` nor beginning `client_disconnected_`, no edge
+  unanswered entry other than a caller disconnect, and no direct balancer
+  failure or unexpected unanswered call. Also no rise in wide `cut` (a pass
+  the edge broke off, or ended with no status from Python, while its caller
+  was still there). Pass-total lines mixing entries with and without `cut`
+  fail the read; when no line carries `cut` (before the `#3820` timing
+  release), `hard` reads `not_met`. No gate reads sampled entries or estimates
+  a rate from samples.
 - `comparison` (`stop`, read every hour via `--compare`, and also checked
   against `--journal`): no `fastpath.settle_differs` line in the span on any
   node in either `--journal` or `--compare`, and no active process's `differs`
@@ -976,10 +1030,14 @@ fails. Every threshold, baseline rule, and input check lives in
 - `added` (pool scope only): met when the conservative bound holds (wide
   over-counts within `floor(narrow_passes/10)` over 25 ms,
   `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
-  250 ms, and `1` over 1 s, with `narrow_passes > 0`); missed only when the
-  opposite bound fails (narrow over-counts above `floor(wide_passes/10)` over
-  25 ms, `floor(wide_passes/100)` over 100 ms, `floor(wide_passes/500)` over
-  250 ms, or `1` over 1 s); `not_met` when the bounds disagree.
+  250 ms, and `1` over 1 s, with `narrow_passes > 0`); missed when the
+  opposite bound fails (narrow over-counts above `floor(miss_passes/10)` over
+  25 ms, `floor(miss_passes/100)` over 100 ms, `floor(miss_passes/500)` over
+  250 ms, or `1` over 1 s, where `miss_passes = max(wide_passes, min_passes)`,
+  so before the pool reaches the step's minimum qualifying count an early
+  overage that the qualifying count could absorb stays `not_met`, while an
+  overage already above the allowance at `min_passes` fails at once, and at or
+  after `min_passes` `wide_passes` governs); `not_met` between.
 - `count` (pool scope only): edge narrow completed `passes` from the settle
   pass totals (not `arrived`) reach the step's minimum (`100` at `1`, `500` at
   `5`, `1,000` at `50` and `100`).
@@ -990,28 +1048,35 @@ fails. Every threshold, baseline rule, and input check lives in
   `--edge-lb`, `trusted-router-control-terminal-c1-backend` for `--other-lb`)
   and exact `[H - 30 s, H + 1 h)` query interval beside `entries` (empty files
   included) and each entry selected into the hour holding its completion time
-  (start plus latency, or start when untimed). On `--scope hour`,
-  `--previous-end` must equal `--start` (the first hour of the first step
-  excepted), so `hard` and `comparison` cover every hour without a gap through
-  every apply and weight change; `--previous-end` is refused on `--scope
-  pool`. Wide baselines use the last line with `at_ms < S` (strictly before
+  (start plus latency, or start when untimed). On both `--scope hour` and
+  `--scope pool`, `--previous-end` must equal `--start` (omitted only on the
+  first hour of the first step or the first step's pool), so `hard` and
+  `comparison` cover every hour without a gap through every apply and weight
+  change and step pools are contiguous with every pass in exactly one pool.
+  Wide baselines use the last line with `at_ms < S` (strictly before
   `S`), and narrow closes use the last line with `at_ms < E` (strictly before
-  `E`). Every node in `--nodes` must cover `[S, E)` in the journal; every
-  systemd `Started fastpath.service` line in the read must match a process on
-  that node whose `started_ms` is within 10 s after it, and every process
-  starting within the read must match such a line 1-to-1 and write its
-  all-zero `last=0` start line within 5 s of `started_ms`; an unmatched start
-  line, a process without its start line, or a process without a clean stop
-  (`last=1`) that is not still running fails the read; a restart gap after a
-  clean stop (`last=1`) may be at most 60 seconds, including a clean stop
-  before `E` followed by a verified start (systemd start line and pass start
-  line) after `E` within 60 seconds; the process sets of settles totals and
-  pass totals are compared over each process's whole life within the read
-  (start to `last=1`), so a clean stop whose two final lines straddle `S` or
-  `E` is one process in both; and a process's `last=1` settles total must have
-  `at_ms` at or before its `last=1` settle pass total's
-  (`fastpath/internal/service/service.go` finishes `WaitSettles` before
-  `FlushPasses`).
+  `E`). Every node in `--nodes` must cover `[S, E)` in the journal; each
+  process starting within the read matches the latest unmatched systemd
+  `Started fastpath.service` line on that node at or before its `started_ms`
+  within 135 s (`WarmStall` in `fastpath/internal/service/service.go`,
+  `store.WarmSessionWait` 2 min plus `StartDeadline` 15 s) and writes its
+  all-zero `last=0` start line within 5 s of `started_ms`; at the read's
+  boundaries, a leading process starting less than 135 s after `S - 5 minutes`
+  before any systemd line in the read may have its systemd line before the
+  read, and a trailing systemd start line less than 135 s before `E + 3
+  minutes` after every process started in the read need not yet have a process
+  in the read; every other systemd line and every other process must match
+  1-to-1; an unmatched systemd line, a process without its start line, or a
+  process without a clean stop (`last=1`) that is not still running fails the
+  read; a restart gap after a clean stop (`last=1`) may be at most 60 seconds,
+  including a clean stop before `E` followed by a verified start (systemd
+  start line and pass start line) after `E` within 60 seconds; the process
+  sets of settles totals and pass totals are compared over each process's
+  whole life within the read (start to `last=1`), so a clean stop whose two
+  final lines straddle `S` or `E` is one process in both; and a process's
+  `last=1` settles total must have `at_ms` at or before its `last=1` settle
+  pass total's (`fastpath/internal/service/service.go` finishes `WaitSettles`
+  before `FlushPasses`).
 - Alerts and health: before applying a step and at every read, every node in
   `tr-fastpath-edge-backend` is `HEALTHY`, and no incident is open or opened
   during the span for any policy whose name begins `TR Fast path`, plus
@@ -1021,7 +1086,7 @@ fails. Every threshold, baseline rule, and input check lives in
 - Holding and failing: each hour, `hard` and `comparison` are read without a
   gap from the first step's start through weight `100` (the hour that holds an
   apply included), and either failing (`stop`, exit `4`) stops the step at
-  once until why is known. The pool, from the step's own start to the latest
+  once until why is known. The pool, from the step's pool start to the latest
   hour's end, is read every hour: the step is met when every hour's `hard` and
   `comparison` is met, `added` is met, and `count` reaches its minimum; it
   fails at once when a pool gate is missed (exit `1`); and when `count` or
@@ -1033,9 +1098,11 @@ fails. Every threshold, baseline rule, and input check lives in
   measurement (hours, pool, count, and 72-hour hold) at the first hour
   boundary at least five minutes after the last systemd start that came with
   the release, so the old binary's start lines fall before the read's
-  five-minute lookback. Every later step's pool starts at its own apply (the
-  infra apply's `Apply complete`), while hourly `hard` and `comparison` reads
-  continue without a gap across the handoff.
+  five-minute lookback. Pools are contiguous: every later step's pool starts at
+  the end of the read that qualified the step before it (not at the next
+  weight's apply), passing that end as `--previous-end`, so every pass is in
+  exactly one pool while hourly `hard` and `comparison` reads continue without
+  a gap across the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its
