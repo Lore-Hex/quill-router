@@ -773,8 +773,15 @@ difference). Wait at least five minutes after the read's end (the wide end on a
 pool or closing read) before fetching load balancer logs for any read; each load
 balancer file records `fetched` when its fetch began, and the script refuses any
 file without `fetched` or fetched earlier than five minutes after the earlier of
-the file's end and the read's end. Record the end of each completed hour read in
-`${LAST_HOUR_END_OUT:-last_hour_end.txt}` and pass it as `--previous-end` to
+the file's end and the read's end. One account on one machine runs the rollout,
+from `$HOME/.tr-settle-weight`, keeping every state file of steps 5 and 6
+(`ramp.txt`, `way_back.txt`, `handoff.txt`, `last_hour_end.txt`,
+`last_pool_end.txt`, `restart_journal.json`, `configured_weight.txt`, and the
+hourly `edge_lb_${tag}.json` and `other_lb_${tag}.json` files) under one fixed
+name in `$HOME/.tr-settle-weight` (made with `mkdir -p` by the first command
+that writes there), so neither the working directory nor the checkout matters.
+Record the end of each completed hour read in
+`$HOME/.tr-settle-weight/last_hour_end.txt` and pass it as `--previous-end` to
 the next hour read (omit `--previous-end` only on the first hour of the first
 step and on the first hour after a prescribed restart). At every positive
 weight (`1`, `5`, `50`, `100`), record the start (`A0`) and completion (`A1`)
@@ -794,20 +801,23 @@ neither pool's count, and a first positive weight after weight `0` is covered
 from its own apply. When raising from a positive weight (`1`, `5`, or `50`),
 read the step before it once more as a closing pool read (`--scope pool
 --closing --applied A0,A1 --next-applied B0,B1`, or `--start S
---restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
-`--applied A0,A1` after a prescribed restart, with `--weight` set to the step
-it closes and `--configured-weight` read live at the next weight now held): its
-`added` must still be met (its `count` already is), and when `--compare` is
-omitted its `--journal` read is run no earlier than `E + 7 minutes` (where `E`
-is `B1 + 5 minutes`) and covers through `E + 7 minutes` so every active
-process's closing settles line at or after `E + 5 minutes` has landed. A missed
-closing read is a
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` in place of `--applied A0,A1` after a prescribed restart, where
+`COMMIT` is the 40-hex release the roll took, read from `fastpath_release` in
+`infra/fastpath.tf` on the commit that pinned it, with `--weight` set to the
+step it closes and `--configured-weight` read live at the next weight now
+held): its `added` must still be met (its `count` already is), and when
+`--compare` is omitted its `--journal` read is run no earlier than `E + 7
+minutes` (where `E` is `B1 + 5 minutes`) and covers through `E + 7 minutes` so
+every active process's closing settles line at or after `E + 5 minutes` has
+landed. A missed closing read is a
 failed read of the step it closes, with the same way back from the weight now
 held as any missed pool read (section 6); an undecided closing read (neither
 met nor missed) exits `5` at once for a person to decide. Record the closing
-report's `end` (`B1 + 5 minutes`) in `${LAST_POOL_END_OUT:-last_pool_end.txt}`
-and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
-`${LAST_HOUR_END_OUT:-last_hour_end.txt}`, and pass them as `--previous-end`
+report's `end` (`B1 + 5 minutes`) in `$HOME/.tr-settle-weight/last_pool_end.txt`
+and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in
+`$HOME/.tr-settle-weight/handoff.txt` beside
+`$HOME/.tr-settle-weight/last_hour_end.txt`, and pass them as `--previous-end`
 and `--handoff` on every apply pool read of the next weight (both are required
 on apply pools at weights `5`, `50`, and `100`, closing reads included; on a
 fresh `--start` pool after a prescribed restart at weights `5`, `50`, and
@@ -818,9 +828,11 @@ both are refused on the first step's pool and on weight `1`'s pool after weight
 `0`, whether `--applied` or `--start`, because weight `0` sends the edge no
 settles). When applying weight `1` after weight `0`, record its apply start and
 completion (`R0,R1`, the same two times as weight `1`'s `--applied`) to
-`${RAMP_OUT:-ramp.txt}`, and pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` and
-`--way-back way_back.txt` on every positive-weight `--scope pool` and closing
-read so evidence from before a way back cannot count toward a later ramp. For example, if weight `5` applied from
+`$HOME/.tr-settle-weight/ramp.txt`, and pass
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"` on every positive-weight
+`--scope pool` and closing read so evidence from before a way back cannot count
+toward a later ramp. For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -847,15 +859,16 @@ rule in `trusted-router-service-surfaces` keeps the 24 s timeout and splits
 and
 `projects/quill-cloud-proxy/global/backendServices/trusted-router-control-terminal-c1-backend`
 in this project, refusing any other project or regional backend, and writes the
-edge's configured weight to `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`):
+edge's configured weight to `$HOME/.tr-settle-weight/configured_weight.txt`):
 
 ```bash
 (
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
   work="$(mktemp -d)" || exit 1
   trap 'rm -rf "$work"' EXIT
   (set -o pipefail; gcloud compute url-maps describe trusted-router-control-map \
     --global --project=quill-cloud-proxy --format=json > "$work/url_map.json") || exit 1
-  python3 - "$work/url_map.json" "${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}" <<'PY' || exit 1
+  python3 - "$work/url_map.json" "$HOME/.tr-settle-weight/configured_weight.txt" <<'PY' || exit 1
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     data = json.load(handle)
@@ -950,20 +963,21 @@ PY
 ```
 
 Ramp record (run once when applying weight `1` after weight `0`, writing that
-apply's start and completion `R0,R1` atomically to `${RAMP_OUT:-ramp.txt}`;
-refuses without writing if `way_back.txt` exists and `R0` is
-not after its recorded UTC time `W0`; evidence from before a way back must not
-count toward a later ramp). A ramp whose weight `1` was applied before this
-record existed is recorded once, before its first pool read, by running this
-same ramp record with `RAMP` set to that weight-1 apply's start and completion
-(`R0,R1`), taken the same way as any apply's `A0,A1` (the start and completion
-of the infra apply that set the weight):
+apply's start and completion `R0,R1` atomically to
+`$HOME/.tr-settle-weight/ramp.txt`; refuses without writing if
+`$HOME/.tr-settle-weight/way_back.txt` exists and `R0` is not after its
+recorded UTC time `W0`; evidence from before a way back must not count toward
+a later ramp). A ramp whose weight `1` was applied before this record existed
+is recorded once, before its first pool read, by running this same ramp record
+with `RAMP` set to that weight-1 apply's start and completion (`R0,R1`), taken
+the same way as any apply's `A0,A1` (the start and completion of the infra
+apply that set the weight):
 
 ```bash
 (
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
   ramp="${RAMP:?set RAMP to R0,R1, the start and completion of the weight 1 apply}"
-  ramp_file="${RAMP_OUT:-ramp.txt}"
-  python3 - "$ramp" "$ramp_file" "way_back.txt" <<'PY' || exit 1
+  python3 - "$ramp" "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/way_back.txt" <<'PY' || exit 1
 import datetime as d, os, re, sys
 raw, out_path, way_back_path = sys.argv[1], sys.argv[2], sys.argv[3]
 parts = raw.split(",")
@@ -1009,11 +1023,12 @@ derives the query interval `[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR`
 so every request completing in `[HOUR, HOUR + 1 h)` within the 24 s route
 timeout is fetched, records `fetched` as the UTC time when the fetch began
 before reading the logs, and writes distinct JSON object files per hour and
-backend, `edge_lb_${tag}.json` and `other_lb_${tag}.json` (where `tag` is
-`HOUR` with its colons removed), recording `backend`, `start`, `end`,
-`fetched`, and `entries` even when `entries` is empty `[]`; any file holding
-100,000 entries, missing `fetched`, fetched too early or in the future, or with
-a mismatched recorded backend or interval fails the read inside the script):
+backend, `$HOME/.tr-settle-weight/edge_lb_${tag}.json` and
+`$HOME/.tr-settle-weight/other_lb_${tag}.json` (where `tag` is `HOUR` with its
+colons removed), recording `backend`, `start`, `end`, `fetched`, and `entries`
+even when `entries` is empty `[]`; any file holding 100,000 entries, missing
+`fetched`, fetched too early or in the future, or with a mismatched recorded
+backend or interval fails the read inside the script):
 
 ```bash
 (
@@ -1028,6 +1043,7 @@ try:
 except ValueError:
     sys.stderr.write(f"HOUR is not a valid UTC hour: {h!r}\n")
     sys.exit(2)' "$hour" || exit $?
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
   tag="${hour//:/}"
   work="$(mktemp -d)" || exit 1
   trap 'rm -rf "$work"' EXIT
@@ -1042,7 +1058,7 @@ except ValueError:
   (set -o pipefail; jq -s --arg backend "tr-fastpath-edge-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
     'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/edge.json" > "$work/edge_out.json") || exit 1
-  mv "$work/edge_out.json" "edge_lb_${tag}.json" || exit 1
+  mv "$work/edge_out.json" "$HOME/.tr-settle-weight/edge_lb_${tag}.json" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
     AND resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\"
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
@@ -1051,7 +1067,7 @@ except ValueError:
   (set -o pipefail; jq -s --arg backend "trusted-router-control-terminal-c1-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
     'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/other.json" > "$work/other_out.json") || exit 1
-  mv "$work/other_out.json" "other_lb_${tag}.json" || exit 1
+  mv "$work/other_out.json" "$HOME/.tr-settle-weight/other_lb_${tag}.json" || exit 1
 ) || exit $?
 ```
 
@@ -1063,99 +1079,112 @@ restarted pool) and `E` is the overage end (`B1 + 5 minutes` on a closing
 read, or `--end` otherwise) (includes `fastpath.service` pass totals, settle
 totals, and `fastpath.settle_differs` lines together with systemd's
 `Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"`,
-writes `${JOURNAL_OUT:-journal.json}`; read
+writes `${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}`; read
 in disjoint windows and pass all files to `--journal` if a long pool approaches
 100,000 entries):
 
 ```bash
-(set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
-  AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
-  --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-journal.json}") || exit 1
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
+    AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}") || exit 1
+) || exit 1
 ```
 
 Restart journal read for a fresh `--start S` pool after a prescribed restart,
 covering `(S - 65 minutes, S - 5 minutes]` (selects systemd's
 `Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"` in
 `fastpath_journal` so the script can verify
-that `S` is the first hour boundary at least five minutes after a restart, and
-at weights `5`, `50`, and `100` that the restart came at or after
-`B1 + 5 minutes` from `--handoff`,
-writes `${RESTART_JOURNAL_OUT:-restart_journal.json}`):
+that `S` is the first hour boundary at least five minutes after a restart
+naming `--release COMMIT` (read from `fastpath_release` in `infra/fastpath.tf`
+on the commit that pinned the release the roll took), and at weights `5`,
+`50`, and `100` that the restart came at or after `B1 + 5 minutes` from
+`--handoff`, writes `$HOME/.tr-settle-weight/restart_journal.json`):
 
 ```bash
-(set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
-  AND timestamp>\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
-  --project=quill-cloud-proxy --limit=100000 --format=json > "${RESTART_JOURNAL_OUT:-restart_journal.json}") || exit 1
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
+    AND timestamp>\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$HOME/.tr-settle-weight/restart_journal.json") || exit 1
+) || exit 1
 ```
 
 Comparison read covering `S - 5 minutes` through `E + 7 minutes` (past
 `E + 5 minutes`, with `S` the earliest time read and `E` the overage end,
-writes `${COMPARE_OUT:-compare_journal.json}`; read in disjoint windows and
-pass all files to `--compare` if a long pool approaches 100,000 entries):
+writes `${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}`; read in
+disjoint windows and pass all files to `--compare` if a long pool approaches
+100,000 entries):
 
 ```bash
-(set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND labels.\"unit\"=\"fastpath.service\"
-  AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")
-  AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
-  --project=quill-cloud-proxy --limit=100000 --format=json > "${COMPARE_OUT:-compare_journal.json}") || exit 1
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND labels.\"unit\"=\"fastpath.service\"
+    AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")
+    AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}") || exit 1
+) || exit 1
 ```
 
 Evaluate the hour (`--scope hour`, reading `hard` and `comparison`), reading
-the configured weight from the same `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`
-file written above, passing `--previous-end` from
-`${LAST_HOUR_END_OUT:-last_hour_end.txt}` (omit `prev_end` and
+the configured weight from `$HOME/.tr-settle-weight/configured_weight.txt`
+written above, passing `--previous-end` from
+`$HOME/.tr-settle-weight/last_hour_end.txt` (omit `prev_end` and
 `--previous-end` only on the first hour of the first step and on the first hour
 after a prescribed restart, and omit `--compare` at weight `0`), and recording
-the hour's end to `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`.
+the hour's end to `$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`.
 At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --restart-journal
-"${RESTART_JOURNAL_OUT:-restart_journal.json}" --end E` after a prescribed
-restart, passing `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
-`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, where both are required on apply
-pools at weights `5`, `50`, and `100`, closing reads included, `--handoff`
-alone without `--previous-end` is required on fresh `--start` pools at weights
-`5`, `50`, and `100`, closing reads included, so the restart is verified to fall
-at or after `B1 + 5 minutes` when the weight was surely held, and both are
-refused on the first step's pool and on weight `1`'s pool after weight `0`,
-whether `--applied` or `--start`, with contiguous `HOUR=FILE` entries covering
-the
-whole overage span to `--edge-lb` and `--other-lb`, together with
-`--configured-weight`, `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`, `--way-back way_back.txt`, the pool's `--journal` starting at `A0 - 5 minutes` or
-`S - 5 minutes`, and optional `--compare`; after applying the next weight
-`B0,B1`, run the step's closing pool read no earlier than `E + 7 minutes` (with
-`E = B1 + 5 minutes` and `--journal` covering through `E + 7 minutes` when
-`--compare` is omitted) with `--scope pool --closing
---applied A0,A1 --next-applied B0,B1`, or `--start S --restart-journal
-"${RESTART_JOURNAL_OUT:-restart_journal.json}"` after a prescribed
-restart, `--weight` set to the step it closes, and `--configured-weight` at the
-next weight now held, recording its `end` (`B1 + 5 minutes`) to
-`${LAST_POOL_END_OUT:-last_pool_end.txt}` and its `next_weight` and
-`next_applied` (`next_weight,B0,B1`) to
-`${HANDOFF_OUT:-handoff.txt}` beside `${LAST_HOUR_END_OUT:-last_hour_end.txt}`
-once it exits `0`):
+"$HOME/.tr-settle-weight/restart_journal.json" --release COMMIT --end E` after
+a prescribed restart, where `COMMIT` is the 40-hex release the roll took, read
+from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it,
+passing `--previous-end` from `$HOME/.tr-settle-weight/last_pool_end.txt` and
+`--handoff` from `$HOME/.tr-settle-weight/handoff.txt`, where both are required
+on apply pools at weights `5`, `50`, and `100`, closing reads included,
+`--handoff` alone without `--previous-end` is required on fresh `--start` pools
+at weights `5`, `50`, and `100`, closing reads included, so the restart is
+verified to fall at or after `B1 + 5 minutes` when the weight was surely held,
+and both are refused on the first step's pool and on weight `1`'s pool after
+weight `0`, whether `--applied` or `--start`, with contiguous `HOUR=FILE`
+entries covering the whole overage span to `--edge-lb` and `--other-lb`,
+together with `--configured-weight`,
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"`,
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`, the pool's `--journal`
+starting at `A0 - 5 minutes` or `S - 5 minutes`, and optional `--compare`;
+after applying the next weight `B0,B1`, run the step's closing pool read no
+earlier than `E + 7 minutes` (with `E = B1 + 5 minutes` and `--journal`
+covering through `E + 7 minutes` when `--compare` is omitted) with `--scope
+pool --closing --applied A0,A1 --next-applied B0,B1`, or `--start S
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
+`--configured-weight` at the next weight now held, recording its `end`
+(`B1 + 5 minutes`) to `$HOME/.tr-settle-weight/last_pool_end.txt` and its
+`next_weight` and `next_applied` (`next_weight,B0,B1`) to
+`$HOME/.tr-settle-weight/handoff.txt` beside
+`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`):
 
 ```bash
 (
   hour="${HOUR:-2026-12-22T10:00:00Z}"
   tag="${hour//:/}"
   hour_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
-  weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
-  last_end_file="${LAST_HOUR_END_OUT:-last_hour_end.txt}"
-  weight_val="$(cat "$weight_file")" || exit 1
-  prev_end="$(cat "$last_end_file")" || exit 1
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_hour_end.txt")" || exit 1
   python3 scripts/fastpath/settle_weight_gate.py \
     --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
-    --edge-lb "${hour}=edge_lb_${tag}.json" \
-    --other-lb "${hour}=other_lb_${tag}.json" \
-    --journal "${JOURNAL_OUT:-journal.json}" \
-    --compare "${COMPARE_OUT:-compare_journal.json}" || exit $?
-  printf '%s\n' "$hour_end" > "${last_end_file}.tmp" && mv "${last_end_file}.tmp" "$last_end_file"
+    --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
+    --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
+    --compare "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}" || exit $?
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  printf '%s\n' "$hour_end" > "$HOME/.tr-settle-weight/last_hour_end.txt.tmp" && mv "$HOME/.tr-settle-weight/last_hour_end.txt.tmp" "$HOME/.tr-settle-weight/last_hour_end.txt"
 ) || exit $?
 ```
 
@@ -1163,37 +1192,37 @@ Closing pool read after applying the next weight (when `--compare` is omitted,
 run the journal read above no earlier than `E + 7 minutes` covering
 `S - 5 minutes` through `E + 7 minutes`, where `E` is `B1 + 5 minutes`, so for
 the example below `J_START=2026-12-22T10:15:00Z` and
-`J_END=2026-12-22T11:32:30Z`; always pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`
-and `--way-back way_back.txt`;
+`J_END=2026-12-22T11:32:30Z`; always pass
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`;
 omit `prev_end`, `handoff`, `--previous-end`, and
 `--handoff` when closing weight `1`; on a restarted pool, use `--start S
---restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
-`--applied` and omit `prev_end` and `--previous-end`, keeping `--handoff` at
-weights `5`, `50`, and `100` so the restart is verified to fall at or after
-`B1 + 5 minutes`; records the
-closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
-`next_weight,B0,B1` (from `next_weight` and `next_applied`) to
-`${HANDOFF_OUT:-handoff.txt}` only on exit `0`):
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` (where `COMMIT` is the 40-hex release the roll took, read from
+`fastpath_release` in `infra/fastpath.tf` on the commit that pinned it) in
+place of `--applied` and omit `prev_end` and `--previous-end`, keeping
+`--handoff` at weights `5`, `50`, and `100` so the restart is verified to fall
+at or after `B1 + 5 minutes`; records the closing report's `end` to
+`$HOME/.tr-settle-weight/last_pool_end.txt` and its `next_weight,B0,B1` (from
+`next_weight` and `next_applied`) to `$HOME/.tr-settle-weight/handoff.txt` only
+on exit `0`):
 
 ```bash
 (
   work="$(mktemp -d)" || exit 1
   trap 'rm -rf "$work"' EXIT
-  weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
-  pool_end_file="${LAST_POOL_END_OUT:-last_pool_end.txt}"
-  handoff_file="${HANDOFF_OUT:-handoff.txt}"
-  weight_val="$(cat "$weight_file")" || exit 1
-  prev_end="$(cat "$pool_end_file")" || exit 1
-  handoff="$(cat "$handoff_file")" || exit 1
-  test -f "${RAMP_OUT:-ramp.txt}" && test -r "${RAMP_OUT:-ramp.txt}" || exit 1
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_pool_end.txt")" || exit 1
+  handoff="$(cat "$HOME/.tr-settle-weight/handoff.txt")" || exit 1
+  test -f "$HOME/.tr-settle-weight/ramp.txt" && test -r "$HOME/.tr-settle-weight/ramp.txt" || exit 1
   read -r -a hours_arr <<< "${HOURS:-2026-12-22T10:00:00Z 2026-12-22T11:00:00Z}"
   [ "${#hours_arr[@]}" -gt 0 ] || exit 1
   edge_args=()
   other_args=()
   for h in "${hours_arr[@]}"; do
     tag="${h//:/}"
-    edge_args+=("${h}=edge_lb_${tag}.json")
-    other_args+=("${h}=other_lb_${tag}.json")
+    edge_args+=("${h}=$HOME/.tr-settle-weight/edge_lb_${tag}.json")
+    other_args+=("${h}=$HOME/.tr-settle-weight/other_lb_${tag}.json")
   done
   rc=0
   python3 scripts/fastpath/settle_weight_gate.py \
@@ -1202,17 +1231,18 @@ closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
     --closing --next-applied "${NEXT_APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
     --previous-end "$prev_end" \
     --handoff "$handoff" \
-    --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
-    --way-back way_back.txt \
+    --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
-    --journal "${JOURNAL_OUT:-journal.json}" > "$work/report.json" || rc=$?
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$work/report.json"
     exit "$rc"
   fi
-  python3 - "$work/report.json" "$pool_end_file" "$handoff_file" <<'PY' || exit 1
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  python3 - "$work/report.json" "$HOME/.tr-settle-weight/last_pool_end.txt" "$HOME/.tr-settle-weight/handoff.txt" <<'PY' || exit 1
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     report = json.load(handle)
@@ -1243,38 +1273,36 @@ PY
 ```
 
 Pool read of the next weight (reads `--end` from
-`${LAST_HOUR_END_OUT:-last_hour_end.txt}`, which the hourly read writes on
+`$HOME/.tr-settle-weight/last_hour_end.txt`, which the hourly read writes on
 success and which must be an hour boundary `YYYY-MM-DDTHH:00:00Z`; always
-passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` and `--way-back way_back.txt`
-at every positive weight, and
-passes `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
-`--handoff` from `${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a
-weight following a closing read; omit `prev_end`, `handoff`, `--previous-end`,
-and `--handoff` on the first step's pool and on weight `1`'s pool after weight
-`0`, and on a fresh pool after a prescribed restart at weights `5`, `50`, and
-`100` omit `prev_end` and `--previous-end` while keeping `--handoff` alongside
-`--start S` and `--restart-journal
-"${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of `--applied`):
+passes `--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"` at every positive weight,
+and passes `--previous-end` from `$HOME/.tr-settle-weight/last_pool_end.txt`
+and `--handoff` from `$HOME/.tr-settle-weight/handoff.txt` on every apply pool
+read of a weight following a closing read; omit `prev_end`, `handoff`,
+`--previous-end`, and `--handoff` on the first step's pool and on weight `1`'s
+pool after weight `0`, and on a fresh pool after a prescribed restart at
+weights `5`, `50`, and `100` omit `prev_end` and `--previous-end` while keeping
+`--handoff` alongside `--start S`,
+`--restart-journal "$HOME/.tr-settle-weight/restart_journal.json"`, and
+`--release COMMIT` (read from `fastpath_release` in `infra/fastpath.tf` on the
+commit that pinned the release the roll took) in place of `--applied`):
 
 ```bash
 (
-  weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
-  last_hour_end_file="${LAST_HOUR_END_OUT:-last_hour_end.txt}"
-  pool_end_file="${LAST_POOL_END_OUT:-last_pool_end.txt}"
-  handoff_file="${HANDOFF_OUT:-handoff.txt}"
-  weight_val="$(cat "$weight_file")" || exit 1
-  pool_end="$(cat "$last_hour_end_file")" || exit 1
-  prev_end="$(cat "$pool_end_file")" || exit 1
-  handoff="$(cat "$handoff_file")" || exit 1
-  test -f "${RAMP_OUT:-ramp.txt}" && test -r "${RAMP_OUT:-ramp.txt}" || exit 1
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  pool_end="$(cat "$HOME/.tr-settle-weight/last_hour_end.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_pool_end.txt")" || exit 1
+  handoff="$(cat "$HOME/.tr-settle-weight/handoff.txt")" || exit 1
+  test -f "$HOME/.tr-settle-weight/ramp.txt" && test -r "$HOME/.tr-settle-weight/ramp.txt" || exit 1
   read -r -a hours_arr <<< "${HOURS:-2026-12-22T11:00:00Z 2026-12-22T12:00:00Z}"
   [ "${#hours_arr[@]}" -gt 0 ] || exit 1
   edge_args=()
   other_args=()
   for h in "${hours_arr[@]}"; do
     tag="${h//:/}"
-    edge_args+=("${h}=edge_lb_${tag}.json")
-    other_args+=("${h}=other_lb_${tag}.json")
+    edge_args+=("${h}=$HOME/.tr-settle-weight/edge_lb_${tag}.json")
+    other_args+=("${h}=$HOME/.tr-settle-weight/other_lb_${tag}.json")
   done
   python3 scripts/fastpath/settle_weight_gate.py \
     --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
@@ -1282,12 +1310,12 @@ and `--handoff` on the first step's pool and on weight `1`'s pool after weight
     --end "$pool_end" \
     --previous-end "$prev_end" \
     --handoff "$handoff" \
-    --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
-    --way-back way_back.txt \
+    --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
-    --journal "${JOURNAL_OUT:-journal.json}" || exit $?
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
 ) || exit $?
 ```
 
@@ -1308,7 +1336,7 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   and
   `projects/quill-cloud-proxy/global/backendServices/trusted-router-control-terminal-c1-backend`
   at the step's weight, read from
-  `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}` and passed via
+  `$HOME/.tr-settle-weight/configured_weight.txt` and passed via
   `--configured-weight N`. Any read whose configured weight differs from
   `--weight` is refused (exit `2`), except a closing pool read
   (`--scope pool --closing` on weight `1`, `5`, or `50`), where
@@ -1347,23 +1375,38 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   later), and any file at 100,000 entries is refused. Every restart within a
   pool, planned or not, starts the step again (on a `--scope pool` read,
   closing reads included, any process of a node in `--nodes` whose `started_ms`
-  is at or after the read's start `S` refuses the read with exit `2`), and a
-  process that stopped within the step without a `last=1` line leaves
-  differences that cannot be read: once why it stopped is known, the step
-  starts again at the first hour boundary at
+  is within the read's span, at or after the read's start `S` and before the
+  read's end (`B1 + 5 minutes` on a closing read, `E` otherwise), refuses the
+  read with exit `2`, while a process started at or after the read's end, in
+  the read's tail, does not refuse it; the coverage rules are unchanged, so an
+  old process that stopped before the end still leaves a gap that refuses the
+  read). When a restart within a closing read's span refuses it, take the way
+  back (step 6) and ramp again from weight `1`, since without that closing
+  read's handoff no later weight can be read. A process that stopped within the
+  step without a `last=1` line leaves differences that cannot be read: once why
+  it stopped is known, the step starts again at the first hour boundary at
   least five minutes after the systemd start line that replaced the stopped
   process, the same rule as the timing release's, so the stopped process's
   lines fall before the read's five-minute lookback, its hours, count and
-  baselines included. That prescribed restart starts both continuity chains
-  afresh: read the fresh pool (`--start` at that hour boundary) without
-  `--previous-end`, and read its first hourly read likewise without
-  `--previous-end`. Pass `--restart-journal
-  "${RESTART_JOURNAL_OUT:-restart_journal.json}"` on every `--start` pool read
-  so the script verifies the restart, and at weights `5`, `50`, and `100`
+  baselines included. When a restart falls before the bound a `--start` pool
+  requires (`R1 + 5 minutes` at weight `1`; the handoff's `B1 + 5 minutes` at
+  weights `5`, `50`, and `100`), restart that node once more by "Taking a
+  pinned release"'s leave and restart (the other node serving, the balancer
+  saying `HEALTHY` of it before and after) at or after the bound, then read the
+  fresh `--start` pool at the first hour boundary at least five minutes after
+  that start, as for any prescribed restart. That prescribed restart starts
+  both continuity chains afresh: read the fresh pool (`--start` at that hour
+  boundary) without `--previous-end`, and read its first hourly read likewise
+  without `--previous-end`. Pass `--restart-journal
+  "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
+  40-hex release the roll took, read from `fastpath_release` in
+  `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool
+  read so the script verifies the restart, and at weights `5`, `50`, and `100`
   (closing reads included) also pass `--handoff` from
-  `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`,
-  since weight `0` sends the edge no settles) so the restart line is verified
-  to fall at or after `B1 + 5 minutes` when the weight was surely held.
+  `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and
+  `1`, since weight `0` sends the edge no settles) so the restart line is
+  verified to fall at or after `B1 + 5 minutes` when the weight was surely
+  held.
 - `added` (pool scope only): met when the conservative bound holds (wide
   over-counts within `floor(narrow_passes/10)` over 25 ms,
   `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
@@ -1404,15 +1447,25 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   closing report's `next_weight` and `next_applied`) must match `--weight` and
   `--applied` exactly. A `--scope pool` read given `--start S` at any weight
   (closing reads included) refuses `--previous-end` and must pass
-  `--restart-journal FILE` (one JSON array of fewer than 100,000 log entries
-  holding only systemd `Started fastpath.service` lines whose `MESSAGE` matches
-  `^Started fastpath\.service( - .*)?\.$`, with `UNIT` equal to
-  `fastpath.service` and `SYSLOG_IDENTIFIER` equal to `systemd`, and at least
-  one on `--nodes` whose timestamp `T` is in `(S - 65 minutes, S - 5 minutes]`,
-  so `S` is the first hour boundary at least five minutes after `T`; entries
-  outside that interval are ignored, any entry that is not such a line is
-  refused, and `--restart-journal` is refused without `--start` or on
-  `--scope hour`). On any `--start S` pool read (closing reads included),
+  `--restart-journal FILE` and `--release COMMIT` (a full 40-hex commit, the
+  release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on
+  the commit that pinned it; required on every `--start` pool read, closing
+  reads included, and refused elsewhere; malformed exits `2`). The restart
+  journal is one JSON array of fewer than 100,000 log entries holding only
+  systemd `Started fastpath.service` lines for nodes in `--nodes` whose
+  `MESSAGE` matches `^Started fastpath\.service( - .*)?\.$`, with `UNIT` equal
+  to `fastpath.service` and `SYSLOG_IDENTIFIER` equal to `systemd`, and at
+  least one whose `MESSAGE` is exactly
+  `Started fastpath.service - TrustedRouter fast admission node (COMMIT).` and
+  whose timestamp `T` is in `(S - 65 minutes, S - 5 minutes]`, so `S` is the
+  first hour boundary at least five minutes after `T`; entries outside that
+  interval are ignored, a start naming another release or no release does not
+  count as a qualifying start or as the match for a leading process (it is
+  still a start of a listed node for every other check, such as the
+  `S - 5 minutes < T < S` check), any entry of a node not in `--nodes` or that
+  is not a systemd `Started fastpath.service` line is refused (exit `2`, naming
+  the node), and `--restart-journal` is refused without `--start` or on
+  `--scope hour`. On any `--start S` pool read (closing reads included),
   `--journal` must also hold no systemd `Started fastpath.service` line for a
   node in `--nodes` at a time `T` with `S - 5 minutes < T < S` (a start at
   exactly `S - 5 minutes` is allowed, and any journal line of a node not in
@@ -1420,7 +1473,7 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   minutes after a later restart. On any non-closing `--scope pool` read, `--end` must be an
   hour boundary written as `YYYY-MM-DDTHH:00:00Z` (refused otherwise, exit
   `2`), and the pool command reads it from
-  `${LAST_HOUR_END_OUT:-last_hour_end.txt}`. At weights `5`, `50`, and `100`, a `--start` pool read
+  `$HOME/.tr-settle-weight/last_hour_end.txt`. At weights `5`, `50`, and `100`, a `--start` pool read
   (closing reads included) must also pass `--handoff WEIGHT,B0,B1` (its
   `WEIGHT` must equal `--weight`), and the qualifying restart line must be at
   or after `B1 + 5 minutes` (when the weight was surely held) so passes from an
@@ -1428,23 +1481,24 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   `--handoff` is refused with `--start` (weight `0` sends the edge no settles,
   so no earlier pass can count toward weight `1`). Every positive-weight
   `--scope pool` read (closing reads included) must also pass
-  `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` (`R0,R1`, weight `1`'s apply start
-  and completion after weight `0`, written to `${RAMP_OUT:-ramp.txt}` when
-  weight `1` is applied; refused when missing or malformed, on `--scope hour`,
-  or at weight `0`) so evidence from before a way back cannot count toward a
-  later ramp: at weight `1` with `--applied A0,A1`, `A0,A1` must equal `R0,R1`
-  exactly; at weights `5`, `50`, and `100` with `--applied A0,A1`, `A0` must be
-  at or after `R1`; on any read that takes `--handoff WEIGHT,B0,B1`, `B0` must
-  be at or after `R1`; on any closing read with `--next-applied B0,B1`, `B0`
-  must be at or after `R1`; and with `--start S` at any positive weight, the
-  qualifying restart line must also be at or after `R1 + 5 minutes` (when
-  weight `1` surely held in this ramp). Every positive-weight `--scope pool`
-  read (closing reads included) must also pass `--way-back way_back.txt`
-  (required wherever `--ramp` is; refused when missing, on `--scope hour`, or
-  at weight `0`): if `way_back.txt` does not exist no way back has been taken,
-  and when it exists the script reads its UTC confirmation time `W0`
-  (unreadable or malformed exits `2`) and refuses (exit `2`) when `R0` is not
-  after `W0`.
+  `--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` (`R0,R1`, weight `1`'s
+  apply start and completion after weight `0`, written to
+  `$HOME/.tr-settle-weight/ramp.txt` when weight `1` is applied; refused when
+  missing or malformed, on `--scope hour`, or at weight `0`) so evidence from
+  before a way back cannot count toward a later ramp: at weight `1` with
+  `--applied A0,A1`, `A0,A1` must equal `R0,R1` exactly; at weights `5`, `50`,
+  and `100` with `--applied A0,A1`, `A0` must be at or after `R1`; on any read
+  that takes `--handoff WEIGHT,B0,B1`, `B0` must be at or after `R1`; on any
+  closing read with `--next-applied B0,B1`, `B0` must be at or after `R1`; and
+  with `--start S` at any positive weight, the qualifying restart line must
+  also be at or after `R1 + 5 minutes` (when weight `1` surely held in this
+  ramp). Every positive-weight `--scope pool` read (closing reads included)
+  must also pass `--way-back "$HOME/.tr-settle-weight/way_back.txt"` (required
+  wherever `--ramp` is; refused when missing, on `--scope hour`, or at weight
+  `0`): if `$HOME/.tr-settle-weight/way_back.txt` does not exist no way back
+  has been taken, and when it exists the script reads its UTC confirmation time
+  `W0` (unreadable or malformed exits `2`) and refuses (exit `2`) when `R0` is
+  not after `W0`.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -1469,17 +1523,26 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   before any systemd line in the read may have its systemd line before the
   read (except on a `--start` pool read, closing reads included, where that
   leading process is accepted only if `--restart-journal` holds a systemd
-  `Started fastpath.service` line for its node at or before its `started_ms`
-  and within 240 s of it, and is refused otherwise), and a trailing systemd
-  start line less than 240 s before `E + 3
-  minutes` (or `E + 7 minutes` on a closing read without `--compare`) after every process started in the read need not yet have a process
-  in the read; every other systemd line and every other process must match
-  1-to-1; an unmatched systemd line, a process without its start line, or a
-  process without a clean stop (`last=1`) that is not still running fails the
-  read; on `--scope pool` (closing reads included), any process of a node in
-  `--nodes` whose `started_ms` is at or after the read's start `S` (`A0` on an
-  apply pool, `--start` on a restarted pool) refuses the read (exit `2`), so
-  every restart within a pool, planned or not, starts the step again; on
+  `Started fastpath.service` line for its node naming `--release COMMIT`
+  (`Started fastpath.service - TrustedRouter fast admission node (COMMIT).`) at
+  or before its `started_ms` and within 240 s of it, and is refused otherwise),
+  and a trailing systemd start line less than 240 s before `E + 3 minutes` (or
+  `E + 7 minutes` on a closing read without `--compare`) after every process
+  started in the read need not yet have a process in the read; every other
+  systemd line and every other process must match 1-to-1; an unmatched systemd
+  line, a process without its start line, or a process without a clean stop
+  (`last=1`) that is not still running fails the read; on `--scope pool`
+  (closing reads included), any process of a node in `--nodes` whose
+  `started_ms` is within the read's span, at or after the read's start `S`
+  (`A0` on an apply pool, `--start` on a restarted pool) and before the read's
+  end (`B1 + 5 minutes` on a closing read, `E` otherwise), refuses the read
+  (exit `2`), while a process started at or after the read's end, in the read's
+  tail, does not refuse it (the coverage rules are unchanged: an old process
+  that stopped before the end still leaves a gap that refuses the read), so
+  every restart within a pool, planned or not, starts the step again (and when
+  a restart within a closing read's span refuses it, take the way back in step
+  6 and ramp again from weight `1`, since without that closing read's handoff
+  no later weight can be read); on
   `--scope hour`, a restart gap after a clean stop (`last=1`) may be at most
   60 seconds, including a clean stop before `E` followed by a verified start
   (systemd start line and pass start line) after `E` within 60 seconds; the process
@@ -1519,12 +1582,15 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   afresh: read the fresh pool (`--start` at that hour boundary) without
   `--previous-end`, and read its first hourly read likewise without
   `--previous-end`. Pass `--restart-journal
-  "${RESTART_JOURNAL_OUT:-restart_journal.json}"` on every `--start` pool read
-  so the script verifies the restart, and at weights `5`, `50`, and `100`
+  "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
+  40-hex release the roll took, read from `fastpath_release` in
+  `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool
+  read so the script verifies the restart, and at weights `5`, `50`, and `100`
   (closing reads included) also pass `--handoff` from
-  `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`,
-  since weight `0` sends the edge no settles) so the restart line is verified
-  to fall at or after `B1 + 5 minutes` when the weight was surely held. Otherwise, each positive weight's pool is read by its own
+  `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and
+  `1`, since weight `0` sends the edge no settles) so the restart line is
+  verified to fall at or after `B1 + 5 minutes` when the weight was surely
+  held. Otherwise, each positive weight's pool is read by its own
   apply times (`--applied A0,A1`, not an hour boundary), with overages from
   `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and minimum count and
   proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing
@@ -2130,12 +2196,12 @@ To stop routing settles through the edge at any point:
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
 4. Once the url-map read-back confirms weight `0`, write that UTC confirmation
-   time (`W0`) atomically to `way_back.txt`, remove the ramp
-   and handoff files, and unset `RAMP` so a later ramp cannot read or reuse an
-   earlier ramp or handoff:
+   time (`W0`) atomically to `$HOME/.tr-settle-weight/way_back.txt`, remove the
+   ramp and handoff files from `$HOME/.tr-settle-weight`, and unset `RAMP` so a
+   later ramp cannot read or reuse an earlier ramp or handoff:
 
    ```bash
-   python3 - "way_back.txt" <<'PY' && rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}" && unset RAMP
+   mkdir -p "$HOME/.tr-settle-weight" && python3 - "$HOME/.tr-settle-weight/way_back.txt" <<'PY' && rm -f "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/handoff.txt" && unset RAMP
    import datetime as d, os, sys
    out_path = sys.argv[1]
    tmp = out_path + ".tmp"
