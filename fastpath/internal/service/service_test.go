@@ -3719,3 +3719,73 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
 	}
 }
+
+// TestAStartThatStallsInAStopEndsTheProcessCleanly: a stop that no stop
+// timeout follows (a SIGTERM sent by hand) while the client's session warming
+// is wedged fails nothing, but the process still ends, with code 0, FailStop
+// after the warming's stall.
+func TestAStartThatStallsInAStopEndsTheProcessCleanly(t *testing.T) {
+	logBuf := &lines{}
+	saved := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(saved) })
+	bubble.Test(t, func(t *testing.T) {
+		wedge := make(chan struct{})
+		openWedge := sync.OnceFunc(func() { close(wedge) })
+		cfg := Defaults()
+		cfg.Admission, cfg.Auditor = false, false
+		cfg.warm = func() error {
+			<-wedge
+			return nil
+		}
+		exited := make(chan int, 2)
+		cfg.Exit, cfg.failStop, cfg.warmStall = func(code int) { exited <- code }, 100*time.Millisecond,
+			200*time.Millisecond
+		caller, stop := context.WithCancel(context.Background())
+		defer stop()
+		started := make(chan *parts, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			_ = lifecycle(caller, func(p *parts) {
+				started <- p
+				p.start(p.caller, cfg, Clients{}, &store.Store{}, nil, nil)
+			})
+		}()
+		defer func() { <-finished }()
+		defer openWedge()
+		p := <-started
+
+		time.Sleep(50 * time.Millisecond)
+		stop()
+		// The warming's stall runs out at 200 ms, in the stop; the exit is
+		// armed for FailStop after it, at 300 ms.
+		time.Sleep(250*time.Millisecond - 1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			t.Fatalf("exited with %d after %v, want at 300ms", code, time.Since(began))
+		default:
+		}
+		time.Sleep(1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			if code != 0 {
+				t.Fatalf("a start that stalled in a stop exited with %d, want 0", code)
+			}
+		default:
+			t.Fatal("a start wedged in a stop did not end the process")
+		}
+		p.mu.Lock()
+		err := p.err
+		p.mu.Unlock()
+		if err != nil {
+			t.Fatalf("a stall in a stop failed the process: %v", err)
+		}
+		if !strings.Contains(logBuf.String(), "service: the process had not stopped 100ms after its start stalled in a stop") {
+			t.Fatalf("the exit's line is missing: %q", logBuf.String())
+		}
+	})
+}

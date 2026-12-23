@@ -1240,9 +1240,16 @@ sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
 the edge's start lines' `StartStall` and `service.FailStop`, with a second
 more if its standard error does not drain): under seven minutes for a
 node's two or three secret reads. A warming or a parts' start that stalls
-while systemd is stopping the process fails nothing: the parts are
-cancelled, and systemd's stop timeout (`TimeoutStopSec`, 60 s) ends a
-start that still does not end. Without these bounds a stalled read held the start
+while the process is stopping fails nothing: the parts are cancelled,
+and a start that still does not end is ended `service.FailStop` after its
+stall, with code 0 and the line
+
+```
+service: the process had not stopped 40s after its start stalled in a stop (service: ...); exiting
+```
+
+unless systemd's stop timeout (`TimeoutStopSec`, 60 s) ends it first; a
+`SIGTERM` sent by hand has no stop timeout behind it. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
