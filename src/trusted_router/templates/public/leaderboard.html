@@ -114,6 +114,8 @@
           data-rank="{{ row.rank if row.rank is not none else '' }}" data-ttft="{{ row.p50_ttft_ms if row.p50_ttft_ms is not none else '' }}"
           data-throughput="{{ row.p50_tokens_per_second if row.p50_tokens_per_second is number and row.throughput_sample_count else '' }}"
           data-percentile="{{ score[0] if score else '' }}"
+          data-completion="{{ row.completion_rate if row.sample_count and row.completion_rate is number else '' }}"
+          data-throughput-samples="{{ row.throughput_sample_count }}"
           data-uptime="{{ row.uptime if row.sample_count and row.uptime is number else '' }}" data-samples="{{ row.sample_count }}"
           data-qualified="{{ 'yes' if row.rank_eligible else 'no' }}" data-config="{{ row.excluded_count }}">
           <td class="lb-rank">{{ row.rank if row.rank is not none else '—' }}</td>

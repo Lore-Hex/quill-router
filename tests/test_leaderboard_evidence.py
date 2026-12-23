@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from clickhouse import build_public_snapshots as worker
+from scripts.update_provider_throughput_rank import parse_snapshot
 from trusted_router import measured
 from trusted_router.config import Settings
 from trusted_router.dashboard import public_leaderboard_html
@@ -71,6 +72,21 @@ def test_evidence_does_not_blend_into_recent_sample_or_lower_rank_floor() -> Non
     assert evidence["providers"][0]["rank"] is None
     assert evidence["rank_minimums"] == current["rank_minimums"]
     assert evidence["window"] == "7d"
+
+
+def test_routing_refresh_reads_the_rendered_seven_day_leaderboard() -> None:
+    now = datetime(2026, 9, 5, tzinfo=UTC)
+    rows = [sample(), sample(id="failed", status="error", error_type="provider_error", error_status=503),
+            sample(id="excluded", provider="config", status="unsupported", error_type="probe_config_error")]
+    evidence = worker.build_snapshots(rows, evidence_samples=rows, generated_at=now.isoformat())["leaderboard_evidence"]
+    html = public_leaderboard_html(Settings(environment="test"), evidence)
+    [provider] = parse_snapshot(html, now=now)["providers"]
+    assert provider["provider"] == "openai"
+    assert provider["completion_rate"] == .5
+    assert provider["samples"] == 2
+    assert provider["throughput_samples"] == 0
+    with pytest.raises(ValueError, match="completion rate field missing"):
+        parse_snapshot(html.replace("data-completion=", "data-missing=", 1), now=now)
 
 
 def test_every_published_snapshot_can_be_read_by_the_production_adapter() -> None:
