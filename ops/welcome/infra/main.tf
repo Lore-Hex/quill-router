@@ -1,0 +1,204 @@
+locals {
+  project  = "quill-cloud-proxy"
+  region   = "us-central1"
+  name     = "trusted-router-welcome"
+  role     = "tr-welcome-cloud-run"
+  ses      = "arn:aws:ses:us-east-1:330422590279"
+  config   = "${local.ses}:configuration-set/trustedrouter-welcome"
+  identity = "${local.ses}:identity/welcome.trustedrouter.com"
+  list     = "${local.ses}:contact-list/trustedrouter-marketing"
+  worker   = "serviceAccount:${google_service_account.worker.email}"
+  live     = var.phase == "live"
+}
+
+variable "image" {
+  type = string
+  validation {
+    condition     = can(regex("^us-central1-docker[.]pkg[.]dev/quill-cloud-proxy/trusted-router/tr-welcome@sha256:[0-9a-f]{64}$", var.image))
+    error_message = "Pin the tested welcome image by digest."
+  }
+}
+variable "phase" {
+  type = string
+  validation {
+    condition     = contains(["stage", "verify", "canary", "live"], var.phase)
+    error_message = "Choose an explicit handoff phase."
+  }
+}
+
+resource "google_service_account" "worker" {
+  account_id   = "tr-welcome-worker"
+  display_name = "Welcome sequence: bounded reads and mail"
+}
+resource "google_service_account" "trigger" {
+  account_id   = "tr-welcome-scheduler"
+  display_name = "Invoke only the welcome job"
+}
+
+resource "google_storage_bucket" "ledger" {
+  name                        = "tr-welcome-quill-cloud-proxy"
+  location                    = "US-CENTRAL1"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+  lifecycle { prevent_destroy = true }
+  lifecycle_rule {
+    action { type = "Delete" }
+    condition {
+      age            = 1
+      matches_prefix = ["candidate.sqlite"]
+    }
+  }
+}
+resource "google_storage_bucket_iam_member" "ledger" {
+  bucket = google_storage_bucket.ledger.name
+  role   = "roles/storage.objectUser"
+  member = local.worker
+  condition {
+    title      = "welcome_snapshot_objects_only"
+    expression = "resource.name in ['projects/_/buckets/${google_storage_bucket.ledger.name}/objects/candidate.sqlite','projects/_/buckets/${google_storage_bucket.ledger.name}/objects/live.sqlite']"
+  }
+}
+
+# The first DDL applied only CREATE ROLE tr_welcome_reader. Retain that
+# verified role; retire only the failed local provisioner's state marker.
+removed {
+  from = terraform_data.views_v1
+  lifecycle { destroy = false }
+}
+
+# The provider cannot own individual views. Never adopt or replace the shared database.
+resource "terraform_data" "views_v2" {
+  input = filesha256("${path.module}/welcome.sql")
+  lifecycle { prevent_destroy = true }
+  provisioner "local-exec" {
+    command = "gcloud spanner databases ddl update trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --ddl-file=welcome.sql"
+  }
+}
+
+resource "google_spanner_database_iam_member" "session" {
+  instance   = "trusted-router-nam6"
+  database   = "trusted-router"
+  role       = "roles/spanner.fineGrainedAccessUser"
+  member     = local.worker
+  depends_on = [terraform_data.views_v2]
+}
+resource "google_spanner_database_iam_member" "views" {
+  instance = "trusted-router-nam6"
+  database = "trusted-router"
+  role     = "roles/spanner.databaseRoleUser"
+  member   = local.worker
+  condition {
+    title      = "tr_welcome_reader only"
+    expression = "resource.type == 'spanner.googleapis.com/DatabaseRole' && resource.name.endsWith('/databaseRoles/tr_welcome_reader')"
+  }
+  depends_on = [terraform_data.views_v2]
+}
+
+resource "aws_iam_role" "sender" {
+  name = local.role
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Effect    = "Allow"
+      Principal = { Federated = "accounts.google.com" }
+      Condition = {
+        StringEquals = {
+          "accounts.google.com:sub"  = google_service_account.worker.unique_id
+          "accounts.google.com:aud"  = google_service_account.worker.unique_id
+          "accounts.google.com:oaud" = "arn:aws:iam::330422590279:role/${local.role}"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "mail" {
+  name = "tr-welcome-only"
+  role = aws_iam_role.sender.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat([
+      {
+        Effect    = "Allow"
+        Action    = ["ses:GetAccount", "ses:GetSendStatistics", "ses:GetSuppressedDestination", "ses:GetMessageInsights"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = "us-east-1" } }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ses:GetContact", "ses:GetContactList"]
+        Resource = local.list
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ses:GetEmailIdentity"]
+        Resource = local.identity
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ses:GetConfigurationSet", "ses:GetConfigurationSetEventDestinations"]
+        Resource = local.config
+      }
+      ], [for permission in [
+        {
+          Effect   = "Allow"
+          Action   = ["ses:PutConfigurationSetSendingOptions"]
+          Resource = local.config
+        },
+        {
+          Effect = "Allow"
+          Action = ["ses:SendEmail"]
+          # ListManagementOptions requires SendEmail on the shared unsubscribe list too.
+          Resource  = [local.identity, local.config, local.list]
+          Condition = { StringEquals = { "ses:FromAddress" = "joseph@welcome.trustedrouter.com" } }
+        }
+    ] : permission if local.live || var.phase == "canary"])
+  })
+}
+resource "google_cloud_run_v2_job" "worker" {
+  name                = local.name
+  location            = local.region
+  deletion_protection = true
+  template {
+    task_count  = 1
+    parallelism = 1
+    template {
+      service_account = google_service_account.worker.email
+      timeout         = "270s"
+      max_retries     = 0
+      containers {
+        image = var.image
+        args  = [var.phase]
+        env {
+          name  = "WELCOME_LIVE"
+          value = local.live ? "welcome-v1" : "off"
+        }
+        resources { limits = { cpu = "1", memory = "1Gi" } }
+      }
+    }
+  }
+  depends_on = [google_storage_bucket_iam_member.ledger, google_spanner_database_iam_member.views,
+  google_spanner_database_iam_member.session, aws_iam_role_policy.mail]
+}
+resource "google_cloud_run_v2_job_iam_member" "trigger" {
+  location = local.region
+  name     = google_cloud_run_v2_job.worker.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.trigger.email}"
+}
+resource "google_cloud_scheduler_job" "tick" {
+  name      = local.name
+  region    = local.region
+  schedule  = "*/5 * * * *"
+  time_zone = "Etc/UTC"
+  paused    = !local.live
+  retry_config { retry_count = 0 }
+  http_target {
+    http_method = "POST"
+    uri         = "https://run.googleapis.com/v2/projects/${local.project}/locations/${local.region}/jobs/${google_cloud_run_v2_job.worker.name}:run"
+    oauth_token { service_account_email = google_service_account.trigger.email }
+  }
+  depends_on = [google_cloud_run_v2_job_iam_member.trigger]
+}
