@@ -169,7 +169,8 @@ def test_another_status_answering_an_authorize_logs_no_refusal(
         "api_key_hash": "key_not_one_we_issued", "model": "openai/gpt-4o-mini", "route_type": "chat.completions",
         "estimated_input_tokens": 10, "max_output_tokens": 10, "idempotency_key": "unknown-key",
     })
-    assert unknown.status_code not in (200, 400), unknown.text
+    assert unknown.status_code == 401, unknown.text
+    assert unknown.json()["error"]["type"] == "invalid_api_key"
     assert _refusals(caplog) == []
     assert sites == []
 
@@ -266,7 +267,7 @@ def test_a_400_after_the_caller_left_is_not_logged(caplog: pytest.LogCaptureFixt
     assert _refusals(caplog) == []
 
 
-@pytest.mark.parametrize("surface", ["control", "public", "observer"])
+@pytest.mark.parametrize("surface", ["control", "public", "actions", "observer"])
 def test_a_surface_without_the_route_has_no_refusal_log(caplog: pytest.LogCaptureFixture, surface: str) -> None:
     app = create_app(Settings(environment="test", service_surface=surface), init_observability=False)
     assert all(m.cls is not AuthorizeRefusalLog for m in app.user_middleware)
@@ -275,3 +276,35 @@ def test_a_surface_without_the_route_has_no_refusal_log(caplog: pytest.LogCaptur
     sent = _raw(app, "POST", "/internal/gateway/authorize", framing, b"{}")
     assert sent[0]["status"] == 400
     assert _refusals(caplog) == []
+
+
+def test_a_refusal_on_the_internal_surface_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    # The internal surface is the one that serves the gateway in production.
+    client = TestClient(create_app(Settings(environment="test", service_surface="internal"),
+                                   init_observability=False))
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    malformed = client.post("/internal/gateway/authorize", content=b"{" + MARKER.encode(),
+                            headers={"content-type": "application/json"})
+    assert malformed.status_code == 400, malformed.text
+    assert _refusals(caplog) == ["gateway.authorize_refused status=400 type=bad_request at=schema:body:json_invalid"]
+    assert not any(MARKER in r.getMessage() for r in caplog.records)
+
+
+def test_a_refusal_raised_below_the_handler_keeps_its_type_and_names_where_it_was_raised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, key_hash = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    refused = _authorize(client, "/internal/gateway/authorize", {
+        "api_key_hash": key_hash, "model": "openai/" + MARKER, "route_type": "chat.completions",
+        "estimated_input_tokens": 10, "max_output_tokens": 10, "idempotency_key": "unsupported",
+    })
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["type"] == "model_not_supported"
+    [line] = _refusals(caplog)
+    match = re.fullmatch(r"gateway\.authorize_refused status=400 type=model_not_supported at=(\S+):(\d+)", line)
+    assert match is not None, line
+    assert match.group(1) == "trusted_router/routing.py", line
+    source = (SRC / match.group(1)).read_text(encoding="utf-8").splitlines()
+    assert source[int(match.group(2)) - 1].strip().startswith("raise _unsupported_model_error(")
+    assert not any(MARKER in r.getMessage() for r in caplog.records)
