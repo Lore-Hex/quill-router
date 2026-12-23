@@ -1,0 +1,25 @@
+[project]
+name = "tr-welcome"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "beautifulsoup4==4.15.0",
+    "boto3==1.44.3",
+    "google-cloud-spanner==3.72.0",
+    "google-auth==2.62.2",
+    "google-auth-oauthlib==1.5.0",
+    "requests==2.34.2",
+]
+
+[dependency-groups]
+dev = ["pytest==9.1.1", "ruff==0.17.5", "mypy==2.4.1"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
