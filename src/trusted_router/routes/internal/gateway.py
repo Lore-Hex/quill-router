@@ -3687,9 +3687,10 @@ def _batch_item_replay_matches(
     This decides nothing about where a model may run. Where a request's routes
     are chosen before its key is looked for, an item whose model the new region
     cannot serve is refused there, as every request is. Of the routes the item
-    was authorized for it is offered only those that a gateway in the new
-    region can use, and no other one (_authorization_endpoint_candidates). Its
-    hold stays for an attempt from a region that can.
+    was authorized for it is offered only those that the regional rules for a
+    new request allow there (available_from_gateway), and no other one
+    (_authorization_endpoint_candidates). When none is left its hold stays for
+    an attempt that may have one.
     """
     if (
         authorization is None
@@ -3792,8 +3793,8 @@ def _authorization_endpoint_candidates(
     if not candidates and available is not None:
         # An item from another region gets no route in place of its own, also
         # when the catalog has dropped them all: settlement takes only routes
-        # that the authorization holds. The hold stays for an attempt that can
-        # use one of them.
+        # that the authorization holds. The hold stays for an attempt that may
+        # have one of them.
         raise api_error(
             400,
             "This authorization's routes are not available from this gateway's region",

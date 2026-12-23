@@ -4,9 +4,9 @@ The enclave authorizes each item of a batch job under the key
 ``tr-batch:<job>:<index>``. When the gateway that runs the job stops, another
 one goes on with it, maybe in another region, and asks again for the items
 that have no stored answer. It has to get the hold that the item has, and from
-another region only routes that can be used there. Of what the stored
-fingerprint covers, nothing but the region may differ. A repeat from the same
-region, and a request under any other key, is treated as before.
+another region only those of its routes that the regional rules allow there. Of
+what the stored fingerprint covers, nothing but the region may differ. A repeat
+from the same region, and a request under any other key, is treated as before.
 """
 
 from __future__ import annotations
