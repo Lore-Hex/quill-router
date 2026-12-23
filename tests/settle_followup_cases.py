@@ -616,9 +616,11 @@ class _CountingDatabase:
         inner: Any,
         *,
         before_transaction: Callable[[], None] | None = None,
+        snapshot_fails: Exception | None = None,
     ) -> None:
         self._inner = inner
         self._before_transaction = before_transaction
+        self._snapshot_fails = snapshot_fails
         self.snapshots = 0
         self.snapshot_options: list[dict[str, Any]] = []
         self.transactions = 0
@@ -626,6 +628,8 @@ class _CountingDatabase:
     def snapshot(self, *args: Any, **kwargs: Any) -> Any:
         self.snapshots += 1
         self.snapshot_options.append(dict(kwargs))
+        if self._snapshot_fails is not None:
+            raise self._snapshot_fails
         return self._inner.snapshot(*args, **kwargs)
 
     def run_in_transaction(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -661,6 +665,7 @@ def a_row_claimed_by_another_worker_is_refused_without_a_transaction(table: Tabl
     assert counting.snapshots == 4
     assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
     assert not late._refused
+    assert late.passed_over == {"read": 4}
     assert table.rows() == before
     assert all(table.queue.holds(claim) for claim in won.values())
 
@@ -681,7 +686,7 @@ def a_free_due_row_is_claimed_with_one_transaction(table: Table) -> None:
     )
     assert counting.snapshots == 1 and counting.transactions == 1
     assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
-    assert not worker._refused
+    assert not worker._refused and not worker.passed_over
     assert table.queue.holds(first)
 
     # Once the claim runs out (claimed_until == now), another worker claims it in one transaction.
@@ -718,6 +723,7 @@ def a_row_claimed_between_snapshot_and_transaction_is_refused(table: Table) -> N
     assert counting.snapshots == 1 and counting.transactions == 1
     assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
     assert not late._refused
+    assert late.passed_over == {"transaction": 1}
     assert table.queue.holds(first[0])
     row = table.row()
     assert row is not None and row["claim_id"] == first[0].id and row["claimed_until"] == first[0].until
@@ -752,6 +758,55 @@ def a_row_not_yet_due_or_missing_is_refused_without_a_transaction(table: Table) 
 
     assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
     assert not worker._refused
+    assert worker.passed_over == {"read": 3}
+
+
+def a_row_ended_or_put_off_between_snapshot_and_transaction_is_refused(table: Table) -> None:
+    """When another worker claims a row and ends or puts off its check after this
+    worker's read found it free, this worker's transaction refuses it by its due time,
+    though nobody holds a claim on it any more."""
+    table.batch()
+    table.batch(windows={("daily", TODAY): 7}, workspace=False)
+    for key, end, ended in (
+        ((table.workspace, "", "", EPOCH), Checked("pending", LATER), "put_off"),
+        ((table.workspace, table.key, "daily", TODAY), Checked(), "finished"),
+    ):
+        left: list[dict[tuple[Any, ...], dict[str, Any]]] = []
+
+        def other_worker_ends(
+            key: Any = key, end: Checked = end, ended: str = ended,
+            left: list[dict[tuple[Any, ...], dict[str, Any]]] = left,
+        ) -> None:
+            if not left:
+                won = table.worker().claim(key)
+                assert won is not None
+                assert table.worker().finish(won, end) == ended
+                left.append(table.rows())
+
+        counting = _CountingDatabase(table.database, before_transaction=other_worker_ends)
+        late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+        assert late.claim(key) is None, ended
+        assert counting.snapshots == 1 and counting.transactions == 1
+        assert late.passed_over == {"transaction": 1} and not late._refused
+        assert table.rows() == left[0]
+
+
+def a_claim_whose_read_fails_is_refused(table: Table) -> None:
+    """A failed read before the transaction is the claim's failure, and the row is
+    refused as for a failed transaction."""
+    table.batch()
+    key = (table.workspace, "", "", EPOCH)
+    counting = _CountingDatabase(table.database, snapshot_fails=RuntimeError("store unavailable"))
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    try:
+        worker.claim(key)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the failed read was not raised")
+    assert counting.transactions == 0
+    assert worker._refused == {key: table.now}
+    assert not worker.passed_over
 
 
 CASES = (
@@ -770,4 +825,6 @@ CASES = (
     a_free_due_row_is_claimed_with_one_transaction,
     a_row_claimed_between_snapshot_and_transaction_is_refused,
     a_row_not_yet_due_or_missing_is_refused_without_a_transaction,
+    a_row_ended_or_put_off_between_snapshot_and_transaction_is_refused,
+    a_claim_whose_read_fails_is_refused,
 )
