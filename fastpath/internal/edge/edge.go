@@ -61,9 +61,9 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -673,9 +673,15 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 	return scope, job
 }
 
-// callerBody tracks whether the incoming request body has reached its end
-// and, for a declared length, ends there for every reader on the edge: a read
-// past the length is io.EOF, and the server's body is not read again.
+// maxPostHandlerReadBytes matches net/http's maxPostHandlerReadBytes
+// (src/net/http/server.go): the most unread request body the HTTP/1 server
+// will discard before writing response headers to keep a connection alive.
+const maxPostHandlerReadBytes = 256 << 10
+
+// callerBody tracks an incoming request body's remaining declared length and
+// state (ended, closed, failed), and for a declared length ends there for
+// every reader on the edge: a read past the length is io.EOF, and the
+// server's body is not read again.
 //
 // The proxy's transport, having sent the declared length, reads the body
 // once more to find its end, and that read can come after Python's first
@@ -687,65 +693,213 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // body which failed to read (a malformed chunk) closes the connection
 // after the answer, so the bytes after it are never read as a request.
 //
-// For a timed pass, forward installs passResponseWriter on the response so
-// a final HTTP/1 response written after the transport began reading the
-// caller's body and before callerBody has reached its end (such as an early
-// 413 from Python) sets Connection: close instead of letting Go's server drain
-// the remaining body inside the response write, while a local proxy refusal,
-// a refused dial, or any answer before the body is read keeps Go's own
-// connection reuse. It also records any failed write or flush to the caller on
-// the pass trace.
+// For a timed pass, forward installs passResponseWriter so any remaining
+// HTTP/1 request body that Go's server would drain before writing final
+// headers is drained first through the pass's timedBody. That keeps the
+// caller's body wait in body_ms instead of added while preserving Go's
+// connection reuse and 100 Continue rules.
 type callerBody struct {
 	io.ReadCloser
 	hasLength bool
-	left      int64
-	ended     atomic.Bool
+
+	// readMu serializes Read calls so left and the underlying reader stay
+	// consistent when the transport and pre-header drain overlap.
+	readMu sync.Mutex
+
+	// mu guards left, ended, closed and failed; it is never held across I/O.
+	mu     sync.Mutex
+	left   int64
+	ended  bool
+	closed bool
+	failed bool
 }
 
 func (b *callerBody) Read(p []byte) (int, error) {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+
+	b.mu.Lock()
 	if b.hasLength {
 		if b.left <= 0 {
-			b.ended.Store(true)
+			b.ended = true
+			b.mu.Unlock()
 			return 0, io.EOF
 		}
 		if int64(len(p)) > b.left {
 			p = p[:b.left]
 		}
 	}
+	b.mu.Unlock()
+
 	n, err := b.ReadCloser.Read(p)
-	if b.hasLength {
+
+	b.mu.Lock()
+	if errors.Is(err, http.ErrBodyReadAfterClose) {
+		b.closed = true
+	} else if b.hasLength {
 		b.left -= int64(n)
 		if b.left <= 0 && (err == nil || err == io.EOF) {
-			b.ended.Store(true)
+			b.ended = true
+		} else if err != nil {
+			b.failed = true
 		}
 	} else if err == io.EOF {
-		b.ended.Store(true)
+		b.ended = true
+	} else if err != nil {
+		b.failed = true
 	}
+	b.mu.Unlock()
 	return n, err
 }
 
-// passResponseWriter wraps the ResponseWriter for a timed pass. On HTTP/1
-// requests with a non-empty caller body, it sets Connection: close on a final
-// response only after the transport has begun reading the caller's body if the
-// body has not reached its end. On every timed pass it records failed writes
-// and flushes to the caller so finish counts the pass aborted with the caller
-// gone (not cut) even if the proxy discards a flush error or the failure
-// arrives before context cancellation.
+func (b *callerBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.mu.Lock()
+	b.closed = true
+	if err != nil {
+		b.failed = true
+	}
+	b.mu.Unlock()
+	return err
+}
+
+func (b *callerBody) state() (hasLength bool, left int64, ended, closed, failed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hasLength, b.left, b.ended, b.closed, b.failed
+}
+
+// headerHasToken reports whether token (lowercase ASCII) appears in v with
+// HTTP space, tab or comma boundaries, matching net/http's hasToken.
+func headerHasToken(v, token string) bool {
+	if len(token) > len(v) || token == "" {
+		return false
+	}
+	if v == token {
+		return true
+	}
+	for sp := 0; sp <= len(v)-len(token); sp++ {
+		if sp > 0 && v[sp-1] != ' ' && v[sp-1] != ',' && v[sp-1] != '\t' {
+			continue
+		}
+		end := sp + len(token)
+		if end != len(v) && v[end] != ' ' && v[end] != ',' && v[end] != '\t' {
+			continue
+		}
+		if asciiEqualFold(v[sp:end], token) {
+			return true
+		}
+	}
+	return false
+}
+
+func validContentLength(cl string) bool {
+	if cl == "" {
+		return false
+	}
+	v, err := strconv.ParseInt(cl, 10, 64)
+	return err == nil && v >= 0
+}
+
+// passResponseWriter wraps the ResponseWriter for a timed pass. Before the
+// first final (non-1xx) HTTP/1 response header is written, it drains any
+// remaining caller body through the pass's timedBody by the same rule
+// net/http's chunkWriter.writeHeader applies, so body waits land in body_ms
+// rather than added while keeping main's connection reuse and 100 Continue
+// behavior. On every timed pass it also records failed writes and flushes to
+// the caller so finish counts the pass aborted with the caller gone (not cut)
+// even if the proxy discards a flush error or the failure arrives before
+// context cancellation.
 type passResponseWriter struct {
 	http.ResponseWriter
-	pass          *passTrace
-	closeOnUnread bool
-	done          bool
+	pass                *passTrace
+	reqProtoMajor       int
+	reqProtoAtLeast11   bool
+	reqWants10KeepAlive bool
+	reqWantsClose       bool
+	reqExpectsContinue  bool
+	reqIsHEAD           bool
+	reqIsCONNECT        bool
+	done                bool
+}
+
+func newPassResponseWriter(w http.ResponseWriter, r *http.Request, pass *passTrace) *passResponseWriter {
+	return &passResponseWriter{
+		ResponseWriter:      w,
+		pass:                pass,
+		reqProtoMajor:       r.ProtoMajor,
+		reqProtoAtLeast11:   r.ProtoAtLeast(1, 1),
+		reqWants10KeepAlive: r.ProtoMajor == 1 && r.ProtoMinor == 0 && headerHasToken(r.Header.Get("Connection"), "keep-alive"),
+		reqWantsClose:       r.Close || headerHasToken(r.Header.Get("Connection"), "close"),
+		reqExpectsContinue:  r.ProtoAtLeast(1, 1) && pass.caller != nil && headerHasToken(r.Header.Get("Expect"), "100-continue"),
+		reqIsHEAD:           r.Method == http.MethodHead,
+		reqIsCONNECT:        r.Method == http.MethodConnect,
+	}
 }
 
 func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+func (w *passResponseWriter) shouldDrainBody(code int) bool {
+	if w.reqProtoMajor != 1 || w.pass.caller == nil || w.pass.callerTimed == nil {
+		return false
+	}
+	if w.reqIsCONNECT || w.reqExpectsContinue {
+		return false
+	}
+	closeAfterReply := false
+	if w.reqWants10KeepAlive {
+		hasCL := validContentLength(w.Header().Get("Content-Length"))
+		bodyAllowed := code != http.StatusNoContent && code != http.StatusNotModified
+		if !(w.reqIsHEAD || hasCL || !bodyAllowed) {
+			closeAfterReply = true
+		}
+	} else if !w.reqProtoAtLeast11 || w.reqWantsClose {
+		closeAfterReply = true
+	}
+	if w.Header().Get("Connection") == "close" {
+		closeAfterReply = true
+	}
+	return !closeAfterReply
+}
+
+func (w *passResponseWriter) drainBody(code int) {
+	if !w.shouldDrainBody(code) {
+		return
+	}
+	hasLength, left, ended, closed, failed := w.pass.caller.state()
+	switch {
+	case ended, closed:
+		return
+	case failed:
+		w.Header().Set("Connection", "close")
+		return
+	case hasLength && left >= maxPostHandlerReadBytes:
+		// Go's server sees unreadDataSizeLocked() >= maxPostHandlerReadBytes
+		// and closes the connection without reading the body.
+		return
+	}
+	_, err := io.CopyN(io.Discard, w.pass.callerTimed, maxPostHandlerReadBytes+1)
+	switch {
+	case err == nil:
+		// More than maxPostHandlerReadBytes remained. Close the connection as
+		// Go's server does so cw.writeHeader does not drain another window.
+		w.Header().Set("Connection", "close")
+	case errors.Is(err, http.ErrBodyReadAfterClose):
+		// Body was already closed; Go's server checks closed and !sawEOF.
+	case err == io.EOF:
+		// The remaining body reached its end through timedBody; Go's server
+		// sees sawEOF and reuses the connection as on main.
+	default:
+		// A read error occurred while draining; close the connection as Go's
+		// server does.
+		w.Header().Set("Connection", "close")
+	}
+}
+
 func (w *passResponseWriter) WriteHeader(code int) {
 	if !w.done && (code < 100 || code >= 200) {
 		w.done = true
-		if w.closeOnUnread && w.pass.bodyRead.Load() && !w.pass.caller.ended.Load() {
-			w.Header().Set("Connection", "close")
-		}
+		w.drainBody(code)
 	}
 	w.ResponseWriter.WriteHeader(code)
 }

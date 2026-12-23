@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -302,33 +301,22 @@ type passTrace struct {
 	// status is Python's; 0 when no answer came.
 	status int
 	// body is the time spent inside completed reads of the incoming request's
-	// body; readingSince marks an active read that has not yet returned; ended
-	// caps any read that completes after the pass ended. caller and bodyRead
-	// track whether the transport began reading the caller's body and whether
-	// that body reached its end so forward sets Connection: close only when
-	// an HTTP/1 answer arrives while the body is in flight.
-	body         time.Duration
-	readingSince time.Time
-	// callerDone is whether the incoming request's context was done or a write
-	// to the caller had failed before the pass's end time was taken in finish.
+	// body; readingSince and activeBodyReads track active reads so overlapping
+	// reads from the transport and pre-header drain do not double count; ended
+	// caps any read that completes after the pass ended. caller and
+	// callerTimed let passResponseWriter drain an unread HTTP/1 caller body
+	// through timedBody before writing final response headers.
+	body            time.Duration
+	readingSince    time.Time
+	activeBodyReads int
+	// callerDone is whether the caller had gone when the pass's outcome was
+	// first known; callerDoneKnown keeps that first reading.
 	callerDone        bool
+	callerDoneKnown   bool
 	callerWriteFailed bool
 	ended             time.Time
 	caller            *callerBody
-	bodyRead          atomic.Bool
-}
-
-// transportBody marks a pass once the upstream transport begins reading its
-// outbound request body, so a refused dial or an answer before the body is
-// read leaves Go's default HTTP/1 connection reuse intact.
-type transportBody struct {
-	io.ReadCloser
-	pass *passTrace
-}
-
-func (b *transportBody) Read(p []byte) (int, error) {
-	b.pass.bodyRead.Store(true)
-	return b.ReadCloser.Read(p)
+	callerTimed       *timedBody
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -340,26 +328,47 @@ type timedBody struct {
 
 func (b *timedBody) Read(p []byte) (int, error) {
 	b.pass.mu.Lock()
-	started := b.pass.now()
-	if b.pass.ended.IsZero() {
-		b.pass.readingSince = started
+	if b.pass.activeBodyReads == 0 && b.pass.ended.IsZero() {
+		b.pass.readingSince = b.pass.now()
 	}
+	b.pass.activeBodyReads++
 	b.pass.mu.Unlock()
 	defer func() {
 		b.pass.mu.Lock()
-		now := b.pass.now()
-		if !b.pass.ended.IsZero() && now.After(b.pass.ended) {
-			now = b.pass.ended
-		}
-		if took := span(started, now); took > 0 {
-			b.pass.body += took
-		}
-		if b.pass.readingSince.Equal(started) {
+		b.pass.activeBodyReads--
+		if b.pass.activeBodyReads == 0 && !b.pass.readingSince.IsZero() {
+			now := b.pass.now()
+			if !b.pass.ended.IsZero() && now.After(b.pass.ended) {
+				now = b.pass.ended
+			}
+			if took := span(b.pass.readingSince, now); took > 0 {
+				b.pass.body += took
+			}
 			b.pass.readingSince = time.Time{}
 		}
 		b.pass.mu.Unlock()
 	}()
 	return b.ReadCloser.Read(p)
+}
+
+// passResponseBody wraps Python's response body on a timed pass so the
+// caller's state is read as soon as reading Python's body fails or ends short.
+type passResponseBody struct {
+	io.ReadCloser
+	pass          *passTrace
+	ctx           context.Context
+	contentLength int64
+	checkLength   bool
+	read          int64
+}
+
+func (b *passResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if err != nil && (err != io.EOF || (b.checkLength && b.read < b.contentLength)) {
+		b.pass.sampleCallerDone(b.ctx)
+	}
+	return n, err
 }
 
 func (p *passTrace) now() time.Time {
@@ -408,6 +417,17 @@ func (p *passTrace) unbindConn() {
 func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Lock()
 	p.callerWriteFailed = true
+	p.mu.Unlock()
+}
+
+// sampleCallerDone records whether the caller has gone, keeping the first
+// reading once the pass's outcome is known.
+func (p *passTrace) sampleCallerDone(ctx context.Context) {
+	p.mu.Lock()
+	if !p.callerDoneKnown {
+		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+		p.callerDoneKnown = true
+	}
 	p.mu.Unlock()
 }
 
@@ -805,29 +825,36 @@ func (pt *passTimer) start(r *http.Request) *passTrace {
 			}
 			p.caller = cb
 		}
-		r.Body = &timedBody{ReadCloser: r.Body, pass: p}
+		tb := &timedBody{ReadCloser: r.Body, pass: p}
+		r.Body = tb
+		if p.caller != nil {
+			p.callerTimed = tb
+		}
 	}
 	return p
 }
 
-// finish records whether the caller had gone when the pass's outcome became
-// known, then takes the pass's end time, phases and counts under one hold of
-// pt.mu (acquiring pt.mu before p.mu). Taking done and counting under pt.mu
-// from the same clock that snapshotTotalsLocked reads ensures every snapshot
-// either counts the pass or has its time at or before the pass's done.
+// finish records whether the caller had gone if no earlier failure already
+// recorded it, then takes the pass's end time, phases and counts under one
+// hold of pt.mu (acquiring pt.mu before p.mu). Taking done and counting under
+// pt.mu from the same clock that snapshotTotalsLocked reads ensures every
+// snapshot either counts the pass or has its time at or before the pass's done.
 func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	if pt == nil || p == nil {
 		return
 	}
-	// Read the caller's state when the pass's outcome is known, before its end
-	// time is taken, because a cancellation after that did not cause the break
-	// and the pass is cut.
+	// Read the caller's state if no earlier failure already recorded it, before
+	// the pass's end time is taken, because a cancellation after that did not
+	// cause the break and the pass is cut.
 	p.mu.Lock()
 	if !p.entered {
 		p.mu.Unlock()
 		return
 	}
-	p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+	if !p.callerDoneKnown {
+		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+		p.callerDoneKnown = true
+	}
 	p.mu.Unlock()
 
 	pt.mu.Lock()
@@ -1408,14 +1435,23 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	p.mu.Unlock()
 	defer p.unbindConn()
 	out := r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks()))
-	if p.caller != nil && !p.caller.ended.Load() && out.Body != nil && out.Body != http.NoBody {
-		out.Body = &transportBody{ReadCloser: out.Body, pass: p}
-	}
 	resp, err := t.base.RoundTrip(out)
-	if err == nil {
-		p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
+	if err != nil {
+		p.sampleCallerDone(r.Context())
+		return nil, err
 	}
-	return resp, err
+	p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
+	if resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols &&
+		(resp.Body != http.NoBody || (r.Method != http.MethodHead && resp.ContentLength > 0)) {
+		resp.Body = &passResponseBody{
+			ReadCloser:    resp.Body,
+			pass:          p,
+			ctx:           r.Context(),
+			contentLength: resp.ContentLength,
+			checkLength:   r.Method != http.MethodHead && resp.ContentLength > 0,
+		}
+	}
+	return resp, nil
 }
 
 // forward passes a request to Python, timing it when pass is not nil. A
@@ -1429,11 +1465,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	w = &passResponseWriter{
-		ResponseWriter: w,
-		pass:           pass,
-		closeOnUnread:  r.ProtoMajor < 2 && pass.caller != nil,
-	}
+	w = newPassResponseWriter(w, r, pass)
 	pt := pass.timer
 	if pt == nil {
 		pt = e.passes

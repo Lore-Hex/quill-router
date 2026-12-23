@@ -2705,6 +2705,7 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				<-reqDone
 			})
 
+			var releasedAt time.Time
 			for i, prefix := range prefixes {
 				<-entered[i]
 				synctest.Wait()
@@ -2723,6 +2724,7 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				}
 				if i == len(prefixes)-1 {
 					setClock(time.UnixMilli(1_788_307_141_000).UTC())
+					releasedAt = time.Now()
 				}
 				unblock[i]()
 			}
@@ -2736,6 +2738,9 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				t.Fatalf("queued settle error: %v", err)
 			}
 			<-reqDone
+			if waited := time.Since(releasedAt); waited != 0 {
+				t.Fatalf("serving waited %v after releasing final start write, want 0", waited)
+			}
 
 			setClock(time.UnixMilli(1_788_307_142_000).UTC())
 			cancel()
