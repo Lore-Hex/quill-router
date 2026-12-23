@@ -9607,7 +9607,7 @@ func newMainProxy(upstream *url.URL, tr http.RoundTripper) *httputil.ReverseProx
 	}
 }
 
-func TestEmptyAnswerHeaderWriteIsInsidePass(t *testing.T) {
+func TestEmptyAnswerHeaderWriteIsMains(t *testing.T) {
 	type emptyCase struct {
 		name       string
 		method     string
@@ -9801,7 +9801,10 @@ func TestEmptyAnswerHeaderWriteIsInsidePass(t *testing.T) {
 			}
 		})
 
-		t.Run(tc.name+"/blocked_header_write_counts_over_1s", func(t *testing.T) {
+		// Go's server writes the headers of an answer with no body after the
+		// handler returns, as on main, so the pass ends before they go: it
+		// neither times a blocked write of them nor sees a failed one.
+		t.Run(tc.name+"/blocked_header_write_is_after_the_pass", func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				upstream, upPipe := newPipeServer(basePort+4, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
@@ -9851,22 +9854,21 @@ func TestEmptyAnswerHeaderWriteIsInsidePass(t *testing.T) {
 				c := countsFn(e)
 				wantStatus := strconv.Itoa(tc.wantStatus)
 				if c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 ||
-					c.Added["gt_1s"] != 1 || c.Added["le_5ms"] != 0 || c.Status[wantStatus] != 1 {
-					t.Fatalf("counts = %+v, want passes=1 added[gt_1s]=1 le_5ms=0 status[%s]=1", c, wantStatus)
+					c.Added["le_5ms"] != 1 || c.Status[wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 added[le_5ms]=1 status[%s]=1", c, wantStatus)
 				}
 				slowLines := logs.with(prefix)
 				if len(slowLines) != 1 {
 					t.Fatalf("slow lines = %v, want 1", slowLines)
 				}
 				f := fields(t, slowLines[0])
-				if f["status"] != wantStatus || f["phase"] != PassPhaseResponse ||
-					ms(t, f, "response_ms") != 1200 || ms(t, f, "total_ms") != 1200 || ms(t, f, "python_ms") != 0 {
-					t.Fatalf("slow line = %v, want status=%s phase=response response_ms=1200 total_ms=1200 python_ms=0", f, wantStatus)
+				if f["status"] != wantStatus || ms(t, f, "response_ms") != 0 || ms(t, f, "total_ms") != 0 {
+					t.Fatalf("slow line = %v, want status=%s response_ms=0 total_ms=0", f, wantStatus)
 				}
 			})
 		})
 
-		t.Run(tc.name+"/failed_header_write_counts_aborted", func(t *testing.T) {
+		t.Run(tc.name+"/failed_header_write_is_after_the_pass", func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				upstream, upPipe := newPipeServer(basePort+6, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
@@ -9907,16 +9909,16 @@ func TestEmptyAnswerHeaderWriteIsInsidePass(t *testing.T) {
 
 				c := countsFn(e)
 				wantStatus := strconv.Itoa(tc.wantStatus)
-				if c.Passes != 1 || c.Aborted != 1 || c.Cut != 0 || c.Status[wantStatus] != 1 {
-					t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=0 status[%s]=1", c, wantStatus)
+				if c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 || c.Status[wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=0 cut=0 status[%s]=1", c, wantStatus)
 				}
 				slowLines := logs.with(prefix)
 				if len(slowLines) != 1 {
 					t.Fatalf("slow lines = %v, want 1", slowLines)
 				}
 				f := fields(t, slowLines[0])
-				if f["status"] != wantStatus || f["aborted"] != "true" || f["cut"] != "false" {
-					t.Fatalf("slow line = %v, want status=%s aborted=true cut=false", f, wantStatus)
+				if f["status"] != wantStatus || f["aborted"] != "false" || f["cut"] != "false" {
+					t.Fatalf("slow line = %v, want status=%s aborted=false cut=false", f, wantStatus)
 				}
 			})
 		})
@@ -11028,6 +11030,44 @@ func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
 			}
 		})
 	})
+	t.Run("a cancellation as the unwritable status is timed does not change it", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var armed atomic.Bool
+			// The clock cancels the caller when it is read with armed set:
+			// inside RoundTrip, that is when the status's time is taken.
+			clock := func() time.Time {
+				if armed.Load() {
+					cancel()
+				}
+				return time.Now()
+			}
+			pt := newPassTimer((&logLines{}).logf, clock, "0123456789abcdef", 0, time.Minute)
+			e := &Edge{passes: pt}
+			t.Cleanup(e.FlushPasses)
+			p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+			req, err := http.NewRequestWithContext(context.WithValue(ctx, passKey{}, p), http.MethodPost,
+				"http://python.internal"+settlePath, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := tracedTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				armed.Store(true)
+				return &http.Response{StatusCode: 99, Header: http.Header{}, Body: http.NoBody}, nil
+			})}
+			if _, err := tr.RoundTrip(req); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("the clock was not read after the status came")
+			}
+			pt.finish(p, ctx, true)
+			if got := e.PassCounts(); got.Passes != 1 || got.Status["none"] != 1 || got.Cut != 1 {
+				t.Fatalf("counts = %+v, want one pass with status none and cut", got)
+			}
+		})
+	})
 	t.Run("an unwritable status takes the caller as it was then", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
@@ -11054,41 +11094,4 @@ func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
 			}
 		})
 	})
-}
-
-// TestAnEmptyAnswerIsFlushedOnlyWhenItsFramingIsFixed checks which answers
-// without a body forward flushes inside the pass: those framed alike either
-// way, not one whose framing Go's server picks by when its headers go.
-func TestAnEmptyAnswerIsFlushedOnlyWhenItsFramingIsFixed(t *testing.T) {
-	for _, c := range []struct {
-		name, method string
-		status       int
-		length       string
-		want         bool
-	}{
-		{"a HEAD", http.MethodHead, http.StatusOK, "", true},
-		{"a 204", http.MethodPost, http.StatusNoContent, "", true},
-		{"a 304", http.MethodGet, http.StatusNotModified, "", true},
-		{"a stated length", http.MethodPost, http.StatusOK, "0", true},
-		{"an unstated length", http.MethodPost, http.StatusOK, "", false},
-		{"an unstated length on a 202", http.MethodPost, http.StatusAccepted, "", false},
-	} {
-		h := http.Header{}
-		if c.length != "" {
-			h.Set("Content-Length", c.length)
-		}
-		if got := fixedEmptyFraming(c.method, c.status, h); got != c.want {
-			t.Errorf("%s: fixed = %t, want %t", c.name, got, c.want)
-		}
-		rec := httptest.NewRecorder()
-		pw := &passResponseWriter{ResponseWriter: rec}
-		for k, v := range h {
-			rec.Header()[k] = v
-		}
-		pw.WriteHeader(c.status)
-		pass := &passTrace{status: c.status}
-		if got := pw.flushEmptyInsidePass(c.method, pass); got != c.want {
-			t.Errorf("%s: the pass flushes = %t, want %t", c.name, got, c.want)
-		}
-	}
 }

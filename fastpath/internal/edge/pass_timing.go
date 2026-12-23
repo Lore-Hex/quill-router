@@ -34,10 +34,11 @@ import (
 //   - write: the connection to the end of sending the request (the later of
 //     WroteRequest and the return of the last Write on that connection before
 //     Python's final response headers);
-//   - python: that end to Python's first response headers (interim or final);
+//   - python: that end to Python's final response headers, less the time the
+//     edge spent forwarding a 1xx answer to the caller meanwhile;
 //   - response: those headers to the answer written back, or to the proxy's
 //     abort when the copy broke off (the caller hung up, or Python's answer
-//     stopped short).
+//     stopped short), plus that 1xx forwarding.
 //
 // Go's transport reports WroteRequest before flushing the tail of its write
 // buffer to the connection. NewTransport wraps each HTTP/1.1 connection
@@ -580,8 +581,14 @@ func (p *passTrace) markAnswerDropped(ctx context.Context) {
 // knowCallerLocked takes the caller's state when the pass's outcome is first
 // known, unless an earlier one already was.
 func (p *passTrace) knowCallerLocked(ctx context.Context) {
+	p.knowCallerAsLocked(ctx != nil && ctx.Err() != nil)
+}
+
+// knowCallerAsLocked is knowCallerLocked with the request's context read
+// already: gone is whether it was done.
+func (p *passTrace) knowCallerAsLocked(gone bool) {
 	if !p.callerDoneKnown {
-		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+		p.callerDone = p.callerWriteFailed || gone
 		p.callerDoneKnown = true
 	}
 }
@@ -1696,17 +1703,18 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	// A status Go's server cannot write (outside 100 to 999) makes the
 	// proxy's forward panic, so Python's answer never reaches the caller: the
-	// pass counts it as none, its outcome known now.
+	// pass counts it as none, its outcome known now. The caller's state is
+	// taken first, so no later cancellation can change it.
 	writable := resp.StatusCode >= 100 && resp.StatusCode <= 999
+	gone := !writable && r.Context().Err() != nil
 	p.at(func(now time.Time) {
 		p.headers = now
 		if writable {
 			p.status = resp.StatusCode
+		} else {
+			p.knowCallerAsLocked(gone)
 		}
 	})
-	if !writable {
-		p.sampleCallerDone(r.Context())
-	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 			ctx := r.Context()
@@ -1749,26 +1757,5 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		},
 	})
 	e.proxy.ServeHTTP(pw, r.WithContext(ctx))
-	if pw.flushEmptyInsidePass(r.Method, pass) {
-		_ = pw.FlushError()
-	}
 	completed = true
-}
-
-// flushEmptyInsidePass is whether the pass writes the headers of Python's
-// answer itself, when the proxy wrote no body and flushed nothing and
-// waiting for Go's server would not change the answer's framing.
-func (w *passResponseWriter) flushEmptyInsidePass(method string, pass *passTrace) bool {
-	return w.done && !w.wrote && !w.flushed.Load() && pass.hasStatus() && fixedEmptyFraming(method, w.status, w.Header())
-}
-
-// fixedEmptyFraming is whether an answer with no body is framed alike when
-// its headers are flushed before the handler returns and when Go's server
-// writes them after: a HEAD, a status without a body, or a stated
-// Content-Length. Otherwise the server frames it by when the headers go
-// (chunked at a flush, Content-Length: 0 at the handler's return), which on
-// main falls as the proxy's flush timer does, so the pass leaves it to Go.
-func fixedEmptyFraming(method string, status int, h http.Header) bool {
-	return method == http.MethodHead || status == http.StatusNoContent || status == http.StatusNotModified ||
-		h.Get("Content-Length") != ""
 }

@@ -65,7 +65,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -725,16 +724,10 @@ func (b *callerBody) Read(p []byte) (int, error) {
 // failed writes and flushes to the caller, so that finish counts the pass
 // aborted with the caller gone (not cut) even if the proxy discards a flush
 // error or the failure comes before the request's context is cancelled. It
-// also tracks whether a final header was written without any body write or
-// flush so forward can flush an empty proxied answer inside the pass. It
 // changes nothing that is written.
 type passResponseWriter struct {
 	http.ResponseWriter
-	pass    *passTrace
-	done    bool
-	status  int
-	wrote   bool
-	flushed atomic.Bool
+	pass *passTrace
 }
 
 func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -754,20 +747,7 @@ func (w *passResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return wc, brw, nil
 }
 
-func (w *passResponseWriter) WriteHeader(code int) {
-	if !w.done && (code < 100 || code >= 200) {
-		w.done, w.status = true, code
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
 func (w *passResponseWriter) Write(p []byte) (int, error) {
-	if !w.done {
-		w.WriteHeader(http.StatusOK)
-	}
-	if len(p) > 0 {
-		w.wrote = true
-	}
 	n, err := w.ResponseWriter.Write(p)
 	if err != nil || n < len(p) {
 		w.pass.markCallerWriteFailed()
@@ -776,7 +756,6 @@ func (w *passResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *passResponseWriter) FlushError() error {
-	w.flushed.Store(true)
 	err := http.NewResponseController(w.ResponseWriter).Flush()
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.pass.markCallerWriteFailed()
