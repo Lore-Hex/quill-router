@@ -651,5 +651,80 @@
     if (toggle) toggle.click();
   });
 
+  // Privacy badges and the (i) markers open one shared definition popover.
+  // Click, tap, Enter or Space opens it; Esc, a second click or a click
+  // elsewhere closes it, and focus returns to the control that opened it.
+  const help = explorer.querySelector("[data-models-help-popover]");
+  const helpData = (() => {
+    try { return JSON.parse(document.getElementById("models-help-data").textContent); } catch { return {}; }
+  })();
+  let helpOwner = null;
+  function closeHelp(returnFocus) {
+    if (!help || !helpOwner) return;
+    help.hidden = true;
+    helpOwner.setAttribute("aria-expanded", "false");
+    if (returnFocus) helpOwner.focus();
+    helpOwner = null;
+  }
+  function openHelp(owner) {
+    const entry = helpData[owner.dataset.modelsHelp];
+    if (!help || !entry) return;
+    if (helpOwner) closeHelp(false);
+    help.querySelector(".models-help-title").textContent = entry.title;
+    help.querySelector(".models-help-text").textContent = entry.text;
+    // Origin is not a privacy level, so its popover has no link to the privacy legend.
+    help.querySelector(".models-help-link").hidden = owner.dataset.modelsHelp === "origin";
+    help.hidden = false;
+    const box = owner.getBoundingClientRect();
+    const host = help.offsetParent ? help.offsetParent.getBoundingClientRect() : { left: -window.scrollX, top: -window.scrollY };
+    const width = help.offsetWidth;
+    const left = Math.max(16, Math.min(box.left, document.documentElement.clientWidth - width - 16));
+    help.style.left = `${left - host.left}px`;
+    help.style.top = `${box.bottom - host.top + 8}px`;
+    owner.setAttribute("aria-expanded", "true");
+    helpOwner = owner;
+    // Move focus into the dialog so screen readers announce the definition
+    // and keyboard users reach its link with one Tab.
+    help.focus({ preventScroll: true });
+  }
+  if (help) {
+    explorer.addEventListener("click", (event) => {
+      const owner = event.target.closest("[data-models-help]");
+      if (!owner) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (helpOwner === owner) closeHelp(false);
+      else openHelp(owner);
+    });
+    document.addEventListener("click", (event) => {
+      if (helpOwner && !help.contains(event.target) && !event.target.closest("[data-models-help]")) closeHelp(false);
+    });
+    help.querySelector(".models-help-link").addEventListener("click", () => closeHelp(false));
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && helpOwner) closeHelp(true);
+      // Keep tab order anchored to the control that opened the popover:
+      // Shift+Tab goes back to it, and Tab past the last item continues from it.
+      if (event.key === "Tab" && helpOwner && help.contains(document.activeElement)) {
+        const link = help.querySelector(".models-help-link");
+        const last = link.hidden ? help : link;
+        if (event.shiftKey) {
+          event.preventDefault();
+          closeHelp(true);
+        } else if (document.activeElement === last) {
+          closeHelp(true);
+        }
+      }
+    });
+    window.addEventListener("resize", () => closeHelp(false));
+    // Typing in search or changing a filter re-renders the rows, which would
+    // leave the popover pointing at a row that moved or disappeared.
+    document.addEventListener("input", () => closeHelp(false));
+    document.addEventListener("change", () => closeHelp(false));
+    // Tabbing out of the dialog closes it.
+    help.addEventListener("focusout", (event) => {
+      if (helpOwner && event.relatedTarget && !help.contains(event.relatedTarget) && event.relatedTarget !== helpOwner) closeHelp(false);
+    });
+  }
+
   render();
 })();

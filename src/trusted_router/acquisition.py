@@ -720,6 +720,8 @@ _PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth")
 
 def _click_log_fields(click: dict[str, str]) -> dict[str, str]:
     fields = {"click_section": click["section"], "click_kind": click["kind"]}
+    if element := click.get("element"):
+        fields["click_element"] = element
     if path := click.get("destination_path"):
         prefix = next((p for p in _PRIVATE_DESTINATION_PREFIXES if path == p or path.startswith(p + "/")), None)
         fields["destination_path"] = prefix or path

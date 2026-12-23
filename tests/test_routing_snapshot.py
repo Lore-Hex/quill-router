@@ -487,16 +487,21 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
 
     # The rule this test models, as authorize writes it today: the gateway
     # chooses the region, and the candidate pipeline checks the request's own.
+    # The stored routes of a batch item that comes back from another region are
+    # checked by the same rule.
     source = inspect.getsource(gateway._authorize_gateway_sync_impl)
     assert "region = choose_region(settings, body.region or None)" in source
-    assert "body_region=body.region," in source
+    assert "\n        body_region=body.region,\n" in source
+    assert "functools.partial(available_from_gateway, body_region=body.region, region=region)" in source
     pipeline = inspect.getsource(authorize_candidates.resolve_candidates)
-    assert " ".join('''request.body_region or (
-        "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
-        or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
-        or (candidate_endpoint.provider, candidate_endpoint.model_id)
+    assert "if available_from_gateway(candidate_endpoint, body_region=request.body_region, region=region)" in pipeline
+    helper = inspect.getsource(authorize_candidates.available_from_gateway)
+    assert " ".join('''body_region or (
+        "" if endpoint.provider in {"amazon-bedrock", "maple"}
+        or endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
+        or (endpoint.provider, endpoint.model_id)
         in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
-    )'''.split()) in " ".join(pipeline.split())
+    )'''.split()) in " ".join(helper.split())
     us_only = Settings(environment="test", regions="us-central1,us-east4",
                        primary_region="us-central1")
     settings = snapshot_settings_from(us_only)
