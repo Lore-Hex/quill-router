@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1027,11 +1027,11 @@
   },
   "trustedrouter": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 1,
     "name": "TrustedRouter",
     "privacy": "Verified",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 1,
+    "route_mode": "Prepaid",
     "slug": "trustedrouter"
   },
   "typesafe": {
