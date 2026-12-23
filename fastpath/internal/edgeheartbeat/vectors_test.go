@@ -1,6 +1,7 @@
 package edgeheartbeat
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"go/ast"
 	"go/constant"
@@ -19,6 +20,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -198,16 +200,40 @@ func (b bootVector) toBootCheck(t *testing.T) BootCheck {
 	}
 }
 
+type ownerAskRowVector struct {
+	Admission string `json:"Admission"`
+	Lease     string `json:"Lease"`
+	EndOfLife string `json:"EndOfLife"`
+}
+
+type ownerAskVector struct {
+	Envelope    string            `json:"envelope"`
+	Row         ownerAskRowVector `json:"row"`
+	GatewaySeq  int64             `json:"gateway_seq"`
+	HashHex     string            `json:"hash_hex"`
+	Usage       int64             `json:"usage"`
+	Running     int64             `json:"running"`
+	EchoGranted bool              `json:"echo_granted"`
+	Basis       string            `json:"basis"`
+	Counts      map[string]int64  `json:"counts"`
+	Endpoint    string            `json:"endpoint"`
+	Tell        bool              `json:"tell"`
+}
+
 type verdictExpect struct {
-	Accepted       bool        `json:"accepted"`
-	Status         int         `json:"status"`
-	Reason         string      `json:"reason"`
-	RefusalBy      string      `json:"refusal_by"`
-	CanonicalHash  string      `json:"canonical_hash"`
-	Seq            int64       `json:"seq"`
-	CapMicro       int64       `json:"cap_micro"`
-	RunningMicro   json.Number `json:"running_micro"`
-	ClampedRunning int64       `json:"clamped_running"`
+	Accepted        bool              `json:"accepted"`
+	Status          int               `json:"status"`
+	Reason          string            `json:"reason"`
+	RefusalBy       string            `json:"refusal_by"`
+	CanonicalHash   string            `json:"canonical_hash"`
+	Seq             int64             `json:"seq"`
+	ExpiresAtMS     int64             `json:"expires_at_ms"`
+	CapMicro        int64             `json:"cap_micro"`
+	RunningMicro    json.Number       `json:"running_micro"`
+	ClampedRunning  int64             `json:"clamped_running"`
+	ResponseBody    string            `json:"response_body"`
+	ResponseHeaders map[string]string `json:"response_headers"`
+	OwnerAsk        *ownerAskVector   `json:"owner_ask"`
 }
 
 type verdictCase struct {
@@ -385,6 +411,22 @@ func TestVerdictVectors(t *testing.T) {
 						got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
 						c.Expect.Seq, c.Expect.CapMicro, wantRunning, c.Expect.ClampedRunning)
 				}
+				rep, err := AcceptReply(got.Seq, c.Expect.ExpiresAtMS, got.CapMicro, got.RunningMicro)
+				if err != nil {
+					t.Fatalf("AcceptReply: %v", err)
+				}
+				assertReplyMatchesVector(t, rep, c.Expect)
+				hb, err := OwnerHeartbeat(req, row, got)
+				if err != nil {
+					t.Fatalf("OwnerHeartbeat: %v", err)
+				}
+				assertOwnerAskMatchesVector(t, hb, c.Expect.OwnerAsk)
+			} else {
+				rep, err := RefusalReply(got.Status, got.Reason, c.Expect.RefusalBy)
+				if err != nil {
+					t.Fatalf("RefusalReply: %v", err)
+				}
+				assertReplyMatchesVector(t, rep, c.Expect)
 			}
 		})
 		if c.Expect.Accepted {
@@ -668,6 +710,30 @@ func TestStreamVectors(t *testing.T) {
 								got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
 								step.PreOwner.Seq, step.PreOwner.CapMicro, wantRunning, step.PreOwner.ClampedRunning)
 						}
+						hb, err := OwnerHeartbeat(req, row, got)
+						if err != nil {
+							t.Fatalf("OwnerHeartbeat: %v", err)
+						}
+						assertOwnerAskMatchesVector(t, hb, step.Expect.OwnerAsk)
+						if step.Expect.Accepted {
+							rep, err := AcceptReply(got.Seq, step.Expect.ExpiresAtMS, got.CapMicro, got.RunningMicro)
+							if err != nil {
+								t.Fatalf("AcceptReply: %v", err)
+							}
+							assertReplyMatchesVector(t, rep, step.Expect)
+						} else {
+							rep, err := RefusalReply(step.Expect.Status, step.Expect.Reason, step.Expect.RefusalBy)
+							if err != nil {
+								t.Fatalf("RefusalReply: %v", err)
+							}
+							assertReplyMatchesVector(t, rep, step.Expect)
+						}
+					} else {
+						rep, err := RefusalReply(got.Status, got.Reason, step.Expect.RefusalBy)
+						if err != nil {
+							t.Fatalf("RefusalReply: %v", err)
+						}
+						assertReplyMatchesVector(t, rep, step.Expect)
 					}
 				})
 			}
@@ -1070,5 +1136,76 @@ func TestSignedReceiptPriceArbitraryPrecisionMaxInt64(t *testing.T) {
 	want, _ := new(big.Int).SetString("87425327363552473", 10)
 	if got.Sign() <= 0 || got.Cmp(want) != 0 {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func assertReplyMatchesVector(t *testing.T, got Reply, want verdictExpect) {
+	t.Helper()
+	if got.Status != want.Status {
+		t.Errorf("reply status = %d, want %d", got.Status, want.Status)
+	}
+	if string(got.Body) != want.ResponseBody {
+		t.Errorf("reply body =\n%s\nwant:\n%s", got.Body, want.ResponseBody)
+	}
+	gotHeaders := map[string]string{}
+	if got.RetryAfter != "" {
+		gotHeaders["Retry-After"] = got.RetryAfter
+	}
+	if got.RefusalBy != "" {
+		gotHeaders["X-TR-Heartbeat-Refusal-By"] = got.RefusalBy
+	}
+	if len(gotHeaders) != len(want.ResponseHeaders) {
+		t.Errorf("reply headers = %v, want %v", gotHeaders, want.ResponseHeaders)
+	}
+	for k, v := range want.ResponseHeaders {
+		if gotHeaders[k] != v {
+			t.Errorf("reply header %s = %q, want %q", k, gotHeaders[k], v)
+		}
+	}
+}
+
+func assertOwnerAskMatchesVector(t *testing.T, got frontdoor.HeartbeatOf, want *ownerAskVector) {
+	t.Helper()
+	if want == nil {
+		t.Fatal("missing owner_ask vector")
+	}
+	if got.Envelope != want.Envelope {
+		t.Errorf("Envelope = %q, want %q", got.Envelope, want.Envelope)
+	}
+	if got.Row == nil {
+		t.Fatal("Row is nil")
+	}
+	wantEOL, err := time.Parse(time.RFC3339Nano, want.Row.EndOfLife)
+	if err != nil {
+		t.Fatalf("parse EndOfLife %q: %v", want.Row.EndOfLife, err)
+	}
+	if got.Row.Admission != want.Row.Admission || got.Row.Lease != want.Row.Lease ||
+		!got.Row.EndOfLife.Equal(wantEOL) || got.Row.Unmarked {
+		t.Errorf("Row = %+v, want %+v", got.Row, want.Row)
+	}
+	if got.GatewaySeq != want.GatewaySeq || hex.EncodeToString(got.Hash) != want.HashHex ||
+		got.Usage != want.Usage || got.Running != want.Running ||
+		got.EchoGranted != want.EchoGranted || got.Endpoint != want.Endpoint ||
+		got.Tell != want.Tell || got.Check || !got.Echoed.IsZero() {
+		t.Errorf("owner heartbeat fields = %+v, want %+v", got, want)
+	}
+	if string(got.Basis) != want.Basis {
+		t.Errorf("Basis =\n%s\nwant:\n%s", got.Basis, want.Basis)
+	}
+	if got.Counts == nil {
+		t.Fatal("Counts is nil")
+	}
+	gotCounts := map[string]int64{
+		"input_tokens":                got.Counts.InputTokens,
+		"output_tokens":               got.Counts.OutputTokens,
+		"cache_read_input_tokens":     got.Counts.CacheReadInputTokens,
+		"cache_creation_input_tokens": got.Counts.CacheCreationInputTokens,
+		"price_tier_input_tokens":     got.Counts.PriceTierInputTokens,
+		"reasoning_tokens":            got.Counts.ReasoningTokens,
+	}
+	for k, v := range want.Counts {
+		if gotCounts[k] != v {
+			t.Errorf("Counts[%s] = %d, want %d", k, gotCounts[k], v)
+		}
 	}
 }

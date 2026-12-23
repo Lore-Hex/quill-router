@@ -67,6 +67,14 @@ type heartbeatJob struct {
 	seenPrechecked bool
 	seen           BootSeen
 	body           []byte
+	preParsed      *edgeheartbeat.Request
+	preRowLoaded   bool
+	preRow         *edgeheartbeat.Row
+	preRawRow      store.SettleRow
+	preRowFound    bool
+	preRowStatus   edgeheartbeat.RowStatus
+	preRowErr      error
+	preRowCanceled bool
 	policy         *heldPolicy
 	pol            *routingsnapshot.EdgePolicy
 	snapshot       *held
@@ -337,7 +345,15 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	body := job.body
 	job.body = nil
 
-	parsed, err := edgeheartbeat.ParseRequest(body)
+	var (
+		parsed *edgeheartbeat.Request
+		err    error
+	)
+	if job.preParsed != nil {
+		parsed = job.preParsed
+	} else {
+		parsed, err = edgeheartbeat.ParseRequest(body)
+	}
 	if err != nil {
 		body = nil
 		a := h.waitAnswer(job)
@@ -387,12 +403,23 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	}
 	body = nil
 
-	row, rawRow, found, rowStatus, readErr := h.loadRow(jobCtx, authID)
+	var (
+		row       *edgeheartbeat.Row
+		rawRow    store.SettleRow
+		found     bool
+		rowStatus edgeheartbeat.RowStatus
+		readErr   error
+	)
+	if job.preRowLoaded {
+		row, rawRow, found, rowStatus, readErr = job.preRow, job.preRawRow, job.preRowFound, job.preRowStatus, job.preRowErr
+	} else {
+		row, rawRow, found, rowStatus, readErr = h.loadRow(jobCtx, authID)
+	}
 	if readErr != nil {
 		h.observeAnswerForCache(job, authID)
 		if errors.Is(readErr, errFlightPanic) {
 			job.req.finish(authID, seq, "failed.panic", "")
-		} else if jobCtx.Err() != nil {
+		} else if job.preRowCanceled || jobCtx.Err() != nil {
 			job.req.finish(authID, seq, "passed.row_canceled", "")
 		} else {
 			job.req.finish(authID, seq, "passed.row_unread", "")

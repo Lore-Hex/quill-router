@@ -54,6 +54,7 @@ import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from google.cloud.spanner_v1 import param_types
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -745,6 +746,33 @@ def _build_hash_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _response_wire(
+    resp: JSONResponse, extra_headers: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Verify Starlette's JSONResponse framing and return its exact body and extra headers."""
+    assert resp.headers["content-type"] == "application/json"
+    assert int(resp.headers["content-length"]) == len(resp.body)
+    return bytes(resp.body).decode("utf-8"), dict(extra_headers or {})
+
+
+def _owner_ask_record(owner_req: dict[str, Any]) -> dict[str, Any]:
+    """Unpack the POST /v1/heartbeat fields Python sent to the front door."""
+    raw_basis = base64.b64decode(owner_req["Basis"]).decode("utf-8") if "Basis" in owner_req else ""
+    return {
+        "envelope": owner_req["Envelope"],
+        "row": dict(owner_req["Row"]),
+        "gateway_seq": int(owner_req["GatewaySeq"]),
+        "hash_hex": base64.b64decode(owner_req["Hash"]).hex(),
+        "usage": int(owner_req["Usage"]),
+        "running": int(owner_req["Running"]),
+        "echo_granted": bool(owner_req.get("EchoGranted", False)),
+        "basis": raw_basis,
+        "counts": {k: int(v) for k, v in owner_req["Counts"].items()},
+        "endpoint": owner_req["Endpoint"],
+        "tell": bool(owner_req.get("Tell", False)),
+    }
+
+
 def _run_handler_case(
     *,
     name: str,
@@ -859,12 +887,18 @@ def _run_handler_case(
                     reason = str(err.get("reason", ""))
                 assert reason != "", (name, exc.status_code, err)
                 assert not owner_calls, f"refused case {name} unexpectedly called owner"
+                response_body, response_headers = _response_wire(
+                    JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers),
+                    headers,
+                )
                 expect: dict[str, Any] = {
                     "accepted": False,
                     "status": exc.status_code,
                     "reason": reason,
                     "refusal_by": refusal_by,
                     "canonical_hash": expected_hash,
+                    "response_body": response_body,
+                    "response_headers": response_headers,
                 }
             else:
                 assert reply["accepted"] is True
@@ -875,6 +909,7 @@ def _run_handler_case(
                 clamped = min(running_micro, cap_micro)
                 assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
                 assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                response_body, response_headers = _response_wire(JSONResponse(reply))
                 expect = {
                     "accepted": True,
                     "status": 200,
@@ -882,9 +917,13 @@ def _run_handler_case(
                     "refusal_by": "",
                     "canonical_hash": expected_hash,
                     "seq": int(reply["seq"]),
+                    "expires_at_ms": int(reply["expires_at_ms"]),
                     "cap_micro": cap_micro,
                     "running_micro": running_micro,
                     "clamped_running": clamped,
+                    "response_body": response_body,
+                    "response_headers": response_headers,
+                    "owner_ask": _owner_ask_record(owner_req),
                 }
     finally:
         door_client.close()
@@ -1984,17 +2023,24 @@ def _run_stream_case(
                     refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
                     reason = str(err.get("reason", ""))
                     assert reason != "", (name, step_name, exc.status_code, err)
+                    response_body, response_headers = _response_wire(
+                        JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers),
+                        headers,
+                    )
                     expect: dict[str, Any] = {
                         "accepted": False,
                         "status": exc.status_code,
                         "reason": reason,
                         "refusal_by": refusal_by,
                         "canonical_hash": expected_hash,
+                        "response_body": response_body,
+                        "response_headers": response_headers,
                     }
                     if refusal_by == "owner":
                         assert len(owner.calls) == calls_before + 1, (name, step_name)
                         owner_req = owner.calls[-1]
                         assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                        expect["owner_ask"] = _owner_ask_record(owner_req)
                         pure = evaluate_heartbeat_pure(
                             auth,
                             seq=int(parsed_req.seq),
@@ -2018,7 +2064,13 @@ def _run_stream_case(
                         }
                     else:
                         assert len(owner.calls) == calls_before, (name, step_name)
-                        pre_owner = dict(expect)
+                        pre_owner = {
+                            "accepted": False,
+                            "status": exc.status_code,
+                            "reason": reason,
+                            "refusal_by": refusal_by,
+                            "canonical_hash": expected_hash,
+                        }
                 else:
                     assert reply["accepted"] is True
                     assert len(owner.calls) == calls_before + 1, (name, step_name)
@@ -2028,7 +2080,8 @@ def _run_stream_case(
                     clamped = min(running_micro, cap_micro)
                     assert int(owner_req["Running"]) == clamped, (name, step_name)
                     assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
-                    expect = {
+                    response_body, response_headers = _response_wire(JSONResponse(reply))
+                    pre_owner = {
                         "accepted": True,
                         "status": 200,
                         "reason": "",
@@ -2039,7 +2092,13 @@ def _run_stream_case(
                         "running_micro": running_micro,
                         "clamped_running": clamped,
                     }
-                    pre_owner = dict(expect)
+                    expect = {
+                        **pre_owner,
+                        "expires_at_ms": int(reply["expires_at_ms"]),
+                        "response_body": response_body,
+                        "response_headers": response_headers,
+                        "owner_ask": _owner_ask_record(owner_req),
+                    }
 
                 steps.append({
                     "name": step_name,
@@ -2279,6 +2338,18 @@ def _build_stream_cases() -> list[dict[str, Any]]:
         auth=a_gap,
         step_specs=[
             ("seq2_first_heartbeat_gap", _hb_body(a_gap.id, seq=2, elapsed_ms=250, usage={"input_tokens": 40, "output_tokens": 10})),
+        ],
+    ))
+
+    # Usage regression: seq 1 accepted, seq 2 lowers output tokens -> pre-owner accepts, owner refuses usage_regression.
+    a_reg = _auth("gwa-s-usage-regression", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_stream_case(
+        name="stream_usage_regression",
+        catalog_endpoints=all_eps,
+        auth=a_reg,
+        step_specs=[
+            ("seq1_initial", _hb_body(a_reg.id, seq=1, elapsed_ms=200, usage={"input_tokens": 40, "output_tokens": 20})),
+            ("seq2_usage_regression_owner_refusal", _hb_body(a_reg.id, seq=2, elapsed_ms=400, usage={"input_tokens": 40, "output_tokens": 10})),
         ],
     ))
     return cases

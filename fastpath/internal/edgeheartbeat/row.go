@@ -72,6 +72,7 @@ type PricingCandidate struct {
 	Tiers               []PricingTier
 	HasTiers            bool
 	ValidBillingValues  bool
+	Raw                 pyjson.Object
 }
 
 // PricingDocument is a parsed Stage D pricing snapshot (stage_d.py).
@@ -98,6 +99,9 @@ const (
 type Row struct {
 	AuthorizationID                       string
 	WorkspaceID                           string
+	KeyHash                               string
+	LeaseID                               string
+	Admission                             string
 	ModelID                               string
 	Provider                              string
 	UsageType                             string
@@ -280,6 +284,7 @@ func ParsePricingDocument(raw string) (*PricingDocument, error) {
 func parsePricingCandidate(obj pyjson.Object) PricingCandidate {
 	var cand PricingCandidate
 	cand.ValidBillingValues = true
+	cand.Raw = obj
 	var (
 		hasReqFee   bool
 		hasTiersKey bool
@@ -1054,9 +1059,20 @@ func parseOpenSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC
 	}
 	promptLimit := stageDPromptVal
 	outputLimit := stageDMaxOutputVal
+	scope := gwauth.ScopeOf(row.WorkspaceID, row.KeyHash, idempotencyKey)
+	admission := marks.Admission(
+		row.AuthorizationID,
+		row.ReservationID.StringVal,
+		scope,
+		idempotencyFingerprint,
+		row.EstimatedMicrodollars,
+	)
 	out := &Row{
 		AuthorizationID:       row.AuthorizationID,
 		WorkspaceID:           row.WorkspaceID,
+		KeyHash:               row.KeyHash,
+		LeaseID:               row.LeaseID.StringVal,
+		Admission:             admission,
 		ModelID:               row.ModelID,
 		Provider:              row.Provider,
 		UsageType:             row.UsageType,
@@ -1586,6 +1602,8 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 	out := &Row{
 		AuthorizationID:       row.AuthorizationID,
 		WorkspaceID:           row.WorkspaceID,
+		KeyHash:               row.KeyHash,
+		LeaseID:               row.LeaseID.StringVal,
 		ModelID:               row.ModelID,
 		Provider:              row.Provider,
 		UsageType:             row.UsageType,

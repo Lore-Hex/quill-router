@@ -236,6 +236,7 @@ STREAM_SCENARIOS: tuple[str, ...] = (
 REQUIRED_STREAM_CASES: frozenset[str] = frozenset({
     *(f"stream_{conv}_{scenario}" for conv in STREAM_CONVENTIONS for scenario in STREAM_SCENARIOS),
     "stream_first_heartbeat_gap_seq_2",
+    "stream_usage_regression",
 })
 
 
@@ -396,6 +397,15 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     clamped = verdict_by_name["accept_prompt_overrun_clamped_to_cap"]["expect"]
     assert clamped["running_micro"] > clamped["cap_micro"]
     assert clamped["clamped_running"] == clamped["cap_micro"]
+    for vc in data["verdict_cases"]:
+        exp = vc["expect"]
+        assert isinstance(exp["response_body"], str) and exp["response_body"], vc["name"]
+        assert isinstance(exp["response_headers"], dict), vc["name"]
+        if exp["accepted"]:
+            assert isinstance(exp["expires_at_ms"], int), vc["name"]
+            assert isinstance(exp.get("owner_ask"), dict), vc["name"]
+        else:
+            assert "owner_ask" not in exp, vc["name"]
 
     # Every case or stream step whose label names a clamp, ceiling, budget, or
     # refusal boundary must match the actual computed values and refusal cause.
@@ -714,6 +724,8 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             assert exp["accepted"] is False and exp["reason"] == "endpoint_mismatch", (label, exp)
         if "stale" in leaf:
             assert exp["accepted"] is False and exp["reason"] == "stale_seq", (label, exp)
+        if "usage_regression" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "usage_regression", (label, exp)
         if "owner_refusal" in leaf:
             assert exp["accepted"] is False and exp["refusal_by"] == "owner", (label, exp)
         if "missing_prompt_limit" in leaf or "missing_output_limit" in leaf:
@@ -955,6 +967,28 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     assert len(init_gap["steps"]) == 1
     assert init_gap["steps"][0]["expect"]["refusal_by"] == "owner"
     assert init_gap["steps"][0]["pre_owner"]["accepted"] is True
+
+    # Usage regression stream holds the third owner refusal rule (usage_regression).
+    usage_reg = by_name["stream_usage_regression"]
+    assert len(usage_reg["steps"]) == 2
+    assert usage_reg["steps"][0]["expect"]["accepted"] is True
+    assert usage_reg["steps"][1]["expect"]["refusal_by"] == "owner"
+    assert usage_reg["steps"][1]["expect"]["reason"] == "usage_regression"
+    assert usage_reg["steps"][1]["pre_owner"]["accepted"] is True
+
+    # Every verdict case and stream step carries Python's exact response bytes and headers,
+    # and every owner-asked case carries the unpacked POST /v1/heartbeat fields.
+    owner_reasons: set[str] = set()
+    for sc in stream_cases:
+        for step in sc["steps"]:
+            exp = step["expect"]
+            assert isinstance(exp["response_body"], str) and exp["response_body"], (sc["name"], step["name"])
+            assert isinstance(exp["response_headers"], dict), (sc["name"], step["name"])
+            if exp["accepted"] or exp["refusal_by"] == "owner":
+                assert isinstance(exp.get("owner_ask"), dict), (sc["name"], step["name"])
+            if exp["refusal_by"] == "owner":
+                owner_reasons.add(exp["reason"])
+    assert owner_reasons == fastpath_frontdoor.HOLD_RULES, owner_reasons
 
 
 def test_vector_generator_uses_no_real_wait_or_worker_thread(
