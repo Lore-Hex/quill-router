@@ -2383,16 +2383,24 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
 
     # R6 / Finding 16: rollback references only existing sections, documents
-    # revision instance counting, names existing route tests, and removes
-    # ramp.txt and handoff.txt once weight 0 is confirmed.
+    # revision instance counting, names existing route tests, writes
+    # way_back.txt, removes ramp.txt and handoff.txt, and unsets RAMP once
+    # weight 0 is confirmed.
     assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in flat_step5
     assert "evidence from before a way back must not count toward a later ramp" in flat_step5
+    assert "before this record existed" in flat_step5
+    assert not re.search(r"\bPOOL_END\b", step5)
+    assert "S - 5 minutes < T < S" in flat_step5
     ramp_block = next(b for b in step5_blocks if "RAMP_OUT:-ramp.txt" in b and "--scope pool" not in b)
     pool_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b]
     assert len(pool_blocks) == 2
     for blk in pool_blocks:
         assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in blk, blk
+    non_closing_pool = next(b for b in pool_blocks if "--closing" not in b)
+    assert "LAST_HOUR_END_OUT:-last_hour_end.txt" in non_closing_pool
+    assert not re.search(r"\bPOOL_END\b", non_closing_pool)
     cleanup_block = next(b for b in step6_blocks if "RAMP_OUT:-ramp.txt" in b and "HANDOFF_OUT:-handoff.txt" in b)
+    assert "WAY_BACK_OUT:-way_back.txt" in cleanup_block and "unset RAMP" in cleanup_block
     ramp_dir = tmp_path / "ramp_lifecycle"
     ramp_dir.mkdir()
     res_ramp_write = subprocess.run(  # noqa: S603
@@ -2407,7 +2415,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert (ramp_dir / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
     (ramp_dir / "handoff.txt").write_text("5,2026-12-22T10:20:00Z,2026-12-22T10:20:30Z\n", encoding="utf-8")
     res_ramp_cleanup = subprocess.run(  # noqa: S603
-        [bash, "-c", cleanup_block],
+        [bash, "-c", 'export RAMP="2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"\n' + cleanup_block + '\nprintf "%s\\n" "${RAMP-UNSET}"\n'],
         cwd=ramp_dir,
         env=os.environ,
         capture_output=True,
@@ -2415,8 +2423,33 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         check=False,
     )
     assert res_ramp_cleanup.returncode == 0, res_ramp_cleanup.stdout + res_ramp_cleanup.stderr
+    assert res_ramp_cleanup.stdout.strip() == "UNSET"
     assert not (ramp_dir / "ramp.txt").exists()
     assert not (ramp_dir / "handoff.txt").exists()
+    wb_ts = (ramp_dir / "way_back.txt").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", wb_ts), wb_ts
+    res_stale_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**os.environ, "RAMP": f"{wb_ts},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_stale_write.returncode != 0 and not (ramp_dir / "ramp.txt").exists()
+    wb_next_s = (
+        dt.datetime.fromisoformat(wb_ts.replace("Z", "+00:00")) + dt.timedelta(seconds=1)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res_fresh_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**os.environ, "RAMP": f"{wb_next_s},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fresh_write.returncode == 0, res_fresh_write.stdout + res_fresh_write.stderr
+    assert (ramp_dir / "ramp.txt").read_text(encoding="utf-8").strip() == f"{wb_next_s},2099-01-01T00:00:00Z"
 
     assert "Marking settles" not in step6
     assert "Stopping, and going back" not in step6

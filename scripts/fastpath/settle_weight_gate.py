@@ -1226,10 +1226,11 @@ def _parse_journal_envelope(
     min_ts_ns: int,
     max_ts_ns: int,
     allowed_nodes: set[str],
-) -> list[tuple[str, int, str, str, dict[str, Any]]]:
+    allow_unlisted_systemd_start: bool = False,
+) -> list[tuple[str, int, str, str, str, dict[str, Any]]]:
     """Validate insertId, timestamp bounds, node label, and MESSAGE on journal entries."""
     seen_ids: set[str] = set()
-    parsed: list[tuple[str, int, str, str, dict[str, Any]]] = []
+    parsed: list[tuple[str, int, str, str, str, dict[str, Any]]] = []
     for idx, entry in enumerate(entries):
         insert_id = entry.get("insertId")
         if not isinstance(insert_id, str) or not insert_id:
@@ -1251,8 +1252,6 @@ def _parse_journal_envelope(
         node = labels.get("compute.googleapis.com/resource_name")
         if not isinstance(node, str) or not node:
             raise Refused(f"{label} entry {idx} is missing compute.googleapis.com/resource_name")
-        if node not in allowed_nodes:
-            raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
 
         payload = entry.get("jsonPayload")
         if not isinstance(payload, dict):
@@ -1260,7 +1259,12 @@ def _parse_journal_envelope(
         message = payload.get("MESSAGE")
         if not isinstance(message, str):
             raise Refused(f"{label} entry {idx} is missing jsonPayload.MESSAGE")
-        parsed.append((insert_id, ts_ns, node, message.rstrip("\r\n"), payload))
+        text = message.rstrip("\r\n")
+        if node not in allowed_nodes:
+            if allow_unlisted_systemd_start and _is_systemd_start(text, payload, require_fields=False):
+                continue
+            raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
+        parsed.append((insert_id, ts_ns, ts_raw, node, text, payload))
     return parsed
 
 
@@ -1462,6 +1466,7 @@ def read_journal(
     narrow_start_ms: int | None = None,
     narrow_end_ms: int | None = None,
     require_compare_close: bool = False,
+    reject_pre_start_restarts: bool = False,
 ) -> tuple[
     SpanTotals,
     dict[str, list[PassLine]],
@@ -1481,16 +1486,17 @@ def read_journal(
     max_ts_ns = end_ms * 1_000_000 + tail_ns
     pass_raw: dict[str, list[PassLine]] = defaultdict(list)
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
-    systemd_starts: dict[str, list[int]] = defaultdict(list)
+    systemd_starts: dict[str, list[tuple[int, str]]] = defaultdict(list)
     differs_ids: set[str] = set()
 
-    for idx, (insert_id, ts_ns, node, text, payload) in enumerate(
+    for idx, (insert_id, ts_ns, ts_raw, node, text, payload) in enumerate(
         _parse_journal_envelope(
             entries,
             label="journal",
             min_ts_ns=min_ts_ns,
             max_ts_ns=max_ts_ns,
             allowed_nodes=allowed_nodes,
+            allow_unlisted_systemd_start=True,
         )
     ):
         pass_match = PASS_TOTAL_RE.search(text)
@@ -1506,7 +1512,7 @@ def read_journal(
             continue
 
         if _is_systemd_start(text, payload, require_fields=False):
-            systemd_starts[node].append(ts_ns // 1_000_000)
+            systemd_starts[node].append((ts_ns, ts_raw))
             continue
 
         if SETTLE_DIFFERS_RE.search(text):
@@ -1518,6 +1524,15 @@ def read_journal(
             f"journal entry {idx} does not parse as a settle total, pass total, "
             f"systemd start, or settle_differs line: {text!r}"
         )
+
+    if reject_pre_start_restarts:
+        for node in nodes:
+            for ts_ns, ts_raw in sorted(systemd_starts.get(node, ())):
+                if min_ts_ns < ts_ns < start_ns:
+                    raise Refused(
+                        f"node {node} has a fastpath.service systemd start at {ts_raw!r} "
+                        f"between --start minus 5 minutes and --start ({format_utc_ms(start_ms)!r})"
+                    )
 
     cut_flags = {ln.cut is not None for lines in pass_raw.values() for ln in lines}
     if len(cut_flags) > 1:
@@ -1539,7 +1554,7 @@ def read_journal(
     # SYSTEMD_START_WINDOW_MS (whole start bound).
     read_end_ms = end_ms + tail_ms
     for node in nodes:
-        sys_starts = sorted(systemd_starts.get(node, ()))
+        sys_starts = sorted(ts_ns // 1_000_000 for ts_ns, _ in systemd_starts.get(node, ()))
         proc_starts = sorted(
             (lines[0].started_ms, proc)
             for proc, lines in pass_by_proc.items()
@@ -1736,7 +1751,7 @@ def read_compare(
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
     compare_differs_ids: set[str] = set()
 
-    for idx, (insert_id, ts_ns, node, text, _payload) in enumerate(
+    for idx, (insert_id, ts_ns, _ts_raw, node, text, _payload) in enumerate(
         _parse_journal_envelope(
             entries,
             label="compare",
@@ -2293,6 +2308,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"--handoff is not valid with --start at --weight {args.weight}"
                     )
 
+            if not args.closing:
+                assert args.end is not None
+                if not CANONICAL_HOUR_RE.fullmatch(args.end):
+                    raise Refused(
+                        f"--end {args.end!r} on a non-closing pool read must have the form YYYY-MM-DDTHH:00:00Z"
+                    )
+
         min_restart_ms: int | None = None
         if args.handoff is not None:
             handoff_weight, h0_ms, h1_ms, h0_raw, h1_raw = parse_handoff(args.handoff)
@@ -2399,6 +2421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             narrow_start_ms=narrow_start_ms,
             narrow_end_ms=narrow_end_ms,
             require_compare_close=args.closing and not args.compare,
+            reject_pre_start_restarts=args.scope == "pool" and args.start is not None,
         )
         hold_ms: int | None = None
         hold_narrow_end_ms: int | None = None

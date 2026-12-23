@@ -951,34 +951,51 @@ PY
 
 Ramp record (run once when applying weight `1` after weight `0`, writing that
 apply's start and completion `R0,R1` atomically to `${RAMP_OUT:-ramp.txt}`;
-evidence from before a way back must not count toward a later ramp):
+refuses without writing if `${WAY_BACK_OUT:-way_back.txt}` exists and `R0` is
+not after its recorded UTC time `W0`; evidence from before a way back must not
+count toward a later ramp). A ramp whose weight `1` was applied before this
+record existed is recorded once, before its first pool read, by running this
+same ramp record with `RAMP` set to that weight-1 apply's start and completion
+(`R0,R1`), taken the same way as any apply's `A0,A1` (the start and completion
+of the infra apply that set the weight):
 
 ```bash
 (
   ramp="${RAMP:?set RAMP to R0,R1, the start and completion of the weight 1 apply}"
   ramp_file="${RAMP_OUT:-ramp.txt}"
-  python3 - "$ramp" "$ramp_file" <<'PY' || exit 1
+  way_back_file="${WAY_BACK_OUT:-way_back.txt}"
+  python3 - "$ramp" "$ramp_file" "$way_back_file" <<'PY' || exit 1
 import datetime as d, os, re, sys
-raw, out_path = sys.argv[1], sys.argv[2]
+raw, out_path, way_back_path = sys.argv[1], sys.argv[2], sys.argv[3]
 parts = raw.split(",")
 if len(parts) != 2:
     raise SystemExit("RAMP must have the form R0,R1")
 ts_re = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,3}))?(?:Z|\+00:00)$")
 epoch = d.datetime(1970, 1, 1, tzinfo=d.timezone.utc)
-parsed = []
-for item in parts:
+def parse_utc_ms(item, label):
     m = ts_re.fullmatch(item)
     if not m:
-        raise SystemExit(f"RAMP is not a UTC ISO time: {item!r}")
+        raise SystemExit(f"{label} is not a UTC ISO time: {item!r}")
     try:
         base = d.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
     except ValueError as exc:
-        raise SystemExit(f"RAMP is not a valid UTC ISO time: {item!r}") from exc
+        raise SystemExit(f"{label} is not a valid UTC ISO time: {item!r}") from exc
     delta = base - epoch
-    ms = (delta.days * 86_400 + delta.seconds) * 1000 + int((m.group(3) or "").ljust(3, "0"))
-    parsed.append(ms)
+    return (delta.days * 86_400 + delta.seconds) * 1000 + int((m.group(3) or "").ljust(3, "0"))
+parsed = [parse_utc_ms(item, "RAMP") for item in parts]
 if parsed[1] < parsed[0]:
     raise SystemExit(f"RAMP end {parts[1]!r} is before start {parts[0]!r}")
+if os.path.lexists(way_back_path):
+    try:
+        with open(way_back_path, encoding="utf-8") as handle:
+            way_back_raw = handle.read().rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"cannot read {way_back_path}: {exc}") from exc
+    way_back_ms = parse_utc_ms(way_back_raw, way_back_path)
+    if parsed[0] <= way_back_ms:
+        raise SystemExit(
+            f"RAMP start {parts[0]!r} is not after way-back time {way_back_raw!r} in {way_back_path}"
+        )
 tmp = out_path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as handle:
     handle.write(f"{raw}\n")
@@ -1224,23 +1241,27 @@ PY
 ) || exit $?
 ```
 
-Pool read of the next weight (always passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`
-at every positive weight, and passes `--previous-end` from
-`${LAST_POOL_END_OUT:-last_pool_end.txt}` and `--handoff` from
-`${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a weight following a
-closing read; omit `prev_end`, `handoff`, `--previous-end`, and `--handoff`
-on the first step's pool and on weight `1`'s pool after weight `0`, and on a
-fresh pool after a prescribed restart at weights `5`, `50`, and `100` omit
-`prev_end` and `--previous-end` while keeping `--handoff` alongside `--start S`
-and `--restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place
-of `--applied`):
+Pool read of the next weight (reads `--end` from
+`${LAST_HOUR_END_OUT:-last_hour_end.txt}`, which the hourly read writes on
+success and which must be an hour boundary `YYYY-MM-DDTHH:00:00Z`; always
+passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` at every positive weight, and
+passes `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
+`--handoff` from `${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a
+weight following a closing read; omit `prev_end`, `handoff`, `--previous-end`,
+and `--handoff` on the first step's pool and on weight `1`'s pool after weight
+`0`, and on a fresh pool after a prescribed restart at weights `5`, `50`, and
+`100` omit `prev_end` and `--previous-end` while keeping `--handoff` alongside
+`--start S` and `--restart-journal
+"${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of `--applied`):
 
 ```bash
 (
   weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
+  last_hour_end_file="${LAST_HOUR_END_OUT:-last_hour_end.txt}"
   pool_end_file="${LAST_POOL_END_OUT:-last_pool_end.txt}"
   handoff_file="${HANDOFF_OUT:-handoff.txt}"
   weight_val="$(cat "$weight_file")" || exit 1
+  pool_end="$(cat "$last_hour_end_file")" || exit 1
   prev_end="$(cat "$pool_end_file")" || exit 1
   handoff="$(cat "$handoff_file")" || exit 1
   test -f "${RAMP_OUT:-ramp.txt}" && test -r "${RAMP_OUT:-ramp.txt}" || exit 1
@@ -1256,7 +1277,7 @@ of `--applied`):
   python3 scripts/fastpath/settle_weight_gate.py \
     --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
     --applied "${APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
-    --end "${POOL_END:-2026-12-22T13:00:00Z}" \
+    --end "$pool_end" \
     --previous-end "$prev_end" \
     --handoff "$handoff" \
     --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
@@ -1385,7 +1406,15 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   so `S` is the first hour boundary at least five minutes after `T`; entries
   outside that interval are ignored, any entry that is not such a line is
   refused, and `--restart-journal` is refused without `--start` or on
-  `--scope hour`). At weights `5`, `50`, and `100`, a `--start` pool read
+  `--scope hour`). On any `--start S` pool read (closing reads included),
+  `--journal` must also hold no systemd `Started fastpath.service` line for a
+  node in `--nodes` at a time `T` with `S - 5 minutes < T < S` (a start at
+  exactly `S - 5 minutes` is allowed, and starts on nodes not in `--nodes` are
+  ignored), so an earlier boot cannot open a pool less than five minutes after
+  a later restart. On any non-closing `--scope pool` read, `--end` must be an
+  hour boundary written as `YYYY-MM-DDTHH:00:00Z` (refused otherwise, exit
+  `2`), and the pool command reads it from
+  `${LAST_HOUR_END_OUT:-last_hour_end.txt}`. At weights `5`, `50`, and `100`, a `--start` pool read
   (closing reads included) must also pass `--handoff WEIGHT,B0,B1` (its
   `WEIGHT` must equal `--weight`), and the qualifying restart line must be at
   or after `B1 + 5 minutes` (when the weight was surely held) so passes from an
@@ -2080,11 +2109,20 @@ To stop routing settles through the edge at any point:
    to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
-4. Once weight `0` is confirmed, remove the ramp and handoff files so a later
-   ramp cannot read either:
+4. Once the url-map read-back confirms weight `0`, write that UTC confirmation
+   time (`W0`) atomically to `${WAY_BACK_OUT:-way_back.txt}`, remove the ramp
+   and handoff files, and unset `RAMP` so a later ramp cannot read or reuse an
+   earlier ramp or handoff:
 
    ```bash
-   rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}"
+   python3 - "${WAY_BACK_OUT:-way_back.txt}" <<'PY' && rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}" && unset RAMP
+   import datetime as d, os, sys
+   out_path = sys.argv[1]
+   tmp = out_path + ".tmp"
+   with open(tmp, "w", encoding="utf-8") as handle:
+       handle.write(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
+   os.replace(tmp, out_path)
+   PY
    ```
 
 That is all that is done in a hurry, and it leaves two things as they were:
