@@ -2,28 +2,29 @@
 """Evaluate the settle route weight gates from load balancer and journal reads
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
-    settle_weight_gate.py --weight W --configured-weight N --start S --end E \\
-        --scope hour|pool [--closing] [--previous-end PREV] --nodes NODE,NODE \\
+    settle_weight_gate.py --weight W --configured-weight N \\
+        (--start S | --applied A0,A1) (--end E | --closing --next-applied B0,B1) \\
+        --scope hour|pool [--previous-end PREV] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
 Each journal or compare FILE is one `gcloud logging read --format=json` output.
 Each backend's load balancer evidence is one JSON object file per hour on the
-step's hour grid, recording the queried backend and query interval
-[H - 30s, H + 1h) beside its entries and selected by completion time (start
-plus latency, or start when untimed). Any file holding 100,000 entries fails
-the read because Cloud Logging truncated it at the limit.
+step's hour grid covering the whole overage span, recording the queried backend
+and query interval [H - 30s, H + 1h) beside its entries and selected by
+completion time (start plus latency, or start when untimed). Any file holding
+100,000 entries fails the read because Cloud Logging truncated it at the limit.
 
 Exit codes:
   0  Every gate read is met.
   1  At least one gate is missed, and none is stopped.
   2  The read failed; no gate is judged.
-  3  At least one gate is not met before 72 hours (or on hour scope), and none
-     is missed or stopped.
+  3  At least one gate is not met before 72 hours on a non-closing pool (or on
+     hour scope), and none is missed or stopped.
   4  At least one gate stopped the step.
-  5  Held at 72 hours for a person to decide (at least one gate is still not
-     met on a positive-weight pool at or past 72 hours, and none is missed or
-     stopped).
+  5  Held for a person to decide (at least one gate is still not met on a
+     positive-weight pool at or past 72 hours, or on a closing pool read, and
+     none is missed or stopped).
 """
 
 from __future__ import annotations
@@ -67,6 +68,8 @@ SYSTEMD_START_WINDOW_MS = 240_000
 TWO_MINUTES_MS = 120_000
 THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
+# Margin for the load balancer to take up a newly applied weight.
+WEIGHT_PROPAGATION_MS = 5 * 60_000
 MAX_RESTART_GAP_MS = 60_000
 FIVE_MINUTES_NS = 5 * 60 * 1_000_000_000
 THREE_MINUTES_NS = 3 * 60 * 1_000_000_000
@@ -324,6 +327,26 @@ def parse_utc_ns(text: str) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + ns
 
 
+def format_utc_ms(ms: int) -> str:
+    """Format whole milliseconds since the epoch as a UTC ISO timestamp."""
+    sec, rem = divmod(ms, 1000)
+    base = (EPOCH + dt.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{base}.{rem:03d}Z" if rem else f"{base}Z"
+
+
+def parse_applied_window(text: str, flag: str) -> tuple[int, int, str, str]:
+    """Parse START,END of an apply as two UTC ISO timestamps with START <= END."""
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise Refused(f"{flag} must have the form START,END")
+    start_raw, end_raw = parts
+    start_ms = parse_utc_ms(start_raw)
+    end_ms = parse_utc_ms(end_raw)
+    if end_ms < start_ms:
+        raise Refused(f"{flag} end {end_raw!r} is before start {start_raw!r}")
+    return start_ms, end_ms, start_raw, end_raw
+
+
 def parse_nodes(text: str) -> list[str]:
     """Parse the comma-separated list of required edge nodes."""
     if not text:
@@ -381,9 +404,10 @@ def parse_lb_hour_specs(
     label: str,
     start_ms: int,
     end_ms: int,
+    exact_grid: bool = True,
+    anchor_start_ms: int | None = None,
 ) -> list[tuple[int, Path]]:
-    """Parse HOUR=FILE arguments and verify contiguous coverage of [S, E)."""
-    expected_hours = [start_ms + k * HOUR_MS for k in range((end_ms - start_ms) // HOUR_MS)]
+    """Parse HOUR=FILE arguments and verify contiguous hourly coverage of [start_ms, end_ms)."""
     by_hour: dict[int, Path] = {}
     for raw in specs:
         hour_raw, sep, file_raw = raw.partition("=")
@@ -394,13 +418,33 @@ def parse_lb_hour_specs(
             raise Refused(f"{label} repeats hour {hour_raw!r}")
         by_hour[hour_ms] = Path(file_raw)
 
-    expected_set = set(expected_hours)
-    seen_set = set(by_hour)
-    if seen_set != expected_set:
-        missing = sorted(expected_set - seen_set)
-        extra = sorted(seen_set - expected_set)
-        raise Refused(f"{label} hours do not match the span (missing: {missing}, unexpected: {extra})")
-    return [(hour_ms, by_hour[hour_ms]) for hour_ms in expected_hours]
+    if exact_grid:
+        expected_hours = [start_ms + k * HOUR_MS for k in range((end_ms - start_ms) // HOUR_MS)]
+        expected_set = set(expected_hours)
+        seen_set = set(by_hour)
+        if seen_set != expected_set:
+            missing = sorted(expected_set - seen_set)
+            extra = sorted(seen_set - expected_set)
+            raise Refused(f"{label} hours do not match the span (missing: {missing}, unexpected: {extra})")
+        return [(hour_ms, by_hour[hour_ms]) for hour_ms in expected_hours]
+
+    hours = sorted(by_hour)
+    if not hours:
+        raise Refused(f"{label} requires at least one HOUR=FILE")
+    for prev_h, cur_h in zip(hours, hours[1:], strict=False):
+        if cur_h - prev_h != HOUR_MS:
+            raise Refused(f"{label} hours are not contiguous between {prev_h} and {cur_h}")
+    if anchor_start_ms is not None and hours[0] != anchor_start_ms:
+        raise Refused(f"{label} first hour {hours[0]} does not match --start {anchor_start_ms}")
+    if hours[0] > start_ms or hours[-1] + HOUR_MS < end_ms:
+        raise Refused(
+            f"{label} hours [{hours[0]}, {hours[-1] + HOUR_MS}) do not cover overage span [{start_ms}, {end_ms})"
+        )
+    if hours[0] + HOUR_MS <= start_ms or hours[-1] >= end_ms:
+        raise Refused(
+            f"{label} includes hours outside overage span [{start_ms}, {end_ms})"
+        )
+    return [(hour_ms, by_hour[hour_ms]) for hour_ms in hours]
 
 
 def read_lb_file(
@@ -455,14 +499,18 @@ def read_lb_windows(
     own_backend_ids: set[str],
     other_backend_ids: set[str],
     selected_ids: set[str],
+    span_start_ms: int | None = None,
+    span_end_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """Validate each hourly LB file over [H - 30s, H + 1h) and select entries
     whose completion time (start plus latency, or start when untimed) lies in
-    [H, H + 1h)."""
+    [H, H + 1h) and within [span_start_ms, span_end_ms) when given."""
     selected: list[dict[str, Any]] = []
     window_hours = {hour_ms for hour_ms, _ in windows}
     selected_by_hour: dict[int, set[str]] = defaultdict(set)
     expected_by_hour: dict[int, set[str]] = defaultdict(set)
+    span_start_ns = span_start_ms * 1_000_000 if span_start_ms is not None else None
+    span_end_ns = span_end_ms * 1_000_000 if span_end_ms is not None else None
     for hour_ms, path in windows:
         hour_ns = hour_ms * 1_000_000
         hour_end_ns = hour_ns + HOUR_NS
@@ -547,7 +595,12 @@ def read_lb_windows(
                     raise Refused(f"duplicate load balancer insertId {insert_id!r}")
                 selected_ids.add(insert_id)
                 selected_by_hour[hour_ms].add(insert_id)
-                selected.append(entry)
+                in_span = (
+                    (span_start_ns is None or comp_scaled >= span_start_ns * mult)
+                    and (span_end_ns is None or comp_scaled < span_end_ns * mult)
+                )
+                if in_span:
+                    selected.append(entry)
             elif comp_scaled < lo_bound and (hour_ms - HOUR_MS) in window_hours:
                 if comp_scaled >= (hour_ns - HOUR_NS) * mult:
                     expected_by_hour[hour_ms - HOUR_MS].add(insert_id)
@@ -1066,6 +1119,8 @@ def read_journal(
     start_ms: int,
     end_ms: int,
     nodes: Sequence[str],
+    narrow_start_ms: int | None = None,
+    narrow_end_ms: int | None = None,
 ) -> tuple[
     SpanTotals,
     dict[str, list[PassLine]],
@@ -1076,6 +1131,8 @@ def read_journal(
     """Validate journal totals, check node coverage, systemd starts, and start
     lines, and sum wide and narrow span deltas."""
     allowed_nodes = set(nodes)
+    n_start_ms = start_ms if narrow_start_ms is None else narrow_start_ms
+    n_end_ms = end_ms if narrow_end_ms is None else narrow_end_ms
     start_ns = start_ms * 1_000_000
     min_ts_ns = start_ns - FIVE_MINUTES_NS
     max_ts_ns = end_ms * 1_000_000 + THREE_MINUTES_NS
@@ -1243,13 +1300,20 @@ def read_journal(
     for proc in sorted(active_pass_procs):
         lines = pass_by_proc[proc]
         started_ms = lines[0].started_ms
+        last_line = lines[-1] if lines[-1].last else None
 
         wide_base, wide_close = _select_wide_pass_bounds(
             proc, lines, started_ms=started_ms, start_ms=start_ms, end_ms=end_ms
         )
-        narrow_base_idx, narrow_close_idx = _select_narrow_bounds(
-            proc, "pass-total", lines, started_ms=started_ms, start_ms=start_ms, end_ms=end_ms
-        )
+        # Skip narrow bounds for processes whose whole life lies outside
+        # [n_start_ms, n_end_ms), such as one that stopped cleanly before
+        # A1 + P or started at or after B0.
+        if started_ms < n_end_ms and (last_line is None or last_line.at_ms >= n_start_ms):
+            narrow_base_idx, narrow_close_idx = _select_narrow_bounds(
+                proc, "pass-total", lines, started_ms=started_ms, start_ms=n_start_ms, end_ms=n_end_ms
+            )
+        else:
+            narrow_base_idx, narrow_close_idx = None, None
 
         active_pass_starts[proc] = started_ms
 
@@ -1589,6 +1653,10 @@ def evaluate(
     compare: CompareSummary | None = None,
     previous_end: str | None = None,
     closing: bool = False,
+    applied: tuple[str, str] | None = None,
+    next_applied: tuple[str, str] | None = None,
+    narrow_start: str | None = None,
+    narrow_end: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate all gates and compute the report and exit code."""
     gates: dict[str, dict[str, Any]] = {}
@@ -1679,7 +1747,7 @@ def evaluate(
     elif "missed" in states:
         code = 1
     elif "not_met" in states:
-        if scope == "pool" and weight > 0 and pool_hours >= HOLD_HOURS:
+        if scope == "pool" and weight > 0 and (closing or pool_hours >= HOLD_HOURS):
             code = 5
         else:
             code = 3
@@ -1701,6 +1769,14 @@ def evaluate(
     }
     if closing:
         report["closing"] = True
+    if applied is not None:
+        report["applied"] = list(applied)
+    if next_applied is not None:
+        report["next_applied"] = list(next_applied)
+    if narrow_start is not None:
+        report["narrow_start"] = narrow_start
+    if narrow_end is not None:
+        report["narrow_end"] = narrow_end
     if previous_end is not None:
         report["previous_end"] = previous_end
     if compare is not None:
@@ -1715,8 +1791,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--weight", type=int, choices=VALID_WEIGHTS, required=True)
     parser.add_argument("--configured-weight", type=int, required=True)
-    parser.add_argument("--start", required=True)
-    parser.add_argument("--end", required=True)
+    parser.add_argument("--start", default=None)
+    parser.add_argument("--end", default=None)
+    parser.add_argument("--applied", default=None, metavar="START,END")
+    parser.add_argument("--next-applied", default=None, metavar="START,END")
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
     parser.add_argument("--closing", action="store_true")
     parser.add_argument("--previous-end", default=None)
@@ -1743,21 +1821,102 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise Refused(
                 f"--configured-weight {args.configured_weight} does not match --weight {args.weight}"
             )
-        start_ms = parse_utc_ms(args.start)
-        end_ms = parse_utc_ms(args.end)
-        span_ms = end_ms - start_ms
-        if span_ms <= 0:
-            raise Refused("--end must be after --start")
-        if span_ms % HOUR_MS != 0:
-            raise Refused("span from --start to --end must be a whole number of hours")
-        pool_hours = span_ms // HOUR_MS
-        if args.scope == "hour" and span_ms != HOUR_MS:
-            raise Refused("--scope hour requires a span of exactly one hour")
+
+        applied_pair: tuple[str, str] | None = None
+        next_applied_pair: tuple[str, str] | None = None
+        anchor_start_ms: int | None = None
+
+        if args.scope == "hour":
+            if args.applied is not None:
+                raise Refused("--applied is only valid for --scope pool")
+            if args.next_applied is not None:
+                raise Refused("--next-applied is only valid for --closing")
+            if args.start is None or args.end is None:
+                raise Refused("--scope hour requires --start and --end")
+            start_ms = parse_utc_ms(args.start)
+            end_ms = parse_utc_ms(args.end)
+            span_ms = end_ms - start_ms
+            if span_ms <= 0:
+                raise Refused("--end must be after --start")
+            if span_ms != HOUR_MS:
+                raise Refused("--scope hour requires a span of exactly one hour")
+            wide_start_ms = narrow_start_ms = start_ms
+            wide_end_ms = narrow_end_ms = end_ms
+            report_start = args.start
+            report_end = args.end
+            exact_lb_grid = True
+        else:
+            if args.applied is not None and args.start is not None:
+                raise Refused("cannot pass both --start and --applied")
+            if args.applied is None and args.start is None:
+                raise Refused("--scope pool requires --applied or --start")
+            if args.applied is not None and args.weight == 0:
+                raise Refused("--applied is only valid at positive weights")
+
+            if args.closing:
+                if args.next_applied is None:
+                    raise Refused("--closing requires --next-applied")
+                if args.end is not None:
+                    raise Refused("--closing uses --next-applied, not --end")
+                b0_ms, b1_ms, b0_raw, b1_raw = parse_applied_window(args.next_applied, "--next-applied")
+                next_applied_pair = (b0_raw, b1_raw)
+                narrow_end_ms = b0_ms
+                wide_end_ms = b1_ms + WEIGHT_PROPAGATION_MS
+                report_end = format_utc_ms(wide_end_ms)
+            else:
+                if args.next_applied is not None:
+                    raise Refused("--next-applied requires --closing")
+                if args.end is None:
+                    raise Refused("--end is required unless --closing is set")
+                end_ms = parse_utc_ms(args.end)
+                narrow_end_ms = end_ms
+                wide_end_ms = end_ms
+                report_end = args.end
+
+            if args.applied is not None:
+                a0_ms, a1_ms, a0_raw, a1_raw = parse_applied_window(args.applied, "--applied")
+                applied_pair = (a0_raw, a1_raw)
+                wide_start_ms = a0_ms
+                narrow_start_ms = a1_ms + WEIGHT_PROPAGATION_MS
+                report_start = a0_raw
+                if args.closing:
+                    if narrow_end_ms < a1_ms:
+                        raise Refused("--next-applied start must not be before --applied end")
+                    if narrow_end_ms <= narrow_start_ms:
+                        raise Refused("--next-applied start must be after --applied end plus 5 minutes")
+                else:
+                    if wide_end_ms <= wide_start_ms:
+                        raise Refused("--end must be after --applied start")
+                    if narrow_end_ms <= narrow_start_ms:
+                        raise Refused("--end must be after --applied end plus 5 minutes")
+                exact_lb_grid = False
+            else:
+                assert args.start is not None
+                start_ms = parse_utc_ms(args.start)
+                anchor_start_ms = start_ms
+                wide_start_ms = start_ms
+                narrow_start_ms = start_ms
+                report_start = args.start
+                if args.closing:
+                    if narrow_end_ms <= start_ms:
+                        raise Refused("--next-applied start must be after --start")
+                    exact_lb_grid = False
+                else:
+                    span_ms = wide_end_ms - wide_start_ms
+                    if span_ms <= 0:
+                        raise Refused("--end must be after --start")
+                    if span_ms % HOUR_MS != 0:
+                        raise Refused("span from --start to --end must be a whole number of hours")
+                    exact_lb_grid = True
+
+        pool_hours = (wide_end_ms - wide_start_ms) // HOUR_MS
         if args.previous_end is not None:
             prev_end_ms = parse_utc_ms(args.previous_end)
-            if start_ms != prev_end_ms:
+            if narrow_start_ms != prev_end_ms:
+                expected_label = "--start" if args.start is not None else "narrow start (A1 + 5 minutes)"
                 raise Refused(
-                    f"--start {args.start!r} does not match --previous-end {args.previous_end!r}"
+                    f"{expected_label} {format_utc_ms(narrow_start_ms)!r} does not match "
+                    f"--previous-end {args.previous_end!r}"
                 )
         nodes = parse_nodes(args.nodes)
 
@@ -1767,8 +1926,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.scope == "hour" and not args.compare:
             raise Refused("--compare is required at positive weights for --scope hour")
 
-        edge_windows = parse_lb_hour_specs(args.edge_lb, label="edge_lb", start_ms=start_ms, end_ms=end_ms)
-        other_windows = parse_lb_hour_specs(args.other_lb, label="other_lb", start_ms=start_ms, end_ms=end_ms)
+        edge_windows = parse_lb_hour_specs(
+            args.edge_lb,
+            label="edge_lb",
+            start_ms=wide_start_ms,
+            end_ms=wide_end_ms,
+            exact_grid=exact_lb_grid,
+            anchor_start_ms=anchor_start_ms,
+        )
+        other_windows = parse_lb_hour_specs(
+            args.other_lb,
+            label="other_lb",
+            start_ms=wide_start_ms,
+            end_ms=wide_end_ms,
+            exact_grid=exact_lb_grid,
+            anchor_start_ms=anchor_start_ms,
+        )
+        if [h for h, _ in edge_windows] != [h for h, _ in other_windows]:
+            raise Refused("edge_lb and other_lb must cover the exact same hours")
 
         edge_ids: set[str] = set()
         other_ids: set[str] = set()
@@ -1780,6 +1955,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             own_backend_ids=edge_ids,
             other_backend_ids=other_ids,
             selected_ids=selected_ids,
+            span_start_ms=wide_start_ms,
+            span_end_ms=wide_end_ms,
         )
         other_entries = read_lb_windows(
             other_windows,
@@ -1788,21 +1965,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             own_backend_ids=other_ids,
             other_backend_ids=edge_ids,
             selected_ids=selected_ids,
+            span_start_ms=wide_start_ms,
+            span_end_ms=wide_end_ms,
         )
         edge_lb = summarize_lb(edge_entries)
         other_lb = summarize_lb(other_entries)
         totals, pass_by_proc, journal_settles, active_pass_starts, journal_differs = read_journal(
             read_log_files(args.journal),
-            start_ms=start_ms,
-            end_ms=end_ms,
+            start_ms=wide_start_ms,
+            end_ms=wide_end_ms,
             nodes=nodes,
+            narrow_start_ms=narrow_start_ms,
+            narrow_end_ms=narrow_end_ms,
         )
         compare: CompareSummary | None = None
         if args.compare:
             compare = read_compare(
                 read_log_files(args.compare),
-                start_ms=start_ms,
-                end_ms=end_ms,
+                start_ms=wide_start_ms,
+                end_ms=wide_end_ms,
                 nodes=nodes,
                 pass_by_proc=pass_by_proc,
                 journal_settles=journal_settles,
@@ -1813,11 +1994,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
 
+    has_apply_bounds = applied_pair is not None or next_applied_pair is not None
     report, exit_code = evaluate(
         weight=args.weight,
         configured_weight=args.configured_weight,
-        start=args.start,
-        end=args.end,
+        start=report_start,
+        end=report_end,
         scope=args.scope,
         pool_hours=pool_hours,
         nodes=nodes,
@@ -1828,6 +2010,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         compare=compare,
         previous_end=args.previous_end,
         closing=args.closing,
+        applied=applied_pair,
+        next_applied=next_applied_pair,
+        narrow_start=format_utc_ms(narrow_start_ms) if has_apply_bounds else None,
+        narrow_end=format_utc_ms(narrow_end_ms) if has_apply_bounds else None,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return exit_code

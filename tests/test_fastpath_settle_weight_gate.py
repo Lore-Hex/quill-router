@@ -360,16 +360,20 @@ def _steady_journal(
     close_differs_n1: int | None = None,
     start_ms: int = START_MS,
     end_ms: int = END_MS,
+    narrow_start_ms: int | None = None,
+    narrow_end_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build two steady processes covering [start_ms, end_ms) across NODES with
     lines around both wide and narrow boundaries."""
     a1 = passes_n1 if arrived_n1 is None else arrived_n1
     a2 = passes_n2 if arrived_n2 is None else arrived_n2
     d_close = base_differs_n1 if close_differs_n1 is None else close_differs_n1
+    n_start = start_ms if narrow_start_ms is None else narrow_start_ms
+    n_end = end_ms if narrow_end_ms is None else narrow_end_ms
     started = start_ms - 10 * MINUTE
     wbase = start_ms - 30_000
-    nbase = start_ms + 30_000
-    nclose = end_ms - 30_000
+    nbase = n_start + 30_000
+    nclose = n_end - 30_000
     wclose = end_ms + 30_000
 
     n1_added = (
@@ -445,6 +449,9 @@ def _steady_compare(
     ]
 
 
+_UNSET: Any = object()
+
+
 def _run_gate(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -452,8 +459,10 @@ def _run_gate(
     weight: int = 50,
     configured_weight: int | None = None,
     scope: str = "pool",
-    start: str = START_ISO,
-    end: str = END_ISO,
+    start: str | None = _UNSET,
+    end: str | None = _UNSET,
+    applied: str | None = None,
+    next_applied: str | None = None,
     previous_end: str | None = None,
     closing: bool = False,
     nodes: str = ",".join(NODES),
@@ -463,10 +472,37 @@ def _run_gate(
     compare: list[dict[str, Any]] | None | str = "AUTO",
     extra_args: list[str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    start_ms_val = gate.parse_utc_ms(start) if gate.UTC_ISO_RE.fullmatch(start) else START_MS
-    end_ms_val = gate.parse_utc_ms(end) if gate.UTC_ISO_RE.fullmatch(end) else END_MS
-    if end_ms_val > start_ms_val and (end_ms_val - start_ms_val) % HOUR == 0:
-        default_hours = [_ms_to_iso(start_ms_val + k * HOUR) for k in range((end_ms_val - start_ms_val) // HOUR)]
+    start_arg: str | None = (START_ISO if applied is None else None) if start is _UNSET else start
+    end_arg: str | None = (END_ISO if not (closing and next_applied is not None) else None) if end is _UNSET else end
+
+    wide_start_val = START_MS
+    narrow_start_val = START_MS
+    if applied is not None:
+        parts = applied.split(",")
+        if len(parts) == 2 and gate.UTC_ISO_RE.fullmatch(parts[0]) and gate.UTC_ISO_RE.fullmatch(parts[1]):
+            wide_start_val = gate.parse_utc_ms(parts[0])
+            narrow_start_val = gate.parse_utc_ms(parts[1]) + 5 * MINUTE
+    elif start_arg is not None and gate.UTC_ISO_RE.fullmatch(start_arg):
+        wide_start_val = gate.parse_utc_ms(start_arg)
+        narrow_start_val = wide_start_val
+
+    wide_end_val = END_MS
+    narrow_end_val = END_MS
+    if next_applied is not None:
+        parts = next_applied.split(",")
+        if len(parts) == 2 and gate.UTC_ISO_RE.fullmatch(parts[0]) and gate.UTC_ISO_RE.fullmatch(parts[1]):
+            narrow_end_val = gate.parse_utc_ms(parts[0])
+            wide_end_val = gate.parse_utc_ms(parts[1]) + 5 * MINUTE
+    elif end_arg is not None and gate.UTC_ISO_RE.fullmatch(end_arg):
+        wide_end_val = gate.parse_utc_ms(end_arg)
+        narrow_end_val = wide_end_val
+
+    if applied is None and next_applied is None and wide_end_val > wide_start_val and (wide_end_val - wide_start_val) % HOUR == 0:
+        default_hours = [_ms_to_iso(wide_start_val + k * HOUR) for k in range((wide_end_val - wide_start_val) // HOUR)]
+    elif wide_end_val > wide_start_val:
+        first_h = (wide_start_val // HOUR) * HOUR
+        last_h = ((wide_end_val - 1) // HOUR) * HOUR
+        default_hours = [_ms_to_iso(h) for h in range(first_h, last_h + 1, HOUR)]
     else:
         default_hours = [START_ISO]
 
@@ -496,7 +532,16 @@ def _run_gate(
     other_specs = write_lb_map("other_lb", other_lb, _other_lb, gate.OTHER_BACKEND)
     journal_path = tmp_path / "journal.json"
     journal_path.write_text(
-        json.dumps(_steady_journal(start_ms=start_ms_val, end_ms=end_ms_val) if journal is None else journal),
+        json.dumps(
+            _steady_journal(
+                start_ms=wide_start_val,
+                end_ms=wide_end_val,
+                narrow_start_ms=narrow_start_val,
+                narrow_end_ms=narrow_end_val,
+            )
+            if journal is None
+            else journal
+        ),
         encoding="utf-8",
     )
     cw = weight if configured_weight is None else configured_weight
@@ -505,10 +550,6 @@ def _run_gate(
         str(weight),
         "--configured-weight",
         str(cw),
-        "--start",
-        start,
-        "--end",
-        end,
         "--scope",
         scope,
         "--nodes",
@@ -520,6 +561,14 @@ def _run_gate(
         "--journal",
         str(journal_path),
     ]
+    if start_arg is not None:
+        argv.extend(["--start", start_arg])
+    if end_arg is not None:
+        argv.extend(["--end", end_arg])
+    if applied is not None:
+        argv.extend(["--applied", applied])
+    if next_applied is not None:
+        argv.extend(["--next-applied", next_applied])
     if closing:
         argv.append("--closing")
     if previous_end is not None:
@@ -528,7 +577,7 @@ def _run_gate(
         if weight > 0 and scope == "hour":
             cmp_path = tmp_path / "compare.json"
             cmp_path.write_text(
-                json.dumps(_steady_compare(start_ms=start_ms_val, end_ms=end_ms_val)),
+                json.dumps(_steady_compare(start_ms=wide_start_val, end_ms=wide_end_val)),
                 encoding="utf-8",
             )
             argv.extend(["--compare", str(cmp_path)])
@@ -2034,9 +2083,10 @@ def test_holding_rules_and_no_hourly_statistical_gates(
     flat = " ".join(step5.split())
     for required in (
         "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once",
-        "The pool, from the step's pool start to the latest hour's end, is read every hour",
+        "The pool, from the step's apply (or fresh start after a prescribed restart) to the latest hour's end, is read every hour",
         "it fails at once when a pool gate is missed (exit `1`)",
         "and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing.",
+        "A closing pool read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for a person to decide.",
         "No rate gate or hourly statistical gate remains.",
     ):
         assert required in flat, required
@@ -2522,22 +2572,20 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` "
         "restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least "
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
-        "fall before the read's five-minute lookback."
+        "fall before the read's five-minute lookback. That prescribed restart starts both continuity chains "
+        "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end`, and read its "
+        "first hourly read likewise without `--previous-end`."
     ) in flat
     assert (
-        "Pools are contiguous: each later step's pool starts at the first hour boundary at least "
-        "five minutes after its apply completed (the same rule as the timing release's restart, "
-        "so the passes of the apply's own hour are at the old weight or in flight to the new one), "
-        "and the step before it is read once more as a closing pool read (`--scope pool --closing`, "
-        "with `--weight` set to the step it closes and `--configured-weight` at the next weight now "
-        "held) from its own pool start to that same boundary, where its `added` must still be met "
-        "(its `count` already is) and a miss is a failed read of the step it closes with the same "
-        "way back from the weight now held as any missed pool read (section 6); passing that "
-        "closing read's end as `--previous-end` keeps every pass in exactly one pool while hourly "
-        "`hard` and `comparison` reads continue without a gap across the handoff."
+        "Otherwise, each positive weight's pool is read by its own apply times (`--applied A0,A1`, not an "
+        "hour boundary), with overages from `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and "
+        "minimum count and proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing "
+        "read), so the five-minute propagation margin after an apply counts in both pools' overages and in "
+        "neither pool's count, and a first positive weight after weight `0` is covered from its own apply."
     ) in flat
     assert "only the first step applied after the timing release" not in flat
     assert "at the first hour that begins after that node started it." not in flat
+    assert "first hour boundary at least five minutes after its apply completed" not in flat
 
     # Finding 5 scenario: node 0 resets at 09:56 (old binary systemd start, no pass totals),
     # then restarts onto the new binary at 09:57 (second systemd start, new process started
@@ -3633,48 +3681,45 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
 def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Each later weight's pool starts at the first hour boundary at least five
-    minutes after its apply completed, and the step before it runs one closing
-    pool read to that same boundary with --closing and the live next weight.
-    A pass over 1 s between the qualifying read and the apply fails the closing
-    read, and the next weight's pool does not count passes before its start."""
+    """Each positive weight's pool is read by its apply times (--applied A0,A1)
+    and closed by the next weight's apply (--closing --next-applied B0,B1) with
+    the live next weight. A pass over 1 s between the qualifying read and the
+    next apply fails the closing read, and the next weight's pool does not count
+    passes before its apply."""
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat = " ".join(step5.split())
-    assert (
-        "Pools are contiguous: each weight's pool starts at the first hour boundary at least five "
-        "minutes after its apply completed (the same rule as the timing release's restart, so the "
-        "passes of the apply's own hour are at the old weight or in flight to the new one). When "
-        "raising from a positive weight (`1`, `5`, or `50`), read the step before it once more as a "
-        "closing pool read (`--scope pool --closing`, with `--weight` set to the step it closes and "
-        "`--configured-weight` read live at the next weight now held), from its own pool start to "
-        "that same boundary: its `added` must still be met (its `count` already is). A missed "
-        "closing read is a failed read of the step it closes, with the same way back from the "
-        "weight now held as any missed pool read (section 6). Every pass is still in exactly one "
-        "pool, and `--previous-end` chains the reads (the closing read's end is the next pool's "
-        "start; omit `--previous-end` only on weight `1`'s pool)."
-    ) in flat
-    assert (
-        "Pools are contiguous: each later step's pool starts at the first hour boundary at least "
-        "five minutes after its apply completed"
-    ) in flat
+    assert "A weight's latency is read by the times of its own apply (`A0`, `A1`) and of the next weight's apply (`B0`, `B1`), not by hour boundaries" in flat
+    assert "For example, if weight `5` applied from `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to `11:20:30Z`" in flat
+    assert "first hour boundary at least five minutes after its apply completed" not in flat
 
     hour3_iso = "2026-12-22T13:00:00Z"
     hour3_ms = gate.parse_utc_ms(hour3_iso)
-    started = START_MS - 10 * MINUTE
+    a0_iso = "2026-12-22T10:00:00Z"
+    a1_iso = "2026-12-22T10:00:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_plus_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_plus_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_plus_p_iso = gate.format_utc_ms(b1_plus_p_ms)
+    started = a0_ms - 10 * MINUTE
     t_1109 = gate.parse_utc_ms("2026-12-22T11:09:00Z")
-    t_1120 = gate.parse_utc_ms("2026-12-22T11:20:00Z")
 
-    # Weight 5 qualifies at 11:00 on [10:00, 11:00) with 500 passes and one
-    # pass over 1 s.
-    p2_h1 = _steady_journal(250, 250, start_ms=START_MS, end_ms=END_MS)[8:]
+    # Weight 5 qualifies at 11:00 from apply A with 500 passes and one pass over 1 s.
+    p2_h1 = _steady_journal(
+        250, 250, start_ms=a0_ms, end_ms=END_MS, narrow_start_ms=a1_plus_p_ms, narrow_end_ms=END_MS
+    )[8:]
     w5_qual_j = [
-        _pass_entry(NODES[0], "p1", started, START_MS - 30_000, added={"le_5ms": 100}),
-        _pass_entry(NODES[0], "p1", started, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
         _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 349, "gt_1s": 1}),
-        _settle_entry(NODES[0], "p1", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
-        _settle_entry(NODES[0], "p1", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", END_MS + 30_000, totals={"arrived": 350, "same": 350}),
     ] + p2_h1
@@ -3683,7 +3728,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         capsys,
         weight=5,
         scope="pool",
-        start=START_ISO,
+        applied=a_spec,
         end=END_ISO,
         edge_lb=[],
         other_lb=[],
@@ -3693,23 +3738,22 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     assert out_w5["gates"]["added"]["over_1s"] == 1
 
     # Another pass over 1 s lands at 11:09 while still at weight 5. Weight 50
-    # is applied at 11:20, so the first hour boundary at least five minutes
-    # after apply completed is 12:00.
-    p2_2h = _steady_journal(250, 500, start_ms=START_MS, end_ms=HOUR2_END_MS)[8:]
+    # applies from 11:20:00Z to 11:20:30Z.
+    p2_close = _steady_journal(
+        250, 500, start_ms=a0_ms, end_ms=b1_plus_p_ms, narrow_start_ms=a1_plus_p_ms, narrow_end_ms=b0_ms
+    )[8:]
     w5_closing_miss_j = [
-        _pass_entry(NODES[0], "p1", started, START_MS - 30_000, added={"le_5ms": 100}),
-        _pass_entry(NODES[0], "p1", started, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
-        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 349, "gt_1s": 1}),
         _pass_entry(NODES[0], "p1", started, t_1109, added={"le_5ms": 349, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, t_1120, added={"le_5ms": 349, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 648, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 648, "gt_1s": 2}),
-        _settle_entry(NODES[0], "p1", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
-        _settle_entry(NODES[0], "p1", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 650, "same": 650}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 650, "same": 650}),
-    ] + p2_2h
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 648, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 648, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 650, "same": 650}),
+    ] + p2_close
     # The hourly read for [11:00, 12:00) stays without a gap at live weight 50.
     p2_h2 = _steady_journal(300, 250, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
     h2_journal = [
@@ -3746,8 +3790,8 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     assert code_hr == 0 and out_hr is not None, err_hr
     assert out_hr["gates"]["added"]["state"] == "skipped"
 
-    # Weight 5's closing pool read [10:00, 12:00) runs against live weight 50
-    # with --closing and misses on the second pass over 1 s at 11:09.
+    # Weight 5's closing pool read runs against live weight 50 with --closing
+    # and --next-applied and misses on the second pass over 1 s at 11:09.
     code_close_miss, out_close_miss, err_close_miss = _run_gate(
         tmp_path,
         capsys,
@@ -3755,9 +3799,9 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         configured_weight=50,
         closing=True,
         scope="pool",
-        start=START_ISO,
-        end=HOUR2_END_ISO,
-        previous_end=START_ISO,
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=gate.format_utc_ms(a1_plus_p_ms),
         edge_lb=[],
         other_lb=[],
         journal=w5_closing_miss_j,
@@ -3766,13 +3810,21 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     assert out_close_miss["closing"] is True
     assert out_close_miss["weight"] == 5
     assert out_close_miss["configured_weight"] == 50
+    assert out_close_miss["end"] == b1_plus_p_iso
     assert out_close_miss["gates"]["added"]["state"] == "missed"
     assert out_close_miss["gates"]["added"]["narrow_over_1s"] == 2
     assert out_close_miss["gates"]["count"]["state"] == "met"
 
-    # Without a second pass over 1 s, weight 5's closing pool read [10:00, 12:00)
-    # exits 0.
-    w5_closing_ok_j = _steady_journal(550, 500, added_n1={"le_5ms": 549, "gt_1s": 1}, start_ms=START_MS, end_ms=HOUR2_END_MS)
+    # Without a second pass over 1 s, weight 5's closing pool read exits 0.
+    w5_closing_ok_j = _steady_journal(
+        550,
+        500,
+        added_n1={"le_5ms": 549, "gt_1s": 1},
+        start_ms=a0_ms,
+        end_ms=b1_plus_p_ms,
+        narrow_start_ms=a1_plus_p_ms,
+        narrow_end_ms=b0_ms,
+    )
     code_close_ok, out_close_ok, err_close_ok = _run_gate(
         tmp_path,
         capsys,
@@ -3780,9 +3832,9 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         configured_weight=50,
         closing=True,
         scope="pool",
-        start=START_ISO,
-        end=HOUR2_END_ISO,
-        previous_end=START_ISO,
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=gate.format_utc_ms(a1_plus_p_ms),
         edge_lb=[],
         other_lb=[],
         journal=w5_closing_ok_j,
@@ -3800,11 +3852,19 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         configured_weight=5,
         closing=True,
         scope="pool",
-        start=START_ISO,
-        end=HOUR2_END_ISO,
+        applied=a_spec,
+        next_applied=b_spec,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(140, 0, added_n1={"le_5ms": 138, "le_250ms": 2}, start_ms=START_MS, end_ms=HOUR2_END_MS),
+        journal=_steady_journal(
+            140,
+            0,
+            added_n1={"le_5ms": 138, "le_250ms": 2},
+            start_ms=a0_ms,
+            end_ms=b1_plus_p_ms,
+            narrow_start_ms=a1_plus_p_ms,
+            narrow_end_ms=b0_ms,
+        ),
     )
     assert code_w1_close == 1 and out_w1_close is not None, err_w1_close
     assert out_w1_close["gates"]["count"]["state"] == "met"
@@ -3828,28 +3888,38 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
             configured_weight=cw,
             closing=use_closing,
             scope=sc,
-            start=START_ISO,
-            end=END_ISO,
+            applied=a_spec if sc == "pool" and w > 0 else None,
+            next_applied=b_spec if use_closing else None,
+            start=START_ISO if (sc == "hour" or w == 0) else _UNSET,
+            end=END_ISO if not use_closing else _UNSET,
             edge_lb=[],
             other_lb=[],
             journal=_steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS),
         )
         assert rc_bad == 2 and out_bad is None, (w, cw, sc, use_closing)
 
-    # Weight 50's new pool starts at 12:00 (the closing read's end, chained via
-    # --previous-end 12:00). Passes from before 12:00 (here 1,000 passes on the
-    # process before 12:00, including two over 1 s) do not count toward weight
-    # 50's minimum count or added allowances.
+    # Weight 50's new pool reads from apply B (chained via --previous-end B1 + P).
+    # Passes from before B0 (here 650 passes on p1 before 11:20, including two over
+    # 1 s) do not count toward weight 50's minimum count or added allowances.
     w50_p1_pre = {"le_5ms": 648, "gt_1s": 2}
     w50_p1_end = {"le_5ms": 848, "gt_1s": 2}
-    p2_h3 = _steady_journal(0, 200, base_passes=600, base_arrived=600, start_ms=HOUR2_END_MS, end_ms=hour3_ms)[8:]
+    p2_h3 = _steady_journal(
+        0,
+        200,
+        base_passes=600,
+        base_arrived=600,
+        start_ms=b0_ms,
+        end_ms=hour3_ms,
+        narrow_start_ms=b1_plus_p_ms,
+        narrow_end_ms=hour3_ms,
+    )[8:]
     w50_only_own_j = [
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added=w50_p1_pre),
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added=w50_p1_pre),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added=w50_p1_pre),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added=w50_p1_pre),
         _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added=w50_p1_end),
         _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added=w50_p1_end),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 650, "same": 650}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 650, "same": 650}),
         _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
         _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
     ] + p2_h3
@@ -3859,57 +3929,61 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         weight=50,
         configured_weight=50,
         scope="pool",
-        start=HOUR2_END_ISO,
+        applied=b_spec,
         end=hour3_iso,
-        previous_end=HOUR2_END_ISO,
+        previous_end=b1_plus_p_iso,
         edge_lb=[],
         other_lb=[],
         journal=w50_only_own_j,
     )
     assert code_w50_short == 3 and out_w50_short is not None, err_w50_short
-    assert out_w50_short["previous_end"] == HOUR2_END_ISO
+    assert out_w50_short["previous_end"] == b1_plus_p_iso
     assert out_w50_short["totals"]["passes"] == 400
     assert out_w50_short["totals"]["narrow_passes"] == 400
     assert out_w50_short["totals"]["over_1s"] == 0
     assert out_w50_short["gates"]["count"]["state"] == "not_met"
     assert out_w50_short["gates"]["added"]["state"] == "met"
 
-    # A gap between the closing read's end (12:00) and the next pool's start
-    # (12:20) is refused by --previous-end.
-    gap_start = "2026-12-22T12:20:00Z"
-    gap_end = "2026-12-22T13:20:00Z"
-    gap_s_ms, gap_e_ms = gate.parse_utc_ms(gap_start), gate.parse_utc_ms(gap_end)
+    # A gap between the closing read's end (B1 + P) and a later apply is refused
+    # by --previous-end.
+    gap_applied = "2026-12-22T11:30:00Z,2026-12-22T11:30:30Z"
+    gap_a0_ms = gate.parse_utc_ms("2026-12-22T11:30:00Z")
+    gap_n_start_ms = gate.parse_utc_ms("2026-12-22T11:30:30Z") + 5 * MINUTE
     code_gap, out_gap, err_gap = _run_gate(
         tmp_path,
         capsys,
         weight=50,
         scope="pool",
-        start=gap_start,
-        end=gap_end,
-        previous_end=HOUR2_END_ISO,
+        applied=gap_applied,
+        end=hour3_iso,
+        previous_end=b1_plus_p_iso,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
+        journal=_steady_journal(
+            500, 500, start_ms=gap_a0_ms, end_ms=hour3_ms, narrow_start_ms=gap_n_start_ms, narrow_end_ms=hour3_ms
+        ),
     )
     assert code_gap == 2 and out_gap is None
     assert "does not match --previous-end" in err_gap
 
-    # Clean new weight 50 pool [12:00, 13:00) with 1,000 of its own fast passes
-    # and --previous-end 12:00 passes with exit 0.
+    # Clean new weight 50 pool from apply B to 13:00 with 1,000 of its own fast
+    # passes and --previous-end B1 + P passes with exit 0.
     code_clean, out_clean, err_clean = _run_gate(
         tmp_path,
         capsys,
         weight=50,
         scope="pool",
-        start=HOUR2_END_ISO,
+        applied=b_spec,
         end=hour3_iso,
-        previous_end=HOUR2_END_ISO,
+        previous_end=b1_plus_p_iso,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(500, 500, start_ms=HOUR2_END_MS, end_ms=hour3_ms),
+        journal=_steady_journal(
+            500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_plus_p_ms, narrow_end_ms=hour3_ms
+        ),
     )
     assert code_clean == 0 and out_clean is not None, err_clean
-    assert out_clean["previous_end"] == HOUR2_END_ISO
+    assert out_clean["previous_end"] == b1_plus_p_iso
 
 
 def test_answer_statuses_from_edge_totals_and_logging_sampling_exclusions(
@@ -4677,7 +4751,10 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "once why it stopped is known, the step starts again at the first hour boundary at "
         "least five minutes after the systemd start line that replaced the stopped process, "
         "the same rule as the timing release's, so the stopped process's lines fall before "
-        "the read's five-minute lookback, its hours, count and baselines included."
+        "the read's five-minute lookback, its hours, count and baselines included. That "
+        "prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first "
+        "hourly read likewise without `--previous-end`."
     ) in flat
     assert "read as if it had been applied at the start of the next hour" not in flat
 
@@ -4885,3 +4962,998 @@ def test_configured_weight_reader_verifies_whole_backend_identity(tmp_path: Path
     for label, (c1_link, edge_link) in bad_identities.items():
         res_bad, out_bad = run_reader(label, make_map(c1_link, edge_link))
         assert res_bad.returncode != 0 and res_bad.stdout == "" and not out_bad.exists(), label
+
+
+def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pools are read by apply times A0,A1 and B0,B1 with the 5-minute load
+    balancer margin P: both reviewer cases fail as expected, fast passes after
+    the next apply do not raise the old weight's allowances, lookbacks start at
+    A0 - 5 minutes, and clean restarts inside the propagation margins pass."""
+    assert gate.WEIGHT_PROPAGATION_MS == 5 * 60_000
+
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_plus_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_plus_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_plus_p_iso = gate.format_utc_ms(b1_plus_p_ms)
+
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    started = a0_ms - 30 * MINUTE
+
+    def slice_journal(entries: list[dict[str, Any]], w_start: int, w_end: int) -> list[dict[str, Any]]:
+        lo_ns = (w_start - 5 * MINUTE) * 1_000_000
+        hi_ns = (w_end + 3 * MINUTE) * 1_000_000
+        return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
+
+    # Reviewer case 1: weight 50 applies at 11:20, with one pass over 1 s at
+    # 11:40 and another at 12:20. Weight 50's pool sees both and misses; weight
+    # 5's closing pool does not absorb 11:40.
+    t_1140 = gate.parse_utc_ms("2026-12-22T11:40:00Z")
+    t_1220 = gate.parse_utc_ms("2026-12-22T12:20:00Z")
+    r1_timeline = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, t_1140, added={"le_5ms": 350, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1220, added={"le_5ms": 600, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added={"le_5ms": 848, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added={"le_5ms": 848, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
+        _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, b0_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", started, b1_plus_p_ms + 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms - 30_000, added={"le_5ms": 850}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms + 30_000, added={"le_5ms": 850}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
+    ]
+    rc_w5_c, out_w5_c, err_w5_c = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(r1_timeline, a0_ms, b1_plus_p_ms),
+    )
+    assert rc_w5_c == 0 and out_w5_c is not None, err_w5_c
+    assert out_w5_c["totals"]["over_1s"] == 0
+    assert out_w5_c["totals"]["narrow_passes"] == 500
+    assert out_w5_c["end"] == b1_plus_p_iso
+    assert out_w5_c["narrow_start"] == gate.format_utc_ms(a1_plus_p_ms)
+    assert out_w5_c["narrow_end"] == b0_iso
+
+    rc_w50_miss, out_w50_miss, err_w50_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        previous_end=b1_plus_p_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(r1_timeline, b0_ms, hour3_ms),
+    )
+    assert rc_w50_miss == 1 and out_w50_miss is not None, err_w50_miss
+    assert out_w50_miss["gates"]["added"]["state"] == "missed"
+    assert out_w50_miss["totals"]["over_1s"] == 2
+    assert out_w50_miss["totals"]["narrow_over_1s"] == 2
+    assert out_w50_miss["totals"]["narrow_passes"] == 1000
+
+    # Passes over 1 s inside the 5-minute propagation window [B0, B1 + P) count
+    # in both pools' overages and in neither pool's narrow count.
+    t_1122 = gate.parse_utc_ms("2026-12-22T11:22:00Z")
+    overlap_timeline = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1122, added={"le_5ms": 349, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 349, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added={"le_5ms": 848, "gt_1s": 3}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added={"le_5ms": 848, "gt_1s": 3}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 351, "same": 351}),
+        _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 851, "same": 851}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 851, "same": 851}),
+        *r1_timeline[14:],
+    ]
+    rc_ov_w5, out_ov_w5, err_ov_w5 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(overlap_timeline, a0_ms, b1_plus_p_ms),
+    )
+    assert rc_ov_w5 == 5 and out_ov_w5 is not None, err_ov_w5
+    assert out_ov_w5["totals"]["over_1s"] == 2
+    assert out_ov_w5["totals"]["narrow_over_1s"] == 1
+    assert out_ov_w5["totals"]["narrow_passes"] == 500
+    assert out_ov_w5["gates"]["added"]["state"] == "not_met"
+
+    rc_ov_w50, out_ov_w50, err_ov_w50 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        previous_end=b1_plus_p_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(overlap_timeline, b0_ms, hour3_ms),
+    )
+    assert rc_ov_w50 == 3 and out_ov_w50 is not None, err_ov_w50
+    assert out_ov_w50["totals"]["over_1s"] == 2
+    assert out_ov_w50["totals"]["narrow_over_1s"] == 1
+    assert out_ov_w50["totals"]["narrow_passes"] == 1000
+    assert out_ov_w50["gates"]["added"]["state"] == "not_met"
+
+    # Reviewer case 2: after rollback to weight 0, applying weight 1 at 11:20
+    # covers passes between the apply and noon; two passes over 1 s before noon
+    # fail the weight 1 pool at noon and at 13:00.
+    t_1135 = gate.parse_utc_ms("2026-12-22T11:35:00Z")
+    t_1145 = gate.parse_utc_ms("2026-12-22T11:45:00Z")
+    w1_after_w0 = [
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, t_1135, added={"le_5ms": 150, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1145, added={"le_5ms": 198, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 198, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 198, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added={"le_5ms": 300, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added={"le_5ms": 300, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 200, "same": 200}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 200, "same": 200}),
+        _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 302, "same": 302}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 302, "same": 302}),
+        _pass_entry(NODES[1], "p2", started, b0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, b1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, HOUR2_END_MS - 30_000, added={"le_5ms": 150}),
+        _pass_entry(NODES[1], "p2", started, HOUR2_END_MS + 30_000, added={"le_5ms": 150}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms - 30_000, added={"le_5ms": 200}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms + 30_000, added={"le_5ms": 200}),
+        _settle_entry(NODES[1], "p2", b0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", b1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS - 30_000, totals={"arrived": 150, "same": 150}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS + 30_000, totals={"arrived": 150, "same": 150}),
+        _settle_entry(NODES[1], "p2", hour3_ms - 30_000, totals={"arrived": 200, "same": 200}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 200, "same": 200}),
+    ]
+    for read_end_iso, read_end_ms in ((HOUR2_END_ISO, HOUR2_END_MS), (hour3_iso, hour3_ms)):
+        rc_w1, out_w1, err_w1 = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            configured_weight=1,
+            scope="pool",
+            applied=b_spec,
+            end=read_end_iso,
+            edge_lb=[],
+            other_lb=[],
+            journal=slice_journal(w1_after_w0, b0_ms, read_end_ms),
+        )
+        assert rc_w1 == 1 and out_w1 is not None, (read_end_iso, err_w1)
+        assert out_w1["gates"]["added"]["state"] == "missed"
+        assert out_w1["totals"]["over_1s"] == 2
+        assert out_w1["totals"]["narrow_over_1s"] == 2
+
+    # Omitting the 11:00 LB file fails because the LB files must cover A0 = 11:20.
+    rc_no_h11, out_no_h11, err_no_h11 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=1,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        edge_lb={HOUR2_END_ISO: []},
+        other_lb={HOUR2_END_ISO: []},
+        journal=slice_journal(w1_after_w0, b0_ms, hour3_ms),
+    )
+    assert rc_no_h11 == 2 and out_no_h11 is None and "do not cover overage span" in err_no_h11
+
+    # Fast passes after the next apply no longer raise the old weight's
+    # proportional allowances: 500 narrow passes at weight 5 with 2 adding
+    # 300 ms (allowance 1), followed by 500 fast passes at 11:40 at weight 50,
+    # still misses on weight 5's closing read.
+    fast_after_b = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 348, "le_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 348, "le_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, t_1140, added={"le_5ms": 848, "le_1s": 2}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        *r1_timeline[14:18],
+        *r1_timeline[20:24],
+    ]
+    rc_no_inflate, out_no_inflate, err_no_inflate = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(fast_after_b, a0_ms, b1_plus_p_ms),
+    )
+    assert rc_no_inflate == 1 and out_no_inflate is not None, err_no_inflate
+    assert out_no_inflate["totals"]["narrow_passes"] == 500
+    assert out_no_inflate["totals"]["passes"] == 500
+    assert out_no_inflate["gates"]["added"]["over_250ms_max"] == 1
+    assert out_no_inflate["gates"]["added"]["over_250ms_miss_max"] == 1
+    assert out_no_inflate["gates"]["added"]["state"] == "missed"
+
+    # A single fast pass inside [B0, B1 + P) (at 11:22) also does not raise
+    # weight 5's narrow pass count or conservative allowance from 1 to 2.
+    fast_in_margin = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 597, "le_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, t_1122, added={"le_5ms": 598, "le_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 598, "le_1s": 2}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 600, "same": 600}),
+        _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, b0_ms - 30_000, added={"le_5ms": 600}),
+        _pass_entry(NODES[1], "p2", started, b1_plus_p_ms + 30_000, added={"le_5ms": 600}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", b1_plus_p_ms + 30_000, totals={"arrived": 600, "same": 600}),
+    ]
+    rc_margin, out_margin, err_margin = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=fast_in_margin,
+    )
+    assert rc_margin == 5 and out_margin is not None, err_margin
+    assert out_margin["totals"]["narrow_passes"] == 999
+    assert out_margin["totals"]["passes"] == 1000
+    assert out_margin["gates"]["added"]["over_250ms_max"] == 1
+    assert out_margin["gates"]["added"]["state"] == "not_met"
+
+    # Journal lookback starts at A0 - 5 minutes (earliest time read): entry at
+    # A0 - 5m is accepted, and 1 ns earlier is refused.
+    base_j = _steady_journal(
+        250, 250, start_ms=a0_ms, end_ms=b1_plus_p_ms, narrow_start_ms=a1_plus_p_ms, narrow_end_ms=b0_ms
+    )
+    at_lookback = list(base_j)
+    at_lookback[0] = {**at_lookback[0], "timestamp": "2026-12-22T10:15:00Z"}
+    rc_lb_ok, _, err_lb_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=at_lookback,
+    )
+    assert rc_lb_ok == 0, err_lb_ok
+
+    before_lookback = list(base_j)
+    before_lookback[0] = {**before_lookback[0], "timestamp": "2026-12-22T10:14:59.999999999Z"}
+    rc_lb_bad, out_lb_bad, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=before_lookback,
+    )
+    assert rc_lb_bad == 2 and out_lb_bad is None
+
+    # Clean process restarts inside [A0, A1 + P) and [B0, B1 + P) do not refuse
+    # the read even though those processes never overlap the narrow span.
+    t_early_stop = a0_ms + 2 * MINUTE
+    t_early_start = t_early_stop + 10_000
+    t_late_stop = b0_ms + 2 * MINUTE
+    t_late_start = t_late_stop + 10_000
+    margin_restarts = [
+        _pass_entry(NODES[0], "p_early", started, a0_ms - 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p_early", started, t_early_stop, added={"le_5ms": 55}, last=1),
+        _settle_entry(NODES[0], "p_early", a0_ms - 30_000, totals={"arrived": 50, "same": 50}),
+        _settle_entry(NODES[0], "p_early", t_early_stop, totals={"arrived": 55, "same": 55}, last=1),
+        _systemd_start_entry(NODES[0], t_early_start),
+        _start_pass_entry(NODES[0], "p_mid", t_early_start),
+        _pass_entry(NODES[0], "p_mid", t_early_start, a1_plus_p_ms + 30_000, added={"le_5ms": 10}),
+        _pass_entry(NODES[0], "p_mid", t_early_start, b0_ms - 30_000, added={"le_5ms": 260}),
+        _pass_entry(NODES[0], "p_mid", t_early_start, t_late_stop, added={"le_5ms": 265}, last=1),
+        _settle_entry(NODES[0], "p_mid", a1_plus_p_ms + 30_000, totals={"arrived": 10, "same": 10}),
+        _settle_entry(NODES[0], "p_mid", t_late_stop, totals={"arrived": 265, "same": 265}, last=1),
+        _systemd_start_entry(NODES[0], t_late_start),
+        _start_pass_entry(NODES[0], "p_late", t_late_start),
+        _pass_entry(NODES[0], "p_late", t_late_start, b1_plus_p_ms + 30_000, added={"le_5ms": 5}),
+        _settle_entry(NODES[0], "p_late", b1_plus_p_ms + 30_000, totals={"arrived": 5, "same": 5}),
+        *base_j[8:],
+    ]
+    rc_mr, out_mr, err_mr = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=margin_restarts,
+    )
+    assert rc_mr == 0 and out_mr is not None, err_mr
+    assert out_mr["totals"]["narrow_passes"] == 500
+    assert out_mr["totals"]["passes"] == 525
+
+
+def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each of the four apply-window boundaries A0, A1 + P, B0, and B1 + P is
+    tested one millisecond either side, and out-of-order times or invalid flag
+    combinations are refused with exit 2."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_ms = gate.parse_utc_ms(a1_iso)
+    a1_p_ms = a1_ms + 5 * MINUTE
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_ms = gate.parse_utc_ms(b1_iso)
+    b1_p_ms = b1_ms + 5 * MINUTE
+
+    started = a0_ms - 30 * MINUTE
+    p2_close = _steady_journal(
+        0, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+    )[8:]
+
+    # 1. A0 boundary (wide start, strictly < A0 baseline):
+    # A pass over 1 s in a snapshot at A0 - 1 ms is excluded from wide;
+    # at A0 and A0 + 1 ms it is included in wide (and excluded from narrow).
+    for offset_ms, want_wide_1s in ((-1, 0), (0, 1), (1, 1)):
+        p1 = [
+            _pass_entry(NODES[0], "p1", started, a0_ms - 10_000, added={"le_5ms": 100}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, a0_ms - 1, added={"le_5ms": 100})]
+                if offset_ms >= 0
+                else []
+            ),
+            _pass_entry(NODES[0], "p1", started, a0_ms + offset_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _pass_entry(NODES[0], "p1", started, a1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _pass_entry(NODES[0], "p1", started, b0_ms - 1, added={"le_5ms": 100, "gt_1s": 1}),
+            _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _settle_entry(NODES[0], "p1", a0_ms - 10_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+        ]
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=p1 + p2_close,
+        )
+        assert rc == 0 and out is not None, (offset_ms, err)
+        assert out["totals"]["over_1s"] == want_wide_1s, offset_ms
+        assert out["totals"]["narrow_over_1s"] == 0, offset_ms
+
+    # LB completion time at A0 - 1 ms vs A0 vs A0 + 1 ms.
+    for offset_ms, want_rc in ((-1, 0), (0, 4), (1, 4)):
+        lb_ts = _ms_to_iso(a0_ms + offset_ms - 100)
+        rc_lb, _, err_lb = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb={START_ISO: [_lb(502, "0.100s", timestamp=lb_ts)], HOUR2_ISO: []},
+            other_lb={START_ISO: [], HOUR2_ISO: []},
+            journal=_steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+            ),
+        )
+        assert rc_lb == want_rc, (offset_ms, err_lb)
+
+    # 2. A1 + P boundary (narrow start, >= A1 + P baseline):
+    # A pass counted at A1 + P - 1 ms or A1 + P is excluded from narrow;
+    # a pass counted at A1 + P + 1 ms (after clean baseline at A1 + P) is in narrow.
+    for offset_ms, want_narrow_1s in ((-1, 0), (0, 0), (1, 1)):
+        p1 = [
+            _pass_entry(NODES[0], "p1", started, a0_ms - 1, added={"le_5ms": 100}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, a1_p_ms, added={"le_5ms": 100})]
+                if offset_ms == 1
+                else []
+            ),
+            _pass_entry(NODES[0], "p1", started, a1_p_ms + offset_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, a1_p_ms, added={"le_5ms": 100, "gt_1s": 1})]
+                if offset_ms == -1
+                else []
+            ),
+            _pass_entry(NODES[0], "p1", started, b0_ms - 1, added={"le_5ms": 100, "gt_1s": 1}),
+            _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+        ]
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=p1 + p2_close,
+        )
+        assert rc == 0 and out is not None, (offset_ms, err)
+        assert out["totals"]["over_1s"] == 1, offset_ms
+        assert out["totals"]["narrow_over_1s"] == want_narrow_1s, offset_ms
+
+    # Process starting at A1 + P - 1 ms vs A1 + P vs A1 + P + 1 ms.
+    for offset_ms, want_narrow_1s in ((-1, 0), (0, 1), (1, 1)):
+        new_start = a1_p_ms + offset_ms
+        p1_restart = [
+            _pass_entry(NODES[0], "p_old", started, a0_ms - 1, added={"le_5ms": 100}),
+            _pass_entry(NODES[0], "p_old", started, new_start - 10_000, added={"le_5ms": 100}, last=1),
+            _settle_entry(NODES[0], "p_old", a0_ms - 1, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p_old", new_start - 10_000, totals={"arrived": 100, "same": 100}, last=1),
+            _systemd_start_entry(NODES[0], new_start),
+            _start_pass_entry(NODES[0], "p_new", new_start),
+            _pass_entry(NODES[0], "p_new", new_start, new_start + 10_000, added={"gt_1s": 1}),
+            _pass_entry(NODES[0], "p_new", new_start, b0_ms - 1, added={"gt_1s": 1}),
+            _pass_entry(NODES[0], "p_new", new_start, b1_p_ms, added={"gt_1s": 1}),
+            _settle_entry(NODES[0], "p_new", b1_p_ms, totals={"arrived": 1, "same": 1}),
+        ]
+        rc_r, out_r, err_r = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=p1_restart + p2_close,
+        )
+        assert rc_r == 0 and out_r is not None, (offset_ms, err_r)
+        assert out_r["totals"]["over_1s"] == 1, offset_ms
+        assert out_r["totals"]["narrow_over_1s"] == want_narrow_1s, offset_ms
+
+    # 3. B0 boundary (narrow end, strictly < B0 close):
+    # A pass counted at B0 - 1 ms is in narrow; at B0 and B0 + 1 ms it is
+    # excluded from narrow and still included in wide.
+    for offset_ms, want_narrow_1s in ((-1, 1), (0, 0), (1, 0)):
+        p1 = [
+            _pass_entry(NODES[0], "p1", started, a0_ms - 1, added={"le_5ms": 100}),
+            _pass_entry(NODES[0], "p1", started, a1_p_ms, added={"le_5ms": 100}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, b0_ms - 1, added={"le_5ms": 100})]
+                if offset_ms >= 0
+                else []
+            ),
+            _pass_entry(NODES[0], "p1", started, b0_ms + offset_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+        ]
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=p1 + p2_close,
+        )
+        assert rc == 0 and out is not None, (offset_ms, err)
+        assert out["totals"]["over_1s"] == 1, offset_ms
+        assert out["totals"]["narrow_over_1s"] == want_narrow_1s, offset_ms
+
+    # 4. B1 + P boundary (wide end, >= B1 + P close):
+    # A pass counted at B1 + P - 1 ms or B1 + P (after clean snapshot at
+    # B1 + P - 1 ms) is in wide; at B1 + P + 1 ms (after clean close at B1 + P)
+    # it is excluded from wide.
+    for offset_ms, want_wide_1s in ((-1, 1), (0, 1), (1, 0)):
+        p1 = [
+            _pass_entry(NODES[0], "p1", started, a0_ms - 1, added={"le_5ms": 100}),
+            _pass_entry(NODES[0], "p1", started, a1_p_ms, added={"le_5ms": 100}),
+            _pass_entry(NODES[0], "p1", started, b0_ms - 1, added={"le_5ms": 100}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, b1_p_ms - 1, added={"le_5ms": 100})]
+                if offset_ms == 0
+                else []
+            ),
+            *(
+                [_pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100})]
+                if offset_ms == 1
+                else []
+            ),
+            _pass_entry(NODES[0], "p1", started, b1_p_ms + offset_ms, added={"le_5ms": 100, "gt_1s": 1}),
+            *(
+                [_pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1})]
+                if offset_ms == -1
+                else []
+            ),
+            _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", b1_p_ms + max(offset_ms, 0), totals={"arrived": 101, "same": 101}),
+        ]
+        rc, out, err = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=p1 + p2_close,
+        )
+        assert rc == 0 and out is not None, (offset_ms, err)
+        assert out["totals"]["over_1s"] == want_wide_1s, offset_ms
+        assert out["totals"]["narrow_over_1s"] == 0, offset_ms
+
+    # LB completion time at B1 + P - 1 ms vs B1 + P vs B1 + P + 1 ms.
+    for offset_ms, want_rc in ((-1, 4), (0, 0), (1, 0)):
+        lb_ts = _ms_to_iso(b1_p_ms + offset_ms - 100)
+        rc_lb, _, err_lb = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb={START_ISO: [], HOUR2_ISO: [_lb(502, "0.100s", timestamp=lb_ts)]},
+            other_lb={START_ISO: [], HOUR2_ISO: []},
+            journal=_steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+            ),
+        )
+        assert rc_lb == want_rc, (offset_ms, err_lb)
+
+    # LB file boundary when B1 + P lands on exact 12:00:00.000Z vs 12:00:00.001Z.
+    b_exact_noon = "2026-12-22T11:54:00Z,2026-12-22T11:55:00Z"
+    b_past_noon = "2026-12-22T11:54:00Z,2026-12-22T11:55:00.001Z"
+    rc_en, out_en, err_en = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_exact_noon,
+        edge_lb={START_ISO: [], HOUR2_ISO: []},
+        other_lb={START_ISO: [], HOUR2_ISO: []},
+    )
+    assert rc_en == 0 and out_en is not None, err_en
+
+    rc_pn_miss, out_pn_miss, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_past_noon,
+        edge_lb={START_ISO: [], HOUR2_ISO: []},
+        other_lb={START_ISO: [], HOUR2_ISO: []},
+    )
+    assert rc_pn_miss == 2 and out_pn_miss is None
+
+    rc_pn_ok, out_pn_ok, err_pn_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_past_noon,
+        edge_lb={START_ISO: [], HOUR2_ISO: [], HOUR2_END_ISO: []},
+        other_lb={START_ISO: [], HOUR2_ISO: [], HOUR2_END_ISO: []},
+    )
+    assert rc_pn_ok == 0 and out_pn_ok is not None, err_pn_ok
+
+    # 5. Out-of-order times and invalid flag combinations all refuse with exit 2.
+    bad_calls: list[tuple[str, dict[str, Any]]] = [
+        ("a1_before_a0", {"weight": 5, "scope": "pool", "applied": f"{a0_iso},{_ms_to_iso(a0_ms - 1)}", "end": HOUR2_END_ISO}),
+        ("b1_before_b0", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{b0_iso},{_ms_to_iso(b0_ms - 1)}"}),
+        ("end_before_a0", {"weight": 5, "scope": "pool", "applied": a_spec, "end": _ms_to_iso(a0_ms - 1)}),
+        ("end_eq_a0", {"weight": 5, "scope": "pool", "applied": a_spec, "end": a0_iso}),
+        ("end_before_a1", {"weight": 5, "scope": "pool", "applied": a_spec, "end": _ms_to_iso(a1_ms - 1)}),
+        ("end_eq_a1", {"weight": 5, "scope": "pool", "applied": a_spec, "end": a1_iso}),
+        ("end_before_a1_plus_p", {"weight": 5, "scope": "pool", "applied": a_spec, "end": _ms_to_iso(a1_p_ms - 1)}),
+        ("end_eq_a1_plus_p", {"weight": 5, "scope": "pool", "applied": a_spec, "end": _ms_to_iso(a1_p_ms)}),
+        ("b0_before_a0", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{_ms_to_iso(a0_ms - 1)},{a0_iso}"}),
+        ("b0_before_a1", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{_ms_to_iso(a1_ms - 1)},{a1_iso}"}),
+        ("b0_eq_a1", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{a1_iso},{a1_iso}"}),
+        ("b0_before_a1_plus_p", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{_ms_to_iso(a1_p_ms - 1)},{_ms_to_iso(a1_p_ms)}"}),
+        ("b0_eq_a1_plus_p", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": f"{_ms_to_iso(a1_p_ms)},{_ms_to_iso(a1_p_ms)}"}),
+        ("restart_closing_b0_before_start", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "start": START_ISO, "next_applied": f"{_ms_to_iso(START_MS - 1)},{START_ISO}"}),
+        ("restart_closing_b0_eq_start", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "start": START_ISO, "next_applied": f"{START_ISO},{START_ISO}"}),
+        ("applied_on_hour", {"weight": 5, "scope": "hour", "applied": a_spec, "start": START_ISO, "end": END_ISO}),
+        ("next_applied_on_hour", {"weight": 5, "scope": "hour", "start": START_ISO, "end": END_ISO, "next_applied": b_spec}),
+        ("next_applied_without_closing", {"weight": 5, "scope": "pool", "applied": a_spec, "end": HOUR2_END_ISO, "next_applied": b_spec}),
+        ("closing_without_next_applied", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "end": None}),
+        ("closing_with_end", {"weight": 5, "configured_weight": 50, "closing": True, "scope": "pool", "applied": a_spec, "next_applied": b_spec, "end": HOUR2_END_ISO}),
+        ("both_start_and_applied", {"weight": 5, "scope": "pool", "start": START_ISO, "applied": a_spec, "end": HOUR2_END_ISO}),
+        ("neither_start_nor_applied", {"weight": 5, "scope": "pool", "start": None, "end": HOUR2_END_ISO}),
+        ("applied_at_weight_0", {"weight": 0, "scope": "pool", "applied": a_spec, "end": HOUR2_END_ISO}),
+        ("malformed_applied_single", {"weight": 5, "scope": "pool", "applied": a0_iso, "end": HOUR2_END_ISO}),
+        ("malformed_applied_three", {"weight": 5, "scope": "pool", "applied": f"{a0_iso},{a1_iso},{a1_iso}", "end": HOUR2_END_ISO}),
+        ("malformed_applied_space", {"weight": 5, "scope": "pool", "applied": f"{a0_iso}, {a1_iso}", "end": HOUR2_END_ISO}),
+        ("mismatched_lb_grids", {"weight": 5, "scope": "pool", "applied": a_spec, "end": HOUR2_END_ISO, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {"2026-12-22T10:15:00Z": [], "2026-12-22T11:15:00Z": []}}),
+        ("extra_lb_hour_outside_span", {"weight": 5, "scope": "pool", "applied": a_spec, "end": END_ISO, "edge_lb": {START_ISO: [], HOUR2_ISO: []}, "other_lb": {START_ISO: [], HOUR2_ISO: []}}),
+    ]
+    for label, kwargs in bad_calls:
+        rc_b, out_b, _ = _run_gate(tmp_path, capsys, **kwargs)
+        assert rc_b == 2 and out_b is None, label
+
+
+def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An undecided closing read (neither met nor missed) exits 5 at once,
+    held for a person to decide, while the same undecided read as an ordinary
+    pool read before 72 hours exits 3."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "when `count` or `added` is still not met `72` hours after the step's start, it exits `5` "
+        "and stays held at its weight for a person to decide rather than failing. A closing pool "
+        "read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for "
+        "a person to decide."
+    ) in flat
+
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    started = a0_ms - 30 * MINUTE
+
+    # Reviewer's exact numbers: 999 narrow passes, 1,010 wide passes (11 fast
+    # passes outside narrow), and 2 passes adding 300 ms (le_1s) inside narrow.
+    # Conservative allowance floor(999/500) = 1 < 2; opposite floor(1010/500) = 2 >= 2.
+    def undecided_journal(n_end_ms: int, w_end_ms: int) -> list[dict[str, Any]]:
+        p1 = [
+            _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+            _pass_entry(NODES[0], "p1", started, a1_p_ms + 30_000, added={"le_5ms": 106}),
+            _pass_entry(NODES[0], "p1", started, n_end_ms - 30_000, added={"le_5ms": 603, "le_1s": 2}),
+            _pass_entry(NODES[0], "p1", started, w_end_ms + 30_000, added={"le_5ms": 608, "le_1s": 2}),
+            _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", w_end_ms + 30_000, totals={"arrived": 610, "same": 610}),
+        ]
+        p2 = _steady_journal(
+            500, 500, start_ms=a0_ms, end_ms=w_end_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=n_end_ms
+        )[8:]
+        return p1 + p2
+
+    for weight, next_w, want_count_state in ((1, 5, "met"), (5, 50, "met"), (50, 100, "not_met")):
+        rc_close, out_close, err_close = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            configured_weight=next_w,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=undecided_journal(b0_ms, b1_p_ms),
+        )
+        assert rc_close == 5 and out_close is not None, (weight, err_close)
+        assert out_close["closing"] is True
+        assert out_close["pool_hours"] < gate.HOLD_HOURS
+        assert out_close["totals"]["narrow_passes"] == 999
+        assert out_close["totals"]["passes"] == 1010
+        assert out_close["totals"]["over_250ms"] == 2
+        assert out_close["totals"]["narrow_over_250ms"] == 2
+        assert out_close["gates"]["added"]["state"] == "not_met"
+        assert out_close["gates"]["count"]["state"] == want_count_state
+
+        rc_ord, out_ord, err_ord = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            configured_weight=weight,
+            closing=False,
+            scope="pool",
+            applied=a_spec,
+            end=HOUR2_END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=undecided_journal(HOUR2_END_MS, HOUR2_END_MS),
+        )
+        assert rc_ord == 3 and out_ord is not None, (weight, err_ord)
+        assert out_ord["totals"]["narrow_passes"] == 999
+        assert out_ord["totals"]["passes"] == 1010
+        assert out_ord["gates"]["added"]["state"] == "not_met"
+        assert out_ord["gates"]["count"]["state"] == want_count_state
+
+    # Precedence on a closing read: stop (4) > missed (1) > undecided (5) > met (0).
+    rc_stop, out_stop, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb={START_ISO: [_lb(502, "0.100s", timestamp="2026-12-22T10:30:00Z")], HOUR2_ISO: []},
+        other_lb={START_ISO: [], HOUR2_ISO: []},
+        journal=undecided_journal(b0_ms, b1_p_ms),
+    )
+    assert rc_stop == 4 and out_stop is not None and out_stop["gates"]["hard"]["state"] == "stop"
+
+    rc_miss, out_miss, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            250,
+            250,
+            added_n1={"le_5ms": 248, "gt_1s": 2},
+            start_ms=a0_ms,
+            end_ms=b1_p_ms,
+            narrow_start_ms=a1_p_ms,
+            narrow_end_ms=b0_ms,
+        ),
+    )
+    assert rc_miss == 1 and out_miss is not None and out_miss["gates"]["added"]["state"] == "missed"
+
+
+def test_prescribed_restart_resets_both_continuity_chains(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After an unclean stop, the prescribed fresh start at the first hour
+    boundary at least five minutes after the replacing systemd start begins
+    both the pool chain and the hourly chain afresh: accepted without
+    --previous-end and refused with a stale one, at both weight 50 and weight 1."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    reset_sentence = (
+        "That prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "read likewise without `--previous-end`."
+    )
+    assert flat.count(reset_sentence) == 2
+
+    # Unclean stop at 13:59:30Z, replacing systemd start at 13:59:40Z; first
+    # hour boundary at least 5 minutes later is 15:00:00Z. Last completed hour
+    # before the stop ended at 14:00:00Z, and at weight 50 the previous step's
+    # closing pool ended at 11:25:30Z.
+    stale_closing_end = "2026-12-22T11:25:30Z"
+    stale_w0_end = "2026-12-22T11:00:00Z"
+    stale_hour_end = "2026-12-22T14:00:00Z"
+    fresh_start = "2026-12-22T15:00:00Z"
+    fresh_end = "2026-12-22T16:00:00Z"
+    next_end = "2026-12-22T17:00:00Z"
+    fresh_s_ms = gate.parse_utc_ms(fresh_start)
+    fresh_e_ms = gate.parse_utc_ms(fresh_end)
+    next_e_ms = gate.parse_utc_ms(next_end)
+
+    for weight, stale_pool_prev in ((50, stale_closing_end), (1, stale_w0_end)):
+        fresh_j = _steady_journal(500, 500, start_ms=fresh_s_ms, end_ms=fresh_e_ms)
+        fresh_cmp = _steady_compare(start_ms=fresh_s_ms, end_ms=fresh_e_ms)
+
+        # Fresh pool read: accepted without --previous-end, refused with stale previous end.
+        rc_pool_ok, out_pool_ok, err_pool_ok = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            start=fresh_start,
+            end=fresh_end,
+            edge_lb=[],
+            other_lb=[],
+            journal=fresh_j,
+        )
+        assert rc_pool_ok == 0 and out_pool_ok is not None, (weight, err_pool_ok)
+        assert "previous_end" not in out_pool_ok
+
+        for stale_prev in (stale_pool_prev, stale_hour_end):
+            rc_pool_bad, out_pool_bad, err_pool_bad = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=fresh_start,
+                end=fresh_end,
+                previous_end=stale_prev,
+                edge_lb=[],
+                other_lb=[],
+                journal=fresh_j,
+            )
+            assert rc_pool_bad == 2 and out_pool_bad is None, (weight, stale_prev)
+            assert "does not match --previous-end" in err_pool_bad
+
+        # First fresh hourly read: accepted without --previous-end, refused with stale hour end.
+        rc_hr_ok, out_hr_ok, err_hr_ok = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="hour",
+            start=fresh_start,
+            end=fresh_end,
+            edge_lb=[],
+            other_lb=[],
+            journal=fresh_j,
+            compare=fresh_cmp,
+        )
+        assert rc_hr_ok == 0 and out_hr_ok is not None, (weight, err_hr_ok)
+        assert "previous_end" not in out_hr_ok
+
+        rc_hr_bad, out_hr_bad, err_hr_bad = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="hour",
+            start=fresh_start,
+            end=fresh_end,
+            previous_end=stale_hour_end,
+            edge_lb=[],
+            other_lb=[],
+            journal=fresh_j,
+            compare=fresh_cmp,
+        )
+        assert rc_hr_bad == 2 and out_hr_bad is None, weight
+        assert "does not match --previous-end" in err_hr_bad
+
+        # Subsequent hourly read chains from fresh_end normally.
+        rc_hr2, out_hr2, err_hr2 = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="hour",
+            start=fresh_end,
+            end=next_end,
+            previous_end=fresh_end,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(500, 500, start_ms=fresh_e_ms, end_ms=next_e_ms),
+            compare=_steady_compare(start_ms=fresh_e_ms, end_ms=next_e_ms),
+        )
+        assert rc_hr2 == 0 and out_hr2 is not None, (weight, err_hr2)
+        assert out_hr2["previous_end"] == fresh_end
+
+    # When restarted weight 50 later moves to weight 100, its closing read
+    # starts at fresh_start without --previous-end and chains weight 100's pool.
+    next_apply = "2026-12-22T16:20:00Z,2026-12-22T16:20:30Z"
+    b0_ms = gate.parse_utc_ms("2026-12-22T16:20:00Z")
+    b1_p_ms = gate.parse_utc_ms("2026-12-22T16:20:30Z") + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    rc_close, out_close, err_close = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=100,
+        closing=True,
+        scope="pool",
+        start=fresh_start,
+        next_applied=next_apply,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            500, 500, start_ms=fresh_s_ms, end_ms=b1_p_ms, narrow_start_ms=fresh_s_ms, narrow_end_ms=b0_ms
+        ),
+    )
+    assert rc_close == 0 and out_close is not None, err_close
+    assert out_close["end"] == b1_p_iso
+
+    rc_w100, out_w100, err_w100 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=100,
+        configured_weight=100,
+        scope="pool",
+        applied=next_apply,
+        end=next_end,
+        previous_end=b1_p_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            500, 500, start_ms=b0_ms, end_ms=next_e_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=next_e_ms
+        ),
+    )
+    assert rc_w100 == 0 and out_w100 is not None, err_w100
+    assert out_w100["previous_end"] == b1_p_iso

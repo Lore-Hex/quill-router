@@ -772,23 +772,45 @@ ingestion, and a comparison retry can wait four minutes before writing its
 difference). Record the end of each completed hour read in
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}` and pass it as `--previous-end` to
 the next hour read (omit `--previous-end` only on the first hour of the first
-step). At every positive weight (`1`, `5`, `50`, `100`), also read the step's
-pool (`--scope pool`, every hour of the step so far from the step's pool start
-to the latest hour's end). Pools are contiguous: each weight's pool starts at
-the first hour boundary at least five minutes after its apply completed (the
-same rule as the timing release's restart, so the passes of the apply's own
-hour are at the old weight or in flight to the new one). When raising from a
-positive weight (`1`, `5`, or `50`), read the step before it once more as a
-closing pool read (`--scope pool --closing`, with `--weight` set to the step it
-closes and `--configured-weight` read live at the next weight now held), from
-its own pool start to that same boundary: its `added` must still be met (its
-`count` already is). A missed closing read is a failed read of the step it
-closes, with the same way back from the weight now held as any missed pool read
-(section 6). Every pass is still in exactly one pool, and `--previous-end`
-chains the reads (the closing read's end is the next pool's start; omit
-`--previous-end` only on weight `1`'s pool). At the step's apply and at every
-read, read the live settle route weights from `trusted-router-control-map`,
-each backend's load balancer request logs (`tr-fastpath-edge-backend` and
+step and on the first hour after a prescribed restart). At every positive
+weight (`1`, `5`, `50`, `100`), record the start (`A0`) and completion (`A1`)
+of the weight's apply and read the step's pool (`--scope pool --applied A0,A1
+--end E`, from the apply through the latest completed hour's end `E`, once `E`
+is past `A1 + 5 minutes`). A weight's latency is read by the times of its own
+apply (`A0`, `A1`) and of the next weight's apply (`B0`, `B1`), not by hour
+boundaries, with a five-minute margin `P` for the load balancer to take up a
+weight: overages (passes over 25 ms, 100 ms, 250 ms, and 1 s, the wide,
+conservative count) are read over every pass that could have gone at the
+weight, from `A0` to `B1 + 5 minutes` for a closing read and from `A0` to `E`
+for any other pool read; the minimum count and proportional allowances (the
+narrow count) are read over the passes certainly at the weight, from
+`A1 + 5 minutes` to `B0` for a closing read and from `A1 + 5 minutes` to `E`
+otherwise. So the minutes after an apply count in both pools' overages and in
+neither pool's count, and a first positive weight after weight `0` is covered
+from its own apply. When raising from a positive weight (`1`, `5`, or `50`),
+read the step before it once more as a closing pool read (`--scope pool
+--closing --applied A0,A1 --next-applied B0,B1`, or `--start S` in place of
+`--applied A0,A1` after a prescribed restart, with `--weight` set to the step
+it closes and `--configured-weight` read live at the next weight now held): its
+`added` must still be met (its `count` already is). A missed closing read is a
+failed read of the step it closes, with the same way back from the weight now
+held as any missed pool read (section 6); an undecided closing read (neither
+met nor missed) exits `5` at once for a person to decide. Pass the previous
+step's closing read end (`B1 + 5 minutes`) as `--previous-end` to the next
+step's pool (omit `--previous-end` only on weight `1`'s pool and on a fresh
+pool after a prescribed restart). For example, if weight `5` applied from
+`10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
+`11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
+11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
+11:20:00Z)`, while weight `50`'s pool read to `13:00:00Z` takes overages over
+`[11:20:00Z, 13:00:00Z)` and counts and proportional allowances over
+`[11:25:30Z, 13:00:00Z)`; passes in `[11:20:00Z, 11:25:30Z)` count in both
+pools' overages and in neither pool's count, passes from `11:25:30Z` onward
+(such as one at `11:40` and another at `12:20`) belong only to weight `50`,
+and fast passes after `11:20:00Z` do not raise weight `5`'s allowances. At the
+step's apply and at every read, read the live settle route weights from
+`trusted-router-control-map`, each backend's load balancer request logs
+(`tr-fastpath-edge-backend` and
 `trusted-router-control-terminal-c1-backend`), the nodes' journal totals and
 systemd start lines, and the comparison journal with the gcloud blocks below,
 and run `scripts/fastpath/settle_weight_gate.py`. A nonzero exit of any read
@@ -944,11 +966,13 @@ the script):
 ) || exit 1
 ```
 
-Journal read covering `S - 5 minutes` through `E + 3 minutes` (includes
-`fastpath.service` pass and settle totals together with systemd's
-`Started fastpath.service` lines, writes `${JOURNAL_OUT:-journal.json}`; read
-in disjoint windows and pass all files to `--journal` if a long pool
-approaches 100,000 entries):
+Journal read covering `S - 5 minutes` through `E + 3 minutes`, where `S` is
+the earliest time read (`A0` on an apply pool, or `--start` on an hour or
+restarted pool) and `E` is the overage end (`B1 + 5 minutes` on a closing
+read, or `--end` otherwise) (includes `fastpath.service` pass and settle totals
+together with systemd's `Started fastpath.service` lines, writes
+`${JOURNAL_OUT:-journal.json}`; read in disjoint windows and pass all files to
+`--journal` if a long pool approaches 100,000 entries):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
@@ -958,9 +982,9 @@ approaches 100,000 entries):
 ```
 
 Comparison read covering `S - 5 minutes` through `E + 7 minutes` (past
-`E + 5 minutes`, writes `${COMPARE_OUT:-compare_journal.json}`; read in
-disjoint windows and pass all files to `--compare` if a long pool approaches
-100,000 entries):
+`E + 5 minutes`, with `S` the earliest time read and `E` the overage end,
+writes `${COMPARE_OUT:-compare_journal.json}`; read in disjoint windows and
+pass all files to `--compare` if a long pool approaches 100,000 entries):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
@@ -974,18 +998,22 @@ Evaluate the hour (`--scope hour`, reading `hard` and `comparison`), reading
 the configured weight from the same `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`
 file written above, passing `--previous-end` from
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}` (omit `prev_end` and
-`--previous-end` only on the first hour of the first step, and omit
-`--compare` at weight `0`), and recording the hour's end to
-`${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`. At every positive
-weight, also evaluate the step's pool (`--scope pool`, passing `--previous-end`
-set to the previous step's closing pool read end and omitting `--previous-end`
-only on weight `1`'s pool, with every hour's `HOUR=FILE` on the step's hour
-grid to `--edge-lb` and `--other-lb`, together with `--configured-weight`, the
-pool's `--journal`, and optional `--compare`; after applying the next weight,
-run the step's closing pool read with `--scope pool --closing`, `--weight` set
-to the step it closes, `--configured-weight` at the next weight now held, and
-`--end` at the first hour boundary at least five minutes after apply completed,
-and that `--end` is the next step's pool `--start` and `--previous-end`):
+`--previous-end` only on the first hour of the first step and on the first hour
+after a prescribed restart, and omit `--compare` at weight `0`), and recording
+the hour's end to `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`.
+At every positive weight, also evaluate the step's pool (`--scope pool
+--applied A0,A1 --end E`, or `--start S --end E` after a prescribed restart,
+passing `--previous-end` set to the previous step's closing pool read end
+`B1 + 5 minutes` and omitting `--previous-end` only on weight `1`'s pool and
+on a fresh pool after a prescribed restart, with contiguous `HOUR=FILE` entries
+covering the whole overage span to `--edge-lb` and `--other-lb`, together with
+`--configured-weight`, the pool's `--journal` starting at `A0 - 5 minutes` or
+`S - 5 minutes`, and optional `--compare`; after applying the next weight
+`B0,B1`, run the step's closing pool read with `--scope pool --closing
+--applied A0,A1 --next-applied B0,B1`, or `--start S` after a prescribed
+restart, `--weight` set to the step it closes, and `--configured-weight` at the
+next weight now held, and its end `B1 + 5 minutes` is the next step's pool
+`--previous-end`):
 
 ```bash
 (
@@ -1011,12 +1039,12 @@ and that `--end` is the next step's pool `--start` and `--previous-end`):
 
 The script prints one JSON object naming every gate's state (`met`, `not_met`,
 `missed`, `stop`, or `skipped`) and the numbers behind it, and exits `0` when
-every gate read is met, `3` when any is not met before 72 hours (or on hour
-scope) and none missed or stopped, `5` when still not met on a positive-weight
-pool at 72 hours (held at its weight for a person to decide, not a fail), `1`
-when any is missed and none stopped, `4` on any stop, and `2` when the read
-fails. Every threshold, baseline rule, and input check lives in
-`scripts/fastpath/settle_weight_gate.py`:
+every gate read is met, `3` when any is not met before 72 hours on a
+non-closing pool (or on hour scope) and none missed or stopped, `5` when still
+not met on a positive-weight pool at 72 hours or on a closing pool read (held
+for a person to decide, not a fail), `1` when any is missed and none stopped,
+`4` on any stop, and `2` when the read fails. Every threshold, baseline rule,
+and input check lives in `scripts/fastpath/settle_weight_gate.py`:
 
 - Configured weight (read at apply and at every read): `trusted-router-control-map`
   must map every gateway host in `hostRules` to
@@ -1067,7 +1095,10 @@ fails. Every threshold, baseline rule, and input check lives in
   least five minutes after the systemd start line that replaced the stopped
   process, the same rule as the timing release's, so the stopped process's
   lines fall before the read's five-minute lookback, its hours, count and
-  baselines included.
+  baselines included. That prescribed restart starts both continuity chains
+  afresh: read the fresh pool (`--start` at that hour boundary) without
+  `--previous-end`, and read its first hourly read likewise without
+  `--previous-end`.
 - `added` (pool scope only): met when the conservative bound holds (wide
   over-counts within `floor(narrow_passes/10)` over 25 ms,
   `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
@@ -1082,21 +1113,33 @@ fails. Every threshold, baseline rule, and input check lives in
 - `count` (pool scope only): edge narrow completed `passes` from the settle
   pass totals (not `arrived`) reach the step's minimum (`100` at `1`, `500` at
   `5`, `1,000` at `50` and `100`).
-- Coverage and windows: `--edge-lb` and `--other-lb` must give one `HOUR=FILE`
-  per contiguous hour on the step's hour grid covering `[S, E)` (exactly one
-  hour for `--scope hour`, a whole number of hours for `--scope pool`), with
-  each file recording its queried `backend` (`tr-fastpath-edge-backend` for
-  `--edge-lb`, `trusted-router-control-terminal-c1-backend` for `--other-lb`)
-  and exact `[H - 30 s, H + 1 h)` query interval beside `entries` (empty files
-  included) and each entry selected into the hour holding its completion time
-  (start plus latency, or start when untimed). On both `--scope hour` and
-  `--scope pool`, `--previous-end` must equal `--start` (omitted only on the
-  first hour of the first step or the first step's pool), so `hard` and
-  `comparison` cover every hour without a gap through every apply and weight
-  change and step pools are contiguous with every pass in exactly one pool.
-  Wide baselines use the last line with `at_ms < S` (strictly before
-  `S`), and narrow closes use the last line with `at_ms < E` (strictly before
-  `E`). Every node in `--nodes` must cover `[S, E)` in the journal; each
+- Coverage and windows: `--edge-lb` and `--other-lb` must give contiguous
+  hourly `HOUR=FILE` entries covering the whole overage span `[S, E)` (exactly
+  one hour for `--scope hour`, a whole number of hours for `--start`/`--end`
+  pools, and every hour touching `[A0, E)` or `[A0, B1 + 5 minutes)` for
+  apply-bounded pools, with `S` the earliest time read and `E` the overage
+  end), with each file recording its queried `backend`
+  (`tr-fastpath-edge-backend` for `--edge-lb`,
+  `trusted-router-control-terminal-c1-backend` for `--other-lb`) and exact
+  `[H - 30 s, H + 1 h)` query interval beside `entries` (empty files included)
+  and each entry selected into the hour holding its completion time (start plus
+  latency, or start when untimed) and kept when its completion time lies in
+  `[S, E)`. On `--scope hour`, `--previous-end` must equal `--start` (omitted
+  only on the first hour of the first step and on the first hour after a
+  prescribed restart). On `--scope pool`, `--previous-end` must equal the
+  narrow start (`A1 + 5 minutes` for an apply pool, matching the previous
+  step's closing read end `B1 + 5 minutes`, or `--start` for a restarted pool;
+  omitted on weight `1`'s pool and on a fresh pool after a prescribed restart).
+  So `hard` and `comparison` cover every hour without a gap through every apply
+  and weight change, and every pass at a positive weight is covered from its
+  apply. Wide baselines use the last line strictly before the overage start
+  (`at_ms < S`), wide closes use the first line at or after the overage end
+  (`at_ms >= E`), narrow baselines use the first line at or after the narrow
+  start (`at_ms >= A1 + 5 minutes`, or `>= S`), and narrow closes use the last
+  line strictly before the narrow end (`at_ms < B0` on a closing read, or `< E`
+  otherwise). Journal lookbacks are taken from the earliest time read
+  (`S - 5 minutes` through `E + 3 minutes`, and `E + 7 minutes` for
+  `--compare`). Every node in `--nodes` must cover `[S, E)` in the journal; each
   process starting within the read matches the latest unmatched systemd
   `Started fastpath.service` line on that node at or before its `started_ms`
   within 240 s (`startBudget` in `fastpath/cmd/fastpath/main.go` for the
@@ -1129,30 +1172,40 @@ fails. Every threshold, baseline rule, and input check lives in
 - Holding and failing: each hour, `hard` and `comparison` are read without a
   gap from the first step's start through weight `100` (the hour that holds an
   apply included), and either failing (`stop`, exit `4`) stops the step at
-  once until why is known. The pool, from the step's pool start to the latest
-  hour's end, is read every hour: the step is met when every hour's `hard` and
-  `comparison` is met, `added` is met, and `count` reaches its minimum; it
-  fails at once when a pool gate is missed (exit `1`); and when `count` or
-  `added` is still not met `72` hours after the step's start, it exits `5` and
-  stays held at its weight for a person to decide rather than failing. No rate
-  gate or hourly statistical gate remains.
+  once until why is known. The pool, from the step's apply (or fresh start
+  after a prescribed restart) to the latest hour's end, is read every hour: the
+  step is met when every hour's `hard` and `comparison` is met, `added` is met,
+  and `count` reaches its minimum; it fails at once when a pool gate is missed
+  (exit `1`); and when `count` or `added` is still not met `72` hours after the
+  step's start, it exits `5` and stays held at its weight for a person to
+  decide rather than failing. A closing pool read has a fixed end, so if it is
+  neither met nor missed it exits `5` at once, held for a person to decide. No
+  rate gate or hourly statistical gate remains.
 - Step start and timing release: whatever weight is held when the timing
   release reaches the last node of `tr-fastpath-edge-backend` restarts its
   measurement (hours, pool, count, and 72-hour hold) at the first hour
   boundary at least five minutes after the last systemd start that came with
   the release, so the old binary's start lines fall before the read's
-  five-minute lookback. Pools are contiguous: each later step's pool starts at
-  the first hour boundary at least five minutes after its apply completed (the
-  same rule as the timing release's restart, so the passes of the apply's own
-  hour are at the old weight or in flight to the new one), and the step before
-  it is read once more as a closing pool read (`--scope pool --closing`, with
-  `--weight` set to the step it closes and `--configured-weight` at the next
-  weight now held) from its own pool start to that same boundary, where its
-  `added` must still be met (its `count` already is) and a miss is a failed
-  read of the step it closes with the same way back from the weight now held as
-  any missed pool read (section 6); passing that closing read's end as
-  `--previous-end` keeps every pass in exactly one pool while hourly `hard` and
-  `comparison` reads continue without a gap across the handoff.
+  five-minute lookback. That prescribed restart starts both continuity chains
+  afresh: read the fresh pool (`--start` at that hour boundary) without
+  `--previous-end`, and read its first hourly read likewise without
+  `--previous-end`. Otherwise, each positive weight's pool is read by its own
+  apply times (`--applied A0,A1`, not an hour boundary), with overages from
+  `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and minimum count and
+  proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing
+  read), so the five-minute propagation margin after an apply counts in both
+  pools' overages and in neither pool's count, and a first positive weight
+  after weight `0` is covered from its own apply. When raising from a positive
+  weight (`1`, `5`, or `50`), read the step before it once more as a closing
+  pool read (`--scope pool --closing --next-applied B0,B1`, with `--weight` set
+  to the step it closes and `--configured-weight` at the next weight now held),
+  where its `added` must still be met (its `count` already is), a miss is a
+  failed read of the step it closes with the same way back from the weight now
+  held as any missed pool read (section 6), and an undecided closing read exits
+  `5` at once for a person to decide; passing that closing read's end
+  (`B1 + 5 minutes`) as `--previous-end` chains the next step's pool while
+  hourly `hard` and `comparison` reads continue without a gap across the
+  handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its
