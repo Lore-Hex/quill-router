@@ -257,8 +257,9 @@ more often while the store cannot keep that it was:
   milestones of marked settles wait meanwhile, and none is lost.
 - `settle-followups/held`: a row has had a check to make for half an hour, and one
   was put off again. Its check is made again after five minutes, or after one where
-  the workspace's account was being changed, or at once where a settle has asked
-  for another, until it is made, and the alert comes again every hour. The reason
+  the workspace's account was being changed, or after about one drain pass (5 s)
+  where a settle has asked for another (the row then has `claimed_until` ahead
+  and no `claim_id`: it is waiting, not claimed), until it is made, and the alert comes again every hour. The reason
   says what failed this time, which can be another thing than at first, or the
   other of a workspace's two checks: for a refill, read the workspace's refill
   status, as for `auto-refill-outbox/held`; `milestone` is a write of the

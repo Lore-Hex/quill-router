@@ -745,6 +745,7 @@ func newSettleHarness(t *testing.T, c settleVectorCase, cfgMut func(*Config),
 	edgeSrv, edgePipe := newPipeServer(10102, false, nil, e)
 	h.server = edgeSrv
 	h.client = &http.Client{Transport: &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}}
+	t.Cleanup(e.FlushPasses)
 	t.Cleanup(edgeSrv.Close)
 	t.Cleanup(h.client.CloseIdleConnections)
 	return h

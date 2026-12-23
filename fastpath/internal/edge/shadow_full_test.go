@@ -1590,15 +1590,19 @@ func TestTheDecideShadowIsDark(t *testing.T) {
 		if off.DecideShadowOn() || off.full != nil {
 			t.Fatal("the default holds a decide shadow")
 		}
+		runCtx, cancelRun := context.WithCancel(context.Background())
 		ran := make(chan struct{})
 		go func() {
-			off.Run(context.Background()) // nothing configured: returns at once
+			off.Run(runCtx)
 			close(ran)
 		}()
+		synctest.Wait()
+		cancelRun()
+		synctest.Wait()
 		select {
 		case <-ran:
 		case <-time.After(time.Minute):
-			t.Fatal("Run started something with nothing configured")
+			t.Fatal("Run did not stop with its context")
 		}
 		send := func(e *Edge) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
