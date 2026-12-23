@@ -351,6 +351,19 @@ _PHALA_STANDARD_PASSTHROUGH_PRIVACY_OVERRIDE = ModelProviderPrivacyOverride(
 
 
 _MODEL_PROVIDER_PRIVACY_OVERRIDES: dict[tuple[str, str], ModelProviderPrivacyOverride] = {
+    ("levanto/sage2", "near-ai"): ModelProviderPrivacyOverride(
+        privacy_tier=PRIVACY_TIER_STANDARD,
+        stores_content=True,
+        provider_zero_data_retention=False,
+        provider_confidential_compute=False,
+        provider_e2ee=False,
+        provider_policy=(
+            "NEAR AI forwards Sage 2 decisions to Levanto. Its gateway receipt does not "
+            "attest to the inference workload. This route has no verified end-to-end "
+            "encryption or zero-retention guarantee."
+        ),
+        provider_policy_url="https://near.ai/models/levanto/sage2",
+    ),
     **{
         (model_id, "openai"): ModelProviderPrivacyOverride(
             privacy_tier=PRIVACY_TIER_STANDARD,

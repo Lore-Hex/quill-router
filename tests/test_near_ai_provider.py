@@ -29,12 +29,16 @@ from trusted_router.catalog_data import (
 )
 from trusted_router.catalog_ingest import _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
 from trusted_router.catalog_privacy import (
+    endpoint_confidential_compute,
+    endpoint_e2ee,
     endpoint_meets_privacy_requirement,
+    endpoint_privacy_tier,
     endpoint_stores_content,
     endpoint_zero_data_retention,
 )
 from trusted_router.config import Settings
 from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
 from trusted_router.routing import chat_route_endpoint_candidates
 from trusted_router.routing_candidates import e2e_candidate_models
 
@@ -184,6 +188,84 @@ def test_near_gateway_requires_hosted_identity_and_all_prices(
     assert price.tiers[0].prompt_cached_micro_per_m == 12_000
     assert near_ai._DISCOVERED_MANIFEST_ROWS[model]["upstream_id"] == model
     assert not provider_model_operator_held("near-ai", model)
+
+
+@pytest.mark.parametrize("change", ["none", "old-id", "duplicate", "successor", "price", "owner", "unready"])
+def test_near_sage2_system_one_contract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str,
+) -> None:
+    model = "levanto/sage2"
+    row: dict[str, Any] = {
+        "id": model, "owned_by": "levanto", "context_length": 32768, "is_ready": True,
+        "input_modalities": ["text"], "output_modalities": ["decisions"],
+        "pricing": {"prompt": "0.0000001", "completion": "0.000001", "request": "0", "image": "0"},
+    }
+    detail: dict[str, Any] = {
+        "modelId": model, "metadata": {
+            "providerType": "external", "ownedBy": "levanto", "contextLength": 32768,
+            "isReady": True, "attestationSupported": False,
+        },
+        "inputCostPerToken": {"amount": 100, "scale": 9, "currency": "USD"},
+        "outputCostPerToken": {"amount": 1000, "scale": 9, "currency": "USD"},
+    }
+    if change == "old-id":
+        row["id"] = "levanto/sage-2"
+    elif change == "successor":
+        row["successor_model_id"] = "levanto/sage3"
+    elif change == "price":
+        detail["inputCostPerToken"]["amount"] += 1
+    elif change == "owner":
+        detail["metadata"]["ownedBy"] = "other"
+    elif change == "unready":
+        row["is_ready"] = False
+
+    def get(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == near_ai.CATALOG_URL:
+            assert request.headers["authorization"] == "Bearer test-key"
+            return httpx.Response(200, json={"data": [row, row] if change == "duplicate" else [row]})
+        assert str(request.url) == near_ai.SAGE_DETAIL_URL
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json=detail)
+
+    path = tmp_path / near_ai.MANIFEST_PATH.name
+    path.write_text(json.dumps({"provider": "near-ai", "models": []}))
+    monkeypatch.setattr(near_ai, "MANIFEST_PATH", path)
+    monkeypatch.setattr(near_ai, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setenv("NEAR_API_KEY", "test-key")
+    monkeypatch.setattr(near_ai.httpx, "HTTPTransport", lambda **_: httpx.MockTransport(get))
+    if change != "none":
+        with pytest.raises(RuntimeError, match="empty pricing dict|missing expected models"):
+            near_ai.fetch()
+        assert not near_ai._DISCOVERED_MANIFEST_ROWS
+        return
+    result = near_ai.fetch()
+    assert set(result.prices) == {model}
+    near_ai.write_provider_manifest(result)
+    models = json.loads(path.read_text())["models"]
+    manifest, = [m for m in models if m["id"] == model]
+    assert all(m["routable"] is False for m in models if m["id"] != model)
+    assert decision_manifest_price_is_valid(manifest)
+    assert not decision_manifest_price_is_valid(dict(manifest, confidential_compute=True))
+    assert not decision_manifest_price_is_valid(dict(manifest, provider_output_price_per_m=0))
+    assert not decision_manifest_price_is_valid(dict(manifest, output_token_price_per_m=1))
+    assert manifest["routable"] is bool(provider_contracts.NEAR_SAGE2_REGIONS)
+    assert provider_model_operator_held("near-ai", model, model) is not manifest["routable"]
+    assert provider_model_operator_held("near-ai", model, "levanto/sage-2")
+
+
+def test_near_external_decisions_never_inherit_private_chat_guarantees() -> None:
+    model = provider_contracts.NEAR_SAGE2
+    endpoint = catalog_data.ModelEndpoint(
+        id=f"{model}@near-ai/prepaid", provider="near-ai", usage_type="Credits",
+        model_id=model, upstream_id=model,
+    )
+    assert endpoint_privacy_tier(endpoint) == catalog_data.PRIVACY_TIER_STANDARD
+    assert endpoint_stores_content(endpoint)
+    assert endpoint_zero_data_retention(endpoint) is False
+    assert endpoint_confidential_compute(endpoint) is False
+    assert endpoint_e2ee(endpoint) is False
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION)
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
 def test_near_ai_fetch_fails_closed_on_direct_domain_drift(

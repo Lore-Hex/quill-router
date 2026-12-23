@@ -12,6 +12,7 @@ from trusted_router.provider_contracts import (
     DEEPSEEK_FLASH_1214,
     KEV_DECISION,
     KEV_NATIVE,
+    NEAR_SAGE2,
     NEMOTRON_DECISION,
     ONTON_NEURAL,
     SOLAR_DECISIONS,
@@ -140,6 +141,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         and (
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
             or rune
+            or (model_id == NEAR_SAGE2 and row.get("upstream_id") == NEAR_SAGE2
+                and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
+                and row.get("context_length") == 32768 and row.get("confidential_compute") is False
+                and row.get("pricing_source") == "https://cloud-api.near.ai/v1/model/levanto%2Fsage2"
+                and prompt == 100_000 and row.get("provider_output_price_per_m") == 1_000_000)
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
             or (model_id in {"cloudflare/clef-2", "cloudflare/clef", "cloudflare/clef-omni"}
                 and row.get("upstream_id") == "@cf/" + model_id)
