@@ -805,8 +805,14 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 			return ctx.Err() == nil && (p.caller == nil || p.caller.Err() == nil)
 		}
 		if canServe() {
+			// The start lines are part of the start: a write of one that never
+			// returns fails the process under StartStall, as any stalled start
+			// does, so that it exits and systemd starts it again, rather than
+			// staying up and never serving.
+			startLines := p.watching(cmp.Or(cfg.startStall, StartStall), ErrStartStalled)
 			select {
 			case <-e.PassTotalsStarted():
+				startLines()
 				if canServe() {
 					served := make(chan error, 1)
 					go func() { served <- srv.Serve(ln) }()
@@ -827,6 +833,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 					}
 				}
 			case <-ctx.Done():
+				startLines()
 			}
 		}
 		_ = srv.Close()

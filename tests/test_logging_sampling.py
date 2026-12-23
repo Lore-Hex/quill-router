@@ -1391,8 +1391,9 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
-    """The runbook documents body_ms, started_ms, the pointer to
-    scripts/fastpath/settle_weight_gate.py and the three running totals lines,
+    """The runbook documents body_ms, started_ms, the settle route's weight
+    gate that reads the totals, the start lines' limit and the three running
+    totals lines,
     its gcloud logging read filters match only their own totals line with
     limits above one hour of multi-process output, and no Cloud Logging
     exclusion or Ops Agent rule drops any of them."""
@@ -1411,8 +1412,11 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     assert "written whole at once when the writer starts (`last=0`)" in normalized
     assert "whose docstring" not in normalized
     assert (
-        "The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818), "
-        "which implements the journal span bounds directly in code."
+        "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
+    ) in normalized
+    assert (
+        "The edge serves no request until the three start lines are written; a write of one that has not "
+        "returned by `StartStall` fails the process, which then exits, as a stalled start does."
     ) in normalized
 
     totals_entries = [

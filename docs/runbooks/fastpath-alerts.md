@@ -708,7 +708,9 @@ and the read of the request's headers fall outside every phase: a small
   each timer's running totals since the process started, written whole at once
   when the writer starts (`last=0`), every minute whether or not any pass came
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
-  writes no totals line.
+  writes no totals line. The edge serves no request until the three start
+  lines are written; a write of one that has not returned by `StartStall`
+  fails the process, which then exits, as a stalled start does.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -786,8 +788,8 @@ and the read of the request's headers fall outside every phase: a small
     each answer whole, does not do; a failed write of the last means the
     caller has gone; the third needs another connection's close to stall
     under the pool's lock.
-  - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
-    which implements the journal span bounds directly in code.
+  - The totals are for the settle route's weight gate, which PR #3818 adds and
+    which is not merged yet.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so a request never waits for a timing or proxy

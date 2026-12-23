@@ -2883,6 +2883,92 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 		})
 	})
 
+	// A start line whose write never returns holds the edge from serving, so
+	// it fails the process under StartStall, which then exits within
+	// FailStop, as any stalled start does, instead of leaving it up and never
+	// serving.
+	t.Run("a_start_line_write_that_never_returns_fails_the_process", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			release := make(chan struct{})
+			openRelease := sync.OnceFunc(func() { close(release) })
+			logf := func(format string, args ...any) {
+				if strings.HasPrefix(fmt.Sprintf(format, args...), authTotalPrefix) {
+					<-release
+				}
+			}
+
+			edgeLn := newServicePipeListener(19134)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				300*time.Millisecond
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			began := time.Now()
+			go func() {
+				defer close(finished)
+				done <- lifecycle(context.Background(), func(p *parts) {
+					p.exit, p.failStop = cfg.Exit, cfg.failStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(p.caller, err)
+					}
+				})
+			}()
+			t.Cleanup(func() {
+				openRelease()
+				_ = edgeLn.Close()
+				<-finished
+			})
+
+			time.Sleep(400*time.Millisecond - 1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
+			default:
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				if code != 1 || time.Since(began) != 400*time.Millisecond {
+					t.Fatalf("exited with %d after %v, want 1 after 400ms", code, time.Since(began))
+				}
+			default:
+				t.Fatal("the process did not exit: the edge's start lines had no limit")
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times before its start lines were written", n)
+			}
+			openRelease()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrStartStalled) {
+					t.Fatalf("a start line that never returned: %v, want ErrStartStalled", err)
+				}
+			default:
+				t.Fatal("the process did not finish after the write returned")
+			}
+		})
+	})
+
 	t.Run("cancelled_during_handoff_before_start_lines_finish_never_accepts", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
