@@ -1143,6 +1143,16 @@
       ],
       "default_effort": "minimal"
     },
+    "google/gemini-nano-banana-3:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
     "google/gemini-omni-1.1-flash": {
       "mandatory": true,
       "default_enabled": false,
