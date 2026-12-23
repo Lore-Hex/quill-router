@@ -179,6 +179,9 @@ type Config struct {
 	// lines ends, before start looks at its contexts again: a test's stop
 	// at that moment.
 	edgeLinesWaited func()
+	// listen, when set, is admission's net.Listen for a node with no
+	// Listener: a test's slow listen.
+	listen func(network, address string) (net.Listener, error)
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
@@ -658,14 +661,20 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		p.startFailed(ctx, fmt.Errorf("service: the Spanner client's session: %w", err))
 		return
 	}
+	// began is read before the watchdog is armed, so its StartStall ends no
+	// sooner than StartStall after began.
+	began := time.Now()
 	stall := cmp.Or(cfg.startStall, StartStall)
 	defer p.watching(stall, ErrStartStalled)()
-	// The node joins the ring only within a quarter of the parts' StartStall,
-	// one StartDeadline, so the start's three Spanner calls from there (the
-	// ring's join, the members' and the switch's first reads) have the other
-	// three: a start held before the join, by its edge's start lines or
-	// anything else, fails before the node takes its ring row, not after.
-	p.joinWithin, p.joinBy = stall/4, time.Now().Add(stall/4)
+	if cfg.Edge.Address != "" {
+		// A node with an edge waits for its start lines before its ring join,
+		// so it comes to the join only within a quarter of the parts'
+		// StartStall, one StartDeadline, and the start's three Spanner calls
+		// from there (the ring's join, the members' and the switch's first
+		// reads) have the other three: one held longer, by its lines or
+		// anything else, fails before it takes its ring row, not after.
+		p.joinWithin, p.joinBy = stall/4, began.Add(stall/4)
+	}
 	// The edge and its pass totals start lines come before the admission node:
 	// one that cannot listen, has no upstream or stalls writing its start
 	// lines fails the process before the node takes its ring row and work
@@ -1318,7 +1327,11 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) (err error) {
 	ln := cfg.Listener
 	if ln == nil {
-		if ln, err = net.Listen("tcp", cfg.Address); err != nil {
+		listen := net.Listen
+		if cfg.listen != nil {
+			listen = cfg.listen
+		}
+		if ln, err = listen("tcp", cfg.Address); err != nil {
 			return err
 		}
 		// One Run made is closed with the server, or here if a part after

@@ -3365,9 +3365,10 @@ func (r *recordingRing) hasRow(address string) bool {
 }
 
 // TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing: start waits for the
-// edge's pass totals start lines, under a quarter of the parts' StartStall,
-// before admission takes the node's ring row, and ends the wait without
-// joining or failing when systemd stops the process.
+// edge's pass totals start lines before admission takes the node's ring row,
+// a node with an edge that comes to its ring join only after a quarter of the
+// parts' StartStall fails there, and the wait ends without joining or failing
+// when systemd stops the process.
 func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 	t.Run("start_line_write_that_never_returns_takes_no_ring_row_and_fails", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
@@ -3873,9 +3874,10 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 	})
 
 	// startWithLinesWritten runs start with its start lines written at once,
-	// waited run as start's wait for them ends (given the caller's cancel),
-	// and returns the ring, the parts, the config and start's end.
-	startWithLinesWritten := func(t *testing.T, ids [2]int, waited func(cancel context.CancelFunc)) (*recordingRing, *parts, Config, <-chan struct{}) {
+	// waited run as start's wait for them ends (given the caller's cancel)
+	// and listening, when set, in admission's listen, and returns the ring,
+	// the parts, the config and start's end.
+	startWithLinesWritten := func(t *testing.T, ids [2]int, waited func(cancel context.CancelFunc), listening func()) (*recordingRing, *parts, Config, <-chan struct{}) {
 		saved := log.Writer()
 		log.SetOutput(io.Discard)
 		t.Cleanup(func() { log.SetOutput(saved) })
@@ -3896,6 +3898,13 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 		cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
 		callerCtx, cancelCaller := context.WithCancel(context.Background())
 		cfg.edgeLinesWaited = func() { waited(cancelCaller) }
+		if listening != nil {
+			cfg.Listener = nil
+			cfg.listen = func(string, string) (net.Listener, error) {
+				listening()
+				return admLn, nil
+			}
+		}
 		p := &parts{caller: callerCtx, armed: make(chan struct{})}
 		p.ctx, p.cancel = context.WithCancel(context.Background())
 		startDone := make(chan struct{})
@@ -3916,7 +3925,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 
 	t.Run("a_stop_as_the_start_lines_are_written_takes_no_ring_row", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
-			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19144, 19145}, func(cancel context.CancelFunc) { cancel() })
+			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19144, 19145}, func(cancel context.CancelFunc) { cancel() }, nil)
 			<-done
 			if ring.hasRow(cfg.Address) {
 				t.Fatal("the node took its ring row though the caller ended as its start lines were written")
@@ -3932,14 +3941,14 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 
 	t.Run("a_node_late_for_its_ring_join_takes_no_ring_row", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
-			// Held after its lines are written, as by a slow listen, past a
+			// Held in admission's listen, after its lines are written, past a
 			// quarter of the parts' StartStall (300 ms of 1200 ms), the node
-			// fails before its join rather than taking its row.
-			// Making the edge takes a little fake time, so the hold is to an
-			// instant, 300 ms after start began.
+			// fails before its join rather than taking its row. Making the
+			// edge takes a little fake time, so the hold is to an instant,
+			// 300 ms after start began.
 			began := time.Now()
 			joinBy := began.Add(300 * time.Millisecond)
-			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19150, 19151}, func(context.CancelFunc) {
+			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19150, 19151}, func(context.CancelFunc) {}, func() {
 				time.Sleep(time.Until(joinBy))
 			})
 			time.Sleep(time.Until(joinBy))
@@ -3967,7 +3976,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 	t.Run("a_node_in_time_for_its_ring_join_takes_its_row", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			justInTime := time.Now().Add(300*time.Millisecond - 1)
-			ring, p, cfg, _ := startWithLinesWritten(t, [2]int{19152, 19153}, func(context.CancelFunc) {
+			ring, p, cfg, _ := startWithLinesWritten(t, [2]int{19152, 19153}, func(context.CancelFunc) {}, func() {
 				time.Sleep(time.Until(justInTime))
 			})
 			// The test ring's read of the members waits for its context, so
@@ -3982,6 +3991,55 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			p.mu.Unlock()
 			if err != nil {
 				t.Fatalf("a node in time for its join failed: %v", err)
+			}
+		})
+	})
+
+	t.Run("an_admission_node_without_an_edge_has_no_join_limit", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			// A node with no edge waits for no lines, so a listen that takes
+			// half its StartStall (600 ms of 1200 ms) leaves it time to join.
+			saved := log.Writer()
+			log.SetOutput(io.Discard)
+			t.Cleanup(func() { log.SetOutput(saved) })
+			admLn := newServicePipeListener(19156)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address = true, false, admLn.Addr().String()
+			cfg.listen = func(string, string) (net.Listener, error) {
+				time.Sleep(600 * time.Millisecond)
+				return admLn, nil
+			}
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			p := &parts{caller: callerCtx, armed: make(chan struct{})}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				p.cancel()
+				_ = admLn.Close()
+				<-startDone
+				p.wait()
+			})
+			// The test ring's read of the members waits for its context, so
+			// the start goes no further; the join is what is looked at.
+			time.Sleep(600 * time.Millisecond)
+			synctest.Wait()
+			if !ring.hasRow(cfg.Address) {
+				t.Fatal("a node with no edge took no ring row after a slow listen")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a node with no edge failed after a slow listen: %v", err)
 			}
 		})
 	})
