@@ -391,6 +391,30 @@ def test_a_refusal_that_loses_to_an_acceptance_answers_accepted(
     assert _available(store, workspace_id) == 10_000 - 800 - 400
 
 
+def _stored_marker(store: Store, event_id: str) -> dict[str, Any]:
+    """The hold's marker as the store keeps it."""
+    import json
+
+    from trusted_router.storage import InMemoryStore
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_postgres import PostgresStore
+
+    if isinstance(store, InMemoryStore):
+        marker = store._pool_holds[event_id]
+    elif isinstance(store, SpannerStore):
+        marker = store._read_entity("stripe_event", event_id, dict)
+    else:
+        assert isinstance(store, PostgresStore)
+        with store._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT body::text FROM tr_entities WHERE kind = %s AND id = %s",
+                ("stripe_event", event_id),
+            ).fetchone()
+        marker = json.loads(row[0])
+    assert isinstance(marker, dict) and marker["pool_budget"]["booked"] > 0
+    return dict(marker)
+
+
 def _damage_marker(store: Store, event_id: str, body: Any) -> None:
     """Overwrite the hold's stored marker with ``body``, as each backend stores it."""
     import json
@@ -412,17 +436,27 @@ def _damage_marker(store: Store, event_id: str, body: Any) -> None:
             ).rowcount == 1
 
 
-@pytest.mark.parametrize("body", [7, True, [["workspace_id", "x"], ["pool_budget", "x"]]])
+@pytest.mark.parametrize("damage", ["number", "boolean", "pairs", "json-string"])
 def test_a_damaged_marker_is_named_never_coerced(
-    store: Store, workspace_id: str, unique: str, body: Any,
+    store: Store, workspace_id: str, unique: str, damage: str,
 ) -> None:
-    """A stored marker that is not an object (a number, or a list a dict()
-    could make into one) fails the close as a mismatch, and leaves the key
-    as it was."""
+    """A stored marker that is not an object fails the close as a mismatch,
+    and leaves the key as it was: a number, or the hold's own marker kept as
+    a list of its pairs or as a JSON string, either of which a coercion could
+    turn back into a marker that passes."""
+    import json
+
     _funded(store, workspace_id, unique)
     key = _key(store, workspace_id, limit_microdollars=1_000)
     event = hold_event_id(unique, "ord-damaged")
     assert _hold(store, workspace_id, key, 400, event) is HoldOutcome.ACCEPTED
+    marker = _stored_marker(store, event)
+    body = {
+        "number": 7,
+        "boolean": True,
+        "pairs": [[name, value] for name, value in marker.items()],
+        "json-string": json.dumps(marker),
+    }[damage]
     _damage_marker(store, event, body)
     with pytest.raises(LedgerError) as failed:
         _settle(store, workspace_id, key, event, 400, 0)

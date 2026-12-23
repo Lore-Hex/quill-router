@@ -445,16 +445,17 @@ def _key_limit_refusal(settings: Settings, key: ApiKey, order: Order) -> HTTPExc
     the refusal now, the buyer gets the answer the ordinary request path
     gives instead of a short balance; otherwise the rejected order goes back
     as it is. 402 is not passed through by the gateway, so the lifetime limit
-    answers 403.
+    answers 403. The key's limits are read again, beside its usage: they may
+    have changed since the key was read for registration.
     """
-    if (
-        not settings.auction_key_budgets
-        or order.state.status is not OrderStatus.REJECTED
-        or not pool_budget.enforces_limit(key)
-    ):
+    if not settings.auction_key_budgets or order.state.status is not OrderStatus.REJECTED:
         return None
     hold = order.hold_microdollars
     try:
+        current = STORE.get_key_by_hash(key.hash)
+        if current is None or not pool_budget.enforces_limit(current):
+            return None
+        key = current
         usage = STORE.typed_key_usage(key.hash)
         refusal = pool_budget.room_refusal(key, usage, hold, pool_budget.clock())
     except NotImplementedError:

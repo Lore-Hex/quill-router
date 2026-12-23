@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import json
 import logging
@@ -6554,6 +6555,23 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     err = _assert_typed_error(resp, 429, ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)
     assert "daily" in err["message"] and "$0.06" in err["message"]
     assert int(resp.headers["retry-after"]) > 0
+
+    # The explanation reads the key's limits as they are now: a limit
+    # removed after registration read the key explains nothing.
+    removed = STORE.get_key_by_hash(life.hash)
+    assert removed is not None
+    real_get = InMemoryStore.get_key_by_hash
+
+    def limit_removed(self: Any, key_hash: str) -> Any:
+        found = real_get(self, key_hash)
+        return dataclasses.replace(found, limit_microdollars=None) if found is not None else None
+
+    monkeypatch.setattr(InMemoryStore, "get_key_by_hash", limit_removed)
+    resp = post(life.lookup_hash, "ord-kb-removed")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+    monkeypatch.undo()
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
 
     # Alert-only windows and keys without limits never explain a refusal.
     _, alert = _seed_workspace_and_key(

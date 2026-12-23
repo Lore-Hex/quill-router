@@ -5832,18 +5832,14 @@ class PostgresStore(OperationalAnalyticsReads):
         self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
     ) -> None:
         def finish(conn: Any) -> None:
-            # As stored, without the coercion _read_entity_tx applies: a damaged
-            # body (a number, a list) must reach pending, which names it.
+            # Decoded once, as stored, without the coercion _read_entity_tx
+            # applies: a damaged body (a number, a list, a JSON string) must
+            # reach pending, which names it.
             row = conn.execute(
-                "SELECT body FROM tr_entities WHERE kind = %s AND id = %s FOR UPDATE",
+                "SELECT body::text FROM tr_entities WHERE kind = %s AND id = %s FOR UPDATE",
                 ("stripe_event", event_id),
             ).fetchone()
-            marker: Any = None if row is None else row[0]
-            if isinstance(marker, str):
-                try:
-                    marker = json.loads(marker)
-                except ValueError:
-                    pass
+            marker: Any = None if row is None else json.loads(row[0])
             budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
             if budget is None:
                 return
