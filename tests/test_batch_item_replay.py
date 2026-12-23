@@ -3,17 +3,19 @@
 The enclave authorizes each item of a batch job under the key
 ``tr-batch:<job>:<index>``. When the gateway that runs the job stops, another
 one goes on with it, maybe in another region, and asks again for the items
-that have no stored answer. It has to get the hold that the item has, and only
-routes that can be used from its own region. Of what the stored fingerprint
-covers, nothing but the region may differ, and a request under any other key
-is treated as before.
+that have no stored answer. It has to get the hold that the item has, and from
+another region only routes that can be used there. Of what the stored
+fingerprint covers, nothing but the region may differ. A repeat from the same
+region, and a request under any other key, is treated as before.
 """
 
 from __future__ import annotations
 
 import copy
 import itertools
+import json
 import uuid
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -89,9 +91,14 @@ def _item(key_hash: str, **overrides: Any) -> GatewayAuthorizeRequest:
 
 
 def _stored(database: Any) -> dict[str, Any]:
-    """Every balance, hold and authorization, with the version of its row: a
-    write that leaves a row as it was still shows."""
+    """Every balance, hold and authorization, one of the older kind too, with
+    the version of its row: a write that leaves a row as it was still shows."""
     return {
+        "entities": {
+            name: (row.body, row.version) for name, row in database.rows.items()
+            if name[0] == "gateway_authorization"
+        },
+    } | {
         name: copy.deepcopy(getattr(database, name))
         for name in (
             "typed", "typed_versions", "reservations", "reservation_versions", "reservation_idemp",
@@ -379,9 +386,14 @@ def test_an_item_is_offered_only_routes_of_its_new_region(two_routes: tuple[str,
     assert _routes(authorize("us-central1", index=18)) == [second_route]
 
 
-def test_a_repeat_from_the_first_region_keeps_its_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """As every repeat does, also when a new request would no longer get one."""
-    _store, _database, key = _seed_typed_gateway_store()
+@pytest.mark.parametrize("idempotency_key", [ITEM_KEY, "an ordinary request"])
+@pytest.mark.parametrize("fingerprint", ["in both records", "in the reservation alone"])
+def test_a_repeat_from_the_first_region_keeps_its_routes(
+    monkeypatch: pytest.MonkeyPatch, idempotency_key: str, fingerprint: str,
+) -> None:
+    """As every repeat does, also when a new request would no longer get one of
+    them, and when its authorization's record does not name the fingerprint."""
+    store, database, key = _seed_typed_gateway_store()
     settings = Settings(environment="test")
 
     drop_routes(monkeypatch, SAKANA_FUGU_MODEL_ID)
@@ -390,19 +402,29 @@ def test_a_repeat_from_the_first_region_keeps_its_routes(monkeypatch: pytest.Mon
         for host in ("deepseek", "anthropic")
     )
 
-    def authorize(index: int = 17) -> dict[str, Any]:
+    def authorize(another_key: str = idempotency_key) -> dict[str, Any]:
         item = _item(
-            key.hash, model=SAKANA_FUGU_MODEL_ID, idempotency_key=f"{JOB}:{index}",
+            key.hash, model=SAKANA_FUGU_MODEL_ID, idempotency_key=another_key,
             provider=_in_order(first_route, second_route),
         )
         return gateway._authorize_gateway_sync(_request(), item, settings)["data"]
 
-    assert _routes(authorize()) == [first_route, second_route]
+    first = authorize()
+    assert _routes(first) == [first_route, second_route]
+    if fingerprint == "in the reservation alone":
+        record = database.gateway_authorizations[first["authorization_id"]]
+        payload = json.loads(record["payload"])
+        del payload["idempotency_fingerprint"]
+        record |= {"payload": json.dumps(payload), "idempotency_fingerprint": None}
+        authorization = store.get_gateway_authorization(first["authorization_id"])
+        assert authorization is not None and authorization.idempotency_fingerprint is None
     monkeypatch.setitem(
         provider_contracts.CREDENTIAL_GATEWAY_REGIONS, ("deepseek", "Credits"), frozenset({"us-east4"}),
     )
-    assert _routes(authorize(index=18)) == [second_route]
-    assert _routes(authorize()) == [first_route, second_route]
+    assert _routes(authorize("a new request")) == [second_route]
+    again = authorize()
+    assert again["authorization_id"] == first["authorization_id"]
+    assert _routes(again) == [first_route, second_route]
 
 
 def test_an_item_without_a_route_in_its_new_region_keeps_its_hold(two_routes: tuple[str, str]) -> None:
@@ -592,41 +614,55 @@ def test_a_store_without_a_typed_transaction_compares_the_same(changed: dict[str
         assert refused.value.status_code == 409
 
 
-@ATTEMPTS
-def test_two_attempts_at_once_end_with_one_hold(
-    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], taken: bool,
-) -> None:
+def _holds(key_hash: str) -> tuple[Any, ...]:
+    """What the key and its workspace hold in a store without a typed transaction."""
+    limits = STORE.target.api_keys.get_by_hash(key_hash)
+    assert limits is not None
+    return copy.deepcopy(limits), copy.deepcopy(STORE.get_credit_account(limits.workspace_id))
+
+
+def _let_another_in_first(monkeypatch: pytest.MonkeyPatch, another: Callable[[], None]) -> list[str]:
     """A store without a typed transaction looks for the key first and writes
-    later. The other attempt is let in between the two, so this one finds out
-    only when it writes, and has to give back what it took itself."""
-    _client, key = _client_and_key()
-    settings = Settings(environment="test")
+    later. Another attempt is let in between the two, so the next one finds
+    out only when it writes. The keys that were looked for are returned."""
     real = STORE.target.get_gateway_authorization_by_idempotency_key
-    winner: dict[str, Any] = {}
     asked: list[str] = []
 
     def looked_up(*args: Any) -> Any:
         asked.append(args[-1])
         return real(*args)
 
-    def holds() -> tuple[Any, ...]:
-        limits = STORE.target.api_keys.get_by_hash(key["hash"])
-        assert limits is not None
-        account = STORE.get_credit_account(limits.workspace_id)
-        return copy.deepcopy(limits), copy.deepcopy(account)
-
     def look_up_before_the_other_writes(*args: Any) -> Any:
         found = looked_up(*args)
         assert found is None
         monkeypatch.setattr(STORE.target, "get_gateway_authorization_by_idempotency_key", looked_up)
-        winner.update(gateway._authorize_gateway_sync(_request(), _item(key["hash"]), settings)["data"])
-        winner["holds"] = holds()
-        assert winner["holds"][0].reserved_microdollars > 0
+        another()
         return found
 
     monkeypatch.setattr(
         STORE.target, "get_gateway_authorization_by_idempotency_key", look_up_before_the_other_writes,
     )
+    return asked
+
+
+@ATTEMPTS
+def test_two_attempts_at_once_end_with_one_hold(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], taken: bool,
+) -> None:
+    """The one that lost has to give back what it took itself."""
+    _client, key = _client_and_key()
+    settings = Settings(environment="test")
+    winner: dict[str, Any] = {}
+
+    def holds() -> tuple[Any, ...]:
+        return _holds(key["hash"])
+
+    def the_winner() -> None:
+        winner.update(gateway._authorize_gateway_sync(_request(), _item(key["hash"]), settings)["data"])
+        winner["holds"] = holds()
+        assert winner["holds"][0].reserved_microdollars > 0
+
+    asked = _let_another_in_first(monkeypatch, the_winner)
     if taken:
         loser = gateway._authorize_gateway_sync(_request(), _item(key["hash"], **changed), settings)["data"]
         assert loser["authorization_id"] == winner["authorization_id"]
@@ -640,6 +676,60 @@ def test_two_attempts_at_once_end_with_one_hold(
     # Each looked for the key once. The one that lost got the other's
     # authorization when it wrote, and looked for nothing more.
     assert asked == [ITEM_KEY, ITEM_KEY]
+
+
+@pytest.mark.parametrize("attempt", ["in a typed store", "in another store", "that lost in another store"])
+def test_an_item_gets_no_route_that_it_was_not_authorized_for(
+    monkeypatch: pytest.MonkeyPatch, attempt: str,
+) -> None:
+    """The item's only route has left the catalog, and its model has another
+    one now. An attempt from another region gets neither: a settlement on the
+    new route would be refused. The item goes on when its route is back."""
+    if attempt == "in a typed store":
+        _store, database, typed_key = _seed_typed_gateway_store()
+        key_hash = typed_key.hash
+    else:
+        _client, created = _client_and_key()
+        key_hash = created["hash"]
+    settings = Settings(environment="test")
+
+    def authorize(region: str, index: int = 17) -> dict[str, Any]:
+        item = _item(key_hash, model=ANOTHER_MODEL, region=region, idempotency_key=f"{JOB}:{index}")
+        return gateway._authorize_gateway_sync(_request(), item, settings)["data"]
+
+    def held() -> Any:
+        return _stored(database) if attempt == "in a typed store" else _holds(key_hash)
+
+    def serve_only_on(host: str) -> str:
+        drop_routes(monkeypatch, ANOTHER_MODEL)
+        return serve_on_fixture_route(monkeypatch, ANOTHER_MODEL, host, author="fixture-lab").id
+
+    first: dict[str, Any] = {}
+
+    def the_first() -> None:
+        first.update(authorize("us-central1"))
+        first["held"] = held()
+        first["another_route"] = serve_only_on("anthropic")
+
+    its_route = serve_only_on("deepseek")
+    if attempt == "that lost in another store":
+        _let_another_in_first(monkeypatch, the_first)
+    else:
+        the_first()
+    with pytest.raises(HTTPException) as refused:
+        authorize("europe-west4")
+    assert _routes(first) == [its_route]
+    assert refused.value.status_code == 400
+    assert refused.value.detail["error"]["type"] == "provider_not_supported"
+    assert held() == first["held"]
+    assert _routes(authorize("europe-west4", index=18)) == [first["another_route"]]
+
+    assert serve_only_on("deepseek") == its_route
+    before = held()
+    again = authorize("europe-west4")
+    assert again["authorization_id"] == first["authorization_id"]
+    assert _routes(again) == [its_route]
+    assert held() == before
 
 
 def test_a_leased_attempt_gives_its_own_hold_back(

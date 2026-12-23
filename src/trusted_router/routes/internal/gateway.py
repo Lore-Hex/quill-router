@@ -1781,6 +1781,12 @@ def _authorize_gateway_sync_impl(
             # The selector has no upstream idempotency contract. Never repeat
             # selection (including concurrent replays) on an existing hold.
             raise api_error(409, "Polyphemus request already admitted; use a new idempotency key for a new request", ErrorType.BAD_REQUEST)
+        # A batch item can go on in another region than the one that its routes
+        # were chosen for.
+        moved_batch_item = existing_authorization.region != body.region and _batch_item_replay_matches(
+            existing_authorization, workspace.id, api_key.hash,
+            fingerprint_body, request_idempotency_key,
+        )
         # Build the replay response from the STORED authorization (NOT current
         # routing), so a replay across catalog/pricing/BYOK drift advertises
         # the endpoint that was actually authorized (codex 3e route review #1).
@@ -1799,14 +1805,9 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
-            # Of all other requests only a batch item gets here with another
-            # fingerprint: it comes back from another region than the one its
-            # routes were chosen for.
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
-                if not catalog_video_request
-                and existing_authorization.idempotency_fingerprint != request_fingerprint
-                else None
+                if moved_batch_item else None
             ),
         )
         _workspace_origin_candidates(workspace, api_key, settings, existing_candidates, replay=True)
@@ -3683,11 +3684,12 @@ def _batch_item_replay_matches(
     request, from the region of the original, must have the fingerprint that
     is stored. Stored fingerprints do not change.
 
-    This decides nothing about where a model may run. An item whose model the
-    new region cannot serve is refused before, as every request is, and of the
-    routes the item was authorized for it is offered only those that a gateway
-    in the new region can use (_authorization_endpoint_candidates). Its hold
-    stays for an attempt from a region that can.
+    This decides nothing about where a model may run. Where a request's routes
+    are chosen before its key is looked for, an item whose model the new region
+    cannot serve is refused there, as every request is. Of the routes the item
+    was authorized for it is offered only those that a gateway in the new
+    region can use, and no other one (_authorization_endpoint_candidates). Its
+    hold stays for an attempt from a region that can.
     """
     if (
         authorization is None
@@ -3725,7 +3727,6 @@ def _authorization_endpoint_candidates(
     endpoint_ids = authorization.candidate_endpoint_ids or []
     if not endpoint_ids and authorization.endpoint_id:
         endpoint_ids = [authorization.endpoint_id]
-    region_excluded = False
     privacy_excluded = False
     modality_excluded = False
     for endpoint_id in endpoint_ids:
@@ -3754,7 +3755,6 @@ def _authorization_endpoint_candidates(
         if endpoint is None:
             continue
         if available is not None and not available(endpoint):
-            region_excluded = True
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
@@ -3771,13 +3771,6 @@ def _authorization_endpoint_candidates(
             modality_excluded = True
             continue
         candidates.append((model, endpoint))
-    if not candidates and region_excluded:
-        # The hold stays for an attempt from a region that can use one.
-        raise api_error(
-            400,
-            "This authorization's routes are not available from this gateway's region",
-            ErrorType.PROVIDER_NOT_SUPPORTED,
-        )
     if not candidates and modality_excluded:
         raise api_error(
             409,
@@ -3793,6 +3786,16 @@ def _authorization_endpoint_candidates(
             "This authorization's routes no longer meet the requested privacy floor; "
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
+        )
+    if not candidates and available is not None:
+        # An item from another region gets no route in place of its own, also
+        # when the catalog has dropped them all: settlement takes only routes
+        # that the authorization holds. The hold stays for an attempt that can
+        # use one of them.
+        raise api_error(
+            400,
+            "This authorization's routes are not available from this gateway's region",
+            ErrorType.PROVIDER_NOT_SUPPORTED,
         )
     return candidates or fallback
 
