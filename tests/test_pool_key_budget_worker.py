@@ -146,7 +146,19 @@ def _fill(book: AuctionBook, *, input_tokens: int, output_tokens: int) -> None:
     )
 
 
-def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
+def _release_log(caplog: pytest.LogCaptureFixture, order_id: str) -> str:
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("auction_ledger.applied kind=release ")
+        and f" order_id={order_id} " in r.getMessage()
+    ]
+    return line
+
+
+def test_key_hold_refusal_partial_and_full_fill(
+    env: LedgerEnv, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.token_auction.ledger")
     store = InMemoryStore()
     ws, key = _buyer(store, limit_microdollars=100_000)
     book = AuctionBook(env.pool, key_budgets=True)
@@ -169,6 +181,8 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert refused is not None and refused.state.status is OrderStatus.REJECTED
     assert _key(store, key) == (0, 50_000)
     assert _available(store, ws) == 950_000
+    # A refused hold booked nothing to the key, so its release closes nothing.
+    assert "ledger_called=False key_settled=False" in _release_log(caplog, "ord-b")
 
     # Part of ord-a sells, the rest is canceled: the key keeps only the cost.
     _fill(book, input_tokens=10_000, output_tokens=1_000)
@@ -181,6 +195,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert _key(store, key) == (0, cost)
     assert _available(store, ws) == 1_000_000 - cost
     assert _settled(store, book, "ord-a") == cost
+    assert "ledger_called=True key_settled=True" in _release_log(caplog, "ord-a")
 
     # A hold the fill uses up entirely: no wallet release, the key still closes.
     _place(book, "ord-c", ws, key, cost, limit_price=30_000_000)
@@ -192,6 +207,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert _available(store, ws) == 1_000_000 - 2 * cost
     # Nothing came back, and the key side still closed (once).
     assert _settled(store, book, "ord-c") == cost
+    assert "ledger_called=False key_settled=True" in _release_log(caplog, "ord-c")
 
 
 def test_release_names_follow_the_hold(env: LedgerEnv) -> None:

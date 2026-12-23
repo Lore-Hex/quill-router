@@ -1276,11 +1276,13 @@ class AuctionLedgerWorker:
 
         # Closing the key side is required even when the entire hold sold.
         # A crash after the wallet credit replays both operations safely.
-        if (
+        # ledger_called (logged below) is the wallet credit; key_settled is this.
+        key_settled = bool(
             not hold.refused
             and hold.amount_microdollars
             and hold.idempotency_key == key_hold_idempotency_key(order_id)
-        ):
+        )
+        if key_settled:
             try:
                 self._ledger.settle_key(
                     workspace_id=order.owner,
@@ -1307,7 +1309,7 @@ class AuctionLedgerWorker:
         self._book.mark_ledger_instruction_applied(instr.outbox_id)
         logger.info(
             "auction_ledger.applied kind=%s outbox_id=%d order_id=%s workspace_id=%s "
-            "amount_microdollars=%d event_id=%s hold_refused=%s ledger_called=%s",
+            "amount_microdollars=%d event_id=%s hold_refused=%s ledger_called=%s key_settled=%s",
             instr.kind.value,
             instr.outbox_id,
             order_id,
@@ -1316,6 +1318,7 @@ class AuctionLedgerWorker:
             event_id,
             hold.refused,
             ledger_called,
+            key_settled,
         )
         counts.add_applied(OutboxKind.RELEASE)
         return True
