@@ -485,6 +485,7 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "observer_internal_token": frozenset({"internal", "observer"}),
     "stripe_webhook_secret": frozenset({"control"}),
     "stripe_secret_key": frozenset({"control", "actions"}),
+    "gift_card_secret": frozenset({"control"}),
     "paypal_client_id": frozenset({"control"}),
     "paypal_client_secret": frozenset({"control"}),
     "paypal_webhook_id": frozenset({"control"}),
@@ -1071,6 +1072,10 @@ class Settings(BaseSettings):
     observer_internal_token: str | None = None
     stripe_webhook_secret: str | None = None
     stripe_secret_key: str | None = None
+    # The issuing ledger alone holds the keyring. Stopping sales must not
+    # prevent a buyer from retrieving a paid card or a friend redeeming it.
+    gift_card_secret: str | None = Field(default=None, repr=False, exclude=True)
+    gift_card_sales_enabled: bool = False
     # Checkout A/B test disabling Stripe Link on dynamic-payment-method sessions
     # via a Stripe PaymentMethodConfiguration ID. Empty ID or 0% leaves checkout
     # behavior unchanged.
@@ -2869,6 +2874,19 @@ class Settings(BaseSettings):
         validate_shadow_probe_key(self, self.async_settle_shadow_probe_api_key)
         environment = self.environment.lower()
         surface = self.service_surface
+        if self.gift_card_secret and not re.fullmatch(
+            r"[0-9a-f]{64}(?:,[0-9a-f]{64})*", self.gift_card_secret
+        ):
+            raise ValueError("TR_GIFT_CARD_SECRET requires comma-separated 32-byte hex keys")
+        if self.gift_card_sales_enabled and surface in {"combined", "control"}:
+            if not self.gift_card_secret or not self.stripe_secret_key:
+                raise ValueError("Gift sales require TR_GIFT_CARD_SECRET and TR_STRIPE_SECRET_KEY")
+            if environment not in {"test", "local"} and (
+                self.storage_backend != "spanner-clickhouse" or not self.stripe_webhook_secret
+            ):
+                raise ValueError("Gift sales require the issuing Spanner ledger and Stripe webhooks")
+            if environment in {"test", "local"} and not self.stripe_secret_key.startswith(("sk_test_", "rk_test_")):
+                raise ValueError("Local gift sales require a Stripe test key")
         public_probe_types = {
             value.strip() for value in self.synthetic_status_probe_types.split(",") if value.strip()
         }
@@ -3804,6 +3822,7 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "internal_gateway_token",
     "stripe_webhook_secret",
     "stripe_secret_key",
+    "gift_card_secret",
     "veriff_enabled",
     "veriff_api_key",
     "veriff_shared_secret_key",

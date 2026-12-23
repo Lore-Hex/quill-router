@@ -5206,9 +5206,12 @@ class PostgresStore(OperationalAnalyticsReads):
         # below globally unique for lightning:<hash>. A future writer of
         # lightning provenance must restore a global binding first. (PGAdapter
         # cannot use the nullable payment index as an ON CONFLICT target.)
+        # Gifts always insert the global gift_card:<PI> marker first in this
+        # same transaction. The unique payment index still rejects conflicting
+        # provenance, but PGAdapter cannot use it as a conflict target.
         conflict_clause = (
             "ON CONFLICT (provider, original_payment_ref, kind) DO NOTHING"
-            if event.kind == "payment" and event.provider != "lightning"
+            if event.kind == "payment" and event.provider != "lightning" and provenance.source != "gift_card"
             else "ON CONFLICT (workspace_id, event_id) DO NOTHING"
         )
         # The only interpolated fragment is selected from the two fixed conflict
@@ -5336,6 +5339,9 @@ class PostgresStore(OperationalAnalyticsReads):
             return True
 
         return self._run_transaction(credit)
+
+    def credit_event_recorded(self, event_id: str) -> bool:
+        return self._read_entity("stripe_event", event_id, dict) is not None
 
     def credit_workspace_once(
         self,

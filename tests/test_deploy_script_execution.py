@@ -1296,6 +1296,23 @@ def _rollout_harness_with_secret_inventory(
     return DeployScriptHarness(tmp_path / "rollout-secret-inventory")
 
 
+def test_gift_issuer_pins_keyring_and_sales_from_reviewed_literals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = {"TR_GIFT_CARD_SALES_ENABLED": "false"}
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **stale})
+    run = isolated.run("scripts/deploy/rollout.sh", extra_env=stale)
+    assert run.returncode == 0, summarise(run)
+    deploys = _gcloud_calls(run, "run", "deploy")
+    assert deploys
+    for deploy in deploys:
+        env = _cloud_run_job_env(deploy)
+        assert env["TR_GIFT_CARD_SALES_ENABLED"] == "true"
+        assert "TR_GIFT_CARD_SECRET" not in env
+        secrets = _cloud_run_secrets(deploy, "--update-secrets")
+        assert ("TR_GIFT_CARD_SECRET", "trustedrouter-gift-card-keyring:1") in secrets.items()
+
+
 def test_rollout_binds_deploy_addresses_as_secrets_with_no_literal_in_any_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

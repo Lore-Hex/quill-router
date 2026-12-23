@@ -42,6 +42,7 @@ from trusted_router.routes.console._shared import (
     require_manager,
 )
 from trusted_router.schemas import CheckoutRequest
+from trusted_router.services import gift_cards
 from trusted_router.services.adyen_billing import (
     ADYEN_WEB_CSS_SRI,
     ADYEN_WEB_JS_SRI,
@@ -197,6 +198,7 @@ def register(app: FastAPI) -> None:
     ) -> Response:
         summary = live_credit_summary(ctx.workspace.id)
         balance: dict[str, Any] = {
+            "gift_cards_enabled": gift_cards.enabled(settings),
             "credits_balance": money(
                 summary["total_credits"] - summary["total_usage"] if summary else 0
             ),
