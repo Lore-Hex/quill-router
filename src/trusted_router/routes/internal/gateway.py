@@ -2532,22 +2532,24 @@ def _authorize_gateway_sync_impl(
             (is_video_request and body.request_fingerprint)
             or _is_batch_item_idempotency_key(request_idempotency_key)
         ):
-            # Only a rejected video or batch item pays this indexed read. A
-            # window precheck can reject before the atomic idempotency check
-            # when the original job consumed its budget. Recover only that
-            # exact hold; neither path admitted a new reservation or provider
-            # call.
+            # Only a rejected video or batch item pays this lookup: a read of
+            # the reservation by its key, and one of the authorization that
+            # it names. A window precheck can reject before the atomic
+            # idempotency check when the original job consumed its budget.
+            # Recover only that exact hold; neither path made a provider call.
             try:
                 existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
                     workspace.id, api_key.hash, request_idempotency_key,
                 )
-            except LeasedOutcomeUnknown as exc:
-                # Neither outcome wrote an authorization row, so release any
-                # fresh lease hold before asking the caller to retry.
+            except BaseException as exc:
+                # Neither outcome wrote an authorization row, so a hold that a
+                # lease granted this attempt has nobody else to release it.
                 release_after_error()
-                raise api_error(
-                    503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
-                ) from exc
+                if isinstance(exc, LeasedOutcomeUnknown):
+                    raise api_error(
+                        503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+                    ) from exc
+                raise
             if _video_cross_region_replay_matches(
                 existing_authorization, workspace.id, api_key.hash,
                 fingerprint_body, request_idempotency_key,
@@ -2929,7 +2931,13 @@ def _authorize_gateway_sync_impl(
                     "billing.replay_credit_refund_failed",
                     credit_reservation.amount_microdollars,
                 )
-            if authorization.idempotency_fingerprint != request_fingerprint:
+            if (
+                authorization.idempotency_fingerprint != request_fingerprint
+                and not _batch_item_replay_matches(
+                    authorization, workspace.id, api_key.hash,
+                    fingerprint_body, request_idempotency_key,
+                )
+            ):
                 raise api_error(
                     409,
                     "Idempotency key was already used for a different gateway request",
@@ -3634,7 +3642,8 @@ def _video_cross_region_replay_matches(
     return False
 
 
-#: The key of one item of a batch job: the job's id and the item's index.
+#: The key of one item of a batch job: the job's id and the item's index. It
+#: is compared as every key is stored, without white space around it.
 _BATCH_ITEM_IDEMPOTENCY_KEY = re.compile(r"tr-batch:batch_[0-9a-f]{32}:(?:0|[1-9][0-9]{0,8})")
 
 
@@ -3653,9 +3662,14 @@ def _batch_item_replay_matches(
 
     When the gateway that runs a batch job stops, another one goes on with it,
     maybe in another region, and authorizes the items that have no stored
-    answer again. The region says where an item runs, not what was asked for,
-    so it alone may differ: the fingerprint must be that of this same request
-    from the region of the original. Stored fingerprints do not change.
+    answer again. The region says where an item runs, not what was asked for.
+    So of the fields that a fingerprint covers it alone may differ: this
+    request, from the region of the original, must have the fingerprint that
+    is stored. Stored fingerprints do not change.
+
+    This decides nothing about where a model may run. An item whose model the
+    new region cannot serve is refused before, as every request is, and its
+    hold stays for an attempt from a region that can.
     """
     if (
         authorization is None
