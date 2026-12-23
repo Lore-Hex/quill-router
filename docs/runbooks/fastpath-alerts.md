@@ -596,7 +596,8 @@ and the read of the request's headers fall outside every phase: a small
     means the proxy's copy of the answer broke off: the caller hung up, or
     Python's answer stopped short. The caller did not get it whole. `cut=true`
     means the pass was aborted or ended with no status from Python while the
-    incoming request's context was not done.
+    caller had not gone when the pass's outcome was first known (as `cut` in
+    the totals, below).
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
     `python_ms` (request written to Python's final response headers; a 1xx
@@ -689,9 +690,13 @@ and the read of the request's headers fall outside every phase: a small
     every `added` bucket is written in bucket order, zeros included, and
     `status` counts Python's answer status as the proxy received it, or
     `none` when no answer came, keys sorted. `cut` counts the passes that were
-    aborted or ended with `none` while the incoming request's context was not
-    done when the pass ended. Every pass counted in `passes` is in one `added`
-    bucket and one `status`.
+    aborted or ended with `none` while the caller had not gone (its request's
+    context not done, no write to it failed) when the pass's outcome was first
+    known: when the call to Python failed, when a read of Python's answer
+    failed, or else when the pass ended. Every pass counted in `passes` is in
+    one `added` bucket and one `status`. A caller that holds back the end of
+    its body after Python has answered (an early 413) is waited for by Go's
+    server outside the timed body, and that wait counts in `added`.
   - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
     which implements the journal span bounds directly in code.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log

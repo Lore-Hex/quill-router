@@ -301,22 +301,16 @@ type passTrace struct {
 	// status is Python's; 0 when no answer came.
 	status int
 	// body is the time spent inside completed reads of the incoming request's
-	// body; readingSince and activeBodyReads track active reads so overlapping
-	// reads from the transport and pre-header drain do not double count; ended
-	// caps any read that completes after the pass ended. caller and
-	// callerTimed let passResponseWriter drain an unread HTTP/1 caller body
-	// through timedBody before writing final response headers.
-	body            time.Duration
-	readingSince    time.Time
-	activeBodyReads int
+	// body; readingSince marks an active read that has not yet returned; ended
+	// caps any read that completes after the pass ended.
+	body         time.Duration
+	readingSince time.Time
 	// callerDone is whether the caller had gone when the pass's outcome was
 	// first known; callerDoneKnown keeps that first reading.
 	callerDone        bool
 	callerDoneKnown   bool
 	callerWriteFailed bool
 	ended             time.Time
-	caller            *callerBody
-	callerTimed       *timedBody
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -328,22 +322,21 @@ type timedBody struct {
 
 func (b *timedBody) Read(p []byte) (int, error) {
 	b.pass.mu.Lock()
-	if b.pass.activeBodyReads == 0 && b.pass.ended.IsZero() {
-		b.pass.readingSince = b.pass.now()
+	started := b.pass.now()
+	if b.pass.ended.IsZero() {
+		b.pass.readingSince = started
 	}
-	b.pass.activeBodyReads++
 	b.pass.mu.Unlock()
 	defer func() {
 		b.pass.mu.Lock()
-		b.pass.activeBodyReads--
-		if b.pass.activeBodyReads == 0 && !b.pass.readingSince.IsZero() {
-			now := b.pass.now()
-			if !b.pass.ended.IsZero() && now.After(b.pass.ended) {
-				now = b.pass.ended
-			}
-			if took := span(b.pass.readingSince, now); took > 0 {
-				b.pass.body += took
-			}
+		now := b.pass.now()
+		if !b.pass.ended.IsZero() && now.After(b.pass.ended) {
+			now = b.pass.ended
+		}
+		if took := span(started, now); took > 0 {
+			b.pass.body += took
+		}
+		if b.pass.readingSince.Equal(started) {
 			b.pass.readingSince = time.Time{}
 		}
 		b.pass.mu.Unlock()
@@ -352,20 +345,18 @@ func (b *timedBody) Read(p []byte) (int, error) {
 }
 
 // passResponseBody wraps Python's response body on a timed pass so the
-// caller's state is read as soon as reading Python's body fails or ends short.
+// caller's state is read as soon as a read of Python's body fails. A body
+// shorter than its declared length is such a failure: the transport ends it
+// with io.ErrUnexpectedEOF (net/http's body.readLocked).
 type passResponseBody struct {
 	io.ReadCloser
-	pass          *passTrace
-	ctx           context.Context
-	contentLength int64
-	checkLength   bool
-	read          int64
+	pass *passTrace
+	ctx  context.Context
 }
 
 func (b *passResponseBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.read += int64(n)
-	if err != nil && (err != io.EOF || (b.checkLength && b.read < b.contentLength)) {
+	if err != nil && err != io.EOF {
 		b.pass.sampleCallerDone(b.ctx)
 	}
 	return n, err
@@ -734,7 +725,7 @@ type passTimer struct {
 
 // passTally is the passes' counts: the passes, of which aborted (the
 // proxy's copy broke off) and cut (aborted or ended with no status from
-// Python while the incoming request's context was not done), by their
+// Python while the caller had not gone when the outcome was first known), by their
 // connection, the conn phase of those that found no idle connection (wait,
 // by waitBucket), the time added outside Python and caller body reads
 // (added, by addedBucket), Python's answer status ("none" when no answer
@@ -817,19 +808,7 @@ func (pt *passTimer) start(r *http.Request) *passTrace {
 	}
 	p := &passTrace{timer: pt, arrived: pt.now()}
 	if r.Body != nil && r.Body != http.NoBody {
-		if r.ContentLength != 0 {
-			cb, ok := r.Body.(*callerBody)
-			if !ok {
-				cb = &callerBody{ReadCloser: r.Body, hasLength: r.ContentLength > 0, left: r.ContentLength}
-				r.Body = cb
-			}
-			p.caller = cb
-		}
-		tb := &timedBody{ReadCloser: r.Body, pass: p}
-		r.Body = tb
-		if p.caller != nil {
-			p.callerTimed = tb
-		}
+		r.Body = &timedBody{ReadCloser: r.Body, pass: p}
 	}
 	return p
 }
@@ -1441,15 +1420,8 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
-	if resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols &&
-		(resp.Body != http.NoBody || (r.Method != http.MethodHead && resp.ContentLength > 0)) {
-		resp.Body = &passResponseBody{
-			ReadCloser:    resp.Body,
-			pass:          p,
-			ctx:           r.Context(),
-			contentLength: resp.ContentLength,
-			checkLength:   r.Method != http.MethodHead && resp.ContentLength > 0,
-		}
+	if resp.Body != nil && resp.Body != http.NoBody && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = &passResponseBody{ReadCloser: resp.Body, pass: p, ctx: r.Context()}
 	}
 	return resp, nil
 }
@@ -1465,7 +1437,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	w = newPassResponseWriter(w, r, pass)
+	w = &passResponseWriter{ResponseWriter: w, pass: pass}
 	pt := pass.timer
 	if pt == nil {
 		pt = e.passes
