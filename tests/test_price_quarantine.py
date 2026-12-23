@@ -2707,7 +2707,7 @@ def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None
         at = function.index(line, at) + len(line)
     assert function.rstrip().endswith('return "${rc}"')
     first_failure = run.index('if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then')
-    assert first_failure < run.index('if failure_reproduces "${ci_run_id}"; then') < run.index(
+    assert first_failure < run.index('if [ -z "${base_only}" ] && failure_reproduces "${ci_run_id}"; then') < run.index(
         'gh run rerun "${ci_run_id}" --failed')
     assert run.count("failure_reproduces ") == 1
 
