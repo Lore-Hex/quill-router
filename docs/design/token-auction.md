@@ -750,7 +750,9 @@ for an order held as `key-hold:` (trigger
 holds fails to cancel or expire a keyed order rather than write a release a
 predating worker would apply without the key side. Releases do not run the
 schema job, so while that trigger is not installed and firing for ordinary
-sessions (checked in each keyed order's transaction), a book with the
+sessions (checked in each keyed order's transaction, holding the outbox
+lock the hold's insert takes, so no trigger change commits in between), a
+book with the
 setting on holds every order against the workspace only and logs
 `auction_book.key_holds_waiting_for_schema`, and the control plane refuses
 keys with limits as if the setting were off (`AuctionBook.key_holds_ready`).
@@ -786,33 +788,30 @@ is open and every keyed release is applied.
   has), so it fits the ledger's columns and a release a predating book
   named `release:` is still the same credit. After it (also for a release of
   zero), the worker closes the key side once (`settle_pool_key`): it reads
-  every counter shard the key has now, since a reshard may have moved the
-  order's usage, and takes the unused part back off the lifetime counter of
-  the shards the order was booked to, as an ordinary request's unused hold
-  comes off its shard when it settles: of those shards, the ones furthest
-  over their share of the limit (a limit cut while the order was open) get
-  theirs first. What a shard no longer holds, because a reshard moved it,
-  comes off the other shards. The limit's split over the shards is left as
-  it is. So a Pool order leaves the key exactly as ordinary requests of the
-  same sizes on the same shards would (a differential test compares the
-  two), including after a limit cut while requests are open: a key spread
-  over shards can then admit, on one shard, room the key as a whole no
-  longer has, with ordinary requests and Pool orders alike, until a
-  whole-key check covers that case for both. A key on one shard, the
-  default, has none of this: its one share is its limit. Spanner keeps a deleted key's rows
-  for settlements in flight, so there the refund still reaches them: with
-  the key gone, every shard a key may have is read, since a reshard may
-  have changed the count after the order was booked. Off each window
-  it comes back only while that window still starts where the order was
-  booked; a later period never gets credit for it, and no window start moves
-  back. Once the period has ended on the shard the order was booked to (a
-  faster clock rolled it), its usage for that period went with it, and
-  nothing comes back off another shard still in that period: what that
-  shard counts is other requests' usage. After a reshard spread the order's
-  period over several shards, that may keep some of the order's usage
-  counted for the rest of the period: the key refuses too early, never
-  spends past its limit (only keys whose windows are not strict can be
-  resharded). What no shard can take is logged (`pool_budget.refund_short`) and
+  the counter shards the order was booked to and takes the unused part back
+  off them and no others, as an ordinary request's unused hold comes off its
+  shard when it settles: of those shards, the ones furthest over their share
+  of the limit (a limit cut while the order was open) get theirs first. The
+  limit's split over the shards is left as it is. So a Pool order leaves the
+  key exactly as ordinary requests of the same sizes on the same shards
+  would (a differential test compares the two), including after a limit cut
+  while requests are open: a key spread over shards can then admit, on one
+  shard, room the key as a whole no longer has, with ordinary requests and
+  Pool orders alike, until a whole-key check covers that case for both. A
+  key on one shard, the default, has none of this: its one share is its
+  limit. Booked usage stays on the order's shards while it is open: Spanner
+  counts the open Pool orders of each key (`pool_key_open`, written in the
+  hold's and the close's transactions), and a reshard that spreads usage
+  over the shards anew is refused while any are open (checked again in the
+  reshard's transaction); one that only adds shards
+  (`preserve_open_holds`) keeps every row's usage where it is and may run.
+  Spanner keeps a deleted key's rows for settlements in flight, so there the
+  refund still reaches them. Off each window it comes back only while its
+  shard's window still starts where the order was booked; a later period
+  never gets credit for it, and no window start moves back. Once the period
+  has ended on that shard (a faster clock rolled it), the order's usage for
+  it went with it, and nothing comes back. What no shard can take is logged
+  (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
   once-only. A marker that does not add up (its parts must sum to the
@@ -823,7 +822,9 @@ is open and every keyed release is applied.
   not a boundary, or more than an hour ahead of this server's clock).
 - **Budget alerts.** After an accepted hold the worker runs the key's
   budget-alert check, as a settle does for an ordinary request, so Pool
-  usage that crosses an alert-only window emails the owner. Postgres does
+  usage that crosses an alert-only window emails the owner. A retried hold
+  that finds itself already held runs it again (the first answer may have
+  been lost before the check ran); the check tells of each window once. Postgres does
   not read typed counters yet, so it sends none, for ordinary requests
   either.
 - **Registration.** The control plane admits keys with limits. Registering

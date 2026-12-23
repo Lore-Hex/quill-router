@@ -463,4 +463,3 @@ def test_a_damaged_marker_is_named_never_coerced(
     # The worker logs the hold's event id with this reason (key_settle_mismatch).
     assert failed.value.reason == "pool_key_hold_mismatch"
     assert _counters(store, workspace_id, key)["usage"] == 400
-
