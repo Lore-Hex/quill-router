@@ -11247,8 +11247,9 @@ func TestAConnectionWriteDoesNotReadTheRequestUnderTheLocks(t *testing.T) {
 }
 
 // TestTheCallerIsReadWithoutThePassLock checks that each place a pass's
-// outcome becomes known reads the caller's state before it takes the pass's
-// lock or the caller's.
+// outcome becomes known reads the caller's state without the pass's lock,
+// and in the hold of the caller's lock that counts the reading in flight, so
+// the reading is not made later than it is counted.
 func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -11293,7 +11294,7 @@ func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 					t.Fatal("the outcome did not read the caller's state")
 				}
 				pt.finish(p, ctx, false)
-				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != ctx.reads {
+				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != 0 {
 					t.Fatalf("caller state read %d times, %d with the pass's lock held, %d without the caller's lock",
 						ctx.reads, ctx.readsLocked, ctx.readsLoose)
 				}
@@ -11560,20 +11561,6 @@ func TestTheCallerIsGoneOnlyIfEveryReadingSaysSo(t *testing.T) {
 	}
 }
 
-// heldReading is a caller still there whose reading pauses after it is
-// taken: Err says so once read is closed, and returns once release is.
-type heldReading struct {
-	context.Context
-	once          sync.Once
-	read, release chan struct{}
-}
-
-func (h *heldReading) Err() error {
-	h.once.Do(func() { close(h.read) })
-	<-h.release
-	return nil
-}
-
 // brokenSide is Python's side of a tunnel that has broken.
 type brokenSide struct{}
 
@@ -11595,10 +11582,15 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 		now := time.Now()
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
-		python := &heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}
-		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
-		go func() { _, _ = side.Read(make([]byte, 1)) }()
-		<-python.read
+		// Python's copier has read the caller as present and is marking the
+		// break: its reading is counted in flight and not yet kept.
+		read, release := make(chan struct{}), make(chan struct{})
+		go p.knowCallerAnd(context.Background(), func() {
+			close(read)
+			<-release
+			p.tunnelBroke = true
+		})
+		<-read
 		p.markCallerWriteFailed()
 		counted := make(chan struct{})
 		go func() {
@@ -11608,11 +11600,11 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-counted:
-			close(python.release)
+			close(release)
 			t.Fatal("the pass was counted before the copier's reading of the caller was kept")
 		default:
 		}
-		close(python.release)
+		close(release)
 		<-counted
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
 			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
@@ -11646,18 +11638,13 @@ func TestATunnelBreakIsMarkedWhileItsReadingIsInFlight(t *testing.T) {
 			t.Fatalf("readings in flight when marked = %d, want 1", inFlight)
 		}
 		p := newPass()
-		python := &markSeen{heldReading: heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}, p: p}
+		python := &markSeen{Context: context.Background(), p: p}
 		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
-		go func() { _, _ = side.Read(make([]byte, 1)) }()
-		<-python.read
-		counted := make(chan struct{})
-		go func() {
-			pt.finish(p, context.Background(), false)
-			close(counted)
-		}()
-		synctest.Wait()
-		close(python.release)
-		<-counted
+		_, _ = side.Read(make([]byte, 1))
+		if !python.read {
+			t.Fatal("the break was marked without a reading of the caller")
+		}
+		pt.finish(p, context.Background(), false)
 		if python.marked {
 			t.Fatal("the break was marked before its reading of the caller began")
 		}
@@ -11667,19 +11654,20 @@ func TestATunnelBreakIsMarkedWhileItsReadingIsInFlight(t *testing.T) {
 	})
 }
 
-// markSeen is a held reading of the caller that notes whether the pass's
-// tunnel break was already marked when the caller was read.
+// markSeen is a caller still there whose reading notes whether the pass's
+// tunnel break was already marked when the caller was read. The pass's lock
+// is not taken, since a reading holds the reading lock: the break is marked
+// on the reading's own goroutine, after it.
 type markSeen struct {
-	heldReading
-	p      *passTrace
-	marked bool
+	context.Context
+	p            *passTrace
+	read, marked bool
 }
 
 func (m *markSeen) Err() error {
-	m.p.mu.Lock()
+	m.read = true
 	m.marked = m.p.tunnelBroke
-	m.p.mu.Unlock()
-	return m.heldReading.Err()
+	return nil
 }
 
 // writeFailsLate is a caller whose write fails just after the pass's end
@@ -12087,24 +12075,10 @@ func TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome(t *testing.T) {
 	})
 }
 
-// tunnelBreaksDuringEnd is a caller whose reading by the pass's end sees
-// Python's side of the tunnel break meanwhile, with the caller gone by then.
-type tunnelBreaksDuringEnd struct {
-	context.Context
-	p *passTrace
-}
-
-func (c tunnelBreaksDuringEnd) Err() error {
-	gone, cancel := context.WithCancel(context.Background())
-	cancel()
-	c.p.markTunnelBroke(gone)
-	return nil
-}
-
-// TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break whose
-// reading of the caller begins once the pass's end has begun its own is not
-// the pass's outcome: the end read the caller as present, the caller left,
-// and only then did Python's side fail, so the edge cut nothing.
+// TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break
+// whose reading of the caller begins once the pass's end has begun (its flag
+// set) marks nothing: the end then reads the caller as present, and the break
+// came after that began, so the edge cut nothing.
 func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
@@ -12113,54 +12087,100 @@ func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
 		now := time.Now()
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
-		pt.finish(p, tunnelBreaksDuringEnd{Context: context.Background(), p: p}, false)
+		// The end has begun, as finish's first step leaves it.
+		p.callerMu.Lock()
+		p.ending = true
+		p.callerMu.Unlock()
+		gone, cancel := context.WithCancel(context.Background())
+		cancel()
+		p.markTunnelBroke(gone)
+		pt.finish(p, context.Background(), false)
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
 			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
 		}
 	})
 }
 
-// brokenUpload is a caller's request body that fails partway.
-type brokenUpload struct{ closed bool }
-
-func (b *brokenUpload) Read([]byte) (int, error) {
-	return 0, errors.New("unexpected EOF from the caller")
+// TestACallerFailingDuringAMarkDoesNotChangeItsReading checks that a
+// reading of the caller is made before its mark: a caller whose write fails
+// while Python's copier marks the break, its reading made and not yet kept,
+// does not make that reading gone. Python broke the tunnel while the caller
+// was there, so the pass is aborted and cut.
+func TestACallerFailingDuringAMarkDoesNotChangeItsReading(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		// The mark runs once the reading is counted and made: the caller's
+		// write then fails, before the reading is kept.
+		p.knowCallerAnd(context.Background(), func() {
+			p.markCallerWriteFailed()
+			p.tunnelBroke = true
+		})
+		pt.finish(p, context.Background(), false)
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
+			t.Fatalf("counts = %+v, want one pass, aborted and cut", c)
+		}
+	})
 }
-func (b *brokenUpload) Close() error { b.closed = true; return nil }
 
-// TestAFailedReadOfTheCallersBodyIsTheCallers checks that a read of the
-// incoming request's body that fails counts the caller as gone, so a pass
-// Python never answered is not cut: a caller hanging up mid-body fails the read before
-// its request's context is done. A read that fails once the body was closed
-// (Go's transport closes it when the call to Python fails) is not the
-// caller's, and that pass, with the caller there, is cut.
-func TestAFailedReadOfTheCallersBodyIsTheCallers(t *testing.T) {
+// brokenUpload is a caller's request body that fails partway.
+type brokenUpload struct{}
+
+func (brokenUpload) Read([]byte) (int, error) { return 0, errors.New("malformed chunk footer") }
+func (brokenUpload) Close() error             { return nil }
+
+// TestAFailedReadOfTheCallersBodyReadsTheCaller checks that a read of the
+// incoming request's body that fails is one of the moments the caller is
+// read: with the caller there at the failure, a pass Python never answered
+// is cut even if the caller leaves before Go's transport reports the failed
+// write (it flushes what it has first); with the caller gone at the failure,
+// it is not. The failure itself does not make the pass aborted.
+func TestAFailedReadOfTheCallersBodyReadsTheCaller(t *testing.T) {
 	for _, c := range []struct {
 		name         string
-		closedFirst  bool
+		leftFirst    bool
+		answered     bool
 		aborted, cut int64
 	}{
-		{name: "the caller's failure", aborted: 0, cut: 0},
-		{name: "after the transport closed it", closedFirst: true, aborted: 0, cut: 1},
+		{name: "caller there, no answer", cut: 1},
+		{name: "caller gone, no answer", leftFirst: true, cut: 0},
+		{name: "caller there, answered", answered: true, cut: 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 				e := &Edge{passes: pt}
 				t.Cleanup(e.FlushPasses)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+				r.Body = brokenUpload{}
 				now := time.Now()
-				p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now}
-				upload := &brokenUpload{}
-				body := &timedBody{ReadCloser: upload, pass: p}
-				if c.closedFirst {
-					if err := body.Close(); err != nil || !upload.closed {
-						t.Fatalf("close = %v, closed %v", err, upload.closed)
-					}
+				p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, reqDone: ctx.Done()}
+				body := &timedBody{ReadCloser: r.Body, pass: p, ctx: r.Context()}
+				hooks := p.hooks()
+				hooks.GetConn("python.internal:80")
+				hooks.GotConn(httptrace.GotConnInfo{Conn: &writeTimedConn{}})
+				if c.leftFirst {
+					cancel()
 				}
 				if _, err := body.Read(make([]byte, 1)); err == nil {
 					t.Fatal("the read succeeded")
 				}
-				pt.finish(p, context.Background(), false)
+				// The caller leaves while the transport flushes; then it
+				// reports the failed write.
+				cancel()
+				hooks.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("the request could not be written")})
+				if c.answered {
+					p.mu.Lock()
+					p.headers, p.status = time.Now(), http.StatusRequestEntityTooLarge
+					p.mu.Unlock()
+				}
+				pt.finish(p, ctx, false)
 				if got := pt.counts(); got.Passes != 1 || got.Aborted != c.aborted || got.Cut != c.cut {
 					t.Fatalf("counts = %+v, want one pass, %d aborted, %d cut", got, c.aborted, c.cut)
 				}
@@ -12186,12 +12206,24 @@ func TestAFailedWriteAfterTheCallerLeftIsNotCut(t *testing.T) {
 				local, remote := net.Pipe()
 				defer remote.Close()
 				hooks.GetConn("python.internal:80")
-				wc := &writeTimedConn{Conn: failingWrites{local}}
+				held := &heldWrite{Conn: local, entered: make(chan struct{}), release: make(chan struct{})}
+				wc := &writeTimedConn{Conn: held}
 				hooks.GotConn(httptrace.GotConnInfo{Conn: wc})
-				cancel()
 				err := errors.New("the request could not be written")
 				if conn {
-					_, err = wc.Write([]byte("POST"))
+					// The caller leaves while the connection's write is in
+					// flight; the write then fails.
+					wrote := make(chan error)
+					go func() {
+						_, err := wc.Write([]byte("POST"))
+						wrote <- err
+					}()
+					<-held.entered
+					cancel()
+					close(held.release)
+					err = <-wrote
+				} else {
+					cancel()
 				}
 				hooks.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 				pt.finish(p, ctx, false)
@@ -12201,4 +12233,16 @@ func TestAFailedWriteAfterTheCallerLeftIsNotCut(t *testing.T) {
 			})
 		})
 	}
+}
+
+// heldWrite is a connection whose write waits for release, then fails.
+type heldWrite struct {
+	net.Conn
+	entered, release chan struct{}
+}
+
+func (h *heldWrite) Write([]byte) (int, error) {
+	close(h.entered)
+	<-h.release
+	return 0, errors.New("connection reset by Python")
 }

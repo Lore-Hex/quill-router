@@ -725,15 +725,17 @@ and the read of the request's headers fall outside every phase: a small
     write (below 100 or above 999) counts as `none`: the caller gets no
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
-    context not done, no write to it failed, and no read of its request's
-    body failed, a read failing after Go's transport closed that body
-    aside) when the pass's outcome was
-    first known: when the call to Python failed (when a write of the request
-    to Python failed, for a request Python never answered), when Python
+    context not done and no write to it failed) when the pass's outcome was
+    first known: when the call to Python failed (when a read of the
+    caller's request body or a write of the request to Python failed, for
+    a request Python never answered), when Python
     answered with a
     status that cannot be written or a 101 the proxy will not switch to, when
     a read of Python's answer failed, when the proxy dropped Python's answer,
-    or else when the pass ended. `knowCaller` in
+    or else when the pass ended. A caller that hangs up partway through its
+    body fails that read before its request's context is done, so it reads
+    as present and the pass counts as `cut`: the count can overstate cuts,
+    never understate them. `knowCaller` in
     `fastpath/internal/edge/pass_timing.go` says how those readings are
     ordered. A 101 answer's
     tunnel, which Go's proxy copies itself, counts the pass aborted when a
