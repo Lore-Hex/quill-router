@@ -135,7 +135,7 @@ from trusted_router.fortanix_launch import (
     fortanix_launch_offer,
     launch_offer_facts,
 )
-from trusted_router.gateway_confidential_routes import listing_provider
+from trusted_router.gateway_confidential_routes import listing_provider, local_peanut_endpoint
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
@@ -3321,7 +3321,7 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
             f"{_HERO_STARTER}reaches every model in the catalog."
         )
     name = provider.name
-    if provider.slug == "hixtube" and credits_model_count and _verified_route_model(provider) == PEANUT_ID:
+    if credits_model_count and _has_trusted_peanut(provider):
         return HERO_FREE_TO_START, (
             "Test streaming with Hixtube Peanut, a low-latency, high-throughput text model "
             "running inside TrustedRouter's GCP gateway."
@@ -8126,9 +8126,17 @@ def _endpoint_provider_views(
     )
 
 
+def _has_trusted_peanut(provider: Provider) -> bool:
+    # Local execution is not evidence about the remote provider's security.
+    return provider.slug == "hixtube" and any(
+        local_peanut_endpoint(ep) and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
+        for ep in endpoints_for_model(PEANUT_ID)
+    )
+
+
 def _verified_route_model(provider: Provider) -> str | None:
     """A single verified endpoint is not an operator-wide endorsement."""
-    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED, "hixtube": PEANUT_ID}
+    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED}
     if provider.slug not in scoped:
         return None
     from trusted_router.gateway_confidential_routes import gateway_supports_floor
@@ -8138,7 +8146,7 @@ def _verified_route_model(provider: Provider) -> str | None:
         return None
     for endpoint in endpoints_for_model(model.id):
         if (
-            listing_provider(endpoint) == provider.slug
+            endpoint.provider == provider.slug
             and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
             and gateway_supports_floor(endpoint, (PRIVACY_TIER_CONFIDENTIAL,))
         ):
@@ -8151,10 +8159,6 @@ def _provider_view(provider: Provider) -> dict[str, object]:
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
     verified_route_model = _verified_route_model(provider)
-    trusted_peanut = verified_route_model == PEANUT_ID and any(
-        endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
-        for ep in endpoints_for_model(PEANUT_ID)
-    )
     route_kind = "embedding" if verified_route_model == PHALA_QWEN_EMBED else "text"
     confidential_verified = (
         provider.slug != "trustedrouter"
@@ -8197,11 +8201,9 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "confidential_compute_label": _policy_label(provider.provider_confidential_compute),
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
         "verified_route_model": verified_route_model,
-        "trusted_peanut": trusted_peanut,
         "confidential_inference_verified": confidential_verified or verified_route_model is not None,
         "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
         "confidential_inference_label": (
-            "Trusted on Hixtube Peanut only" if trusted_peanut else
             f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
         ),
@@ -8221,6 +8223,7 @@ def _provider_detail_view(
     served_models: list[dict[str, object]],
 ) -> dict[str, object]:
     view = _provider_view(provider)
+    view["trusted_peanut"] = _has_trusted_peanut(provider)
     view["served_model_count"] = len(served_models)
     view["credits_model_count"] = len(served_models)
     view["profile"] = PROVIDER_BRANDS.get(provider.slug)
@@ -8281,7 +8284,7 @@ def _provider_faq_items(
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
         )
-    elif verified_route_model == PEANUT_ID:
+    elif _has_trusted_peanut(provider):
         e2ee_answer = (
             "For Hixtube Peanut, TLS terminates in the same attested GCP gateway that runs the model. "
             "No remote Hixtube server receives the text. This applies only to hixtube/peanut."

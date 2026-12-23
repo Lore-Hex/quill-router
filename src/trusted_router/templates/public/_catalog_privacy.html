@@ -5,12 +5,8 @@
 {%- endmacro %}
 
 {% macro provider_privacy(provider) -%}
-{% if provider.trusted_peanut|default(false) %}
-<span class="pill good">Trusted · Peanut only</span>
-{% else %}
 {{ privacy_badges(provider.confidential_inference_verified, provider.zero_data_retention or provider.prepaid_zero_data_retention, 'ZDR · TR-funded' if provider.prepaid_zero_data_retention and not provider.zero_data_retention else 'ZDR', provider.trusted_provider, 'Verified · one route' if provider.verified_route_model else 'Verified') }}
 {% if not provider.confidential_inference_verified and not provider.zero_data_retention and not provider.prepaid_zero_data_retention %}<span class="pill">{{ provider.privacy_tier }}</span>{% endif %}
-{% endif %}
 {%- endmacro %}
 
 {% macro serving_provider_chip(provider, overflow=false) -%}

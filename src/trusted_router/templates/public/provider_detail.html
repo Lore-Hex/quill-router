@@ -71,6 +71,7 @@
         <tr id="model-{{ model.id }}">
           <td>
             <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}{{ epoch_note(model.id) }}
+            {% if provider.trusted_peanut and model.id == 'hixtube/peanut' %}<span class="pill good" data-privacy="trusted">Trusted</span>{% endif %}
             {% set score = speed_percentiles.get((model.id, provider.id)) %}
             {% if score %}<div class="lb-catalog-speed">Speed percentile ({{ percentile_window }}): {{ speed_percentile(score) }}</div>{% endif %}
             {% for retention in model.retention_policies %}
@@ -109,7 +110,7 @@
     {% if provider.id == 'trustedrouter' %}
     <p><strong>Gateway only.</strong> TrustedRouter's attestation covers the router. Compare <a href="/providers">upstream providers</a> for model inference privacy, or <a href="/trust">verify the gateway</a>.</p>
     {% elif provider.trusted_peanut %}
-    <p>Only <a href="/models/hixtube/peanut">Hixtube Peanut</a> is Trusted. Inference runs inside the attested GCP gateway. The separate Hixtube API never receives the text.</p>
+    <p><strong>Trusted on Hixtube Peanut only.</strong> Inference runs inside the attested GCP gateway. The separate Hixtube API never receives the text.</p>
     {% else %}
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
@@ -132,7 +133,7 @@
         <tr><th>Credits routes</th><td>{{ provider.credits_model_count }}</td></tr>
         {% if provider.id != 'trustedrouter' %}
         <tr><th>Zero data retention</th><td><span class="pill {% if provider.zero_data_retention or provider.prepaid_zero_data_retention %}good{% endif %}">{{ provider.zero_data_retention_label }}</span>{% if provider.zero_data_retention_scope_label %} <span class="provider-scope-note">{{ provider.zero_data_retention_scope_label }}</span>{% endif %}</td></tr>
-        <tr><th>Verified confidential inference</th><td><span class="pill {% if provider.confidential_inference_verified %}good{% endif %}">{{ provider.confidential_inference_label }}</span></td></tr>
+        <tr><th>Verified confidential inference{% if provider.trusted_peanut %} (remote API){% endif %}</th><td><span class="pill {% if provider.confidential_inference_verified %}good{% endif %}">{{ provider.confidential_inference_label }}</span></td></tr>
         {% endif %}
         <tr><th>Policy note</th><td>{{ provider.policy }}{% if provider.policy_url %}<br><a href="{{ provider.policy_url }}" rel="{{ provider.policy_url|provider_link_rel }}">Policy source</a>{% endif %}</td></tr>
         {% if provider.retention_notice %}
