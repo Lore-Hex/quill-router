@@ -660,13 +660,12 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 	}
 	stall := cmp.Or(cfg.startStall, StartStall)
 	defer p.watching(stall, ErrStartStalled)()
-	// The edge's start lines get a quarter of the parts' StartStall, one
-	// StartDeadline: the start's three Spanner calls after them (the ring's
-	// join, the members' and the switch's first reads) keep the other three,
-	// so lines that come late fail the process before it takes its ring row,
-	// not after it.
-	linesStall := stall / 4
-	linesDeadline := time.Now().Add(linesStall)
+	// The node joins the ring only within a quarter of the parts' StartStall,
+	// one StartDeadline, so the start's three Spanner calls from there (the
+	// ring's join, the members' and the switch's first reads) have the other
+	// three: a start held before the join, by its edge's start lines or
+	// anything else, fails before the node takes its ring row, not after.
+	p.joinWithin, p.joinBy = stall/4, time.Now().Add(stall/4)
 	// The edge and its pass totals start lines come before the admission node:
 	// one that cannot listen, has no upstream or stalls writing its start
 	// lines fails the process before the node takes its ring row and work
@@ -677,25 +676,16 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		} else {
 			// A stop while the lines are held ends the start here: the node
 			// takes no ring row it would only have to leave.
-			limit := time.NewTimer(time.Until(linesDeadline))
 			select {
 			case <-p.edgeStarted:
-			case <-limit.C:
 			case <-p.ctx.Done():
 			case <-ctx.Done():
 			}
-			limit.Stop()
 			if cfg.edgeLinesWaited != nil {
 				cfg.edgeLinesWaited()
 			}
 			// Lines written as the stop came may be the case chosen.
 			if p.ctx.Err() != nil || ctx.Err() != nil {
-				return
-			}
-			// Lines that came as their limit ran out are late, whichever case
-			// was chosen.
-			if !time.Now().Before(linesDeadline) {
-				p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, linesStall))
 				return
 			}
 		}
@@ -1021,6 +1011,11 @@ type parts struct {
 	// is made so start waits for its start lines before admission joins the
 	// ring.
 	edgeStarted <-chan struct{}
+	// joinBy is when the node's ring join must have begun, joinWithin after
+	// its parts' start (start), so the start's calls from there have the
+	// rest of StartStall; zero for no bound.
+	joinBy     time.Time
+	joinWithin time.Duration
 	// exit, when set, ends the process failStop after its first failure
 	// unless it has ended by then (Config.Exit, FailStop). Set before any
 	// part runs.
@@ -1333,6 +1328,10 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 				_ = ln.Close()
 			}
 		}()
+	}
+	// Late for the join, the node takes no ring row (start's joinBy).
+	if !p.joinBy.IsZero() && !time.Now().Before(p.joinBy) {
+		return fmt.Errorf("%w (%v, before the ring join)", ErrStartStalled, p.joinWithin)
 	}
 	node, err := p.join(cfg, s)
 	if err != nil {
