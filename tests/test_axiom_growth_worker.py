@@ -788,6 +788,8 @@ def test_paths_are_normalized_and_cardinality_bounded(raw, expected):
     ('/compare/models/openai/gpt-5.5/vs/z-ai/glm-5.3', '/compare/models/*'),
     ('/compare/models', '/compare/models'), ('/compare/openrouter?ref=x', '/compare/*'),
     ('/deepseek-api-privacy', '/deepseek-api-privacy'), ('/Free-LLM-API/', '/free-llm-api'),
+    # The provider marketplace keeps its own name; other provider pages stay grouped.
+    ('/providers/marketplace', '/providers/marketplace'), ('/providers/tinfoil', '/providers/*'),
 ])
 def test_model_comparisons_are_apart_from_competitor_pages_and_guides_are_named(raw, expected):
     assert m.safe_path(raw) == expected
