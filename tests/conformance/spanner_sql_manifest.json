@@ -5435,6 +5435,45 @@
           }
         }
       ]
+    },
+    "services.batch_history:_read_entity_tx:1": {
+      "fingerprint": "6044d59bbe40257fde4ef91ec3c3e5e09e0629c11f590cc833d8cfdbbaaa17f2",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "id": "STRING",
+            "kind": "STRING"
+          }
+        }
+      ]
+    },
+    "services.batch_zero:constants:1": {
+      "fingerprint": "1f46577c7ffa927b54480c7c3c284d0553c079c4a1cd8c07ccb17327d241494a",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "account": "STRING",
+            "authority": "STRING",
+            "authorization": "STRING",
+            "batch": "STRING",
+            "claim": "INT64",
+            "deadline": "TIMESTAMP",
+            "expires": "TIMESTAMP",
+            "fingerprint": "STRING",
+            "idx": "INT64",
+            "model": "STRING",
+            "owner": "STRING",
+            "provider": "STRING",
+            "quantity": "INT64",
+            "reference": "STRING",
+            "reservation": "STRING",
+            "scope": "STRING",
+            "workspace": "STRING"
+          }
+        }
+      ]
     }
   },
   "sinks": {
@@ -5651,7 +5690,9 @@
     "sealed_ready:_has_reservation_scope": "6df0d7cc3d366965f872c06c6e89b9931b662240be0d6b864cbca6f9c580d685",
     "sealed_ready:confirm_ready": "f0cb1b2025424b3aefe0edc1819c7ce17e4a693856f0c87a26b79677d50cbf96",
     "services.batch_creator:_write_admission": "cfa18888032da05078763dc446a9ed5f48d07d6e045ce8ba4635eee312e926d1",
-    "services.batch_provision:_insert_row": "3e3bad6930653d4118b22d8d660337105d43ccfe5fd4328a5530c2a335039696"
+    "services.batch_provision:_insert_row": "3e3bad6930653d4118b22d8d660337105d43ccfe5fd4328a5530c2a335039696",
+    "services.batch_history:_HistoryStore._read_entity_tx": "6044d59bbe40257fde4ef91ec3c3e5e09e0629c11f590cc833d8cfdbbaaa17f2",
+    "services.batch_zero:check_zero_booking": "90296b1db2290e9b763cb64d0454e3da856a2c086a25418c1082de2be492a984"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {
@@ -5731,19 +5772,19 @@
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:1": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:2": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:3": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:4": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:open_csv_export:1": {

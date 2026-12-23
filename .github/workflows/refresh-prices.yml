@@ -975,6 +975,58 @@ jobs:
             [ "$(elapsed)" -lt "${PUBLISH_DEADLINE}" ]
           }
 
+          # A failed base-ci plus its summary is not a provider failure.
+          # Inspect the exact attempt; an incomplete read or a mixed failure
+          # stays on the normal reproduce/quarantine path.
+          only_base_failed() {
+            local jobs
+            jobs=$(timeout -k 5 25 gh run view "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" \
+              --attempt "${attempt}" --json headSha,jobs) || return 1
+            jq -e --arg sha "${SNAPSHOT_SHA}" '
+              .headSha == $sha and
+              ([.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                | [.name, .conclusion]] | sort) == [["CI","failure"],["base-ci","failure"]]
+            ' <<<"${jobs}" >/dev/null
+          }
+
+          # Retrying the dependent check alone immediately reads the same
+          # red parent. Repair only the first failed *push* attempt on the
+          # exact main parent, once. Never retry PRs, dispatches or cancelled
+          # runs. The snapshot's own base-ci still has to observe success.
+          recover_base_ci() {
+            local base_run run_id retry
+            base_run=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" \
+              --workflow ci.yml --branch main --commit "${PUBLISH_BASE}" \
+              --json databaseId,headSha,event,status,conclusion,attempt \
+              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]') || return 1
+            jq -e --arg sha "${PUBLISH_BASE}" '.headSha == $sha' <<<"${base_run}" >/dev/null || return 1
+            if jq -e '(.status == "completed" and .conclusion == "success") or
+                     (.status == "queued" or .status == "pending" or .status == "in_progress")' \
+                     <<<"${base_run}" >/dev/null; then
+              return 0
+            fi
+            run_id=$(jq -er 'select(.event == "push" and .status == "completed" and
+              .conclusion == "failure" and .attempt == 1) | .databaseId | numbers' <<<"${base_run}") || return 1
+            rerun_time_left || return 1
+            echo "::warning title=Base CI retry::Retrying failed jobs of main CI ${run_id} for ${PUBLISH_BASE}"
+            timeout -k 10 120 gh run rerun "${run_id}" --failed --repo "${GITHUB_REPOSITORY}" || \
+              echo "::warning::Checking whether the base CI retry started despite the request error"
+            # Do not race the previous red result or request another retry
+            # on an ambiguous response. base-ci waits for the final verdict.
+            for retry in 1 2 3 4; do
+              if timeout -k 5 25 gh run view "${run_id}" --repo "${GITHUB_REPOSITORY}" \
+                   --json headSha,attempt,status,conclusion | jq -e --arg sha "${PUBLISH_BASE}" '
+                   .headSha == $sha and .attempt == 2 and
+                   (.status == "queued" or .status == "pending" or .status == "in_progress" or
+                    (.status == "completed" and .conclusion == "success"))
+                 ' >/dev/null; then
+                return 0
+              fi
+              sleep 15
+            done
+            return 1
+          }
+
           # Whether the failed tests of ci run $1 fail again offline on
           # SNAPSHOT_SHA, the exact tree it tested, and pass on the published
           # data it replaced (scripts/pricing/quarantine.py reproduce). On
@@ -1337,6 +1389,20 @@ jobs:
                     ci_passed=1
                     break
                   fi
+                  base_only=""
+                  if [ "${conclusion}" = failure ] && only_base_failed; then
+                    fetch_main
+                    if [ "$(git rev-parse origin/main)" != "${PUBLISH_BASE}" ]; then
+                      echo "base-ci failed on superseded ${PUBLISH_BASE}; checking a fresh round on main"
+                      ci_superseded=1
+                      break
+                    fi
+                    if [ -n "${ci_rerun_attempt}" ] || ! rerun_time_left; then
+                      echo "::error title=Base CI::Snapshot ${ci_run_id} blocked by ${PUBLISH_BASE}; no further retry"
+                      exit 1
+                    fi
+                    base_only=1
+                  fi
                   # With no time left for a reproduction or a rerun (nothing
                   # could wait for it), the failure goes to the quarantine
                   # step as it is.
@@ -1345,7 +1411,11 @@ jobs:
                       echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed with no time left to reproduce or rerun it"
                     else
                       reproduce_started=$(uptime_now)
-                      if failure_reproduces "${ci_run_id}"; then
+                      if [ -n "${base_only}" ] && ! recover_base_ci; then
+                        echo "::error title=Base CI::Cannot safely retry main CI for ${PUBLISH_BASE}; snapshot withheld"
+                        exit 1
+                      fi
+                      if [ -z "${base_only}" ] && failure_reproduces "${ci_run_id}"; then
                         echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
                       else
                         ci_poll_limit=$(( ci_poll_limit - $(since "${reproduce_started}") / 15 ))

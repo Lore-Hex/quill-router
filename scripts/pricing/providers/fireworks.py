@@ -40,6 +40,7 @@ SLUG = "fireworks"
 URL = "https://docs.fireworks.ai/serverless/pricing.md"
 MODELS_URL = "https://api.fireworks.ai/inference/v1/models"
 GLM53_PRICING_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3"
+GLM53_FLASH_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3-flash"
 M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
 FLASH_1214_URL = "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214"
 NATIVE_SEARCH_DOC = "https://docs.fireworks.ai/guides/querying-embeddings-models.md"
@@ -97,6 +98,7 @@ _DISPLAY_NAMES = {
     "z-ai/glm-5.3": "GLM 5.3",
     "z-ai/glm-5.3-fast": "GLM 5.3 Fast",
     "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
+    "z-ai/glm-5.3-flash-ultrafast": "GLM 5.3 Flash Ultra-fast",
     "z-ai/glm-5.3-flash-flex": "GLM 5.3 Flash Flex",
     "z-ai/glm-5.3-flex": "GLM 5.3 Flex",
     "z-ai/glm-5.3-spot": "GLM 5.3 Spot",
@@ -127,6 +129,7 @@ _NATIVE_TO_CANONICAL = {
     "accounts/fireworks/models/glm-5p3": "z-ai/glm-5.3",
     "accounts/fireworks/routers/glm-5p3-fast": "z-ai/glm-5.3-fast",
     "accounts/fireworks/models/glm-5p3-flash": "z-ai/glm-5.3-flash",
+    "accounts/fireworks/routers/glm-5p3-flash-ultrafast": "z-ai/glm-5.3-flash-ultrafast",
     # Flex (slower, half price) and Spot (best effort, half price) are chosen
     # by model id: docs.fireworks.ai/serverless/serverless-modes, checked
     # 2026-11-28. Spot has no availability guarantee and does not fall back to
@@ -319,12 +322,17 @@ def fetch() -> ProviderPricingResult:
         )
     # The operator catalog and per-mode cards can lead the serverless table.
     # The US tier needs its own published row, not the global Standard card.
-    card_modes = {DEEPSEEK_FLASH_1214: "Standard", DEEPSEEK_FLASH_1214 + "-ultrafast": "Ultra-fast"}
-    missing_cards = (card_modes.keys() & live_model_ids) - result.prices.keys()
-    if missing_cards:
-        html = _price_card(FLASH_1214_URL)
-        for mid in missing_cards:
-            result.prices[mid] = _parse_mode_price(html, UPSTREAM_ID_MAP[mid], card_modes[mid])
+    card_sources = {}
+    for url, modes in (
+        (FLASH_1214_URL, {DEEPSEEK_FLASH_1214: "Standard", DEEPSEEK_FLASH_1214 + "-ultrafast": "Ultra-fast"}),
+        (GLM53_FLASH_URL, {"z-ai/glm-5.3-flash-ultrafast": "Ultra-fast"}),
+    ):
+        missing = (modes.keys() & live_model_ids) - result.prices.keys()
+        if missing:
+            html = _price_card(url)
+            for mid in sorted(missing):
+                result.prices[mid] = _parse_mode_price(html, UPSTREAM_ID_MAP[mid], modes[mid])
+                card_sources[mid] = url
     verified_launch_ids = VERIFIED_PRICED_LAUNCH_MODELS.intersection(result.prices)
     native_rows, native_prices = _native_protocol_rows(source_rows, result.prices.pop("fireworks/rune", None))
     routable_model_ids = live_model_ids | verified_launch_ids
@@ -353,8 +361,8 @@ def fetch() -> ProviderPricingResult:
         discovered[fast_model_id]["pricing_source"] = GLM53_PRICING_URL if used_fast_price_card else URL
     if flash_id in discovered:
         discovered[flash_id]["pricing_source"] = M31_FLASH_PRICING_URL if used_flash_card else URL
-    for mid in missing_cards & discovered.keys():
-        discovered[mid]["pricing_source"] = FLASH_1214_URL
+    for mid in card_sources.keys() & discovered.keys():
+        discovered[mid]["pricing_source"] = card_sources[mid]
     # A verified launch exception is allowed to precede the account model-list
     # feed, but only while the first-party pricing page still publishes it.
     for model_id in verified_launch_ids - set(discovered):

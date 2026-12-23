@@ -1797,8 +1797,7 @@ machines are removed, each machine by a change of its own; after each removal
 `fastpathctl closed ADDRESS` exits 0 again, and ten minutes after the last one
 the table is read whole again. It is read whole once more before the first
 workspace is marked after a hand-over: a process that stays can keep a settle
-of a pack that a node which went finished, and tell of it to nobody. That read
-is still owed for the hand-over of December 2026.
+of a pack that a node which went finished, and tell of it to nobody.
 
 **Marks wait for every auditor to have the flag.** A node without it finishes a
 marked settle's pack without its settlement rows (it still publishes the
@@ -2010,16 +2009,19 @@ with, so no setting changes one that is open. Whom new marks go to is
    while the pages are read, below the last id that a page ended at.
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every region: one workspace by name; a tenth (`10`), with the
-name kept; and all (`100`). A hundredth of what a size would mark stays with
+its deploy to every region: a tenth (`10`), and then all (`100`). The
+design's first size, one workspace by name, is not used for this step: the
+owner chose to begin at a tenth (2026-12-22). Each size has its own numbers
+and its own day, and all is marked only after the tenth's day has counted. A
+hundredth of what a size would mark stays with
 Python at every size, as the reference. A node takes the new list with its next
 edge policy, within two minutes of the last region's deploy: a size begins
 then, and the time is written down. The same deploy ends with the settle drain's,
 which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
 The drain's worker writes most leased settles' records, and until it is deployed
-it counts the hundredth by the list before, which only lowers that count. The
-one workspace is one of some thousands of stream settles a day, since a thousand
-of them leave about ten to the hundredth, which needs ten.
+it counts the hundredth by the list before, which only lowers that count. A
+size's numbers need, among the four below, a thousand settles that the
+auditor wrote (1) and ten in the hundredth (4).
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
 the time from its start, S, to its end, E. S is the first tenth minute at or
@@ -2305,17 +2307,10 @@ with S the start and E the end:
 A day that counts has more to it (section 8.1): nothing that pages did, which is
 the list below, and every count was reported for every ten minutes.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours.** It begins two minutes after the last region's deploy of its list
-has ended, and that time, not the one at which the workspace had its numbers,
-is what the twelfth hour is held to: a workspace that has them at the twelfth
-hour leaves a tenth that begins after it. So the workspace's size is closed off,
-with its four numbers, early enough for the deploy, the tenth is marked with
-nothing paged and no difference so far, has the rest of the day, twelve hours at
-least, and has its own four numbers, of the time since it began, by the day's
-end. If the tenth cannot begin by the twelfth hour, the day is the workspace's
-alone: the tenth is marked when it ends and has the next day, and all the day
-after that.
+**Each size has its own day.** The tenth is closed off with its four numbers
+and its day counted before all is marked, and all has the next day at the
+earliest. The design's shared day of a first workspace and a tenth does not
+arise, since this step has no size of one workspace.
 
 **While any row is marked**, all of these hold, and a day with one that does not
 is not a day that counts:
@@ -3218,6 +3213,517 @@ the row refused by one of those rules.
 
 Before any node goes back to a release before that one, set it to false, and wait
 for that deploy in every region.
+
+## Marking heartbeats
+
+A leased stream whose authorization carries the second mark (`lease_mark =
+'settle,hb'`) at admission has its heartbeats handled by its lease's owner
+instead of the row's transaction (`docs/design/fast-admission-terminals.md`
+section 5.2, and section 8, step 12). The second mark is set only beside the
+first mark (`settle`), once at admission, and never changes on an open row.
+Because heartbeats no longer extend `tr_reservation.expires_at`, a
+second-marked stream's reservation expires at `fastpath_end_of_life` plus 300
+seconds from admission. Whom new second marks go to is
+`TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` and
+`TR_FASTPATH_HEARTBEAT_MARK_PERCENT`, in `scripts/deploy/fastpath_lists.sh`.
+Every workspace named on the list must be covered by the pilot and already have
+its settles marked; any non-zero percent requires
+`TR_FASTPATH_SETTLE_MARK_PERCENT=100`.
+
+**Everything that reads a second mark is live before the first one.** In order:
+
+1. **The policy's second mark list reaches every node before the routers
+   publish it.** Every serving node and the load generator run a release with
+   step 12's readers (`f2d71bb2e`, `#3802`, or later), which reads
+   `fastpath_heartbeat_mark_workspaces` and `fastpath_heartbeat_mark_percent`
+   in the signed edge policy and accepts `SettleOf.Endpoint` on `/v1/settle`
+   for a second-marked open row whose settle names a retired endpoint. An older
+   node refuses the whole edge policy once either member is published and
+   refuses a settle that names `Endpoint`.
+   **Gate:** on every serving node, `/opt/fastpath/release` is the pinned
+   commit in `infra/fastpath.tf`, the running binary matches the installed
+   `/opt/fastpath/fastpath` (step 3 of "Taking a pinned release"), and the
+   node's `fastpath edge policy:` minute line shows fresh signed policies
+   installing with no parse refusal. On the load generator
+   (`tr-fastpath-loadgen`), which has no `fastpath` systemd unit and installs
+   only `loadgen`, `fastpathwatch`, and `load-mix.json` (`infra/fastpath.tf`),
+   verify `/opt/fastpath/release` against the pinned commit and check all three
+   installed artifacts against the release's verified `SHA256SUMS`:
+
+   ```bash
+   (
+     set -euo pipefail
+     release="$(cat /opt/fastpath/release)"
+     pin="$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release)"
+     sums_want="$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release-sums-sha256)"
+     [ "$release" = "$pin" ]
+     echo "loadgen release: $release"
+     tmp="$(mktemp -d)"
+     trap 'rm -rf "$tmp"' EXIT
+     gcloud storage cp "gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/${release}/SHA256SUMS" "$tmp/SHA256SUMS"
+     echo "${sums_want}  ${tmp}/SHA256SUMS" | sha256sum -c -
+     awk '$2 == "loadgen" || $2 == "fastpathwatch" || $2 == "load-mix.json" { if (!seen[$2]++) print $1 "  /opt/fastpath/" $2 }' "$tmp/SHA256SUMS" > "$tmp/want.sums"
+     test "$(wc -l < "$tmp/want.sums")" -eq 3
+     sha256sum -c "$tmp/want.sums"
+   )
+   ```
+
+   Confirm the printed `release` equals `local.fastpath_release` in
+   `infra/fastpath.tf`. `tests/test_fastpath_marked_heartbeats_fleet.py` holds
+   the pinned release to reading both policy members and `SettleOf.Endpoint`.
+2. **Step 8's settle marks, step 9's heartbeat rule comparison, step 11's edge
+   settle answers, and the reference-difference alert are live.**
+   `TR_FASTPATH_HEARTBEAT_FIELDS=true`, `TR_FASTPATH_HEARTBEAT_RULES=true`,
+   `TR_FASTPATH_FULL_RECORD=true`, `TR_FASTPATH_MARKED_SETTLES=true`,
+   `TR_FASTPATH_SETTLE_FOLLOWUPS=true`, and `TR_FASTPATH_EDGE_SETTLES=true` are
+   on in every region. Step 8's settle marks already cover any workspace to be
+   second-marked (or are at 100 percent before any non-zero heartbeat mark
+   percent). Step 11 (Go answering settles across one workspace, a tenth, and
+   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and its two qualifying days
+   closed off) is live and complete before the first second mark (design
+   section 8). The control-plane alert `heartbeat_divergence` in
+   `infra/fastpath_control_plane_alerts.tf` is applied so both
+   `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ` page
+   (design section 8.1).
+3. **The routers of every region roll out with `TR_FASTPATH_MARKED_HEARTBEATS=true`
+   and nobody second-marked.** `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` is `""`
+   and `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` is `"0"` in
+   `scripts/deploy/fastpath_lists.sh`. Only `trusted-router` (the four regions
+   in `TR_CONTROL_PLANE_REGIONS`) reads these three settings;
+   `trusted-router-settle-drain`, `trusted-router-public`, and
+   `trusted-router-fastpath-enabler` read none of them. With the switch on and
+   nobody marked, the signed edge policy leaves both second-mark members out,
+   Python adds `X-TR-Heartbeat-Refusal-By` to heartbeat refusals, and no stream
+   gets the second mark yet.
+   **Gate:** every active `trusted-router` revision in all four regions prints
+   `['true']`, and no older router revision still has instances left (checked
+   with `instances_left.py --expect 4` as in "Stopping heartbeat marks, and
+   going back", step 5):
+
+   ```bash
+   for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
+     trusted-router/southamerica-east1; do
+     rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || continue
+     echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_MARKED_HEARTBEATS"])')"
+   done
+   ```
+
+4. **Step 12's gate has passed on the releases that run, during step 11.**
+   Before the first second mark:
+   - the synthetic match has passed on the releases being gated (the corpus,
+     the calendar including a stream at the reservation's longest life, and the
+     faults; design section 8.1);
+   - step 11 is live and its qualifying day is closed off;
+   - a counted 24-hour gate day of `heartbeat_rules`, taken as one of step 11's
+     qualifying days (never while step 11 is still off), has passed under
+     "Closing off a heartbeat gate day, or a size" below; and
+   - section 4.6's latency checks hold for that day (no section 4.6 page fired,
+     99 percent of timed full records ready and written under 30 seconds, and
+     zero `over_2m` and zero `untimed` in `close_off.py windows`).
+
+**Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
+its deploy to every `trusted-router` region: one workspace by name and then a
+tenth (`10`, with the name kept, requiring `TR_FASTPATH_SETTLE_MARK_PERCENT=100`)
+in the first day, and all (`100`) in the second day. At every size, a hundredth
+of the marked stream authorizations that step 12 would give the second mark is
+left with `lease_mark = 'settle'` on Python's row path as the reference
+(`fastpath_shares.held_back(authorization_id, 12)`), and its compared heartbeat
+outcomes (`same` and `differs`) are counted in `held_back={...}` on
+`metric=heartbeat_rules` keyed by end word and UTC admission hour
+(`<word>@YYYY-MM-DDTHH`). Counting by admission hour lets `--size` include only
+streams admitted in UTC hours starting at least 60 seconds after S (the
+`HELD_BACK_CLOCK_SKEW_MS` clock-skew guard, so with S at 11:00 UTC the first
+credited admission hour is 12:00), excluding streams admitted before the size
+began and failing closed if `created_at` cannot be read. Every node
+takes the new signed edge policy within two minutes of the last region's deploy
+(the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
+written down. Choose the first size's workspace busy enough to serve at least
+1,000 second-marked owner verdicts (`heartbeat_marked`) and compare at least 10
+of its post-S hundredth on its own.
+
+**The first two sizes share a day only if the tenth begins in the day's first
+twelve hours, and every size transition keeps continuous 24-hour coverage.**
+The tenth begins two minutes after the last region's deploy of its list has
+ended, and that time is what the twelfth hour is held to. Close off the one
+workspace's size `[S1, E1)` early enough for the tenth's deploy, verifying its
+`--size` counts, `heartbeat-apart`, zero alerts, and section 4.6 latency checks
+(step 4 below: closing off delayed work past `E1` to find `R`, covering windows
+from `floor_10m(S1)` through `window_of(R)`, and verifying 99 percent of timed
+full records under 30 seconds, zero `over_2m`, and zero `untimed` via
+`close_off.py windows --size-end`) before advancing to the tenth. Once the
+tenth starts at S2 (within the first twelve hours of Day 1 `[D0, D0 + 24h)`),
+close off the tenth over `[S2, D0 + 24h)` with `--size` and `heartbeat-apart`,
+and also run `comparison_day.py --of heartbeat --size` (with `heartbeat-apart`)
+over the full unbroken 24 hours `[D0, D0 + 24h)` so the transition interval
+`[E1, S2)` between the first size's close-off and the tenth's start is checked
+with no gap. Check section 4.6 latency bounds over Day 1 (step 4 below) before
+advancing to all (`100`). Similarly, across any transition between the end of
+Day 1 (`D1`) and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over
+`[S3, S3 + 24h)` for its own size counts and also verify the continuous span
+`[D1, S3 + 24h)` (zero errors, zero `differs`, continuous ten-minute
+reporting, and `heartbeat-apart`) so no failure during `[D1, S3)` can escape.
+If the tenth cannot begin by the twelfth hour, the first day is the workspace's
+alone, the tenth takes the next day, and all takes the day after that, keeping
+continuous coverage across each transition the same way.
+
+### Closing off a heartbeat gate day, or a size
+
+Step 12's gate (`docs/design/fast-admission-terminals.md` section 8, step 12,
+and section 8.1) closes off either a 24-hour gate day `[S, E)` or a size window
+`[S, E)` (where E is chosen and written down before reading, with the mark list
+unchanged until close-off finishes).
+
+1. **Read `heartbeat_rules` logs and the platform's served timestamps whole.**
+   Take the logs from ten minutes before S to ten minutes after E, and run the
+   reader only if each read exited 0 and returned fewer lines than its limit
+   (if a read hits its limit, raise `--limit` and the number in `test` and read
+   again). Always read logs up to `E + 10m` for the specific window being closed
+   off rather than reusing a longer full-day export, because
+   `comparison_day.py` takes each process's first complete post-end line and a
+   process starting after `E` in a longer export can fail the earlier size.
+
+   For the 24-hour gate day example (`2026-12-28T10:30:00Z` to
+   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:40:00Z` and served
+   timestamps over `[S, E)`:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
+     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules.txt \
+     && test "$(wc -l < hb_rules.txt)" -lt 200000
+   ```
+
+   Take the served timestamps for `POST /internal/gateway/heartbeat` on
+   `trusted-router` over `[S, E)` into `hb_served.txt` (each line `<instance>
+   <timestamp>` in RFC 3339 UTC):
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND httpRequest.requestMethod="POST"
+     AND httpRequest.requestUrl:"/internal/gateway/heartbeat"
+     AND timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-29T10:30:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp)' > hb_served.txt \
+     && test "$(wc -l < hb_served.txt)" -lt 200000
+   ```
+
+   For the six-hour size example ending at `2026-12-28T16:30:00Z`, cut off the
+   logs at `2026-12-28T16:40:00Z` and the served timestamps at
+   `2026-12-28T16:30:00Z` into their own size files:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
+     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
+     && test "$(wc -l < hb_rules_size.txt)" -lt 200000
+   ```
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND httpRequest.requestMethod="POST"
+     AND httpRequest.requestUrl:"/internal/gateway/heartbeat"
+     AND timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-28T16:30:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 \
+     --format='value(labels.instanceId,timestamp)' > hb_served_size.txt \
+     && test "$(wc -l < hb_served_size.txt)" -lt 200000
+   ```
+
+2. **Check completeness, zero errors, and traffic counts.**
+   For a gate day (24 hours from `--start`), pass repeatable `--earlier N` (up
+   to seven prior gate days once the comparison has run a day) and
+   `--explained PROCESS` for any process or instance ended by force (at most
+   five, each verified in Cloud Run's instance log as nothing a compared
+   heartbeat did). Save the reader's JSON summary to `hb-comparison.json` so
+   step 3 binds `apart.txt` to its reported `start`, `end`, `apart` count, and
+   `apart_sha256` digest of the sorted authorization list:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat \
+     --start 2026-12-28T10:30:00Z --served hb_served.txt \
+     --apart apart.txt hb_rules.txt > hb-comparison.json
+   ```
+
+   It exits 0 only when every heartbeat that arrived in its day has its end in
+   the closed heartbeat vocabulary and none ended `failed` or `differs`
+   (including boundary differences reflected across `[S, E)`'s closing lines,
+   or `answered` or `asked`), `hb_served.txt` has at least one in-window
+   request and every serving instance reported every ten minutes, at most five
+   processes were ended by force and each is explained, every `apart` line is
+   numbered without gaps, and at least 1,000 heartbeats (and half the mean of
+   up to seven earlier days) were compared.
+
+   For a size from S to E, run the same reader with `--size --end` on the
+   size-specific log (`16:40` cutoff) and served (`16:30` cutoff) exports:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size \
+     --start 2026-12-28T10:30:00Z --end 2026-12-28T16:30:00Z \
+     --served hb_served_size.txt --apart apart.txt hb_rules_size.txt > hb-comparison.json
+   ```
+
+   It enforces every completeness, vocabulary, held-back increment, clock-skew,
+   and zero-error check above over `[S, E)`, and exits 0 only when at least
+   1,000 second-marked heartbeats received an owner verdict (`heartbeat_marked`,
+   excluding Python pure-check refusals, `decided`, `deadline_passed`,
+   `invalid`, refusals without an expected hold rule, and owner-unavailable
+   503s) strictly within `[S, E)` (`served >= 1000`) and at least 10 step-12
+   held-back heartbeats from streams admitted in UTC hours starting at least 60
+   seconds after S and before E (`[S + 60s, E)`, the clock-skew guard, so with
+   S at 11:00 UTC the first credited hour is 12:00) were compared strictly
+   within `[S, E)` (`held_back_compared >= 10`).
+
+3. **Check every stream counted apart ended in its lease's books in time.**
+   `apart.txt` names each stream with a heartbeat that ended `no_verdict`,
+   `decided`, `other_sequence`, or `not_asked`. Wait until at least 15 minutes
+   past the last hold's `end_of_life` (or 2 hours 31 minutes past the lease's
+   `expiry` for a lease whose owner crashed before logging the hold). If
+   `hb-comparison.json` reports `"apart": 0` and `apart.txt` is empty, skip the
+   two Spanner queries and run `heartbeat-apart` with `--start S --end E
+   --comparison hb-comparison.json --apart apart.txt` alone. Otherwise read the
+   authorizations, their admission fields, and their leases by primary key (up
+   to 500 ids per file, low priority):
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
+     --sql="SELECT a.authorization_id, a.workspace_id, a.key_hash, a.reservation_id, a.estimated_microdollars, COALESCE(a.idempotency_fingerprint, JSON_VALUE(a.payload, '$.idempotency_fingerprint')) AS idempotency_fingerprint, JSON_VALUE(a.payload, '$.idempotency_key') AS idempotency_key, a.lease_mark, JSON_VALUE(a.payload, '$.lease_mark') AS payload_lease_mark, a.lease_id, JSON_VALUE(a.payload, '$.fastpath_envelope') AS fastpath_envelope, JSON_VALUE(a.payload, '$.fastpath_end_of_life') AS fastpath_end_of_life, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version FROM tr_gateway_authorization a LEFT JOIN tr_lease l ON l.workspace_id = a.workspace_id AND l.lease_id = a.lease_id WHERE a.authorization_id IN ('AUTH1', 'AUTH2')" \
+     > apart-auths-1.json
+   ```
+
+   Then read every distinct `(workspace_id, lease_id)` returned above from
+   `tr_lease`, `tr_lease_winners`, `tr_lease_hold`, and any reap rows in
+   `tr_lease_drain` (along with every distinct `authorization_id` in
+   `tr_lease_drain`) in one strong read by primary key (up to 50 leases per
+   file, low priority). Returning the lease's own `state`, `close_kind`,
+   `expiry`, `closed_at`, `lease_commit_version`, `holds_listed_seq`,
+   `boundary_seq`, `gap_seq`, `pack_count`, `hold_count`, `drain_auth_count`,
+   raw `p.pack` bytes, all `kind = 'reap'` drain rows, all distinct
+   `tr_lease_drain` authorization IDs, and all remaining `tr_lease_hold` rows
+   in one read binds pack, drain, and hold enumeration to the lease's closure,
+   boundary, gap, listing state, and commit version at the same read timestamp,
+   preserves pack version and winner work for strict decoding as Go
+   `decodePackStrict` does, confirms no credited hold remains in
+   `tr_lease_hold`, confirms no undecided drain terminal exists on a closed
+   lease (`store/close.go`), and supplies the drain evidence to cross-check
+   every auditor reap (both snapshot reaps and zero reaps):
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
+     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version, holds_listed_seq, boundary_seq, gap_seq FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, l.holds_listed_seq, l.boundary_seq, l.gap_seq, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, (SELECT COUNT(*) FROM tr_lease_hold h2 WHERE h2.workspace_id = l.workspace_id AND h2.lease_id = l.lease_id) AS hold_count, (SELECT COUNT(DISTINCT d2.authorization_id) FROM tr_lease_drain d2 WHERE d2.workspace_id = l.workspace_id AND d2.lease_id = l.lease_id) AS drain_auth_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS boundary_seq, CAST(NULL AS INT64) AS gap_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS hold_count, CAST(NULL AS INT64) AS drain_auth_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap' UNION ALL SELECT DISTINCT 'drain_auth' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS boundary_seq, CAST(NULL AS INT64) AS gap_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS hold_count, CAST(NULL AS INT64) AS drain_auth_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id UNION ALL SELECT 'hold' AS row_kind, h.workspace_id, h.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS boundary_seq, CAST(NULL AS INT64) AS gap_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS hold_count, CAST(NULL AS INT64) AS drain_auth_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, h.authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l JOIN tr_lease_hold h ON h.workspace_id = l.workspace_id AND h.lease_id = l.lease_id" \
+     > apart-winners-1.json
+   ```
+
+   Pass `--start`, `--end`, `hb-comparison.json`, `apart.txt`, and all batch
+   files to `close_off.py heartbeat-apart`, matching the exact `[start, end)`
+   window that step 2 wrote to `hb-comparison.json`. For the 24-hour day
+   example above (ending `2026-12-29T10:30:00Z`):
+
+   ```bash
+   python3 scripts/fastpath/close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z \
+     --end 2026-12-29T10:30:00Z --comparison hb-comparison.json \
+     --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
+   ```
+
+   For the size example above (ending `2026-12-28T16:30:00Z`), pass the same
+   `--end` that `comparison_day.py --size` used:
+
+   ```bash
+   python3 scripts/fastpath/close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z \
+     --end 2026-12-28T16:30:00Z --comparison hb-comparison.json \
+     --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
+   ```
+
+   It exits 0 only when `hb-comparison.json` passed for heartbeat on the exact
+   `[start, end)` window, `apart.txt` is sorted and matches `apart` and
+   `apart_sha256`, every apart row binds uniquely to its own valid stream
+   envelope, microsecond-matched `fastpath_end_of_life` (`gwauth.EndOfLifeText`),
+   agreeing `lease_mark` and `payload_lease_mark`, and row admission digest
+   (`marks.Admission`, checked as `frontdoor.go` does and required for marked
+   rows), every queried lease in the winners export is bound to the
+   authorization export's closure and `lease_commit_version` with complete pack
+   coverage decoded strictly as Go `decodePackStrict` does, and every
+   authorization has either:
+   - a single winner in `tr_lease_winners` (`settle`, `refund`, `release`, or a
+     `reap` backed by valid section 8 evidence: either a snapshot reap with
+     `snap > 0`, valid `counts`, and valid `endpoint`, confirmed by its matching
+     `tr_lease_drain` row when `from_drain` is true, or a drain zero reap with
+     `charge = 0` confirmed by its `tr_lease_drain` row with
+     `snapshot_owner_seq = 0`) with `work_done_at` non-null and no later than
+     its envelope's full `end_of_life` plus 15 minutes, or
+   - no winner and an unlisted lease (`holds_listed_seq IS NULL`) observed
+     closed by the auditor (`state = 'closed'`, `close_kind = 'auditor'`) in
+     the winners export itself with `closed_at` no earlier than `expiry` plus
+     2 hours 21 minutes (`MaxLife` 2 h 20 m plus `Grace` 1 m) and no later than
+     `expiry` plus 2 hours 31 minutes (+ `DrainOverdue` 10 m).
+
+   Exit 1 means one or more streams failed the gate; exit 2 means an input file
+   was truncated, incomplete, malformed, stale, mismatched to the window or
+   `apart_sha256`, duplicate, contradictory, or missed a lease or pack. Keep
+   `hb-comparison.json`, `apart.txt`, `apart-auths-*.json`, and
+   `apart-winners-*.json` on the operator's machine; write down only the
+   summary counts.
+
+4. **Check section 4.6 latency bounds and include delayed work.**
+   For every gate day and every heartbeat size `[S, E)`:
+   - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
+     day, or a size" with `E` as the end: `close_off.py age --end E age.json`
+     to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     `closeoff-2.json`, and so on) after `T` checked with `close_off.py
+     waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
+     that last store read returned, and wait about 20 minutes after `R` so the
+     record comparer has finished reading `window_of(R)`.
+   - **Select covering windows for a size starting within a minute.** A
+     heartbeat size starts two minutes after the last region's deploy (for
+     example, `S = 2026-12-28T10:32:17Z`), which need not sit on a ten-minute
+     boundary. Choose covering windows by flooring `S` down to its containing
+     ten-minute boundary (`W_start = floor_10m(S)`, here `2026-12-28T10:30:00Z`)
+     and reading through `window_of(R)`. Read `fastpath_journal` comparer lines
+     whole from `timestamp >= W_start` onward into `windows.txt` using the
+     whole-read log command in step 3 of "Closing off a day, or a size" (with
+     `wc -l < limit`).
+   - **Determine the timed-full-record denominator.** Do not use `--of` for a
+     heartbeat size: `--of` represents step 8's count of marked settles and
+     enforces `compared >= N + 10`. For a 24-hour gate day aligned to a
+     ten-minute boundary, run `close_off.py windows --from S --through R
+     --day-end E windows.txt`. For any arbitrary heartbeat size `[S, E)`
+     (including a mid-minute start like `10:32:17Z` or a duration shorter than
+     24 hours), run `close_off.py windows` with `--size-end`:
+
+     ```bash
+     python3 scripts/fastpath/close_off.py windows --from 2026-12-28T10:32:17Z \
+       --through 2026-12-28T16:45:00Z --size-end 2026-12-28T16:32:17Z windows.txt
+     ```
+
+     It checks every covering window from `floor_10m(S)` (`10:30:00Z`) through
+     `window_of(R)` (`16:40:00Z`) for completeness, zero `differing`,
+     `record_missing`, `row_missing`, `over_2m`, and `untimed`, `python_short`
+     within `--too-large`, and total `late` full records (including delayed
+     work settled before `E` whose packs finished up to `R`). Its section 4.6
+     denominator (`hundredth_of`) is `timed - short_timed` (timed full records)
+     summed only over complete ten-minute windows wholly inside `[S, E)` (from
+     `ceil_10m(S)`, here `10:40:00Z`, through `floor_10m(E)`, here ending
+     `16:30:00Z`), so quick settles before `S` or after `E` never inflate the
+     denominator while any late record in the covering windows counts against
+     the size.
+
+**While any stream is second-marked**, all of these hold, and a day or size
+with one that does not is not a day that counts:
+
+- None of `heartbeat_divergence` (which pages on both
+  `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ`),
+  `leased_reap_overdue`, `settled_without_intent`, `drain_overdue`,
+  `pending_work_overdue`, `settle_quarantined`, `record_compare_diff`,
+  `record_compare_late`, or the settle follow-ups' two alerts has fired
+  (`fastpath-alerts.md`).
+- No `fastpath.heartbeat_rules_differ` line has appeared, and
+  `comparison_day.py --of heartbeat` reports zero `differs` and zero `failed`.
+- Section 4.6 latency checks hold over the day or size (step 4 above): delayed
+  work is closed off through `R`, every covering window from `floor_10m(S)`
+  through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and
+  99 percent of timed full records (`timed - short_timed` over the complete
+  windows inside `[S, E)`) are ready and written under 30 seconds in
+  `close_off.py windows`.
+- The number of open second-marked rows goes down as well as up and stays
+  small, read by its index `tr_gateway_authorization_by_mark`:
+
+  ```bash
+  gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+    --project=quill-cloud-proxy --priority=low --timeout=10s \
+    --sql="SELECT COUNT(*) AS open_second_marked FROM tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_mark} WHERE lease_mark = 'settle,hb' AND settled = FALSE"
+  ```
+
+- `leased_wire` counts settled second-marked streams under `seq=lease`, and
+  `fastpath owner:` (`settle_seq_*`) and `fastpath drain_settle_seq:` keep
+  reporting stream heartbeat sequence classes (`fastpath-terminal-counts.md`,
+  `fastpath-alerts.md`).
+
+### Stopping heartbeat marks, and going back
+
+To stop in a hurry, set `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=""` and
+`TR_FASTPATH_HEARTBEAT_MARK_PERCENT="0"` in `scripts/deploy/fastpath_lists.sh`
+and deploy `trusted-router` to every region. New streams stop receiving the
+second mark within two minutes of the last region's deploy (the edge policy's
+60 s lifetime plus refresh margin). Live second-marked streams keep
+`lease_mark = 'settle,hb'` and finish on the lease. This is enough for a fault
+in second-marked heartbeats and is all that is done in a hurry.
+
+**`TR_FASTPATH_MARKED_HEARTBEATS` and either reader (Python router code or Go
+node pin) go back only once the lease census has passed and a fresh
+zero-open-row check after the census confirms no second-marked stream remains
+(up to 2 h 20 min).** A paused admission can insert a `lease_mark =
+'settle,hb'` row after an earlier zero-open-row check (design section 4.1), so
+the applied census and a fresh zero-open-row check are required before
+reverting either reader, whatever goes back. A router without step 12's code
+would write heartbeats to a second-marked row or fail to send `Endpoint` when
+settling a retired endpoint on an open second-marked row, and a Go node from
+before `f2d71bb2e` refuses both the second-mark policy members and
+`SettleOf.Endpoint`. In order:
+
+1. Unmark first: set `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=""` and
+   `TR_FASTPATH_HEARTBEAT_MARK_PERCENT="0"` in
+   `scripts/deploy/fastpath_lists.sh`, deploy `trusted-router` to every region,
+   and let T be two minutes after the last region's deploy.
+2. Wait at least an hour after T and run the lease census with `-yes` and that
+   T until it exits 0 ("Backfilling `lease_id` and running the lease census").
+   Its applied `admit_floor` floors refuse any paused admission that could
+   still insert a second-marked row after T. This step is required whether
+   rolling back only Python, only Go, or both.
+3. After the applied census exits 0, wait until every live second-marked stream
+   has finished (up to 2 h 20 min after T) and confirm with a fresh read that
+   `open_second_marked` (the `tr_gateway_authorization_by_mark` index count
+   above) is 0. If any open second-marked row stays past its `end_of_life` plus
+   2 h 40 min, resolve it as `leased_reap_overdue` or `settle_quarantined`
+   (`fastpath-alerts.md`), then re-run the census with T and confirm a fresh
+   `open_second_marked` count of 0 before going on.
+4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` in `scripts/deploy/rollout.sh`
+   together with the tests that hold it
+   (`test_the_deployed_marks_are_ones_the_settings_start_with` in
+   `tests/test_fastpath_lists.py` and
+   `test_the_switch_is_a_literal_once_with_its_comment` in
+   `tests/test_fastpath_marked_heartbeats_fleet.py`), deploy `trusted-router`
+   to every region, and run the four-region loop from step 3 of the rollout
+   prerequisites above (checking for `['false']`), saving its lines to
+   `hb-serving.txt` and noting `DEPLOYED` as when the last region's deploy
+   ended.
+5. **Gate: no router instance with `TR_FASTPATH_MARKED_HEARTBEATS=true` is
+   left.** Check over ten minutes beginning after `DEPLOYED` (ending at least
+   five minutes ago) that only the four serving `trusted-router` revisions have
+   instances:
+
+   ```bash
+   DEPLOYED=2026-12-28T12:00:00Z
+   read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
+   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+     --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name="trusted-router"' \
+     --data-urlencode "interval.startTime=$START" \
+     --data-urlencode "interval.endTime=$END" \
+     --data-urlencode 'aggregation.alignmentPeriod=60s' \
+     --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+     --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+     | python3 scripts/fastpath/instances_left.py --serving hb-serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END"
+   ```
+
+   Re-run the four-region loop into `hb-serving-after.txt` and verify
+   `cmp hb-serving.txt hb-serving-after.txt`.
+6. Only after steps 1 to 5 may either reader go back: router code before step
+   12, or a Go node pin below `f2d71bb2e` (following step 10's settle route and
+   `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
+   below `6cca24c2e` once `lease_id` has been written).
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

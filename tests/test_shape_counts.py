@@ -5101,3 +5101,72 @@ def test_step12_heartbeat_marked_end_and_leased_seq_lease(
     shape_counts.LEASED.add("settle wire=async-v1 age=live seq=lease")
     shape_counts.LEASED.flush()
     assert _lines(logs, "leased_wire") == [{"settle wire=async-v1 age=live seq=lease": 1}]
+
+
+def test_running_totals_held_back_emits_only_when_nonzero_and_fits_line_budget(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RunningTotals emits held_back={...} keyed by <word>@YYYY-MM-DDTHH only
+    when a compared held-back count was added, keeps at most
+    HEARTBEAT_HELD_BACK_HOURS admission hours, clears on clear(), and stays
+    under LINE_BYTES even at max int64 counts across every kept hour."""
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    rules = shape_counts.HEARTBEAT_RULES
+    rules.clear()
+    head = f"{shape_counts.PREFIX}metric=heartbeat_rules process={shape_counts.PROCESS} "
+
+    with shape_counts.heartbeat_compared(on=True) as regular:
+        regular.came_to("same")
+    rules.flush()
+    assert logs == [head + 'last=0 at_ms=1788307200123 totals={"arrived":1,"same":1}\n']
+    assert rules.held_back() == {}
+
+    logs.clear()
+    with shape_counts.heartbeat_compared(on=True) as held:
+        held.mark_held_back("2026-12-28T10")
+        held.came_to("same")
+    # Non-compared ends on a held-back stream stay in totals only, not held_back.
+    with shape_counts.heartbeat_compared(on=True) as apart_held:
+        apart_held.mark_held_back("2026-12-28T10")
+        apart_held.came_to("not_asked")
+    rules.flush()
+    assert logs == [
+        head
+        + 'last=0 at_ms=1788307200123 totals={"arrived":3,"same":2,"not_asked":1} '
+        + 'held_back={"same@2026-12-28T10":1}\n'
+    ]
+    assert rules.held_back() == {"same@2026-12-28T10": 1}
+
+    # Worst-case line length with max int64 values in totals and across all 28 kept hours.
+    logs.clear()
+    for name in ("arrived", "other", *shape_counts.HEARTBEAT_RULE_ENDS):
+        rules._totals[name] = (1 << 63) - 1
+    rules._held_back.clear()
+    for hour_idx in range(shape_counts.HEARTBEAT_HELD_BACK_HOURS):
+        day = 28 + hour_idx // 24
+        hour = hour_idx % 24
+        stamp = f"2026-12-{day:02d}T{hour:02d}"
+        for word in shape_counts.HEARTBEAT_HELD_BACK_ENDS:
+            rules._held_back[f"{word}@{stamp}"] = (1 << 63) - 1
+    rules.flush()
+    assert len(logs) == 1 and len(logs[0].encode("ascii")) < shape_counts.LINE_BYTES
+
+    rules.clear()
+    assert rules.totals() == {} and rules.held_back() == {}
+
+    # held_back_keep_hours evicts strictly older admission hours and refuses re-entry.
+    hourly = shape_counts.RunningTotals("hourly", held_back_keep_hours=2)
+    hourly.add("same", held_back_key="same@2026-12-28T10")
+    hourly.add("differs", held_back_key="differs@2026-12-28T10")
+    hourly.add("same", held_back_key="same@2026-12-28T11")
+    hourly.add("same", held_back_key="same@2026-12-28T12")
+    assert hourly.held_back() == {"same@2026-12-28T11": 1, "same@2026-12-28T12": 1}
+    hourly.add("same", held_back_key="same@2026-12-28T09")
+    assert hourly.held_back() == {"same@2026-12-28T11": 1, "same@2026-12-28T12": 1}
+
+    # keep eviction still drops old keys from _totals.
+    bounded = shape_counts.RunningTotals("bounded", keep=2)
+    bounded.add("k1")
+    bounded.add("k2")
+    bounded.add("k3")
+    assert bounded.totals() == {"k2": 1, "k3": 1}

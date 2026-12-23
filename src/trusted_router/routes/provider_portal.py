@@ -11,11 +11,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 
 from trusted_router.auth import SESSION_COOKIE_NAME
+from trusted_router.catalog import endpoints_for_model
 from trusted_router.config import Settings
+from trusted_router.gateway_confidential_routes import local_peanut_endpoint
 from trusted_router.provider_analytics import (
     MAX_PROVIDER_EXPORT_DAYS,
     ProviderAnalyticsClient,
 )
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.storage import STORE
 from trusted_router.storage_models import (
@@ -123,6 +126,9 @@ def register_provider_portal_routes(app: FastAPI) -> None:
             pool_enabled=settings.auction_enabled,
             grants=context.grants,
             selected_provider=grant.provider,
+            peanut_listed=grant.provider == "hixtube" and any(
+                local_peanut_endpoint(ep) for ep in endpoints_for_model(PEANUT_ID)
+            ),
             selected_role=grant.role,
             summary=summary,
             days=days,

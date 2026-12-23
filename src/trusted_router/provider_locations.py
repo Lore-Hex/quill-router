@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from trusted_router.catalog_data import PROVIDERS
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.public_catalog_aliases import provider_page_slug
 
 
@@ -31,6 +32,18 @@ class InferenceLocations:
 
 
 _NO_TR_PIN = "Not supported by the current TrustedRouter integration."
+
+PEANUT_LOCATIONS = InferenceLocations(
+    locations=("United States", "Netherlands"),
+    scope="Hixtube Peanut only. The retired remote Hixtube service is not used.",
+    routing="Inference stays in the receiving GCP gateway: us-central1, us-east4, us-west1 or europe-west4.",
+    provider_pinning="Peanut has no remote provider or fallback.",
+    trustedrouter_pinning="Selecting Hixtube does not select a gateway region.",
+    declaration="Gateway deployment locations, not a country-specific residency commitment.",
+    evidence="Measured gateway release and regional fleet checks.",
+    reviewed_on="2026-12-23",
+    sources=(("Gateway release", "https://github.com/Lore-Hex/quill-cloud-proxy/pull/1323"),),
+)
 
 PROVIDER_INFERENCE_LOCATIONS = {
     "fortanix": InferenceLocations(
@@ -57,18 +70,7 @@ PROVIDER_INFERENCE_LOCATIONS = {
         sources=(("API and serving-region header", "https://inference.negbeta.com/docs"),
                  ("Data handling and locations", "https://negbeta.com/inference/data-policy/")),
     ),
-    "hixtube": InferenceLocations(
-        locations=("Finland (EU)",),
-        scope="Current DeepSeek inference runs on a single Verda Finland GPU node rented through Spheron.",
-        routing="No provider-side geographic failover is configured. Future capacity changes require a new location review.",
-        provider_pinning="The current endpoint has one serving location; no per-request region selector.",
-        trustedrouter_pinning="Select provider.only=[hixtube] with allow_fallbacks=false; this does not pin TrustedRouter gateway geography.",
-        declaration="Finland inference, operator-declared and checked against the hosting allocation; not hardware-attested location.",
-        evidence="Operator hosting allocation and live catalog reviewed October 27, 2026; inference location only.",
-        reviewed_on="2026-10-27",
-        sources=(("Serving location and security scope", "https://hixtube.com/#security"),
-                 ("Live provider catalog", "https://api.hixtube.com/v1/models")),
-    ),
+    "hixtube": PEANUT_LOCATIONS,
     "abliteration": InferenceLocations(
         locations=("United States",),
         scope="Provider-declared default inference location; EU residency is separately arranged.",
@@ -521,6 +523,11 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
     snapshot = provider_model_locations(provider_slug)
     regions = snapshot.model_regions.get(model_id, ())
     declaration = provider_inference_locations(provider_slug)
+    if model_id == PEANUT_ID and provider_slug == "trustedrouter":
+        declaration = PEANUT_LOCATIONS
+        provider_slug = "hixtube"
+    elif provider_slug == "hixtube" and model_id != PEANUT_ID:
+        declaration = InferenceLocations()
     return {
         "advertised_regions": list(regions),
         "advertised_region_scope": "model_default_tier" if regions else "unknown",
