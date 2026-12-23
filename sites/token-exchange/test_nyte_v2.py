@@ -190,7 +190,7 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('>Verified<', page)
         self.assertIn('Published release', page)
         self.assertIn('Browse Tinfoil model routes', page)
-        self.assertIn('api.confidential.nytokenexchange.com/v1', page)
+        self.assertIn('api.confidential.trustedrouter.com/v1', page)
 
     def test_quickstart_requires_confidential_routing(self):
         import ast
@@ -206,8 +206,8 @@ class NyteV2Tests(unittest.TestCase):
         request = next(node for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr == 'create')
         client_args = {item.arg: item.value for item in client.keywords}
         request_args = {item.arg: item.value for item in request.keywords}
-        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.nytokenexchange.com/v1')
-        self.assertEqual(ast.literal_eval(request_args['model']), 'nyte/auto')
+        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.trustedrouter.com/v1')
+        self.assertEqual(ast.literal_eval(request_args['model']), 'trustedrouter/auto')
         self.assertEqual(ast.literal_eval(request_args['extra_body']), {'provider': {'min_privacy': 'confidential'}})
         self.assertNotIn('NYTE address activation is in progress.', page)
 
