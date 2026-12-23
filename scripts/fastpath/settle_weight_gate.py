@@ -6,7 +6,7 @@
         (--start S --restart-journal FILE --release COMMIT | --applied A0,A1) \\
         (--end E | --closing --next-applied B0,B1) \\
         --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] \\
-        [--ramp R0,R1 --way-back PATH] --nodes NODE,NODE \\
+        [--ramp R0,R1] [--way-back PATH] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -1353,6 +1353,40 @@ def _select_compare_close_line(
     )
 
 
+def _intervening_process(
+    node_lines: Sequence[tuple[int, str]],
+    *,
+    after_ns: int,
+    at_or_before_ns: int,
+    exclude_proc: str,
+) -> str | None:
+    """Return another process on the node that logged a pass or settle line
+    strictly after after_ns and at or before at_or_before_ns."""
+    for line_ns, other_proc in node_lines:
+        if other_proc != exclude_proc and after_ns < line_ns <= at_or_before_ns:
+            return other_proc
+    return None
+
+
+def _read_way_back_ms(raw_path: str) -> tuple[int, str, Path] | None:
+    """Read the way-back confirmation time W0 from PATH when it exists."""
+    if not raw_path:
+        raise Refused("--way-back path must not be empty")
+    if not os.path.lexists(raw_path):
+        return None
+    wb_path = Path(raw_path)
+    try:
+        wb_content = wb_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read --way-back {wb_path}: {exc}") from exc
+    w0_raw = wb_content.rstrip("\r\n")
+    try:
+        w0_ms = parse_utc_ms(w0_raw)
+    except Refused as exc:
+        raise Refused(f"--way-back {wb_path} is {exc}") from exc
+    return w0_ms, w0_raw, wb_path
+
+
 def read_restart_journal(
     entries: Sequence[dict[str, Any]],
     *,
@@ -1581,9 +1615,23 @@ def read_journal(
     read_end_ms = end_ms + tail_ms
     for node in nodes:
         sys_entries = sorted(
-            (ts_ns // 1_000_000, text) for ts_ns, _, text in systemd_starts.get(node, ())
+            (ts_ns, ts_ns // 1_000_000, text) for ts_ns, _, text in systemd_starts.get(node, ())
         )
-        sys_starts = [ms for ms, _ in sys_entries]
+        sys_starts = [ms for _, ms, _ in sys_entries]
+        node_lines = sorted(
+            [
+                (ln.at_ms * 1_000_000, p)
+                for p, lines in pass_by_proc.items()
+                if lines[0].node == node
+                for ln in lines
+            ]
+            + [
+                (sln.at_ms * 1_000_000, p)
+                for p, slines in settle_by_proc.items()
+                if slines[0].node == node
+                for sln in slines
+            ]
+        )
         proc_starts = sorted(
             (lines[0].started_ms, proc)
             for proc, lines in pass_by_proc.items()
@@ -1594,19 +1642,37 @@ def read_journal(
         # cannot be seen, provided no systemd line in the read precedes it.
         # On a --start pool read, that systemd start must appear for the node
         # in --restart-journal naming --release at or before started_ms within
-        # SYSTEMD_START_WINDOW_MS.
+        # SYSTEMD_START_WINDOW_MS, with no other process of that node logging a
+        # pass or settle line after that start and at or before started_ms.
         if (
             proc_starts
             and proc_starts[0][0] < start_line_floor_ms + SYSTEMD_START_WINDOW_MS
             and (not sys_starts or proc_starts[0][0] < sys_starts[0])
         ):
             if restart_systemd_starts is None:
+                # Its systemd start can lie before the read only if no other
+                # process of the node logged a line in the read before it: a
+                # start after such a line is in the read and must be seen.
+                lead_started_ms, lead_proc = proc_starts[0]
+                blocker = _intervening_process(
+                    node_lines,
+                    after_ns=start_line_floor_ms * 1_000_000 - 1,
+                    at_or_before_ns=lead_started_ms * 1_000_000,
+                    exclude_proc=lead_proc,
+                )
+                if blocker is not None:
+                    raise Refused(
+                        f"node {node} process {lead_proc} started_ms {lead_started_ms} "
+                        f"has no systemd start in --journal, and process {blocker} "
+                        f"has a journal line in the read before it"
+                    )
                 proc_starts.pop(0)
             else:
                 lead_started_ms, lead_proc = proc_starts[0]
                 lead_started_ns = lead_started_ms * 1_000_000
                 # Its start is the latest at or before it, which must be
-                # within the window and name --release.
+                # within the window, precede no other process's lines up to
+                # started_ms, and name --release.
                 lead_start = max(
                     (start for start in restart_systemd_starts.get(node, ()) if start[0] <= lead_started_ns),
                     default=None,
@@ -1614,9 +1680,28 @@ def read_journal(
                 if (
                     lead_start is not None
                     and lead_started_ns - lead_start[0] <= SYSTEMD_START_WINDOW_MS * 1_000_000
-                    and lead_start[1]
                 ):
-                    proc_starts.pop(0)
+                    blocker = _intervening_process(
+                        node_lines,
+                        after_ns=lead_start[0],
+                        at_or_before_ns=lead_started_ns,
+                        exclude_proc=lead_proc,
+                    )
+                    if blocker is not None:
+                        raise Refused(
+                            f"node {node} process {lead_proc} started_ms {lead_started_ms} "
+                            f"cannot match systemd start at {format_utc_ms(lead_start[0] // 1_000_000)!r} "
+                            f"in --restart-journal because process {blocker} has a journal line after it"
+                        )
+                    if lead_start[1]:
+                        proc_starts.pop(0)
+                    else:
+                        release_note = f" naming --release {release!r}" if release is not None else ""
+                        raise Refused(
+                            f"node {node} process {lead_proc} started_ms {lead_started_ms} "
+                            f"has no matching systemd start{release_note} in --restart-journal within "
+                            f"{SYSTEMD_START_WINDOW_MS} ms"
+                        )
                 else:
                     release_note = f" naming --release {release!r}" if release is not None else ""
                     raise Refused(
@@ -1629,7 +1714,8 @@ def read_journal(
         # before its started_ms within SYSTEMD_START_WINDOW_MS. Scanning
         # processes from latest to earliest always finds a valid 1-to-1
         # matching when one exists, even when two restarts are closer than the
-        # startup bound.
+        # startup bound. A candidate start with another process's line after it
+        # and at or before started_ms is refused rather than skipped.
         matched_sys: set[int] = set()
         for proc_started_ms, proc in reversed(proc_starts):
             require_release = expected_release_msg is not None and proc_started_ms < start_ms
@@ -1637,11 +1723,23 @@ def read_journal(
             for idx in range(len(sys_entries) - 1, -1, -1):
                 if idx in matched_sys:
                     continue
-                sys_ms, sys_text = sys_entries[idx]
+                sys_ns, sys_ms, sys_text = sys_entries[idx]
                 if sys_ms > proc_started_ms:
                     continue
                 if proc_started_ms - sys_ms > SYSTEMD_START_WINDOW_MS:
                     break
+                blocker = _intervening_process(
+                    node_lines,
+                    after_ns=sys_ns,
+                    at_or_before_ns=proc_started_ms * 1_000_000,
+                    exclude_proc=proc,
+                )
+                if blocker is not None:
+                    raise Refused(
+                        f"node {node} process {proc} started_ms {proc_started_ms} cannot match "
+                        f"systemd start at {format_utc_ms(sys_ms)!r} because process {blocker} "
+                        f"has a journal line after it"
+                    )
                 if require_release and sys_text != expected_release_msg:
                     continue
                 match_idx = idx
@@ -2247,12 +2345,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--handoff is only valid for --scope pool")
             if args.ramp is not None:
                 raise Refused("--ramp is only valid for --scope pool")
-            if args.way_back is not None:
-                raise Refused("--way-back is only valid for --scope pool")
             if args.restart_journal is not None:
                 raise Refused("--restart-journal is only valid with --start on --scope pool")
             if args.release is not None:
                 raise Refused("--release is only valid with --start on --scope pool")
+            if args.way_back is None:
+                raise Refused("--scope hour requires --way-back")
             if args.start is None or args.end is None:
                 raise Refused("--scope hour requires --start and --end")
             start_ms = parse_utc_ms(args.start)
@@ -2262,6 +2360,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--end must be after --start")
             if span_ms != HOUR_MS:
                 raise Refused("--scope hour requires a span of exactly one hour")
+            way_back = _read_way_back_ms(args.way_back)
+            if way_back is not None:
+                w0_ms, w0_raw, wb_path = way_back
+                if start_ms < w0_ms:
+                    raise Refused(
+                        f"--start {args.start!r} is before --way-back {wb_path} time {w0_raw!r}"
+                    )
             wide_start_ms = narrow_start_ms = start_ms
             wide_end_ms = narrow_end_ms = end_ms
             report_start = args.start
@@ -2278,7 +2383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.ramp is not None:
                     raise Refused("--ramp is only valid at positive weights")
                 if args.way_back is not None:
-                    raise Refused("--way-back is only valid at positive weights")
+                    raise Refused("--way-back is only valid at positive weights on --scope pool")
             else:
                 if args.ramp is None:
                     raise Refused(f"--scope pool at --weight {args.weight} requires --ramp")
@@ -2286,19 +2391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise Refused(f"--scope pool at --weight {args.weight} requires --way-back")
                 r0_ms, r1_ms, r0_raw, r1_raw = parse_applied_window(args.ramp, "--ramp")
                 ramp_pair = (r0_raw, r1_raw)
-                if not args.way_back:
-                    raise Refused("--way-back path must not be empty")
-                if os.path.lexists(args.way_back):
-                    wb_path = Path(args.way_back)
-                    try:
-                        wb_content = wb_path.read_text(encoding="utf-8")
-                    except (OSError, UnicodeDecodeError) as exc:
-                        raise Refused(f"cannot read --way-back {wb_path}: {exc}") from exc
-                    w0_raw = wb_content.rstrip("\r\n")
-                    try:
-                        w0_ms = parse_utc_ms(w0_raw)
-                    except Refused as exc:
-                        raise Refused(f"--way-back {wb_path} is {exc}") from exc
+                way_back = _read_way_back_ms(args.way_back)
+                if way_back is not None:
+                    w0_ms, w0_raw, wb_path = way_back
                     if r0_ms <= w0_ms:
                         raise Refused(
                             f"--ramp {args.ramp!r} start {r0_raw!r} is not after "

@@ -398,7 +398,14 @@ NODE --format='value(metadata.startup-script)'`, against the template),
 so the script that reads the attributes reaches the fleet as every
 change does: a node added under a new name, which starts
 first, then the old one marked leaving, drained and removed, as "For
-each node replaced" says, one at a time, the other serving throughout. A
+each node replaced" says, one at a time, the other serving throughout. When a
+node is replaced or added under a new name during a settle-weight step
+("Raising the settle route weight", step 5), once the old node has drained and
+is removed, restart a serving node once more by "Taking a pinned release"'s
+leave and restart (the other node serving, the balancer saying `HEALTHY` of it
+before and after), then read the fresh `--start` pool at the first hour
+boundary at least five minutes after that start, with `--nodes` naming only the
+nodes that serve, as for any prescribed restart. A
 same-name replacement of both nodes in one apply would leave admitted
 requests no serving front door to settle through. The pilot's watches
 and its audit loop run from a node's disk (`fastpath-p1.md`,
@@ -783,7 +790,8 @@ that writes there), so neither the working directory nor the checkout matters.
 Record the end of each completed hour read in
 `$HOME/.tr-settle-weight/last_hour_end.txt` and pass it as `--previous-end` to
 the next hour read (omit `--previous-end` only on the first hour of the first
-step and on the first hour after a prescribed restart). At every positive
+step, on the first hour after a way back, and on the first hour after a
+prescribed restart). At every positive
 weight (`1`, `5`, `50`, `100`), record the start (`A0`) and completion (`A1`)
 of the weight's apply and read the step's pool (`--scope pool --applied A0,A1
 --end E`, from the apply through the latest completed hour's end `E`, once `E`
@@ -832,7 +840,9 @@ completion (`R0,R1`, the same two times as weight `1`'s `--applied`) to
 `--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` and
 `--way-back "$HOME/.tr-settle-weight/way_back.txt"` on every positive-weight
 `--scope pool` and closing read so evidence from before a way back cannot count
-toward a later ramp. For example, if weight `5` applied from
+toward a later ramp. Pass `--way-back "$HOME/.tr-settle-weight/way_back.txt"`
+on every `--scope hour` read at every weight as well so an hour from before a
+way back cannot be read after it. For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -1134,8 +1144,10 @@ Evaluate the hour (`--scope hour`, reading `hard` and `comparison`), reading
 the configured weight from `$HOME/.tr-settle-weight/configured_weight.txt`
 written above, passing `--previous-end` from
 `$HOME/.tr-settle-weight/last_hour_end.txt` (omit `prev_end` and
-`--previous-end` only on the first hour of the first step and on the first hour
-after a prescribed restart, and omit `--compare` at weight `0`), and recording
+`--previous-end` only on the first hour of the first step, on the first hour
+after a way back, and on the first hour after a prescribed restart, and omit
+`--compare` at weight `0`) and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`, and recording
 the hour's end to `$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`.
 At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --restart-journal
@@ -1178,6 +1190,7 @@ COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
     --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
     --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
@@ -1394,7 +1407,13 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   pinned release"'s leave and restart (the other node serving, the balancer
   saying `HEALTHY` of it before and after) at or after the bound, then read the
   fresh `--start` pool at the first hour boundary at least five minutes after
-  that start, as for any prescribed restart. That prescribed restart starts
+  that start, as for any prescribed restart. When a node is replaced or added
+  under a new name during a step, once the old node has drained and is removed,
+  restart a serving node once more by "Taking a pinned release"'s leave and
+  restart (the other node serving, the balancer saying `HEALTHY` of it before
+  and after), then read the fresh `--start` pool at the first hour boundary at
+  least five minutes after that start, with `--nodes` naming only the nodes
+  that serve, as for any prescribed restart. That prescribed restart starts
   both continuity chains afresh: read the fresh pool (`--start` at that hour
   boundary) without `--previous-end`, and read its first hourly read likewise
   without `--previous-end`. Pass `--restart-journal
@@ -1437,8 +1456,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   and each entry selected into the hour holding its completion time (start plus
   latency, or start when untimed) and kept when its completion time lies in
   `[S, E)`. On `--scope hour`, `--previous-end` must equal `--start` (omitted
-  only on the first hour of the first step and on the first hour after a
-  prescribed restart). On `--scope pool`, `--previous-end` and `--handoff` are
+  only on the first hour of the first step, on the first hour after a way back,
+  and on the first hour after a prescribed restart). On `--scope pool`, `--previous-end` and `--handoff` are
   both required when `--applied` is given at weights `5`, `50`, and `100`
   (closing reads included) and both refused on weight `1`'s apply pool after
   weight `0`: `--previous-end` must equal the narrow start
@@ -1492,13 +1511,14 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   closing read with `--next-applied B0,B1`, `B0` must be at or after `R1`; and
   with `--start S` at any positive weight, the qualifying restart line must
   also be at or after `R1 + 5 minutes` (when weight `1` surely held in this
-  ramp). Every positive-weight `--scope pool` read (closing reads included)
-  must also pass `--way-back "$HOME/.tr-settle-weight/way_back.txt"` (required
-  wherever `--ramp` is; refused when missing, on `--scope hour`, or at weight
-  `0`): if `$HOME/.tr-settle-weight/way_back.txt` does not exist no way back
-  has been taken, and when it exists the script reads its UTC confirmation time
-  `W0` (unreadable or malformed exits `2`) and refuses (exit `2`) when `R0` is
-  not after `W0`.
+  ramp). Every positive-weight `--scope pool` read (closing reads included) and
+  every `--scope hour` read at every weight must also pass
+  `--way-back "$HOME/.tr-settle-weight/way_back.txt"` (refused when missing on
+  those reads, and refused on `--scope pool` at weight `0`): if
+  `$HOME/.tr-settle-weight/way_back.txt` does not exist no way back has been
+  taken, and when it exists the script reads its UTC confirmation time `W0`
+  (unreadable or malformed exits `2`) and refuses (exit `2`) a pool read when
+  `R0` is not after `W0` and an hour read when `--start` is before `W0`.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -2197,11 +2217,13 @@ To stop routing settles through the edge at any point:
    traffic on `tr-fastpath-edge-backend` drops to zero.
 4. Once the url-map read-back confirms weight `0`, write that UTC confirmation
    time (`W0`) atomically to `$HOME/.tr-settle-weight/way_back.txt`, remove the
-   ramp and handoff files from `$HOME/.tr-settle-weight`, and unset `RAMP` so a
-   later ramp cannot read or reuse an earlier ramp or handoff:
+   ramp, handoff, and checkpoint files (`ramp.txt`, `handoff.txt`,
+   `last_hour_end.txt`, and `last_pool_end.txt`) from `$HOME/.tr-settle-weight`,
+   and unset `RAMP` so a later ramp cannot read or reuse an earlier ramp,
+   handoff, or hour:
 
    ```bash
-   mkdir -p "$HOME/.tr-settle-weight" && python3 - "$HOME/.tr-settle-weight/way_back.txt" <<'PY' && rm -f "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/handoff.txt" && unset RAMP
+   mkdir -p "$HOME/.tr-settle-weight" && python3 - "$HOME/.tr-settle-weight/way_back.txt" <<'PY' && rm -f "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/handoff.txt" "$HOME/.tr-settle-weight/last_hour_end.txt" "$HOME/.tr-settle-weight/last_pool_end.txt" && unset RAMP
    import datetime as d, os, sys
    out_path = sys.argv[1]
    tmp = out_path + ".tmp"
