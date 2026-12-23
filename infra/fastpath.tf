@@ -759,7 +759,27 @@ locals {
   #   a time with the other serving, then the load generator ("Taking a pinned
   #   release"). The way back is f2d71bb2e, in the same order, while no router
   #   has published fastpath_edge_heartbeats.
-  fastpath_release        = "91fa09273268c3bd1b71cd750ed13c3cd0cf2987"
+  # 4e38a780e (#3820, and main's other changes under fastpath/ since 91fa09273,
+  #   which are test vectors only): the timing the settle route's weight steps
+  #   read (docs/runbooks/fastpath-deploy.md, "Raising the settle route
+  #   weight", step 5). What it adds on a node:
+  #   - the edge times each settle and stream heartbeat it passes to Python,
+  #     as it times each authorize, on timers of its own, and every timer's
+  #     counts line gains `added`, the time the edge itself adds to each pass,
+  #     by bucket. Each timer also writes its running totals since the process
+  #     started (`fastpath edge pass total:`, `fastpath edge settle pass
+  #     total:`, `fastpath edge heartbeat pass total:`), an all-zero line
+  #     before the edge serves a request, then every minute, and once more
+  #     with last=1 at a stop;
+  #   - to time them, the edge wraps the caller's body and its connections to
+  #     Python; no answer, status or connection handling changes.
+  #   No flag, policy member, permission, startup attribute or table is new.
+  #   The nodes, one at a time with the other serving, then the load generator
+  #   ("Taking a pinned release"). Taking it restarts the measurement of the
+  #   settle weight held then, at the first hour boundary at least five
+  #   minutes after the last node's start (step 5, "Step start and timing
+  #   release"). The way back is 91fa09273, in the same order.
+  fastpath_release        = "4e38a780e4c1f8ec431764c33817a05420af5c76"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -777,6 +797,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "4e38a780e4c1f8ec431764c33817a05420af5c76" = {
+      fastpath   = "be179ee23eec3382deb9161287aa8454b26df52e2a6c4a5c01e7ba81a562fcf3"
+      sha256sums = "32fb2eaee5bae0ffff4d5f0993cfb02cdde730aba33413dd316d04790aef2e47"
+    }
     "91fa09273268c3bd1b71cd750ed13c3cd0cf2987" = {
       fastpath   = "355fa5a88a716fb23f808d68e09aff12063bb5d462835a639ef4cb959b703dbe"
       sha256sums = "be5a0492dc7f49a4d3347dce56cb2c4d395f3107ca8ae05dd171e0cd14d31ae3"
