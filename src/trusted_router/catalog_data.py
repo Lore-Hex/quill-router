@@ -4168,6 +4168,7 @@ _PROVIDER_SERVED_MODEL_ALLOWLIST: dict[str, frozenset[str]] = {
             "z-ai/glm-5",
             "z-ai/glm-5.1",
             "z-ai/glm-5.2",
+            "z-ai/glm-5.4",
         }
     ),
 }

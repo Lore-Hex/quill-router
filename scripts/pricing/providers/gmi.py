@@ -64,6 +64,7 @@ _VERIFIED_PREPAID_MODELS = frozenset(
         "z-ai/glm-5",
         "z-ai/glm-5.1",
         "z-ai/glm-5.2",
+        "z-ai/glm-5.4",
     }
 )
 
@@ -82,6 +83,7 @@ _NATIVE_TO_OR_ID = {
     "zai-org/GLM-5-FP8": "z-ai/glm-5",
     "zai-org/GLM-5.1-FP8": "z-ai/glm-5.1",
     "zai-org/GLM-5.2-FP8": "z-ai/glm-5.2",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
     "anthropic/claude-opus-4.7": "anthropic/claude-opus-4.7",
     "openai/gpt-5.4-nano": "openai/gpt-5.4-nano",
     "openai/gpt-5.5": "openai/gpt-5.5",
