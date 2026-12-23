@@ -466,8 +466,8 @@ type passTrace struct {
 	readingSince time.Time
 	// callerDone is whether the caller had gone when the pass's outcome was
 	// first known; callerDoneKnown is whether any outcome has read it.
-	// Each outcome reads the caller's state without the pass's lock and then
-	// keeps it under callerMu. A caller that has gone does not come back, so the
+	// Each outcome reads the caller's state with no lock held and then keeps
+	// it under callerMu. A caller that has gone does not come back, so the
 	// earliest reading is "still there" if any reading is: the pass keeps
 	// "gone" only while every reading kept says so, whichever order the
 	// readings are kept in. callerReading counts readings made and not yet
@@ -479,7 +479,7 @@ type passTrace struct {
 	callerReading   int
 	callerKept      *sync.Cond
 	// ending is set when the pass's end begins its reading of the caller: a
-	// reading begun after that marks no outcome (see knowCallerAnd).
+	// reading begun after that is neither made nor marked (see readCaller).
 	ending bool
 	// callerWriteFailed is whether a write to the caller failed: the
 	// caller's own failure, so it counts as gone. A reading loads it with
@@ -529,10 +529,15 @@ func (b *timedBody) Read(p []byte) (int, error) {
 	}()
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
-		// A failed read of the body is one of the moments the caller is
-		// read: Go's transport may go on to flush what it has before it
-		// reports the failure, and the caller can leave meanwhile.
-		b.pass.knowCaller(b.ctx)
+		// A failed read of the body fails the request's write to Python, so
+		// it takes the caller's state as a failed write does: kept for a
+		// request Python never answers, the first failure's. Go's transport
+		// may flush what it has before it reports the failure, and the caller
+		// can leave meanwhile.
+		gone := b.pass.callerWriteFailed.Load() || (b.ctx != nil && b.ctx.Err() != nil)
+		b.pass.mu.Lock()
+		b.pass.keepWriteFailLocked(gone)
+		b.pass.mu.Unlock()
 	}
 	return n, err
 }
@@ -643,30 +648,34 @@ func (p *passTrace) markCallerWriteFailed() {
 
 // knowCaller reads the caller's state at one of the pass's outcomes: whether
 // a write to the caller failed or its request's context is done. The reading
-// is made under callerMu as it is counted in flight, never under the pass's
-// lock, so it is not held back behind other work on the pass. The earliest
-// reading is the one the pass keeps (see callerDone).
+// is made with no lock held, so it is not held back behind other work on the
+// pass. The earliest reading is the one the pass keeps (see callerDone).
 func (p *passTrace) knowCaller(ctx context.Context) {
-	p.knowCallerAnd(ctx, nil)
+	p.readCaller(ctx, nil, false, false)
 }
 
 // knowCallerAnd reads the caller as knowCaller does, then, while the
 // reading is still counted in flight, runs mark (if not nil) under p.mu, so
-// a pass's end that waits for the reading also sees the outcome it marks. A
-// reading begun once the pass's end has begun its own marks nothing: that
-// outcome came after the end read the caller.
+// a pass's end that waits for the reading also sees the outcome it marks.
 func (p *passTrace) knowCallerAnd(ctx context.Context, mark func()) {
-	// The reading is made in the same hold of callerMu that counts it in
-	// flight, so it is not read later than it is counted: a caller that
-	// leaves after the reading began is not read as gone by it. callerMu is
-	// held only briefly, never while waiting on other work, and a context's
-	// Err takes none of the pass's locks.
+	p.readCaller(ctx, mark, false, false)
+}
+
+// readCaller makes one reading of the caller and keeps it. An outcome whose
+// reading begins once the pass's end has begun its own is not the pass's: it
+// is neither read nor marked. contextOnly reads the caller by its request's
+// context alone. The reading is counted in flight first, so the end, which
+// waits for the readings in flight, sees each reading begun before it.
+func (p *passTrace) readCaller(ctx context.Context, mark func(), contextOnly, end bool) {
 	p.callerMu.Lock()
+	if p.ending && !end {
+		p.callerMu.Unlock()
+		return
+	}
 	p.callerReading++
-	late := p.ending
-	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
 	p.callerMu.Unlock()
-	if mark != nil && !late {
+	gone := (!contextOnly && p.callerWriteFailed.Load()) || (ctx != nil && ctx.Err() != nil)
+	if mark != nil {
 		p.mu.Lock()
 		mark()
 		p.mu.Unlock()
@@ -718,8 +727,15 @@ func (p *passTrace) knowUpgradeRejected(req *http.Request, resp *http.Response) 
 
 // markTunnelBroke records a failure on Python's side of a 101 tunnel, and
 // the caller's state then, when the pass's outcome is known.
+//
+// The caller is read by its request's context alone, not by a failed write
+// to it: the tunnel's two sides are copied on their own goroutines, so a
+// failure on the caller's side cannot be ordered against this one, and a
+// break on both sides is taken as the edge's. That can count a cut the
+// caller made, and a failure on the caller's side never hides one the edge
+// made.
 func (p *passTrace) markTunnelBroke(ctx context.Context) {
-	p.knowCallerAnd(ctx, func() { p.tunnelBroke = true })
+	p.readCaller(ctx, func() { p.tunnelBroke = true }, true, false)
 }
 
 // markAnswerDropped records that the proxy dropped Python's answer and
@@ -1247,7 +1263,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	// Read the caller's state if no earlier failure already recorded it, before
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
-	p.knowCaller(ctx)
+	p.readCaller(ctx, nil, false, true)
 	// Every reading that can mark an outcome began before the end did, so once
 	// they are kept the marks are final.
 	p.awaitCallerReadings()

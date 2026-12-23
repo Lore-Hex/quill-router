@@ -733,16 +733,21 @@ and the read of the request's headers fall outside every phase: a small
     status that cannot be written or a 101 the proxy will not switch to, when
     a read of Python's answer failed, when the proxy dropped Python's answer,
     or else when the pass ended. A caller that hangs up partway through its
-    body fails that read before its request's context is done, so it reads
-    as present and the pass counts as `cut`: the count can overstate cuts,
-    never understate them. `knowCaller` in
+    body can fail that read before its request's context is done; it then
+    reads as present and, if Python never answered, the pass counts as
+    `cut`: the count can overstate cuts there, never understate them.
+    `knowCaller` in
     `fastpath/internal/edge/pass_timing.go` says how those readings are
     ordered. A 101 answer's
     tunnel, which Go's proxy copies itself, counts the pass aborted when a
     read, a write or a half-close on it fails: on Python's side as a failed
     read of Python's answer, on the caller's side as a failed write to the
     caller. A side's end, a half-close the side cannot do, or a failure after
-    the proxy closed that side, is not a failure. Go's proxy returns as soon
+    the proxy closed that side, is not a failure. A failure on Python's side
+    reads the caller by its request's context alone, since the two sides are
+    copied on their own goroutines and a failed write to the caller cannot be
+    ordered against it: a tunnel that breaks on both sides counts as `cut`
+    (it can overstate cuts, never hide the edge's). Go's proxy returns as soon
     as either side's copy reports an error (a half-close it cannot do
     included), without waiting for the other, and closes Python's side as it
     returns, so a failure on Python's side whose copier has not begun its

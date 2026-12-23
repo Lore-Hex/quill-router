@@ -11013,8 +11013,14 @@ func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
 			p.markCallerWriteFailed()
 			cancel()
 		}, 1, 1},
-		{"the caller failed, then python broke the tunnel", func(p *passTrace, ctx context.Context, cancel func()) {
+		// A failed write to the caller cannot be ordered against a break on
+		// Python's side, so the break is the edge's.
+		{"the caller's write failed, then python broke the tunnel", func(p *passTrace, ctx context.Context, cancel func()) {
 			p.markCallerWriteFailed()
+			p.markTunnelBroke(ctx)
+		}, 1, 1},
+		{"the caller left, then python broke the tunnel", func(p *passTrace, ctx context.Context, cancel func()) {
+			cancel()
 			p.markTunnelBroke(ctx)
 		}, 1, 0},
 		{"the proxy dropped the answer, then the caller left", func(p *passTrace, ctx context.Context, cancel func()) {
@@ -11247,9 +11253,8 @@ func TestAConnectionWriteDoesNotReadTheRequestUnderTheLocks(t *testing.T) {
 }
 
 // TestTheCallerIsReadWithoutThePassLock checks that each place a pass's
-// outcome becomes known reads the caller's state without the pass's lock,
-// and in the hold of the caller's lock that counts the reading in flight, so
-// the reading is not made later than it is counted.
+// outcome becomes known reads the caller's state before it takes the pass's
+// lock or the caller's.
 func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -11294,7 +11299,7 @@ func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 					t.Fatal("the outcome did not read the caller's state")
 				}
 				pt.finish(p, ctx, false)
-				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != 0 {
+				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != ctx.reads {
 					t.Fatalf("caller state read %d times, %d with the pass's lock held, %d without the caller's lock",
 						ctx.reads, ctx.readsLocked, ctx.readsLoose)
 				}
@@ -12075,10 +12080,24 @@ func TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome(t *testing.T) {
 	})
 }
 
-// TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break
-// whose reading of the caller begins once the pass's end has begun (its flag
-// set) marks nothing: the end then reads the caller as present, and the break
-// came after that began, so the edge cut nothing.
+// tunnelBreaksDuringEnd is a caller whose reading by the pass's end sees
+// Python's side of the tunnel break meanwhile, with the caller gone by then.
+type tunnelBreaksDuringEnd struct {
+	context.Context
+	p *passTrace
+}
+
+func (c tunnelBreaksDuringEnd) Err() error {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.p.markTunnelBroke(gone)
+	return nil
+}
+
+// TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break whose
+// reading of the caller begins once the pass's end has begun its own is not
+// the pass's outcome: the end read the caller as present, the caller left,
+// and only then did Python's side fail, so the edge cut nothing.
 func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
@@ -12087,16 +12106,31 @@ func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
 		now := time.Now()
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
-		// The end has begun, as finish's first step leaves it.
-		p.callerMu.Lock()
-		p.ending = true
-		p.callerMu.Unlock()
-		gone, cancel := context.WithCancel(context.Background())
-		cancel()
-		p.markTunnelBroke(gone)
-		pt.finish(p, context.Background(), false)
+		pt.finish(p, tunnelBreaksDuringEnd{Context: context.Background(), p: p}, false)
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
 			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
+		}
+	})
+}
+
+// TestAPythonSideBreakIsReadByTheCallersContext checks that a failure on
+// Python's side of a tunnel reads the caller by its request's context, not
+// by a failed write on the caller's side, which cannot be ordered against
+// it: with the caller's request still live, the break is the edge's, and
+// the pass is aborted and cut.
+func TestAPythonSideBreakIsReadByTheCallersContext(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		p.markCallerWriteFailed()
+		p.markTunnelBroke(context.Background())
+		pt.finish(p, context.Background(), false)
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
+			t.Fatalf("counts = %+v, want one pass, aborted and cut", c)
 		}
 	})
 }
@@ -12134,21 +12168,26 @@ func (brokenUpload) Read([]byte) (int, error) { return 0, errors.New("malformed 
 func (brokenUpload) Close() error             { return nil }
 
 // TestAFailedReadOfTheCallersBodyReadsTheCaller checks that a read of the
-// incoming request's body that fails is one of the moments the caller is
-// read: with the caller there at the failure, a pass Python never answered
-// is cut even if the caller leaves before Go's transport reports the failed
-// write (it flushes what it has first); with the caller gone at the failure,
-// it is not. The failure itself does not make the pass aborted.
+// incoming request's body that fails takes the caller's state as a failed
+// write of the request does: with the caller there at the failure, a pass
+// Python never answered is cut even if the caller leaves before Go's
+// transport reports the failed write (it flushes what it has first); with
+// the caller gone at the failure, it is not. For a pass Python answered the
+// failure's reading is not kept, so a caller that then breaks the delivery
+// of the answer is not counted as cut. The failure itself does not make the
+// pass aborted.
 func TestAFailedReadOfTheCallersBodyReadsTheCaller(t *testing.T) {
 	for _, c := range []struct {
 		name         string
 		leftFirst    bool
 		answered     bool
+		broke        bool
 		aborted, cut int64
 	}{
 		{name: "caller there, no answer", cut: 1},
 		{name: "caller gone, no answer", leftFirst: true, cut: 0},
 		{name: "caller there, answered", answered: true, cut: 0},
+		{name: "caller there, answered, then broke the delivery", answered: true, broke: true, aborted: 1, cut: 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
@@ -12180,7 +12219,11 @@ func TestAFailedReadOfTheCallersBodyReadsTheCaller(t *testing.T) {
 					p.headers, p.status = time.Now(), http.StatusRequestEntityTooLarge
 					p.mu.Unlock()
 				}
-				pt.finish(p, ctx, false)
+				if c.broke {
+					// The caller then fails the copy of Python's answer.
+					p.markCallerWriteFailed()
+				}
+				pt.finish(p, ctx, c.broke)
 				if got := pt.counts(); got.Passes != 1 || got.Aborted != c.aborted || got.Cut != c.cut {
 					t.Fatalf("counts = %+v, want one pass, %d aborted, %d cut", got, c.aborted, c.cut)
 				}
