@@ -79,9 +79,10 @@ def _is_authorize(scope: Scope) -> bool:
 class AuthorizeRefusalLog:
     """Writes ``gateway.authorize_refused status=400 type=<type> at=<where>``
     when an internal authorize is answered 400, with what the handler noted
-    (``unknown`` when no handler noted it). It is the outermost middleware,
-    so the status it sees is the one sent, and it writes the line only once
-    that start was sent; the answer goes out whatever happens to the line."""
+    (``unknown`` when no handler noted it), unless the caller had left. It is
+    the outermost middleware where the route is served, so the status it sees
+    is the one sent, and it writes the line only once that start was sent;
+    the answer goes out whatever happens to the line."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -91,12 +92,28 @@ class AuthorizeRefusalLog:
             await self.app(scope, receive, send)
             return
 
+        # A caller that left reads as an http.disconnect, which the
+        # application can answer with a 400 the server then discards; that
+        # 400 is not a refusal. Only messages the application read are seen.
+        disconnected = False
+
+        async def watched_receive() -> Message:
+            nonlocal disconnected
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                disconnected = True
+            return message
+
         async def logged_send(message: Message) -> None:
             await send(message)
-            if message.get("type") == "http.response.start" and message.get("status") == 400:
+            if (
+                message.get("type") == "http.response.start"
+                and message.get("status") == 400
+                and not disconnected
+            ):
                 state = scope.get("state")
                 noted = state.get(_STATE_KEY, _UNKNOWN) if isinstance(state, dict) else _UNKNOWN
                 with contextlib.suppress(Exception):
                     logger.info("gateway.authorize_refused status=400 type=%s at=%s", *noted)
 
-        await self.app(scope, receive, logged_send)
+        await self.app(scope, watched_receive, logged_send)

@@ -485,8 +485,9 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
     app.add_middleware(UnreadRequestBodyCloseMiddleware)
     # Outside even that, so the status it logs is the one sent: an answer a
     # layer replaced (a 413 or 408 from the body limit) is not logged as the
-    # 400 the application had built.
-    app.add_middleware(AuthorizeRefusalLog)
+    # 400 the application had built. Only where the authorize route is served.
+    if settings.service_surface in {"combined", "internal"}:
+        app.add_middleware(AuthorizeRefusalLog)
 
 
 #: Per-request CSP nonce. A ContextVar rather than a template global because

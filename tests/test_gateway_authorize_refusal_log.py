@@ -88,13 +88,34 @@ def test_a_refusal_the_handler_raises_names_the_line_that_raised_it(caplog: pyte
     [line] = _refusals(caplog)
     match = re.fullmatch(r"gateway\.authorize_refused status=400 type=bad_request at=(\S+):(\d+)", line)
     assert match is not None, line
+    assert match.group(1) == "trusted_router/routes/internal/gateway.py", line
     source = (SRC / match.group(1)).read_text(encoding="utf-8").splitlines()
     assert "Rampart requires a direct inference route" in source[int(match.group(2)) - 1]
     assert not any(MARKER in r.getMessage() for r in caplog.records)
 
 
-def test_an_answered_authorize_and_other_routes_log_no_refusal(caplog: pytest.LogCaptureFixture) -> None:
+def _count_sites(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Count the handlers' calls that work out a site, which only a noted
+    authorize 400 makes."""
+    import trusted_router.main as main_module
+
+    calls: list[str] = []
+    for name in ("raise_site", "schema_site"):
+        real = getattr(main_module, name)
+
+        def counted(*args: Any, _real: Any = real, _name: str = name) -> str:
+            calls.append(_name)
+            return str(_real(*args))
+
+        monkeypatch.setattr(main_module, name, counted)
+    return calls
+
+
+def test_an_answered_authorize_and_other_routes_log_no_refusal(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, key_hash = _client()
+    sites = _count_sites(monkeypatch)
     caplog.set_level(logging.INFO, logger="trusted_router")
     answered = _authorize(client, "/internal/gateway/authorize", {
         "api_key_hash": key_hash, "model": "openai/gpt-4o-mini", "route_type": "chat.completions",
@@ -105,6 +126,7 @@ def test_an_answered_authorize_and_other_routes_log_no_refusal(caplog: pytest.Lo
                                              "content-type": "application/json"}, content=b"{")
     assert other.status_code == 400, other.text
     assert _refusals(caplog) == []
+    assert sites == []
 
 
 def test_a_schema_location_outside_the_declared_fields_is_named_body() -> None:
@@ -137,8 +159,11 @@ def test_an_answer_the_body_limit_replaced_is_not_logged_as_a_400(caplog: pytest
     assert _refusals(caplog) == []
 
 
-def test_another_status_answering_an_authorize_logs_no_refusal(caplog: pytest.LogCaptureFixture) -> None:
+def test_another_status_answering_an_authorize_logs_no_refusal(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, _ = _client()
+    sites = _count_sites(monkeypatch)
     caplog.set_level(logging.INFO, logger="trusted_router")
     unknown = _authorize(client, "/internal/gateway/authorize", {
         "api_key_hash": "key_not_one_we_issued", "model": "openai/gpt-4o-mini", "route_type": "chat.completions",
@@ -146,17 +171,19 @@ def test_another_status_answering_an_authorize_logs_no_refusal(caplog: pytest.Lo
     })
     assert unknown.status_code not in (200, 400), unknown.text
     assert _refusals(caplog) == []
+    assert sites == []
 
 
 def _raw(app: Any, method: str, path: str, headers: list[tuple[bytes, bytes]], body: bytes = b"",
-         send: Any = None) -> list[dict[str, Any]]:
+         send: Any = None, messages: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Drive the app with a request a client library would not frame so."""
     sent: list[dict[str, Any]] = []
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
              "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
              "root_path": "", "headers": [(b"host", b"testserver"), *headers],
              "client": ("127.0.0.1", 1234), "server": ("testserver", 80), "state": {}}
-    messages = [{"type": "http.request", "body": body, "more_body": False}]
+    if messages is None:
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
 
     async def receive() -> dict[str, Any]:
         return messages.pop(0) if messages else {"type": "http.disconnect"}
@@ -224,3 +251,27 @@ def test_a_line_that_cannot_be_written_leaves_the_answer_as_it_was() -> None:
     assert (after.status_code, after.content) == (before.status_code, before.content) == (400, before.content)
     same = {"content-type", "content-length", "connection"}
     assert {k: v for k, v in after.headers.items() if k in same} == {k: v for k, v in before.headers.items() if k in same}
+
+
+def test_a_400_after_the_caller_left_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app(Settings(environment="test"), init_observability=False)
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    framing = [(b"content-type", b"application/json"), (b"content-length", b"64")]
+    # The server's send returns without a word once the caller has gone.
+    sent = _raw(app, "POST", "/internal/gateway/authorize", framing, messages=[
+        {"type": "http.request", "body": b'{"model": "', "more_body": True},
+        {"type": "http.disconnect"},
+    ])
+    assert sent[0]["status"] == 400
+    assert _refusals(caplog) == []
+
+
+@pytest.mark.parametrize("surface", ["control", "public", "observer"])
+def test_a_surface_without_the_route_has_no_refusal_log(caplog: pytest.LogCaptureFixture, surface: str) -> None:
+    app = create_app(Settings(environment="test", service_surface=surface), init_observability=False)
+    assert all(m.cls is not AuthorizeRefusalLog for m in app.user_middleware)
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    framing = [(b"content-type", b"application/json"), (b"content-length", b"2"), (b"content-length", b"2")]
+    sent = _raw(app, "POST", "/internal/gateway/authorize", framing, b"{}")
+    assert sent[0]["status"] == 400
+    assert _refusals(caplog) == []
