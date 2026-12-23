@@ -396,6 +396,7 @@ def test_what_a_claim_left_out_goes_back_as_an_agreed_amount(
         (1, 2, ", not 2"),
         (2, 0, "; what is still owed goes back as an agreed amount, with --after 2"),
         (2, 1, "; what is still owed goes back as an agreed amount, with --after 2"),
+        (3, 2, "; what is still owed goes back as an agreed amount, with --after 3"),
     ],
 )
 def test_a_grant_is_the_one_after_as_many_as_the_command_says(
