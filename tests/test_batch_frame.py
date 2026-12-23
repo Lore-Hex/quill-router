@@ -1,4 +1,4 @@
-"""Focused synthetic tests for batch_frame.restricted_digest."""
+"""Synthetic managed frame and per-item request digest tests."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dataclasses import replace
 from typing import Any
 
 from trusted_router.services.batch_classification import Query
-from trusted_router.services.batch_frame import restricted_digest
+from trusted_router.services.batch_frame import _restricted_request_digest, restricted_digest
 from trusted_router.services.batch_runs import Binding, Job, RunRefused
 from trusted_router.storage_batch_runs import Shape
 
@@ -159,6 +159,74 @@ def _valid_inputs(
         v=1,
     )
     return job, shape, create
+
+
+class ManagedRequestDigestTest(unittest.TestCase):
+    def test_exact_gateway_wire(self) -> None:
+        # Literal managed item from loadrun.TestHarnessBodies.
+        job, shape, _ = _valid_inputs(
+            run="sample-1", phase="exercise", slot="s8", text_bytes=96, max_tokens=22,
+        )
+        wire = (
+            b'{"max_tokens":22,"messages":[{"role":"user","content":"trload/1 run=sample-1 '
+            b'phase=exercise kind=managed job=s8 item=1 pad=xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],'
+            b'"model":"trustedrouter/stand-in-chat","stream":true}'
+        )
+        expected = hashlib.sha256(wire).hexdigest()
+        self.assertEqual(_restricted_request_digest(job, shape, 1), expected)
+        self.assertEqual(
+            _restricted_request_digest(job, shape, 0),
+            hashlib.sha256(wire.replace(b"item=1", b"item=0")).hexdigest(),
+        )
+        # No permission or identity can be inferred from matching request bytes.
+        other, _, _ = _valid_inputs(
+            owner="2" * 64, batch_id="batch_" + "b" * 32, generation=17,
+            run="sample-1", phase="exercise", slot="s8", text_bytes=96, max_tokens=22,
+        )
+        self.assertEqual(_restricted_request_digest(other, shape, 1), expected)
+
+    def test_decimal_widths_and_padding_boundaries(self) -> None:
+        for quantity, index, size in ((11, 9, 65), (11, 10, 65), (60, 59, 4160), (9, 8, 1 << 20)):
+            job, shape, _ = _valid_inputs(quantity=quantity, text_bytes=size, max_tokens=1_000_000)
+            head = f"trload/1 run=run-1 phase=steady kind=managed job=s1 item={index} pad="
+            body = json.dumps(
+                {
+                    "max_tokens": 1_000_000,
+                    "messages": [{"role": "user", "content": head.ljust(size, "x")}],
+                    "model": _MODEL,
+                    "stream": True,
+                },
+                separators=(",", ":"),
+            ).encode("ascii")
+            self.assertEqual(
+                _restricted_request_digest(job, shape, index), hashlib.sha256(body).hexdigest()
+            )
+
+    def test_exact_position_and_complete_managed_schedule_required(self) -> None:
+        job, shape, _ = _valid_inputs()
+        positions: list[Any] = [-1, job.quantity, 1 << 64, True, False, 1.0, "1", None, _SubInt(1)]
+        for index in positions:
+            with self.assertRaises(RunRefused):
+                _restricted_request_digest(job, shape, index)
+
+        # Position zero must also fit a schedule with a valid final marker.
+        tight, tight_shape, _ = _valid_inputs(quantity=11, text_bytes=64)
+        too_many, _, _ = _valid_inputs(quantity=61)
+        zero_owner, _, _ = _valid_inputs(owner="0" * 64)
+        for bad_job, bad_shape in (
+            (tight, tight_shape),
+            (too_many, shape),
+            (zero_owner, shape),
+            (replace(job, body_bytes=job.body_bytes + 1), shape),
+            (replace(job, quantity=10, body_bytes=10 << 20), replace(shape, text_bytes=1 << 20)),
+            (replace(job, kind="pool", batch_id="batch_pool_" + "a" * 32), shape),
+            (job, replace(shape, finish_seconds=60, max_price="10%")),
+            (object.__new__(Job), shape),
+            (job, object.__new__(Shape)),
+            (replace(job, binding=object.__new__(Binding)), shape),
+        ):
+            with self.assertRaises(RunRefused):
+                _restricted_request_digest(bad_job, bad_shape, 0)
 
 
 class BatchFrameTest(unittest.TestCase):
@@ -431,6 +499,8 @@ class BatchFrameTest(unittest.TestCase):
             object.__setattr__(job.binding, attr, bad_value)
             with self.assertRaises(RunRefused):
                 restricted_digest(job, shape, create)
+            with self.assertRaises(RunRefused):
+                _restricted_request_digest(job, shape, 0)
 
         job_mutations: list[tuple[str, object]] = [
             ("binding", "not-a-binding"),
@@ -453,6 +523,8 @@ class BatchFrameTest(unittest.TestCase):
             object.__setattr__(job, attr, bad_value)
             with self.assertRaises(RunRefused):
                 restricted_digest(job, shape, create)
+            with self.assertRaises(RunRefused):
+                _restricted_request_digest(job, shape, 0)
 
         shape_mutations: list[tuple[str, object]] = [
             ("phase", ""),
@@ -481,6 +553,8 @@ class BatchFrameTest(unittest.TestCase):
             object.__setattr__(shape, attr, bad_value)
             with self.assertRaises(RunRefused):
                 restricted_digest(job, shape, create)
+            with self.assertRaises(RunRefused):
+                _restricted_request_digest(job, shape, 0)
 
         query_mutations: list[tuple[str, object]] = [
             ("v", 0),
@@ -524,12 +598,14 @@ class BatchFrameTest(unittest.TestCase):
             baseline, _ = tracemalloc.get_traced_memory()
             tracemalloc.reset_peak()
             digest = restricted_digest(large_job, large_shape, large_create)
+            request_digest = _restricted_request_digest(large_job, large_shape, 8)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             if not was_tracing:
                 tracemalloc.stop()
 
         self.assertIsNotNone(re.fullmatch(r"[a-f0-9]{64}", digest))
+        self.assertIsNotNone(re.fullmatch(r"[a-f0-9]{64}", request_digest))
         self.assertLess(peak - baseline, large_shape.text_bytes)
 
 

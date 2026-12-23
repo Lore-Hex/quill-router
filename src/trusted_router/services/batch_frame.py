@@ -1,16 +1,14 @@
-"""Pure recorded-frame digest for synthetic restricted managed batch work.
+"""Pure frame and request digests for synthetic restricted managed batch work.
 
-Computes the exact lowercase SHA-256 of the loadrun.RecordJob
-RecordedRestricted frame for independently trusted managed work terms and a
-verified original create classification query, for the hidden stand-in text
-chat model only.
+Compute lowercase SHA-256 from independently authenticated managed terms
+for the hidden stand-in text chat model. The recorded frame additionally
+requires a verified original create classification query. The item digest
+covers the regenerated streaming request at the selected position.
 
-This computation is purely reproducible and decoder-free: it reads no caller
-body or reference digest, performs no network, storage, logging or
-persistence, and must be recomputed fresh on every new attempt. It does not
-verify authority, wall-clock timing or current boot custody, does not select
-work or routing, and never grants admission or dispatch permission. Query
-expiration is treated strictly as historical metadata.
+Recompute each digest from trusted inputs on every new attempt. Neither
+computation reads a caller body or reference digest, performs I/O, checks
+live authority or selects a route. Query expiration is historical metadata.
+Matching bytes never grant admission or dispatch permission.
 """
 
 from __future__ import annotations
@@ -18,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 from trusted_router.services.batch_classification import Query
 from trusted_router.services.batch_runs import Binding, Job, RunRefused
@@ -60,6 +60,7 @@ _CREATE_ITEM_OVERHEAD = len(
 _MARKER_STATIC_LEN = len("trload/1 run= phase= kind=managed job= item= pad=")
 _PAD_CHUNK = b"x" * 4096
 _PAD_VIEW = memoryview(_PAD_CHUNK)
+_MODEL_END = b'"}],"model":"' + _HIDDEN_MODEL_BYTES + b'"'
 
 
 def _exact_text(pattern: re.Pattern[str], value: object, message: str) -> str:
@@ -78,15 +79,43 @@ def _extra_id_digits(quantity: int) -> int:
     return sum(max(0, quantity - bound) for bound in (10, 100, 1000, 10000))
 
 
-def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
-    """Return lowercase SHA-256 of the RecordedRestricted managed frame.
+@dataclass(frozen=True, slots=True, repr=False)
+class _ManagedTerms:
+    workspace_id: str
+    owner: str
+    run: str
+    generation: int
+    work_deadline: int
+    batch_id: str
+    quantity: int
+    phase: str
+    slot: str
+    text_bytes: int
+    max_tokens: int
 
-    Requires exact trusted Job, Binding, Shape and original create Query
-    instances, revalidating every member before allocation. Recompute fresh
-    on every new attempt. Does not verify authority, live timing or current
-    boot, does not select work, and grants no admission.
-    """
-    if type(job) is not Job or type(shape) is not Shape or type(create) is not Query:
+    def body_start(self) -> bytes:
+        return (
+            b'{"max_tokens":'
+            + str(self.max_tokens).encode("ascii")
+            + b',"messages":[{"role":"user","content":"'
+        )
+
+    def content(self, index: int) -> Iterator[bytes | memoryview]:
+        marker = (
+            f"trload/1 run={self.run} phase={self.phase} kind=managed job={self.slot} "
+            f"item={index} pad="
+        ).encode("ascii")
+        yield marker
+        chunks, remainder = divmod(self.text_bytes - len(marker), len(_PAD_CHUNK))
+        for _ in range(chunks):
+            yield _PAD_CHUNK
+        if remainder:
+            yield _PAD_VIEW[:remainder]
+
+
+def _managed_terms(job: Job, shape: Shape) -> _ManagedTerms:
+    """Snapshot and check the full schedule before generating any content."""
+    if type(job) is not Job or type(shape) is not Shape:
         raise RunRefused("invalid frame inputs")
     try:
         binding = job.binding
@@ -109,13 +138,6 @@ def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
         max_tokens = shape.max_tokens
         finish_seconds = shape.finish_seconds
         max_price = shape.max_price
-
-        version = create.v
-        operation = create.operation
-        create_owner = create.api_key_lookup_hash
-        boot_id = create.boot_id
-        nonce = create.nonce
-        expires_at = create.expires_at
     except AttributeError:
         raise RunRefused("incomplete frame inputs") from None
 
@@ -139,18 +161,6 @@ def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
     if type(max_price) is not str or max_price != "":
         raise RunRefused("unexpected Pool terms")
 
-    _exact_int(version, 1, 1, "invalid classification version")
-    if type(operation) is not str or operation != "create":
-        raise RunRefused("unsupported classification operation")
-    create_owner = _exact_text(_HEX64_RE, create_owner, "invalid classification owner")
-    boot_id = _exact_text(_HEX32_RE, boot_id, "invalid classification boot")
-    nonce = _exact_text(_HEX32_RE, nonce, "invalid classification nonce")
-    expires_at = _exact_int(expires_at, 2, _MAX_TIME, "invalid classification expiry")
-
-    if create_owner != owner:
-        raise RunRefused("different batch owner")
-    if expires_at > work_deadline:
-        raise RunRefused("classification exceeds work deadline")
     if text_bytes > _CREATE_LIMIT // quantity:
         raise RunRefused("invalid text size")
 
@@ -170,27 +180,85 @@ def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
     if create_size > _CREATE_LIMIT or body_bytes != create_size:
         raise RunRefused("different create size")
 
+    return _ManagedTerms(
+        workspace_id, owner, run, generation, work_deadline, batch_id, quantity,
+        phase, slot, text_bytes, max_tokens,
+    )
+
+
+def _restricted_request_digest(job: Job, shape: Shape, index: int) -> str:
+    """Hash one exact loadrun.Binding.Wire body before any route rewrite.
+
+    Supply the independently authenticated managed job and approved shape.
+    The digest covers only the synthetic body. The owner, batch, generation,
+    route and live authority still require separate verification.
+    """
+    terms = _managed_terms(job, shape)
+    if terms.owner == "0" * 64:
+        raise RunRefused("invalid lookup digest")
+    index = _exact_int(index, 0, terms.quantity - 1, "invalid managed position")
+    hasher = hashlib.sha256(terms.body_start())
+    for chunk in terms.content(index):
+        hasher.update(chunk)
+    hasher.update(_MODEL_END + b',"stream":true}')
+    return hasher.hexdigest()
+
+
+def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
+    """Return lowercase SHA-256 of the RecordedRestricted managed frame.
+
+    Requires exact trusted Job, Binding, Shape and original create Query
+    instances, revalidating every member before allocation. Recompute fresh
+    on every new attempt. Does not verify authority, live timing or current
+    boot, does not select work, and grants no admission.
+    """
+    if type(create) is not Query:
+        raise RunRefused("invalid frame inputs")
+    terms = _managed_terms(job, shape)
+    try:
+        version = create.v
+        operation = create.operation
+        create_owner = create.api_key_lookup_hash
+        boot_id = create.boot_id
+        nonce = create.nonce
+        expires_at = create.expires_at
+    except AttributeError:
+        raise RunRefused("incomplete frame inputs") from None
+
+    _exact_int(version, 1, 1, "invalid classification version")
+    if type(operation) is not str or operation != "create":
+        raise RunRefused("unsupported classification operation")
+    create_owner = _exact_text(_HEX64_RE, create_owner, "invalid classification owner")
+    boot_id = _exact_text(_HEX32_RE, boot_id, "invalid classification boot")
+    nonce = _exact_text(_HEX32_RE, nonce, "invalid classification nonce")
+    expires_at = _exact_int(expires_at, 2, _MAX_TIME, "invalid classification expiry")
+
+    if create_owner != terms.owner:
+        raise RunRefused("different batch owner")
+    if expires_at > terms.work_deadline:
+        raise RunRefused("classification exceeds work deadline")
+
     # Compact JSON in exact Go loadrun.recordHeader and loadrun.Shape field order.
     header_obj = {
         "classification": "restricted",
-        "owner": owner,
-        "workspace": workspace_id,
+        "owner": terms.owner,
+        "workspace": terms.workspace_id,
         "boot": boot_id,
         "nonce": nonce,
         "expires": expires_at,
-        "run": run,
-        "generation": generation,
-        "deadline": work_deadline,
-        "batch": batch_id,
+        "run": terms.run,
+        "generation": terms.generation,
+        "deadline": terms.work_deadline,
+        "batch": terms.batch_id,
         "kind": "managed",
-        "count": quantity,
+        "count": terms.quantity,
         "endpoint": _ENDPOINT,
         "model_sha256": _HIDDEN_MODEL_SHA256,
         "shape": {
-            "Phase": phase,
-            "Job": slot,
-            "TextBytes": text_bytes,
-            "MaxTokens": max_tokens,
+            "Phase": terms.phase,
+            "Job": terms.slot,
+            "TextBytes": terms.text_bytes,
+            "MaxTokens": terms.max_tokens,
             "FinishSeconds": 0,
             "MaxPrice": "",
         },
@@ -203,26 +271,19 @@ def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
         allow_nan=False,
     ).encode("ascii")
 
-    input_prefix = b'{"api_key_lookup_hash":"' + owner.encode("ascii") + b'","requests":['
-    item_prefix = b'{"custom_id":"trload-' + slot.encode("ascii") + b"-"
-    item_mid = (
-        b'","body":{"max_tokens":'
-        + str(max_tokens).encode("ascii")
-        + b',"messages":[{"role":"user","content":"'
-    )
-    item_suffix = b'"}],"model":"' + _HIDDEN_MODEL_BYTES + b'"}}'
-    marker_prefix = (
-        f"trload/1 run={run} phase={phase} kind=managed job={slot} item=".encode("ascii")
-    )
-    marker_suffix = b" pad="
+    input_prefix = b'{"api_key_lookup_hash":"' + terms.owner.encode("ascii") + b'","requests":['
+    item_prefix = b'{"custom_id":"trload-' + terms.slot.encode("ascii") + b"-"
+    item_mid = b'","body":' + terms.body_start()
+    item_suffix = _MODEL_END + b"}}"
 
     header_len = len(header_bytes)
+    quantity = terms.quantity
     payload_len = (
         len(input_prefix)
         + 2
         + (quantity - 1)
-        + quantity * (len(item_prefix) + 1 + len(item_mid) + text_bytes + len(item_suffix))
-        + extra_digits
+        + quantity * (len(item_prefix) + 1 + len(item_mid) + terms.text_bytes + len(item_suffix))
+        + _extra_id_digits(quantity)
     )
     if (
         not 0 < header_len <= _HEADER_LIMIT
@@ -236,24 +297,14 @@ def restricted_digest(job: Job, shape: Shape, create: Query) -> str:
     hasher.update(header_bytes)
     hasher.update(input_prefix)
 
-    marker_fixed_len = len(marker_prefix) + len(marker_suffix)
-    chunk_len = len(_PAD_CHUNK)
     for index in range(quantity):
         if index:
             hasher.update(b",")
-        index_bytes = str(index).encode("ascii")
-        pad_len = text_bytes - marker_fixed_len - len(index_bytes)
         hasher.update(item_prefix)
-        hasher.update(index_bytes)
+        hasher.update(str(index).encode("ascii"))
         hasher.update(item_mid)
-        hasher.update(marker_prefix)
-        hasher.update(index_bytes)
-        hasher.update(marker_suffix)
-        full_chunks, remainder = divmod(pad_len, chunk_len)
-        for _ in range(full_chunks):
-            hasher.update(_PAD_CHUNK)
-        if remainder:
-            hasher.update(_PAD_VIEW[:remainder])
+        for chunk in terms.content(index):
+            hasher.update(chunk)
         hasher.update(item_suffix)
 
     hasher.update(b"]}")
