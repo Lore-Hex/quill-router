@@ -262,7 +262,8 @@ with TrustedRouter(api_key=key) as client:
     <div class="marketing-card">
       <h3>Current beta limits</h3>
       <ul class="check-list">
-        <li>24-hour completion window, unless a <code>pool</code> block sets another. No item of a sealed batch starts after it, but the items already running can take up to an hour more. If your wait ends first, open the job file and wait again</li>
+        <li>The managed batch window is 24 hours. No item of a sealed batch starts after it, but the items already running can take up to an hour more. If your wait ends first, open the job file and wait again</li>
+        <li>For unsealed Pool orders, <code>pool.finish_within</code> sets how long to wait for a match</li>
         <li>10 MiB create request limit</li>
         <li>50,000 requests per batch</li>
         <li>64 MiB response limit per item</li>

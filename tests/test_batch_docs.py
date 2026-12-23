@@ -78,6 +78,8 @@ def _run_example(soup, title: str, monkeypatch: pytest.MonkeyPatch, **modules: A
     exec(compile(code, title, "exec"), {"__name__": "__main__"})  # noqa: S102
 
 
+# The model that both examples name.
+MODEL = "deepseek/deepseek-v4-flash"
 ONE_REQUEST = [
     {
         "custom_id": "summary-001",
@@ -110,36 +112,50 @@ def test_batch_docs_publish_drop_in_contract(client: TestClient) -> None:
     assert "Use the provider's real Batch API" in response.text
 
 
+@pytest.mark.parametrize("ending", ["completed", "failed", "expired", "cancelled"])
 def test_batch_docs_unsealed_example_creates_polls_and_prints(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ending: str,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     batches = "https://api.trustedrouter.com/api/beta/batches"
     headers = {"Authorization": "Bearer sk-tr-reader", "Content-Type": "application/json"}
-    results = [{"custom_id": "summary-001", "response": "PONG"}]
-    answers = [{"status": "validating"}, {"status": "in_progress"}, {"status": "completed"}]
-    answers = [{"id": "batch_1", **answer, "results": None} for answer in answers]
-    answers[-1]["results"] = results
+    results = [{"custom_id": "summary-001", "response": "PONG"}] if ending == "completed" else None
 
     class Response:
-        checked = False
+        """Its body is the batch as it was when this was answered."""
+
+        def __init__(self, status: str) -> None:
+            self.checked = False
+            self.body = {"id": "batch_1", "status": status, "results": None}
+            if status == ending:
+                self.body["results"] = results
 
         def raise_for_status(self) -> None:
             self.checked = True
 
         def json(self) -> dict[str, Any]:
             assert self.checked
-            return answers.pop(0)
+            return dict(self.body)
+
+    created: list[Response] = []
+    polled = iter([Response("in_progress"), Response(ending)])
 
     def post(url: str, *, headers: Any, json: Any, timeout: int) -> Response:
-        assert (url, headers) == (batches, sent_headers) and len(answers) == 3
+        assert (url, headers) == (batches, sent_headers) and not created
         # The gateway takes the two clear members before the requests alone.
         assert list(json) == ["endpoint", "model", "requests"]
-        assert json["endpoint"] == "/v1/chat/completions" and json["requests"] == ONE_REQUEST
-        return Response()
+        assert (json["endpoint"], json["model"]) == ("/v1/chat/completions", MODEL)
+        assert json["requests"] == ONE_REQUEST
+        created.append(Response("validating"))
+        return created[0]
 
     def get(url: str, *, headers: Any, timeout: int) -> Response:
-        assert (url, headers) == (f"{batches}/batch_1", sent_headers)
-        return Response()
+        assert (url, headers) == (f"{batches}/batch_1", sent_headers) and created
+        response = next(polled, None)
+        assert response is not None, "it polls on after the batch ended"
+        return response
 
     sent_headers, waited = headers, []
     monkeypatch.setattr(time, "sleep", waited.append)
@@ -147,7 +163,7 @@ def test_batch_docs_unsealed_example_creates_polls_and_prints(
     _run_example(
         soup, "Create and poll, unsealed", monkeypatch, requests=SimpleNamespace(post=post, get=get)
     )
-    assert answers == [] and len(waited) == 2
+    assert next(polled, None) is None and waited == [5, 5]
     assert capsys.readouterr().out == f"{results}\n"
 
 
@@ -197,9 +213,10 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
     eyebrow = offer.find(class_="eyebrow")
     assert eyebrow is not None and _words(eyebrow) == "Native discounts, unsealed batches only"
     assert (
-        "the attested gateway uploads eligible unsealed OpenAI and Parasail chat or embedding "
-        "jobs on direct routes to that provider's native asynchronous Batch API, as a file. You "
-        "upload nothing yourself. Both currently publish a 50% discount"
+        "When native execution is enabled, the attested gateway uploads eligible unsealed OpenAI "
+        "and Parasail chat or embedding jobs on direct routes to that provider's native "
+        "asynchronous Batch API, as a file. You upload nothing yourself. Both currently publish a "
+        "50% discount"
     ) in _words(offer)
 
     assert _text(_card_titled(soup, "Native discount eligibility"))[1:] == [
@@ -229,9 +246,10 @@ def test_batch_docs_say_what_execution_and_the_limits_are(client: TestClient) ->
             "items that succeeded."
         ],
         "Current beta limits": [
-            "24-hour completion window, unless a pool block sets another. No item of a sealed "
-            "batch starts after it, but the items already running can take up to an hour more. If "
-            "your wait ends first, open the job file and wait again",
+            "The managed batch window is 24 hours. No item of a sealed batch starts after it, but "
+            "the items already running can take up to an hour more. If your wait ends first, open "
+            "the job file and wait again",
+            "For unsealed Pool orders, pool.finish_within sets how long to wait for a match",
             "10 MiB create request limit",
             "50,000 requests per batch",
             "64 MiB response limit per item",
@@ -284,8 +302,15 @@ def test_public_privacy_and_legal_pages_scope_batch_retention(client: TestClient
     assert "do not use Batch unless a signed amendment expressly permits it" in baa.text
 
 
+@pytest.mark.parametrize(
+    ("response", "error"), [("PONG", None), (None, {"code": "batch_item_not_run"})]
+)
 def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    response: str | None,
+    error: dict[str, str] | None,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     did: list[object] = []
 
@@ -295,11 +320,12 @@ def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
 
         def results(self) -> Iterator[SimpleNamespace]:
             did.append("results")
-            yield SimpleNamespace(custom_id="summary-001", response="PONG", error=None)
+            yield SimpleNamespace(custom_id="summary-001", response=response, error=error)
 
     class Batches:
         def create(self, *, endpoint: str, model: str, requests: Any, job_file: str) -> Job:
-            assert endpoint == "/v1/chat/completions" and model and requests == ONE_REQUEST
+            assert (endpoint, model) == ("/v1/chat/completions", MODEL)
+            assert requests == ONE_REQUEST
             did.append(("create", job_file))
             return Job()
 
@@ -333,7 +359,7 @@ def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
         ("open", "summary.sealed.json"),
         "exit",
     ]
-    assert capsys.readouterr().out == "summary-001 PONG None\n"
+    assert capsys.readouterr().out == f"summary-001 {response} {error}\n"
     assert "# The job file opens the answers. Keep it safe." in soup.find(id="sealed-batches").text
 
 
@@ -474,10 +500,15 @@ def test_batch_docs_scope_unsealed_only_statements(client: TestClient) -> None:
         for card in soup.select(".marketing-card")
         if "GET /api/beta/batches/{id}" in _words(card)
     )
-    assert "A completed unsealed batch returns results inline in original request order." in _words(
-        poll
-    )
+    assert (
+        "Poll with the same API key. A completed unsealed batch returns results inline in original "
+        "request order."
+    ) in _words(poll)
     assert poll.find("a", href="#sealed-batches") is not None
+    assert (
+        "Poll the returned batch ID with the same API key until it reaches a terminal status, then "
+        "inspect each item's response or error."
+    ) in _words(soup.find("section", attrs={"aria-label": "Batch-only model error"}))
     assert "A completed batch returns results inline" not in _words(soup)
 
     # The answers as the page shows them, each whole: a clause that is right for
