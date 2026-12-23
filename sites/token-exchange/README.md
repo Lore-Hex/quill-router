@@ -67,7 +67,7 @@ certificate batches. Preserve them on future publishes. A hostname marked
 New York's `/confidential#start` includes the quickstart from `nyte-v2/api-v3.html`, using
 `api.confidential.trustedrouter.com/v1` with explicit confidential routing, because the
 site leads with TrustedRouter. `api.confidential.nytokenexchange.com/v1` stays an equivalent host.
-`api.nytokenexchange.com/v1` is the general catalog endpoint. Both use the
+`api.nytokenexchange.com/v1` is the general catalog endpoint. All three use the
 existing TrustedRouter key, balance and request semantics; `nyte/*` aliases
 canonicalize to `trustedrouter/*`. Account management stays on trustedrouter.com.
 The documentation is at https://trustedrouter.com/docs#nyte-api.
