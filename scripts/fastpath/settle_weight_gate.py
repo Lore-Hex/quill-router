@@ -4,7 +4,7 @@
 
     settle_weight_gate.py --weight W --configured-weight N \\
         (--start S | --applied A0,A1) (--end E | --closing --next-applied B0,B1) \\
-        --scope hour|pool [--previous-end PREV] [--handoff B0,B1] --nodes NODE,NODE \\
+        --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -129,6 +129,7 @@ UTC_ISO_NS_RE = re.compile(
 SETTLE_URL_RE = re.compile(r"^https?://[^/?#]+/internal/gateway/settle(?:\?.*)?$")
 LATENCY_RE = re.compile(r"^(?P<whole>[0-9]+)(?:\.(?P<frac>[0-9]+))?s$")
 STATUS_CODE_RE = re.compile(r"^[0-9]{3}$")
+WHOLE_NUMBER_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 PASS_TOTAL_RE = re.compile(
     r"(?:^|\s)fastpath edge settle pass total: "
     r"process=(?P<process>\S+) "
@@ -346,6 +347,22 @@ def parse_applied_window(text: str, flag: str) -> tuple[int, int, str, str]:
     if end_ms < start_ms:
         raise Refused(f"{flag} end {end_raw!r} is before start {start_raw!r}")
     return start_ms, end_ms, start_raw, end_raw
+
+
+def parse_handoff(text: str) -> tuple[int, int, int, str, str]:
+    """Parse WEIGHT,START,END of a handoff as a whole-number weight and two UTC ISO timestamps."""
+    parts = text.split(",")
+    if len(parts) != 3:
+        raise Refused("--handoff must have the form WEIGHT,START,END")
+    weight_raw, start_raw, end_raw = parts
+    if not WHOLE_NUMBER_RE.fullmatch(weight_raw):
+        raise Refused(f"--handoff weight must be a whole number, got {weight_raw!r}")
+    weight = int(weight_raw)
+    start_ms = parse_utc_ms(start_raw)
+    end_ms = parse_utc_ms(end_raw)
+    if end_ms < start_ms:
+        raise Refused(f"--handoff end {end_raw!r} is before start {start_raw!r}")
+    return weight, start_ms, end_ms, start_raw, end_raw
 
 
 def parse_nodes(text: str) -> list[str]:
@@ -1763,7 +1780,7 @@ def evaluate(
     closing: bool = False,
     applied: tuple[str, str] | None = None,
     next_applied: tuple[str, str] | None = None,
-    handoff: tuple[str, str] | None = None,
+    handoff: tuple[int, str, str] | None = None,
     narrow_start: str | None = None,
     narrow_end: str | None = None,
     hold_totals: SpanTotals | None = None,
@@ -1848,12 +1865,13 @@ def evaluate(
     }
     if closing:
         report["closing"] = True
+        report["next_weight"] = configured_weight
     if applied is not None:
         report["applied"] = list(applied)
     if next_applied is not None:
         report["next_applied"] = list(next_applied)
     if handoff is not None:
-        report["handoff"] = list(handoff)
+        report["handoff"] = {"weight": handoff[0], "applied": [handoff[1], handoff[2]]}
     if narrow_start is not None:
         report["narrow_start"] = narrow_start
     if narrow_end is not None:
@@ -1881,7 +1899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
     parser.add_argument("--closing", action="store_true")
     parser.add_argument("--previous-end", default=None)
-    parser.add_argument("--handoff", default=None, metavar="START,END")
+    parser.add_argument("--handoff", default=None, metavar="WEIGHT,START,END")
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -1908,7 +1926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         applied_pair: tuple[str, str] | None = None
         next_applied_pair: tuple[str, str] | None = None
-        handoff_pair: tuple[str, str] | None = None
+        handoff_value: tuple[int, str, str] | None = None
         a0_ms: int | None = None
         a1_ms: int | None = None
         anchor_start_ms: int | None = None
@@ -1998,15 +2016,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise Refused("span from --start to --end must be a whole number of hours")
                     exact_lb_grid = True
 
+            if (args.previous_end is None) != (args.handoff is None):
+                if args.handoff is None:
+                    raise Refused("--previous-end on --scope pool requires --handoff")
+                raise Refused("--handoff requires --previous-end")
+
         if args.handoff is not None:
-            h0_ms, h1_ms, h0_raw, h1_raw = parse_applied_window(args.handoff, "--handoff")
+            handoff_weight, h0_ms, h1_ms, h0_raw, h1_raw = parse_handoff(args.handoff)
             if args.weight not in NEXT_WEIGHT.values():
                 raise Refused(f"--handoff is not valid for --weight {args.weight}")
             if a0_ms is None or a1_ms is None:
                 raise Refused("--handoff requires --applied")
+            if handoff_weight != args.weight:
+                raise Refused(
+                    f"--handoff {args.handoff!r} is for weight {handoff_weight}, "
+                    f"not --weight {args.weight}"
+                )
             if (a0_ms, a1_ms) != (h0_ms, h1_ms):
                 raise Refused(f"--applied {args.applied!r} does not match --handoff {args.handoff!r}")
-            handoff_pair = (h0_raw, h1_raw)
+            handoff_value = (handoff_weight, h0_raw, h1_raw)
 
         pool_hours = (wide_end_ms - wide_start_ms) // HOUR_MS
         if args.previous_end is not None:
@@ -2129,7 +2157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         closing=args.closing,
         applied=applied_pair,
         next_applied=next_applied_pair,
-        handoff=handoff_pair,
+        handoff=handoff_value,
         narrow_start=format_utc_ms(narrow_start_ms) if has_apply_bounds else None,
         narrow_end=format_utc_ms(narrow_end_ms) if has_apply_bounds else None,
         hold_totals=hold_totals,

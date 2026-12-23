@@ -1254,7 +1254,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "a miss is a failed read of the step it closes with the same way back from the weight now "
         "held as any missed pool read (section 6), and an undecided closing read exits `5` at once "
         "for a person to decide; passing that closing read's end (`B1 + 5 minutes`) as "
-        "`--previous-end` and its `next_applied` (`B0,B1`) as `--handoff` chains the next step's "
+        "`--previous-end` and its `next_weight` and `next_applied` (`next_weight,B0,B1`) as `--handoff` chains the next step's "
         "pool while hourly `hard` and `comparison` reads continue without a gap across the handoff."
     ) in flat_step5
     assert "first hour boundary at least five minutes after its apply completed" not in flat_step5
@@ -1293,7 +1293,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     from scripts.fastpath import settle_weight_gate
 
     weight_block = next(b for b in step5_blocks if "url-maps describe trusted-router-control-map" in b)
-    hourly_block = next(b for b in step5_blocks if "EDGE_LB_OUT:-edge_lb_${tag}.json" in b)
+    hourly_block = next(b for b in step5_blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
+    assert 'mv "$work/other_out.json" "other_lb_${tag}.json"' in hourly_block
+    assert all("EDGE_LB_OUT" not in b and "OTHER_LB_OUT" not in b for b in step5_blocks)
+    assert "EDGE_LB_OUT" not in step5 and "OTHER_LB_OUT" not in step5
     journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-journal.json" in b)
     compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"

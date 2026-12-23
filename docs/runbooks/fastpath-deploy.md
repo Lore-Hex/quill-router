@@ -797,10 +797,9 @@ failed read of the step it closes, with the same way back from the weight now
 held as any missed pool read (section 6); an undecided closing read (neither
 met nor missed) exits `5` at once for a person to decide. Record the closing
 report's `end` (`B1 + 5 minutes`) in `${LAST_POOL_END_OUT:-last_pool_end.txt}`
-and its `next_applied` (`B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
+and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}`, and pass them as `--previous-end`
-and `--handoff` on every pool read of the next weight (omit `--previous-end`
-and `--handoff` only on the first step's pool, on weight `1`'s pool after
+and `--handoff` on every pool read of the next weight (pass both or neither; omit both only on the first step's pool, on weight `1`'s pool after
 weight `0`, and on a fresh pool after a prescribed restart). For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
@@ -934,8 +933,8 @@ Single-hour load balancer read (one hour per run; derives the query interval
 `[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR` so every request
 completing in `[HOUR, HOUR + 1 h)` within the 24 s route timeout is fetched,
 and writes distinct JSON object files per hour and backend,
-`${EDGE_LB_OUT:-edge_lb_${tag}.json}` and
-`${OTHER_LB_OUT:-other_lb_${tag}.json}`, recording `backend`, `start`, `end`,
+`edge_lb_${tag}.json` and
+`other_lb_${tag}.json` (where `tag` is `HOUR` with its colons removed), recording `backend`, `start`, `end`,
 and `entries` even when `entries` is empty `[]`; any file holding 100,000
 entries or a mismatched recorded backend or interval fails the read inside
 the script):
@@ -956,7 +955,7 @@ the script):
   (set -o pipefail; jq -s --arg backend "tr-fastpath-edge-backend" --arg start "$lb_start" --arg end "$lb_end" \
     'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/edge.json" > "$work/edge_out.json") || exit 1
-  mv "$work/edge_out.json" "${EDGE_LB_OUT:-edge_lb_${tag}.json}" || exit 1
+  mv "$work/edge_out.json" "edge_lb_${tag}.json" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
     AND resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\"
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
@@ -965,7 +964,7 @@ the script):
   (set -o pipefail; jq -s --arg backend "trusted-router-control-terminal-c1-backend" --arg start "$lb_start" --arg end "$lb_end" \
     'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
     "$work/other.json" > "$work/other_out.json") || exit 1
-  mv "$work/other_out.json" "${OTHER_LB_OUT:-other_lb_${tag}.json}" || exit 1
+  mv "$work/other_out.json" "other_lb_${tag}.json" || exit 1
 ) || exit 1
 ```
 
@@ -1007,7 +1006,8 @@ the hour's end to `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`.
 At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --end E` after a prescribed restart,
 passing `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
-`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, omitting both only on the
+`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, passing both or neither and
+omitting both only on the
 first step's pool, on weight `1`'s pool after weight `0`, and on a fresh pool
 after a prescribed restart, with contiguous `HOUR=FILE` entries covering the
 whole overage span to `--edge-lb` and `--other-lb`, together with
@@ -1017,7 +1017,8 @@ whole overage span to `--edge-lb` and `--other-lb`, together with
 --applied A0,A1 --next-applied B0,B1`, or `--start S` after a prescribed
 restart, `--weight` set to the step it closes, and `--configured-weight` at the
 next weight now held, recording its `end` (`B1 + 5 minutes`) to
-`${LAST_POOL_END_OUT:-last_pool_end.txt}` and its `next_applied` (`B0,B1`) to
+`${LAST_POOL_END_OUT:-last_pool_end.txt}` and its `next_weight` and
+`next_applied` (`next_weight,B0,B1`) to
 `${HANDOFF_OUT:-handoff.txt}` beside `${LAST_HOUR_END_OUT:-last_hour_end.txt}`
 once it exits `0`):
 
@@ -1035,8 +1036,8 @@ once it exits `0`):
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
-    --edge-lb "${hour}=${EDGE_LB_OUT:-edge_lb_${tag}.json}" \
-    --other-lb "${hour}=${OTHER_LB_OUT:-other_lb_${tag}.json}" \
+    --edge-lb "${hour}=edge_lb_${tag}.json" \
+    --other-lb "${hour}=other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-journal.json}" \
     --compare "${COMPARE_OUT:-compare_journal.json}" || exit $?
   printf '%s\n' "$hour_end" > "${last_end_file}.tmp" && mv "${last_end_file}.tmp" "$last_end_file"
@@ -1047,7 +1048,8 @@ Closing pool read after applying the next weight (omit `prev_end`, `handoff`,
 `--previous-end`, and `--handoff` when closing weight `1` or a restarted pool,
 and use `--start S` in place of `--applied` on a restarted pool; records the
 closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
-`next_applied` to `${HANDOFF_OUT:-handoff.txt}` only on exit `0`):
+`next_weight,B0,B1` (from `next_weight` and `next_applied`) to
+`${HANDOFF_OUT:-handoff.txt}` only on exit `0`):
 
 ```bash
 (
@@ -1088,16 +1090,22 @@ import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     report = json.load(handle)
 end = report.get("end")
+next_weight = report.get("next_weight")
 next_applied = report.get("next_applied")
 if not isinstance(end, str) or not end:
     raise SystemExit("closing report missing end")
+if type(next_weight) is not int or next_weight <= 0:
+    raise SystemExit("closing report missing next_weight")
 if (
     not isinstance(next_applied, list)
     or len(next_applied) != 2
     or not all(isinstance(x, str) and x for x in next_applied)
 ):
     raise SystemExit("closing report missing next_applied")
-for path, line in ((sys.argv[2], end), (sys.argv[3], f"{next_applied[0]},{next_applied[1]}")):
+for path, line in (
+    (sys.argv[2], end),
+    (sys.argv[3], f"{next_weight},{next_applied[0]},{next_applied[1]}"),
+):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as out:
         out.write(f"{line}\n")
@@ -1233,13 +1241,14 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   latency, or start when untimed) and kept when its completion time lies in
   `[S, E)`. On `--scope hour`, `--previous-end` must equal `--start` (omitted
   only on the first hour of the first step and on the first hour after a
-  prescribed restart). On `--scope pool`, `--previous-end` must equal the
-  narrow start (`A1 + 5 minutes` for an apply pool, matching the previous
-  step's closing read end `B1 + 5 minutes`, or `--start` for a restarted pool),
-  and `--handoff B0,B1` (recorded from the previous closing report's
-  `next_applied`) must match `--applied` in both timestamps; both are omitted
-  only on the first step's pool, on weight `1`'s pool after weight `0`, and on
-  a fresh pool after a prescribed restart.
+  prescribed restart). On `--scope pool`, `--previous-end` and `--handoff`
+  are passed together or omitted together (passing one without the other is
+  refused): `--previous-end` must equal the narrow start (`A1 + 5 minutes`,
+  matching the previous step's closing read end `B1 + 5 minutes`), and
+  `--handoff WEIGHT,B0,B1` (recorded from the previous closing report's
+  `next_weight` and `next_applied`) must match `--weight` and `--applied`
+  exactly; both are omitted only on the first step's pool, on weight `1`'s
+  pool after weight `0`, and on a fresh pool after a prescribed restart.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -1316,9 +1325,10 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   failed read of the step it closes with the same way back from the weight now
   held as any missed pool read (section 6), and an undecided closing read exits
   `5` at once for a person to decide; passing that closing read's end
-  (`B1 + 5 minutes`) as `--previous-end` and its `next_applied` (`B0,B1`) as
-  `--handoff` chains the next step's pool while hourly `hard` and `comparison`
-  reads continue without a gap across the handoff.
+  (`B1 + 5 minutes`) as `--previous-end` and its `next_weight` and
+  `next_applied` (`next_weight,B0,B1`) as `--handoff` chains the next step's
+  pool while hourly `hard` and `comparison` reads continue without a gap across
+  the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its

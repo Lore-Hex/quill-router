@@ -1238,7 +1238,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         )
         assert code_bp == 2 and out_bp is None, bad_prev
 
-    # On --scope pool, --previous-end is accepted when matching --start and refused on a gap.
+    # On --scope pool, --previous-end alone is refused without --handoff.
     code_pool_prev, out_pool_prev, err_pool_prev = _run_gate(
         tmp_path,
         capsys,
@@ -1251,8 +1251,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
     )
-    assert code_pool_prev == 0 and out_pool_prev is not None, err_pool_prev
-    assert out_pool_prev["previous_end"] == HOUR2_ISO
+    assert code_pool_prev == 2 and out_pool_prev is None and "--handoff" in err_pool_prev
 
     code_pool_gap, out_pool_gap, err_pool_gap = _run_gate(
         tmp_path,
@@ -1266,7 +1265,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
     )
-    assert code_pool_gap == 2 and out_pool_gap is None and "does not match --previous-end" in err_pool_gap
+    assert code_pool_gap == 2 and out_pool_gap is None and "--handoff" in err_pool_gap
 
     # Continuous apply-holding hour [11:00, 12:00) with --previous-end 11:00 passes when
     # clean (including equivalent +00:00 formatting) and stops (exit 4) when a difference
@@ -1716,8 +1715,9 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
-    hourly_lb_block = next(b for b in blocks if "EDGE_LB_OUT:-edge_lb_${tag}.json" in b)
+    hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
     assert "LB_START" not in hourly_lb_block and "LB_END" not in hourly_lb_block
+    assert "EDGE_LB_OUT" not in hourly_lb_block and "OTHER_LB_OUT" not in hourly_lb_block
 
     work = tmp_path / "lb_env_ignore"
     work.mkdir()
@@ -1744,12 +1744,16 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
             "HOUR": START_ISO,
             "LB_START": "2026-12-22T10:15:00Z",
             "LB_END": "2026-12-22T10:30:00Z",
+            "EDGE_LB_OUT": "ignored_edge.json",
+            "OTHER_LB_OUT": "ignored_other.json",
         },
         capture_output=True,
         text=True,
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert not (work / "ignored_edge.json").exists()
+    assert not (work / "ignored_other.json").exists()
     queries = [json.loads(line) for line in qlog.read_text(encoding="utf-8").splitlines()]
     assert len(queries) == 2
     for q in queries:
@@ -3490,11 +3494,13 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S)]
 
     weight_block = next(b for b in blocks if "url-maps describe trusted-router-control-map" in b)
-    hourly_lb_block = next(b for b in blocks if "EDGE_LB_OUT:-edge_lb_${tag}.json" in b)
-    assert "OTHER_LB_OUT:-other_lb_${tag}.json" in hourly_lb_block
+    hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
+    assert 'mv "$work/other_out.json" "other_lb_${tag}.json"' in hourly_lb_block
     journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
     compare_block = next(b for b in blocks if "COMPARE_OUT:-compare_journal.json" in b)
     script_block = next(b for b in blocks if "scripts/fastpath/settle_weight_gate.py" in b)
+    assert '--edge-lb "${hour}=edge_lb_${tag}.json"' in script_block
+    assert '--other-lb "${hour}=other_lb_${tag}.json"' in script_block
 
     assert "Started fastpath.service" in journal_block
     assert "fastpath.settle_differs" in compare_block
@@ -3577,6 +3583,8 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "E2E_FIXTURES": str(fixtures_path),
+        "EDGE_LB_OUT": "ignored_e2e_edge.json",
+        "OTHER_LB_OUT": "ignored_e2e_other.json",
     }
 
     # 1. Single-hour runbook blocks compose in one shared shell session without colliding.
@@ -3593,6 +3601,8 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     ])
     sres = subprocess.run([bash, "-c", composed], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert sres.returncode == 0, sres.stdout + sres.stderr
+    assert not (work / "ignored_e2e_edge.json").exists()
+    assert not (work / "ignored_e2e_other.json").exists()
     hour_report = json.loads(sres.stdout)
     assert hour_report["configured_weight"] == 50
     assert hour_report["previous_end"] == START_ISO
@@ -3822,6 +3832,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         applied=a_spec,
         next_applied=b_spec,
         previous_end=gate.format_utc_ms(a1_plus_p_ms),
+        handoff=f"5,{a_spec}",
         edge_lb=[],
         other_lb=[],
         journal=w5_closing_miss_j,
@@ -3830,6 +3841,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     assert out_close_miss["closing"] is True
     assert out_close_miss["weight"] == 5
     assert out_close_miss["configured_weight"] == 50
+    assert out_close_miss["next_weight"] == 50
     assert out_close_miss["end"] == b1_plus_p_iso
     assert out_close_miss["gates"]["added"]["state"] == "missed"
     assert out_close_miss["gates"]["added"]["narrow_over_1s"] == 2
@@ -3855,12 +3867,14 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         applied=a_spec,
         next_applied=b_spec,
         previous_end=gate.format_utc_ms(a1_plus_p_ms),
+        handoff=f"5,{a_spec}",
         edge_lb=[],
         other_lb=[],
         journal=w5_closing_ok_j,
     )
     assert code_close_ok == 0 and out_close_ok is not None, err_close_ok
     assert out_close_ok["closing"] is True
+    assert out_close_ok["next_weight"] == 50
     assert out_close_ok["gates"]["added"]["state"] == "met"
 
     # Closing weight 1 after applying weight 5 judges proportional added using
@@ -3952,6 +3966,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         applied=b_spec,
         end=hour3_iso,
         previous_end=b1_plus_p_iso,
+        handoff=f"50,{b_spec}",
         edge_lb=[],
         other_lb=[],
         journal=w50_only_own_j,
@@ -3977,6 +3992,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         applied=gap_applied,
         end=hour3_iso,
         previous_end=b1_plus_p_iso,
+        handoff=f"50,{gap_applied}",
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
@@ -3987,7 +4003,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     assert "does not match --previous-end" in err_gap
 
     # Clean new weight 50 pool from apply B to 13:00 with 1,000 of its own fast
-    # passes and --previous-end B1 + P passes with exit 0.
+    # passes and matching --previous-end and --handoff passes with exit 0.
     code_clean, out_clean, err_clean = _run_gate(
         tmp_path,
         capsys,
@@ -3996,6 +4012,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         applied=b_spec,
         end=hour3_iso,
         previous_end=b1_plus_p_iso,
+        handoff=f"50,{b_spec}",
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
@@ -5077,6 +5094,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         applied=b_spec,
         end=hour3_iso,
         previous_end=b1_plus_p_iso,
+        handoff=f"50,{b_spec}",
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(r1_timeline, b0_ms, hour3_ms),
@@ -5134,6 +5152,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         applied=b_spec,
         end=hour3_iso,
         previous_end=b1_plus_p_iso,
+        handoff=f"50,{b_spec}",
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(overlap_timeline, b0_ms, hour3_ms),
@@ -5873,19 +5892,20 @@ def test_prescribed_restart_resets_both_continuity_chains(
         assert "previous_end" not in out_pool_ok
         assert "handoff" not in out_pool_ok
 
-        rc_pool_ho, out_pool_ho, _ = _run_gate(
+        stale_handoff = f"{weight},2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
+        rc_pool_ho, out_pool_ho, err_pool_ho = _run_gate(
             tmp_path,
             capsys,
             weight=weight,
             scope="pool",
             start=fresh_start,
             end=fresh_end,
-            handoff="2026-12-22T11:20:00Z,2026-12-22T11:20:30Z",
+            handoff=stale_handoff,
             edge_lb=[],
             other_lb=[],
             journal=fresh_j,
         )
-        assert rc_pool_ho == 2 and out_pool_ho is None, weight
+        assert rc_pool_ho == 2 and out_pool_ho is None and "--previous-end" in err_pool_ho, weight
 
         for stale_prev in (stale_pool_prev, stale_hour_end):
             rc_pool_bad, out_pool_bad, err_pool_bad = _run_gate(
@@ -5901,7 +5921,22 @@ def test_prescribed_restart_resets_both_continuity_chains(
                 journal=fresh_j,
             )
             assert rc_pool_bad == 2 and out_pool_bad is None, (weight, stale_prev)
-            assert "does not match --previous-end" in err_pool_bad
+            assert "--handoff" in err_pool_bad
+
+            rc_pool_both, out_pool_both, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=fresh_start,
+                end=fresh_end,
+                previous_end=stale_prev,
+                handoff=stale_handoff,
+                edge_lb=[],
+                other_lb=[],
+                journal=fresh_j,
+            )
+            assert rc_pool_both == 2 and out_pool_both is None, (weight, stale_prev)
 
         # First fresh hourly read: accepted without --previous-end, refused with stale hour end.
         rc_hr_ok, out_hr_ok, err_hr_ok = _run_gate(
@@ -5975,6 +6010,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
     )
     assert rc_close == 0 and out_close is not None, err_close
     assert out_close["end"] == b1_p_iso
+    assert out_close["next_weight"] == 100
 
     rc_w100, out_w100, err_w100 = _run_gate(
         tmp_path,
@@ -5985,7 +6021,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
         applied=next_apply,
         end=next_end,
         previous_end=b1_p_iso,
-        handoff=next_apply,
+        handoff=f"100,{next_apply}",
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
@@ -5994,7 +6030,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
     )
     assert rc_w100 == 0 and out_w100 is not None, err_w100
     assert out_w100["previous_end"] == b1_p_iso
-    assert out_w100["handoff"] == next_apply.split(",")
+    assert out_w100["handoff"] == {"weight": 100, "applied": next_apply.split(",")}
 
 
 def test_hold_point_72h_keeps_undecided_pool_held(
@@ -6613,16 +6649,123 @@ def test_hold_point_72h_keeps_undecided_pool_held(
     assert rc_nh == 2 and out_nh is None and "H" in err_nh
 
 
+def test_handoff_comes_whole_or_not_at_all(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pool read takes --previous-end and --handoff together or omits both.
+    Passing either flag alone is refused with exit 2 and names the missing flag,
+    while passing both matching or passing neither is accepted."""
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    wrong_b_spec = "2026-12-22T11:20:20Z,2026-12-22T11:20:30Z"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    clean_w50_j = _steady_journal(
+        500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
+    )
+
+    # Round 15 case: mistaken --applied start with --previous-end alone is
+    # refused, naming --handoff.
+    wrong_b0_ms = gate.parse_utc_ms("2026-12-22T11:20:20Z")
+    rc_r15, out_r15, err_r15 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=wrong_b_spec,
+        end=hour3_iso,
+        previous_end=b1_p_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            500, 500, start_ms=wrong_b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
+        ),
+    )
+    assert rc_r15 == 2 and out_r15 is None and "--handoff" in err_r15
+
+    # --previous-end alone is also refused when --applied matches.
+    rc_prev_only, out_prev_only, err_prev_only = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        previous_end=b1_p_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w50_j,
+    )
+    assert rc_prev_only == 2 and out_prev_only is None and "--handoff" in err_prev_only
+
+    # --handoff alone is refused, naming --previous-end.
+    rc_ho_only, out_ho_only, err_ho_only = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        handoff=f"50,{b_spec}",
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w50_j,
+    )
+    assert rc_ho_only == 2 and out_ho_only is None and "--previous-end" in err_ho_only
+
+    # Both flags together and matching are accepted.
+    rc_both, out_both, err_both = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        previous_end=b1_p_iso,
+        handoff=f"50,{b_spec}",
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w50_j,
+    )
+    assert rc_both == 0 and out_both is not None, err_both
+    assert out_both["previous_end"] == b1_p_iso
+    assert out_both["handoff"] == {"weight": 50, "applied": [b0_iso, b1_iso]}
+
+    # Neither flag is accepted: weight 0 first pool, weight 1 pool after weight
+    # 0, and a fresh pool after a prescribed restart.
+    neither_cases: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("weight_0_first_pool", {"weight": 0, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(0, 0)}),
+        (
+            "weight_1_after_weight_0",
+            {"weight": 1, "applied": b_spec, "end": hour3_iso, "journal": clean_w50_j},
+        ),
+        (
+            "restarted_fresh_pool",
+            {"weight": 50, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(500, 500)},
+        ),
+    )
+    for label, kwargs in neither_cases:
+        rc_n, out_n, err_n = _run_gate(tmp_path, capsys, scope="pool", edge_lb=[], other_lb=[], **kwargs)
+        assert rc_n == 0 and out_n is not None, (label, err_n)
+        assert "previous_end" not in out_n and "handoff" not in out_n, label
+
+
 def test_handoff_flag_and_runbook_commands(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The next weight's pool takes both apply times from the closing read via
-    --handoff B0,B1. The reviewer's mistaken A0 is refused, the right pair is
-    accepted, any mismatch or malformed/out-of-order value is refused, and the
-    runbook's handoff commands record and enforce handoff.txt end to end."""
+    """The closing read reports next_weight alongside next_applied, and the next
+    weight's pool takes WEIGHT,B0,B1 via --handoff with --previous-end. Reusing
+    a closing read's handoff for another weight is refused, a mistaken A0 or
+    malformed handoff is refused, the right weight and times are accepted, and
+    the runbook's handoff commands record and enforce handoff.txt end to end."""
     a0_iso = "2026-12-22T10:20:00Z"
     a1_iso = "2026-12-22T10:20:30Z"
     a_spec = f"{a0_iso},{a1_iso}"
+    a_handoff_w5 = f"5,{a_spec}"
     a0_ms = gate.parse_utc_ms(a0_iso)
     a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
     a1_p_iso = gate.format_utc_ms(a1_p_ms)
@@ -6630,6 +6773,7 @@ def test_handoff_flag_and_runbook_commands(
     b0_iso = "2026-12-22T11:20:00Z"
     b1_iso = "2026-12-22T11:20:30Z"
     b_spec = f"{b0_iso},{b1_iso}"
+    b_handoff_w50 = f"50,{b_spec}"
     wrong_b_spec = "2026-12-22T11:20:20Z,2026-12-22T11:20:30Z"
     b0_ms = gate.parse_utc_ms(b0_iso)
     b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
@@ -6676,7 +6820,8 @@ def test_handoff_flag_and_runbook_commands(
     w5_close_j = slice_journal(reviewer_timeline, a0_ms, b1_p_ms)
     w50_rev_j = slice_journal(reviewer_timeline, b0_ms, hour3_ms)
 
-    # Weight 5 closes cleanly (sees 1 wide pass over 1 s) and emits next_applied.
+    # Weight 5 closes cleanly (sees 1 wide pass over 1 s) and emits next_weight
+    # and next_applied.
     rc_w5, out_w5, err_w5 = _run_gate(
         tmp_path,
         capsys,
@@ -6687,19 +6832,41 @@ def test_handoff_flag_and_runbook_commands(
         applied=a_spec,
         next_applied=b_spec,
         previous_end=a1_p_iso,
-        handoff=a_spec,
+        handoff=a_handoff_w5,
         edge_lb=[],
         other_lb=[],
         journal=w5_close_j,
     )
     assert rc_w5 == 0 and out_w5 is not None, err_w5
     assert out_w5["end"] == b1_p_iso
+    assert out_w5["next_weight"] == 50
     assert out_w5["next_applied"] == [b0_iso, b1_iso]
-    assert out_w5["handoff"] == [a0_iso, a1_iso]
+    assert out_w5["handoff"] == {"weight": 5, "applied": [a0_iso, a1_iso]}
     assert out_w5["totals"]["over_1s"] == 1
 
+    # Closing weight 1 reports next_weight 5, and closing weight 50 reports
+    # next_weight 100.
+    for close_w, next_w in ((1, 5), (50, 100)):
+        rc_nw, out_nw, err_nw = _run_gate(
+            tmp_path,
+            capsys,
+            weight=close_w,
+            configured_weight=next_w,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(
+                500, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+            ),
+        )
+        assert rc_nw == 0 and out_nw is not None, (close_w, err_nw)
+        assert out_nw["next_weight"] == next_w
+
     # Reviewer's mistaken weight 50 read (--applied 11:20:20,11:20:30) agrees
-    # with --previous-end 11:25:30 but is refused by --handoff 11:20:00,11:20:30.
+    # with --previous-end 11:25:30 but is refused by --handoff 50,11:20:00,11:20:30.
     rc_wrong, out_wrong, err_wrong = _run_gate(
         tmp_path,
         capsys,
@@ -6708,7 +6875,7 @@ def test_handoff_flag_and_runbook_commands(
         applied=wrong_b_spec,
         end=hour3_iso,
         previous_end=b1_p_iso,
-        handoff=b_spec,
+        handoff=b_handoff_w50,
         edge_lb=[],
         other_lb=[],
         journal=w50_rev_j,
@@ -6725,13 +6892,14 @@ def test_handoff_flag_and_runbook_commands(
         applied=b_spec,
         end=hour3_iso,
         previous_end=b1_p_iso,
-        handoff=b_spec,
+        handoff=b_handoff_w50,
         edge_lb=[],
         other_lb=[],
         journal=w50_rev_j,
     )
     assert rc_right == 3 and out_right is not None, err_right
-    assert out_right["handoff"] == [b0_iso, b1_iso]
+    assert "next_weight" not in out_right
+    assert out_right["handoff"] == {"weight": 50, "applied": [b0_iso, b1_iso]}
     assert out_right["totals"]["over_1s"] == 2
     assert out_right["totals"]["narrow_over_1s"] == 1
     assert out_right["gates"]["added"]["state"] == "not_met"
@@ -6741,7 +6909,7 @@ def test_handoff_flag_and_runbook_commands(
     clean_w50_j = _steady_journal(
         500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
     )
-    for ok_handoff in (b_spec, "2026-12-22T11:20:00+00:00,2026-12-22T11:20:30.000Z"):
+    for ok_handoff in (b_handoff_w50, "50,2026-12-22T11:20:00+00:00,2026-12-22T11:20:30.000Z"):
         rc_ok, out_ok, err_ok = _run_gate(
             tmp_path,
             capsys,
@@ -6756,10 +6924,72 @@ def test_handoff_flag_and_runbook_commands(
             journal=clean_w50_j,
         )
         assert rc_ok == 0 and out_ok is not None, (ok_handoff, err_ok)
-        assert out_ok["handoff"] == ok_handoff.split(",")
+        assert "next_weight" not in out_ok
+        assert out_ok["handoff"] == {"weight": 50, "applied": ok_handoff.split(",")[1:]}
 
-    # Mismatch in either timestamp (A0 or A1, down to 1 ms) is refused even
-    # without --previous-end.
+    # Round 16 cases: files from a closing read reused at another weight than
+    # the one it handed to are refused.
+    # 1. Stale weight 5 files (5,A0,A1 and A1+5m) with weight 5's 1,000 passes
+    # reused when reading weight 50's pool must be refused instead of qualifying.
+    w5_1000_j = _steady_journal(
+        500, 500, start_ms=a0_ms, end_ms=hour3_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=hour3_ms
+    )
+    rc_stale_w5, out_stale_w5, err_stale_w5 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=50,
+        scope="pool",
+        applied=a_spec,
+        end=hour3_iso,
+        previous_end=a1_p_iso,
+        handoff=a_handoff_w5,
+        edge_lb=[],
+        other_lb=[],
+        journal=w5_1000_j,
+    )
+    assert rc_stale_w5 == 2 and out_stale_w5 is None
+    assert "--handoff" in err_stale_w5 and "--weight" in err_stale_w5
+
+    # 2. Files from weight 5's closing read (50,B0,B1 and B1+5m) reused for
+    # weight 100 or weight 5 are refused, while weight 50 is accepted.
+    for other_weight in (5, 100):
+        rc_ow, out_ow, err_ow = _run_gate(
+            tmp_path,
+            capsys,
+            weight=other_weight,
+            configured_weight=other_weight,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=b1_p_iso,
+            handoff=b_handoff_w50,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_ow == 2 and out_ow is None, other_weight
+        assert "--handoff" in err_ow and "--weight" in err_ow, other_weight
+
+    # Any other whole-number weight that does not equal --weight is also refused.
+    for wrong_weight in (0, 1, 25, 999):
+        rc_ww, out_ww, err_ww = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=b1_p_iso,
+            handoff=f"{wrong_weight},{b_spec}",
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_ww == 2 and out_ww is None and "--handoff" in err_ww, wrong_weight
+
+    # Mismatch in either timestamp (A0 or A1, down to 1 ms) is refused even when
+    # --previous-end matches A1 + 5 minutes.
     for bad_applied in (
         "2026-12-22T11:19:59.999Z,2026-12-22T11:20:30Z",
         "2026-12-22T11:20:00.001Z,2026-12-22T11:20:30Z",
@@ -6768,6 +6998,7 @@ def test_handoff_flag_and_runbook_commands(
         "2026-12-22T11:20:00Z,2026-12-22T11:20:40Z",
         "2026-12-22T11:20:10Z,2026-12-22T11:20:40Z",
     ):
+        bad_a1_p = gate.format_utc_ms(gate.parse_utc_ms(bad_applied.split(",")[1]) + 5 * MINUTE)
         rc_m, out_m, err_m = _run_gate(
             tmp_path,
             capsys,
@@ -6775,24 +7006,41 @@ def test_handoff_flag_and_runbook_commands(
             scope="pool",
             applied=bad_applied,
             end=hour3_iso,
-            handoff=b_spec,
+            previous_end=bad_a1_p,
+            handoff=b_handoff_w50,
             edge_lb=[],
             other_lb=[],
             journal=clean_w50_j,
         )
         assert rc_m == 2 and out_m is None and "--handoff" in err_m, bad_applied
 
-    # Malformed or out-of-order --handoff is refused.
-    for bad_handoff in (
-        "",
-        b0_iso,
-        f"{b0_iso},{b1_iso},{b1_iso}",
-        f"{b0_iso}, {b1_iso}",
-        "not-a-time,2026-12-22T11:20:30Z",
-        "2026-12-22T11:20:00+02:00,2026-12-22T11:20:30+02:00",
-        f"{b1_iso},{b0_iso}",
-        "2026-12-22T11:20:30Z,2026-12-22T11:20:29.999Z",
-    ):
+    # Malformed or out-of-order --handoff is refused (with matching --previous-end
+    # so the refusal comes from --handoff parsing).
+    malformed_handoffs: tuple[tuple[str, str], ...] = (
+        ("", "WEIGHT,START,END"),
+        ("50", "WEIGHT,START,END"),
+        (b_spec, "WEIGHT,START,END"),
+        (f"50,{b0_iso}", "WEIGHT,START,END"),
+        (f"50,{b0_iso},{b1_iso},{b1_iso}", "WEIGHT,START,END"),
+        (f"50,{b0_iso},{b1_iso},extra", "WEIGHT,START,END"),
+        (f",{b0_iso},{b1_iso}", "whole number"),
+        (f"50.0,{b0_iso},{b1_iso}", "whole number"),
+        (f"-50,{b0_iso},{b1_iso}", "whole number"),
+        (f"+50,{b0_iso},{b1_iso}", "whole number"),
+        (f" 50,{b0_iso},{b1_iso}", "whole number"),
+        (f"50 ,{b0_iso},{b1_iso}", "whole number"),
+        (f"5_0,{b0_iso},{b1_iso}", "whole number"),
+        (f"050,{b0_iso},{b1_iso}", "whole number"),
+        (f"fifty,{b0_iso},{b1_iso}", "whole number"),
+        (f"\u0665\u0660,{b0_iso},{b1_iso}", "whole number"),
+        (f"50, {b0_iso},{b1_iso}", "UTC ISO time"),
+        (f"50,{b0_iso}, {b1_iso}", "UTC ISO time"),
+        (f"50,not-a-time,{b1_iso}", "UTC ISO time"),
+        ("50,2026-12-22T11:20:00+02:00,2026-12-22T11:20:30+02:00", "UTC ISO time"),
+        (f"50,{b1_iso},{b0_iso}", "before start"),
+        ("50,2026-12-22T11:20:30Z,2026-12-22T11:20:29.999Z", "before start"),
+    )
+    for bad_handoff, expected_err in malformed_handoffs:
         rc_bh, out_bh, err_bh = _run_gate(
             tmp_path,
             capsys,
@@ -6800,20 +7048,68 @@ def test_handoff_flag_and_runbook_commands(
             scope="pool",
             applied=b_spec,
             end=hour3_iso,
-            handoff=bad_handoff,
+            previous_end=b1_p_iso,
+            extra_args=[f"--handoff={bad_handoff}"],
             edge_lb=[],
             other_lb=[],
             journal=clean_w50_j,
         )
-        assert rc_bh == 2 and out_bh is None, (bad_handoff, err_bh)
+        assert rc_bh == 2 and out_bh is None and expected_err in err_bh, (bad_handoff, err_bh)
 
-    # --handoff is refused on hour scope, weight 0, weight 1, and restarted
-    # pools (--start), and on a closing read whose --applied disagrees.
+    # Passing a leading-dash weight as a separate token also exits 2.
+    with pytest.raises(SystemExit) as neg_exc:
+        _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=b1_p_iso,
+            handoff=f"-50,{b0_iso},{b1_iso}",
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+    assert neg_exc.value.code == 2
+
+    # --handoff is refused on hour scope, weight 0, weight 1, restarted pools
+    # (--start), and on a closing read whose --applied or --weight disagrees.
     disallowed_calls: list[tuple[str, dict[str, Any]]] = [
-        ("hour_scope", {"weight": 50, "scope": "hour", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
-        ("weight_0", {"weight": 0, "scope": "pool", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
-        ("weight_1", {"weight": 1, "scope": "pool", "applied": b_spec, "end": hour3_iso, "handoff": b_spec}),
-        ("restarted_pool", {"weight": 50, "scope": "pool", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
+        ("hour_scope", {"weight": 50, "scope": "hour", "start": START_ISO, "end": END_ISO, "handoff": b_handoff_w50}),
+        (
+            "weight_0",
+            {
+                "weight": 0,
+                "scope": "pool",
+                "start": START_ISO,
+                "end": END_ISO,
+                "previous_end": START_ISO,
+                "handoff": f"0,{b_spec}",
+            },
+        ),
+        (
+            "weight_1",
+            {
+                "weight": 1,
+                "scope": "pool",
+                "applied": b_spec,
+                "end": hour3_iso,
+                "previous_end": b1_p_iso,
+                "handoff": f"1,{b_spec}",
+            },
+        ),
+        (
+            "restarted_pool",
+            {
+                "weight": 50,
+                "scope": "pool",
+                "start": START_ISO,
+                "end": END_ISO,
+                "previous_end": START_ISO,
+                "handoff": b_handoff_w50,
+            },
+        ),
         (
             "closing_mismatch",
             {
@@ -6823,7 +7119,22 @@ def test_handoff_flag_and_runbook_commands(
                 "scope": "pool",
                 "applied": "2026-12-22T10:20:10Z,2026-12-22T10:20:30Z",
                 "next_applied": b_spec,
-                "handoff": a_spec,
+                "previous_end": a1_p_iso,
+                "handoff": a_handoff_w5,
+                "journal": w5_close_j,
+            },
+        ),
+        (
+            "closing_wrong_weight",
+            {
+                "weight": 5,
+                "configured_weight": 50,
+                "closing": True,
+                "scope": "pool",
+                "applied": a_spec,
+                "next_applied": b_spec,
+                "previous_end": a1_p_iso,
+                "handoff": f"50,{a_spec}",
                 "journal": w5_close_j,
             },
         ),
@@ -6862,6 +7173,7 @@ def test_handoff_flag_and_runbook_commands(
         )
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (work / "journal_w5.json").write_text(json.dumps(w5_close_j), encoding="utf-8")
+    (work / "journal_w5_1000.json").write_text(json.dumps(w5_1000_j), encoding="utf-8")
     (work / "journal_w50_rev.json").write_text(json.dumps(w50_rev_j), encoding="utf-8")
     (work / "journal_w50_clean.json").write_text(json.dumps(clean_w50_j), encoding="utf-8")
     (work / "journal_w5_miss.json").write_text(
@@ -6904,7 +7216,7 @@ def test_handoff_flag_and_runbook_commands(
     # Seed weight 5's prior handoff files; a missed closing read exits 1 and
     # leaves both files untouched.
     (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
-    (work / "handoff.txt").write_text(f"{a_spec}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
     res_close_miss = subprocess.run(  # noqa: S603
         [bash, "-c", closing_cmd],
         cwd=work,
@@ -6916,10 +7228,29 @@ def test_handoff_flag_and_runbook_commands(
     assert res_close_miss.returncode == 1
     assert json.loads(res_close_miss.stdout)["gates"]["added"]["state"] == "missed"
     assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
-    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_spec
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff_w5
+
+    # Round 16 via runbook pool block: before weight 5 closes, stale weight 5
+    # files (5,A0,A1) and APPLIED=A0,A1 cannot qualify weight 50.
+    res_pool_stale = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={
+            **base_env,
+            "WEIGHT": "50",
+            "APPLIED": a_spec,
+            "HOURS": "2026-12-22T10:00:00Z 2026-12-22T11:00:00Z 2026-12-22T12:00:00Z",
+            "JOURNAL_OUT": "journal_w5_1000.json",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pool_stale.returncode == 2 and res_pool_stale.stdout == ""
+    assert "--handoff" in res_pool_stale.stderr and "--weight" in res_pool_stale.stderr
 
     # Passing weight 5 closing read exits 0 and writes last_pool_end.txt and
-    # handoff.txt from the closing report's end and next_applied.
+    # handoff.txt (next_weight,B0,B1) from the closing report.
     res_close_ok = subprocess.run(  # noqa: S603
         [bash, "-c", closing_cmd],
         cwd=work,
@@ -6929,9 +7260,31 @@ def test_handoff_flag_and_runbook_commands(
         check=False,
     )
     assert res_close_ok.returncode == 0, res_close_ok.stdout + res_close_ok.stderr
-    assert json.loads(res_close_ok.stdout)["next_applied"] == [b0_iso, b1_iso]
+    close_ok_out = json.loads(res_close_ok.stdout)
+    assert close_ok_out["next_weight"] == 50
+    assert close_ok_out["next_applied"] == [b0_iso, b1_iso]
     assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
-    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == b_spec
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == b_handoff_w50
+
+    # Round 16 via runbook pool block: reusing weight 5's closing files
+    # (50,B0,B1) at weight 100 or weight 5 is refused (exit 2).
+    for wrong_w in ("5", "100"):
+        (work / f"cw_{wrong_w}.txt").write_text(f"{wrong_w}\n", encoding="utf-8")
+        res_pool_ww = subprocess.run(  # noqa: S603
+            [bash, "-c", pool_cmd],
+            cwd=work,
+            env={
+                **base_env,
+                "WEIGHT": wrong_w,
+                "CONFIGURED_WEIGHT_OUT": f"cw_{wrong_w}.txt",
+                "JOURNAL_OUT": "journal_w50_clean.json",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_pool_ww.returncode == 2 and res_pool_ww.stdout == "", wrong_w
+        assert "--handoff" in res_pool_ww.stderr and "--weight" in res_pool_ww.stderr, wrong_w
 
     # Weight 50 pool block with the reviewer's mistaken APPLIED is refused (exit 2).
     res_pool_wrong = subprocess.run(  # noqa: S603
@@ -6961,7 +7314,7 @@ def test_handoff_flag_and_runbook_commands(
     )
     assert res_pool_rev.returncode == 3, res_pool_rev.stdout + res_pool_rev.stderr
     rev_out = json.loads(res_pool_rev.stdout)
-    assert rev_out["handoff"] == [b0_iso, b1_iso]
+    assert rev_out["handoff"] == {"weight": 50, "applied": [b0_iso, b1_iso]}
     assert rev_out["totals"]["over_1s"] == 2
 
     res_pool_clean = subprocess.run(  # noqa: S603
@@ -6974,12 +7327,12 @@ def test_handoff_flag_and_runbook_commands(
     )
     assert res_pool_clean.returncode == 0, res_pool_clean.stdout + res_pool_clean.stderr
     clean_out = json.loads(res_pool_clean.stdout)
-    assert clean_out["handoff"] == [b0_iso, b1_iso]
+    assert clean_out["handoff"] == {"weight": 50, "applied": [b0_iso, b1_iso]}
     assert clean_out["previous_end"] == b1_p_iso
 
     # Custom HANDOFF_OUT and LAST_POOL_END_OUT overrides are shared between both blocks.
     (work / "custom_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
-    (work / "custom_handoff.txt").write_text(f"{a_spec}\n", encoding="utf-8")
+    (work / "custom_handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
     custom_env = {
         **base_env,
         "LAST_POOL_END_OUT": "custom_end.txt",
@@ -6995,7 +7348,7 @@ def test_handoff_flag_and_runbook_commands(
     )
     assert res_c_close.returncode == 0, res_c_close.stdout + res_c_close.stderr
     assert (work / "custom_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
-    assert (work / "custom_handoff.txt").read_text(encoding="utf-8").strip() == b_spec
+    assert (work / "custom_handoff.txt").read_text(encoding="utf-8").strip() == b_handoff_w50
     res_c_pool = subprocess.run(  # noqa: S603
         [bash, "-c", pool_cmd],
         cwd=work,
@@ -7005,3 +7358,112 @@ def test_handoff_flag_and_runbook_commands(
         check=False,
     )
     assert res_c_pool.returncode == 0, res_c_pool.stdout + res_c_pool.stderr
+
+
+def test_step_5_uses_one_lb_file_name_and_never_names_overrides(tmp_path: Path) -> None:
+    """Every command in step 5 writes and reads edge_lb_${tag}.json and
+    other_lb_${tag}.json, and no command or prose in step 5 names EDGE_LB_OUT
+    or OTHER_LB_OUT."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    assert blocks
+
+    for block in blocks:
+        assert "EDGE_LB_OUT" not in block, block
+        assert "OTHER_LB_OUT" not in block, block
+    assert "EDGE_LB_OUT" not in step5
+    assert "OTHER_LB_OUT" not in step5
+
+    hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
+    hourly_eval_block = next(b for b in blocks if "--scope hour" in b and "settle_weight_gate.py" in b)
+    closing_block = next(b for b in blocks if "--closing --next-applied" in b)
+    pool_block = next(b for b in blocks if "--handoff" in b and "--closing" not in b)
+
+    assert 'mv "$work/other_out.json" "other_lb_${tag}.json"' in hourly_lb_block
+    assert '--edge-lb "${hour}=edge_lb_${tag}.json"' in hourly_eval_block
+    assert '--other-lb "${hour}=other_lb_${tag}.json"' in hourly_eval_block
+    for block in (closing_block, pool_block):
+        assert 'edge_args+=("${h}=edge_lb_${tag}.json")' in block
+        assert 'other_args+=("${h}=other_lb_${tag}.json")' in block
+
+    # With EDGE_LB_OUT and OTHER_LB_OUT set in the environment, the hourly
+    # fetch still overwrites edge_lb_${tag}.json and other_lb_${tag}.json, so
+    # the pool read catches a later throttle instead of reading an older file.
+    bash = shutil.which("bash") or "/bin/bash"
+    work = tmp_path / "one_lb_name"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+
+    a0_iso = "2026-12-22T11:20:00Z"
+    a1_iso = "2026-12-22T11:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+
+    tag_11 = "2026-12-22T110000Z"
+    tag_12 = "2026-12-22T120000Z"
+    # Seed older clean files at the default names.
+    (work / f"edge_lb_{tag_11}.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+    )
+    (work / f"other_lb_{tag_11}.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+    )
+    (work / f"edge_lb_{tag_12}.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_END_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+    )
+    (work / f"other_lb_{tag_12}.json").write_text(
+        json.dumps(_wrap_lb(HOUR2_END_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+    )
+
+    throttle = _lb(429, "0.010s", timestamp="2026-12-22T11:30:00Z")
+    throttle_path = tmp_path / "throttle.json"
+    throttle_path.write_text(json.dumps([throttle]), encoding="utf-8")
+    (sbin / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "query = sys.argv[3]\n"
+        "if 'tr-fastpath-edge-backend' in query:\n"
+        "    print(open(os.environ['THROTTLE_FILE'], encoding='utf-8').read())\n"
+        "else:\n"
+        "    print('[]')\n",
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{sbin}:{os.environ['PATH']}",
+        "THROTTLE_FILE": str(throttle_path),
+        "HOUR": HOUR2_ISO,
+        "EDGE_LB_OUT": "custom_edge.json",
+        "OTHER_LB_OUT": "custom_other.json",
+    }
+    res_fetch = subprocess.run([bash, "-c", hourly_lb_block], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert res_fetch.returncode == 0, res_fetch.stdout + res_fetch.stderr
+    assert not (work / "custom_edge.json").exists()
+    assert not (work / "custom_other.json").exists()
+
+    (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"50,{a_spec}\n", encoding="utf-8")
+    (work / "journal.json").write_text(
+        json.dumps(
+            _steady_journal(
+                500, 500, start_ms=a0_ms, end_ms=hour3_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=hour3_ms
+            )
+        ),
+        encoding="utf-8",
+    )
+    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+    res_pool = subprocess.run([bash, "-c", pool_cmd], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert res_pool.returncode == 4, res_pool.stdout + res_pool.stderr
+    pool_out = json.loads(res_pool.stdout)
+    assert pool_out["gates"]["hard"]["state"] == "stop"
+    assert pool_out["edge_lb"]["throttled"] == 1
