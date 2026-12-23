@@ -601,7 +601,10 @@ and the read of the request's headers fall outside every phase: a small
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
     `python_ms` (request written to Python's final response headers, less
-    the time the edge spent forwarding a 1xx answer to the caller meanwhile)
+    the time the edge spent forwarding a 1xx answer to the caller meanwhile,
+    and, when Go's transport retried after Python closed a connection
+    without answering, the earlier attempt's time from its written request
+    to the retry)
     and `response_ms` (the final headers to the answer written back, or to
     the abort, plus that 1xx forwarding). A phase whose end never came takes
     the rest.
@@ -699,8 +702,8 @@ and the read of the request's headers fall outside every phase: a small
     write (below 100 or above 999) counts as `none`: the caller gets no
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
-    context not done, no write to it failed) when the pass's outcome was first
-    known: when the call to Python failed, when a read of Python's answer
+    context not done, no write to it failed, both read before the pass's own
+    lock is taken) when the pass's outcome was first known: when the call to Python failed, when a read of Python's answer
     failed, when Python's status could not be written, when the proxy
     dropped Python's answer, or else when the pass ended. A 101 answer's
     tunnel, which Go's proxy copies itself, counts the pass aborted when a
@@ -725,8 +728,9 @@ and the read of the request's headers fall outside every phase: a small
     `body_ms`; and Go's transport returning a connection to its idle pool
     before it hands over an empty answer's headers, which counts in
     `python`; and the headers of an answer with no body, which Go's server
-    writes after the handler returns, as on main, so a blocked or failed
-    write of them is not seen. The first two, and a blocked write of the
+    writes after the handler returns unless the proxy's own immediate flush
+    comes first, as on main, so a blocked or failed write of them by the
+    server is not seen. The first two, and a blocked write of the
     last, wait on a caller that is not reading, which the gateway, reading
     each answer whole, does not do; a failed write of the last means the
     caller has gone; the third needs another connection's close to stall

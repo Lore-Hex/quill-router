@@ -450,9 +450,14 @@ type passTrace struct {
 	readingSince time.Time
 	// callerDone is whether the caller had gone when the pass's outcome was
 	// first known; callerDoneKnown keeps that first reading.
-	callerDone        bool
-	callerDoneKnown   bool
-	callerWriteFailed bool
+	callerDone      bool
+	callerDoneKnown bool
+	// callerWriteFailed is read without the lock, with the request's
+	// context, before the lock is taken.
+	callerWriteFailed atomic.Bool
+	// retriedPython is the time from an earlier attempt's written request to
+	// the transport's retry, which Python spent and then closed unanswered.
+	retriedPython time.Duration
 	// tunnelBroke is a 101 tunnel's failed read or write on Python's side;
 	// answerDropped is Python's answer that the proxy dropped for one of its
 	// own.
@@ -553,17 +558,23 @@ func (p *passTrace) unbindConn() {
 }
 
 func (p *passTrace) markCallerWriteFailed() {
-	p.mu.Lock()
-	p.callerWriteFailed = true
-	p.mu.Unlock()
+	p.callerWriteFailed.Store(true)
+}
+
+// callerGone is whether the caller has gone now: a write to it failed or its
+// request's context is done. It takes no lock, so it reads the caller as it
+// was when the pass's outcome became known, not after a wait for the lock.
+func (p *passTrace) callerGone(ctx context.Context) bool {
+	return p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
 }
 
 // markTunnelBroke records a failure on Python's side of a 101 tunnel, and
 // the caller's state then, when the pass's outcome is known.
 func (p *passTrace) markTunnelBroke(ctx context.Context) {
+	gone := p.callerGone(ctx)
 	p.mu.Lock()
 	p.tunnelBroke = true
-	p.knowCallerLocked(ctx)
+	p.knowCallerAsLocked(gone)
 	p.mu.Unlock()
 }
 
@@ -572,23 +583,18 @@ func (p *passTrace) markTunnelBroke(ctx context.Context) {
 // hijack or 101 write), and the caller's state then. A call that failed
 // before Python answered has status none, which is never aborted.
 func (p *passTrace) markAnswerDropped(ctx context.Context) {
+	gone := p.callerGone(ctx)
 	p.mu.Lock()
 	p.answerDropped = true
-	p.knowCallerLocked(ctx)
+	p.knowCallerAsLocked(gone)
 	p.mu.Unlock()
 }
 
-// knowCallerLocked takes the caller's state when the pass's outcome is first
-// known, unless an earlier one already was.
-func (p *passTrace) knowCallerLocked(ctx context.Context) {
-	p.knowCallerAsLocked(ctx != nil && ctx.Err() != nil)
-}
-
-// knowCallerAsLocked is knowCallerLocked with the request's context read
-// already: gone is whether it was done.
+// knowCallerAsLocked keeps gone, read by callerGone, as the caller's state
+// when the pass's outcome was first known, unless an earlier one already was.
 func (p *passTrace) knowCallerAsLocked(gone bool) {
 	if !p.callerDoneKnown {
-		p.callerDone = p.callerWriteFailed || gone
+		p.callerDone = gone
 		p.callerDoneKnown = true
 	}
 }
@@ -603,8 +609,9 @@ func (p *passTrace) hasStatus() bool {
 // sampleCallerDone records whether the caller has gone, keeping the first
 // reading once the pass's outcome is known.
 func (p *passTrace) sampleCallerDone(ctx context.Context) {
+	gone := p.callerGone(ctx)
 	p.mu.Lock()
-	p.knowCallerLocked(ctx)
+	p.knowCallerAsLocked(gone)
 	p.mu.Unlock()
 }
 
@@ -625,8 +632,19 @@ func (p *passTrace) at(set func(now time.Time)) {
 func (p *passTrace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GetConn: func(string) {
+			now := p.now()
 			var prev *writeTimedConn
 			p.mu.Lock()
+			// A retry after the earlier attempt's request was written and
+			// every write on it returned (Python then closed the connection
+			// unanswered) keeps that wait as Python's, not the next
+			// connection's.
+			if end := p.lastWrite; !p.wrote.IsZero() && p.activeWrites == 0 {
+				if p.wrote.After(end) {
+					end = p.wrote
+				}
+				p.retriedPython += span(end, now)
+			}
 			// Reset state belonging to an earlier attempt when the transport
 			// acquires a connection again on a retry, keeping earlier phases.
 			prev = p.conn
@@ -796,7 +814,7 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	}
 	s := passPhases{total: total, body: body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
-		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed, tunnelBroke: p.tunnelBroke, answerDropped: p.answerDropped,
+		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed.Load(), tunnelBroke: p.tunnelBroke, answerDropped: p.answerDropped,
 		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
 	case p.gotConn.IsZero():
@@ -863,6 +881,12 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 		f := min(p.interimWithin(wrote, to), s.python)
 		s.python -= f
 		s.response += f
+	}
+	// An earlier attempt's wait on Python, before the transport retried, is
+	// inside the conn phase (from forwarding to the last connection).
+	if r := min(p.retriedPython, s.conn); r > 0 {
+		s.conn -= r
+		s.python += r
 	}
 	s.slowest = PassPhaseEdge
 	longest := s.edge
@@ -1072,12 +1096,13 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	// Read the caller's state if no earlier failure already recorded it, before
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
+	gone := p.callerGone(ctx)
 	p.mu.Lock()
 	if !p.entered {
 		p.mu.Unlock()
 		return
 	}
-	p.knowCallerLocked(ctx)
+	p.knowCallerAsLocked(gone)
 	p.mu.Unlock()
 
 	pt.mu.Lock()
@@ -1706,7 +1731,7 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// pass counts it as none, its outcome known now. The caller's state is
 	// taken first, so no later cancellation can change it.
 	writable := resp.StatusCode >= 100 && resp.StatusCode <= 999
-	gone := !writable && r.Context().Err() != nil
+	gone := !writable && p.callerGone(r.Context())
 	p.at(func(now time.Time) {
 		p.headers = now
 		if writable {
@@ -1737,7 +1762,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	pw := &passResponseWriter{ResponseWriter: w, pass: pass}
+	pw := &passResponseWriter{ResponseWriter: w, pass: pass, ctx: r.Context()}
 	pt := pass.timer
 	if pt == nil {
 		pt = e.passes

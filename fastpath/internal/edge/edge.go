@@ -728,6 +728,7 @@ func (b *callerBody) Read(p []byte) (int, error) {
 type passResponseWriter struct {
 	http.ResponseWriter
 	pass *passTrace
+	ctx  context.Context
 }
 
 func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -738,6 +739,9 @@ func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWri
 func (w *passResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err != nil {
+		// The proxy drops Python's 101 for an answer of its own; the caller
+		// is taken as it is now, before the proxy reaches its ErrorHandler.
+		w.pass.markAnswerDropped(w.ctx)
 		return c, brw, err
 	}
 	wc := wrapTunnelConn(c, w.pass.markCallerWriteFailed)
