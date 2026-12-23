@@ -39,7 +39,7 @@
     "fastpath_enabler:switch_statements": "a66b1a13fcd51965551dbb2201e7001e895a2e3f1f841cad2bbe1fc62fb7a932",
     "storage_gcp:_zero_reap_settle_record_statements": "03096603f93e5b48ec858573e53fbacc9130fbd12a3b84651650ce95abb46cb0",
     "storage_gcp_request_records:gateway_authorization_zero_reap_mark_statement": "dd8c8dc4e9f57f7969e5678a706521f824ef885ee94e33b641aac3fb432ca85b",
-    "storage_gcp_counter_dml:lock_key_row_statement": "e8528dc94d7d3efebffa00e59ac1b6795a18ecebd5d2220f9fdf60675d00cb7c"
+    "storage_gcp_counter_dml:lock_key_row_statement": "8e3864163f6b9f34d31d3d5470d983e3392e0c0cb8fe28ab3e10dff47ae171f4"
   },
   "expressions": {
     "byok_aad_backfill:scan:1": {
@@ -5469,7 +5469,7 @@
       ]
     },
     "storage_gcp_counter_dml:lock_key_row_statement:1": {
-      "fingerprint": "e8528dc94d7d3efebffa00e59ac1b6795a18ecebd5d2220f9fdf60675d00cb7c",
+      "fingerprint": "8e3864163f6b9f34d31d3d5470d983e3392e0c0cb8fe28ab3e10dff47ae171f4",
       "scenarios": [
         {
           "bindings": {},
