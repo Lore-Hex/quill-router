@@ -1401,13 +1401,35 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
         "cannot be written, its standard error no longer draining."
     ) in normalized
     assert (
-        "The edge, which starts among the parts, then has a `StartStall` of its own from when it begins to wait "
-        "for its start lines. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "The edge starts first among the parts, and the node takes its ring row only once the edge's start lines "
+        "are written, within the parts' `StartStall`; the edge's server also waits for them, under a `StartStall` "
+        "of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
         "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
         "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
     ) in normalized
     assert "under six minutes" not in normalized
-    assert "as do the edge's start lines not written within theirs" in normalized
+    assert "as do the edge's start lines whose writes have not returned within theirs" in normalized
+    stalled = normalized.split("### A start that stalls", 1)[1].split("### ", 1)[0]
+    assert (
+        "A node that restarts again and again with one of these Spanner lines points at Spanner from that node, "
+        "as above, all but `the process had not started within its limit`, which names a Spanner call's "
+        "deadline whatever held the start."
+    ) in stalled
+    assert (
+        "A journal that takes no writes stalls the start lines before the node takes its ring row, and gives "
+        "that same `the process had not started within its limit`"
+    ) in stalled
+    assert (
+        "So a node that restarts again and again with that line, or with no `service:` line of its own, may be "
+        "held by Spanner or by its journal: compare its Spanner lines with the other nodes', as above, and read "
+        "the journal's state:"
+    ) in stalled
+    assert "systemctl status fastpath --no-pager" in stalled and "systemctl status systemd-journald --no-pager" in stalled
+    assert (
+        "A write to a standard error that has closed ends the process by `SIGPIPE`, which systemd counts as a "
+        "clean stop and does not restart (`Restart=on-failure`): once the journal takes writes again, start it "
+        "with `sudo systemctl start fastpath`."
+    ) in stalled
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
@@ -1435,10 +1457,10 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
         "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
     ) in normalized
     assert (
-        "The edge serves no request until the three start lines are written; a write of one that has not "
-        "returned by `StartStall` fails the process, unless systemd is already stopping it (a `SIGUSR1` leave "
-        "does not count), and it then exits as a stalled start does, whether or not its standard error still "
-        "drains."
+        "The node takes its ring row, and the edge serves, only once its writes of the three start lines have "
+        "returned; a write of one that has not returned by `StartStall` fails the process before the node takes "
+        "its ring row, unless systemd is already stopping it (a `SIGUSR1` leave does not count), and it then "
+        "exits as a stalled start does, whether or not its standard error still drains."
     ) in normalized
 
     totals_entries = [
