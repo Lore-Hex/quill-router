@@ -478,6 +478,11 @@ func New(cfg Config) (*Edge, error) {
 				if hbusy, ok := resp.Request.Context().Value(heartbeatBusyKey{}).(*heartbeatBusy); ok {
 					e.heartbeats.observeBusyStatus(resp.StatusCode, hbusy)
 				}
+				// A comparison's tap cannot be written to, so a 101 it took
+				// is one the proxy drops: the pass's outcome is known now.
+				if pass, ok := resp.Request.Context().Value(passKey{}).(*passTrace); ok {
+					pass.knowUpgradeRejected(resp.Request, resp)
+				}
 			}
 			location := resp.Header.Get("Location")
 			if location == "" || resp.Request == nil {

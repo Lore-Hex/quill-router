@@ -256,7 +256,7 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 	c.mu.Unlock()
 	n, err := c.Conn.Write(p)
 	if pass != nil {
-		pass.endConnWrite(attempt, pass.now())
+		pass.endConnWrite(attempt, pass.now(), err != nil)
 	}
 	return n, err
 }
@@ -443,6 +443,10 @@ type passTrace struct {
 	// earlier attempt's failed write.
 	dnsErrors, connectErrors, tlsErrors, writeErrors int
 	priorWriteErrors                                 int
+	// writeFailed is whether the attempt's request failed to be written:
+	// WroteRequest said so, or a write on its connection failed, as the
+	// flush after WroteRequest can.
+	writeFailed bool
 	// status is Python's; 0 when no answer came.
 	status int
 	// body is the time spent inside completed reads of the incoming request's
@@ -451,11 +455,12 @@ type passTrace struct {
 	body         time.Duration
 	readingSince time.Time
 	// callerDone is whether the caller had gone when the pass's outcome was
-	// first known; callerDoneKnown keeps that first reading.
-	// callerMu orders the readings of the caller's state at a pass's
-	// outcomes: a reading and its keeping are one step under it, so the
-	// first outcome to read the caller is the one kept. Nothing waits for
-	// anything else while holding it.
+	// first known; callerDoneKnown is whether any outcome has read it.
+	// Each outcome reads the caller's state with no lock held and then keeps
+	// it under callerMu. A caller that has gone does not come back, so the
+	// earliest reading is "still there" if any reading is: the pass keeps
+	// "gone" only while every reading kept says so, whichever order the
+	// readings are kept in.
 	callerMu        sync.Mutex
 	callerDone      bool
 	callerDoneKnown bool
@@ -538,10 +543,13 @@ func (p *passTrace) beginConnWrite(attempt uint64) bool {
 	return true
 }
 
-func (p *passTrace) endConnWrite(attempt uint64, now time.Time) {
+func (p *passTrace) endConnWrite(attempt uint64, now time.Time, failed bool) {
 	p.mu.Lock()
 	if p.attempt == attempt {
 		p.activeWrites--
+		if failed {
+			p.failWriteLocked()
+		}
 		if !p.headers.IsZero() && now.After(p.headers) {
 			now = p.headers
 		}
@@ -550,6 +558,15 @@ func (p *passTrace) endConnWrite(attempt uint64, now time.Time) {
 		}
 	}
 	p.mu.Unlock()
+}
+
+// failWriteLocked counts the attempt's failed write once, whether
+// WroteRequest or the connection told of it first.
+func (p *passTrace) failWriteLocked() {
+	if !p.writeFailed {
+		p.writeFailed = true
+		p.writeErrors++
+	}
 }
 
 func (p *passTrace) unbindConn() {
@@ -565,17 +582,33 @@ func (p *passTrace) markCallerWriteFailed() {
 	p.callerWriteFailed.Store(true)
 }
 
-// knowCaller takes the caller's state when the pass's outcome is first
-// known, unless an earlier outcome took it: whether a write to the caller
-// failed or its request's context is done. Callers call it before taking the
-// pass's lock, so the reading is not held back behind other work on the pass.
+// knowCaller reads the caller's state at one of the pass's outcomes: whether
+// a write to the caller failed or its request's context is done. The reading
+// is made before any lock is taken, so it is not held back behind other work
+// on the pass, and none of the pass's locks is held while the context is
+// read. The earliest reading is the one the pass keeps (see callerDone).
 func (p *passTrace) knowCaller(ctx context.Context) {
+	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
 	p.callerMu.Lock()
-	if !p.callerDoneKnown {
-		p.callerDone = p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
-		p.callerDoneKnown = true
+	if p.callerDoneKnown {
+		p.callerDone = p.callerDone && gone
+	} else {
+		p.callerDone, p.callerDoneKnown = gone, true
 	}
 	p.callerMu.Unlock()
+}
+
+// knowUpgradeRejected reads the caller once a 101 that the proxy will drop is
+// certain: Python's answer names another protocol than the one asked for, or
+// its body (Python's own, or a comparison's tap of it) cannot be written to.
+func (p *passTrace) knowUpgradeRejected(req *http.Request, resp *http.Response) {
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return
+	}
+	if _, ok := resp.Body.(io.ReadWriteCloser); ok && upgradeAccepted(req.Header, resp.Header) {
+		return
+	}
+	p.knowCaller(req.Context())
 }
 
 // markTunnelBroke records a failure on Python's side of a 101 tunnel, and
@@ -645,7 +678,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.reused, p.wasIdle, p.idle = false, false, 0
 			p.wrote, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, 0
 			p.interimFrom, p.interims = time.Time{}, nil
-			p.priorWriteErrors = p.writeErrors
+			p.priorWriteErrors, p.writeFailed = p.writeErrors, false
 			p.attempt++
 			p.mu.Unlock()
 			if prev != nil {
@@ -721,7 +754,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.at(func(now time.Time) {
 				// A write that failed has no end: its time stays the write's.
 				if info.Err != nil {
-					p.writeErrors++
+					p.failWriteLocked()
 					return
 				}
 				if !p.gotConn.IsZero() {
@@ -823,6 +856,11 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	// If a write started before then has not returned yet, the write did not
 	// end before the final headers (or done if no response).
 	wrote := p.wrote
+	if p.writeFailed {
+		// A request that failed to be written was never written: the time
+		// after its failure is the write's, not Python's.
+		wrote = time.Time{}
+	}
 	if !wrote.IsZero() {
 		lastWrite := p.lastWrite
 		if p.activeWrites > 0 {
@@ -1730,11 +1768,15 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	// A status Go's server cannot write (outside 100 to 999) makes the
 	// proxy's forward panic, so Python's answer never reaches the caller: the
-	// pass counts it as none, its outcome known now. The caller's state is
-	// taken first, so no later cancellation can change it.
+	// pass counts it as none, its outcome known now. So does a 101 the proxy
+	// will not switch to, which it drops for an answer of its own. The
+	// caller's state is taken first, before the answer's time and the pass's
+	// lock, so no later cancellation can change it.
 	writable := resp.StatusCode >= 100 && resp.StatusCode <= 999
 	if !writable {
 		p.knowCaller(r.Context())
+	} else {
+		p.knowUpgradeRejected(r, resp)
 	}
 	p.at(func(now time.Time) {
 		p.headers = now
@@ -1743,16 +1785,9 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	})
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		rwc, ok := resp.Body.(io.ReadWriteCloser)
-		if ok {
+		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 			ctx := r.Context()
 			resp.Body = wrapTunnelBody(rwc, func() { p.markTunnelBroke(ctx) })
-		}
-		// The proxy drops a 101 it cannot switch to for an answer of its own,
-		// so the pass's outcome is known now: the caller is taken before the
-		// proxy builds that answer.
-		if !ok || !upgradeAccepted(r.Header, resp.Header) {
-			p.knowCaller(r.Context())
 		}
 	} else if resp.Body != nil && resp.Body != http.NoBody {
 		resp.Body = &passResponseBody{ReadCloser: resp.Body, pass: p, ctx: r.Context()}

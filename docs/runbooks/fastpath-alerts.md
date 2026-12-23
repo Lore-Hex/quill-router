@@ -654,7 +654,10 @@ and the read of the request's headers fall outside every phase: a small
     Python's final response headers. The edge's and service's HTTP/1.1 transport
     (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
     when each `Write` returns, so a blocked final buffer flush lands in `write`
-    and `added` rather than `python`. It forwards `CloseWrite` where the
+    and `added` rather than `python`. A request whose write failed, whether
+    `WroteRequest` or a `Write` on its connection told of it, has no `python`
+    phase: its time after the failure is the write's, and it counts once in
+    `write_errors`. It forwards `CloseWrite` where the
     connection has it, so an upgraded connection half-closes as on main. It
     offers in TLS the protocols its config names less `h2`, and none when the
     config names none or the request is a WebSocket upgrade, as main's
@@ -703,12 +706,13 @@ and the read of the request's headers fall outside every phase: a small
     write (below 100 or above 999) counts as `none`: the caller gets no
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
-    context not done, no write to it failed, read before the pass's own lock
-    is taken, and the first outcome's reading kept) when the pass's outcome
-    was first known, a 101 the proxy will not switch to included as soon as
-    Python's answer returns: when the call to Python failed, when a read of Python's answer
-    failed, when Python's status could not be written, when the proxy
-    dropped Python's answer, or else when the pass ended. A 101 answer's
+    context not done and no write to it failed) when the pass's outcome was
+    first known: when the call to Python failed, when Python answered with a
+    status that cannot be written or a 101 the proxy will not switch to, when
+    a read of Python's answer failed, when the proxy dropped Python's answer,
+    or else when the pass ended. `knowCaller` in
+    `fastpath/internal/edge/pass_timing.go` says how those readings are
+    ordered. A 101 answer's
     tunnel, which Go's proxy copies itself, counts the pass aborted when a
     read, a write or a half-close on it fails: on Python's side as a failed
     read of Python's answer, on the caller's side as a failed write to the

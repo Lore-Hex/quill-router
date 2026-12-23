@@ -11124,8 +11124,8 @@ func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
 // lockCheckingCtx is a request context that records which locks were held
 // when the caller's state was read from it. Read under the pass's lock, a
 // cancellation while the reader waited for that lock would change the state;
-// read outside the caller's lock, two outcomes could keep their readings out
-// of the order they took them.
+// read under the caller's lock, a reading that waits on the context (as Go's
+// Err does for a cancellation under way) would hold up the other outcomes.
 type lockCheckingCtx struct {
 	context.Context
 	p           *passTrace
@@ -11150,7 +11150,7 @@ func (c *lockCheckingCtx) Err() error {
 
 // TestTheCallerIsReadWithoutThePassLock checks that each place a pass's
 // outcome becomes known reads the caller's state before it takes the pass's
-// lock.
+// lock or the caller's.
 func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -11195,11 +11195,204 @@ func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 					t.Fatal("the outcome did not read the caller's state")
 				}
 				pt.finish(p, ctx, false)
-				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != 0 {
+				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != ctx.reads {
 					t.Fatalf("caller state read %d times, %d with the pass's lock held, %d without the caller's lock",
 						ctx.reads, ctx.readsLocked, ctx.readsLoose)
 				}
 			})
+		})
+	}
+}
+
+// TestAComparisonsTapOfAnUpgradeTakesTheCaller checks that a 101 that a
+// comparison's tap took, which the proxy cannot switch to however the
+// protocols match, reads the caller when the tap takes it rather than when
+// the proxy later answers for it.
+func TestAComparisonsTapOfAnUpgradeTakesTheCaller(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		target, err := url.Parse("http://python.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Logf: (&logLines{}).logf,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: e.passes, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = context.WithValue(context.WithValue(ctx, passKey{}, p), settleJobKey{}, &settleJob{})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://python.internal"+settlePath, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "echo")
+		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		resp := &http.Response{StatusCode: http.StatusSwitchingProtocols, Request: req, Body: a,
+			Header: http.Header{"Connection": {"Upgrade"}, "Upgrade": {"echo"}}}
+		if err := e.proxy.ModifyResponse(resp); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := resp.Body.(io.ReadWriteCloser); ok {
+			t.Fatal("the comparison did not tap the answer")
+		}
+		p.callerMu.Lock()
+		known := p.callerDoneKnown
+		p.callerMu.Unlock()
+		if !known {
+			t.Fatal("the caller was not taken when the tap took the answer")
+		}
+		// The caller leaves before the proxy's ErrorHandler runs.
+		cancel()
+		p.markAnswerDropped(ctx)
+		e.passes.finish(p, ctx, false)
+		if got := e.PassCounts(); got.Passes != 1 || got.Aborted != 1 || got.Cut != 1 {
+			t.Fatalf("counts = %+v, want one aborted pass, cut", got)
+		}
+	})
+}
+
+// failFinalFlushConn fails every write once failing is set, as a connection
+// that breaks under the flush after WroteRequest does, and then takes
+// closeTakes to close. The close's time passes on the pass's clock, as the
+// transport holds its connection's lock while closing it.
+type failFinalFlushConn struct {
+	net.Conn
+	failing    *atomic.Bool
+	failed     *atomic.Int32
+	closeTakes time.Duration
+	skew       *atomic.Int64
+}
+
+func (c *failFinalFlushConn) Write(p []byte) (int, error) {
+	if c.failing.Load() {
+		c.failed.Add(1)
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *failFinalFlushConn) Close() error {
+	if c.failing.Load() {
+		c.skew.Add(int64(c.closeTakes))
+	}
+	return c.Conn.Close()
+}
+
+// TestAFailedFinalFlushIsTheWritesTime checks that a request whose last
+// flush fails after WroteRequest said it was written, on a connection the
+// transport does not retry, counts the failed write and leaves the time Go
+// then spends closing the connection in the write, not in Python.
+func TestAFailedFinalFlushIsTheWritesTime(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		upstream, upPipe := newPipeServer(11001, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+		target, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var failing atomic.Bool
+		var failed atomic.Int32
+		var skew atomic.Int64
+		tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := upPipe.dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &failFinalFlushConn{Conn: c, failing: &failing, failed: &failed,
+				closeTakes: 1200 * time.Millisecond, skew: &skew}, nil
+		})
+		t.Cleanup(tr.CloseIdleConnections)
+		logs := &logLines{}
+		e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Transport: tr, Logf: logs.logf,
+			Clock: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		e.settlePasses.slow = -1
+		e.proxy.Transport = afterTheEdge{RoundTripper: e.proxy.Transport, trace: func() *httptrace.ClientTrace {
+			return &httptrace.ClientTrace{
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil {
+						failing.Store(true)
+					}
+				},
+			}
+		}}
+		srv, edgePipe := newPipeServer(11002, false, nil, e)
+		t.Cleanup(srv.Close)
+		clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+		t.Cleanup(clientTr.CloseIdleConnections)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+settlePath,
+			io.NopCloser(strings.NewReader(`{"pad":"`+strings.Repeat("a", 5000)+`"}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = -1
+		req.Header.Set(TokenHeader, token)
+		resp, err := (&http.Client{Transport: clientTr}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		synctest.Wait()
+		e.FlushPasses()
+		if failed.Load() < 1 {
+			t.Fatal("the flush after WroteRequest did not fail")
+		}
+		if c := e.SettlePassCounts(); c.Passes != 1 || c.Added["gt_1s"] != 1 {
+			t.Fatalf("counts = %+v, want one pass with added over 1s", c)
+		}
+		slowLines := logs.with(settleSlowPrefix)
+		if len(slowLines) != 1 {
+			t.Fatalf("slow lines = %v, want one", slowLines)
+		}
+		f := fields(t, slowLines[0])
+		if f["write_errors"] != "1" || ms(t, f, "python_ms") != 0 || ms(t, f, "write_ms") < 1200 {
+			t.Fatalf("slow line: %v, want write_errors=1 python_ms=0 write_ms>=1200", f)
+		}
+	})
+}
+
+// TestTheCallerIsGoneOnlyIfEveryReadingSaysSo checks that a pass keeps the
+// earliest reading of the caller whichever order the readings are kept in:
+// a caller that has gone does not come back, so a reading that found it still
+// there was made first, even when it was kept after one that found it gone.
+func TestTheCallerIsGoneOnlyIfEveryReadingSaysSo(t *testing.T) {
+	gone, goneCancel := context.WithCancel(context.Background())
+	goneCancel()
+	for _, c := range []struct {
+		name     string
+		readings []context.Context
+		wantGone bool
+	}{
+		{"there, then gone", []context.Context{context.Background(), gone}, false},
+		{"gone, then there", []context.Context{gone, context.Background()}, false},
+		{"gone at every reading", []context.Context{gone, gone}, true},
+		{"there at every reading", []context.Context{context.Background(), context.Background()}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &passTrace{}
+			for _, ctx := range c.readings {
+				p.knowCaller(ctx)
+			}
+			if got := p.callerDoneLoad(); got != c.wantGone {
+				t.Fatalf("caller gone = %v, want %v", got, c.wantGone)
+			}
 		})
 	}
 }
@@ -11282,13 +11475,25 @@ func TestARejectedUpgradeTakesTheCallerWhenPythonAnswers(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
-				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				// The caller leaves as the pass takes the answer's time: a
+				// reading made then would count a pass the proxy already
+				// dropped as one its caller left.
+				var armed atomic.Bool
+				var leave atomic.Pointer[context.CancelFunc]
+				clock := func() time.Time {
+					if armed.Load() {
+						(*leave.Load())()
+					}
+					return time.Now()
+				}
+				pt := newPassTimer((&logLines{}).logf, clock, "0123456789abcdef", 0, time.Minute)
 				e := &Edge{passes: pt}
 				t.Cleanup(e.FlushPasses)
 				now := time.Now()
 				p := &passTrace{timer: pt, arrived: now, forwarded: now}
 				ctx, cancel := context.WithCancel(context.WithValue(context.Background(), passKey{}, p))
 				defer cancel()
+				leave.Store(&cancel)
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://python.internal"+settlePath, http.NoBody)
 				if err != nil {
 					t.Fatal(err)
@@ -11305,8 +11510,13 @@ func TestARejectedUpgradeTakesTheCallerWhenPythonAnswers(t *testing.T) {
 				tr := tracedTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: header, Body: body}, nil
 				})}
+				armed.Store(true)
 				if _, err := tr.RoundTrip(req); err != nil {
 					t.Fatal(err)
+				}
+				armed.Store(false)
+				if ctx.Err() == nil {
+					t.Fatal("the answer's time was not taken from the timer's clock")
 				}
 				p.callerMu.Lock()
 				known := p.callerDoneKnown
@@ -11317,8 +11527,6 @@ func TestARejectedUpgradeTakesTheCallerWhenPythonAnswers(t *testing.T) {
 				if !c.rejected {
 					return
 				}
-				// The caller leaves before the proxy's ErrorHandler runs.
-				cancel()
 				p.markAnswerDropped(ctx)
 				pt.finish(p, ctx, false)
 				if got := e.PassCounts(); got.Passes != 1 || got.Aborted != 1 || got.Cut != 1 {
