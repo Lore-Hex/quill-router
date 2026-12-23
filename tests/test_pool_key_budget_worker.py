@@ -281,6 +281,42 @@ def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.Log
     assert book.key_holds_ready() is True
 
 
+def test_no_trigger_change_lands_between_the_check_and_the_hold(
+    env: LedgerEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placement checks the trigger holding the outbox lock its insert
+    takes, so a trigger change (which needs a conflicting lock) cannot commit
+    in between: a second connection asking for that lock is refused while
+    the placement is open."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    real = AuctionBook._has_release_guard
+    tried: list[str] = []
+
+    def checked_then_raced(self: AuctionBook, conn: Any, **kw: Any) -> bool:
+        ready = real(self, conn, **kw)
+        with psycopg.connect(env.dsn, autocommit=True) as other:
+            try:
+                with other.transaction():
+                    # What ALTER TABLE ... DISABLE TRIGGER needs, without waiting.
+                    other.execute(
+                        f"SET LOCAL search_path TO {env.schema}; "
+                        "LOCK TABLE auction_ledger_outbox IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+                    )
+            except psycopg.errors.LockNotAvailable:
+                tried.append("refused")
+            else:
+                tried.append("granted")
+        return ready
+
+    monkeypatch.setattr(AuctionBook, "_has_release_guard", checked_then_raced)
+    _place(book, "ord-locked", ws, key, 10_000, key_limits=True)
+    assert tried == ["refused"]
+    assert book.list_order_outbox("ord-locked")[0].idempotency_key == key_hold_idempotency_key("ord-locked")
+
+
 def test_a_book_predating_key_holds_cannot_release_a_keyed_order(
     env: LedgerEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1636,7 +1636,7 @@ class AuctionBook:
         with self._pool.connection() as conn:
             return self._has_release_guard(conn)
 
-    def _has_release_guard(self, conn: psycopg.Connection[Any]) -> bool:
+    def _has_release_guard(self, conn: psycopg.Connection[Any], *, hold_lock: bool = False) -> bool:
         """Whether the outbox has its ``auction_ledger_outbox_release_names_its_hold``
         trigger, firing for ordinary sessions (enabled, or enabled always; not
         disabled, nor kept for replication sessions only).
@@ -1648,7 +1648,14 @@ class AuctionBook:
         plane refuses keys with limits, as with the setting off). Asked on
         every keyed order, in its transaction: a trigger disabled later stops
         new key holds at once. It must stay enabled while keyed orders are
-        open, since it guards their releases."""
+        open, since it guards their releases.
+
+        With ``hold_lock`` (placement) the outbox's ROW EXCLUSIVE lock, which
+        the hold's insert takes anyway, is taken first: changing a trigger
+        needs a lock that conflicts with it, so no trigger change can commit
+        between this check and the insert; one already waiting goes first."""
+        if hold_lock:
+            conn.execute("LOCK TABLE auction_ledger_outbox IN ROW EXCLUSIVE MODE")
         row = conn.execute(_RELEASE_GUARD_SQL).fetchone()
         if row is not None and bool(row[0]):
             return True
@@ -2308,7 +2315,9 @@ class AuctionBook:
                 raise ConflictError(f"batch {batch_id!r} already has an order")
 
             order = _order_from_row(row)
-            keyed = bool(self._key_budgets and api_key_hash and self._has_release_guard(conn))
+            keyed = bool(
+                self._key_budgets and api_key_hash and self._has_release_guard(conn, hold_lock=True)
+            )
             if key_limits and not keyed:
                 # Raised inside the transaction: the order row goes with it.
                 raise KeyHoldUnavailable("this order cannot be held against its key's limits")
