@@ -1390,6 +1390,26 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
         assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
 
 
+def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
+    """The edge's start lines have a StartStall of their own, and FailStop's
+    exit comes up to failStopLogWait late when its standard error does not
+    drain: the runbook's exit bounds say both."""
+    runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
+    normalized = " ".join(runbook.split())
+    assert (
+        "and exits with code 1 all the same, at most a second later (`service.failStopLogWait`) if that line "
+        "cannot be written, its standard error no longer draining."
+    ) in normalized
+    assert (
+        "The edge, which starts among the parts, then has a `StartStall` of its own from when it begins to wait "
+        "for its start lines. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
+        "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
+    ) in normalized
+    assert "under six minutes" not in normalized
+    assert "as do the edge's start lines not written within theirs" in normalized
+
+
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     """The runbook documents body_ms, started_ms, the settle route's weight
     gate that reads the totals, the start lines' limit and the three running

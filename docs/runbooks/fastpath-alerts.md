@@ -1230,10 +1230,13 @@ creations, watched for 2 min 15 s (`service.WarmStall`). Then its parts
 start: the Spanner calls they make before they run (the ring row's join,
 the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
-has a minute (`service.StartStall`). A process whose start stalls
-anywhere exits within the sum of the four (the first budget, `WarmStall`,
-`StartStall` and `service.FailStop`): under six minutes for a node's two or
-three secret reads. Without these bounds a stalled read held the start
+has a minute (`service.StartStall`). The edge, which starts among the
+parts, then has a `StartStall` of its own from when it begins to wait for
+its start lines. A process whose start stalls anywhere exits within the
+sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
+the edge's start lines' `StartStall` and `service.FailStop`, with a second
+more if its standard error does not drain): under seven minutes for a
+node's two or three secret reads. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
@@ -1249,7 +1252,8 @@ five seconds later, with a Spanner client of its own. A call deaf to its
 deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
-the process had not started within its limit`, and either exits within
+the process had not started within its limit`, as do the edge's start
+lines not written within theirs, and either exits within
 `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
 later read succeeds. A node that restarts again and again this way points
