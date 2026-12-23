@@ -86,6 +86,7 @@
   --tr-space-header-inline: max(24px, calc((100vw - 1280px) / 2));
   --tr-space-header-height: 88px;
   --tr-space-header-height-880: 78px;
+  --tr-space-header-control: 44px;
   --tr-space-stack-xs: 8px;
   --tr-space-stack-sm: 12px;
   --tr-space-stack-md: 16px;
