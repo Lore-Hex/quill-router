@@ -11161,12 +11161,13 @@ func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
 		from := time.Now()
 		// Each forward takes a different time, so the spans kept tell which.
 		var first time.Duration
-		for i := range maxInterims + 4 {
+		// The runbook documents 16 as the limit.
+		for i := range 20 {
 			if err := hooks.Got1xxResponse(http.StatusEarlyHints, nil); err != nil {
 				t.Fatal(err)
 			}
 			took := time.Duration(10+i) * time.Millisecond
-			if i < maxInterims {
+			if i < 16 {
 				first += took
 			}
 			time.Sleep(took)
@@ -11182,8 +11183,8 @@ func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
 		p.mu.Lock()
 		kept, within := len(p.interims), p.interimWithin(from, to)
 		p.mu.Unlock()
-		if kept != maxInterims || within != first {
-			t.Fatalf("kept %d spans covering %v, want the first %d covering %v", kept, within, maxInterims, first)
+		if kept != 16 || within != first {
+			t.Fatalf("kept %d spans covering %v, want the first 16 covering %v", kept, within, first)
 		}
 	})
 }
@@ -11789,7 +11790,7 @@ func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
 						if _, werr := wc.Write([]byte("POST")); werr != nil {
 							t.Error(werr)
 						}
-						err = errors.New("malformed chunked encoding from the caller")
+						err = errors.New("the request could not be written")
 					} else {
 						wc = &writeTimedConn{Conn: failingWrites{local}}
 						trace.GotConn(httptrace.GotConnInfo{Conn: wc, Reused: c.retry})
@@ -12043,7 +12044,7 @@ func TestAFailedWriterReadsTheCallerFromTheRequestItWasBuiltFor(t *testing.T) {
 		p.mu.Unlock()
 		hooks.GetConn("python.internal:80")
 		hooks.GotConn(httptrace.GotConnInfo{Conn: &writeTimedConn{}})
-		hooks.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("malformed chunked encoding from the caller")})
+		hooks.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("the request could not be written")})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		pt.finish(p, ctx, false)
@@ -12084,4 +12085,120 @@ func TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome(t *testing.T) {
 			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
 		}
 	})
+}
+
+// tunnelBreaksDuringEnd is a caller whose reading by the pass's end sees
+// Python's side of the tunnel break meanwhile, with the caller gone by then.
+type tunnelBreaksDuringEnd struct {
+	context.Context
+	p *passTrace
+}
+
+func (c tunnelBreaksDuringEnd) Err() error {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.p.markTunnelBroke(gone)
+	return nil
+}
+
+// TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break whose
+// reading of the caller begins once the pass's end has begun its own is not
+// the pass's outcome: the end read the caller as present, the caller left,
+// and only then did Python's side fail, so the edge cut nothing.
+func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		pt.finish(p, tunnelBreaksDuringEnd{Context: context.Background(), p: p}, false)
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
+			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
+		}
+	})
+}
+
+// brokenUpload is a caller's request body that fails partway.
+type brokenUpload struct{ closed bool }
+
+func (b *brokenUpload) Read([]byte) (int, error) {
+	return 0, errors.New("unexpected EOF from the caller")
+}
+func (b *brokenUpload) Close() error { b.closed = true; return nil }
+
+// TestAFailedReadOfTheCallersBodyIsTheCallers checks that a read of the
+// incoming request's body that fails counts the caller as gone, so a pass
+// Python never answered is not cut: a caller hanging up mid-body fails the read before
+// its request's context is done. A read that fails once the body was closed
+// (Go's transport closes it when the call to Python fails) is not the
+// caller's, and that pass, with the caller there, is cut.
+func TestAFailedReadOfTheCallersBodyIsTheCallers(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		closedFirst  bool
+		aborted, cut int64
+	}{
+		{name: "the caller's failure", aborted: 0, cut: 0},
+		{name: "after the transport closed it", closedFirst: true, aborted: 0, cut: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				now := time.Now()
+				p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now}
+				upload := &brokenUpload{}
+				body := &timedBody{ReadCloser: upload, pass: p}
+				if c.closedFirst {
+					if err := body.Close(); err != nil || !upload.closed {
+						t.Fatalf("close = %v, closed %v", err, upload.closed)
+					}
+				}
+				if _, err := body.Read(make([]byte, 1)); err == nil {
+					t.Fatal("the read succeeded")
+				}
+				pt.finish(p, context.Background(), false)
+				if got := pt.counts(); got.Passes != 1 || got.Aborted != c.aborted || got.Cut != c.cut {
+					t.Fatalf("counts = %+v, want one pass, %d aborted, %d cut", got, c.aborted, c.cut)
+				}
+			})
+		})
+	}
+}
+
+// TestAFailedWriteAfterTheCallerLeftIsNotCut checks that a failed write to
+// Python reads the caller through the request's Done: a caller that had gone
+// before the write failed, with no answer from Python, leaves the pass uncut,
+// whether the connection's write or the request's writer failed.
+func TestAFailedWriteAfterTheCallerLeftIsNotCut(t *testing.T) {
+	for _, conn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("connection=%v", conn), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				ctx, cancel := context.WithCancel(context.Background())
+				p := &passTrace{timer: pt, entered: true, arrived: time.Now(), forwarded: time.Now(), reqDone: ctx.Done()}
+				hooks := p.hooks()
+				local, remote := net.Pipe()
+				defer remote.Close()
+				hooks.GetConn("python.internal:80")
+				wc := &writeTimedConn{Conn: failingWrites{local}}
+				hooks.GotConn(httptrace.GotConnInfo{Conn: wc})
+				cancel()
+				err := errors.New("the request could not be written")
+				if conn {
+					_, err = wc.Write([]byte("POST"))
+				}
+				hooks.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+				pt.finish(p, ctx, false)
+				if c := pt.counts(); c.Passes != 1 || c.Cut != 0 {
+					t.Fatalf("counts = %+v, want one pass, not cut", c)
+				}
+			})
+		})
+	}
 }

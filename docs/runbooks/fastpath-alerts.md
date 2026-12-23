@@ -725,7 +725,9 @@ and the read of the request's headers fall outside every phase: a small
     write (below 100 or above 999) counts as `none`: the caller gets no
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
-    context not done and no write to it failed) when the pass's outcome was
+    context not done, no write to it failed, and no read of its request's
+    body failed, a read failing after Go's transport closed that body
+    aside) when the pass's outcome was
     first known: when the call to Python failed (when a write of the request
     to Python failed, for a request Python never answered), when Python
     answered with a
@@ -742,9 +744,9 @@ and the read of the request's headers fall outside every phase: a small
     as either side's copy reports an error (a half-close it cannot do
     included), without waiting for the other, and closes Python's side as it
     returns, so a failure on Python's side whose copier has not begun its
-    reading of the caller (which marks the failure) by the time the pass
-    ends is not counted, nor is a failed write to the caller that the pass's
-    end has not seen when it reads the caller. The gateway's settles never
+    reading of the caller (which marks the failure) by the time the pass's
+    end begins its own reading is not counted, nor is a failed write to the
+    caller that the pass's end has not seen when it reads the caller. The gateway's settles never
     ask for a tunnel. A 101 the proxy does not
     switch to (an `Upgrade` other than the one asked for) or cannot complete
     (a failed hijack, or a 101 it cannot write to the caller) counts the pass

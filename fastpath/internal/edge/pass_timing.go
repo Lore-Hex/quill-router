@@ -478,8 +478,13 @@ type passTrace struct {
 	callerDoneKnown bool
 	callerReading   int
 	callerKept      *sync.Cond
-	// callerWriteFailed is read without the lock, with the request's
-	// context, before the lock is taken.
+	// ending is set when the pass's end begins its reading of the caller: a
+	// reading begun after that marks no outcome (see knowCallerAnd).
+	ending bool
+	// callerWriteFailed is whether a write to the caller, or a read of its
+	// request's body, failed: the caller's own failure, so it counts as gone.
+	// It is read without the lock, with the request's context, before the
+	// lock is taken.
 	callerWriteFailed atomic.Bool
 	// tunnelBroke is a 101 tunnel's failed read or write on Python's side;
 	// answerDropped is Python's answer that the proxy dropped for one of its
@@ -497,6 +502,15 @@ type passTrace struct {
 type timedBody struct {
 	io.ReadCloser
 	pass *passTrace
+	// closed is set once the body is closed: Go's transport closes it when
+	// the call to Python fails, and a read failing after that is not the
+	// caller's.
+	closed atomic.Bool
+}
+
+func (b *timedBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }
 
 func (b *timedBody) Read(p []byte) (int, error) {
@@ -520,7 +534,13 @@ func (b *timedBody) Read(p []byte) (int, error) {
 		}
 		b.pass.mu.Unlock()
 	}()
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && !b.closed.Load() {
+		// A caller that hangs up mid-body fails this read before its
+		// request's context is done, so the failure is the caller's.
+		b.pass.markCallerWriteFailed()
+	}
+	return n, err
 }
 
 // passResponseBody wraps Python's response body on a timed pass so the
@@ -638,13 +658,16 @@ func (p *passTrace) knowCaller(ctx context.Context) {
 
 // knowCallerAnd reads the caller as knowCaller does, then, while the
 // reading is still counted in flight, runs mark (if not nil) under p.mu, so
-// a pass's end that waits for the reading also sees the outcome it marks.
+// a pass's end that waits for the reading also sees the outcome it marks. A
+// reading begun once the pass's end has begun its own marks nothing: that
+// outcome came after the end read the caller.
 func (p *passTrace) knowCallerAnd(ctx context.Context, mark func()) {
 	p.callerMu.Lock()
 	p.callerReading++
+	late := p.ending
 	p.callerMu.Unlock()
 	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
-	if mark != nil {
+	if mark != nil && !late {
 		p.mu.Lock()
 		mark()
 		p.mu.Unlock()
@@ -1214,29 +1237,22 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	if pt == nil || p == nil {
 		return
 	}
-	// A write to the caller that fails from here on did not end the pass: the
-	// flag is read before the caller's state is (which reads it again), so a
-	// failure the reading missed does not make the pass aborted.
+	// An outcome from here on did not end the pass: readings begun after this
+	// mark nothing, and the caller-failed flag is read before the caller's
+	// state is (which reads it again), so a failure the reading missed does
+	// not make the pass aborted.
+	p.callerMu.Lock()
+	p.ending = true
+	p.callerMu.Unlock()
 	callerWriteFailed := p.callerWriteFailed.Load()
 	// Read the caller's state if no earlier failure already recorded it, before
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
 	p.knowCaller(ctx)
-	// The outcomes counted are those marked by now: a mark is made while its
-	// reading of the caller is in flight, so with no reading in flight under
-	// both locks, every mark taken here has its reading kept, and a later
-	// mark, made after this reading of the caller, is not the pass's outcome.
-	for {
-		p.awaitCallerReadings()
-		p.mu.Lock()
-		p.callerMu.Lock()
-		if p.callerReading == 0 {
-			break
-		}
-		p.callerMu.Unlock()
-		p.mu.Unlock()
-	}
-	p.callerMu.Unlock()
+	// Every reading that can mark an outcome began before the end did, so once
+	// they are kept the marks are final.
+	p.awaitCallerReadings()
+	p.mu.Lock()
 	tunnelBroke, answerDropped := p.tunnelBroke, p.answerDropped
 	if !p.entered {
 		p.mu.Unlock()
