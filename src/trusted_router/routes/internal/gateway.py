@@ -3754,7 +3754,9 @@ def _authorization_endpoint_candidates(
             continue
         if endpoint is None:
             continue
-        if available is not None and not available(endpoint):
+        # A retired id can stand for a route with an id of its own. The
+        # authorization does not hold that one.
+        if available is not None and not (endpoint.id == endpoint_id and available(endpoint)):
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.

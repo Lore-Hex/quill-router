@@ -732,6 +732,36 @@ def test_an_item_gets_no_route_that_it_was_not_authorized_for(
     assert held() == before
 
 
+def test_an_item_does_not_get_the_route_that_its_routes_old_name_stands_for() -> None:
+    """A settlement on the new name would be refused, since the authorization
+    holds the old one. A repeat from the first region gets it as before."""
+    _store, database, key = _seed_typed_gateway_store()
+    settings = Settings(environment="test")
+
+    def authorize(region: str, index: int = 17) -> dict[str, Any]:
+        item = _item(
+            key.hash, model="google/gemini-2.5-flash", region=region, idempotency_key=f"{JOB}:{index}",
+            provider={"only": ["google-vertex"]},
+        )
+        return gateway._authorize_gateway_sync(_request(), item, settings)["data"]
+
+    first = authorize("us-central1")
+    new_name = "google/gemini-2.5-flash@google-vertex/prepaid"
+    assert _routes(first) == [new_name]
+    record = database.gateway_authorizations[first["authorization_id"]]
+    old_name = "google/gemini-2.5-flash@gemini/prepaid"
+    renamed = {"endpoint_id": old_name, "candidate_endpoint_ids": [old_name]}
+    record |= {"payload": json.dumps(json.loads(record["payload"]) | renamed), "endpoint_id": old_name}
+    before = _stored(database)
+    with pytest.raises(HTTPException) as refused:
+        authorize("europe-west4")
+    assert refused.value.status_code == 400
+    assert refused.value.detail["error"]["type"] == "provider_not_supported"
+    assert _routes(authorize("us-central1")) == [new_name]
+    assert _stored(database) == before
+    assert _routes(authorize("europe-west4", index=18)) == [new_name]
+
+
 def test_a_leased_attempt_gives_its_own_hold_back(
     seeded: Any, monkeypatch: pytest.MonkeyPatch,  # noqa: F811 - the fixture
 ) -> None:
