@@ -177,7 +177,7 @@ html {
   justify-content: flex-start;
   gap: 10px;
   width: 220px;
-  height: 42px;
+  height: var(--tr-space-header-control);
   padding: 0 10px;
   border: 1px solid var(--tr-color-line-control);
   border-radius: var(--tr-radius-control);
@@ -274,6 +274,16 @@ html {
   white-space: nowrap;
 }
 
+/* The header buttons take the shared header control height, not the 48px
+   minimum of the site-wide .button rules, so they line up with search and
+   Menu at every width. */
+.trnav .button.signin,
+.trnav .button.signin-alt {
+  height: var(--tr-space-header-control);
+  min-height: var(--tr-space-header-control);
+  padding-block: 0;
+}
+
 /* Outlined "Sign in" beside "Sign up": same size, shown from 1000px up (the
    links fold into the menu below 1200px, which leaves it room). Below 1000px
    "Sign in" is the first menu item
@@ -315,8 +325,8 @@ html.signed-in .trnav [data-header-signin] { display: none; }
 
 .trnav .menu {
   display: none;
-  height: 44px;
-  min-width: 44px;
+  height: var(--tr-space-header-control);
+  min-width: var(--tr-space-header-control);
   margin-left: auto;
   padding: 0 12px;
   border: 1px solid var(--tr-color-line-control);
@@ -375,7 +385,6 @@ html.signed-in .trnav [data-header-signin] { display: none; }
     width: auto;
     min-width: 0;
     max-width: 360px;
-    height: 44px;
     padding: 0 12px;
     font-size: 14px;
   }
@@ -495,9 +504,9 @@ html.signed-in .trnav [data-header-signin] { display: none; }
 @media (max-width: 600px) {
   .trnav .tbar { gap: 14px; padding-inline: 20px; }
   .trnav .brand-link .brand-word { display: none; }
-  .trnav .menu { width: 44px; padding: 0; }
+  .trnav .menu { width: var(--tr-space-header-control); padding: 0; }
   .trnav .menu > span { display: none; }
-  .trnav .signin.button-primary { min-height: 44px; padding: 0 12px; font-size: 14px; }
+  .trnav .signin.button-primary { padding-inline: 12px; font-size: 14px; }
 }
 
 @media (max-width: 480px) {
