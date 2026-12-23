@@ -12084,14 +12084,26 @@ func TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome(t *testing.T) {
 // Python's side of the tunnel break meanwhile, with the caller gone by then.
 type tunnelBreaksDuringEnd struct {
 	context.Context
-	p *passTrace
+	p         *passTrace
+	lateReads *int
 }
 
 func (c tunnelBreaksDuringEnd) Err() error {
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
-	c.p.markTunnelBroke(gone)
+	c.p.markTunnelBroke(&countedErr{Context: gone, reads: c.lateReads})
 	return nil
+}
+
+// countedErr counts the reads of its context's state.
+type countedErr struct {
+	context.Context
+	reads *int
+}
+
+func (c *countedErr) Err() error {
+	*c.reads++
+	return c.Context.Err()
 }
 
 // TestATunnelBreakReadAfterTheEndBeganMarksNothing checks that a break whose
@@ -12106,9 +12118,15 @@ func TestATunnelBreakReadAfterTheEndBeganMarksNothing(t *testing.T) {
 		now := time.Now()
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
-		pt.finish(p, tunnelBreaksDuringEnd{Context: context.Background(), p: p}, false)
+		lateReads := 0
+		pt.finish(p, tunnelBreaksDuringEnd{Context: context.Background(), p: p, lateReads: &lateReads}, false)
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
 			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
+		}
+		// A reading begun after the end began is not made at all, so it
+		// never waits on a context.
+		if lateReads != 0 {
+			t.Fatalf("the late reading read its context %d times, want none", lateReads)
 		}
 	})
 }
@@ -12191,16 +12209,19 @@ func TestAFailedReadOfTheCallersBodyReadsTheCaller(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
-				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				pt := newSettlePassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 				e := &Edge{passes: pt}
 				t.Cleanup(e.FlushPasses)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
-				r.Body = brokenUpload{}
-				now := time.Now()
-				p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, reqDone: ctx.Done()}
-				body := &timedBody{ReadCloser: r.Body, pass: p, ctx: r.Context()}
+				// The pass starts as the edge starts it, wrapping the body.
+				r := httptest.NewRequest(http.MethodPost, settlePath, brokenUpload{}).WithContext(ctx)
+				p := pt.start(r)
+				if p == nil {
+					t.Fatal("the timer did not time the settle")
+				}
+				p.entered, p.forwarded, p.reqDone = true, time.Now(), ctx.Done()
+				body := r.Body
 				hooks := p.hooks()
 				hooks.GetConn("python.internal:80")
 				hooks.GotConn(httptrace.GotConnInfo{Conn: &writeTimedConn{}})
