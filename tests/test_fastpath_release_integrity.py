@@ -177,6 +177,56 @@ def _ways_back(tf: str) -> tuple[str, str]:
     return whole[0], whole[1]
 
 
+def _newest_way_back(tf: str) -> str:
+    """The release that the newest entry above the pin names as its way
+    back, whole, from that entry alone. It has one entry of digests, which
+    a node needs to take it."""
+    lines = tf.splitlines()
+    at = next(i for i, line in enumerate(lines) if PIN.match(line))
+    block = []
+    for line in reversed(lines[:at]):
+        if not line.strip().startswith("#"):
+            break
+        text = line.strip().lstrip("#").strip()
+        block.append(text)
+        # An entry begins with its release's short commit and its pull requests.
+        if re.match(r"[0-9a-f]{9} \(", text):
+            break
+    entry = " ".join(reversed(block))
+    named = re.findall(r"The way back is ([0-9a-f]{9})\b", entry)
+    assert len(named) == 1 and not entry.startswith(named[0]), block
+    entries = [release for release in _digest_keys(tf) if release.startswith(named[0])]
+    assert len(entries) == 1, (named, entries)
+    return entries[0]
+
+
+def test_the_way_back_of_the_newest_pin_keeps_its_digests() -> None:
+    """The newest entry above the pin names its way back, the release before
+    it. A node refuses a release that the map has no digests for, so that way
+    back holds only while its entry stays beside the pin's. Going back is the
+    pin's line changed to it, with nothing else, and the file as it is then
+    holds to the same rules."""
+    tf = _read(TF)
+    back = _newest_way_back(tf)
+    assert _digest_problems(tf) == []
+    gone_back = PIN.sub(lambda found: found.group(1) + back + found.group(3), tf)
+    assert [found[1] for found in PIN.findall(gone_back)] == [back]
+    assert _newest_way_back(gone_back) == back and _digest_problems(gone_back) == []
+
+
+def test_a_rolled_node_is_healthy_at_the_balancer_before_the_next() -> None:
+    """A node's ring row and owner can answer while its edge serves nothing
+    yet, so the roll waits for the balancer to see the node healthy before
+    it touches the other one."""
+    deploy = _read(ROOT / "docs" / "runbooks" / "fastpath-deploy.md")
+    pinned = " ".join(deploy.split("## Taking a pinned release", 1)[1].split("\n## ", 1)[0].split())
+    assert (
+        "Then wait for the balancer to say `HEALTHY` of it (`gcloud compute backend-services get-health "
+        "tr-fastpath-edge-backend --global --project=quill-cloud-proxy`) before touching the next node, going "
+        "back as going forward"
+    ) in pinned
+
+
 def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
     """A node refuses a release that the map has no digests for, so each of
     the two is a way back only while its entry stays, beside the pin's. And
