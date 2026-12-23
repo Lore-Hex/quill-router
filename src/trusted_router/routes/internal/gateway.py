@@ -1875,6 +1875,10 @@ def _authorize_gateway_sync_impl(
                     existing_authorization, workspace.id, api_key.hash,
                     fingerprint_body, request_idempotency_key,
                 )
+                and not _batch_item_replay_matches(
+                    existing_authorization, workspace.id, api_key.hash,
+                    fingerprint_body, request_idempotency_key,
+                )
             ):
                 raise api_error(
                     409,
@@ -2524,11 +2528,15 @@ def _authorize_gateway_sync_impl(
         if (
             outcome == AuthorizeOutcome.IDEMPOTENCY_MISMATCH
             or outcome.startswith(AuthorizeOutcome.KEY_WINDOW_LIMIT_EXCEEDED)
-        ) and is_video_request and body.request_fingerprint and request_idempotency_key:
-            # Only a rejected video retry pays this indexed read. A window
-            # precheck can reject before the atomic idempotency check when the
-            # original job consumed its budget. Recover only that exact hold;
-            # neither path admitted a new reservation or provider call.
+        ) and request_idempotency_key and (
+            (is_video_request and body.request_fingerprint)
+            or _is_batch_item_idempotency_key(request_idempotency_key)
+        ):
+            # Only a rejected video or batch item pays this indexed read. A
+            # window precheck can reject before the atomic idempotency check
+            # when the original job consumed its budget. Recover only that
+            # exact hold; neither path admitted a new reservation or provider
+            # call.
             try:
                 existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
                     workspace.id, api_key.hash, request_idempotency_key,
@@ -2541,6 +2549,9 @@ def _authorize_gateway_sync_impl(
                     503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
                 ) from exc
             if _video_cross_region_replay_matches(
+                existing_authorization, workspace.id, api_key.hash,
+                fingerprint_body, request_idempotency_key,
+            ) or _batch_item_replay_matches(
                 existing_authorization, workspace.id, api_key.hash,
                 fingerprint_body, request_idempotency_key,
             ):
@@ -3621,6 +3632,43 @@ def _video_cross_region_replay_matches(
                 if matches(legacy_body, legacy=True):
                     return True
     return False
+
+
+#: The key of one item of a batch job: the job's id and the item's index.
+_BATCH_ITEM_IDEMPOTENCY_KEY = re.compile(r"tr-batch:batch_[0-9a-f]{32}:(?:0|[1-9][0-9]{0,8})")
+
+
+def _is_batch_item_idempotency_key(idempotency_key: str | None) -> bool:
+    return _BATCH_ITEM_IDEMPOTENCY_KEY.fullmatch(idempotency_key or "") is not None
+
+
+def _batch_item_replay_matches(
+    authorization: Any,
+    workspace_id: str,
+    key_hash: str,
+    body: dict[str, Any],
+    idempotency_key: str | None,
+) -> bool:
+    """Recover a batch item's original hold from another gateway region.
+
+    When the gateway that runs a batch job stops, another one goes on with it,
+    maybe in another region, and authorizes the items that have no stored
+    answer again. The region says where an item runs, not what was asked for,
+    so it alone may differ: the fingerprint must be that of this same request
+    from the region of the original. Stored fingerprints do not change.
+    """
+    if (
+        authorization is None
+        or not _is_batch_item_idempotency_key(idempotency_key)
+        or authorization.workspace_id != workspace_id
+        or authorization.key_hash != key_hash
+        or authorization.idempotency_key != idempotency_key
+    ):
+        return False
+    return authorization.idempotency_fingerprint == _gateway_authorize_fingerprint(
+        workspace_id=workspace_id, key_hash=key_hash,
+        body={**body, "region": authorization.region}, idempotency_key=idempotency_key,
+    )
 
 
 def _new_gateway_authorization_id() -> str:
