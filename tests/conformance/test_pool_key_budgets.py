@@ -17,6 +17,8 @@ from typing import Any
 import pytest
 
 from trusted_router import spend_windows
+from trusted_router.pool_budget import POOL_OPEN_KIND
+from trusted_router.spend_windows import KeyLimitExceeded, KeyWindowLimitExceeded
 from trusted_router.storage_models import ApiKey
 from trusted_router.store_protocol import Store
 from trusted_router.token_auction.ledger import (
@@ -75,6 +77,53 @@ def _settle(store: Store, workspace_id: str, key: ApiKey, ev: str, hold: int, ac
         hold_microdollars=hold,
         actual_microdollars=actual,
     )
+
+
+def _ordinary(store: Store, workspace_id: str, key: ApiKey, amount: int) -> bool:
+    """An ordinary request's key reservation, as the gateway makes it: the
+    typed authorization where the store has one, with the key-derived
+    arguments the gateway passes (routes/internal/gateway.py), else the
+    key-limit reservation. True when admitted, False when the key's limits
+    refuse it."""
+    if hasattr(store, "authorize_gateway_typed"):
+        outcome, auth = store.authorize_gateway_typed(  # type: ignore[attr-defined]
+            workspace_id=workspace_id,
+            key_hash=key.hash,
+            skip_key_limit=key.limit_microdollars is None and not key.budget_strict,
+            strict_budget=key.budget_strict,
+            strict_budget_alert_only=key.budget_alert_only,
+            speculate_key_limit=key.limit_microdollars is not None,
+            window_limits=spend_windows.enforced_window_limits(key) or None,
+            estimate=amount,
+            has_credit_candidate=True,
+            reservation_usage_type="Credits",
+            model_id="test/model",
+            provider="test",
+            requested_model_id="test/model",
+            candidate_model_ids=["test/model"],
+            region="us",
+            endpoint_id="test/model@test",
+            candidate_endpoint_ids=["test/model@test"],
+            idempotency_key=None,
+            idempotency_fingerprint=None,
+            expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+        )
+        outcome = getattr(outcome, "value", outcome)
+        if outcome == "accepted":
+            assert auth is not None
+            return True
+        assert outcome in ("key_limit_exceeded", "key_window_limit_exceeded"), outcome
+        return False
+    try:
+        store.reserve_key_limit(key.hash, amount, usage_type="Credits")
+    except (KeyLimitExceeded, KeyWindowLimitExceeded):
+        return False
+    return True
+
+
+def _open_orders(store: Store, key: ApiKey) -> Any:
+    """Spanner's count of the key's open Pool orders (reshards wait on it)."""
+    return store._read_entity(POOL_OPEN_KIND, key.hash, dict)  # type: ignore[attr-defined]
 
 
 class _Clock:
@@ -351,6 +400,89 @@ def test_racing_orders_share_the_key_exactly(store: Store, workspace_id: str, un
     assert accepted == 2
     assert _counters(store, workspace_id, key)["usage"] == 800
     assert _available(store, workspace_id) == 10_000 - 800
+
+
+def test_ordinary_requests_and_pool_orders_racing_share_the_key_exactly(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    """Ordinary requests and Pool orders admitted at once against one key's
+    lifetime room: exactly the ones that fit get in, whichever path they
+    take. The requests hold ``reserved``; the orders book usage."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=1_000)
+    jobs = [("pool", hold_event_id(unique, f"ord-mix-{n}")) for n in range(3)]
+    jobs += [("ordinary", f"req-{n}") for n in range(3)]
+    barrier = threading.Barrier(len(jobs))
+
+    def admit(job: tuple[str, str]) -> bool:
+        kind, name = job
+        barrier.wait()
+        if kind == "pool":
+            return _hold(store, workspace_id, key, 400, name) is HoldOutcome.ACCEPTED
+        return _ordinary(store, workspace_id, key, 400)
+
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        admitted = list(pool.map(admit, jobs))
+    pool_in = sum(ok for (kind, _), ok in zip(jobs, admitted, strict=True) if kind == "pool")
+    ordinary_in = sum(ok for (kind, _), ok in zip(jobs, admitted, strict=True) if kind == "ordinary")
+    assert pool_in + ordinary_in == 2
+    after = _counters(store, workspace_id, key)
+    assert (after["usage"], after["reserved"]) == (400 * pool_in, 400 * ordinary_in)
+    assert _available(store, workspace_id) == 10_000 - 400 * pool_in - (
+        400 * ordinary_in if hasattr(store, "authorize_gateway_typed") else 0
+    )
+
+
+def test_two_closes_of_one_order_at_once_close_it_once(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    """Two workers closing the same partly sold order at once: the key keeps
+    exactly what it spent, an open request's reservation is untouched, and
+    (Spanner) the key's open-order count drops by one."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=10_000)
+    assert _ordinary(store, workspace_id, key, 100)
+    closing = hold_event_id(unique, "ord-close")
+    staying = hold_event_id(unique, "ord-stay")
+    assert _hold(store, workspace_id, key, 500, closing) is HoldOutcome.ACCEPTED
+    assert _hold(store, workspace_id, key, 200, staying) is HoldOutcome.ACCEPTED
+    spanner = hasattr(store, "authorize_gateway_typed")
+    if spanner:
+        assert _open_orders(store, key) == {"open": 2}
+    barrier = threading.Barrier(2)
+
+    def close(_: int) -> None:
+        barrier.wait()
+        _settle(store, workspace_id, key, closing, 500, 300)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(close, range(2)))
+    after = _counters(store, workspace_id, key)
+    assert (after["usage"], after["reserved"], after["daily"]) == (300 + 200, 100, 300 + 200)
+    if spanner:
+        assert _open_orders(store, key) == {"open": 1}
+
+
+def test_a_relaxed_window_counts_open_requests_only_once_booked(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    """Pool orders follow the key's window mode, as ordinary requests do. A
+    relaxed (default) window counts only booked usage, so an ordinary
+    request still open for 700 and a Pool order of 400 both fit a 1,000
+    daily limit, and the day can end over it (approximate admission). A
+    strict window counts the open request too, and refuses the order."""
+    _funded(store, workspace_id, unique)
+    relaxed = _key(store, workspace_id, limit_daily_microdollars=1_000)
+    assert _ordinary(store, workspace_id, relaxed, 700)
+    assert _hold(store, workspace_id, relaxed, 400, hold_event_id(unique, "ord-relaxed")) is HoldOutcome.ACCEPTED
+    assert _counters(store, workspace_id, relaxed)["daily"] == 400
+
+    strict = _key(store, workspace_id, limit_daily_microdollars=1_000, budget_strict=True)
+    assert _ordinary(store, workspace_id, strict, 700)
+    assert _counters(store, workspace_id, strict)["reserved"] == 700
+    assert _hold(store, workspace_id, strict, 400, hold_event_id(unique, "ord-strict")) is HoldOutcome.REFUSED
+    assert _hold(store, workspace_id, strict, 300, hold_event_id(unique, "ord-strict-fits")) is HoldOutcome.ACCEPTED
+    assert _counters(store, workspace_id, strict)["daily"] == 300
 
 
 def test_a_refusal_that_loses_to_an_acceptance_answers_accepted(
