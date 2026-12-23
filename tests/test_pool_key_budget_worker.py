@@ -556,3 +556,59 @@ def test_a_key_booking_runs_the_budget_alert_check(
 
     monkeypatch.setattr(InMemoryStore, "typed_key_usage", unsupported)
     service_mod._budget_alerts(Settings(environment="test"))(owner_ws, alert_key.hash)
+
+
+def test_the_budget_alert_check_runs_after_the_hold_answers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The service's hook only hands the check to the post-commit runner, so
+    a hold whose check would wait on mail answers first. The check runs
+    later, and a failure in it is logged in fixed text."""
+    from collections.abc import Callable
+
+    from trusted_router import post_commit
+    from trusted_router.config import Settings
+    from trusted_router.services import budget_alerts
+    from trusted_router.token_auction import service as service_mod
+
+    queued: list[tuple[str, Callable[[], None]]] = []
+
+    class Deferred(post_commit.PostCommitExecutor):
+        def _dispatch(self, kind: str, task: Callable[[], None]) -> None:
+            queued.append((kind, task))
+
+    runner = Deferred()
+    monkeypatch.setattr(post_commit, "POST_COMMIT", runner)
+    checked: list[tuple[str, str]] = []
+
+    def check(*, api_key_hash: str, workspace_id: str, settings: Any) -> None:
+        checked.append((workspace_id, api_key_hash))
+
+    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", check)
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_daily_microdollars=5_000, budget_alert_only=True)
+    ledger = StoreAuctionLedger(store, on_key_booked=service_mod._budget_alerts(Settings(environment="test")))
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=6_000,
+        event_id=hold_event_id("0123456789ab", "ord-later"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    assert checked == [] and [kind for kind, _task in queued] == ["pool_budget_alert_check"]
+    kind, task = queued.pop()
+    runner._run(kind, task)
+    assert checked == [(ws, key.hash)] and runner.in_flight == 0
+
+    def broken(**_kw: Any) -> None:
+        raise RuntimeError("mail down at smtp-sentinel-4417")
+
+    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", broken)
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=1_000,
+        event_id=hold_event_id("0123456789ab", "ord-later-2"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    with caplog.at_level(logging.DEBUG):
+        runner._run(*queued.pop())
+    [line] = [r for r in caplog.records if "budget_alert_check_failed" in r.getMessage()]
+    assert "error_class=RuntimeError" in line.getMessage() and line.exc_info is None
+    assert "smtp-sentinel-4417" not in caplog.text
+    assert "post_commit_task_failed" not in caplog.text
+    assert runner.in_flight == 0

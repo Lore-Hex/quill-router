@@ -537,9 +537,16 @@ def _gcp_iam_token_provider(
 
 def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
     """Email a key's alert-only budget crossings once a Pool order is booked
-    to it, as a settle does for an ordinary request."""
+    to it, as a settle does for an ordinary request.
 
-    def check(workspace_id: str, key_hash: str) -> None:
+    The hook only hands the check to the bounded post-commit runner
+    (``post_commit.POST_COMMIT``, as an ordinary settle's alert check runs
+    after its response), so a slow mail server never holds up the hold's
+    answer or the ledger drain behind it. Like the ordinary check it is best
+    effort: the runner drops it when full, and the key's next booking in the
+    same window checks again. Each window is told of once whoever checks."""
+
+    def pool_budget_alert_check(workspace_id: str, key_hash: str) -> None:
         from trusted_router.services.budget_alerts import maybe_send_budget_alerts
 
         try:
@@ -548,8 +555,19 @@ def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
             # Postgres does not read typed counters yet, so it sends no
             # budget alerts for ordinary requests either.
             logger.debug("auction.budget_alerts_unsupported workspace_id=%s", workspace_id)
+        except Exception as exc:
+            # Fixed text only: mail and storage errors carry their own text.
+            logger.error(
+                "auction.budget_alert_check_failed workspace_id=%s error_class=%s",
+                workspace_id, type(exc).__name__,
+            )
 
-    return check
+    def submit(workspace_id: str, key_hash: str) -> None:
+        from trusted_router import post_commit
+
+        post_commit.POST_COMMIT.submit(pool_budget_alert_check, workspace_id, key_hash)
+
+    return submit
 
 
 def _offerable_triples() -> frozenset[tuple[str, str, str]]:

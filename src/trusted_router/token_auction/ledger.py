@@ -372,7 +372,9 @@ class StoreAuctionLedger:
     ) -> None:
         self._store = store
         # Called with (workspace_id, key_hash) after a hold booked an order to
-        # its key, outside the money transaction: the key's budget alerts.
+        # its key, outside the money transaction: the key's budget alerts. It
+        # runs before the hold answers, so it must return at once (the
+        # service's hands the check to the post-commit runner).
         self._on_key_booked = on_key_booked
 
     def settle_key(
