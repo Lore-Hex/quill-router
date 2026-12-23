@@ -44,7 +44,6 @@ from trusted_router.spend_windows import (
 from trusted_router.storage_gcp_counters import (
     MAX_KEY_USAGE_SHARDS,
     key_usage_shard_count,
-    partition_key_limit,
 )
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
@@ -355,81 +354,6 @@ def settle_shards(
         return []
 
 
-def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
-    """Split the key's lifetime limit over its shards again after a refund,
-    when one shard is over its share while another has room; returns the
-    shards whose share changed.
-
-    A refund cannot take back an excess that is BYOK usage or an open
-    request's hold, so after a limit cut it can leave a shard with room the
-    key as a whole does not have. When the key has room, every share is
-    what its shard consumes plus an even part of that room
-    (``partition_key_limit``, as a limit edit does). When it has not, every
-    share is what its shard has spent for good (usage, and BYOK usage when
-    it counts); the room left beyond that goes to the shards whose open
-    requests hold the most, never more than they hold, or, when there is
-    none, the excess comes off the shards that spent the most. No shard is
-    left with room, and once every open request has ended without being
-    charged the shards have exactly the room the key has. Each share is
-    within what the shards' requests can still end as, which a split made
-    once cannot be for every way they may end (some charged, some not):
-    that approximation is the one every key spread over shards has after a
-    limit cut. Only a key whose every row already has a share: a strict key
-    never gains a first limit here.
-    """
-    if key is None or key.limit_microdollars is None or len(rows) < 2:
-        return set()
-    rooms = [None if row.cap is None else row.cap - row.consumed() for row in rows]
-    if not (any(r is not None and r < 0 for r in rooms) and any(r is not None and r > 0 for r in rooms)):
-        return set()
-    try:
-        expected = list(range(key_usage_shard_count(key)))
-    except ValueError:
-        expected = []
-    caps = [row.cap for row in rows]
-    include = {row.include_byok for row in rows}
-    if (
-        [row.shard for row in rows] != expected
-        or any(cap is None for cap in caps)
-        or sum(caps) != key.limit_microdollars  # type: ignore[arg-type]
-        or len(include) != 1
-    ):
-        logger.error("pool_budget.repartition_skipped key_hash=%s", key.hash)
-        return set()
-    limit = key.limit_microdollars
-    shares: list[int | None]
-    if sum(row.consumed() for row in rows) <= limit:
-        shares = list(partition_key_limit(
-            limit,
-            usage_parts=[row.usage for row in rows],
-            byok_usage_parts=[row.byok for row in rows],
-            reserved_parts=[row.reserved for row in rows],
-            include_byok=include.pop(),
-        ))
-    else:
-        spent = [row.consumed() - row.reserved for row in rows]
-        fixed = list(spent)
-        left = limit - sum(spent)
-        if left >= 0:
-            # Less than the open requests hold: to those holding the most.
-            for i in sorted(range(len(rows)), key=lambda i: (-rows[i].reserved, rows[i].shard)):
-                given = min(left, rows[i].reserved)
-                fixed[i] += given
-                left -= given
-        else:
-            for i in sorted(range(len(rows)), key=lambda i: (-spent[i], rows[i].shard)):
-                cut = min(-left, spent[i])
-                fixed[i] -= cut
-                left += cut
-        shares = list(fixed)
-    changed = set()
-    for row, share in zip(rows, shares, strict=True):
-        if share != row.cap:
-            row.cap = share
-            changed.add(row.shard)
-    return changed
-
-
 def part_shards(budget: dict[str, Any]) -> list[int]:
     """The shards a budget booked to, in ascending order."""
     return sorted(part["shard"] for part in budget["parts"])
@@ -438,21 +362,18 @@ def part_shards(budget: dict[str, Any]) -> list[int]:
 def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int) -> set[int]:
     """Take the unused part of a ``pending`` budget back off the key, once.
 
-    ``rows`` are all the key's counter shards now (a reshard may have moved
-    the order's usage since it was booked). The lifetime refund comes off a
-    shard pushed over its share of the limit (a limit cut while the order
-    was open) first, as far as its usage allows, then off the order's own
-    shards, then off any other, so no shard gains headroom the key as a
-    whole does not have. A shard over its share because of an open
-    request's hold or BYOK usage keeps that excess, which no refund can
-    take; the order's shards then get their part back as an ordinary
-    request's shard does when it settles below its hold, which is how a
-    limit cut below what is already held behaves for every key
-    (storage_gcp_counters.partition_key_limit: existing holds settle).
-    Each window's refund comes off rows still in the period the order was
-    booked to, its own shard first. Returns the shards it changed. What no
-    row can take is logged and skipped: the key keeps that much extra usage,
-    and the order's money still moves.
+    ``rows`` are all the key's counter shards now. Each part of the refund
+    comes off the shard that part was booked to, as an ordinary request's
+    unused hold comes off its shard when it settles: the order's shards that
+    are furthest over their share of the lifetime limit get theirs first
+    (a limit cut while the order was open), then the rest in shard order.
+    What a shard no longer holds (a reshard moved the order's usage since)
+    comes off the other shards in shard order. Each window's part comes back
+    only off rows still in the period the order was booked to, its own
+    shard first; once that period has ended on its own shard, nothing comes
+    back for it. Returns the shards it changed. What no row can take is
+    logged and skipped: the key keeps that much extra usage, and the order's
+    money still moves.
     """
     parts = _parts(budget, amount)
     if not parts or actual == amount:
@@ -484,9 +405,10 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
         rest = [row for row in rows if row.shard not in first]
         return [by_shard[s] for s in first if s in by_shard] + sorted(rest, key=lambda r: r.shard)
 
-    # The refund is taken part by part, in shard order, each part's own shard
-    # first: off each window still in the period that part was booked to,
-    # and off the lifetime counter after any shard over its share.
+    # The refund is taken part by part, each part's own shard first: off each
+    # window still in the period that part was booked to (parts in shard
+    # order), and off the lifetime counter (parts on shards over their share
+    # first).
     refund = amount - actual
     for name in WINDOWS:
         want = refund
@@ -501,19 +423,14 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
                 # order's, so nothing comes back.
                 continue
             take(others([shard]), portion, name, starts[name])  # a passed period keeps it
-    over = sorted(
-        (row for row in rows if row.cap is not None and row.cap < row.consumed()),
-        key=lambda row: (row.cap - row.consumed(), row.shard),  # type: ignore[operator]
-    )
+    def over_first(part: tuple[int, int, Any]) -> tuple[int, int]:
+        row = by_shard.get(part[0])
+        room = 0 if row is None or row.cap is None else row.cap - row.consumed()
+        return min(room, 0), part[0]
+
     left = refund
-    for row in over:
-        excess = min(left, row.consumed() - row.cap, row.usage)  # type: ignore[operator]
-        row.usage -= excess
-        left -= excess
-        if excess:
-            changed.add(row.shard)
     short = 0
-    for shard, held, _starts in sorted(parts):
+    for shard, held, _starts in sorted(parts, key=over_first):
         portion = min(left, held)
         left -= portion
         short += take(others([shard]), portion, "usage")

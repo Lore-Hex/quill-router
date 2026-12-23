@@ -220,14 +220,6 @@ LIMIT_COLUMN_EXCEPTIONS = {
         "check a Pool order against the key's limit (backstop); it writes nothing else "
         "(tests/test_key_limit_writer_exceptions.py::test_the_pool_key_counter_read_locks_and_reads_only)"
     ),
-    ('src/trusted_router/storage_gcp_counter_dml.py', 'pool_key_share_statement'): (
-        "a Pool refund's re-split of a capped key's lifetime limit (pool_budget.repartition, only when every "
-        "row already has a share, the shares summing to the key's limit): its UPDATE assigns limit_micro "
-        "only where limit_micro IS NOT NULL, so no key gains a first limit; returned to "
-        "SpannerStore._write_pool_shares_tx, which runs it in the DML-only settle transaction and fails it "
-        "when a row matches nothing (escape) "
-        "(tests/test_key_limit_writer_exceptions.py::test_the_pool_key_share_changes_only_an_existing_share)"
-    ),
 }
 
 #: The source each exception was reviewed at (tests/key_limit_writers.py,
@@ -266,7 +258,6 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "38b37bb35cde2213ab871bb0d435d78e7fdd187d298bebbcd05a1cabaea6e7c6",
     ('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx'): "69232933e4b351220994fe0263b84f6f04f13240a0e7b0e206119f8510571ea3",
-    ('src/trusted_router/storage_gcp_counter_dml.py', 'pool_key_share_statement'): "e0eacb556534e4045344c4d1c500c9770d7856491a9e3a9f33a9a9337461fff3",
 }
 
 KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
@@ -310,14 +301,6 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.escape", "src/trusted_router/storage_gcp_counter_dml.py", "lock_key_row_statement"): (
         "a limit-column exception: "
         + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement')]
-    ),
-    ("key_limit.sql", "src/trusted_router/storage_gcp_counter_dml.py", "pool_key_share_statement"): (
-        "a limit-column exception: "
-        + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_counter_dml.py', 'pool_key_share_statement')]
-    ),
-    ("key_limit.escape", "src/trusted_router/storage_gcp_counter_dml.py", "pool_key_share_statement"): (
-        "a limit-column exception: "
-        + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_gcp_counter_dml.py', 'pool_key_share_statement')]
     ),
     ("key_limit.sql", "src/trusted_router/storage_postgres.py",
      "PostgresStore.finalize_gateway_authorization.finalize"): _COUNTER_DML,

@@ -171,7 +171,6 @@ from trusted_router.storage_gcp_counter_dml import (
     debit_workspace_credit,
     insert_entity_dml_at,
     lock_key_row_statement,
-    pool_key_share_statement,
     update_entity_body_dml,
 )
 from trusted_router.storage_gcp_counters import (
@@ -4094,19 +4093,6 @@ class SpannerStore(OperationalAnalyticsReads):
             ) != 1:
                 raise RuntimeError("lost Pool key counter")
 
-    def _write_pool_shares_tx(
-        self, tx: Any, key_hash: str, rows: list[pool_budget.Counter], shards: set[int],
-    ) -> None:
-        """Write the lifetime-limit shares ``pool_budget.repartition`` set on
-        rows locked and read in this transaction."""
-        for row in rows:
-            if row.shard not in shards:
-                continue
-            assert row.cap is not None
-            sql, params, types = pool_key_share_statement(self._param_types, key_hash, row.shard, row.cap)
-            if tx.execute_update(sql, params=params, param_types=types) != 1:
-                raise RuntimeError("lost Pool key limit share")
-
     def settle_pool_key(
         self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
     ) -> None:
@@ -4122,7 +4108,6 @@ class SpannerStore(OperationalAnalyticsReads):
                 rows = self._pool_counters_tx(tx, key_hash, shards)
                 changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(tx, key_hash, rows, changed)
-                self._write_pool_shares_tx(tx, key_hash, rows, pool_budget.repartition(key, rows))
             budget["actual"] = actual
             # DML, like every other write here: these transactions never mix
             # in mutations (storage_gcp_counter_dml).

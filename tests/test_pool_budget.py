@@ -79,23 +79,24 @@ def test_after_a_limit_cut_the_refund_lands_on_the_shard_over_its_share() -> Non
     # 200 deficit off the larger share (storage_gcp_counters.partition_key_limit).
     rows[0].cap, rows[1].cap = 300, 300
     pool_budget.settle(rows, budget, 800, 500)
-    # The order's cost stays where there is room; the 300 unused comes off
-    # the shard that was 200 over, which gains only 100: the key's 600 total
-    # less its 500 spent.
+    # Of the order's own shards, the one 200 over its share gets the 300
+    # unused back first, and gains only 100: the key's 600 total less its
+    # 500 spent.
     assert [r.usage for r in rows] == [200, 300]
     assert sum(max(0, r.cap - r.consumed()) for r in rows if r.cap is not None) == 100
 
 
-def test_a_refund_after_a_limit_cut_fixes_a_shard_outside_the_order_first() -> None:
+def test_a_refund_after_a_limit_cut_stays_on_the_orders_shard() -> None:
+    """Another shard over its share keeps its usage: the order's refund
+    comes back where the order was booked, as an ordinary request's does
+    (tests/test_pool_key_sharded.py compares the two)."""
     key = _key(limit_microdollars=1_000, usage_shard_count=2)
     rows = [_row(0, 500, usage=500), _row(1, 500)]
     budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
     assert budget is not None and _amounts(budget) == [(1, 300)]
     rows[0].cap, rows[1].cap = 300, 300  # cut to 600 (partition_key_limit)
-    assert pool_budget.settle(rows, budget, 300, 0) == {0, 1}
-    # 500 spent of 600: 100 of headroom, and no shard has more.
-    assert [r.usage for r in rows] == [300, 200]
-    assert [r.cap - r.consumed() for r in rows if r.cap is not None] == [0, 100]
+    assert pool_budget.settle(rows, budget, 300, 0) == {1}
+    assert [r.usage for r in rows] == [500, 0]
 
 
 def test_an_excess_held_by_an_open_request_stays_where_it_is() -> None:

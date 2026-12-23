@@ -39,8 +39,7 @@
     "fastpath_enabler:switch_statements": "a66b1a13fcd51965551dbb2201e7001e895a2e3f1f841cad2bbe1fc62fb7a932",
     "storage_gcp:_zero_reap_settle_record_statements": "03096603f93e5b48ec858573e53fbacc9130fbd12a3b84651650ce95abb46cb0",
     "storage_gcp_request_records:gateway_authorization_zero_reap_mark_statement": "dd8c8dc4e9f57f7969e5678a706521f824ef885ee94e33b641aac3fb432ca85b",
-    "storage_gcp_counter_dml:lock_key_row_statement": "e8528dc94d7d3efebffa00e59ac1b6795a18ecebd5d2220f9fdf60675d00cb7c",
-    "storage_gcp_counter_dml:pool_key_share_statement": "933c6515ed34c1e213096a701c711e1f13cff7384611bacb7d8d7019aca74dbb"
+    "storage_gcp_counter_dml:lock_key_row_statement": "e8528dc94d7d3efebffa00e59ac1b6795a18ecebd5d2220f9fdf60675d00cb7c"
   },
   "expressions": {
     "byok_aad_backfill:scan:1": {
@@ -5480,19 +5479,6 @@
           }
         }
       ]
-    },
-    "storage_gcp_counter_dml:pool_key_share_statement:1": {
-      "fingerprint": "933c6515ed34c1e213096a701c711e1f13cff7384611bacb7d8d7019aca74dbb",
-      "scenarios": [
-        {
-          "bindings": {},
-          "types": {
-            "share": "INT64",
-            "kh": "STRING",
-            "shard": "INT64"
-          }
-        }
-      ]
     }
   },
   "sinks": {
@@ -5711,8 +5697,7 @@
     "services.batch_creator:_write_admission": "cfa18888032da05078763dc446a9ed5f48d07d6e045ce8ba4635eee312e926d1",
     "services.batch_provision:_insert_row": "3e3bad6930653d4118b22d8d660337105d43ccfe5fd4328a5530c2a335039696",
     "storage_gcp:SpannerStore._pool_counters_tx": "2483d7daab817efdabdffc024638d531fc2964ed09b4f2a67df849f84dee94db",
-    "storage_gcp:SpannerStore._write_pool_counters_tx": "08045739b02479570460abf1478ed97c8540e49ede0e0b1163380e73030ff1b6",
-    "storage_gcp:SpannerStore._write_pool_shares_tx": "56d58f85208608ce10ad27ceae4bc3f03cfd5ba77187ad4e46ac0e2f32d864e1"
+    "storage_gcp:SpannerStore._write_pool_counters_tx": "08045739b02479570460abf1478ed97c8540e49ede0e0b1163380e73030ff1b6"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {

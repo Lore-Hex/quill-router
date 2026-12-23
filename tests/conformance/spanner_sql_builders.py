@@ -395,18 +395,6 @@ def builder_cases() -> list[SQLCase]:
             f"pool-key-lock-{shard}", [counters.lock_key_row_statement(pt, "acceptance-key", shard)],
             seed=[seed_key_row], expected_counts=[int(shard == 0)],
         ))
-    # A Pool refund's limit share: it changes a row that has a share, and
-    # matches nothing on a row without one (a strict key's first limit).
-    for share in (None, 100):
-        cases.append(SQLCase(
-            f"pool-key-share-{share}", [counters.pool_key_share_statement(pt, "acceptance-key", 0, 300)],
-            seed=[(
-                "INSERT INTO tr_key_limit (key_hash, shard, usage, byok_usage, reserved, include_byok, limit_micro) "
-                "VALUES (@kh, 0, 0, 0, 0, FALSE, @share)",
-                {"kh": "acceptance-key", "share": share}, {"kh": pt.STRING, "share": pt.INT64},
-            )],
-            expected_counts=[int(share is not None)],
-        ))
     for enforce in (False, True):
         capture = Capture()
         reserve_strict_key(capture, pt, "acceptance-key", 1, is_byok=False, enforce_windows=enforce)

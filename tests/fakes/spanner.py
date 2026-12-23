@@ -2177,20 +2177,6 @@ class _FakeTransaction:
             )
             self.pending_writes.append(("update_typed", "tr_key_limit", pk, new))
             return 1
-        if sql.startswith("UPDATE tr_key_limit SET limit_micro=@share, "):
-            # pool_key_share_statement: a Pool refund re-splitting the key's
-            # lifetime limit; only a row that already has a share changes.
-            what = "pool-key-share"
-            _require_pred(sql, "WHERE key_hash=@kh AND shard=@shard AND limit_micro IS NOT NULL", what)
-            if set(p) != {"kh", "shard", "share"}:
-                raise AssertionError(f"{what}: unexpected parameters {sorted(p)}")
-            pk = (p["kh"], p["shard"])
-            self._note_release("tr_key_limit", pk)
-            rec = self._typed_current("tr_key_limit", pk)
-            if rec is None or rec.get("limit_micro") is None:
-                return 0
-            self.pending_writes.append(("update_typed", "tr_key_limit", pk, dict(rec, limit_micro=p["share"])))
-            return 1
         if "UPDATE tr_key_limit " in sql and "reserved = reserved - @hold" in sql:
             _require_pred(sql, "key_hash=@kh AND shard=@shard AND reserved >= @hold", "key-release")
             pk = (p["kh"], p["shard"])
