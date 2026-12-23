@@ -2000,6 +2000,33 @@ def test_credit_movement_listing_is_newest_first_filterable_and_bounded(
     )
 
 
+def test_gift_card_credit_is_global_and_owner_bound(
+    store: Store, workspace_id: str, user_id: str, unique: str,
+) -> None:
+    recipient = store.ensure_user(f"recipient-{unique}", f"recipient-{unique}@example.com")
+    second = store.create_workspace(recipient.id, unique, trial_credit_microdollars=0)
+    intent = f"pi_{unique}"
+    event = f"gift_card:{intent}"
+    origin = CreditProvenance("gift_card", "stripe", intent, dt.datetime.now(dt.UTC))
+
+    def claim(workspace: str, owner: str) -> bool:
+        return store.credit_workspace_typed_direct(
+            workspace, 10_000_000, event, provenance=origin,
+            payment_amount_microdollars=10_700_000, currency="usd",
+            required_owner_user_id=owner,
+        )
+
+    assert not store.credit_event_recorded(event)
+    with pytest.raises(ValueError, match="credit_workspace_owner_mismatch"):
+        claim(workspace_id, recipient.id)
+    assert not store.credit_event_recorded(event)
+    assert claim(workspace_id, user_id)
+    assert store.credit_event_recorded(event)
+    assert not claim(second.id, recipient.id)
+    assert not claim(workspace_id, user_id)
+    assert store.get_lifetime_topup_microdollars(user_id) == 0
+
+
 def test_lifetime_topup_is_part_of_the_grant_claim(
     store: Store,
     workspace_id: str,

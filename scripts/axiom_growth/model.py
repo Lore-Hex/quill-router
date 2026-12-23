@@ -393,7 +393,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'leaderboard/ultrafast', 'api/reference', 'fusion', 'synth',
     'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
     'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
-    'encrypted-ai/models', 'app-rankings', 'app-rankings/models',
+    'encrypted-ai/models', 'app-rankings', 'app-rankings/models', 'gift-cards',
     'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',

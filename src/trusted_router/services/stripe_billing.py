@@ -33,7 +33,11 @@ from trusted_router.services.stripe_outcome_log import (
     valid_checkout_cents,
     valid_principal_and_fee,
 )
-from trusted_router.services.stripe_radar import payment_account_signals
+from trusted_router.services.stripe_radar import (
+    payment_account_signals,
+    refuse_card_retry,
+    request_card_authentication,
+)
 from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
@@ -149,6 +153,8 @@ def create_checkout_session(
         initiating_user_id=initiating_user_id,
     )
     if settings.stripe_secret_key:
+        if payment_method == "card":
+            refuse_card_retry(workspace_id)
         stripe.api_key = settings.stripe_secret_key
         payment_metadata.update(payment_account_signals(workspace, initiating_user_id))
         session_args: dict[str, Any] = {
@@ -181,6 +187,8 @@ def create_checkout_session(
                 # card-only because bank debits settle asynchronously.
                 session_args["payment_intent_data"] = {"metadata": payment_metadata}
             else:
+                if request_card_authentication(payment_metadata):
+                    session_args["payment_method_options"] = {"card": {"request_three_d_secure": "any"}}
                 if body.payment_method == "card":
                     session_args["payment_method_types"] = ["card"]
                 else:
@@ -273,6 +281,8 @@ def create_payment_method_session(
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
 
     if settings.stripe_secret_key:
+        refuse_topup_if_abuse_paused(workspace)
+        refuse_card_retry(workspace_id)
         stripe.api_key = settings.stripe_secret_key
         checkout_customer_id = customer_id
         if checkout_customer_id is None:

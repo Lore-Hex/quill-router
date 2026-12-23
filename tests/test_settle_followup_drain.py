@@ -250,6 +250,7 @@ def test_a_milestone_holds_up_no_refill(drain: Drain) -> None:
     drain.table.batch()
     for _ in range(3):
         assert drain.run() == {"asked_again": 1}
+        drain.table.now += cases.PAUSE
     assert made == [1, 2, 3] and drain.refills == [drain.refill(generation) for generation in (1, 2, 3)]
 
 
@@ -289,6 +290,7 @@ def test_a_settle_written_while_a_payment_is_pending_is_checked_under_a_new_key(
     drain.outcomes = [meanwhile]
     drain.table.batch()
     assert drain.run() == {"asked_again": 1}
+    drain.table.now += cases.PAUSE
     assert drain.run() == {"finished": 1}
     assert drain.refills == [drain.refill(1), drain.refill(2)]
 
@@ -383,6 +385,7 @@ def test_a_check_that_finds_enough_answers_for_its_own_settles_alone(
 
     monkeypatch.setattr(auto_refill, "refill_balance", meanwhile)
     assert drain.run() == {"asked_again": 1} and not payments.charges
+    drain.table.now += cases.PAUSE
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(2)]
 
 
@@ -830,7 +833,7 @@ class Refusing:
         self.asked: list[str] = []
         claim = drain.table.queue._run
 
-        def run(txn: Callable[[Any], Any]) -> Any:
+        def run(txn: Callable[[Any], Any], what: str) -> Any:
             def refused(transaction: Any) -> Any:
                 read = transaction.read
 
@@ -846,7 +849,7 @@ class Refusing:
                     reading.setattr(transaction, "read", reads)
                     return txn(transaction)
 
-            return claim(refused)
+            return claim(refused, what)
 
         monkeypatch.setattr(drain.table.queue, "_run", run)
 
@@ -929,6 +932,7 @@ def test_a_check_whose_claim_was_refused_once_has_no_turn_before_others(
     for made in (0, 1):
         assert drain.run() == {"asked_again": 1, **({"finished": 1} if made else {})}
         assert len(drain.mail) == made
+        drain.table.now += cases.PAUSE
 
 
 def test_a_claim_that_was_written_but_not_answered_is_due_since_it_ran_out(
@@ -940,8 +944,8 @@ def test_a_claim_that_was_written_but_not_answered_is_due_since_it_ran_out(
     with monkeypatch.context() as loses:
         run = queue._run
 
-        def lost(txn: Any) -> Any:
-            run(txn)
+        def lost(txn: Any, what: str) -> Any:
+            run(txn, what)
             raise DeadlineExceeded("its answer was lost")
 
         loses.setattr(queue, "_run", lost)
@@ -1169,8 +1173,13 @@ def test_a_workspace_that_settles_all_the_while_goes_behind_the_rest(
     drain.table.batch()
     drain.table.now += dt.timedelta(seconds=1)
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-    assert drain.run() == {"asked_again": 3, "finished": 1} and len(drain.mail) == 1
-    assert len(drain.refills) == 3
+    # Its row is checked once and then waits, so the other has its turn and the
+    # pass does not go on checking the busy one.
+    assert drain.run() == {"asked_again": 1, "finished": 1} and len(drain.mail) == 1
+    assert len(drain.refills) == 1
+    assert drain.run() == {}
+    drain.table.now += cases.PAUSE
+    assert drain.run() == {"asked_again": 1} and len(drain.refills) == 2
 
 
 @pytest.mark.parametrize("surface", ["internal", "public", "settle-drain"])
@@ -1636,3 +1645,20 @@ def test_the_started_drain_runs_every_interval_and_survives_a_failure(
     assert passes == [settings] * 4 and sleeps == [settle_followup_drain.PASS_INTERVAL_SECONDS] * 3
     assert beats == [fleet.SETTLE_FOLLOWUPS_HEARTBEAT]
     assert "settle follow-up drain pass failed" in caplog.text
+
+
+def test_a_pass_says_which_claims_it_passed_over(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A worker whose due list is behind another's claim passes the row over in its read,
+    and its pass says so, counted from the pass's start."""
+    drain.table.batch()
+    queue = drain.table.queue
+    stale = queue.due(limit=1)
+    assert drain.table.worker().claim(stale[0].key) is not None
+    queue.passed_over["transaction"] = 5
+    monkeypatch.setattr(queue, "due", lambda *, limit: stale)
+    with caplog.at_level(logging.INFO, logger=settle_followup_drain.__name__):
+        assert drain.run() == {}
+    assert queue.passed_over == {"read": 1}
+    assert "settle_followups.pass ended= passed_over=read:1" in caplog.text

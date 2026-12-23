@@ -37,6 +37,14 @@ reviewed gateway identity; discovery does not add it to the attested route.
 The documented Flash 0731 release maps to the public Flash price; future dated
 releases do not automatically inherit that price.
 
+Flash 1214 requires the exact native ID in the authenticated catalog and a
+ready, streaming text offer in the [provider feed](https://api.confidential.ai/v1/provider/models).
+Its prompt, cached prompt and completion rates come from that offer in USD
+per token, not from 1017. The operator hold prevents probing or serving the
+new revision before the attested gateways are qualified. Verify the dated
+model and endpoint on managed, no-fallback requests before publication.
+Do not redirect calls for one revision to the other.
+
 ## Privacy Boundary
 
 The public privacy policy promises zero prompt/completion retention and no

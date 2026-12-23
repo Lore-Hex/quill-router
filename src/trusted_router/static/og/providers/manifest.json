@@ -10,10 +10,10 @@
   },
   "abliteration": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Abliteration",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "abliteration"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 55,
+    "model_count": 56,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 107,
+    "route_count": 109,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -343,10 +343,10 @@
   },
   "friendli": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "FriendliAI",
     "privacy": "Zero retention",
-    "route_count": 12,
+    "route_count": 10,
     "route_mode": "Prepaid + BYOK",
     "slug": "friendli"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 6,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 8,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -568,19 +568,19 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 6,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 21,
+    "route_count": 11,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -631,10 +631,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -703,10 +703,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 54,
+    "model_count": 50,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 108,
+    "route_count": 100,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 6,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1027,11 +1027,11 @@
   },
   "trustedrouter": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 1,
     "name": "TrustedRouter",
     "privacy": "Verified",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 1,
+    "route_mode": "Prepaid",
     "slug": "trustedrouter"
   },
   "typesafe": {
@@ -1054,10 +1054,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 57,
+    "model_count": 56,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 107,
+    "route_count": 105,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },

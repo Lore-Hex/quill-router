@@ -164,7 +164,13 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
 
 def test_all_catalog_trusted_endpoints_are_also_confidential() -> None:
     for endpoint in MODEL_ENDPOINTS.values():
-        expected = endpoint.provider in TRUSTED_PROVIDER_SLUGS and endpoint_meets_privacy_requirement(
+        reviewed = endpoint.provider in TRUSTED_PROVIDER_SLUGS or (
+            endpoint.id == "hixtube/peanut@trustedrouter/prepaid"
+            and endpoint.upstream_id == "vertex-0.6-15m-instruct-q4-0"
+            and endpoint.model_id == "hixtube/peanut" and endpoint.provider == "trustedrouter"
+            and endpoint.usage_type == "Credits" and endpoint.input_modalities == ("text",)
+        )
+        expected = reviewed and endpoint_meets_privacy_requirement(
             endpoint, PRIVACY_TIER_CONFIDENTIAL,
         )
         assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED) is expected

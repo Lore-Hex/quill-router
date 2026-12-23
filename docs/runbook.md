@@ -41,9 +41,39 @@ Index:
 
 `TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
 production `scripts/deploy/rollout.sh` sets it to `preview`. The
-control/combined service runs the same in-process startup loop used by
-activation reminders: an initial pass after 5 to 30 seconds, then every 24
-hours. No additional cron or public route is needed.
+control/combined service runs an in-process loop: an initial pass after 5 to
+30 seconds, then one in every UTC hour at the instance's own time in it (1 to
+15 minutes past, drawn when it starts). A pass that runs past that time in the
+next hour is followed at once, so an instance misses an hour only when one of
+its passes, or a wakeup, runs until that hour has ended; the other instances
+still pass in it. No additional cron or public route is needed.
+Every instance runs that loop, so each pass claims the current UTC hour (per
+mode and set of due routes) before it reads analytics, and one instance
+discovers in each hour. The pass that holds the hour retries itself if it
+fails, a minute apart, three attempts in all. Each route's read that
+succeeded is kept for the pass's retries, so a retry reads only the routes not
+yet read, and claims and sends only once every route has been read, as of when
+the retry began (measured from the pass's own time): a notice whose window has
+closed by then is not sent. Notices it claimed stay claimed, so nothing is sent
+twice. In a rollout, a revision
+that knows of other routes discovers once more in the same hour, and a
+discovery still running when the next hour begins can overlap the next one.
+Discovery reads what operational analytics holds, which takes in use
+asynchronously, from whichever ClickHouse replica answers the read
+(`clickhouse_endpoints.py`), which can be behind the others. A workspace is
+told when its use of the route is on the replica that answers an hour's
+discovery, that pass completes (its sends included), and that hour is before
+the notices stop, an hour before the cutover. Use not yet on the replica that
+answers the last discovery before they stop is not told: a first use in the
+last hour or so before then, or one held up in ingestion or replication. A pass whose process ends before it completes,
+or whose three attempts fail, leaves the next hour to try, which in the last
+hour before the notices stop is too late. Discovery at every start would catch some of
+that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so an hour
+whose attempts all failed leaves the next one to try again without losing the
+oldest use. In preview
+mode a pass after the day's preview was sent reads nothing. The claims below
+keep every notice and the daily preview to one
+(`services/retirement_notices.py`).
 
 Preview sends one summary per UTC day to
 `TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
@@ -55,7 +85,7 @@ Customer notice claims are untouched. After Joseph reviews the preview,
 change the checked-in mode to `send` through the normal release workflow.
 
 The worker queries the existing operational ClickHouse activity table for
-each exact provider/model pair in `[run time - 30 days, run time)`. It considers
+each exact provider/model pair in `[run time - 30 days - 2 hours, run time)`. It considers
 cutovers between one hour and 45 days away, inclusive; past retirements never
 produce catch-up mail. It delivers one grouped message per eligible owner or
 admin per workspace. Deleted workspaces, foreign-plane shadows, unverified,
@@ -1911,6 +1941,127 @@ uv run python scripts/grant_credit.py \
 ```
 
 Do not hand-write `tr_credit_balance`.
+
+**Sealed batch compensation**: `scripts/sealed_batch_compensation.py` gives
+back, on the request of a sealed batch job's owner, what the job's items took
+from the workspace's credits. It applies in two cases:
+
+- the gateway gave up a sealed job with its key, so nobody can read its answers:
+  every charge made for the job. Pass `--count` with the number of requests in it.
+- stored answers of a finished job are errors although their items were charged:
+  those items' charges. Pass `--index` for each of them, counted from 0. A long
+  list goes into a file, one `--index=<index>` a line, that is passed as `@<file>`.
+
+Settle this with the owner first, and keep it with the request:
+
+1. The request comes from the workspace's owner, from the address the owner signs
+   in with. The owner names the workspace and the batch id.
+2. For a job given up, the owner reads it again an hour or more after it first
+   answered `410 sealing_key_lost`, and gets the same answer. Both reads are made
+   within 28 days after the job was sent. An instance that comes back can still
+   finish such a job shortly after it was given up. A finished job's answers can be
+   read for those 28 days, and nothing goes back for the whole of it. Later the
+   same `410` proves nothing, because what a finished job stored may be deleted. If
+   either read comes too late, also because the first one came in the last hour, an
+   amount is agreed instead.
+3. The number of requests comes from the owner's own list of them or from the
+   client's job file. The ledger does not hold it. The tool refuses a count when
+   one of the next 20 items has an authorization, which catches most counts that
+   are too low and not all. If the number is not known, pass 50000, the largest
+   batch.
+4. For errors, the owner names every item at once, and the owner's word is
+   accepted: the answers are sealed, so nobody else can say which one is an error.
+
+The tool looks for the job's charges in that workspace alone, so they can only go
+back to the workspace that paid them. It reads each item's authorization by the
+item's idempotency key, `tr-batch:<batch id>:<index>`, under the owner's API key:
+lookups by key, never a scan. It reports the item as held but not settled, or as
+settled with the amount it took from credits. An item that ran on the customer's
+own provider key took only the fee of a scanned request, or nothing, though its
+record names a cost. The tool finds the owner's key by looking up the first 20 of
+the items under each of the workspace's keys, disabled and expired ones included,
+and the first item that has an authorization decides. It refuses when none has one,
+or when that item has one under more than one key. `--key-hash` names the key
+instead, by the `hash` that the key routes give for it, and is the only way to name
+a deleted one. Run the command without `--apply` first and review what it prints,
+then again with `--apply`, and keep what both printed with the request:
+
+```bash
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --count <requests>
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --count <requests> --apply
+```
+
+The charges go back in one operator grant, which is the job's first. `--apply` is
+refused for them, and nothing is written, in these cases:
+
+- The job had a grant before. Every run shows first what each earlier one gave
+  this workspace.
+- One of the items is held but not settled. If it stays held for more than a day,
+  look into its reservation instead of running the tool again.
+- An item named by `--index` has no authorization: it was never charged, or its
+  record is deleted.
+- For a whole job, an item was authorized less than an hour ago.
+- For a whole job, an item has no authorization and the last one that was found is
+  more than 28 days old. Records are deleted from 30 days after they settle, so
+  this job's may be incomplete, and a grant for the rest would stand for all of it.
+
+What does not go back that way is agreed with the customer: an item that the claim
+left out, one whose record is deleted, a job of which nothing is found any more, a
+deleted key whose hash nobody has, a `410` that was read too late, a charge that
+settled after the grant. The same command gives the agreed amount back, as the
+job's next grant. `--after` is the number of grants that the job had before, and is
+left out for its first:
+
+```bash
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --agreed-amount <USD> --after <N>
+```
+
+The tool checks an agreed amount against no item and against no earlier grant. So
+settle this before `--apply`, and keep it with the request too:
+
+1. Why the job is this workspace's. Nothing in the ledger confirms it when no item
+   is found. A grant that went to a wrong workspace is not counted in the right
+   one, which gets its own all the same: keep a note of it with the request.
+2. What the amount stands for, item by item where that is known. As long as an
+   item's record exists, the dry run with `--index` shows what it took, or that it
+   is held, with `--key-hash` for a deleted key. An item that is held is not part of
+   the amount: what it takes once it settles goes back in another grant.
+3. What the earlier grants of the job stood for, from what was kept of them. What
+   one of them covered is not paid again.
+
+An amount above the usage that is booked to the workspace is refused. A charge can be
+booked some minutes after its item settled: run the command again then.
+
+One person works on a request at a time. The grants of a job to its workspace are
+numbered from 1, in their event ids
+`sealed_batch_compensation:<workspace id>:<batch id>:<number>`, and the ledger takes
+each number once, so the same command never makes two grants. After an `--apply` that
+was cut off, run the same command again: it makes the grant, or it is refused because
+the ledger has it, and shows what it gave. When it no longer finds the charges, go on
+with an agreed amount.
+
+A workspace that was deleted in the meantime is not found, and nothing goes back
+while it is deleted. A grant to another one instead would leave what the deleted one
+owes. When its owner wants it back, restore it with the store's
+`update_workspace(<workspace id>, deleted=False)` and run the command again: its
+earlier grants still count. The store refuses that when the owner has as many
+workspaces as `TR_MAX_WORKSPACES_PER_OWNER` allows. The claim stays open then, until
+the owner has deleted one of their choice, or, when they need them all, until the
+service's operator agrees to restore it with that setting one higher in this one
+process. The setting has a largest value of its own: where it cannot go higher, the
+claim stays open and the operator settles it with the owner. Never delete a workspace
+for them.
+
+A grant does not count toward the lifetime top-up and does not change the key's own
+spend limit. It repays what the workspace owes first, so the available balance can
+grow by less than the grant.
+
+The reads are made one after another, a few for each item, and nothing is written
+before the last one. A job of the largest size takes hours from a workstation, and
+an interrupted run can be started again.
 
 **Retired JSON-field cleanup**: `scripts/cleanup_legacy_credit_json.py` verifies
 the typed invariant and every configured shard before removing the three stale

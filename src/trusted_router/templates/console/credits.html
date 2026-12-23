@@ -37,6 +37,9 @@
         {% endif %}
       </div>
     </div>
+    {% if gift_cards_enabled %}
+    <a href="/console/gift-cards">Gift cards</a>
+    {% endif %}
     {% if can_manage %}
     <a class="credits-send" href="/console/credit-transfers" aria-label="Send credits">{{ icons.svg('transfer', 18) }}<span>Send credits</span></a>
     {% endif %}

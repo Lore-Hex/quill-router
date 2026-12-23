@@ -27,6 +27,8 @@ MODEL_LABELS = {
     # Standard rate (docs.fireworks.ai/serverless/serverless-modes). Their rows
     # link to the standard model's page, so they are named here.
     "GLM 5.3 Flash Flex": "z-ai/glm-5.3-flash-flex",
+    "GLM 5.3 Flash Ultra-fast": "z-ai/glm-5.3-flash-ultrafast",
+    "GLM 5.3 Flash Ultra-fast (Preview)": "z-ai/glm-5.3-flash-ultrafast",
     "GLM 5.3 Flex": "z-ai/glm-5.3-flex",
     "GLM 5.3 Spot": "z-ai/glm-5.3-spot",
     "GLM 5.3 Flash": "z-ai/glm-5.3-flash",

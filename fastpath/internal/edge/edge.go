@@ -36,19 +36,23 @@
 // 503 when the insert's outcome is not known; every other request still
 // passes to Python unchanged (decide_path.go).
 //
-// Every authorize the edge passes to Python with the internal token is
-// timed, from its arrival to its answer written back, in phases that tell
-// the edge's own time, the connection to Python, Python's answer and the
-// answer's way back apart; a slow pass is logged with its phases, and each
-// period's counts in one line (pass_timing.go).
+// Every authorize, every settle and every heartbeat the edge passes to
+// Python with the internal token is timed, each on its own timer, from its
+// arrival to its answer written back, in phases that tell the edge's own
+// time, the connection to Python, Python's answer and the answer's way back
+// apart; a slow pass is logged with its phases, and each period's counts in
+// one line (pass_timing.go).
 package edge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,7 +162,9 @@ type Config struct {
 	BootWait time.Duration
 	// BootAttempt bounds the first try of a boot read inside BootWait, with
 	// one retry under the rest of BootWait on a timeout; 0 tries once.
-	BootAttempt        time.Duration
+	BootAttempt time.Duration
+	// Clock is read from concurrent handlers, during and after a response, so
+	// it must be safe for concurrent use; nil is time.Now.
 	Clock              func() time.Time
 	Transport          http.RoundTripper
 	AsyncTicketTimeout time.Duration
@@ -203,10 +209,11 @@ type Config struct {
 
 // Edge serves the enclave's control-plane paths.
 type Edge struct {
-	cfg   Config
-	proxy *httputil.ReverseProxy
-	mu    sync.Mutex
-	boots map[string]cachedBoot
+	cfg     Config
+	process string
+	proxy   *httputil.ReverseProxy
+	mu      sync.Mutex
+	boots   map[string]cachedBoot
 	// poller and shadow are nil unless the snapshot is configured, and the
 	// shadow unless it is on.
 	poller *poller
@@ -220,8 +227,17 @@ type Edge struct {
 	settles    *settles
 	heartbeats *heartbeats
 	tickets    *ticketClient
-	// passes times the authorizes passed to Python (pass_timing.go).
-	passes *passTimer
+	// passes times the authorizes, settlePasses times the settles and
+	// heartbeatPasses times the heartbeats passed to Python (pass_timing.go).
+	// passTotalsStarted closes once each timer's all-zero start line has been
+	// written. proxyErrors buffers the reverse proxy's ErrorLog writes off the
+	// request path.
+	passes                *passTimer
+	settlePasses          *passTimer
+	heartbeatPasses       *passTimer
+	passTotalsStarted     chan struct{}
+	passTotalsStartedOnce sync.Once
+	proxyErrors           *proxyErrorLog
 }
 
 type cachedBoot struct {
@@ -267,23 +283,36 @@ func New(cfg Config) (*Edge, error) {
 		cfg.Clock = time.Now
 	}
 	if cfg.Transport == nil {
-		// Python's bytes as they are: no compression negotiated on the
-		// enclave's behalf, so its response headers and body pass unchanged.
-		cfg.Transport = &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-			TLSHandshakeTimeout: 10 * time.Second,
-			DisableCompression:  true,
-			MaxIdleConnsPerHost: 256,
-			IdleConnTimeout:     90 * time.Second,
-		}
+		cfg.Transport = NewTransport(nil)
 	}
 	defaultLog := cfg.Logf == nil
+	timingLogf := cfg.Logf
 	if defaultLog {
 		cfg.Logf = log.Printf
+		// Write pass timing and proxy error lines through a logger of their
+		// own so a blocked timing write never holds the standard logger's
+		// mutex that net/http's own logging takes.
+		timingLogf = log.New(log.Writer(), log.Prefix(), log.Flags()).Printf
 	}
-	e := &Edge{cfg: cfg, boots: map[string]cachedBoot{}, passes: newPassTimer(cfg.Logf, cfg.ShadowEvery)}
+	var proc [8]byte
+	if _, err := rand.Read(proc[:]); err != nil {
+		return nil, err
+	}
+	process := hex.EncodeToString(proc[:])
+	startedMS := cfg.Clock().UnixMilli()
+	e := &Edge{
+		cfg:               cfg,
+		process:           process,
+		boots:             map[string]cachedBoot{},
+		passes:            newPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		settlePasses:      newSettlePassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		heartbeatPasses:   newHeartbeatPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		passTotalsStarted: make(chan struct{}),
+		proxyErrors:       newProxyErrorLog(timingLogf, proxyErrorQueue),
+	}
+	transport := tracedTransport{base: cfg.Transport}
 	if cfg.Snapshot.URL != nil {
-		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
+		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, transport, cfg.Clock, cfg.Logf)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +324,7 @@ func New(cfg Config) (*Edge, error) {
 		return nil, errors.New("edge: the shadow compares against a routing snapshot, which needs its URL")
 	}
 	if cfg.Policy.URL != nil {
-		p, err := newPolicyPoller(cfg.Policy, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
+		p, err := newPolicyPoller(cfg.Policy, cfg.Upstream, cfg.Token, transport, cfg.Clock, cfg.Logf)
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +359,7 @@ func New(cfg Config) (*Edge, error) {
 		e.decider.ticketGrace = cfg.AsyncTicketGrace
 		u := *cfg.Upstream
 		u.Path, u.RawPath, u.RawQuery, u.Fragment = ticketPath, "", "", ""
-		tickets, err := newTicketClient(&u, cfg.Upstream, cfg.Token, cfg.Transport)
+		tickets, err := newTicketClient(&u, cfg.Upstream, cfg.Token, transport)
 		if err != nil {
 			return nil, err
 		}
@@ -353,6 +382,8 @@ func New(cfg Config) (*Edge, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Share one process id across the settles' and pass timers' totals lines.
+		settles.process = process
 		e.settles = settles
 	}
 	if h := cfg.Heartbeats; h != nil {
@@ -375,9 +406,12 @@ func New(cfg Config) (*Edge, error) {
 	upstream := *cfg.Upstream
 	upstream.Path, upstream.RawPath = "", ""
 	e.proxy = &httputil.ReverseProxy{
-		// The transport is the configured one; an authorize's pass carries
-		// the hooks that time it (pass_timing.go).
-		Transport: tracedTransport{base: cfg.Transport},
+		// The transport is the configured one; an authorize's, settle's or
+		// heartbeat's pass carries the hooks that time it (pass_timing.go).
+		Transport: transport,
+		// Buffer proxy errors off the request path so a blocked destination
+		// or the standard logger's mutex never holds a request.
+		ErrorLog: log.New(e.proxyErrors, "", 0),
 		// Every write reaches the enclave as Python made it, so a response
 		// Python streams is streamed.
 		FlushInterval: -1,
@@ -396,6 +430,9 @@ func New(cfg Config) (*Edge, error) {
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			if pass, ok := r.Context().Value(passKey{}).(*passTrace); ok {
+				pass.markAnswerDropped(r.Context())
+			}
 			if p, ok := r.Context().Value(decidePassedKey{}).(decidePassed); ok {
 				e.decider.answeredUpstream(p)
 			}
@@ -424,19 +461,33 @@ func New(cfg Config) (*Edge, error) {
 					e.decider.answeredUpstream(p)
 				}
 				scope, job := e.evictionFor(resp)
+				// A comparison's tap cannot be written to, so a 101 a tap took
+				// is one the proxy drops: the pass's outcome is known as soon
+				// as the first tap is in, before a later tap's work (the full
+				// shadow's waits on its job's lock).
+				pass, _ := resp.Request.Context().Value(passKey{}).(*passTrace)
+				tapped := func() {
+					if pass != nil {
+						pass.knowUpgradeRejected(resp.Request, resp)
+					}
+				}
 				// The comparator reads a copy of the bytes as they pass;
 				// the status, the headers and the bytes are Python's.
 				if call, ok := resp.Request.Context().Value(shadowKey{}).(*shadowCall); ok {
 					e.shadow.tapResponse(resp, call)
+					tapped()
 				}
 				if job != nil {
 					e.full.tapFull(resp, job, scope)
+					tapped()
 				}
 				if sjob, ok := resp.Request.Context().Value(settleJobKey{}).(*settleJob); ok {
 					e.settles.tapResponse(resp, sjob)
+					tapped()
 				}
 				if hjob, ok := resp.Request.Context().Value(heartbeatJobKey{}).(*heartbeatJob); ok {
 					e.heartbeats.tapResponse(resp, hjob)
+					tapped()
 				}
 				if hbusy, ok := resp.Request.Context().Value(heartbeatBusyKey{}).(*heartbeatBusy); ok {
 					e.heartbeats.observeBusyStatus(resp.StatusCode, hbusy)
@@ -512,20 +563,23 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(withCaller(r))
 	// r is the context's copy: the server's own request keeps its body.
-	if r.ContentLength > 0 {
-		r.Body = &endAtLength{ReadCloser: r.Body, left: r.ContentLength}
+	if r.ContentLength > 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = &callerBody{ReadCloser: r.Body, hasLength: true, left: r.ContentLength}
 	}
 	if !e.tokenOK(r) {
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	if e.settles != nil && r.Method == http.MethodPost && r.URL.Path == settlePath {
-		if e.handleSettle(w, r) {
+	var pass *passTrace
+	if r.Method == http.MethodPost && r.URL.Path == settlePath {
+		pass = e.settlePasses.start(r)
+		if e.settles != nil && e.handleSettle(w, r, pass) {
 			return
 		}
 	}
-	if e.heartbeats != nil && r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
-		if e.handleHeartbeat(w, r) {
+	if r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
+		pass = e.heartbeatPasses.start(r)
+		if e.heartbeats != nil && e.handleHeartbeat(w, r, pass) {
 			return
 		}
 	}
@@ -538,8 +592,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e.full != nil || e.decider != nil {
 		at = e.cfg.Clock()
 	}
-	// An authorize's pass to Python is timed from its arrival.
-	pass := e.passes.start(r, arrived)
+	// An authorize's pass to Python is timed from its arrival; a settle or
+	// heartbeat that fell through from its branch keeps its own trace.
+	if pass == nil {
+		pass = e.passes.start(r)
+	}
 	headers := r.Header.Values(BootHeader)
 	// A boot header the request names as hop-by-hop (`Connection:
 	// X-TR-Boot-Auth`) is dropped by the proxy: Python sees none.
@@ -634,7 +691,7 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 	return scope, job
 }
 
-// endAtLength is a request body of a declared length that ends there for
+// callerBody ends an incoming request body of a declared length there for
 // every reader on the edge: a read past the length is io.EOF, and the
 // server's body is not read again.
 //
@@ -648,32 +705,92 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // body which failed to read (a malformed chunk) closes the connection
 // after the answer, so the bytes after it are never read as a request.
 //
-// A body with no declared length (chunked) needs nothing: the transport
-// sends it chunked and writes the last chunk only once the body's read
-// returned io.EOF (transferWriter.writeBody), so no read follows the end.
-type endAtLength struct {
+// The edge leaves the caller's connection to Go's server, as on main. So an
+// answer that Python gives before the caller's body has ended (an early 413)
+// is written after the server reads what is left of that body, outside the
+// timed body, and on a timed pass that wait counts as time the edge added.
+// It can only make the settle weight gate fail, never pass a step that it
+// would have failed, and a settle that the gateway sends whole is read whole
+// before Python answers.
+type callerBody struct {
 	io.ReadCloser
-	left int64
+	hasLength bool
+	left      int64
 }
 
-func (b *endAtLength) Read(p []byte) (int, error) {
-	if b.left <= 0 {
-		return 0, io.EOF
-	}
-	if int64(len(p)) > b.left {
-		p = p[:b.left]
+func (b *callerBody) Read(p []byte) (int, error) {
+	if b.hasLength {
+		if b.left <= 0 {
+			return 0, io.EOF
+		}
+		if int64(len(p)) > b.left {
+			p = p[:b.left]
+		}
 	}
 	n, err := b.ReadCloser.Read(p)
-	b.left -= int64(n)
+	if b.hasLength {
+		b.left -= int64(n)
+	}
 	return n, err
+}
+
+// passResponseWriter wraps the ResponseWriter for a timed pass. It records
+// failed writes and flushes to the caller, so that finish counts the pass
+// aborted with the caller gone (not cut) even if the proxy discards a flush
+// error or the failure comes before the request's context is cancelled. It
+// changes nothing that is written.
+type passResponseWriter struct {
+	http.ResponseWriter
+	pass *passTrace
+	ctx  context.Context
+}
+
+func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Hijack gives the proxy the caller's connection for a 101 tunnel, wrapped
+// so that a failed read or write on it counts the pass aborted with the
+// caller gone, as a failed write to the caller does.
+func (w *passResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		// The proxy drops Python's 101 for an answer of its own; the caller
+		// is taken as it is now, before the proxy reaches its ErrorHandler.
+		w.pass.markAnswerDropped(w.ctx)
+		return c, brw, err
+	}
+	wc := wrapTunnelConn(c, w.pass.markCallerWriteFailed)
+	// The proxy writes the 101 to the caller through brw's writer, which the
+	// server hands over empty.
+	brw.Writer.Reset(wc)
+	return wc, brw, nil
+}
+
+func (w *passResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil || n < len(p) {
+		w.pass.markCallerWriteFailed()
+	}
+	return n, err
+}
+
+func (w *passResponseWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.pass.markCallerWriteFailed()
+	}
+	return err
 }
 
 // Run polls the routing snapshot and the edge policy and runs the shadow
 // comparator, the decide shadow, the decide path (their decide copies and
-// counts) and the settles' counts, each on its own goroutine, until ctx ends;
-// with none configured it returns at once. ServeHTTP never waits for any.
+// counts), the settles' and heartbeats' counts, and the pass timers' running
+// totals writer, each on its own goroutine, until ctx ends. ServeHTTP never
+// waits for any.
 func (e *Edge) Run(ctx context.Context) {
 	var runs []func(context.Context)
+	if e.passes != nil || e.settlePasses != nil || e.heartbeatPasses != nil {
+		runs = append(runs, e.runPassTotals)
+	}
 	if e.poller != nil {
 		runs = append(runs, e.poller.run)
 	}

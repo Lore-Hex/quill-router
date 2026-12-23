@@ -21,7 +21,7 @@ from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, boot_auth_digest
 from trusted_router.receipt_keys import b64url_decode
 from trusted_router.sealed_budget import Budget
 from trusted_router.sealed_start import Hold
-from trusted_router.services import batch_booking
+from trusted_router.services import batch_booking, batch_frame
 from trusted_router.services import batch_dispatch as dispatch
 from trusted_router.services.batch_booking import Booking
 from trusted_router.services.batch_classification import Pin
@@ -35,9 +35,9 @@ from trusted_router.services.batch_manifest import (
 )
 from trusted_router.services.batch_origin import ORIGIN_KIND
 from trusted_router.services.batch_prepare import signed_prepare
-from trusted_router.services.batch_runs import RunRefused
+from trusted_router.services.batch_runs import Job, RunRefused
 from trusted_router.services.batch_worker import ProvisionedDispatch, WorkerTerms
-from trusted_router.storage_batch_runs import BatchRuns
+from trusted_router.storage_batch_runs import BatchRuns, Shape
 from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_counter_dml import entity_insert_statement
 
@@ -48,6 +48,21 @@ _STARTED_KIND = "test_sealed_start_held"
 
 def _hex64(label: str) -> str:
     return hashlib.sha256(label.encode("ascii")).hexdigest()
+
+
+def _fixture_request_digest(job: Job, shape: Shape, index: int) -> str:
+    # Independently serialize the gateway's synthetic streaming request.
+    marker = (
+        f"trload/1 run={job.binding.run} phase={shape.phase} kind=managed "
+        f"job={shape.job} item={index} pad="
+    )
+    body = {
+        "max_tokens": shape.max_tokens,
+        "messages": [{"role": "user", "content": marker.ljust(shape.text_bytes, "x")}],
+        "model": _HIDDEN_MODEL,
+        "stream": True,
+    }
+    return _hex64(json.dumps(body, separators=(",", ":")))
 
 
 def _make_dispatch_issuer(
@@ -282,7 +297,7 @@ def _make_worker_env(
     kind_key, id_key, body_key = _probe_insert_keys()
     dispatch_issuer_key, dispatch_issuer = _make_dispatch_issuer(301)
 
-    request_sha256 = _hex64(f"synthetic-request-{index}")
+    request_sha256 = _fixture_request_digest(env["job"], env["shape"], index)
     permit_sha256 = _hex64(f"synthetic-worker-handle-{index}")
     commitment = _hex64(f"synthetic-accounting-commitment-{index}")
     assert commitment != permit_sha256
@@ -365,7 +380,7 @@ def _make_worker_env(
         if (
             kind != dispatch.DISPATCH_KIND
             or type(entity_id) is not str
-            or not isinstance(raw_body, str | bytes)
+            or type(raw_body) is not str
         ):
             wstate["bad_dml"].append(("invalid_args", kind, entity_id))
             raise AssertionError("unexpected execute_update arguments")
@@ -642,6 +657,74 @@ def test_positive_retry_commits_once(monkeypatch: pytest.MonkeyPatch) -> None:
     _assert_committed_once(wenv, expected_expires_at=prep._CREATE_EXPIRES, expected_attempts=2)
     assert len(wenv["wstate"]["start_calls"]) == 2
     assert wenv["wstate"]["start_calls"][0][0] != wenv["wstate"]["start_calls"][1][0]
+
+
+@pytest.mark.parametrize("case", ["query", "booking", "both"])
+def test_wrong_scheduled_item_never_starts(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    wenv = _make_worker_env(monkeypatch, index=1)
+    state = wenv["wstate"]
+    terms: WorkerTerms = state["terms"]
+    other = _fixture_request_digest(wenv["job"], wenv["shape"], 0)
+    assert other != terms.booking.request_sha256
+    if case in ("booking", "both"):
+        state["terms"] = replace(terms, booking=replace(terms.booking, request_sha256=other))
+    body, headers = wenv["make_dispatch_request"](
+        request_override=terms.booking.request_sha256 if case == "booking" else other,
+    )
+    query = DispatchQuery.parse(body)
+    assert query.index == state["terms"].booking.index == 1
+    if case == "both":
+        assert query.request_sha256 == state["terms"].booking.request_sha256 == other
+
+    _assert_dispatch_refused(_dispatch_call(wenv["make_worker"](), wenv, body, headers))
+    assert len(state["resolve_calls"]) == (1 if case == "booking" else 0)
+    assert not state["covered_calls"]
+    assert not state["assigned_calls"]
+    assert not state["start_calls"]
+    assert not state["insert_calls"]
+    _assert_no_commit(wenv, index=1)
+
+
+@pytest.mark.parametrize("changed_booking", [False, True])
+def test_scheduled_item_recomputed_on_transaction_retry(
+    monkeypatch: pytest.MonkeyPatch, changed_booking: bool,
+) -> None:
+    wenv = _make_worker_env(monkeypatch, index=1)
+    state = wenv["wstate"]
+    store: prep._FakeStore = wenv["store"]
+    store.abort_remaining = 1
+    original = batch_frame._restricted_request_digest
+    checks: list[tuple[int, Job, Shape, int]] = []
+
+    def observe(job: Job, shape: Shape, index: int) -> str:
+        checks.append((len(state["start_calls"]), job, shape, index))
+        return original(job, shape, index)
+
+    def replace_booking(_tx_id: int) -> None:
+        terms: WorkerTerms = state["terms"]
+        other = _fixture_request_digest(wenv["job"], wenv["shape"], 0)
+        state["terms"] = replace(terms, booking=replace(terms.booking, request_sha256=other))
+
+    monkeypatch.setattr(batch_frame, "_restricted_request_digest", observe)
+    if changed_booking:
+        store.on_retry_abort = replace_booking
+    body, headers = wenv["make_dispatch_request"]()
+    call = _dispatch_call(wenv["make_worker"](), wenv, body, headers)
+    if changed_booking:
+        _assert_dispatch_refused(call)
+        _assert_no_commit(wenv, index=1)
+        first, second = state["resolve_calls"]
+        assert first[0] != second[0]
+        for key in ("covered_calls", "assigned_calls", "start_calls", "insert_calls"):
+            assert [entry[0] for entry in state[key]] == [first[0]]
+    else:
+        reply, proof = call()
+        _verify_dispatch_proof(
+            reply, proof, body=body, issuer=wenv["dispatch_issuer"],
+            expected_boot_kid=wenv["boot_kid"],
+        )
+        _assert_committed_once(wenv, index=1, expected_attempts=2)
+    assert checks == [(i, wenv["job"], wenv["shape"], 1) for i in (0, 1)]
 
 
 @pytest.mark.parametrize("case", ["wrong_runs_owner", "changed_account_lookup"])

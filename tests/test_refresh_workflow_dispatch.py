@@ -426,6 +426,8 @@ class PublicationRepo:
         parser_change: bool = False,
         vectors_change: bool = False,
         main_ci: list[dict[str, object]] | None = None,
+        failed_jobs: list[str] | None = None,
+        base_retry: dict[str, object] | None = None,
         main_ci_fault: str | None = None,
         poll_move: tuple[int, str] | None = None,
         reproduce: str | None = None,
@@ -571,6 +573,10 @@ class PublicationRepo:
             scenario["protection_message"] = protection_message
         if main_ci is not None:
             scenario["main_ci"] = main_ci
+        if failed_jobs is not None:
+            scenario["failed_jobs"] = failed_jobs
+        if base_retry is not None:
+            scenario["base_retry"] = base_retry
         if main_ci_fault is not None:
             scenario["main_ci_fault"] = main_ci_fault
         if poll_move is not None:
@@ -1014,6 +1020,70 @@ def test_a_single_flaky_ci_failure_is_rerun_once_then_published(publication_repo
     assert "rerunning its failed jobs once" in result.stdout
 
 
+def failed_parent(repo: PublicationRepo) -> dict[str, object]:
+    return dict(databaseId=9876, headSha=repo.base, event="push", status="completed",
+                conclusion="failure", attempt=1)
+
+
+def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRepo) -> None:
+    states = flaky_then_green()
+    result = publication_repo.run(run_states=states, failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo)])
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert_ci_completed_before_publication(publication_repo, states)
+    assert reruns(publication_repo) == [
+        ["run", "rerun", run, "--failed", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+        for run in ("9876", "1234")]
+    assert not reproductions(publication_repo)
+
+
+@pytest.mark.parametrize("change", [
+    {"attempt": 2}, {"event": "workflow_dispatch"}, {"event": "pull_request"},
+    {"headSha": "f"*40}, {"conclusion": "cancelled"},
+])
+def test_base_ci_never_reruns_an_ineligible_parent(
+    publication_repo: PublicationRepo, change: dict[str, object],
+) -> None:
+    result = publication_repo.run(run_states=flaky_then_green(), failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo) | change])
+    assert_snapshot_withheld(publication_repo, result)
+    assert not reruns(publication_repo)
+    assert not ci_failed_output(publication_repo)
+    assert not reproductions(publication_repo)
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_base_ci_red_or_invisible_retry_never_publishes(
+    publication_repo: PublicationRepo, visible: bool,
+) -> None:
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("completed", "failure", 2)],
+                                  failed_jobs=["base-ci", "CI"], main_ci=[failed_parent(publication_repo)],
+                                  base_retry=None if visible else {"attempt": 1})
+    assert_snapshot_withheld(publication_repo, result)
+    assert [call[2] for call in reruns(publication_repo)] == (["9876", "1234"] if visible else ["9876"])
+    assert not ci_failed_output(publication_repo)
+    assert not reproductions(publication_repo)
+
+
+def test_base_ci_mixed_failure_keeps_provider_diagnosis(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("completed", "failure", 2)],
+                                  failed_jobs=["base-ci", "test (1)", "CI"],
+                                  main_ci=[failed_parent(publication_repo)])
+    assert_snapshot_withheld(publication_repo, result)
+    assert [call[2] for call in reruns(publication_repo)] == ["1234"]
+    assert ci_failed_output(publication_repo) == ["snapshot_ci_failed=1234"]
+    assert len(reproductions(publication_repo)) == 1
+
+
+def test_base_ci_superseded_parent_rechecks_inputs(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=flaky_then_green(), failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo)],
+                                  advance_main={"dispatches": 1, "path": PARSER})
+    assert_snapshot_withheld(publication_repo, result)
+    assert "main gained changes to refresh inputs" in result.stdout
+    assert not reruns(publication_repo)
+
+
 def test_the_failed_attempt_is_never_read_as_the_rerun(publication_repo: PublicationRepo) -> None:
     result = publication_repo.run(run_states=flaky_then_green(), mutation="stale_attempt")
     # Without the attempt check the stale failure ends the gate before the
@@ -1035,7 +1105,9 @@ def test_only_one_rerun_per_snapshot_ci_run(publication_repo: PublicationRepo, m
 
 
 def ci_polls(repo: PublicationRepo) -> list[list[str]]:
-    return [call for call in repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
+    # An exact-attempt job inspection does not poll the run's current state.
+    return [call for call in repo.calls if call[:2] in (["run", "list"], ["run", "view"])
+            and "--attempt" not in call]
 
 
 @pytest.mark.parametrize("mutation", [None, "rerun_never_looked_for"])
@@ -2165,8 +2237,7 @@ def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRep
                                   wall_seconds=LONG_WAIT_SECONDS)
     assert_snapshot_withheld(publication_repo, result)
     assert "CI did not pass within 120 minutes" in result.stdout
-    calls = publication_repo.calls
-    assert len([call for call in calls if call[:2] in (["run", "list"], ["run", "view"])]) == 480
+    assert len(ci_polls(publication_repo)) == 480
     assert len(reruns(publication_repo)) == 1
     assert_cancelled(publication_repo, result)
 
@@ -2184,8 +2255,7 @@ def test_the_reproduction_spends_the_round_poll_budget(
                                   wall_step=stepped("reproduce", wall))
     assert_snapshot_withheld(publication_repo, result)
     assert "CI did not pass within 120 minutes" in result.stdout
-    polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
-    assert len(polls) == (480 if mutation else 479)
+    assert len(ci_polls(publication_repo)) == (480 if mutation else 479)
     assert len(reproductions(publication_repo)) == len(reruns(publication_repo)) == 1
 
 
@@ -2218,9 +2288,12 @@ def test_poll_sticks_to_the_run_the_listing_first_selected(publication_repo: Pub
     answers = [json.loads(event[2]) for event in publication_repo.events if event[0] == "poll"]
     assert [answer["databaseId"] for answer in answers] == [1234, 1234, 1234, 1234]
     repo = publication_repo.env["GITHUB_REPOSITORY"]
+    poll = ["run", "view", "1234", "--repo", repo, "--json", "databaseId,headSha,status,conclusion,attempt"]
+    inspection = ["run", "view", "1234", "--repo", repo, "--attempt"]
     assert [call for call in publication_repo.calls if call[:2] == ["run", "view"]] == [
-        ["run", "view", "1234", "--repo", repo, "--json", "databaseId,headSha,status,conclusion,attempt"],
-    ] * 3
+        poll, poll, [*inspection, "1", "--json", "headSha,jobs"],
+        poll, [*inspection, "2", "--json", "headSha,jobs"],
+    ]
     assert reruns(publication_repo) == [["run", "rerun", "1234", "--failed", "--repo", repo]]
     assert len([call for call in publication_repo.calls if call[:2] == ["run", "list"]]) == 1
 

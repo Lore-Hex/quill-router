@@ -1,7 +1,7 @@
 {
   "provider": "nebius",
   "source": "https://api.tokenfactory.nebius.com/v1/models?verbose=true",
-  "generated_at": "2026-12-22T18:45:39Z",
+  "generated_at": "2026-12-23T14:14:26Z",
   "model_count": 56,
   "models": [
     {
@@ -1404,9 +1404,7 @@
       ],
       "status": 1,
       "limits_source": "placeholder",
-      "routable": true,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-18T20:47:22Z"
+      "routable": true
     },
     {
       "id": "moonshotai/kimi-k3.1-pro",
