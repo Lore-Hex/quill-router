@@ -2288,9 +2288,12 @@ def test_poll_sticks_to_the_run_the_listing_first_selected(publication_repo: Pub
     answers = [json.loads(event[2]) for event in publication_repo.events if event[0] == "poll"]
     assert [answer["databaseId"] for answer in answers] == [1234, 1234, 1234, 1234]
     repo = publication_repo.env["GITHUB_REPOSITORY"]
+    poll = ["run", "view", "1234", "--repo", repo, "--json", "databaseId,headSha,status,conclusion,attempt"]
+    inspection = ["run", "view", "1234", "--repo", repo, "--attempt"]
     assert [call for call in publication_repo.calls if call[:2] == ["run", "view"]] == [
-        ["run", "view", "1234", "--repo", repo, "--json", "databaseId,headSha,status,conclusion,attempt"],
-    ] * 3
+        poll, poll, [*inspection, "1", "--json", "headSha,jobs"],
+        poll, [*inspection, "2", "--json", "headSha,jobs"],
+    ]
     assert reruns(publication_repo) == [["run", "rerun", "1234", "--failed", "--repo", repo]]
     assert len([call for call in publication_repo.calls if call[:2] == ["run", "list"]]) == 1
 

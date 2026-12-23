@@ -995,8 +995,9 @@ jobs:
           # runs. The snapshot's own base-ci still has to observe success.
           recover_base_ci() {
             local base_run run_id retry
-            base_run=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml \
-              --branch main --commit "${PUBLISH_BASE}" --json databaseId,headSha,event,status,conclusion,attempt \
+            base_run=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" \
+              --workflow ci.yml --branch main --commit "${PUBLISH_BASE}" \
+              --json databaseId,headSha,event,status,conclusion,attempt \
               --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]') || return 1
             jq -e --arg sha "${PUBLISH_BASE}" '.headSha == $sha' <<<"${base_run}" >/dev/null || return 1
             if jq -e '(.status == "completed" and .conclusion == "success") or
