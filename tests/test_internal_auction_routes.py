@@ -60,6 +60,7 @@ from trusted_router.token_auction.book import (
     AuctionBook,
     ConflictError,
     Grant,
+    KeyHoldUnavailable,
     NotFoundError,
     Order,
     OutboxKind,
@@ -6486,11 +6487,16 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     class _Desk:
         status = OrderStatus.NEW
         ready = True
+        unavailable = False
+        key_limits: list[bool] = []
 
         def key_holds_ready(self) -> bool:
             return self.ready
 
         def register_order(self, **kwargs: Any) -> RegisteredOrder:
+            self.key_limits.append(kwargs["key_limits"])
+            if self.unavailable:
+                raise KeyHoldUnavailable("this order cannot be held against its key's limits")
             return RegisteredOrder(
                 order=_sample_order(
                     order_id=kwargs["order_id"], owner=kwargs["owner"], status=self.status
@@ -6577,3 +6583,11 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     desk.status = OrderStatus.NEW
     _assert_typed_error(post(life.lookup_hash, "ord-kb-unready"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
     assert post(free.lookup_hash, "ord-kb-unready-free").json()["data"]["status"] == "new"
+
+    # The book is told which orders must be held against their key's limits,
+    # and refuses one it cannot hold so (the trigger changed after the
+    # readiness check): the same answer as the setting off.
+    assert desk.key_limits[0] is True and desk.key_limits[-1] is False
+    desk.ready = True
+    desk.unavailable = True
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-race"), 403, ERROR_TYPE_POOL_KEY_CAPPED)

@@ -298,6 +298,12 @@ class RuleError(AuctionError):
     """The request violates an exchange rule, bound, or lifecycle transition."""
 
 
+class KeyHoldUnavailable(AuctionError):
+    """An order that must be held against its key's limits (``place_order``
+    with ``key_limits``) cannot be: key budgets are off, or the exchange
+    database lacks the trigger key holds need. Nothing is placed."""
+
+
 class ConflictError(AuctionError):
     """The request conflicts with existing or concurrent exchange state."""
 
@@ -2166,6 +2172,7 @@ class AuctionBook:
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
         instant: bool = False,
+        key_limits: bool = False,
     ) -> Order:
         """Place a new order in ``pending_new`` and enqueue its hold instruction.
 
@@ -2179,6 +2186,13 @@ class AuctionBook:
         ``MAX_API_KEY_HASH_BYTES`` UTF-8 bytes, stored on the order and returned
         with it. No rule of the auction reads it, but it is one of the order's
         parameters: a replay with a different value is a conflict.
+
+        ``key_limits`` says the key has spend limits, so the hold must count
+        against them (``key-hold:``). If it cannot, because key budgets are off
+        or the trigger key holds need is not firing in this transaction, the
+        placement is rolled back with ``KeyHoldUnavailable``; without
+        ``key_limits`` such an order is held against the workspace only. A
+        replay of an order already placed is not checked again.
 
         ``instant`` marks a Pool Instant order, which does not wait in the book:
         the Instant floor does not count it as a waiting bid, and any solo step
@@ -2294,6 +2308,10 @@ class AuctionBook:
                 raise ConflictError(f"batch {batch_id!r} already has an order")
 
             order = _order_from_row(row)
+            keyed = bool(self._key_budgets and api_key_hash and self._has_release_guard(conn))
+            if key_limits and not keyed:
+                # Raised inside the transaction: the order row goes with it.
+                raise KeyHoldUnavailable("this order cannot be held against its key's limits")
             conn.execute(
                 """
                 INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
@@ -2304,9 +2322,7 @@ class AuctionBook:
                 [
                     order_id,
                     hold_microdollars,
-                    key_hold_idempotency_key(order_id)
-                    if self._key_budgets and api_key_hash and self._has_release_guard(conn)
-                    else f"hold:{order_id}",
+                    key_hold_idempotency_key(order_id) if keyed else f"hold:{order_id}",
                     order_now,
                 ],
             )

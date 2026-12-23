@@ -174,6 +174,9 @@ def _ordinary_buyer(lookup_hash: str) -> ApiKey:
     return key
 
 
+_POOL_KEY_CAPPED_MESSAGE = "API keys with a spend limit cannot place Pool orders"
+
+
 def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
     key = _lookup_buyer_key(lookup_hash)
     if not workspace_allowed(settings, key.workspace_id):
@@ -196,11 +199,7 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
     if has_spend_limit(key) and not (
         settings.auction_key_budgets and _auction_desk(settings).key_holds_ready()
     ):
-        raise api_error(
-            403,
-            "API keys with a spend limit cannot place Pool orders",
-            ERROR_TYPE_POOL_KEY_CAPPED,
-        )
+        raise api_error(403, _POOL_KEY_CAPPED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED)
     workspace = STORE.get_workspace(key.workspace_id)
     if workspace is None or workspace.id != key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
@@ -226,6 +225,7 @@ def _map_auction_errors() -> Iterator[None]:
     from trusted_router.token_auction.book import (
         BookStopped,
         ConflictError,
+        KeyHoldUnavailable,
         NotFoundError,
         RuleError,
     )
@@ -265,6 +265,11 @@ def _map_auction_errors() -> Iterator[None]:
         ) from exc
     except OrderNotFound as exc:
         raise api_error(404, str(exc), ERROR_TYPE_ORDER_NOT_FOUND) from exc
+    except KeyHoldUnavailable as exc:
+        # The book could not hold the order against the key's limits after
+        # the readiness check passed (the trigger changed in between): as
+        # with the setting off. Nothing was placed.
+        raise api_error(403, _POOL_KEY_CAPPED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED) from exc
     except NotFoundError as exc:
         raise api_error(404, str(exc), ErrorType.NOT_FOUND) from exc
     except ConflictError as exc:
@@ -514,6 +519,7 @@ def register(router: APIRouter) -> None:
                 on_deadline=body.on_deadline,
                 requests=request_pairs,
                 instant=body.instant,
+                key_limits=has_spend_limit(key),
             )
         order = result.order
         refusal = _key_limit_refusal(settings, key, order)

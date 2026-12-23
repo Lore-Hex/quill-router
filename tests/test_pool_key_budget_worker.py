@@ -29,6 +29,7 @@ from trusted_router.token_auction import book as book_mod
 from trusted_router.token_auction.book import (
     MAX_ORDER_ID_BYTES,
     AuctionBook,
+    KeyHoldUnavailable,
     OutboxKind,
     key_hold_idempotency_key,
     key_release_idempotency_key,
@@ -246,10 +247,17 @@ def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.Log
     assert [r.idempotency_key for r in book.list_order_outbox("ord-unguarded")] == [
         "hold:ord-unguarded"
     ]
+    # An order whose key has limits is never held against the workspace only:
+    # the placement is rolled back, here and with the setting off. This is
+    # the case of a trigger that changed after the control plane checked it.
+    for unready in (book, AuctionBook(env.pool)):
+        with pytest.raises(KeyHoldUnavailable):
+            _place(unready, "ord-capped-unguarded", ws, key, 10_000, key_limits=True)
+        assert book.get_order("ord-capped-unguarded") is None
     assert AuctionBook(env.pool).key_holds_ready() is False  # setting off
     book.apply_schema()
     assert book.key_holds_ready() is True
-    _place(book, "ord-guarded", ws, key, 10_000)
+    _place(book, "ord-guarded", ws, key, 10_000, key_limits=True)
     assert [r.idempotency_key for r in book.list_order_outbox("ord-guarded")] == [
         key_hold_idempotency_key("ord-guarded")
     ]
