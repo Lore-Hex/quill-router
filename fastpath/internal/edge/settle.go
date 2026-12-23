@@ -480,7 +480,7 @@ func (h *held) freshAt(at time.Time) bool {
 // token when Config.Settles is set. It returns false when the request is
 // outside the async-v1 comparison and answering path so ServeHTTP passes it
 // unchanged.
-func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
+func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTrace) bool {
 	s := e.settles
 	wire := settleWire(r.Header)
 	// Read the policy, snapshot and admitter once for the request.
@@ -525,7 +525,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 	slot = s.acquireSlot()
 	if slot == nil {
 		defer req.finish("-", "failed.busy")
-		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)))
+		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)), pass)
 		return true
 	}
 
@@ -535,7 +535,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		slot.release()
 		slot = nil
 		defer req.finish("-", "failed.body")
-		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)))
+		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)), pass)
 		return true
 	}
 
@@ -552,7 +552,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 			ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
 			out := r.Clone(ctx)
 			out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-			e.proxy.ServeHTTP(w, out)
+			e.forward(w, out, pass)
 			return true
 		}
 		// Read the clock after the full body has arrived so a ticket, policy or
@@ -560,7 +560,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		at := e.cfg.Clock()
 		if !hp.freshAt(at) {
 			defer req.finish("-", "passed.no_rules")
-			e.forwardSettle(w, r, body, nil)
+			e.forwardSettle(w, r, body, nil, pass)
 			return true
 		}
 		var snap *routingsnapshot.Snapshot
@@ -570,7 +570,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		parsed, readReason, panicked := safeSettleRead(body, rules, at.Unix())
 		if panicked {
 			defer req.finish("-", "failed.panic")
-			e.forwardSettle(w, r, body, nil)
+			e.forwardSettle(w, r, body, nil, pass)
 			return true
 		}
 		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
@@ -584,7 +584,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 					return true
 				}
 				defer req.finish(parsed.AuthorizationID, end)
-				e.forwardSettle(w, r, body, nil)
+				e.forwardSettle(w, r, body, nil, pass)
 				return true
 			}
 			req.heldBack = true
@@ -606,7 +606,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		slot.add()
 		handedOff = true
 		go s.compare(job)
-		e.forwardSettle(w, r, body, job)
+		e.forwardSettle(w, r, body, job, pass)
 		return true
 	}
 
@@ -631,7 +631,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		handedOff = true
 		go s.compare(job)
 		defer job.deliver(settleAnswer{missing: true})
-		e.proxy.ServeHTTP(w, out)
+		e.forward(w, out, pass)
 		return true
 	}
 	tap := &settleBodyTap{
@@ -661,11 +661,11 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 			req.finish("-", "unanswered")
 		}
 	}()
-	e.proxy.ServeHTTP(w, out)
+	e.forward(w, out, pass)
 	return true
 }
 
-func (e *Edge) forwardSettle(w http.ResponseWriter, r *http.Request, body []byte, job *settleJob) {
+func (e *Edge) forwardSettle(w http.ResponseWriter, r *http.Request, body []byte, job *settleJob, pass *passTrace) {
 	ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
 	if job != nil {
 		ctx = context.WithValue(ctx, settleJobKey{}, job)
@@ -680,7 +680,7 @@ func (e *Edge) forwardSettle(w http.ResponseWriter, r *http.Request, body []byte
 	if r.ContentLength >= 0 {
 		out.ContentLength = int64(len(body))
 	}
-	e.proxy.ServeHTTP(w, out)
+	e.forward(w, out, pass)
 }
 
 func safeSettleRead(body []byte, rules asyncsettle.Rules, now int64) (parsed *asyncsettle.Settle, reason asyncsettle.Reason, panicked bool) {

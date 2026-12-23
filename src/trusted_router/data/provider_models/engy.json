@@ -333,7 +333,7 @@
       ],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
-      "cached_input_token_price_per_m": 6000,
+      "cached_input_token_price_per_m": 3000,
       "max_output_tokens": 65536
     },
     {
@@ -367,6 +367,6 @@
       "max_output_tokens": 131072
     }
   ],
-  "generated_at": "2026-12-23T03:19:34Z",
+  "generated_at": "2026-12-23T12:10:51Z",
   "model_count": 12
 }

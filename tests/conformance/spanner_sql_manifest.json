@@ -5818,19 +5818,19 @@
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:1": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:2": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:3": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:summary:4": {
-      "fingerprint": "b343039dc74eba0d3a1ba24b638a9a9cf2207056be291c685fe9e250c4916593",
+      "fingerprint": "3852810e850e67507f6b3f1b03511326dab9947bf7c8f3affcd2673c00ff528e",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_analytics:open_csv_export:1": {

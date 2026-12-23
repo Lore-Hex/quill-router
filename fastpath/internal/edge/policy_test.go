@@ -629,8 +629,8 @@ func TestThePolicyConfigIsChecked(t *testing.T) {
 }
 
 // TestTheEdgePolicyIsDark: with no policy URL nothing polls, the accessor
-// answers none, and Run returns at once; with one, Run polls it and stops
-// with its context.
+// answers none, and Run stops with its context; with one, Run polls it and
+// stops with its context.
 func TestTheEdgePolicyIsDark(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		h := newPipePolicyEdge(t, func(c *Config) { c.Policy = PolicyConfig{} })
@@ -638,16 +638,21 @@ func TestTheEdgePolicyIsDark(t *testing.T) {
 		if h.edge.policy != nil {
 			t.Fatal("a poller with no URL")
 		}
+		darkCtx, cancelDark := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
-			h.edge.Run(context.Background())
+			h.edge.Run(darkCtx)
 			close(done)
 		}()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		cancelDark()
 		synctest.Wait()
 		select {
 		case <-done:
 		default:
-			t.Fatal("Run with nothing configured did not return at once")
+			t.Fatal("Run with no policy did not stop with its context")
 		}
 		if p, digest := h.edge.Policy(); p != nil || digest != "" || h.polls.Load() != 0 ||
 			h.edge.PolicyCounts() != (PolicyCounts{}) {

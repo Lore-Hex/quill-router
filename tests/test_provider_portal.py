@@ -65,6 +65,18 @@ class _FakeAnalytics:
         return Export()
 
 
+def test_hixtube_shows_peanut_without_traffic_or_operator_access(client: TestClient, monkeypatch) -> None:
+    user_id = _login(client)
+    STORE.grant_provider_access(user_id, "hixtube")
+    monkeypatch.setattr("trusted_router.routes.provider_portal._client", lambda _: _FakeAnalytics())
+    response = client.get("/provider/hixtube")
+    assert response.status_code == 200
+    assert "<h2>Hixtube</h2>" in response.text
+    assert 'href="/models/hixtube/peanut"' in response.text
+    assert client.get("/provider/trustedrouter").status_code == 403
+    assert client.get("/provider/requests.csv?provider=trustedrouter").status_code == 403
+
+
 def test_provider_portal_requires_explicit_grant(client: TestClient) -> None:
     _login(client)
 

@@ -902,6 +902,30 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "await _asyncio.sleep(seconds_to_next_pass(started, pass_now(), offset))")
     daily, = ast.parse("async def loop():\n    await _asyncio.sleep(24 * 60 * 60)\n").body[0].body
     forever.body = [forever.body[1], daily]
+    # And the authorize refusal log: the two exception handlers note a 400 for
+    # the line written if it is the answer sent; nothing else in them moved.
+    http_handler, = [s for s in node.body if isinstance(s, ast.AsyncFunctionDef)
+                     and s.name == "http_exception_handler"]
+    at = [ast.unparse(s) for s in http_handler.body].index("detail = exc.detail")
+    assert [ast.unparse(s) for s in http_handler.body[at:at + 3]] == [
+        "detail = exc.detail",
+        "enveloped = isinstance(detail, dict) and 'error' in detail",
+        "error = detail.get('error') if isinstance(detail, dict) else None",
+    ]
+    assert ast.unparse(http_handler.body[at + 3]) == (
+        "note_refusal(request, exc.status_code, (error.get('type') if isinstance(error, dict) else None) "
+        "if enveloped else ErrorType.HTTP_ERROR, lambda: raise_site(exc))")
+    enveloped = http_handler.body[at + 4]
+    assert isinstance(enveloped, ast.If) and ast.unparse(enveloped.test) == "enveloped"
+    enveloped.test = ast.parse("isinstance(exc.detail, dict) and 'error' in exc.detail").body[0].value
+    del http_handler.body[at:at + 4]
+    validation, = [s for s in node.body if isinstance(s, ast.AsyncFunctionDef)
+                   and s.name == "validation_exception_handler"]
+    assert validation.args.args[0].arg == "request"
+    validation.args.args[0].arg = "_request"
+    noted, = [s for s in validation.body if ast.unparse(s)
+              == "note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))"]
+    validation.body.remove(noted)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 
