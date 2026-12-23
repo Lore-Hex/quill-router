@@ -2884,19 +2884,17 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 	})
 
 	// A start line whose write never returns holds the edge from serving, so
-	// it fails the process under StartStall, which then exits within
-	// FailStop, as any stalled start does, instead of leaving it up and never
-	// serving.
+	// it fails the process under StartStall. The edge's lines go to the
+	// process's standard error, as the exit's own line does, so the write is
+	// held there: once it stops draining, nothing written to it returns, and
+	// the exit FailStop arms still comes, failStopLogWait after it.
 	t.Run("a_start_line_write_that_never_returns_fails_the_process", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
-			release := make(chan struct{})
-			openRelease := sync.OnceFunc(func() { close(release) })
-			logf := func(format string, args ...any) {
-				if strings.HasPrefix(fmt.Sprintf(format, args...), authTotalPrefix) {
-					<-release
-				}
-			}
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
 
 			edgeLn := newServicePipeListener(19134)
 			cfg := Defaults()
@@ -2911,15 +2909,9 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
 				300*time.Millisecond
 
-			oldNew := newEdge
-			t.Cleanup(func() { newEdge = oldNew })
-			newEdge = func(c edge.Config) (*edge.Edge, error) {
-				c.Logf = logf
-				return oldNew(c)
-			}
-
 			done := make(chan error, 1)
 			finished := make(chan struct{})
+			started := make(chan *parts, 1)
 			began := time.Now()
 			go func() {
 				defer close(finished)
@@ -2928,35 +2920,57 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 					if err := p.edge(cfg, &store.Store{}); err != nil {
 						p.startFailed(p.caller, err)
 					}
+					started <- p
 				})
 			}()
 			t.Cleanup(func() {
-				openRelease()
+				stderr.open()
 				_ = edgeLn.Close()
 				<-finished
 			})
+			p := <-started
+			failed := func() error {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.err
+			}
 
-			time.Sleep(400*time.Millisecond - 1)
+			time.Sleep(300*time.Millisecond - 1)
+			synctest.Wait()
+			if err := failed(); err != nil {
+				t.Fatalf("failed after %v, before its StartStall: %v", time.Since(began), err)
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			if err := failed(); !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("after its StartStall, the process's failure is %v, want ErrStartStalled", err)
+			}
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+
+			const exitAt = 400*time.Millisecond + failStopLogWait
+			time.Sleep(exitAt - time.Since(began) - 1)
 			synctest.Wait()
 			select {
 			case code := <-exited:
-				t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
+				t.Fatalf("exited early with %d after %v, want %v", code, time.Since(began), exitAt)
 			default:
 			}
 			time.Sleep(1)
 			synctest.Wait()
 			select {
 			case code := <-exited:
-				if code != 1 || time.Since(began) != 400*time.Millisecond {
-					t.Fatalf("exited with %d after %v, want 1 after 400ms", code, time.Since(began))
+				if code != 1 || time.Since(began) != exitAt {
+					t.Fatalf("exited with %d after %v, want 1 after %v", code, time.Since(began), exitAt)
 				}
 			default:
-				t.Fatal("the process did not exit: the edge's start lines had no limit")
+				t.Fatal("the process did not exit while its standard error did not drain")
 			}
 			if n := edgeLn.accepts.Load(); n != 0 {
 				t.Fatalf("edge listener accepted %d times before its start lines were written", n)
 			}
-			openRelease()
+			stderr.open()
 			synctest.Wait()
 			select {
 			case err := <-done:
@@ -2964,7 +2978,106 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 					t.Fatalf("a start line that never returned: %v, want ErrStartStalled", err)
 				}
 			default:
-				t.Fatal("the process did not finish after the write returned")
+				t.Fatal("the process did not finish after its standard error drained")
+			}
+		})
+	})
+
+	// A process already leaving is not failed for a start line still being
+	// written, however long the hand-off keeps its parts running.
+	t.Run("leaving_while_a_start_line_is_written_does_not_fail_the_process", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			inStartWrite := make(chan struct{})
+			var blockOnce sync.Once
+			releaseStart := make(chan struct{})
+			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+			defer unblockStart()
+			inHandoff := make(chan struct{})
+			releaseHandoff := make(chan struct{})
+			unblockHandoff := sync.OnceFunc(func() { close(releaseHandoff) })
+			defer unblockHandoff()
+
+			logf := func(format string, args ...any) {
+				if strings.HasPrefix(fmt.Sprintf(format, args...), authTotalPrefix) {
+					blockOnce.Do(func() {
+						close(inStartWrite)
+						<-releaseStart
+					})
+				}
+			}
+			edgeLn := newServicePipeListener(19135)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				300*time.Millisecond
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.exit, p.failStop = cfg.Exit, cfg.failStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					p.whenLeaving(func() {
+						close(inHandoff)
+						<-releaseHandoff
+					})
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockStart()
+				unblockHandoff()
+				cancel()
+				_ = edgeLn.Close()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			<-inStartWrite
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+			<-inHandoff
+			time.Sleep(time.Second)
+			synctest.Wait()
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a process leaving while a start line was written failed: %v", err)
+			}
+			select {
+			case code := <-exited:
+				t.Fatalf("a process leaving while a start line was written exited with %d", code)
+			default:
+			}
+			unblockStart()
+			unblockHandoff()
+			<-done
+			if runErr != nil {
+				t.Fatalf("lifecycle = %v, want nil", runErr)
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times while leaving", n)
 			}
 		})
 	})
@@ -3149,5 +3262,59 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				}
 			}
 		})
+	})
+}
+
+// stuckLog stands for a process's standard error that stops draining once
+// a start line reaches it: that write and every one after it wait until it
+// is opened.
+type stuckLog struct {
+	mu      sync.Mutex
+	stuck   bool
+	release chan struct{}
+	opened  sync.Once
+}
+
+func (w *stuckLog) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	if strings.Contains(string(b), " pass total: ") {
+		w.stuck = true
+	}
+	stuck := w.stuck
+	w.mu.Unlock()
+	if stuck {
+		<-w.release
+	}
+	return len(b), nil
+}
+
+func (w *stuckLog) isStuck() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stuck
+}
+
+func (w *stuckLog) open() { w.opened.Do(func() { close(w.release) }) }
+
+// Lines written by the time the start lines' limit runs out count as
+// written, whichever of the two the wait sees first: the limit is read where
+// the wait is, so a process whose lines are written is never failed for
+// them.
+func TestStartLinesWrittenAsTheirLimitRunsOutCount(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		written := make(chan struct{})
+		close(written)
+		ctx, cancel := context.WithCancel(context.Background())
+		err := lifecycle(ctx, func(p *parts) {
+			defer cancel()
+			for i := range 200 {
+				if !p.startLinesWritten(p.ctx, written, 0) {
+					t.Fatalf("lines written as their limit ran out did not count, try %d", i)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("lines written as their limit ran out failed the process: %v", err)
+		}
 	})
 }

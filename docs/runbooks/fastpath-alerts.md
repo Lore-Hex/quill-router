@@ -710,7 +710,8 @@ and the read of the request's headers fall outside every phase: a small
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
   writes no totals line. The edge serves no request until the three start
   lines are written; a write of one that has not returned by `StartStall`
-  fails the process, which then exits, as a stalled start does.
+  fails the process, unless it is already leaving, and it then exits as a
+  stalled start does, whether or not its standard error still drains.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
