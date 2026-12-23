@@ -4,8 +4,12 @@
 <section class="panel">
   <div class="panel-head">
     <div>
-      <h2>{{ selected_provider }}</h2>
+      <h2>{{ 'Hixtube' if peanut_listed else selected_provider }}</h2>
       <p>Access role: {{ selected_role }}</p>
+      {% if peanut_listed %}
+      <p><a href="/models/hixtube/peanut">Hixtube Peanut</a> · <code>hixtube/peanut</code> · Credits</p>
+      <p>Peanut runs inside the TrustedRouter gateway. Its metrics appear in the summary only, not in the request export.</p>
+      {% endif %}
     </div>
     {% if grants|length > 1 %}
     <form method="get" action="/provider">

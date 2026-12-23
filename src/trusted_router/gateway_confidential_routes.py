@@ -35,6 +35,11 @@ def local_peanut_endpoint(endpoint: ModelEndpoint) -> bool:
     )
 
 
+def listing_provider(endpoint: ModelEndpoint) -> str:
+    """Public catalog and pin identity, never the credential or dispatch key."""
+    return "hixtube" if local_peanut_endpoint(endpoint) else endpoint.provider
+
+
 def phala_managed_embedding(endpoint: ModelEndpoint) -> bool:
     """The gateway pins one ACI session for the exact managed embedding identity."""
     return (

@@ -108,6 +108,8 @@
     {% endif %}
     {% if provider.id == 'trustedrouter' %}
     <p><strong>Gateway only.</strong> TrustedRouter's attestation covers the router. Compare <a href="/providers">upstream providers</a> for model inference privacy, or <a href="/trust">verify the gateway</a>.</p>
+    {% elif provider.trusted_peanut %}
+    <p>Only <a href="/models/hixtube/peanut">Hixtube Peanut</a> is Trusted. Inference runs inside the attested GCP gateway. The separate Hixtube API never receives the text.</p>
     {% else %}
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}

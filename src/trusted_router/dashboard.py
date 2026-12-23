@@ -135,6 +135,7 @@ from trusted_router.fortanix_launch import (
     fortanix_launch_offer,
     launch_offer_facts,
 )
+from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
@@ -180,6 +181,7 @@ from trusted_router.provider_contracts import (
     DEEPSEEK_FLASH_1214,
     INPUT_ONLY_PROVIDER_MODELS,
     MAPLE_UNCENSORED_1214_MODEL_ID,
+    PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
 )
@@ -3214,6 +3216,9 @@ def _model_page(
     elif route_count == 1:
         route = endpoints[0]
         reach = f"{route['provider']} serves this model through TrustedRouter."
+        if model.id == PEANUT_ID:
+            first = "Low latency and high throughput for testing streaming clients."
+            reach = "Peanut runs inside the TrustedRouter gateway, with no extra network hop."
         if model.id in {"stepfun-ai/step-5-preview", "stepfun/step-5-preview"}:
             reach = (
                 f"{route['provider']} serves Step 5 Preview through TrustedRouter "
@@ -3316,6 +3321,11 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
             f"{_HERO_STARTER}reaches every model in the catalog."
         )
     name = provider.name
+    if provider.slug == "hixtube" and credits_model_count and _verified_route_model(provider) == PEANUT_ID:
+        return HERO_FREE_TO_START, (
+            "Test streaming with Hixtube Peanut, a low-latency, high-throughput text model "
+            "running inside TrustedRouter's GCP gateway."
+        )
     if credits_model_count >= 2:
         reach = f"reaches all {credits_model_count} {name} models, with the privacy posture shown on every route."
     elif credits_model_count == 1:
@@ -6155,6 +6165,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     if search_aliases and "uncensored" not in seo_name.casefold():
         snippet_name = f"{seo_name} (uncensored)"
     description = _model_detail_description(snippet_name, kind=str(model_view["kind"]))
+    if model.id == PEANUT_ID:
+        description = (
+            "Test streaming with Hixtube Peanut, a low-latency, high-throughput 15M text model "
+            "running inside TrustedRouter's GCP gateway."
+        )
     if model.id == FETCH_MODEL_ID:
         title = "DeepSeek Fetch API for Web Pages | Pricing and Examples"
         description = (
@@ -7802,6 +7817,8 @@ class _ModelPublisher:
 
 
 def _model_publisher(model: Model) -> _ModelPublisher:
+    if model.id == PEANUT_ID:
+        return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
     author = model.id.split("/", 1)[0]
     key = author.lower()
     if key in AUTHORS_NAMING_NO_MAKER:
@@ -8077,13 +8094,13 @@ def _endpoint_provider_views(
     """
     seen: set[str] = set()
     provider_views: list[_EndpointProviderView] = []
-    provider_slugs = [endpoint.provider for endpoint in endpoints] or [fallback_provider]
+    provider_slugs = [listing_provider(endpoint) for endpoint in endpoints] or [fallback_provider]
     for slug in provider_slugs:
         if slug in seen:
             continue
         seen.add(slug)
         provider = PROVIDERS.get(slug)
-        provider_endpoints = [endpoint for endpoint in endpoints if endpoint.provider == slug]
+        provider_endpoints = [endpoint for endpoint in endpoints if listing_provider(endpoint) == slug]
         provider_views.append(
             {
                 "name": provider.name if provider else slug,
@@ -8111,7 +8128,7 @@ def _endpoint_provider_views(
 
 def _verified_route_model(provider: Provider) -> str | None:
     """A single verified endpoint is not an operator-wide endorsement."""
-    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED}
+    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED, "hixtube": PEANUT_ID}
     if provider.slug not in scoped:
         return None
     from trusted_router.gateway_confidential_routes import gateway_supports_floor
@@ -8121,7 +8138,7 @@ def _verified_route_model(provider: Provider) -> str | None:
         return None
     for endpoint in endpoints_for_model(model.id):
         if (
-            endpoint.provider == provider.slug
+            listing_provider(endpoint) == provider.slug
             and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
             and gateway_supports_floor(endpoint, (PRIVACY_TIER_CONFIDENTIAL,))
         ):
@@ -8134,6 +8151,10 @@ def _provider_view(provider: Provider) -> dict[str, object]:
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
     verified_route_model = _verified_route_model(provider)
+    trusted_peanut = verified_route_model == PEANUT_ID and any(
+        endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
+        for ep in endpoints_for_model(PEANUT_ID)
+    )
     route_kind = "embedding" if verified_route_model == PHALA_QWEN_EMBED else "text"
     confidential_verified = (
         provider.slug != "trustedrouter"
@@ -8176,9 +8197,11 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "confidential_compute_label": _policy_label(provider.provider_confidential_compute),
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
         "verified_route_model": verified_route_model,
+        "trusted_peanut": trusted_peanut,
         "confidential_inference_verified": confidential_verified or verified_route_model is not None,
         "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
         "confidential_inference_label": (
+            "Trusted on Hixtube Peanut only" if trusted_peanut else
             f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
         ),
@@ -8257,6 +8280,11 @@ def _provider_faq_items(
             "TrustedRouter's attestation verifies the gateway, not every downstream model "
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
+        )
+    elif verified_route_model == PEANUT_ID:
+        e2ee_answer = (
+            "For Hixtube Peanut, TLS terminates in the same attested GCP gateway that runs the model. "
+            "No remote Hixtube server receives the text. This applies only to hixtube/peanut."
         )
     elif verified_route_model == PHALA_QWEN_EMBED:
         e2ee_answer = (
@@ -8390,13 +8418,14 @@ def _model_detail_view(
     )
     measured_by_provider = {str(row.get("provider")): row for row in measured_rows}
     for endpoint in endpoints:
+        slug = listing_provider(endpoint)
         ep_provider = PROVIDERS.get(endpoint.provider)
         endpoint_views.append(
             {
-                "provider": ep_provider.name if ep_provider else endpoint.provider,
-                "provider_slug": endpoint.provider,
-                "provider_href": f"/providers/{provider_page_slug(endpoint.provider)}",
-                "provider_logo_url": provider_logo_url(endpoint.provider),
+                "provider": PROVIDERS[slug].name if slug in PROVIDERS else slug,
+                "provider_slug": slug,
+                "provider_href": f"/providers/{provider_page_slug(slug)}",
+                "provider_logo_url": provider_logo_url(slug),
                 "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(
                     endpoint.prompt_price_microdollars_per_million_tokens,
                     include_zero=model_kind(model) in ("image", "video")
@@ -8429,7 +8458,7 @@ def _model_detail_view(
                 "precision": endpoint_precision_metadata(endpoint),
                 "geography": provider_geography(endpoint.provider),
                 "provider_policy_url": endpoint_provider_policy_url(endpoint),
-                "measured": measured_by_provider.get(endpoint.provider),
+                "measured": measured_by_provider.get(slug) or measured_by_provider.get(endpoint.provider),
             }
         )
     # Keep shared endpoint data price-first. Only the comparison table
@@ -9843,7 +9872,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
         endpoints = [
             endpoint
             for endpoint in _credits_endpoints(endpoints_for_model(model.id))
-            if endpoint.provider == provider_slug
+            if listing_provider(endpoint) == provider_slug
         ]
         if not endpoints:
             continue

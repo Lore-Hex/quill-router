@@ -1912,8 +1912,9 @@ MODELS[PEANUT_ID] = Model(
     published_completion_price_microdollars_per_million_tokens=_customer_price(0),
     documentation=ModelDocumentation(
         description=(
-            "A 15M-parameter model for testing API clients and streaming. It runs on the CPU "
-            "inside the TrustedRouter GCP gateway. It is not reliable for factual answers or instructions."
+            "Hixtube Peanut is a low-latency, high-throughput 15M-parameter model for testing "
+            "API clients and streaming. It runs inside the TrustedRouter GCP gateway, without "
+            "a network call to another provider. It is not reliable for factual answers or instructions."
         ),
         input_format="Plain text chat messages. Input and output share 2,048 tokens.",
         output_format="Text only, up to 1,024 tokens. No tools or structured output.",
