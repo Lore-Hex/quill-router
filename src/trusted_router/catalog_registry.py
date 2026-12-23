@@ -216,6 +216,9 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
 )
 from trusted_router.provider_contracts import (
     GCP_NATIVE_SPEECH,
+    PEANUT_ENDPOINT,
+    PEANUT_ID,
+    PEANUT_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
     STEALTH_RED_DOLPHIN,
 )
@@ -1895,6 +1898,34 @@ for _model_id, _upstream_id in _VIDEO_UPSTREAM_IDS.items():
 #              DEFAULT routing for Gemma was 502ing — drop gemini's Gemma routes.
 
 
+# The weights are part of the measured GCP gateway, not the remote Hixtube
+# pilot. Never merge a discovered provider into this first-party ID.
+for _key in [key for key, ep in MODEL_ENDPOINTS.items() if ep.model_id == PEANUT_ID]:
+    del MODEL_ENDPOINTS[_key]
+MODELS[PEANUT_ID] = Model(
+    id=PEANUT_ID, name="Hixtube Peanut", provider="trustedrouter",
+    upstream_id=PEANUT_NATIVE, context_length=2048, max_completion_tokens=1024,
+    supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
+    prompt_price_microdollars_per_million_tokens=_customer_price(0),
+    completion_price_microdollars_per_million_tokens=_customer_price(0),
+    published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
+    published_completion_price_microdollars_per_million_tokens=_customer_price(0),
+    documentation=ModelDocumentation(
+        description=(
+            "Hixtube Peanut is a low-latency, high-throughput 15M-parameter model for testing "
+            "API clients and streaming. It runs inside the TrustedRouter GCP gateway, without "
+            "a network call to another provider. It is not reliable for factual answers or instructions."
+        ),
+        input_format="Plain text chat messages. Input and output share 2,048 tokens.",
+        output_format="Text only, up to 1,024 tokens. No tools or structured output.",
+        example_input="Once upon a time",
+        example_output="There was a little house.",
+    ),
+)
+MODEL_ENDPOINTS[PEANUT_ENDPOINT] = replace(
+    _endpoint(MODELS[PEANUT_ID], usage_type="Credits"),
+    input_modalities=("text",), supported_parameters=("max_tokens",), max_completion_tokens=1024,
+)
 MODEL_ENDPOINTS = _apply_provider_manifest_expiry(MODEL_ENDPOINTS)
 # Operator holds block new admissions, not settlement of already-authorized
 # calls. Keep their last published tariffs outside every routable registry.

@@ -217,6 +217,23 @@ class PinnedAdmission(Admission):
 
 
 @dataclass(frozen=True, repr=False)
+class _PinnedCompletion:
+    """Immutable record of the exact terminal decision that released a slot."""
+
+    job: Job
+    shape: Shape
+    record_digest: str
+    admission_generation: int
+    completion_digest: str
+
+    def __post_init__(self) -> None:
+        _managed_work(self.job, self.shape)
+        _digest(self.record_digest)
+        _integer(self.admission_generation, 1, (1 << 63) - 1)
+        _digest(self.completion_digest)
+
+
+@dataclass(frozen=True, repr=False)
 class History:
     """Original accounting state for cleanup. Never conveys dispatch permission."""
 
@@ -257,6 +274,7 @@ _KINDS = {
     Slot: "batch_run_slot",
     Admission: "batch_run_admission",
     PinnedAdmission: "batch_run_admission",
+    _PinnedCompletion: "batch_run_completion",
     Permission: "batch_run_permission",
 }
 _NESTED: dict[type[Any], dict[str, type[Any]]] = {
@@ -267,6 +285,7 @@ _NESTED: dict[type[Any], dict[str, type[Any]]] = {
     Slot: {"binding": Binding, "shape": Shape},
     Admission: {"reservation": Reservation, "shape": Shape},
     PinnedAdmission: {"reservation": Reservation, "shape": Shape},
+    _PinnedCompletion: {"job": Job, "shape": Shape},
     Reservation: {"job": Job},
     Job: {"binding": Binding},
     Permission: {"binding": Binding},
@@ -342,7 +361,9 @@ class BatchRuns:
             raise RunRefused("missing run record")
         return result
 
-    def _save(self, tx: Any, key: str, value: Run | Slot | Admission | Permission) -> None:
+    def _save(
+        self, tx: Any, key: str, value: Run | Slot | Admission | Permission | _PinnedCompletion
+    ) -> None:
         version = 2 if type(value) is PinnedAdmission else 1
         self._store._write_entity_tx(tx, _KINDS[type(value)], key, {"v": version, "value": asdict(value)})
 
@@ -639,20 +660,55 @@ class BatchRuns:
     def close(
         self, job: Job, shape: Shape, *, record_completion: Callable[[Any], bool]
     ) -> Admission:
-        """Release capacity once, atomically with authoritative completion."""
+        """Release capacity once. Only close_pinned verifies a completion receipt."""
+        return self._close(job, shape, record_completion, None)
+
+    def close_pinned(
+        self, job: Job, shape: Shape, *, record_digest: str, admission_generation: int,
+        completion_digest: str, record_completion: Callable[[Any], bool],
+    ) -> PinnedAdmission:
+        """Close a managed reservation, acknowledging only an exact retry.
+
+        The trusted caller authenticates the original storage generation and
+        supplies a stable digest of the terminal evidence. Before first close
+        the callback must verify that evidence and reconciliation and stage
+        the matching completion in this transaction. It can run again after
+        a conflict. Neither object absence nor a refund establishes completion.
+
+        Retain the receipt alongside the admission. Never reconstruct it from
+        a retry, even for work previously closed by the general close method.
+        """
+        receipt = _PinnedCompletion(job, shape, record_digest, admission_generation, completion_digest)
+        result = self._close(job, shape, record_completion, receipt)
+        if not isinstance(result, PinnedAdmission):
+            raise RunRefused("missing work pin")
+        return result
+
+    def _close(
+        self, job: Job, shape: Shape, record_completion: Callable[[Any], bool],
+        receipt: _PinnedCompletion | None,
+    ) -> Admission:
         def finish(tx: Any, _: _Sample) -> Admission:
             run = self._owned(tx, job.binding)
             saved = self._require_admission(tx, job.batch_id)
             self._match(tx, run, job, shape, saved)
+            key = self._batch(job.batch_id)
+            if receipt is not None:
+                self._check(saved, job, shape, record_digest=receipt.record_digest)
+                previous = self._read(tx, _PinnedCompletion, key)
+                expected = receipt if saved.reservation.closed else None
+                if previous != expected:
+                    raise RunRefused("completion receipt mismatch")
             updated, closed = run.close(job, saved.reservation)
             if saved.reservation.closed:
                 return saved
             result = replace(saved, reservation=closed)
-            key = _scope(job.binding)
             if record_completion(tx) is not True:
                 raise RunRefused("completion incomplete")
-            self._save(tx, key, updated)
-            self._save(tx, self._batch(job.batch_id), result)
+            if receipt is not None:
+                self._save(tx, key, receipt)
+            self._save(tx, _scope(job.binding), updated)
+            self._save(tx, key, result)
             return result
 
         return self._transact(finish)

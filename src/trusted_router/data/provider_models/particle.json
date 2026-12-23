@@ -25,9 +25,7 @@
       "routable": true,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 900000,
-      "cached_input_token_price_per_m": 3000,
-      "unserved_hold_count": 2,
-      "unserved_lifted_at": "2026-12-19T01:46:06Z"
+      "cached_input_token_price_per_m": 3000
     },
     {
       "display_name": "deepseek-ai/deepseek-v41-flash-1017",

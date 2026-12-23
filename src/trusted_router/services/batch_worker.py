@@ -15,7 +15,7 @@ from typing import Any
 
 from trusted_router.sealed_ready import ReadyPlan, _is_precise_utc_datetime
 from trusted_router.sealed_start import Hold
-from trusted_router.services import batch_booking, batch_creator, batch_manifest
+from trusted_router.services import batch_booking, batch_creator, batch_frame, batch_manifest
 from trusted_router.services.batch_booking import Booking
 from trusted_router.services.batch_classification import Pin
 from trusted_router.services.batch_dispatch import DispatchIssuer, DispatchQuery, signed_dispatch
@@ -151,6 +151,14 @@ class ProvisionedDispatch:
         pin = next((p for p in self.pins if p.boot_id == query.boot_id), None)
         if pin is None or pin.valid_until < query.expires_at or pin.image_digest not in self.accepted_images:
             return False
+
+        # The signed query and booking can agree on the wrong item. Derive
+        # the digest before route rewriting from this attempt's verified manifest.
+        request_digest = batch_frame._restricted_request_digest(
+            manifest.job, manifest.shape, query.index,
+        )
+        if not hmac.compare_digest(request_digest, query.request_sha256):
+            return False
         terms = self.resolve(tx, manifest, pin, query.index)
         if type(terms) is not WorkerTerms or type(terms.live) is not LiveApproval:
             return False
@@ -167,6 +175,8 @@ class ProvisionedDispatch:
         route = batch_manifest.route_digest(terms.provider, terms.model, terms.revision, scope.unit_maximum)
         if (
             booking.job != manifest.job or booking.budget != plan.budget
+            or booking.index != query.index
+            or not hmac.compare_digest(request_digest, booking.request_sha256)
             or not hmac.compare_digest(route, manifest.route_digest)
             or not hmac.compare_digest(route, live.route_digest)
             or not hmac.compare_digest(route, booking.route_sha256)

@@ -52,6 +52,7 @@ from tests.shadow_health_cold_start_simulation import (
     simulate_lifecycle,
 )
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
+from trusted_router.async_settle_shadow_health_state import SLOT_US
 from trusted_router.async_settle_shadow_v2_a1_health import (
     PUBLISHER_SLOT_TRACE,
     validate_publisher_traces,
@@ -1305,6 +1306,12 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
                 while publisher.follower_stagger(svc.journal.boot, first_slot, False) != index*.09:
                     candidate += 1
                     svc.journal.boot = f"realtime-{index}-{candidate}"
+        # Construction opens a UTC day before the first tick. If the wait
+        # crosses midnight, the lifecycle also accounts for that day's tail.
+        startup_slots = {
+            svc.journal.boot: next(iter(svc.counters.values()))["started_at_us"] // SLOT_US
+            for svc in services
+        }
         await probe.sleep_until(first_slot*2)
         started = time.monotonic()
         if stall is not None:
@@ -1328,6 +1335,7 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         stall=probe.summary(overran=stopped_at >= (first_slot+slots)*2,
                             start_late=start_late, stop_late=stopped_at-stop_at))
     return SimpleNamespace(result=result, traces=traces, db=db, services=services, deliveries=deliveries,
+        startup_slots=startup_slots,
         publisher=publisher, first_slot=first_slot, slots=slots, releases=releases, diagnostics=diagnostics)
 
 
@@ -1362,15 +1370,49 @@ def check_real_threads_invariants(run):
                 last_slot=rows[-1]["slot"] if rows else None)
 
 
+def check_owner_slots(traces, startup_slots, first_slot, slots):
+    """Check the exact owner/slot pairs, including any pre-midnight misses."""
+    slots_per_day = 86_400_000_000 // SLOT_US
+    midnight = first_slot - first_slot % slots_per_day
+    expected = {(boot, slot) for boot in startup_slots for slot in range(first_slot, first_slot + slots)}
+    prior = {(boot, slot) for boot, start in startup_slots.items() for slot in range(start, midnight)}
+    assert len(traces) == len(expected) + len(prior)
+    assert {(t["boot"], t["slot"]) for t in traces} == expected | prior
+    for t in traces:
+        if t["slot"] < first_slot:
+            assert t["outcome"] == "missed" and t["rpc_count"] == 0
+
+
+def test_owner_slots_across_utc_midnight():
+    midnight = 898992000  # 2026-12-23 00:00 UTC, the boundary in CI run 51200502722.
+    starts = {"early": midnight-2, "late": midnight-1, "today": midnight}
+    current = [dict(boot=boot, slot=midnight+1, outcome="lost_claim") for boot in starts]
+    previous = [dict(boot=boot, slot=slot, outcome="missed", rpc_count=0)
+                for boot, start in starts.items() for slot in range(start, midnight)]
+    for first in (midnight, midnight+1):
+        measured = [dict(t, slot=first) for t in current]
+        check_owner_slots(previous + measured, starts, first, 1)
+        for bad in (previous[1:] + measured, previous + measured[:-1], previous + measured + measured[:1],
+                    [dict(previous[0], outcome="published"), *previous[1:], *measured],
+                    [dict(previous[0], rpc_count=1), *previous[1:], *measured],
+                    [dict(previous[0], slot=midnight-3), *previous[1:], *measured]):
+            with pytest.raises(AssertionError):
+                check_owner_slots(bad, starts, first, 1)
+    with pytest.raises(AssertionError):
+        check_owner_slots([*current, dict(current[0], slot=midnight)],
+                          dict.fromkeys(starts, midnight), midnight+1, 1)
+
+
 def check_real_threads_progress(run):
     """Progress in the real slots, which a host that stops this process can
-    hold up: every owner traced each slot and no other, two or more worker
+    hold up: every owner traced each expected slot, two or more worker
     threads reached the database, a claim committed and an owner published,
     another lost the claim, and every owner had a reply delivered."""
     traces, db, services, deliveries = run.traces, run.db, run.services, run.deliveries
     first_slot, slots = run.first_slot, run.slots
-    assert len(traces) == len(services)*slots
-    assert {t["slot"] for t in traces} == set(range(first_slot, first_slot+slots))
+    assert set(run.startup_slots) == {svc.journal.boot for svc in services}
+    assert len(run.startup_slots) == len(services)
+    check_owner_slots(traces, run.startup_slots, first_slot, slots)
     assert len(db.worker_threads) >= 2
     assert any(t["outcome"] == "published" for t in traces)
     assert db.claim_commits > 0

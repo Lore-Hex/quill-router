@@ -98,6 +98,44 @@ def test_negative_price_page_revalidated_once_and_still_checked(monkeypatch):
     assert requests == [{}, {"extra_headers": {"Cache-Control": "no-cache"}}]
 
 
+def test_glm_flash_ultrafast_requires_live_router_and_distinct_price(monkeypatch):
+    standard = "z-ai/glm-5.3-flash"
+    ultra = standard + "-ultrafast"
+    native = "accounts/fireworks/routers/glm-5p3-flash-ultrafast"
+    rows = [{"id": fireworks.UPSTREAM_ID_MAP[mid]} for mid in {*fireworks.EXPECTED_MODELS, standard}]
+    monkeypatch.setattr(fireworks, "UPSTREAM_ID_MAP", dict(fireworks.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(fireworks, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(fireworks, "_live_model_rows", lambda: rows)
+    monkeypatch.setattr(fireworks, "fetch_provider", lambda **kwargs: ProviderPricingResult(
+        slug="fireworks", prices={mid: _price() for mid in (*fireworks.EXPECTED_MODELS, standard)},
+        source="deterministic", fetched_url=fireworks.URL,
+    ))
+    pages = {}
+    monkeypatch.setattr(fireworks, "fetch_html", pages.__getitem__)
+    assert ultra not in fireworks.fetch().prices
+    rows.append({"id": native, "supports_chat": True, "supports_tools": True, "supports_image_input": True})
+    pages[fireworks.GLM53_FLASH_URL] = (
+        native + "<button>Standard Uncached Input $0.15 /M Cached Input $0.03 /M Output $0.50 /M</button>"
+    )
+    with pytest.raises(RuntimeError, match="expected one Ultra-fast"):
+        fireworks.fetch()
+    pages[fireworks.GLM53_FLASH_URL] += (
+        "<button>Ultra-fast Preview Uncached Input $0.375 /M Cached Input $0.075 /M Output $1.25 /M</button>"
+    )
+    prices = fireworks.fetch().prices
+    assert prices[standard] == _price()
+    assert prices[ultra] == ModelPrice(375000, 1250000, prompt_cached_micro_per_m=75000)
+    entry = fireworks._DISCOVERED_MANIFEST_ROWS[ultra]
+    assert entry["upstream_id"] == native
+    assert entry["pricing_source"] == fireworks.GLM53_FLASH_URL
+    assert entry["supported_features"] == ["tools"]
+    assert entry["input_modalities"] == ["text", "image"]
+    parsed = fireworks_parser.parse(
+        f"| [GLM 5.3 Flash Ultra-fast (Preview)]({fireworks.GLM53_FLASH_URL}) | $0.375 / $0.075 / $1.25 |"
+    )
+    assert parsed[ultra]["prompt_cached_micro_per_m"] == 75000 and standard not in parsed
+
+
 def test_1214_uses_each_live_modes_own_card(monkeypatch):
     model = "deepseek/deepseek-v4.1-flash-1214"
     ultra = model + "-ultrafast"

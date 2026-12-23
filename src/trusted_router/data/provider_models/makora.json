@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-22T14:46:57Z",
+  "generated_at": "2026-12-23T13:21:24Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27,
   "models": [
@@ -567,7 +567,10 @@
       ],
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "missing_since": "2026-12-22",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "qwen/qwen3.8-flash-next",
@@ -650,7 +653,10 @@
       ],
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 1170000,
-      "cached_input_token_price_per_m": 5800
+      "cached_input_token_price_per_m": 5800,
+      "missing_since": "2026-12-22",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "XiaomiMiMo/MiMo-V2.6-Flash-RL",
@@ -693,7 +699,10 @@
       ],
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 280000,
-      "cached_input_token_price_per_m": 60000
+      "cached_input_token_price_per_m": 60000,
+      "missing_since": "2026-12-22",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "tencent/Hy4-preview",
@@ -943,7 +952,10 @@
       ],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 340000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "missing_since": "2026-12-22",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-31B-it",
@@ -986,7 +998,10 @@
       ],
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 340000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "missing_since": "2026-12-23",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "inclusionAI/Ling-3.2-flash",

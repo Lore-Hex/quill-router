@@ -484,6 +484,8 @@ def test_real_generation_consumer_inventory(monkeypatch, clock):
         assert ("changes" if before[consumer] != after[consumer] else "unchanged") == expected, (
             consumer
         )
+    # Discovery runs in each snapshot's own hour and finds the probe's workspace.
+    assert after["retirement discovery"] == before["retirement discovery"] + 1
     assert before["public analytics freshness"]["seconds_since_last_delivery"] is None
     assert isinstance(after["public analytics freshness"]["seconds_since_last_delivery"], (int, float))
     assert before["all-traffic coverage"]["windows"]["24h"]["coverage"] == 0.5

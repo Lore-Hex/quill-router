@@ -838,8 +838,9 @@ def _heartbeat_gateway_sync(
     if fastpath_marks.marks_heartbeats(authorization.lease_mark):
         # A second-marked stream's heartbeats live in the lease (section 5.2,
         # step 12): skip the row transaction, run Python's pure checks, and ask
-        # the owner directly.
-        compared.came_to("heartbeat_marked")
+        # the owner directly. Only an actual owner verdict counts as
+        # heartbeat_marked; a Python refusal before asking the owner ends as
+        # not_asked so pure-check refusals never pass a size count.
         pure_result = evaluate_heartbeat_pure(
             authorization,
             seq=body.seq,
@@ -848,6 +849,9 @@ def _heartbeat_gateway_sync(
             stream=body.stream,
         )
         if not pure_result.accepted or pure_result.running_micro is None or pure_result.cap_micro is None:
+            from trusted_router.services import fastpath_heartbeat
+
+            fastpath_heartbeat.ended(compared, "not_asked", authorization.id, seq=int(body.seq))
             raise _heartbeat_rejection(
                 str(pure_result.reason), send_refusal_header=send_refusal_header
             )
@@ -873,6 +877,9 @@ def _heartbeat_gateway_sync(
             "cap_micro": cap_micro,
             "running_micro": running_micro,
         }
+    held_back_hour = fastpath_marks.heartbeat_held_back_hour(settings, authorization)
+    if held_back_hour is not None:
+        compared.mark_held_back(held_back_hour)
     result = heartbeat(
         authorization_id=body.authorization_id,
         seq=body.seq,
@@ -1002,14 +1009,90 @@ def _forward_leased_heartbeat(
         fastpath_heartbeat.record_owner_rules(
             compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
         )
+    req_seq = int(body.seq)
     if forwarded.deadline is not None:
+        if owner_enforced:
+            answer = forwarded.answer
+            hold = answer.hold if answer is not None else None
+            # Second-marked requests always send counts, endpoint, and Tell.
+            # Validate the accepted snapshot and prior sequence against the
+            # request (fastpath/internal/owner/requests.go) without changing
+            # the client response.
+            if (
+                answer is not None
+                and hold is not None
+                and hold.rule is None
+                and (0 if req_seq == 1 else 1) <= hold.before <= req_seq
+                and hold.counts == counts
+                and hold.endpoint == body.selected_endpoint_id
+            ):
+                compared.came_to("heartbeat_marked")
+            elif compared.came_to("differs"):
+                fastpath_heartbeat.say(
+                    logging.ERROR,
+                    "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
+                    "row_before=marked owner_before=%s row=marked owner=%s",
+                    authorization.id,
+                    req_seq,
+                    hold.before if hold is not None else "unsaid",
+                    answer.status if answer is not None else "none",
+                )
         return fastpath_heartbeat.epoch_millis(forwarded.deadline), forwarded.replay
     if forwarded.reason is not None:
+        if owner_enforced:
+            # Classify second-marked rejections by the underlying front-door
+            # status under section 8: only owner verdicts on an open hold with
+            # a possible prior sequence and no snapshot fields earn
+            # heartbeat_marked; decided and deadline_passed are counted apart;
+            # invalid and impossible refusals are differs.
+            answer = forwarded.answer
+            status = answer.status if answer is not None else None
+            hold = answer.hold if answer is not None else None
+            valid_refusal = (
+                hold is not None
+                and hold.counts is None
+                and hold.endpoint is None
+                and (
+                    (status == _fastpath.STALE and hold.rule == "stale_seq" and hold.before >= max(1, req_seq))
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "endpoint_mismatch"
+                        and req_seq > 1
+                        and hold.before < req_seq
+                    )
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "usage_regression"
+                        and 1 <= hold.before < req_seq
+                    )
+                )
+            )
+            if valid_refusal:
+                compared.came_to("heartbeat_marked")
+            elif status == _fastpath.DECIDED:
+                fastpath_heartbeat.ended(compared, "decided", authorization.id, seq=req_seq)
+            elif status == _fastpath.DEADLINE_PASSED:
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
+            elif status in {_fastpath.INVALID, _fastpath.STALE, _fastpath.REJECTED}:
+                if compared.came_to("differs"):
+                    fastpath_heartbeat.say(
+                        logging.ERROR,
+                        "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
+                        "row_before=marked owner_before=%s row=marked owner=%s",
+                        authorization.id,
+                        req_seq,
+                        hold.before if hold is not None else "unsaid",
+                        hold.rule if hold is not None and hold.rule is not None else status,
+                    )
+            else:
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
         raise _heartbeat_rejection(
             forwarded.reason,
             by="owner",
             send_refusal_header=settings.fastpath_marked_heartbeats,
         )
+    if owner_enforced:
+        fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=int(body.seq))
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
     if forwarded.owner_retry:

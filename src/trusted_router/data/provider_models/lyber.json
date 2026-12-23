@@ -245,7 +245,7 @@
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-22T14:46:57Z",
+  "generated_at": "2026-12-23T13:21:24Z",
   "price_scale": "microdollars_per_million",
   "model_count": 9
 }
