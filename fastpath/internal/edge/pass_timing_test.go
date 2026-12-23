@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4767,153 +4768,163 @@ func (w *selectiveBlockWriter) all() string {
 	return strings.Join(w.lines, "")
 }
 
+// TestBlockedDefaultTimingWriteDoesNotBlockNetHTTPStandardLogger checks that
+// the default timing logger is not Go's standard logger, so a held timing
+// line holds no lock that net/http's own log line takes. Its writer lets
+// other lines through while a timing line is held, which standard error does
+// not: that a full standard error holds every writer is the runbook's.
 func TestBlockedDefaultTimingWriteDoesNotBlockNetHTTPStandardLogger(t *testing.T) {
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
+	// In a bubble, so the transports' own waits (the 50 ms for a request's
+	// write to report done before its connection is reused) and the hang
+	// guards below are on the bubble's clock.
+	bubble.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
 
-	sw := &selectiveBlockWriter{
-		timingEntered:   make(chan struct{}),
-		unsolicitedSeen: make(chan struct{}),
-		release:         release,
-	}
-	origOut := log.Writer()
-	t.Cleanup(func() { log.SetOutput(origOut) })
-	log.SetOutput(sw)
+		sw := &selectiveBlockWriter{
+			timingEntered:   make(chan struct{}),
+			unsolicitedSeen: make(chan struct{}),
+			release:         release,
+		}
+		origOut := log.Writer()
+		t.Cleanup(func() { log.SetOutput(origOut) })
+		log.SetOutput(sw)
 
-	upPipe := newPipeListener(10421)
-	sendExtra := make(chan struct{})
-	closeExtra := sync.OnceFunc(func() { close(sendExtra) })
-	var reqCount atomic.Int32
-	var srvWG sync.WaitGroup
-	srvWG.Add(1)
-	go func() {
-		defer srvWG.Done()
-		for {
-			conn, err := upPipe.Accept()
-			if err != nil {
-				return
-			}
-			srvWG.Add(1)
-			go func(c net.Conn) {
-				defer srvWG.Done()
-				defer c.Close()
-				br := bufio.NewReader(c)
-				for {
-					req, err := http.ReadRequest(br)
-					if err != nil {
-						return
-					}
-					_, _ = io.ReadAll(req.Body)
-					_ = req.Body.Close()
-					n := reqCount.Add(1)
-					if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"); err != nil {
-						return
-					}
-					if n == 2 {
-						<-sendExtra
-						// Send unsolicited bytes after the declared response
-						// length so net/http's readLoop logs via the standard
-						// logger while holding pc.mu.
-						_, _ = io.WriteString(c, "EXTRA\r\n")
-						return
-					}
+		upPipe := newPipeListener(10421)
+		sendExtra := make(chan struct{})
+		closeExtra := sync.OnceFunc(func() { close(sendExtra) })
+		var reqCount atomic.Int32
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			for {
+				conn, err := upPipe.Accept()
+				if err != nil {
+					return
 				}
-			}(conn)
+				srvWG.Add(1)
+				go func(c net.Conn) {
+					defer srvWG.Done()
+					defer c.Close()
+					br := bufio.NewReader(c)
+					for {
+						req, err := http.ReadRequest(br)
+						if err != nil {
+							return
+						}
+						_, _ = io.ReadAll(req.Body)
+						_ = req.Body.Close()
+						n := reqCount.Add(1)
+						if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"); err != nil {
+							return
+						}
+						if n == 2 {
+							<-sendExtra
+							// Send unsolicited bytes after the declared response
+							// length so net/http's readLoop logs via the standard
+							// logger while holding pc.mu.
+							_, _ = io.WriteString(c, "EXTRA\r\n")
+							return
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		target, err := url.Parse("http://" + upPipe.Addr().String())
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
+		upTr := NewTransport(upPipe.dial)
 
-	target, err := url.Parse("http://" + upPipe.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	upTr := NewTransport(upPipe.dial)
+		// Logf is nil, so New gives pass timing its own logger rather than the
+		// standard logger.
+		e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Transport: upTr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.passes.slow = -1
 
-	// Logf is nil, so New gives pass timing its own logger rather than the
-	// standard logger.
-	e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Transport: upTr})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.passes.slow = -1
+		edgeSrv, edgePipe := newPipeServer(10422, false, nil, e)
+		clientTr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: edgePipe.dial}
+		client := &http.Client{Timeout: 10 * time.Second, Transport: clientTr}
 
-	edgeSrv, edgePipe := newPipeServer(10422, false, nil, e)
-	clientTr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: edgePipe.dial}
-	client := &http.Client{Timeout: 10 * time.Second, Transport: clientTr}
+		t.Cleanup(func() {
+			closeExtra()
+			unblock()
+			clientTr.CloseIdleConnections()
+			edgeSrv.Close()
+			upTr.CloseIdleConnections()
+			_ = upPipe.Close()
+			srvWG.Wait()
+			e.FlushPasses()
+		})
 
-	t.Cleanup(func() {
+		send := func() error {
+			req, err := http.NewRequest(http.MethodPost, edgeSrv.URL+authorizePath, strings.NewReader(authorizeBody))
+			if err != nil {
+				return err
+			}
+			req.Header.Set(TokenHeader, token)
+			resp, err := client.Do(req)
+			if err != nil {
+				return err
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("status = %d, want 200", resp.StatusCode)
+			}
+			return nil
+		}
+
+		// Pass 1 triggers a slow timing write that blocks inside sw.Write.
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-sw.timingEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("default timing writer did not enter blocked write")
+		}
+
+		// Pass 2 reuses the keep-alive connection and returns it to the idle pool.
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
 		closeExtra()
+
+		// net/http must log the unsolicited bytes through the standard logger
+		// without blocking on the held timing logger, and Pass 3 must complete
+		// while the timing write is still blocked.
+		select {
+		case <-sw.unsolicitedSeen:
+		case <-time.After(10 * time.Second):
+			t.Fatal("net/http unsolicited response log blocked on standard logger while timing write was held")
+		}
+
+		req3Done := make(chan error, 1)
+		go func() { req3Done <- send() }()
+		select {
+		case err := <-req3Done:
+			if err != nil {
+				t.Fatalf("request 3 failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("request 3 blocked on idle pool while timing write was held")
+		}
+
 		unblock()
-		clientTr.CloseIdleConnections()
-		edgeSrv.Close()
-		upTr.CloseIdleConnections()
-		_ = upPipe.Close()
-		srvWG.Wait()
 		e.FlushPasses()
+		all := sw.all()
+		if !strings.Contains(all, slowPrefix) {
+			t.Fatalf("missing timing line in output: %s", all)
+		}
+		if !strings.Contains(all, "Unsolicited response received on idle HTTP channel") {
+			t.Fatalf("missing unsolicited response line in output: %s", all)
+		}
 	})
-
-	send := func() error {
-		req, err := http.NewRequest(http.MethodPost, edgeSrv.URL+authorizePath, strings.NewReader(authorizeBody))
-		if err != nil {
-			return err
-		}
-		req.Header.Set(TokenHeader, token)
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("status = %d, want 200", resp.StatusCode)
-		}
-		return nil
-	}
-
-	// Pass 1 triggers a slow timing write that blocks inside sw.Write.
-	if err := send(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-sw.timingEntered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("default timing writer did not enter blocked write")
-	}
-
-	// Pass 2 reuses the keep-alive connection and returns it to the idle pool.
-	if err := send(); err != nil {
-		t.Fatal(err)
-	}
-	closeExtra()
-
-	// net/http must log the unsolicited bytes through the standard logger
-	// without blocking on the held timing logger, and Pass 3 must complete
-	// while the timing write is still blocked.
-	select {
-	case <-sw.unsolicitedSeen:
-	case <-time.After(10 * time.Second):
-		t.Fatal("net/http unsolicited response log blocked on standard logger while timing write was held")
-	}
-
-	req3Done := make(chan error, 1)
-	go func() { req3Done <- send() }()
-	select {
-	case err := <-req3Done:
-		if err != nil {
-			t.Fatalf("request 3 failed: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("request 3 blocked on idle pool while timing write was held")
-	}
-
-	unblock()
-	e.FlushPasses()
-	all := sw.all()
-	if !strings.Contains(all, slowPrefix) {
-		t.Fatalf("missing timing line in output: %s", all)
-	}
-	if !strings.Contains(all, "Unsolicited response received on idle HTTP channel") {
-		t.Fatalf("missing unsolicited response line in output: %s", all)
-	}
 }
 
 type writeCountConn struct {
@@ -5924,15 +5935,19 @@ func TestDialTLSContextSettingsAndHooks(t *testing.T) {
 		})
 	})
 
-	t.Run("ServerName defaults from address unless set and NextProtos is http/1.1 only", func(t *testing.T) {
+	t.Run("ServerName defaults from address unless set and ALPN is main's without h2", func(t *testing.T) {
 		for _, tc := range []struct {
 			name           string
 			port           int
+			noConfig       bool
 			configuredName string
 			wantServerName string
+			wantProtos     []string
 		}{
-			{"defaults from address", 10463, "", "upstream.internal"},
-			{"preserves configured ServerName", 10464, "custom.internal", "custom.internal"},
+			{"defaults from address", 10463, false, "", "upstream.internal", []string{"http/1.1"}},
+			{"preserves configured ServerName", 10464, false, "custom.internal", "custom.internal", []string{"http/1.1"}},
+			// Production sets no TLS config: no ALPN, as main's transport.
+			{"no config offers no protocols", 10465, true, "", "upstream.internal", nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bubble.Test(t, func(t *testing.T) {
@@ -5962,9 +5977,11 @@ func TestDialTLSContextSettingsAndHooks(t *testing.T) {
 					t.Cleanup(srv.Close)
 
 					tr := NewTransport(pl.dial)
-					tr.TLSClientConfig = &tls.Config{
-						ServerName: tc.configuredName,
-						NextProtos: []string{"h2", "http/1.1"},
+					if !tc.noConfig {
+						tr.TLSClientConfig = &tls.Config{
+							ServerName: tc.configuredName,
+							NextProtos: []string{"h2", "http/1.1"},
+						}
 					}
 					t.Cleanup(tr.CloseIdleConnections)
 
@@ -5981,8 +5998,8 @@ func TestDialTLSContextSettingsAndHooks(t *testing.T) {
 						if seen.serverName != tc.wantServerName {
 							t.Fatalf("TLS ServerName = %q, want %q", seen.serverName, tc.wantServerName)
 						}
-						if !slices.Equal(seen.protos, []string{"http/1.1"}) {
-							t.Fatalf("TLS NextProtos = %v, want [http/1.1]", seen.protos)
+						if !slices.Equal(seen.protos, tc.wantProtos) {
+							t.Fatalf("TLS NextProtos = %v, want %v", seen.protos, tc.wantProtos)
 						}
 					default:
 						t.Fatalf("TLS server saw no ClientHello (RoundTrip err=%v)", err)
@@ -8580,7 +8597,14 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 			req1 := tc.makeReq1(srv.URL + path)
 			req1.Header.Set(TokenHeader, token)
 			req1 = req1.WithContext(httptrace.WithClientTrace(req1.Context(), &httptrace.ClientTrace{
-				Got100Continue: func() { got100.Store(true) },
+				// Got1xxResponse sees a 100 the request did not ask for, which
+				// Got100Continue does not.
+				Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+					if code == http.StatusContinue {
+						got100.Store(true)
+					}
+					return nil
+				},
 			}))
 			reqNum.Store(1)
 			resp1, err := client.Do(req1)
@@ -9881,6 +9905,7 @@ func TestUpgradeHalfCloseMatchesMain(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			_, _ = io.ReadAll(r.Body)
 			conn, brw, err := http.NewResponseController(w).Hijack()
 			if err != nil {
 				upErr <- err
@@ -9914,147 +9939,187 @@ func TestUpgradeHalfCloseMatchesMain(t *testing.T) {
 		})
 	}
 
-	t.Run("tcp_101_half_close_reads_upstream_reply", func(t *testing.T) {
-		upErr := make(chan error, 1)
-		upSrv := httptest.NewServer(upgradeHandler(upErr))
-		t.Cleanup(upSrv.Close)
+	for _, timed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tcp_101_half_close_reads_upstream_reply_timed_%t", timed), func(t *testing.T) {
+			upErr := make(chan error, 1)
+			upSrv := httptest.NewServer(upgradeHandler(upErr))
+			t.Cleanup(upSrv.Close)
 
-		target, err := url.Parse(upSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tr := NewTransport(nil)
-		t.Cleanup(tr.CloseIdleConnections)
-		e, err := New(Config{
-			Token:     token,
-			Upstream:  target,
-			Boots:     &boots{},
-			Transport: tr,
-			Logf:      func(string, ...any) {},
+			target, err := url.Parse(upSrv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := NewTransport(nil)
+			t.Cleanup(tr.CloseIdleConnections)
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			served := make(chan struct{}, 1)
+			edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				e.ServeHTTP(w, r)
+				served <- struct{}{}
+			}))
+			t.Cleanup(edgeSrv.Close)
+
+			conn, err := net.Dial("tcp", edgeSrv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			tcpConn, ok := conn.(*net.TCPConn)
+			if !ok {
+				t.Fatalf("dialed conn = %T, want *net.TCPConn", conn)
+			}
+			if err := tcpConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
+				"Host: edge.internal\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Upgrade: echo\r\n\r\n"
+			if timed {
+				req = settleUpgrade
+			}
+			if _, err := io.WriteString(tcpConn, req); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(tcpConn)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read 101 response: %v", err)
+			}
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if _, err := io.WriteString(tcpConn, "hello-tcp\n"); err != nil {
+				t.Fatalf("write command: %v", err)
+			}
+			if err := tcpConn.CloseWrite(); err != nil {
+				t.Fatalf("CloseWrite: %v", err)
+			}
+			reply, err := io.ReadAll(br)
+			if err != nil {
+				t.Fatalf("read reply after half-close: %v", err)
+			}
+			if string(reply) != "reply:hello-tcp\n" {
+				t.Fatalf("reply = %q, want %q", reply, "reply:hello-tcp\n")
+			}
+			if err := <-upErr; err != nil {
+				t.Fatalf("upstream error: %v", err)
+			}
+			select {
+			case <-served:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the edge's handler did not return")
+			}
+			e.FlushPasses()
+			if c := e.SettlePassCounts(); timed && (c.Passes != 1 || c.Status["101"] != 1 || c.Aborted != 0 || c.Cut != 0) {
+				t.Fatalf("counts = %+v, want one 101 pass neither aborted nor cut", c)
+			} else if !timed && c.Passes != 0 {
+				t.Fatalf("counts = %+v, want no settle pass", c)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.FlushPasses)
+	}
 
-		edgeSrv := httptest.NewServer(e)
-		t.Cleanup(edgeSrv.Close)
+	for _, timed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls_101_half_close_reads_upstream_reply_timed_%t", timed), func(t *testing.T) {
+			upErr := make(chan error, 1)
+			upSrv := httptest.NewTLSServer(upgradeHandler(upErr))
+			t.Cleanup(upSrv.Close)
 
-		conn, err := net.Dial("tcp", edgeSrv.Listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		tcpConn, ok := conn.(*net.TCPConn)
-		if !ok {
-			t.Fatalf("dialed conn = %T, want *net.TCPConn", conn)
-		}
-		if err := tcpConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
+			target, err := url.Parse(upSrv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := NewTransport(nil)
+			tr.TLSClientConfig = upSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			t.Cleanup(tr.CloseIdleConnections)
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
 
-		req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
-			"Host: edge.internal\r\n" +
-			"Connection: Upgrade\r\n" +
-			"Upgrade: echo\r\n\r\n"
-		if _, err := io.WriteString(tcpConn, req); err != nil {
-			t.Fatal(err)
-		}
-		br := bufio.NewReader(tcpConn)
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("read 101 response: %v", err)
-		}
-		if resp.StatusCode != http.StatusSwitchingProtocols {
-			t.Fatalf("status = %d, want 101", resp.StatusCode)
-		}
-		if _, err := io.WriteString(tcpConn, "hello-tcp\n"); err != nil {
-			t.Fatalf("write command: %v", err)
-		}
-		if err := tcpConn.CloseWrite(); err != nil {
-			t.Fatalf("CloseWrite: %v", err)
-		}
-		reply, err := io.ReadAll(br)
-		if err != nil {
-			t.Fatalf("read reply after half-close: %v", err)
-		}
-		if string(reply) != "reply:hello-tcp\n" {
-			t.Fatalf("reply = %q, want %q", reply, "reply:hello-tcp\n")
-		}
-		if err := <-upErr; err != nil {
-			t.Fatalf("upstream error: %v", err)
-		}
-	})
+			served := make(chan struct{}, 1)
+			edgeSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				e.ServeHTTP(w, r)
+				served <- struct{}{}
+			}))
+			t.Cleanup(edgeSrv.Close)
 
-	t.Run("tls_101_half_close_reads_upstream_reply", func(t *testing.T) {
-		upErr := make(chan error, 1)
-		upSrv := httptest.NewTLSServer(upgradeHandler(upErr))
-		t.Cleanup(upSrv.Close)
+			clientTLS := edgeSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			tlsConn, err := tls.Dial("tcp", edgeSrv.Listener.Addr().String(), clientTLS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tlsConn.Close()
+			if err := tlsConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 
-		target, err := url.Parse(upSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tr := NewTransport(nil)
-		tr.TLSClientConfig = upSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-		t.Cleanup(tr.CloseIdleConnections)
-		e, err := New(Config{
-			Token:     token,
-			Upstream:  target,
-			Boots:     &boots{},
-			Transport: tr,
-			Logf:      func(string, ...any) {},
+			req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
+				"Host: edge.internal\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Upgrade: echo\r\n\r\n"
+			if timed {
+				req = settleUpgrade
+			}
+			if _, err := io.WriteString(tlsConn, req); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(tlsConn)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read 101 response over TLS: %v", err)
+			}
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if _, err := io.WriteString(tlsConn, "hello-tls\n"); err != nil {
+				t.Fatalf("write command over TLS: %v", err)
+			}
+			if err := tlsConn.CloseWrite(); err != nil {
+				t.Fatalf("TLS CloseWrite: %v", err)
+			}
+			reply, err := io.ReadAll(br)
+			if err != nil {
+				t.Fatalf("read reply after TLS half-close: %v", err)
+			}
+			if string(reply) != "reply:hello-tls\n" {
+				t.Fatalf("reply = %q, want %q", reply, "reply:hello-tls\n")
+			}
+			if err := <-upErr; err != nil {
+				t.Fatalf("upstream error: %v", err)
+			}
+			select {
+			case <-served:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the edge's handler did not return")
+			}
+			e.FlushPasses()
+			if c := e.SettlePassCounts(); timed && (c.Passes != 1 || c.Status["101"] != 1 || c.Aborted != 0 || c.Cut != 0) {
+				t.Fatalf("counts = %+v, want one 101 pass neither aborted nor cut", c)
+			} else if !timed && c.Passes != 0 {
+				t.Fatalf("counts = %+v, want no settle pass", c)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.FlushPasses)
-
-		edgeSrv := httptest.NewTLSServer(e)
-		t.Cleanup(edgeSrv.Close)
-
-		clientTLS := edgeSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-		tlsConn, err := tls.Dial("tcp", edgeSrv.Listener.Addr().String(), clientTLS)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tlsConn.Close()
-		if err := tlsConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-
-		req := "GET /internal/gateway/upgrade HTTP/1.1\r\n" +
-			"Host: edge.internal\r\n" +
-			"Connection: Upgrade\r\n" +
-			"Upgrade: echo\r\n\r\n"
-		if _, err := io.WriteString(tlsConn, req); err != nil {
-			t.Fatal(err)
-		}
-		br := bufio.NewReader(tlsConn)
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil {
-			t.Fatalf("read 101 response over TLS: %v", err)
-		}
-		if resp.StatusCode != http.StatusSwitchingProtocols {
-			t.Fatalf("status = %d, want 101", resp.StatusCode)
-		}
-		if _, err := io.WriteString(tlsConn, "hello-tls\n"); err != nil {
-			t.Fatalf("write command over TLS: %v", err)
-		}
-		if err := tlsConn.CloseWrite(); err != nil {
-			t.Fatalf("TLS CloseWrite: %v", err)
-		}
-		reply, err := io.ReadAll(br)
-		if err != nil {
-			t.Fatalf("read reply after TLS half-close: %v", err)
-		}
-		if string(reply) != "reply:hello-tls\n" {
-			t.Fatalf("reply = %q, want %q", reply, "reply:hello-tls\n")
-		}
-		if err := <-upErr; err != nil {
-			t.Fatalf("upstream error: %v", err)
-		}
-	})
+	}
 
 	t.Run("wrapper_exposes_close_write_only_when_wrapped_conn_has_it", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
@@ -10565,4 +10630,236 @@ func TestEarly413WhileUpstreamWriteBlockedMatchesMainAndCountsAdded(t *testing.T
 			}
 		})
 	}
+}
+
+// TestUnwritableUpstreamStatusCountsNone checks that a status Go's server
+// cannot write (here 099, which Go's client parses as 99) is counted as none
+// and as cut, not as a status key a reader of the totals cannot read: the
+// proxy's forward panics and the caller gets no answer.
+func TestUnwritableUpstreamStatusCountsNone(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		upPipe := newPipeListener(10971)
+		t.Cleanup(func() { _ = upPipe.Close() })
+		go func() {
+			conn, err := upPipe.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			req, err := http.ReadRequest(bufio.NewReader(conn))
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_, _ = io.WriteString(conn, "HTTP/1.1 099 Invalid\r\nContent-Length: 0\r\n\r\n")
+		}()
+		target, err := url.Parse("http://" + upPipe.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := NewTransport(upPipe.dial)
+		t.Cleanup(tr.CloseIdleConnections)
+		e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Transport: tr, Logf: (&logLines{}).logf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		srv, edgePipe := newPipeServer(10972, false, nil, e)
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		t.Cleanup(srv.Close)
+		clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+		t.Cleanup(clientTr.CloseIdleConnections)
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(TokenHeader, token)
+		if resp, err := (&http.Client{Transport: clientTr}).Do(req); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("caller got status %d, want no answer", resp.StatusCode)
+		}
+		synctest.Wait()
+		e.FlushPasses()
+		c := e.SettlePassCounts()
+		if c.Passes != 1 || c.Status["none"] != 1 || len(c.Status) != 1 || c.Cut != 1 || c.Aborted != 0 {
+			t.Fatalf("counts = %+v, want one pass with status none, cut and not aborted", c)
+		}
+	})
+}
+
+// settleUpgrade is a timed settle that asks to switch to the tests' echo
+// protocol.
+const settleUpgrade = "POST " + settlePath + " HTTP/1.1\r\nHost: edge.internal\r\n" + TokenHeader + ": " + token +
+	"\r\nContent-Length: 2\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n{}"
+
+// resetAtEOFConn turns a read's io.EOF into a connection reset once reset is
+// set, as a peer that resets the connection does.
+type resetAtEOFConn struct {
+	net.Conn
+	reset *atomic.Bool
+}
+
+func (c resetAtEOFConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF && c.reset.Load() {
+		err = syscall.ECONNRESET
+	}
+	return n, err
+}
+
+type resetAtEOFListener struct {
+	net.Listener
+	reset *atomic.Bool
+}
+
+func (l resetAtEOFListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return resetAtEOFConn{Conn: c, reset: l.reset}, nil
+}
+
+// TestTimedSettleTunnelThatBreaksIsAborted checks that a timed settle's 101
+// tunnel that breaks on either side is counted aborted, and cut unless the
+// caller broke it, as a broken copy of any other answer is, and that a
+// tunnel Python ends is neither.
+func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		port                      int
+		pythonCloses, resetPython bool
+		resetCaller               bool
+		wantAborted, wantCut      int64
+	}{
+		{"python ends it", 10975, true, false, false, 0, 0},
+		{"python resets it", 10977, true, true, false, 1, 1},
+		{"caller resets it", 10979, false, false, true, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(tc.port, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					conn, brw, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nbye")
+					_ = brw.Flush()
+					if !tc.pythonCloses {
+						_, _ = io.ReadAll(brw)
+					}
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var resetPython, resetCaller atomic.Bool
+				resetPython.Store(tc.resetPython)
+				resetCaller.Store(tc.resetCaller)
+				tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := upPipe.dial(ctx, network, addr)
+					if err != nil {
+						return nil, err
+					}
+					return resetAtEOFConn{Conn: c, reset: &resetPython}, nil
+				})
+				t.Cleanup(tr.CloseIdleConnections)
+				e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Transport: tr, Logf: (&logLines{}).logf})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+				srv, edgePipe := newPipeServer(tc.port+1, false, func(l net.Listener) net.Listener {
+					return resetAtEOFListener{Listener: l, reset: &resetCaller}
+				}, e)
+				t.Cleanup(srv.Close)
+
+				conn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, settleUpgrade); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(conn)
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("answer = %v, %v, want 101", resp, err)
+				}
+				reply := make([]byte, 3)
+				if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "bye" {
+					t.Fatalf("reply = %q, %v, want bye", reply, err)
+				}
+				if tc.resetCaller {
+					_ = conn.Close()
+				} else if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+					t.Fatalf("after the reply = %q, %v, want the end", rest, err)
+				}
+				synctest.Wait()
+				e.FlushPasses()
+				c := e.SettlePassCounts()
+				if c.Passes != 1 || c.Status["101"] != 1 || c.Aborted != tc.wantAborted || c.Cut != tc.wantCut {
+					t.Fatalf("counts = %+v, want one 101 pass, aborted %d and cut %d", c, tc.wantAborted, tc.wantCut)
+				}
+			})
+		})
+	}
+}
+
+// TestTunnelEndCountsOnlyBreaks checks which of a tunnel side's errors count
+// as a break: not a read's io.EOF, and nothing after the proxy closed the
+// side, whose own close fails the other copy's read or write.
+func TestTunnelEndCountsOnlyBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		read   bool
+		closed bool
+		want   bool
+	}{
+		{"read reset", syscall.ECONNRESET, true, false, true},
+		{"write reset", syscall.ECONNRESET, false, false, true},
+		{"write after the peer's end", io.EOF, false, false, true},
+		{"read end", io.EOF, true, false, false},
+		{"read after the proxy's close", net.ErrClosed, true, true, false},
+		{"write after the proxy's close", io.ErrClosedPipe, false, true, false},
+		{"no error", nil, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			broke := false
+			end := tunnelEnd{broke: func() { broke = true }}
+			end.closed.Store(tc.closed)
+			end.saw(tc.err, tc.read)
+			if broke != tc.want {
+				t.Fatalf("broke = %t, want %t", broke, tc.want)
+			}
+		})
+	}
+	t.Run("each side keeps CloseWrite only when what it wraps has it", func(t *testing.T) {
+		plain, other := net.Pipe()
+		t.Cleanup(func() { _ = plain.Close(); _ = other.Close() })
+		withCW := struct {
+			net.Conn
+			closeWriter
+		}{plain, nil}
+		for _, tc := range []struct {
+			name string
+			got  any
+			want bool
+		}{
+			{"caller without", wrapTunnelConn(plain, func() {}), false},
+			{"caller with", wrapTunnelConn(withCW, func() {}), true},
+			{"python without", wrapTunnelBody(plain, func() {}), false},
+			{"python with", wrapTunnelBody(withCW, func() {}), true},
+		} {
+			if _, ok := tc.got.(closeWriter); ok != tc.want {
+				t.Fatalf("%s: %T has CloseWrite %t, want %t", tc.name, tc.got, ok, tc.want)
+			}
+		}
+	})
 }

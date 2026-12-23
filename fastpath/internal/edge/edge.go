@@ -45,6 +45,7 @@
 package edge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -57,6 +58,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
@@ -732,6 +734,17 @@ type passResponseWriter struct {
 }
 
 func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Hijack gives the proxy the caller's connection for a 101 tunnel, wrapped
+// so that a failed read or write on it counts the pass aborted with the
+// caller gone, as a failed write to the caller does.
+func (w *passResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return c, brw, err
+	}
+	return wrapTunnelConn(c, w.pass.markCallerWriteFailed), brw, nil
+}
 
 func (w *passResponseWriter) WriteHeader(code int) {
 	if !w.done && (code < 100 || code >= 200) {

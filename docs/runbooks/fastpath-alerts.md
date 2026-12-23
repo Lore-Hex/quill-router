@@ -650,7 +650,9 @@ and the read of the request's headers fall outside every phase: a small
     (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
     when each `Write` returns, so a blocked final buffer flush lands in `write`
     and `added` rather than `python`. It forwards `CloseWrite` where the
-    connection has it, so an upgraded connection half-closes as on main. A
+    connection has it, so an upgraded connection half-closes as on main. It
+    offers in TLS the protocols its config names less `h2`, and none when the
+    config names none, as main's transport does. A
     proxied answer with headers and no body has its headers flushed to the
     caller before the pass ends, so a blocked header write counts in
     `response` and `added`.
@@ -694,11 +696,17 @@ and the read of the request's headers fall outside every phase: a small
     `{"passes":N,"aborted":N,"cut":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
     every `added` bucket is written in bucket order, zeros included, and
     `status` counts Python's answer status as the proxy received it, or
-    `none` when no answer came, keys sorted. `cut` counts the passes that were
+    `none` when no answer came, keys sorted. A status Go's server cannot
+    write (below 100 or above 999) counts as `none`: the caller gets no
+    answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
     context not done, no write to it failed) when the pass's outcome was first
     known: when the call to Python failed, when a read of Python's answer
-    failed, or else when the pass ended. Every pass counted in `passes` is in
+    failed, or else when the pass ended. A 101 answer's tunnel, which Go's
+    proxy copies itself, counts the pass aborted when a read or write on it
+    fails: on Python's side as a failed read of Python's answer, on the
+    caller's side as a failed write to the caller. A side's end, or a failure
+    after the proxy closed that side, is not a failure. Every pass counted in `passes` is in
     one `added` bucket and one `status`. A caller that holds back the end of
     its body after Python has answered (an early 413) is waited for by Go's
     server outside the timed body, and that wait counts in `added`.
@@ -716,9 +724,12 @@ and the read of the request's headers fall outside every phase: a small
     which implements the journal span bounds directly in code.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
-  from Go's standard logger, so no request waits on a log write; lines that
-  do not fit are dropped and counted in this line when the queue drains or at
-  shutdown.
+  from Go's standard logger, so a request never waits for a timing or proxy
+  error line; lines that do not fit are dropped and counted in this line when
+  the queue drains or at shutdown. Every line, Go's own included, still goes
+  to standard error, which takes one write at a time. When it cannot take
+  more bytes, a line Go's transport logs while holding a connection's lock
+  (an unsolicited response on an idle connection) waits, as on main.
 
 No line carries a body, an id, a key, a path or an address. The slow lines
 of a span, and the counts:

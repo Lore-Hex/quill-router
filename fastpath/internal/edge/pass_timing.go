@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -177,7 +179,12 @@ func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) 
 			}
 			cfg.ServerName = host
 		}
-		cfg.NextProtos = []string{"http/1.1"}
+		// As main's transport: no ALPN unless the config names protocols, and
+		// never h2, which this transport does not speak.
+		cfg.NextProtos = slices.DeleteFunc(slices.Clone(cfg.NextProtos), func(p string) bool { return p == "h2" })
+		if len(cfg.NextProtos) == 0 {
+			cfg.NextProtos = nil
+		}
 		tlsConn := tls.Client(c, cfg)
 		trace := httptrace.ContextClientTrace(ctx)
 		if trace != nil && trace.TLSHandshakeStart != nil {
@@ -252,6 +259,94 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 
 type closeWriter interface {
 	CloseWrite() error
+}
+
+// A 101 tunnel is copied by the proxy itself, which drops the copies'
+// errors, so each side of a timed pass's tunnel is wrapped to see them. A
+// read's io.EOF is that side's end, and a failure after the proxy closed the
+// side is the proxy's own close, so neither counts. Each wrapper has the
+// methods of what it wraps, so the proxy copies and half-closes as on main.
+type tunnelEnd struct {
+	closed atomic.Bool
+	broke  func()
+}
+
+func (t *tunnelEnd) saw(err error, read bool) {
+	if err != nil && !(read && err == io.EOF) && !t.closed.Load() {
+		t.broke()
+	}
+}
+
+// tunnelBody is Python's side: the 101 answer's body.
+type tunnelBody struct {
+	io.ReadWriteCloser
+	end tunnelEnd
+}
+
+func (b *tunnelBody) Read(p []byte) (int, error) {
+	n, err := b.ReadWriteCloser.Read(p)
+	b.end.saw(err, true)
+	return n, err
+}
+
+func (b *tunnelBody) Write(p []byte) (int, error) {
+	n, err := b.ReadWriteCloser.Write(p)
+	b.end.saw(err, false)
+	return n, err
+}
+
+func (b *tunnelBody) Close() error {
+	b.end.closed.Store(true)
+	return b.ReadWriteCloser.Close()
+}
+
+// tunnelConn is the caller's side: the hijacked connection.
+type tunnelConn struct {
+	net.Conn
+	end tunnelEnd
+}
+
+func (c *tunnelConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.end.saw(err, true)
+	return n, err
+}
+
+func (c *tunnelConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.end.saw(err, false)
+	return n, err
+}
+
+func (c *tunnelConn) Close() error {
+	c.end.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type tunnelCloseWriteBody struct{ *tunnelBody }
+
+func (b tunnelCloseWriteBody) CloseWrite() error {
+	return b.ReadWriteCloser.(closeWriter).CloseWrite()
+}
+
+type tunnelCloseWriteConn struct{ *tunnelConn }
+
+func (c tunnelCloseWriteConn) CloseWrite() error { return c.Conn.(closeWriter).CloseWrite() }
+
+func wrapTunnelBody(b io.ReadWriteCloser, broke func()) io.ReadWriteCloser {
+	t := &tunnelBody{ReadWriteCloser: b, end: tunnelEnd{broke: broke}}
+	if _, ok := b.(closeWriter); ok {
+		return tunnelCloseWriteBody{t}
+	}
+	return t
+}
+
+func wrapTunnelConn(c net.Conn, broke func()) net.Conn {
+	t := &tunnelConn{Conn: c, end: tunnelEnd{broke: broke}}
+	if _, ok := c.(closeWriter); ok {
+		return tunnelCloseWriteConn{t}
+	}
+	return t
 }
 
 // writeTimedCloseWriteConn forwards CloseWrite when the wrapped connection
@@ -340,7 +435,9 @@ type passTrace struct {
 	callerDone        bool
 	callerDoneKnown   bool
 	callerWriteFailed bool
-	ended             time.Time
+	// tunnelBroke is a 101 tunnel's failed read or write on Python's side.
+	tunnelBroke bool
+	ended       time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -438,6 +535,12 @@ func (p *passTrace) unbindConn() {
 func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Lock()
 	p.callerWriteFailed = true
+	p.mu.Unlock()
+}
+
+func (p *passTrace) markTunnelBroke() {
+	p.mu.Lock()
+	p.tunnelBroke = true
 	p.mu.Unlock()
 }
 
@@ -590,7 +693,7 @@ type passPhases struct {
 	connection                          string
 	status                              int
 	callerDone                          bool
-	callerWriteFailed                   bool
+	callerWriteFailed, tunnelBroke      bool
 	dnsErrors, connectErrors            int
 	tlsErrors, writeErrors              int
 	slowest                             string
@@ -612,7 +715,7 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	}
 	s := passPhases{total: total, body: body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
-		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed,
+		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed, tunnelBroke: p.tunnelBroke,
 		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
 	case p.gotConn.IsZero():
@@ -899,7 +1002,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	p.ended = done
 	s := p.phasesLocked(done)
 	p.mu.Unlock()
-	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed)
+	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke)
 }
 
 // observe counts a pass that ended at done (aborted when the proxy's copy
@@ -1475,8 +1578,20 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		p.sampleCallerDone(r.Context())
 		return nil, err
 	}
-	p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
-	if resp.Body != nil && resp.Body != http.NoBody && resp.StatusCode != http.StatusSwitchingProtocols {
+	p.at(func(now time.Time) {
+		p.headers = now
+		// A status Go's server cannot write (outside 100 to 999) makes the
+		// proxy's forward panic, so Python's answer never reaches the caller:
+		// the pass counts it as none.
+		if resp.StatusCode >= 100 && resp.StatusCode <= 999 {
+			p.status = resp.StatusCode
+		}
+	})
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
+			resp.Body = wrapTunnelBody(rwc, p.markTunnelBroke)
+		}
+	} else if resp.Body != nil && resp.Body != http.NoBody {
 		resp.Body = &passResponseBody{ReadCloser: resp.Body, pass: p, ctx: r.Context()}
 	}
 	return resp, nil
