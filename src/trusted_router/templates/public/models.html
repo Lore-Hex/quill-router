@@ -346,7 +346,7 @@
     <p class="models-help-text" id="models-help-text"></p>
     <a class="models-help-link" href="#privacy-levels">All privacy levels</a>
   </div>
-  <script type="application/json" id="models-help-data">{{ models_help|tojson }}</script>
+  <script type="application/json" id="models-help-data" nonce="{{ csp_nonce() }}">{{ models_help|tojson }}</script>
 </section>
 {% endblock %}
 {% block body_scripts %}
