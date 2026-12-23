@@ -46,7 +46,7 @@ def _guard(
 
 
 def register(app: FastAPI) -> None:
-    @app.get(PATH, include_in_schema=False)
+    @app.get("/console/gift-cards", include_in_schema=False)
     def gift_page(
         ctx: ConsoleDep, settings: SettingsDep, amount: str = "", after: str = "",
         receipt: str = "", error: str = "",
@@ -86,7 +86,7 @@ def register(app: FastAPI) -> None:
             receipt=receipt, returned=bool(receipt), checkout_error=error == "checkout",
         ), headers=_PRIVATE)
 
-    @app.post(PATH + "/checkout", include_in_schema=False)
+    @app.post("/console/gift-cards/checkout", include_in_schema=False)
     def buy_gift(
         request: Request, ctx: ConsoleDep, settings: SettingsDep,
         workspace: str = Form(""), selection: str = Form(""),
@@ -104,7 +104,7 @@ def register(app: FastAPI) -> None:
             url = PATH + "?error=checkout"
         return RedirectResponse(url, status_code=303, headers=_PRIVATE)
 
-    @app.post(PATH + "/reveal", include_in_schema=False)
+    @app.post("/console/gift-cards/reveal", include_in_schema=False)
     def reveal_gift(
         request: Request, ctx: ConsoleDep, settings: SettingsDep,
         workspace: str = Form(""), intent: str = Form(""),
@@ -116,7 +116,7 @@ def register(app: FastAPI) -> None:
             return JSONResponse({"error": "Card unavailable. Refresh your purchases."}, 409, headers=_PRIVATE)
         return JSONResponse({"code": code}, headers=_PRIVATE)
 
-    @app.post(PATH + "/redeem", include_in_schema=False)
+    @app.post("/console/gift-cards/redeem", include_in_schema=False)
     def redeem_gift(
         request: Request, ctx: ConsoleDep, settings: SettingsDep,
         workspace: str = Form(""), gift_code: str = Form(""),
