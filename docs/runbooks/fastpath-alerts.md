@@ -691,9 +691,11 @@ long the backlog has lasted.
 
 Both subscriptions read the `records` topic. What depends on them differs
 between a settle that is not marked and a marked one, Stage A
-(`docs/design/fast-admission-terminals.md` section 4.3). Step 8 marks a tenth
-of all workspaces by a hash of the id (`TR_FASTPATH_SETTLE_MARK_PERCENT` in
-`scripts/deploy/fastpath_lists.sh` says who), so both kinds run:
+(`docs/design/fast-admission-terminals.md` section 4.3). Step 8 marks every
+workspace (`TR_FASTPATH_SETTLE_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` says who), and a hundredth of what would be
+marked stays with Python as the reference, so both kinds run, and a `stager`
+outage delays the records of marked streams in every covered workspace:
 
 - **A settle that is not marked:** the router itself writes the finalized authorization, generation
   record, activity row, benchmark sample and key usage in
