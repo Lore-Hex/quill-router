@@ -61,8 +61,8 @@
         "include_reasoning",
         "reasoning_effort"
       ],
-      "input_token_price_per_m": 896000,
-      "output_token_price_per_m": 2713000,
+      "input_token_price_per_m": 970000,
+      "output_token_price_per_m": 2932000,
       "cached_input_token_price_per_m": 30000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true
@@ -293,11 +293,11 @@
       "context_length": 1048576,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true,
-      "input_token_price_per_m": 48000,
-      "output_token_price_per_m": 185000,
+      "input_token_price_per_m": 47000,
+      "output_token_price_per_m": 181000,
       "cached_input_token_price_per_m": 2000
     }
   ],
-  "generated_at": "2026-12-23T13:21:24Z",
+  "generated_at": "2026-12-23T17:49:19Z",
   "model_count": 12
 }

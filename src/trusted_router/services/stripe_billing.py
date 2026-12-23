@@ -398,6 +398,8 @@ def describe_saved_payment_method(
         if isinstance(payment_method, dict)
         else cast(Any, payment_method)._to_dict_recursive()
     )
+    if data.get("type") == "link":
+        return {**fallback, "type": "link"}
     card = data.get("card") if data.get("type") == "card" else None
     if not isinstance(card, dict):
         return fallback

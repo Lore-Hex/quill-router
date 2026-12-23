@@ -1759,10 +1759,9 @@ For each node, one at a time, the other serving:
    for the balancer to say `HEALTHY` of it
    (`gcloud compute backend-services get-health tr-fastpath-edge-backend
    --global --project=quill-cloud-proxy`) before touching the next node,
-   going back as going forward: the ring row and the owner can answer while
-   the edge itself serves nothing yet, as while its start lines are being
-   written, and leaving the other node then would leave the balancer no
-   edge to send to.
+   going back as going forward: the ring row and the owner can answer
+   before the balancer sees the edge serving, and leaving the other node
+   then would leave the balancer no edge to send to.
 
 ## A flag the unit passes
 

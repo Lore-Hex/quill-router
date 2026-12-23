@@ -175,6 +175,13 @@ type Config struct {
 	// edgeMade, when set, is given the edge once it is made: the tests'
 	// view of it.
 	edgeMade func(*edge.Edge)
+	// edgeLinesWaited, when set, runs as start's wait for the edge's start
+	// lines ends, before start looks at its contexts again: a test's stop
+	// at that moment.
+	edgeLinesWaited func()
+	// listen, when set, is admission's net.Listen for a node with no
+	// Listener: a test's slow listen.
+	listen func(network, address string) (net.Listener, error)
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
@@ -634,9 +641,9 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 }
 
 // start starts the process's parts, ctx being Run's: the Spanner client's
-// session under WarmStall, then the edge, the admission node and the
-// auditor member under StartStall. A watchdog that fires fails the process,
-// which arms its exit (FailStop).
+// session under WarmStall, then under StartStall the edge and its pass
+// totals start lines, then the admission node and the auditor member. A
+// watchdog that fires fails the process, which arms its exit (FailStop).
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
 	p.exit, p.failStop = cfg.Exit, cmp.Or(cfg.failStop, FailStop)
@@ -654,12 +661,42 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		p.startFailed(ctx, fmt.Errorf("service: the Spanner client's session: %w", err))
 		return
 	}
-	defer p.watching(cmp.Or(cfg.startStall, StartStall), ErrStartStalled)()
-	// The edge first: one that cannot listen or has no upstream fails
-	// the process before the node takes its ring row.
+	// began is read before the watchdog is armed, so its StartStall ends no
+	// sooner than StartStall after began.
+	began := time.Now()
+	stall := cmp.Or(cfg.startStall, StartStall)
+	defer p.watching(stall, ErrStartStalled)()
+	if cfg.Edge.Address != "" {
+		// A node with an edge waits for its start lines before its ring join,
+		// so it comes to the join only within a quarter of the parts'
+		// StartStall, one StartDeadline, and the start's three Spanner calls
+		// from there (the ring's join, the members' and the switch's first
+		// reads) have the other three: one held longer, by its lines or
+		// anything else, fails before it takes its ring row, not after.
+		p.joinWithin, p.joinBy = stall/4, began.Add(stall/4)
+	}
+	// The edge and its pass totals start lines come before the admission node:
+	// one that cannot listen, has no upstream or stalls writing its start
+	// lines fails the process before the node takes its ring row and work
+	// from its peers.
 	if cfg.Edge.Address != "" {
 		if err := p.edge(cfg, s); err != nil {
 			p.startFailed(ctx, err)
+		} else {
+			// A stop while the lines are held ends the start here: the node
+			// takes no ring row it would only have to leave.
+			select {
+			case <-p.edgeStarted:
+			case <-p.ctx.Done():
+			case <-ctx.Done():
+			}
+			if cfg.edgeLinesWaited != nil {
+				cfg.edgeLinesWaited()
+			}
+			// Lines written as the stop came may be the case chosen.
+			if p.ctx.Err() != nil || ctx.Err() != nil {
+				return
+			}
 		}
 	}
 	if cfg.Admission && p.ctx.Err() == nil {
@@ -783,7 +820,9 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// settles and heartbeats minute workers, and the pass totals writer run
 	// beside the server; the server waits for the pass totals start lines
 	// before accepting any request so every timer emits an all-zero start line
-	// before any pass can complete.
+	// before any pass can complete, and start waits on the same channel before
+	// admission so a stalled write fails before the node takes its ring row.
+	p.edgeStarted = e.PassTotalsStarted()
 	edgeRunCtx, stopEdgeRun := context.WithCancel(p.ctx)
 	edgeRunDone := make(chan struct{})
 	p.run("edge snapshot", func(ctx context.Context) error {
@@ -977,6 +1016,15 @@ type parts struct {
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
+	// edgeStarted is the edge's PassTotalsStarted channel, set once the edge
+	// is made so start waits for its start lines before admission joins the
+	// ring.
+	edgeStarted <-chan struct{}
+	// joinBy is when the node's ring join must have begun, joinWithin after
+	// its parts' start (start), so the start's calls from there have the
+	// rest of StartStall; zero for no bound.
+	joinBy     time.Time
+	joinWithin time.Duration
 	// exit, when set, ends the process failStop after its first failure
 	// unless it has ended by then (Config.Exit, FailStop). Set before any
 	// part runs.
@@ -1279,7 +1327,11 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) (err error) {
 	ln := cfg.Listener
 	if ln == nil {
-		if ln, err = net.Listen("tcp", cfg.Address); err != nil {
+		listen := net.Listen
+		if cfg.listen != nil {
+			listen = cfg.listen
+		}
+		if ln, err = listen("tcp", cfg.Address); err != nil {
 			return err
 		}
 		// One Run made is closed with the server, or here if a part after
@@ -1289,6 +1341,10 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 				_ = ln.Close()
 			}
 		}()
+	}
+	// Late for the join, the node takes no ring row (start's joinBy).
+	if !p.joinBy.IsZero() && !time.Now().Before(p.joinBy) {
+		return fmt.Errorf("%w (%v, before the ring join)", ErrStartStalled, p.joinWithin)
 	}
 	node, err := p.join(cfg, s)
 	if err != nil {

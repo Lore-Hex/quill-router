@@ -759,7 +759,7 @@ locals {
   #   a time with the other serving, then the load generator ("Taking a pinned
   #   release"). The way back is f2d71bb2e, in the same order, while no router
   #   has published fastpath_edge_heartbeats.
-  # 772e8aea1 (#3820 and #3847, and main's other changes under fastpath/
+  # a9ddb48ee (#3820, #3847 and #3849, and main's other changes under fastpath/
   #   since 91fa09273, which are test vectors only): timing for the settle
   #   route's weight gate that PR #3818 adds, which is not merged; nothing on
   #   main reads it yet, and step 5 as it stands reads the settle totals and
@@ -777,12 +777,15 @@ locals {
   #     lines have returned, and one that has not returned within StartStall
   #     fails the process, unless systemd is already stopping it, and the
   #     process then exits as a stalled start does;
+  #   - the node takes its ring row only once those writes have returned, and
+  #     a node with an edge that comes to its ring join at or after a quarter
+  #     of StartStall (15 s) fails there, taking no ring row;
   #   - to time them, the edge wraps the caller's body and its connections to
   #     Python; no answer, status or connection handling changes.
   #   No flag, policy member, permission, startup attribute or table is new.
   #   The nodes, one at a time with the other serving, then the load generator
   #   ("Taking a pinned release"). The way back is 91fa09273, in the same order.
-  fastpath_release        = "772e8aea1bbb5467ec7a3a2c3055fb48e9fed5b6"
+  fastpath_release        = "a9ddb48eef855199ac11ab3f0e4e0a7c838d58b5"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -800,9 +803,9 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
-    "772e8aea1bbb5467ec7a3a2c3055fb48e9fed5b6" = {
-      fastpath   = "dc7b4360c80fc721e827ec6b45186ffe0269ce1658f83a7ea44e17c92011c26e"
-      sha256sums = "5f7168eaeb4fdbabf40dfc75f88aed0bce5571975a3bd0f04f071d1548af3aa3"
+    "a9ddb48eef855199ac11ab3f0e4e0a7c838d58b5" = {
+      fastpath   = "f845ea61a44b1aa48a6631cc60ee3e4d104a066f81a18a2fae1c082994cd8ef5"
+      sha256sums = "55a8a7ec8817d649436e0b8afaca5d25aaada2bd98f46fb7baae8c4d6f0df7bf"
     }
     "91fa09273268c3bd1b71cd750ed13c3cd0cf2987" = {
       fastpath   = "355fa5a88a716fb23f808d68e09aff12063bb5d462835a639ef4cb959b703dbe"

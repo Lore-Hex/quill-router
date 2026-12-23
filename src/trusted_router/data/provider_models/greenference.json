@@ -253,7 +253,7 @@
       "output_token_price_per_m": 285000,
       "cached_input_token_price_per_m": 47500,
       "routable_reason": "delisted-upstream",
-      "missing_since": "2026-12-22"
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Qwen3 8B",
@@ -488,7 +488,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -506,11 +506,13 @@
       },
       "input_token_price_per_m": 25000,
       "output_token_price_per_m": 70000,
-      "cached_input_token_price_per_m": 25000
+      "cached_input_token_price_per_m": 25000,
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-23T13:21:24Z",
+  "generated_at": "2026-12-23T17:49:19Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

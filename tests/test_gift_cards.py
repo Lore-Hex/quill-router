@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -44,6 +44,9 @@ def balance(ws):
 
 @pytest.fixture
 def shop(monkeypatch):
+    # Keep multi-request tests inside one rate-limit window, even at UTC midnight.
+    now = datetime(2026, 12, 23, 12, tzinfo=UTC)
+    monkeypatch.setattr("trusted_router.storage_rate_limits.utcnow", lambda: now)
     settings = Settings(
         environment="test", gift_card_secret="ab" * 32, gift_card_sales_enabled=True,
         stripe_secret_key="sk_test_fake",  # noqa: S106
@@ -208,6 +211,77 @@ def test_checkout_guards_and_stale_selection(shop):
     assert post(client, ws, "checkout", selection=selection).status_code == 404
 
 
+def test_saved_link_qualifies_but_gift_payment_still_requires_a_card(shop, monkeypatch):
+    client, settings, _, ws, method, payments, orders = shop
+    method.update(type="link", link={"email": "private@example.com"})
+    saved = stripe.PaymentMethod.construct_from(method, settings.stripe_secret_key)
+    monkeypatch.setattr(stripe, "api_key", settings.stripe_secret_key)
+    monkeypatch.setattr(stripe.PaymentMethod, "retrieve", lambda *a, **kw: saved)
+    monkeypatch.setattr(stripe.PaymentIntent, "search", lambda **kw: {"data": []})
+    details = client.get("/console/credits/stripe-details")
+    assert details.status_code == 200
+    assert "Stripe Link" in details.text and "private@example.com" not in details.text
+    assert buy(client, ws).startswith("TR-25-")
+    assert orders[0]["customer"] == CUSTOMER
+    assert orders[0]["payment_method_types"] == ["card"]
+    assert orders[0]["payment_method_options"]["card"]["request_three_d_secure"] == "any"
+    payments[PI]["latest_charge"]["payment_method_details"]["type"] = "link"
+    assert post(client, ws, "reveal", intent=PI).status_code == 409
+
+
+def test_failed_method_checks_do_not_spend_daily_checkout_quota(shop):
+    client, _, _, ws, method, _, orders = shop
+    selection = select(client)
+    for mismatch in (
+        {"customer": None}, {"customer": "cus_elsewhere"}, {"id": "pm_other"},
+        {"type": "us_bank_account"}, {"type": "unknown"}, {"type": None},
+    ):
+        method.update({"customer": CUSTOMER, "id": METHOD, "type": "link", **mismatch})
+        assert post(client, ws, "checkout", selection=selection).status_code == 403
+    assert not orders
+    method["type"] = "link"
+    for _ in range(5):
+        assert post(client, ws, "checkout", selection=select(client)).status_code == 303
+    limited = post(client, ws, "checkout", selection=select(client))
+    assert limited.status_code == 429
+    assert 0 < int(limited.headers["retry-after"]) <= 86400
+    assert len(orders) == 5
+
+
+def test_repeated_invalid_checkouts_still_hit_the_short_limit(shop, monkeypatch):
+    from trusted_router.storage_rate_limits import utcnow
+
+    client, _, _, ws, method, _, orders = shop
+    selection = select(client)
+    method["customer"] = None
+    for _ in range(20):
+        assert post(client, ws, "checkout", selection=selection).status_code == 403
+    method["customer"] = CUSTOMER
+    assert post(client, ws, "checkout", selection=selection).status_code == 429
+    assert not orders
+    monkeypatch.setattr("trusted_router.storage_rate_limits.utcnow", lambda: utcnow() + timedelta(minutes=10))
+    assert post(client, ws, "checkout", selection=selection).status_code == 303
+    assert len(orders) == 1
+
+
+def test_browser_keeps_amount_and_can_recover_from_saved_method_or_quota_error(shop):
+    client, _, buyer, ws, method, _, orders = shop
+    selection = select(client, 50)
+    for error, copy in (("payment_method", "Check your payment method"), ("limit", "00:00 UTC")):
+        method["customer"] = None if error == "payment_method" else CUSTOMER
+        if error == "limit":
+            for _ in range(5):
+                STORE.hit_rate_limit(namespace="gift_purchase", subject=buyer, limit=5, window_seconds=86400)
+        result = client.post(PATH + "/checkout", headers={**ORIGIN, "Accept": "text/html"},
+                             data={"workspace": ws, "selection": selection})
+        assert result.status_code == 303
+        assert result.headers["location"] == f"{PATH}?amount=50&error={error}"
+        page = client.get(result.headers["location"])
+        assert copy in page.text and 'role="alert"' in page.text
+        assert re.search(r'name="selection" value="50\.[^"]+" checked', page.text)
+    assert not orders
+
+
 def test_same_quote_reuses_checkout_and_paid_card_survives_sales_pause_and_rotation(shop):
     client, settings, buyer, ws, _, _, orders = shop
     selection = select(client, 100)
@@ -272,6 +346,8 @@ def test_public_catalog_and_signin(shop):
     assert 'rel="canonical" href="https://trustedrouter.com/gift-cards"' in page.text
     assert client.head("/gift-cards").status_code == 200
     catalog = client.get("/gift-cards/catalog.json").json()
+    assert catalog["purchase_requires"] == ["identity_verified", "saved_card_or_link"]
+    assert "Stripe Link" in page.text
     assert [item["face_usd"] for item in catalog["products"]] == [10, 25, 50, 100]
     for item in catalog["products"]:
         assert f'id="usd-{item["face_usd"]}"' in page.text
