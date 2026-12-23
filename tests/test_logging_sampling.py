@@ -1414,7 +1414,7 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
         "A call deaf to its deadline trips a watchdog instead: a warming still under way past `WarmStall` fails "
         "with `service: the Spanner client's session was not warm within its limit`, a parts' start past "
         "`StartStall` with `service: the process had not started within its limit`, as does a node with an "
-        "edge that comes to its ring join only after a quarter of it (`(15s, before the ring join)`), and either "
+        "edge that comes to its ring join at or after a quarter of it (`(15s, before the ring join)`), and either "
         "exits within "
         "`service.FailStop`, as above."
     ) in normalized
@@ -1477,7 +1477,7 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     ) in normalized
     assert (
         "The edge serves, and the node takes its ring row, only once its writes of the three start lines have "
-        "returned. A node whose lines never come fails at `StartStall`, and one that comes to its ring join only "
+        "returned. A node whose lines never come fails at `StartStall`, and one that comes to its ring join at or "
         "after a quarter of `StartStall` (15 s), its lines late or anything else, fails there; neither takes its "
         "ring row, and it then exits as a stalled start does, whether or not its standard error still drains. A stop (`SIGTERM` or `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and the "
         "node takes no ring row."

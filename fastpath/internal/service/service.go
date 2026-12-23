@@ -1153,7 +1153,9 @@ const StartStall = auditor.CommitStall
 const WarmStall = store.WarmSessionWait + StartDeadline
 
 // ErrStartStalled is Run's failure when its parts' start has run past
-// StartStall; ErrWarmStalled when warming the client's session has run past
+// StartStall, or when a node with an edge comes to its ring join at or after
+// a quarter of StartStall, the rest kept for the join and the two reads
+// after it; ErrWarmStalled when warming the client's session has run past
 // WarmStall.
 var (
 	ErrStartStalled = errors.New("service: the process had not started within its limit, a Spanner call's " +

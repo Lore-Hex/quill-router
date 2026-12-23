@@ -3828,10 +3828,11 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
-			// Lines that come at 300 ms, a quarter of the parts' StartStall,
-			// leave the node late for its ring join; the parts' watchdog is
-			// not due until 1200 ms, nor the edge's own wait until 1300 ms, so
-			// what fails the process at 300 ms is start.
+			// Lines that come at 301 ms, past a quarter of the parts'
+			// StartStall, leave the node late for its ring join (the exact
+			// quarter is the join subtests'); the parts' watchdog is not due
+			// until 1200 ms, nor the edge's own wait until 1300 ms, so what
+			// fails the process then is start.
 			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
 			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
 
@@ -3853,7 +3854,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 				p.wait()
 			})
 
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(301 * time.Millisecond)
 			stderr.open()
 			synctest.Wait()
 			select {
