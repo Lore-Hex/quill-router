@@ -31,6 +31,7 @@ from trusted_router.refill_claim import DECLINED_UNTIL_NEW_CARD, recent_block, r
 from trusted_router.safe_logging import safe_log
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
+from trusted_router.services.stripe_radar import CARD_COOLDOWN, card_cooldown_active
 from trusted_router.storage import STORE
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.typed_balance import refill_balance
@@ -182,6 +183,8 @@ def maybe_charge_after_settle(
     # refund or a chargeback.
     if abuse_paused(current_workspace):
         return AutoRefillOutcome(fired=False, reason="abuse_paused")
+    if card_cooldown_active(workspace_id):
+        return AutoRefillOutcome(fired=False, reason=CARD_COOLDOWN)
 
     if account.auto_refill_threshold_microdollars >= account.auto_refill_amount_microdollars:
         # Saving this is refused now (money.check_auto_refill_settings), but a

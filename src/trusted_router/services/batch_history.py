@@ -8,9 +8,11 @@ provider usage, settle, or refund. Absence is inconclusive.
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import Any
+from typing import Any, TypeVar
 
 from trusted_router.sealed_budget import Budget, covered
 from trusted_router.sealed_pending import PendingRow, read_pending
@@ -21,22 +23,29 @@ from trusted_router.services.batch_dispatch import (
     DispatchRecord,
     _dispatch_key,
 )
-from trusted_router.services.batch_runs import Binding, RunRefused
+from trusted_router.services.batch_frame import _restricted_request_digest
+from trusted_router.services.batch_runs import Binding, Job, RunRefused
 from trusted_router.storage_batch_runs import (
     BatchRuns,
+    EntityStore,
+    Permission,
     PinnedAdmission,
+    Shape,
     _decode,
     _scope,
 )
+from trusted_router.storage_codec import json_body
 
 __all__ = [
     "PendingDispatch",
     "pending_dispatch",
+    "recorded_dispatch",
 ]
 
 _MAX_MANAGED_ITEMS = 60
 _MANAGED_BATCH_RE = re.compile(r"\Abatch_[a-f0-9]{32}\Z", re.ASCII)
 _DISPATCH_FIELDS = frozenset(part.name for part in fields(DispatchRecord))
+_T = TypeVar("_T")
 
 
 def _decode_dispatch(data: Any) -> DispatchRecord:
@@ -74,6 +83,108 @@ def _read_dispatch_record(runs: BatchRuns, tx: Any, dispatch_key: str) -> Dispat
     if type(envelope) is not _DispatchEnvelope or type(envelope.record) is not DispatchRecord:
         raise RunRefused("missing dispatch record")
     return envelope.record
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HistoryStore:
+    """Keep the existing typed decoders, checking raw evidence before JSON loses duplicate keys."""
+
+    store: EntityStore
+    pt: ParamTypes
+
+    def _run_in_transaction(self, func: Callable[[Any], _T]) -> _T:
+        return self.store._run_in_transaction(func)
+
+    def _write_entity_tx(self, transaction: Any, kind: str, entity_id: str, value: Any) -> None:
+        raise RunRefused("read-only history")
+
+    def _read_entity_tx(self, transaction: Any, kind: str, entity_id: str, cls: type[_T]) -> _T:
+        rows = list(transaction.execute_sql(
+            "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id",
+            params={"kind": kind, "id": entity_id},
+            param_types={"kind": self.pt.STRING, "id": self.pt.STRING},
+        ))
+        if len(rows) != 1 or type(rows[0]) not in (tuple, list) or len(rows[0]) != 1:
+            raise RunRefused("missing or ambiguous history")
+        raw = rows[0][0]
+        # These six bounded metadata envelopes all use storage_codec.json_body.
+        if type(raw) is not str or not 0 < len(raw) <= 4096:
+            raise RunRefused("invalid history body")
+        data = json.loads(raw)
+        if type(data) is not dict or json_body(data) != raw:
+            raise RunRefused("noncanonical history")
+        return cls(**data)
+
+
+def recorded_dispatch(
+    *,
+    runs: BatchRuns,
+    pt: ParamTypes,
+    job: Job,
+    shape: Shape,
+    record_digest: str,
+    index: int,
+    claim_generation: int,
+    permission: Permission,
+    expires_at: int,
+) -> DispatchRecord:
+    """Confirm a committed dispatch marker against independent historical terms.
+
+    The trusted reconciler supplies the original permission, including its
+    issuance and cutoff. Only boot and sequence survive in the marker. The
+    live permission may have been renewed or removed. This read grants no
+    rights and makes no assertion about a hold, provider call or settlement.
+    """
+    if (
+        type(runs) is not BatchRuns or getattr(pt, "STRING", None) is None
+        or type(runs._workspace) is not str or type(runs._owner) is not str
+    ):
+        raise RunRefused("invalid history reader")
+    view = BatchRuns(_HistoryStore(runs._store, pt), runs._workspace, runs._owner, runs._clock)
+
+    def read(tx: Any, _: Any) -> DispatchRecord:
+        request = _restricted_request_digest(job, shape, index)
+        if (
+            type(permission) is not Permission or type(permission.binding) is not Binding
+            or permission.binding != job.binding
+        ):
+            raise RunRefused("different worker assignment")
+        permission.binding.__post_init__()
+        permission.__post_init__()
+        expected = DispatchRecord(
+            binding=job.binding, batch_id=job.batch_id, index=index,
+            boot_id=permission.boot_id, sequence=permission.sequence,
+            claim_generation=claim_generation, record_digest=record_digest,
+            request_sha256=request, expires_at=expires_at,
+        )
+        run = view._owned(tx, job.binding)
+        saved = view._find(tx, run, job.batch_id)
+        view._check(saved, job, shape, record_digest=record_digest)
+        if (
+            type(saved) is not PinnedAdmission or run.accepted_items < job.quantity
+            or not run.starts_at <= permission.issued_at < expires_at <= permission.valid_until
+            or permission.valid_until > run.last_permission_end
+            or permission.valid_until - permission.issued_at > run.permission_seconds
+        ):
+            raise RunRefused("inconsistent dispatch history")
+        if saved.reservation.closed:
+            if run.accepted_items < job.quantity + run.outstanding_jobs:
+                raise RunRefused("inconsistent closed reservation")
+        else:
+            run._check_open(job)
+        key = _dispatch_key(job.binding.api_key_lookup_hash, job.batch_id, index)
+        record = _read_dispatch_record(view, tx, key)
+        if record != expected:
+            raise RunRefused("different recorded dispatch")
+        return record
+
+    try:
+        result = view._transact(read)
+        if type(result) is not DispatchRecord:
+            raise RunRefused("inconclusive dispatch history")
+        return result
+    except (TypeError, AttributeError, KeyError, ValueError, RecursionError, OverflowError):
+        raise RunRefused("dispatch history unavailable") from None
 
 
 def pending_dispatch(
