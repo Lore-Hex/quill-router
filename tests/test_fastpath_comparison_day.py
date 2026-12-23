@@ -1233,12 +1233,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "no incident is open or opened during the span" in flat_step5
     assert "the step's pool (`--scope pool --applied A0,A1 --end E`, from the apply through the latest completed hour's end `E`, once `E` is past `A1 + 5 minutes`)" in flat_step5
     assert "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
-    assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing. A closing pool read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for a person to decide." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing. A closing pool read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for a person to decide. Any pool read whose wide span goes past `72` hours after the step's start first judges the pool at that `72`-hour hold point, exiting `1` if missed or `5` if undecided there and judging the whole span only if it was met there." in flat_step5
     assert "No rate gate or hourly statistical gate remains." in flat_step5
     assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
     assert (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first hourly "
         "read likewise without `--previous-end`."
     ) in flat_step5
     assert (
@@ -1254,8 +1254,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "a miss is a failed read of the step it closes with the same way back from the weight now "
         "held as any missed pool read (section 6), and an undecided closing read exits `5` at once "
         "for a person to decide; passing that closing read's end (`B1 + 5 minutes`) as "
-        "`--previous-end` chains the next step's pool while hourly `hard` and `comparison` reads "
-        "continue without a gap across the handoff."
+        "`--previous-end` and its `next_applied` (`B0,B1`) as `--handoff` chains the next step's "
+        "pool while hourly `hard` and `comparison` reads continue without a gap across the handoff."
     ) in flat_step5
     assert "first hour boundary at least five minutes after its apply completed" not in flat_step5
     assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
@@ -1267,7 +1267,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "replaced the stopped process, the same rule as the timing release's, so the stopped process's lines "
             "fall before the read's five-minute lookback, its hours, count and baselines included. That prescribed "
             "restart starts both continuity chains afresh: read the fresh pool (`--start` at that hour boundary) "
-            "without `--previous-end`, and read its first hourly read likewise without `--previous-end`.") in flat_step5
+            "without `--previous-end` or `--handoff`, and read its first hourly read likewise without `--previous-end`.") in flat_step5
     assert "no sooner than five minutes after the hour's end" in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;

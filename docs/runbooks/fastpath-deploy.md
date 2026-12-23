@@ -795,10 +795,13 @@ it closes and `--configured-weight` read live at the next weight now held): its
 `added` must still be met (its `count` already is). A missed closing read is a
 failed read of the step it closes, with the same way back from the weight now
 held as any missed pool read (section 6); an undecided closing read (neither
-met nor missed) exits `5` at once for a person to decide. Pass the previous
-step's closing read end (`B1 + 5 minutes`) as `--previous-end` to the next
-step's pool (omit `--previous-end` only on weight `1`'s pool and on a fresh
-pool after a prescribed restart). For example, if weight `5` applied from
+met nor missed) exits `5` at once for a person to decide. Record the closing
+report's `end` (`B1 + 5 minutes`) in `${LAST_POOL_END_OUT:-last_pool_end.txt}`
+and its `next_applied` (`B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
+`${LAST_HOUR_END_OUT:-last_hour_end.txt}`, and pass them as `--previous-end`
+and `--handoff` on every pool read of the next weight (omit `--previous-end`
+and `--handoff` only on the first step's pool, on weight `1`'s pool after
+weight `0`, and on a fresh pool after a prescribed restart). For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -1003,17 +1006,20 @@ after a prescribed restart, and omit `--compare` at weight `0`), and recording
 the hour's end to `${LAST_HOUR_END_OUT:-last_hour_end.txt}` once it exits `0`.
 At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --end E` after a prescribed restart,
-passing `--previous-end` set to the previous step's closing pool read end
-`B1 + 5 minutes` and omitting `--previous-end` only on weight `1`'s pool and
-on a fresh pool after a prescribed restart, with contiguous `HOUR=FILE` entries
-covering the whole overage span to `--edge-lb` and `--other-lb`, together with
+passing `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
+`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, omitting both only on the
+first step's pool, on weight `1`'s pool after weight `0`, and on a fresh pool
+after a prescribed restart, with contiguous `HOUR=FILE` entries covering the
+whole overage span to `--edge-lb` and `--other-lb`, together with
 `--configured-weight`, the pool's `--journal` starting at `A0 - 5 minutes` or
 `S - 5 minutes`, and optional `--compare`; after applying the next weight
 `B0,B1`, run the step's closing pool read with `--scope pool --closing
 --applied A0,A1 --next-applied B0,B1`, or `--start S` after a prescribed
 restart, `--weight` set to the step it closes, and `--configured-weight` at the
-next weight now held, and its end `B1 + 5 minutes` is the next step's pool
-`--previous-end`):
+next weight now held, recording its `end` (`B1 + 5 minutes`) to
+`${LAST_POOL_END_OUT:-last_pool_end.txt}` and its `next_applied` (`B0,B1`) to
+`${HANDOFF_OUT:-handoff.txt}` beside `${LAST_HOUR_END_OUT:-last_hour_end.txt}`
+once it exits `0`):
 
 ```bash
 (
@@ -1034,6 +1040,107 @@ next weight now held, and its end `B1 + 5 minutes` is the next step's pool
     --journal "${JOURNAL_OUT:-journal.json}" \
     --compare "${COMPARE_OUT:-compare_journal.json}" || exit $?
   printf '%s\n' "$hour_end" > "${last_end_file}.tmp" && mv "${last_end_file}.tmp" "$last_end_file"
+) || exit $?
+```
+
+Closing pool read after applying the next weight (omit `prev_end`, `handoff`,
+`--previous-end`, and `--handoff` when closing weight `1` or a restarted pool,
+and use `--start S` in place of `--applied` on a restarted pool; records the
+closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
+`next_applied` to `${HANDOFF_OUT:-handoff.txt}` only on exit `0`):
+
+```bash
+(
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
+  pool_end_file="${LAST_POOL_END_OUT:-last_pool_end.txt}"
+  handoff_file="${HANDOFF_OUT:-handoff.txt}"
+  weight_val="$(cat "$weight_file")" || exit 1
+  prev_end="$(cat "$pool_end_file")" || exit 1
+  handoff="$(cat "$handoff_file")" || exit 1
+  read -r -a hours_arr <<< "${HOURS:-2026-12-22T10:00:00Z 2026-12-22T11:00:00Z}"
+  [ "${#hours_arr[@]}" -gt 0 ] || exit 1
+  edge_args=()
+  other_args=()
+  for h in "${hours_arr[@]}"; do
+    tag="${h//:/}"
+    edge_args+=("${h}=edge_lb_${tag}.json")
+    other_args+=("${h}=other_lb_${tag}.json")
+  done
+  rc=0
+  python3 scripts/fastpath/settle_weight_gate.py \
+    --weight "${WEIGHT:-5}" --configured-weight "$weight_val" \
+    --applied "${APPLIED:-2026-12-22T10:20:00Z,2026-12-22T10:20:30Z}" \
+    --closing --next-applied "${NEXT_APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
+    --previous-end "$prev_end" \
+    --handoff "$handoff" \
+    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --edge-lb "${edge_args[@]}" \
+    --other-lb "${other_args[@]}" \
+    --journal "${JOURNAL_OUT:-journal.json}" > "$work/report.json" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$work/report.json"
+    exit "$rc"
+  fi
+  python3 - "$work/report.json" "$pool_end_file" "$handoff_file" <<'PY' || exit 1
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    report = json.load(handle)
+end = report.get("end")
+next_applied = report.get("next_applied")
+if not isinstance(end, str) or not end:
+    raise SystemExit("closing report missing end")
+if (
+    not isinstance(next_applied, list)
+    or len(next_applied) != 2
+    or not all(isinstance(x, str) and x for x in next_applied)
+):
+    raise SystemExit("closing report missing next_applied")
+for path, line in ((sys.argv[2], end), (sys.argv[3], f"{next_applied[0]},{next_applied[1]}")):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as out:
+        out.write(f"{line}\n")
+    os.replace(tmp, path)
+PY
+  cat "$work/report.json"
+) || exit $?
+```
+
+Pool read of the next weight (passes `--previous-end` from
+`${LAST_POOL_END_OUT:-last_pool_end.txt}` and `--handoff` from
+`${HANDOFF_OUT:-handoff.txt}` on every pool read of a weight following a
+closing read; omit `prev_end`, `handoff`, `--previous-end`, and `--handoff`
+only on the first step's pool, on weight `1`'s pool after weight `0`, and on a
+fresh pool after a prescribed restart):
+
+```bash
+(
+  weight_file="${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}"
+  pool_end_file="${LAST_POOL_END_OUT:-last_pool_end.txt}"
+  handoff_file="${HANDOFF_OUT:-handoff.txt}"
+  weight_val="$(cat "$weight_file")" || exit 1
+  prev_end="$(cat "$pool_end_file")" || exit 1
+  handoff="$(cat "$handoff_file")" || exit 1
+  read -r -a hours_arr <<< "${HOURS:-2026-12-22T11:00:00Z 2026-12-22T12:00:00Z}"
+  [ "${#hours_arr[@]}" -gt 0 ] || exit 1
+  edge_args=()
+  other_args=()
+  for h in "${hours_arr[@]}"; do
+    tag="${h//:/}"
+    edge_args+=("${h}=edge_lb_${tag}.json")
+    other_args+=("${h}=other_lb_${tag}.json")
+  done
+  python3 scripts/fastpath/settle_weight_gate.py \
+    --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
+    --applied "${APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
+    --end "${POOL_END:-2026-12-22T13:00:00Z}" \
+    --previous-end "$prev_end" \
+    --handoff "$handoff" \
+    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --edge-lb "${edge_args[@]}" \
+    --other-lb "${other_args[@]}" \
+    --journal "${JOURNAL_OUT:-journal.json}" || exit $?
 ) || exit $?
 ```
 
@@ -1097,8 +1204,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   lines fall before the read's five-minute lookback, its hours, count and
   baselines included. That prescribed restart starts both continuity chains
   afresh: read the fresh pool (`--start` at that hour boundary) without
-  `--previous-end`, and read its first hourly read likewise without
-  `--previous-end`.
+  `--previous-end` or `--handoff`, and read its first hourly read likewise
+  without `--previous-end`.
 - `added` (pool scope only): met when the conservative bound holds (wide
   over-counts within `floor(narrow_passes/10)` over 25 ms,
   `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
@@ -1128,8 +1235,11 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   only on the first hour of the first step and on the first hour after a
   prescribed restart). On `--scope pool`, `--previous-end` must equal the
   narrow start (`A1 + 5 minutes` for an apply pool, matching the previous
-  step's closing read end `B1 + 5 minutes`, or `--start` for a restarted pool;
-  omitted on weight `1`'s pool and on a fresh pool after a prescribed restart).
+  step's closing read end `B1 + 5 minutes`, or `--start` for a restarted pool),
+  and `--handoff B0,B1` (recorded from the previous closing report's
+  `next_applied`) must match `--applied` in both timestamps; both are omitted
+  only on the first step's pool, on weight `1`'s pool after weight `0`, and on
+  a fresh pool after a prescribed restart.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -1179,8 +1289,11 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   (exit `1`); and when `count` or `added` is still not met `72` hours after the
   step's start, it exits `5` and stays held at its weight for a person to
   decide rather than failing. A closing pool read has a fixed end, so if it is
-  neither met nor missed it exits `5` at once, held for a person to decide. No
-  rate gate or hourly statistical gate remains.
+  neither met nor missed it exits `5` at once, held for a person to decide.
+  Any pool read whose wide span goes past `72` hours after the step's start
+  first judges the pool at that `72`-hour hold point, exiting `1` if missed or
+  `5` if undecided there and judging the whole span only if it was met there.
+  No rate gate or hourly statistical gate remains.
 - Step start and timing release: whatever weight is held when the timing
   release reaches the last node of `tr-fastpath-edge-backend` restarts its
   measurement (hours, pool, count, and 72-hour hold) at the first hour
@@ -1188,8 +1301,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   the release, so the old binary's start lines fall before the read's
   five-minute lookback. That prescribed restart starts both continuity chains
   afresh: read the fresh pool (`--start` at that hour boundary) without
-  `--previous-end`, and read its first hourly read likewise without
-  `--previous-end`. Otherwise, each positive weight's pool is read by its own
+  `--previous-end` or `--handoff`, and read its first hourly read likewise
+  without `--previous-end`. Otherwise, each positive weight's pool is read by its own
   apply times (`--applied A0,A1`, not an hour boundary), with overages from
   `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and minimum count and
   proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing
@@ -1203,9 +1316,9 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   failed read of the step it closes with the same way back from the weight now
   held as any missed pool read (section 6), and an undecided closing read exits
   `5` at once for a person to decide; passing that closing read's end
-  (`B1 + 5 minutes`) as `--previous-end` chains the next step's pool while
-  hourly `hard` and `comparison` reads continue without a gap across the
-  handoff.
+  (`B1 + 5 minutes`) as `--previous-end` and its `next_applied` (`B0,B1`) as
+  `--handoff` chains the next step's pool while hourly `hard` and `comparison`
+  reads continue without a gap across the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its

@@ -399,7 +399,7 @@ def _steady_journal(
     if d_close:
         s1_close["differs"] = d_close
 
-    return [
+    entries = [
         # p1 on NODES[0]: wide baseline, narrow baseline, narrow close, wide close.
         _pass_entry(NODES[0], "p1", started, wbase, added={"le_5ms": base_passes}, cut=base_cut_1),
         _pass_entry(NODES[0], "p1", started, nbase, added={"le_5ms": base_passes}, cut=base_cut_1),
@@ -423,6 +423,23 @@ def _steady_journal(
         _settle_entry(NODES[1], "p2", nclose, totals={"arrived": base_arrived + a2, "same": base_arrived + a2}),
         _settle_entry(NODES[1], "p2", wclose, totals={"arrived": base_arrived + a2, "same": base_arrived + a2}),
     ]
+    # Spans past 72 hours need snapshots around the hold point H = start_ms + 72h.
+    hold_ms = start_ms + gate.HOLD_MS
+    if end_ms > hold_ms:
+        h_before = hold_ms - 30_000
+        h_after = hold_ms + 30_000
+        if h_before > nbase and h_after < nclose:
+            entries.extend([
+                _pass_entry(
+                    NODES[0], "p1", started, h_before, added=n1_added, status=n1_status, aborted=aborted_n1, cut=cut_n1
+                ),
+                _pass_entry(
+                    NODES[0], "p1", started, h_after, added=n1_added, status=n1_status, aborted=aborted_n1, cut=cut_n1
+                ),
+                _pass_entry(NODES[1], "p2", started, h_before, added={"le_5ms": base_passes + passes_n2}, cut=cut_n2),
+                _pass_entry(NODES[1], "p2", started, h_after, added={"le_5ms": base_passes + passes_n2}, cut=cut_n2),
+            ])
+    return entries
 
 
 def _steady_compare(
@@ -464,6 +481,7 @@ def _run_gate(
     applied: str | None = None,
     next_applied: str | None = None,
     previous_end: str | None = None,
+    handoff: str | None = None,
     closing: bool = False,
     nodes: str = ",".join(NODES),
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
@@ -573,6 +591,8 @@ def _run_gate(
         argv.append("--closing")
     if previous_end is not None:
         argv.extend(["--previous-end", previous_end])
+    if handoff is not None:
+        argv.extend(["--handoff", handoff])
     if compare == "AUTO":
         if weight > 0 and scope == "hour":
             cmp_path = tmp_path / "compare.json"
@@ -2573,7 +2593,7 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least "
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
         "fall before the read's five-minute lookback. That prescribed restart starts both continuity chains "
-        "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end`, and read its "
+        "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its "
         "first hourly read likewise without `--previous-end`."
     ) in flat
     assert (
@@ -4753,7 +4773,7 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "the same rule as the timing release's, so the stopped process's lines fall before "
         "the read's five-minute lookback, its hours, count and baselines included. That "
         "prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end`, and read its first "
+        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first "
         "hourly read likewise without `--previous-end`."
     ) in flat
     assert "read as if it had been applied at the start of the next hour" not in flat
@@ -5813,7 +5833,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
     flat = " ".join(step5.split())
     reset_sentence = (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first hourly "
         "read likewise without `--previous-end`."
     )
     assert flat.count(reset_sentence) == 2
@@ -5836,7 +5856,8 @@ def test_prescribed_restart_resets_both_continuity_chains(
         fresh_j = _steady_journal(500, 500, start_ms=fresh_s_ms, end_ms=fresh_e_ms)
         fresh_cmp = _steady_compare(start_ms=fresh_s_ms, end_ms=fresh_e_ms)
 
-        # Fresh pool read: accepted without --previous-end, refused with stale previous end.
+        # Fresh pool read: accepted without --previous-end or --handoff,
+        # refused with stale --previous-end or --handoff.
         rc_pool_ok, out_pool_ok, err_pool_ok = _run_gate(
             tmp_path,
             capsys,
@@ -5850,6 +5871,21 @@ def test_prescribed_restart_resets_both_continuity_chains(
         )
         assert rc_pool_ok == 0 and out_pool_ok is not None, (weight, err_pool_ok)
         assert "previous_end" not in out_pool_ok
+        assert "handoff" not in out_pool_ok
+
+        rc_pool_ho, out_pool_ho, _ = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            start=fresh_start,
+            end=fresh_end,
+            handoff="2026-12-22T11:20:00Z,2026-12-22T11:20:30Z",
+            edge_lb=[],
+            other_lb=[],
+            journal=fresh_j,
+        )
+        assert rc_pool_ho == 2 and out_pool_ho is None, weight
 
         for stale_prev in (stale_pool_prev, stale_hour_end):
             rc_pool_bad, out_pool_bad, err_pool_bad = _run_gate(
@@ -5949,6 +5985,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
         applied=next_apply,
         end=next_end,
         previous_end=b1_p_iso,
+        handoff=next_apply,
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
@@ -5957,3 +5994,1014 @@ def test_prescribed_restart_resets_both_continuity_chains(
     )
     assert rc_w100 == 0 and out_w100 is not None, err_w100
     assert out_w100["previous_end"] == b1_p_iso
+    assert out_w100["handoff"] == next_apply.split(",")
+
+
+def test_hold_point_72h_keeps_undecided_pool_held(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Any positive-weight pool read whose wide span passes H = A0 + 72 hours
+    first judges the pool as of H. An undecided pool at H exits 5 regardless of
+    passes after H, a missed pool at H exits 1, and only a pool met at H is
+    then judged over its whole span."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "Any pool read whose wide span goes past `72` hours after the step's start "
+        "first judges the pool at that `72`-hour hold point, exiting `1` if missed or "
+        "`5` if undecided there and judging the whole span only if it was met there."
+    ) in flat
+
+    a0_iso = "2026-12-22T11:20:00Z"
+    a1_iso = "2026-12-22T11:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    hold_ms = a0_ms + 72 * HOUR
+    hold_iso = gate.format_utc_ms(hold_ms)
+    assert hold_iso == "2026-12-25T11:20:00Z"
+
+    read_11_iso = "2026-12-25T11:00:00Z"
+    read_11_ms = gate.parse_utc_ms(read_11_iso)
+    read_12_iso = "2026-12-25T12:00:00Z"
+    read_12_ms = gate.parse_utc_ms(read_12_iso)
+    started = a0_ms - 30 * MINUTE
+
+    def make_pool_journal(
+        *,
+        p1_at_11: dict[str, int],
+        p1_before_h: dict[str, int],
+        p1_at_h: dict[str, int],
+        p1_end: dict[str, int],
+        p2_before_h: int = 250,
+        p2_end: int = 250,
+        end_ms: int = read_12_ms,
+        narrow_end_ms: int | None = None,
+        h_before_ms: int | None = None,
+        h_after_ms: int | None = None,
+        extra_p1_points: list[tuple[int, dict[str, int]]] | None = None,
+    ) -> list[dict[str, Any]]:
+        n_end = end_ms if narrow_end_ms is None else narrow_end_ms
+        hb = hold_ms - 30_000 if h_before_ms is None else h_before_ms
+        ha = hold_ms + 30_000 if h_after_ms is None else h_after_ms
+        p1_base = {"le_5ms": 100}
+
+        def add_base(d: dict[str, int]) -> dict[str, int]:
+            out = {b: d.get(b, 0) for b in gate.ADDED_BUCKETS}
+            out["le_5ms"] += 100
+            return out
+
+        p1_points: list[tuple[int, dict[str, int]]] = [
+            (a0_ms - 30_000, p1_base),
+            (a1_p_ms + 30_000, p1_base),
+            (read_11_ms - 30_000, add_base(p1_at_11)),
+            (read_11_ms + 30_000, add_base(p1_at_11)),
+        ]
+        if end_ms > hold_ms:
+            if hb != n_end - 30_000:
+                p1_points.append((hb, add_base(p1_before_h)))
+            p1_points.append((ha, add_base(p1_at_h)))
+        if extra_p1_points:
+            for ts, d in extra_p1_points:
+                p1_points.append((ts, add_base(d)))
+        if n_end != read_11_ms:
+            p1_points.append((n_end - 30_000, add_base(p1_end if n_end > hold_ms else p1_at_11)))
+        if end_ms != read_11_ms:
+            p1_points.append((end_ms + 30_000, add_base(p1_end)))
+
+        p1_entries = [_pass_entry(NODES[0], "p1", started, ts, added=ad) for ts, ad in p1_points]
+        p1_total = sum(add_base(p1_end).values())
+        p1_entries.extend([
+            _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[0], "p1", end_ms + 30_000, totals={"arrived": p1_total, "same": p1_total}),
+        ])
+
+        p2_points: list[tuple[int, int]] = [
+            (a0_ms - 30_000, 100),
+            (a1_p_ms + 30_000, 100),
+            (read_11_ms - 30_000, 100 + p2_before_h),
+            (read_11_ms + 30_000, 100 + p2_before_h),
+        ]
+        if end_ms > hold_ms:
+            if hb != n_end - 30_000:
+                p2_points.append((hb, 100 + p2_before_h))
+            p2_points.append((ha, 100 + p2_before_h))
+        if n_end != read_11_ms:
+            p2_points.append((n_end - 30_000, 100 + (p2_end if n_end > hold_ms else p2_before_h)))
+        if end_ms != read_11_ms:
+            p2_points.append((end_ms + 30_000, 100 + p2_end))
+
+        p2_entries = [_pass_entry(NODES[1], "p2", started, ts, added={"le_5ms": cnt}) for ts, cnt in p2_points]
+        p2_entries.extend([
+            _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(NODES[1], "p2", end_ms + 30_000, totals={"arrived": 100 + p2_end, "same": 100 + p2_end}),
+        ])
+        return p1_entries + p2_entries
+
+    # 1. Reviewer's case: weight 5 applies at 11:20. Three days later 499 passes
+    # (249 on p1 with one 300 ms pass in le_1s, 250 on p2) leave count and added
+    # not met at H = 11:20. At 11:00 the read exits 3 (71 pool hours, no hold
+    # judgement). One fast pass at 11:40 brings count to 500 and allowance to 1,
+    # yet the noon read exits 5 because the pool was undecided at H.
+    rev_before_h = {"le_5ms": 248, "le_1s": 1}
+    rev_after_h = {"le_5ms": 249, "le_1s": 1}
+    t_1140 = gate.parse_utc_ms("2026-12-25T11:40:00Z")
+
+    rc_11, out_11, err_11 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_11_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_before_h,
+            p1_at_h=rev_before_h,
+            p1_end=rev_before_h,
+            end_ms=read_11_ms,
+        ),
+    )
+    assert rc_11 == 3 and out_11 is not None, err_11
+    assert out_11["pool_hours"] == 71
+    assert "hold" not in out_11
+    assert out_11["gates"]["count"]["state"] == "not_met"
+    assert out_11["gates"]["added"]["state"] == "not_met"
+
+    rc_12_hold, out_12_hold, err_12_hold = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_before_h,
+            p1_at_h=rev_before_h,
+            p1_end=rev_after_h,
+            extra_p1_points=[(t_1140, rev_after_h)],
+        ),
+    )
+    assert rc_12_hold == 5 and out_12_hold is not None, err_12_hold
+    assert out_12_hold["hold"]["at"] == hold_iso
+    assert out_12_hold["hold"]["narrow_end"] == hold_iso
+    assert out_12_hold["hold"]["state"] == "not_met"
+    assert out_12_hold["hold"]["gates"]["count"]["state"] == "not_met"
+    assert out_12_hold["hold"]["gates"]["count"]["passes"] == 499
+    assert out_12_hold["hold"]["gates"]["added"]["state"] == "not_met"
+    assert out_12_hold["hold"]["gates"]["added"]["over_250ms"] == 1
+    assert out_12_hold["hold"]["gates"]["added"]["over_250ms_max"] == 0
+    assert out_12_hold["gates"]["count"]["state"] == "met"
+    assert out_12_hold["gates"]["added"]["state"] == "met"
+
+    # Same case when the 500th fast pass arrives before H (at 11:10): exits 0.
+    t_1110 = gate.parse_utc_ms("2026-12-25T11:10:00Z")
+    rc_12_ok, out_12_ok, err_12_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_after_h,
+            p1_at_h=rev_after_h,
+            p1_end=rev_after_h,
+            extra_p1_points=[(t_1110, rev_after_h)],
+        ),
+    )
+    assert rc_12_ok == 0 and out_12_ok is not None, err_12_ok
+    assert out_12_ok["hold"]["state"] == "met"
+    assert out_12_ok["hold"]["gates"]["count"]["state"] == "met"
+    assert out_12_ok["hold"]["gates"]["added"]["state"] == "met"
+
+    # Undecided at H stays exit 5 even when passes after H would miss, while a
+    # hard stop still takes precedence (exit 4).
+    rc_12_after_miss, out_12_after_miss, err_12_after_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_before_h,
+            p1_at_h=rev_before_h,
+            p1_end={"le_5ms": 248, "le_1s": 1, "gt_1s": 2},
+            extra_p1_points=[(t_1140, {"le_5ms": 248, "le_1s": 1, "gt_1s": 2})],
+        ),
+    )
+    assert rc_12_after_miss == 5 and out_12_after_miss is not None, err_12_after_miss
+    assert out_12_after_miss["hold"]["state"] == "not_met"
+    assert out_12_after_miss["gates"]["added"]["state"] == "missed"
+
+    rc_12_stop, out_12_stop, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[_lb(502, "0.100s", timestamp="2026-12-22T11:30:00Z")],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_before_h,
+            p1_at_h=rev_before_h,
+            p1_end=rev_after_h,
+        ),
+    )
+    assert rc_12_stop == 4 and out_12_stop is not None
+    assert out_12_stop["gates"]["hard"]["state"] == "stop"
+    assert out_12_stop["hold"]["state"] == "not_met"
+
+    # 2. A pool missed at H exits 1, even if fast passes after H make the whole
+    # span look met.
+    missed_at_h = {"le_5ms": 248, "le_1s": 2}
+    diluted_after_h = {"le_5ms": 848, "le_1s": 2}
+    rc_miss_h, out_miss_h, err_miss_h = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=missed_at_h,
+            p1_before_h=missed_at_h,
+            p1_at_h=missed_at_h,
+            p1_end=diluted_after_h,
+            extra_p1_points=[(t_1140, diluted_after_h)],
+        ),
+    )
+    assert rc_miss_h == 1 and out_miss_h is not None, err_miss_h
+    assert out_miss_h["hold"]["state"] == "missed"
+    assert out_miss_h["hold"]["gates"]["added"]["state"] == "missed"
+    assert out_miss_h["gates"]["added"]["state"] == "met"
+
+    # 3. A pool met at H whose later passes miss exits 1.
+    met_1s_h = {"le_5ms": 249, "gt_1s": 1}
+    miss_1s_after = {"le_5ms": 249, "gt_1s": 2}
+    rc_later_miss, out_later_miss, err_later_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=met_1s_h,
+            p1_before_h=met_1s_h,
+            p1_at_h=met_1s_h,
+            p1_end=miss_1s_after,
+            extra_p1_points=[(t_1140, miss_1s_after)],
+        ),
+    )
+    assert rc_later_miss == 1 and out_later_miss is not None, err_later_miss
+    assert out_later_miss["hold"]["state"] == "met"
+    assert out_later_miss["gates"]["added"]["state"] == "missed"
+
+    # 4. A pool met at H and met over the whole span exits 0.
+    met_clean_h = {"le_5ms": 250}
+    met_clean_end = {"le_5ms": 350}
+    rc_all_met, out_all_met, err_all_met = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=met_clean_h,
+            p1_before_h=met_clean_h,
+            p1_at_h=met_clean_h,
+            p1_end=met_clean_end,
+            extra_p1_points=[(t_1140, met_clean_end)],
+        ),
+    )
+    assert rc_all_met == 0 and out_all_met is not None, err_all_met
+    assert out_all_met["hold"]["state"] == "met"
+    assert out_all_met["gates"]["added"]["state"] == "met"
+    assert out_all_met["gates"]["count"]["state"] == "met"
+
+    # 4b. A process that starts after H has no passes before H, so the pool as
+    # of H is judged from the processes started before it: p2 stops cleanly at
+    # 11:40 and p3 starts on its node 20 s later, with no line within 2 minutes
+    # of H, and the read is still judged (not refused).
+    p3_start = t_1140 + 20_000
+
+    def p2_after_1140(entry: dict[str, Any]) -> bool:
+        msg = entry["jsonPayload"]["MESSAGE"]
+        if entry["labels"]["compute.googleapis.com/resource_name"] != NODES[1] or "process=p2 " not in msg:
+            return False
+        return int(msg.split("at_ms=")[1].split()[0]) > t_1140
+
+    restarted = [
+        e
+        for e in make_pool_journal(
+            p1_at_11=met_clean_h,
+            p1_before_h=met_clean_h,
+            p1_at_h=met_clean_h,
+            p1_end=met_clean_end,
+            extra_p1_points=[(t_1140, met_clean_end)],
+        )
+        if not p2_after_1140(e)
+    ]
+    restarted.extend([
+        _pass_entry(NODES[1], "p2", started, t_1140, added={"le_5ms": 350}, last=1),
+        _settle_entry(NODES[1], "p2", t_1140, totals={"arrived": 350, "same": 350}, last=1),
+        _systemd_start_entry(NODES[1], p3_start - 1_000),
+        _start_pass_entry(NODES[1], "p3", p3_start),
+        _pass_entry(NODES[1], "p3", p3_start, read_12_ms - 30_000, added={"le_5ms": 10}),
+        _pass_entry(NODES[1], "p3", p3_start, read_12_ms + 30_000, added={"le_5ms": 10}),
+        _settle_entry(NODES[1], "p3", read_12_ms + 30_000, totals={"arrived": 10, "same": 10}),
+    ])
+    rc_late, out_late, err_late = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=restarted,
+    )
+    assert rc_late == 0 and out_late is not None, err_late
+    assert out_late["totals"]["processes"] == 3
+    assert out_late["hold"]["state"] == "met"
+    assert out_late["hold"]["totals"]["processes"] == 2
+
+    # 5. Closing reads whose wide span crosses H.
+    # 5a. B0 > H: 499 passes + 1 le_1s at H, 500th fast pass at 11:30 before B0
+    # = 11:40. Undecided at H, so exits 5 even though the whole closing span is met.
+    b_after_h = "2026-12-25T11:40:00Z,2026-12-25T11:40:30Z"
+    b_after_b0 = gate.parse_utc_ms("2026-12-25T11:40:00Z")
+    b_after_wend = gate.parse_utc_ms("2026-12-25T11:45:30Z")
+    t_1130 = gate.parse_utc_ms("2026-12-25T11:30:00Z")
+    rc_cl_a, out_cl_a, err_cl_a = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_after_h,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_before_h,
+            p1_at_h=rev_before_h,
+            p1_end=rev_after_h,
+            end_ms=b_after_wend,
+            narrow_end_ms=b_after_b0,
+            extra_p1_points=[(t_1130, rev_after_h)],
+        ),
+    )
+    assert rc_cl_a == 5 and out_cl_a is not None, err_cl_a
+    assert out_cl_a["closing"] is True
+    assert out_cl_a["hold"]["at"] == hold_iso
+    assert out_cl_a["hold"]["narrow_end"] == hold_iso
+    assert out_cl_a["hold"]["state"] == "not_met"
+    assert out_cl_a["gates"]["count"]["state"] == "met"
+    assert out_cl_a["gates"]["added"]["state"] == "met"
+
+    # 5b. B0 < H < B1 + 5m: B0 = 11:18, B1 = 11:18:30, B1 + 5m = 11:23:30.
+    # Narrow at H stops at B0, so a 500th fast pass at 11:19 (between B0 and H,
+    # already present in the snapshot at H - 30s) does not count toward narrow
+    # passes at H and the closing read exits 5.
+    b_straddle = "2026-12-25T11:18:00Z,2026-12-25T11:18:30Z"
+    b_str_b0 = gate.parse_utc_ms("2026-12-25T11:18:00Z")
+    b_str_wend = gate.parse_utc_ms("2026-12-25T11:23:30Z")
+    t_1119 = gate.parse_utc_ms("2026-12-25T11:19:00Z")
+    rc_cl_b, out_cl_b, err_cl_b = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_straddle,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=rev_before_h,
+            p1_before_h=rev_after_h,
+            p1_at_h=rev_after_h,
+            p1_end=rev_after_h,
+            end_ms=b_str_wend,
+            narrow_end_ms=b_str_b0,
+            extra_p1_points=[(t_1119, rev_after_h)],
+        ),
+    )
+    assert rc_cl_b == 5 and out_cl_b is not None, err_cl_b
+    assert out_cl_b["hold"]["at"] == hold_iso
+    assert out_cl_b["hold"]["narrow_end"] == "2026-12-25T11:18:00Z"
+    assert out_cl_b["hold"]["totals"]["narrow_passes"] == 499
+    assert out_cl_b["hold"]["totals"]["passes"] == 500
+    assert out_cl_b["hold"]["state"] == "not_met"
+
+    # When 500 passes and 1 le_1s landed before B0 and a 2nd le_1s lands at
+    # 11:19 (between B0 and H), narrow at H stops at B0 so the read is undecided
+    # (exit 5), never missed (exit 1).
+    rc_cl_b2, out_cl_b2, err_cl_b2 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_straddle,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11={"le_5ms": 249, "le_1s": 1},
+            p1_before_h={"le_5ms": 249, "le_1s": 2},
+            p1_at_h={"le_5ms": 249, "le_1s": 2},
+            p1_end={"le_5ms": 249, "le_1s": 2},
+            end_ms=b_str_wend,
+            narrow_end_ms=b_str_b0,
+            extra_p1_points=[(t_1119, {"le_5ms": 249, "le_1s": 2})],
+        ),
+    )
+    assert rc_cl_b2 == 5 and out_cl_b2 is not None, err_cl_b2
+    assert out_cl_b2["hold"]["narrow_end"] == "2026-12-25T11:18:00Z"
+    assert out_cl_b2["hold"]["totals"]["narrow_over_250ms"] == 1
+    assert out_cl_b2["hold"]["totals"]["over_250ms"] == 2
+    assert out_cl_b2["hold"]["state"] == "not_met"
+
+    # A closing read ending at exactly H has no hold judgement, while ending 1 ms
+    # past H produces one.
+    b_exact_h = "2026-12-25T11:14:30Z,2026-12-25T11:15:00Z"
+    b_exact_b0 = gate.parse_utc_ms("2026-12-25T11:14:30Z")
+    rc_eq_h, out_eq_h, err_eq_h = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_exact_h,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=met_clean_h,
+            p1_before_h=met_clean_h,
+            p1_at_h=met_clean_h,
+            p1_end=met_clean_h,
+            end_ms=hold_ms,
+            narrow_end_ms=b_exact_b0,
+        ),
+    )
+    assert rc_eq_h == 0 and out_eq_h is not None, err_eq_h
+    assert "hold" not in out_eq_h
+
+    b_past_h_1ms = "2026-12-25T11:14:30Z,2026-12-25T11:15:00.001Z"
+    rc_past_1ms, out_past_1ms, err_past_1ms = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_past_h_1ms,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_pool_journal(
+            p1_at_11=met_clean_h,
+            p1_before_h=met_clean_h,
+            p1_at_h=met_clean_h,
+            p1_end=met_clean_h,
+            end_ms=hold_ms + 1,
+            narrow_end_ms=b_exact_b0,
+        ),
+    )
+    assert rc_past_1ms == 0 and out_past_1ms is not None, err_past_1ms
+    assert out_past_1ms["hold"]["at"] == hold_iso
+    assert out_past_1ms["hold"]["state"] == "met"
+
+    # 6. Passes one millisecond either side of H.
+    # 6a. Fast 500th pass in reviewer's case: at H - 1 ms exits 0; at H or
+    # H + 1 ms exits 5.
+    for offset_ms, want_rc, want_h_narrow, want_h_wide in (
+        (-1, 0, 500, 500),
+        (0, 5, 499, 500),
+        (1, 5, 499, 499),
+    ):
+        extra: list[tuple[int, dict[str, int]]] = []
+        if offset_ms == -1:
+            p1_bh, p1_ah = rev_after_h, rev_after_h
+            hb_ms, ha_ms = hold_ms - 1, hold_ms
+        elif offset_ms == 0:
+            p1_bh, p1_ah = rev_before_h, rev_after_h
+            hb_ms, ha_ms = hold_ms - 1, hold_ms
+        else:
+            p1_bh, p1_ah = rev_before_h, rev_before_h
+            hb_ms, ha_ms = hold_ms - 1, hold_ms
+            extra = [(hold_ms + 1, rev_after_h)]
+        rc_b, out_b, err_b = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            scope="pool",
+            applied=a_spec,
+            end=read_12_iso,
+            edge_lb=[],
+            other_lb=[],
+            journal=make_pool_journal(
+                p1_at_11=rev_before_h,
+                p1_before_h=p1_bh,
+                p1_at_h=p1_ah,
+                p1_end=rev_after_h,
+                h_before_ms=hb_ms,
+                h_after_ms=ha_ms,
+                extra_p1_points=extra,
+            ),
+        )
+        assert rc_b == want_rc and out_b is not None, (offset_ms, err_b)
+        assert out_b["hold"]["totals"]["narrow_passes"] == want_h_narrow, offset_ms
+        assert out_b["hold"]["totals"]["passes"] == want_h_wide, offset_ms
+
+    # 6b. Second le_1s pass (with 500 passes + 1 le_1s before H and 500 fast
+    # passes at 11:40 so the whole span is met): at H - 1 ms misses at H
+    # (exit 1); at H leaves wide overage 2 vs narrow 1 so undecided at H
+    # (exit 5); at H + 1 ms is met at H and met over the whole span (exit 0).
+    base_500 = {"le_5ms": 249, "le_1s": 1}
+    second_le1s = {"le_5ms": 249, "le_1s": 2}
+    whole_met_1000 = {"le_5ms": 749, "le_1s": 2}
+    for offset_ms, want_rc, want_h_state in ((-1, 1, "missed"), (0, 5, "not_met"), (1, 0, "met")):
+        extra_o: list[tuple[int, dict[str, int]]] = [(t_1140, whole_met_1000)]
+        if offset_ms == -1:
+            p1_bh, p1_ah = second_le1s, second_le1s
+        elif offset_ms == 0:
+            p1_bh, p1_ah = base_500, second_le1s
+        else:
+            p1_bh, p1_ah = base_500, base_500
+            extra_o.insert(0, (hold_ms + 1, second_le1s))
+        rc_o, out_o, err_o = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            scope="pool",
+            applied=a_spec,
+            end=read_12_iso,
+            edge_lb=[],
+            other_lb=[],
+            journal=make_pool_journal(
+                p1_at_11=base_500,
+                p1_before_h=p1_bh,
+                p1_at_h=p1_ah,
+                p1_end=whole_met_1000,
+                h_before_ms=hold_ms - 1,
+                h_after_ms=hold_ms,
+                extra_p1_points=extra_o,
+            ),
+        )
+        assert rc_o == want_rc and out_o is not None, (offset_ms, err_o)
+        assert out_o["hold"]["state"] == want_h_state, offset_ms
+
+    # Missing snapshots around H (more than 2 minutes away) refuses the read.
+    j_no_h_snap = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, read_12_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, read_12_ms + 30_000, added={"le_5ms": 350}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", read_12_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, read_12_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", started, read_12_ms + 30_000, added={"le_5ms": 350}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", read_12_ms + 30_000, totals={"arrived": 350, "same": 350}),
+    ]
+    rc_nh, out_nh, err_nh = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied=a_spec,
+        end=read_12_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_no_h_snap,
+    )
+    assert rc_nh == 2 and out_nh is None and "H" in err_nh
+
+
+def test_handoff_flag_and_runbook_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The next weight's pool takes both apply times from the closing read via
+    --handoff B0,B1. The reviewer's mistaken A0 is refused, the right pair is
+    accepted, any mismatch or malformed/out-of-order value is refused, and the
+    runbook's handoff commands record and enforce handoff.txt end to end."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    wrong_b_spec = "2026-12-22T11:20:20Z,2026-12-22T11:20:30Z"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    started = a0_ms - 30 * MINUTE
+
+    t_111950 = gate.parse_utc_ms("2026-12-22T11:19:50Z")
+    t_112015 = gate.parse_utc_ms("2026-12-22T11:20:15Z")
+    t_1140 = gate.parse_utc_ms("2026-12-22T11:40:00Z")
+
+    def slice_journal(entries: list[dict[str, Any]], w_start: int, w_end: int) -> list[dict[str, Any]]:
+        lo_ns = (w_start - 5 * MINUTE) * 1_000_000
+        hi_ns = (w_end + 3 * MINUTE) * 1_000_000
+        return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
+
+    # Reviewer's case: pass over 1 s at 11:20:10 (in snapshot at 11:20:15) and
+    # second pass over 1 s at 11:40.
+    reviewer_timeline = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, t_111950, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, t_112015, added={"le_5ms": 350, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, b1_p_ms + 30_000, added={"le_5ms": 350, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1140, added={"le_5ms": 600, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added={"le_5ms": 849, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added={"le_5ms": 849, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", t_111950, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", b1_p_ms + 30_000, totals={"arrived": 351, "same": 351}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 851, "same": 851}),
+        _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[1], "p2", started, t_111950, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", started, b1_p_ms + 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms - 30_000, added={"le_5ms": 850}),
+        _pass_entry(NODES[1], "p2", started, hour3_ms + 30_000, added={"le_5ms": 850}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", t_111950, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", b1_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
+    ]
+    w5_close_j = slice_journal(reviewer_timeline, a0_ms, b1_p_ms)
+    w50_rev_j = slice_journal(reviewer_timeline, b0_ms, hour3_ms)
+
+    # Weight 5 closes cleanly (sees 1 wide pass over 1 s) and emits next_applied.
+    rc_w5, out_w5, err_w5 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=w5_close_j,
+    )
+    assert rc_w5 == 0 and out_w5 is not None, err_w5
+    assert out_w5["end"] == b1_p_iso
+    assert out_w5["next_applied"] == [b0_iso, b1_iso]
+    assert out_w5["handoff"] == [a0_iso, a1_iso]
+    assert out_w5["totals"]["over_1s"] == 1
+
+    # Reviewer's mistaken weight 50 read (--applied 11:20:20,11:20:30) agrees
+    # with --previous-end 11:25:30 but is refused by --handoff 11:20:00,11:20:30.
+    rc_wrong, out_wrong, err_wrong = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=wrong_b_spec,
+        end=hour3_iso,
+        previous_end=b1_p_iso,
+        handoff=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=w50_rev_j,
+    )
+    assert rc_wrong == 2 and out_wrong is None and "--handoff" in err_wrong
+
+    # The same reads with the right --applied 11:20:00,11:20:30 are accepted and
+    # catch both >1s passes (not exit 0).
+    rc_right, out_right, err_right = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        applied=b_spec,
+        end=hour3_iso,
+        previous_end=b1_p_iso,
+        handoff=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=w50_rev_j,
+    )
+    assert rc_right == 3 and out_right is not None, err_right
+    assert out_right["handoff"] == [b0_iso, b1_iso]
+    assert out_right["totals"]["over_1s"] == 2
+    assert out_right["totals"]["narrow_over_1s"] == 1
+    assert out_right["gates"]["added"]["state"] == "not_met"
+
+    # Clean weight 50 pool with right --applied and matching --handoff (including
+    # equivalent +00:00 / .000Z formatting) exits 0.
+    clean_w50_j = _steady_journal(
+        500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
+    )
+    for ok_handoff in (b_spec, "2026-12-22T11:20:00+00:00,2026-12-22T11:20:30.000Z"):
+        rc_ok, out_ok, err_ok = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            previous_end=b1_p_iso,
+            handoff=ok_handoff,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_ok == 0 and out_ok is not None, (ok_handoff, err_ok)
+        assert out_ok["handoff"] == ok_handoff.split(",")
+
+    # Mismatch in either timestamp (A0 or A1, down to 1 ms) is refused even
+    # without --previous-end.
+    for bad_applied in (
+        "2026-12-22T11:19:59.999Z,2026-12-22T11:20:30Z",
+        "2026-12-22T11:20:00.001Z,2026-12-22T11:20:30Z",
+        "2026-12-22T11:20:00Z,2026-12-22T11:20:29.999Z",
+        "2026-12-22T11:20:00Z,2026-12-22T11:20:30.001Z",
+        "2026-12-22T11:20:00Z,2026-12-22T11:20:40Z",
+        "2026-12-22T11:20:10Z,2026-12-22T11:20:40Z",
+    ):
+        rc_m, out_m, err_m = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            applied=bad_applied,
+            end=hour3_iso,
+            handoff=b_spec,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_m == 2 and out_m is None and "--handoff" in err_m, bad_applied
+
+    # Malformed or out-of-order --handoff is refused.
+    for bad_handoff in (
+        "",
+        b0_iso,
+        f"{b0_iso},{b1_iso},{b1_iso}",
+        f"{b0_iso}, {b1_iso}",
+        "not-a-time,2026-12-22T11:20:30Z",
+        "2026-12-22T11:20:00+02:00,2026-12-22T11:20:30+02:00",
+        f"{b1_iso},{b0_iso}",
+        "2026-12-22T11:20:30Z,2026-12-22T11:20:29.999Z",
+    ):
+        rc_bh, out_bh, err_bh = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            applied=b_spec,
+            end=hour3_iso,
+            handoff=bad_handoff,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_w50_j,
+        )
+        assert rc_bh == 2 and out_bh is None, (bad_handoff, err_bh)
+
+    # --handoff is refused on hour scope, weight 0, weight 1, and restarted
+    # pools (--start), and on a closing read whose --applied disagrees.
+    disallowed_calls: list[tuple[str, dict[str, Any]]] = [
+        ("hour_scope", {"weight": 50, "scope": "hour", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
+        ("weight_0", {"weight": 0, "scope": "pool", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
+        ("weight_1", {"weight": 1, "scope": "pool", "applied": b_spec, "end": hour3_iso, "handoff": b_spec}),
+        ("restarted_pool", {"weight": 50, "scope": "pool", "start": START_ISO, "end": END_ISO, "handoff": b_spec}),
+        (
+            "closing_mismatch",
+            {
+                "weight": 5,
+                "configured_weight": 50,
+                "closing": True,
+                "scope": "pool",
+                "applied": "2026-12-22T10:20:10Z,2026-12-22T10:20:30Z",
+                "next_applied": b_spec,
+                "handoff": a_spec,
+                "journal": w5_close_j,
+            },
+        ),
+    ]
+    for label, kwargs in disallowed_calls:
+        rc_d, out_d, _ = _run_gate(tmp_path, capsys, edge_lb=[], other_lb=[], **kwargs)
+        assert rc_d == 2 and out_d is None, label
+
+    # Runbook commands for a handoff: extract both bash blocks from Step 5 and
+    # run them end to end.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    closing_block = next(b for b in blocks if "--closing --next-applied" in b)
+    pool_block = next(b for b in blocks if "--handoff" in b and "--closing" not in b)
+    assert "HANDOFF_OUT:-handoff.txt" in closing_block and "HANDOFF_OUT:-handoff.txt" in pool_block
+    assert "LAST_POOL_END_OUT:-last_pool_end.txt" in closing_block
+    assert "LAST_POOL_END_OUT:-last_pool_end.txt" in pool_block
+
+    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+
+    work = tmp_path / "runbook_handoff"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    for h_iso in ("2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z", "2026-12-22T12:00:00Z"):
+        tag = h_iso.replace(":", "")
+        (work / f"edge_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+        )
+        (work / f"other_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+        )
+    (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work / "journal_w5.json").write_text(json.dumps(w5_close_j), encoding="utf-8")
+    (work / "journal_w50_rev.json").write_text(json.dumps(w50_rev_j), encoding="utf-8")
+    (work / "journal_w50_clean.json").write_text(json.dumps(clean_w50_j), encoding="utf-8")
+    (work / "journal_w5_miss.json").write_text(
+        json.dumps(
+            _steady_journal(
+                250,
+                250,
+                added_n1={"le_5ms": 248, "gt_1s": 2},
+                start_ms=a0_ms,
+                end_ms=b1_p_ms,
+                narrow_start_ms=a1_p_ms,
+                narrow_end_ms=b0_ms,
+            )
+        ),
+        encoding="utf-8",
+    )
+    base_env = {**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"}
+
+    # Missing handoff.txt fails closed on both closing and pool blocks.
+    res_no_ho = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_no_ho.returncode != 0 and res_no_ho.stdout == ""
+
+    res_pool_no_ho = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pool_no_ho.returncode != 0 and res_pool_no_ho.stdout == ""
+
+    # Seed weight 5's prior handoff files; a missed closing read exits 1 and
+    # leaves both files untouched.
+    (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"{a_spec}\n", encoding="utf-8")
+    res_close_miss = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w5_miss.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_close_miss.returncode == 1
+    assert json.loads(res_close_miss.stdout)["gates"]["added"]["state"] == "missed"
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_spec
+
+    # Passing weight 5 closing read exits 0 and writes last_pool_end.txt and
+    # handoff.txt from the closing report's end and next_applied.
+    res_close_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_close_ok.returncode == 0, res_close_ok.stdout + res_close_ok.stderr
+    assert json.loads(res_close_ok.stdout)["next_applied"] == [b0_iso, b1_iso]
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == b_spec
+
+    # Weight 50 pool block with the reviewer's mistaken APPLIED is refused (exit 2).
+    res_pool_wrong = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={
+            **base_env,
+            "APPLIED": wrong_b_spec,
+            "JOURNAL_OUT": "journal_w50_rev.json",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pool_wrong.returncode == 2 and res_pool_wrong.stdout == ""
+    assert "--handoff" in res_pool_wrong.stderr
+
+    # Weight 50 pool block with the right APPLIED catches both >1s passes (exit 3)
+    # and exits 0 on the clean journal.
+    res_pool_rev = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w50_rev.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pool_rev.returncode == 3, res_pool_rev.stdout + res_pool_rev.stderr
+    rev_out = json.loads(res_pool_rev.stdout)
+    assert rev_out["handoff"] == [b0_iso, b1_iso]
+    assert rev_out["totals"]["over_1s"] == 2
+
+    res_pool_clean = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pool_clean.returncode == 0, res_pool_clean.stdout + res_pool_clean.stderr
+    clean_out = json.loads(res_pool_clean.stdout)
+    assert clean_out["handoff"] == [b0_iso, b1_iso]
+    assert clean_out["previous_end"] == b1_p_iso
+
+    # Custom HANDOFF_OUT and LAST_POOL_END_OUT overrides are shared between both blocks.
+    (work / "custom_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "custom_handoff.txt").write_text(f"{a_spec}\n", encoding="utf-8")
+    custom_env = {
+        **base_env,
+        "LAST_POOL_END_OUT": "custom_end.txt",
+        "HANDOFF_OUT": "custom_handoff.txt",
+    }
+    res_c_close = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env={**custom_env, "JOURNAL_OUT": "journal_w5.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_c_close.returncode == 0, res_c_close.stdout + res_c_close.stderr
+    assert (work / "custom_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
+    assert (work / "custom_handoff.txt").read_text(encoding="utf-8").strip() == b_spec
+    res_c_pool = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_cmd],
+        cwd=work,
+        env={**custom_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_c_pool.returncode == 0, res_c_pool.stdout + res_c_pool.stderr

@@ -4,7 +4,7 @@
 
     settle_weight_gate.py --weight W --configured-weight N \\
         (--start S | --applied A0,A1) (--end E | --closing --next-applied B0,B1) \\
-        --scope hour|pool [--previous-end PREV] --nodes NODE,NODE \\
+        --scope hour|pool [--previous-end PREV] [--handoff B0,B1] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -23,8 +23,8 @@ Exit codes:
      hour scope), and none is missed or stopped.
   4  At least one gate stopped the step.
   5  Held for a person to decide (at least one gate is still not met on a
-     positive-weight pool at or past 72 hours, or on a closing pool read, and
-     none is missed or stopped).
+     positive-weight pool at or past 72 hours, or at its 72-hour hold point,
+     or on a closing pool read, and none is missed or stopped).
 """
 
 from __future__ import annotations
@@ -109,6 +109,7 @@ OVER_100MS_BUCKETS = ("le_250ms", "le_1s", "gt_1s")
 OVER_250MS_BUCKETS = ("le_1s", "gt_1s")
 
 HOLD_HOURS = 72
+HOLD_MS = HOLD_HOURS * HOUR_MS
 COUNT_MINIMUMS: dict[int, int] = {
     1: 100,
     5: 500,
@@ -944,6 +945,7 @@ def _select_wide_pass_bounds(
     started_ms: int,
     start_ms: int,
     end_ms: int,
+    end_label: str = "E",
 ) -> tuple[PassLine | None, PassLine]:
     """Select the wide baseline (None means zero) and close line for a process."""
     last_line = lines[-1] if lines[-1].last else None
@@ -965,7 +967,10 @@ def _select_wide_pass_bounds(
     elif last_line is not None and last_line.at_ms < end_ms:
         close = last_line
     else:
-        raise Refused(f"process {proc} has no pass-total close line before E + 2 minutes and no last=1 before E")
+        raise Refused(
+            f"process {proc} has no pass-total close line before {end_label} + 2 minutes "
+            f"and no last=1 before {end_label}"
+        )
 
     return base, close
 
@@ -978,6 +983,7 @@ def _select_narrow_bounds(
     started_ms: int,
     start_ms: int,
     end_ms: int,
+    end_label: str = "E",
 ) -> tuple[int | None, int | None]:
     """Select narrow baseline and close indices into lines (None means zero)."""
     last_idx = len(lines) - 1 if lines[-1].last else None
@@ -995,15 +1001,131 @@ def _select_narrow_bounds(
     elif last_idx is not None and lines[last_idx].at_ms < end_ms:
         close_idx = last_idx
     elif close_before_idx is None and started_ms > end_ms - TWO_MINUTES_MS:
-        # A process started within two minutes before E may not write its first
-        # line until after E, so zero events are demonstrably in [S, E).
+        # A process started within two minutes before the end may not write its
+        # first line until after the end, so zero events are surely in the span.
         close_idx = None
     else:
         raise Refused(
-            f"process {proc} has no {kind} narrow close line within 2 minutes before E and no last=1 before E"
+            f"process {proc} has no {kind} narrow close line within 2 minutes before {end_label} "
+            f"and no last=1 before {end_label}"
         )
 
     return base_idx, close_idx
+
+
+def _sum_pass_totals(
+    active_procs: Sequence[str],
+    pass_by_proc: dict[str, list[PassLine]],
+    *,
+    has_cut: bool,
+    start_ms: int,
+    end_ms: int,
+    narrow_start_ms: int,
+    narrow_end_ms: int,
+    end_label: str = "E",
+    narrow_end_label: str | None = None,
+) -> SpanTotals:
+    """Sum wide [start_ms, end_ms) and narrow [narrow_start_ms, narrow_end_ms) pass deltas."""
+    n_end_label = end_label if narrow_end_label is None else narrow_end_label
+    total_passes = 0
+    total_narrow_passes = 0
+    total_aborted = 0
+    total_cut = 0
+    total_added = {bucket: 0 for bucket in ADDED_BUCKETS}
+    total_narrow_added = {bucket: 0 for bucket in ADDED_BUCKETS}
+    total_status: Counter[str] = Counter()
+
+    for proc in active_procs:
+        lines = pass_by_proc[proc]
+        started_ms = lines[0].started_ms
+        last_line = lines[-1] if lines[-1].last else None
+
+        wide_base, wide_close = _select_wide_pass_bounds(
+            proc,
+            lines,
+            started_ms=started_ms,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            end_label=end_label,
+        )
+        # Skip narrow bounds for processes whose whole life lies outside
+        # [narrow_start_ms, narrow_end_ms), or when the narrow span is empty.
+        if (
+            narrow_start_ms < narrow_end_ms
+            and started_ms < narrow_end_ms
+            and (last_line is None or last_line.at_ms >= narrow_start_ms)
+        ):
+            narrow_base_idx, narrow_close_idx = _select_narrow_bounds(
+                proc,
+                "pass-total",
+                lines,
+                started_ms=started_ms,
+                start_ms=narrow_start_ms,
+                end_ms=narrow_end_ms,
+                end_label=n_end_label,
+            )
+        else:
+            narrow_base_idx, narrow_close_idx = None, None
+
+        base_passes = wide_base.passes if wide_base is not None else 0
+        base_aborted = wide_base.aborted if wide_base is not None else 0
+        base_added = wide_base.added if wide_base is not None else {bucket: 0 for bucket in ADDED_BUCKETS}
+        base_status = wide_base.status if wide_base is not None else {}
+
+        total_passes += wide_close.passes - base_passes
+        total_aborted += wide_close.aborted - base_aborted
+        if has_cut:
+            assert wide_close.cut is not None
+            base_cut = wide_base.cut if wide_base is not None else 0
+            assert base_cut is not None
+            total_cut += wide_close.cut - base_cut
+        for bucket in ADDED_BUCKETS:
+            total_added[bucket] += wide_close.added[bucket] - base_added[bucket]
+        for code in set(wide_close.status) | set(base_status):
+            delta = wide_close.status.get(code, 0) - base_status.get(code, 0)
+            if delta > 0:
+                total_status[code] += delta
+
+        if narrow_close_idx is not None and (narrow_base_idx is None or narrow_close_idx > narrow_base_idx):
+            nclose = lines[narrow_close_idx]
+            nbase_passes = lines[narrow_base_idx].passes if narrow_base_idx is not None else 0
+            nbase_added = (
+                lines[narrow_base_idx].added
+                if narrow_base_idx is not None
+                else {bucket: 0 for bucket in ADDED_BUCKETS}
+            )
+            total_narrow_passes += nclose.passes - nbase_passes
+            for bucket in ADDED_BUCKETS:
+                total_narrow_added[bucket] += nclose.added[bucket] - nbase_added[bucket]
+
+    over_25ms = sum(total_added[b] for b in OVER_25MS_BUCKETS)
+    over_100ms = sum(total_added[b] for b in OVER_100MS_BUCKETS)
+    over_250ms = sum(total_added[b] for b in OVER_250MS_BUCKETS)
+    over_1s = total_added["gt_1s"]
+
+    narrow_over_25ms = sum(total_narrow_added[b] for b in OVER_25MS_BUCKETS)
+    narrow_over_100ms = sum(total_narrow_added[b] for b in OVER_100MS_BUCKETS)
+    narrow_over_250ms = sum(total_narrow_added[b] for b in OVER_250MS_BUCKETS)
+    narrow_over_1s = total_narrow_added["gt_1s"]
+
+    return SpanTotals(
+        processes=len(active_procs),
+        passes=total_passes,
+        narrow_passes=total_narrow_passes,
+        aborted=total_aborted,
+        cut=total_cut if has_cut else None,
+        added=total_added,
+        narrow_added=total_narrow_added,
+        status=dict(sorted(total_status.items())),
+        over_25ms=over_25ms,
+        over_100ms=over_100ms,
+        over_250ms=over_250ms,
+        over_1s=over_1s,
+        narrow_over_25ms=narrow_over_25ms,
+        narrow_over_100ms=narrow_over_100ms,
+        narrow_over_250ms=narrow_over_250ms,
+        narrow_over_1s=narrow_over_1s,
+    )
 
 
 def _parse_journal_envelope(
@@ -1289,64 +1411,17 @@ def read_journal(
                 (lines[0].started_ms, max(end_ms, lines[0].started_ms), False)
             )
 
-    total_passes = 0
-    total_narrow_passes = 0
-    total_aborted = 0
-    total_cut = 0
-    total_added = {bucket: 0 for bucket in ADDED_BUCKETS}
-    total_narrow_added = {bucket: 0 for bucket in ADDED_BUCKETS}
-    total_status: Counter[str] = Counter()
-
-    for proc in sorted(active_pass_procs):
-        lines = pass_by_proc[proc]
-        started_ms = lines[0].started_ms
-        last_line = lines[-1] if lines[-1].last else None
-
-        wide_base, wide_close = _select_wide_pass_bounds(
-            proc, lines, started_ms=started_ms, start_ms=start_ms, end_ms=end_ms
-        )
-        # Skip narrow bounds for processes whose whole life lies outside
-        # [n_start_ms, n_end_ms), such as one that stopped cleanly before
-        # A1 + P or started at or after B0.
-        if started_ms < n_end_ms and (last_line is None or last_line.at_ms >= n_start_ms):
-            narrow_base_idx, narrow_close_idx = _select_narrow_bounds(
-                proc, "pass-total", lines, started_ms=started_ms, start_ms=n_start_ms, end_ms=n_end_ms
-            )
-        else:
-            narrow_base_idx, narrow_close_idx = None, None
-
-        active_pass_starts[proc] = started_ms
-
-        base_passes = wide_base.passes if wide_base is not None else 0
-        base_aborted = wide_base.aborted if wide_base is not None else 0
-        base_added = wide_base.added if wide_base is not None else {bucket: 0 for bucket in ADDED_BUCKETS}
-        base_status = wide_base.status if wide_base is not None else {}
-
-        total_passes += wide_close.passes - base_passes
-        total_aborted += wide_close.aborted - base_aborted
-        if has_cut:
-            assert wide_close.cut is not None
-            base_cut = wide_base.cut if wide_base is not None else 0
-            assert base_cut is not None
-            total_cut += wide_close.cut - base_cut
-        for bucket in ADDED_BUCKETS:
-            total_added[bucket] += wide_close.added[bucket] - base_added[bucket]
-        for code in set(wide_close.status) | set(base_status):
-            delta = wide_close.status.get(code, 0) - base_status.get(code, 0)
-            if delta > 0:
-                total_status[code] += delta
-
-        if narrow_close_idx is not None and (narrow_base_idx is None or narrow_close_idx > narrow_base_idx):
-            nclose = lines[narrow_close_idx]
-            nbase_passes = lines[narrow_base_idx].passes if narrow_base_idx is not None else 0
-            nbase_added = (
-                lines[narrow_base_idx].added
-                if narrow_base_idx is not None
-                else {bucket: 0 for bucket in ADDED_BUCKETS}
-            )
-            total_narrow_passes += nclose.passes - nbase_passes
-            for bucket in ADDED_BUCKETS:
-                total_narrow_added[bucket] += nclose.added[bucket] - nbase_added[bucket]
+    sorted_active_procs = sorted(active_pass_procs)
+    active_pass_starts = {proc: pass_by_proc[proc][0].started_ms for proc in sorted_active_procs}
+    totals = _sum_pass_totals(
+        sorted_active_procs,
+        pass_by_proc,
+        has_cut=has_cut,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        narrow_start_ms=n_start_ms,
+        narrow_end_ms=n_end_ms,
+    )
 
     for node in nodes:
         # A node is covered when its processes leave no gap within [S, E),
@@ -1375,34 +1450,6 @@ def read_journal(
         end_differs = slines[-1].totals.get("differs", 0)
         journal_differs_by_proc[proc] = max(0, end_differs - base_differs)
 
-    over_25ms = sum(total_added[b] for b in OVER_25MS_BUCKETS)
-    over_100ms = sum(total_added[b] for b in OVER_100MS_BUCKETS)
-    over_250ms = sum(total_added[b] for b in OVER_250MS_BUCKETS)
-    over_1s = total_added["gt_1s"]
-
-    narrow_over_25ms = sum(total_narrow_added[b] for b in OVER_25MS_BUCKETS)
-    narrow_over_100ms = sum(total_narrow_added[b] for b in OVER_100MS_BUCKETS)
-    narrow_over_250ms = sum(total_narrow_added[b] for b in OVER_250MS_BUCKETS)
-    narrow_over_1s = total_narrow_added["gt_1s"]
-
-    totals = SpanTotals(
-        processes=len(active_pass_starts),
-        passes=total_passes,
-        narrow_passes=total_narrow_passes,
-        aborted=total_aborted,
-        cut=total_cut if has_cut else None,
-        added=total_added,
-        narrow_added=total_narrow_added,
-        status=dict(sorted(total_status.items())),
-        over_25ms=over_25ms,
-        over_100ms=over_100ms,
-        over_250ms=over_250ms,
-        over_1s=over_1s,
-        narrow_over_25ms=narrow_over_25ms,
-        narrow_over_100ms=narrow_over_100ms,
-        narrow_over_250ms=narrow_over_250ms,
-        narrow_over_1s=narrow_over_1s,
-    )
     journal_differs = JournalDiffers(
         per_proc_delta=journal_differs_by_proc,
         differs_ids=frozenset(differs_ids),
@@ -1637,6 +1684,67 @@ def _evaluate_comparison(compare: CompareSummary) -> dict[str, Any]:
     }
 
 
+def _evaluate_pool_gates(weight: int, totals: SpanTotals) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Evaluate the added and count gates for a positive-weight pool."""
+    no_passes = totals.narrow_passes == 0
+    min_passes = COUNT_MINIMUMS[weight]
+    count_met = totals.narrow_passes >= min_passes
+
+    # added: conservative bound for met; more than one pass over 1 s misses
+    # at once at any count, while the proportional allowances (over 25 ms,
+    # 100 ms, and 250 ms) miss only once count is met, using the pool's own
+    # wide passes.
+    max_25 = totals.narrow_passes // 10
+    max_100 = totals.narrow_passes // 100
+    max_250 = totals.narrow_passes // 500
+    miss_max_25 = totals.passes // 10
+    miss_max_100 = totals.passes // 100
+    miss_max_250 = totals.passes // 500
+    proportional_missed = count_met and (
+        totals.narrow_over_25ms > miss_max_25
+        or totals.narrow_over_100ms > miss_max_100
+        or totals.narrow_over_250ms > miss_max_250
+    )
+    if (
+        not no_passes
+        and totals.over_25ms <= max_25
+        and totals.over_100ms <= max_100
+        and totals.over_250ms <= max_250
+        and totals.over_1s <= 1
+    ):
+        added_state = "met"
+    elif totals.narrow_over_1s > 1 or proportional_missed:
+        added_state = "missed"
+    else:
+        added_state = "not_met"
+    added_gate = {
+        "state": added_state,
+        "passes": totals.narrow_passes,
+        "wide_passes": totals.passes,
+        "over_25ms": totals.over_25ms,
+        "narrow_over_25ms": totals.narrow_over_25ms,
+        "over_25ms_max": max_25,
+        "over_25ms_miss_max": miss_max_25,
+        "over_100ms": totals.over_100ms,
+        "narrow_over_100ms": totals.narrow_over_100ms,
+        "over_100ms_max": max_100,
+        "over_100ms_miss_max": miss_max_100,
+        "over_250ms": totals.over_250ms,
+        "narrow_over_250ms": totals.narrow_over_250ms,
+        "over_250ms_max": max_250,
+        "over_250ms_miss_max": miss_max_250,
+        "over_1s": totals.over_1s,
+        "narrow_over_1s": totals.narrow_over_1s,
+        "over_1s_max": 1,
+    }
+    count_gate = {
+        "state": "met" if count_met else "not_met",
+        "passes": totals.narrow_passes,
+        "min_passes": min_passes,
+    }
+    return added_gate, count_gate
+
+
 def evaluate(
     *,
     weight: int,
@@ -1655,8 +1763,12 @@ def evaluate(
     closing: bool = False,
     applied: tuple[str, str] | None = None,
     next_applied: tuple[str, str] | None = None,
+    handoff: tuple[str, str] | None = None,
     narrow_start: str | None = None,
     narrow_end: str | None = None,
+    hold_totals: SpanTotals | None = None,
+    hold_at: str | None = None,
+    hold_narrow_end: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate all gates and compute the report and exit code."""
     gates: dict[str, dict[str, Any]] = {}
@@ -1677,73 +1789,40 @@ def evaluate(
     else:
         gates["comparison"] = {"state": "skipped"}
 
+    hold_report: dict[str, Any] | None = None
     if weight == 0 or scope == "hour":
         for name in ("added", "count"):
             gates[name] = {"state": "skipped"}
     else:
-        no_passes = totals.narrow_passes == 0
-        min_passes = COUNT_MINIMUMS[weight]
-        count_met = totals.narrow_passes >= min_passes
-
-        # added: conservative bound for met; more than one pass over 1 s misses
-        # at once at any count, while the proportional allowances (over 25 ms,
-        # 100 ms, and 250 ms) miss only once count is met, using the pool's own
-        # wide passes.
-        max_25 = totals.narrow_passes // 10
-        max_100 = totals.narrow_passes // 100
-        max_250 = totals.narrow_passes // 500
-        miss_max_25 = totals.passes // 10
-        miss_max_100 = totals.passes // 100
-        miss_max_250 = totals.passes // 500
-        proportional_missed = count_met and (
-            totals.narrow_over_25ms > miss_max_25
-            or totals.narrow_over_100ms > miss_max_100
-            or totals.narrow_over_250ms > miss_max_250
-        )
-        if (
-            not no_passes
-            and totals.over_25ms <= max_25
-            and totals.over_100ms <= max_100
-            and totals.over_250ms <= max_250
-            and totals.over_1s <= 1
-        ):
-            added_state = "met"
-        elif totals.narrow_over_1s > 1 or proportional_missed:
-            added_state = "missed"
-        else:
-            added_state = "not_met"
-        gates["added"] = {
-            "state": added_state,
-            "passes": totals.narrow_passes,
-            "wide_passes": totals.passes,
-            "over_25ms": totals.over_25ms,
-            "narrow_over_25ms": totals.narrow_over_25ms,
-            "over_25ms_max": max_25,
-            "over_25ms_miss_max": miss_max_25,
-            "over_100ms": totals.over_100ms,
-            "narrow_over_100ms": totals.narrow_over_100ms,
-            "over_100ms_max": max_100,
-            "over_100ms_miss_max": miss_max_100,
-            "over_250ms": totals.over_250ms,
-            "narrow_over_250ms": totals.narrow_over_250ms,
-            "over_250ms_max": max_250,
-            "over_250ms_miss_max": miss_max_250,
-            "over_1s": totals.over_1s,
-            "narrow_over_1s": totals.narrow_over_1s,
-            "over_1s_max": 1,
-        }
-
-        # count: narrow completed passes reach the step's minimum.
-        cnt_state = "met" if count_met else "not_met"
-        gates["count"] = {
-            "state": cnt_state,
-            "passes": totals.narrow_passes,
-            "min_passes": min_passes,
-        }
+        gates["added"], gates["count"] = _evaluate_pool_gates(weight, totals)
+        if hold_totals is not None:
+            assert hold_at is not None and hold_narrow_end is not None
+            hold_added, hold_count = _evaluate_pool_gates(weight, hold_totals)
+            hold_states = {hold_added["state"], hold_count["state"]}
+            if "missed" in hold_states:
+                hold_state = "missed"
+            elif "not_met" in hold_states:
+                hold_state = "not_met"
+            else:
+                hold_state = "met"
+            hold_report = {
+                "at": hold_at,
+                "narrow_end": hold_narrow_end,
+                "state": hold_state,
+                "totals": hold_totals.to_dict(),
+                "gates": {
+                    "added": hold_added,
+                    "count": hold_count,
+                },
+            }
 
     states = {gate["state"] for gate in gates.values()}
     if "stop" in states:
         code = 4
+    elif hold_report is not None and hold_report["state"] == "missed":
+        code = 1
+    elif hold_report is not None and hold_report["state"] == "not_met":
+        code = 5
     elif "missed" in states:
         code = 1
     elif "not_met" in states:
@@ -1773,12 +1852,16 @@ def evaluate(
         report["applied"] = list(applied)
     if next_applied is not None:
         report["next_applied"] = list(next_applied)
+    if handoff is not None:
+        report["handoff"] = list(handoff)
     if narrow_start is not None:
         report["narrow_start"] = narrow_start
     if narrow_end is not None:
         report["narrow_end"] = narrow_end
     if previous_end is not None:
         report["previous_end"] = previous_end
+    if hold_report is not None:
+        report["hold"] = hold_report
     if compare is not None:
         report["compare"] = compare.to_dict()
     return report, code
@@ -1798,6 +1881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
     parser.add_argument("--closing", action="store_true")
     parser.add_argument("--previous-end", default=None)
+    parser.add_argument("--handoff", default=None, metavar="START,END")
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -1824,6 +1908,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         applied_pair: tuple[str, str] | None = None
         next_applied_pair: tuple[str, str] | None = None
+        handoff_pair: tuple[str, str] | None = None
+        a0_ms: int | None = None
+        a1_ms: int | None = None
         anchor_start_ms: int | None = None
 
         if args.scope == "hour":
@@ -1831,6 +1918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--applied is only valid for --scope pool")
             if args.next_applied is not None:
                 raise Refused("--next-applied is only valid for --closing")
+            if args.handoff is not None:
+                raise Refused("--handoff is only valid for --scope pool")
             if args.start is None or args.end is None:
                 raise Refused("--scope hour requires --start and --end")
             start_ms = parse_utc_ms(args.start)
@@ -1909,6 +1998,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise Refused("span from --start to --end must be a whole number of hours")
                     exact_lb_grid = True
 
+        if args.handoff is not None:
+            h0_ms, h1_ms, h0_raw, h1_raw = parse_applied_window(args.handoff, "--handoff")
+            if args.weight not in NEXT_WEIGHT.values():
+                raise Refused(f"--handoff is not valid for --weight {args.weight}")
+            if a0_ms is None or a1_ms is None:
+                raise Refused("--handoff requires --applied")
+            if (a0_ms, a1_ms) != (h0_ms, h1_ms):
+                raise Refused(f"--applied {args.applied!r} does not match --handoff {args.handoff!r}")
+            handoff_pair = (h0_raw, h1_raw)
+
         pool_hours = (wide_end_ms - wide_start_ms) // HOUR_MS
         if args.previous_end is not None:
             prev_end_ms = parse_utc_ms(args.previous_end)
@@ -1978,6 +2077,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             narrow_start_ms=narrow_start_ms,
             narrow_end_ms=narrow_end_ms,
         )
+        hold_ms: int | None = None
+        hold_narrow_end_ms: int | None = None
+        hold_totals: SpanTotals | None = None
+        if args.scope == "pool" and args.weight > 0 and wide_end_ms > wide_start_ms + HOLD_MS:
+            hold_ms = wide_start_ms + HOLD_MS
+            hold_narrow_end_ms = min(narrow_end_ms, hold_ms)
+            hold_procs = [proc for proc in sorted(active_pass_starts) if active_pass_starts[proc] < hold_ms]
+            hold_totals = _sum_pass_totals(
+                hold_procs,
+                pass_by_proc,
+                has_cut=totals.cut is not None,
+                start_ms=wide_start_ms,
+                end_ms=hold_ms,
+                narrow_start_ms=narrow_start_ms,
+                narrow_end_ms=hold_narrow_end_ms,
+                end_label="H",
+                narrow_end_label="B0" if hold_narrow_end_ms < hold_ms else "H",
+            )
         compare: CompareSummary | None = None
         if args.compare:
             compare = read_compare(
@@ -2012,8 +2129,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         closing=args.closing,
         applied=applied_pair,
         next_applied=next_applied_pair,
+        handoff=handoff_pair,
         narrow_start=format_utc_ms(narrow_start_ms) if has_apply_bounds else None,
         narrow_end=format_utc_ms(narrow_end_ms) if has_apply_bounds else None,
+        hold_totals=hold_totals,
+        hold_at=format_utc_ms(hold_ms) if hold_ms is not None else None,
+        hold_narrow_end=format_utc_ms(hold_narrow_end_ms) if hold_narrow_end_ms is not None else None,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return exit_code
