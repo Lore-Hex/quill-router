@@ -175,6 +175,10 @@ def _ordinary_buyer(lookup_hash: str) -> ApiKey:
 
 
 _POOL_KEY_CAPPED_MESSAGE = "API keys with a spend limit cannot place Pool orders"
+_POOL_KEY_SHARDED_MESSAGE = (
+    "This API key's lifetime limit is tracked across several usage counters, "
+    "which Pool orders cannot use yet"
+)
 
 
 def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
@@ -200,6 +204,9 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
         settings.auction_key_budgets and _auction_desk(settings).key_holds_ready()
     ):
         raise api_error(403, _POOL_KEY_CAPPED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED)
+    if has_spend_limit(key) and not pool_budget.holdable(key):
+        # The hold would refuse it (pool_budget.holdable); say why here.
+        raise api_error(403, _POOL_KEY_SHARDED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED)
     workspace = STORE.get_workspace(key.workspace_id)
     if workspace is None or workspace.id != key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)

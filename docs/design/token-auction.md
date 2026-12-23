@@ -763,16 +763,25 @@ order against the workspace only. The trigger must stay enabled while keyed
 orders are open.
 The setting goes on only
 once every process that runs the book or applies ledger instructions (each
-control plane instance as well as the worker) knows the names. Before rolling
-back below that version, turn the setting off and wait until no keyed order
-is open and every keyed release is applied.
+control plane instance as well as the worker) knows the names, and every
+key reshard runs from this version or later: an older reshard does not wait
+for open Pool orders and could spread one's usage off the shard its close
+returns it to. Before rolling back below that version, turn the setting off
+and wait until no keyed order is open and every keyed release is applied.
 
 - **Hold.** The guarded hold debit takes the workspace's money and then, in
   the same transaction and after the credit row (every transaction that
   writes both takes the credit row first), books the whole hold as the key's
   usage (`pool_budget.reserve`): into its lifetime counter and into the
-  daily, weekly and monthly windows current then, spread over the key's
-  counter shards within each shard's share of the lifetime limit. Usage, not
+  daily, weekly and monthly windows current then, on the key's first counter
+  shard. A key whose lifetime limit is split over several counter shards is
+  not held (`pool_budget.holdable`; registration answers 403
+  `pool_key_capped`): a limit set or cut while requests are open can leave
+  one shard's share larger than the room the key as a whole has, for
+  ordinary requests too, and an order open far longer than a request would
+  widen that gap. Keys have one shard unless an operator split one for
+  heavy traffic; window limits are checked over every shard, so a key with
+  only those is held whatever its count. Usage, not
   `reserved`: `reserved` must keep equalling the open request holds in
   `tr_reservation`, which the counter auditor, its repair and the reshard
   check sum. A key without any limit is not touched; alert-only windows are
@@ -790,16 +799,11 @@ is open and every keyed release is applied.
   zero), the worker closes the key side once (`settle_pool_key`): it reads
   the counter shards the order was booked to and takes the unused part back
   off them and no others, as an ordinary request's unused hold comes off its
-  shard when it settles: of those shards, the ones furthest over their share
-  of the limit (a limit cut while the order was open) get theirs first. The
-  limit's split over the shards is left as it is. So a Pool order leaves the
-  key exactly as ordinary requests of the same sizes on the same shards
-  would (a differential test compares the two), including after a limit cut
-  while requests are open: a key spread over shards can then admit, on one
-  shard, room the key as a whole no longer has, with ordinary requests and
-  Pool orders alike, until a whole-key check covers that case for both. A
-  key on one shard, the default, has none of this: its one share is its
-  limit. Booked usage stays on the order's shards while it is open: Spanner
+  shard when it settles, off its lifetime counter and its windows alike (a
+  marker naming several shards gives back first on those furthest over
+  their share). After a limit set or cut while the order was open, the key
+  is left with exactly the room its new limit leaves, as after an ordinary
+  request. Booked usage stays on the order's shards while it is open: Spanner
   counts the open Pool orders of each key (`pool_key_open`, written in the
   hold's and the close's transactions), and a reshard that spreads usage
   over the shards anew is refused while any are open (checked again in the
@@ -824,7 +828,9 @@ is open and every keyed release is applied.
   budget-alert check, as a settle does for an ordinary request, so Pool
   usage that crosses an alert-only window emails the owner. A retried hold
   that finds itself already held runs it again (the first answer may have
-  been lost before the check ran); the check tells of each window once. Postgres does
+  been lost before the check ran). The check marks each window it has told
+  of, so a retry after the first check sends nothing more; two checks at
+  the same moment may both send, as for ordinary settles. Postgres does
   not read typed counters yet, so it sends none, for ordinary requests
   either.
 - **Registration.** The control plane admits keys with limits. Registering
@@ -1421,7 +1427,7 @@ refusal:
 | the key is disabled or expired | 404 `invalid_api_key` |
 | the key lacks the `inference` scope | 403 `insufficient_scope` |
 | the key belongs to another plane, or to a registered app | 403 `forbidden` |
-| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off (or the exchange database lacks the trigger key holds need) | 403 `pool_key_capped` |
+| the key has a spend cap of any kind, and `TR_AUCTION_KEY_BUDGETS` is off (or the exchange database lacks the trigger key holds need), or its lifetime limit is split over several counter shards | 403 `pool_key_capped` |
 | the workspace is missing, or its home is another plane | 403 `forbidden` |
 | the workspace's billing is paused | 403 `forbidden` after abuse, otherwise 503 `service_unavailable` with `Retry-After` |
 

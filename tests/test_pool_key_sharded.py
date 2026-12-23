@@ -1,22 +1,22 @@
-"""Pool key holds on a key whose usage is spread over counter shards.
+"""Pool key holds and counter shards.
 
-The refund at an order's end comes back off the shards the order was booked
-to, as an ordinary request's unused hold does, whatever happened to the
-shards while the order was open: a limit cut, a reshard that added
-shards, or the key's deletion. A reshard that would spread the order's usage
-over the shards anew waits until the order has ended.
+A key whose lifetime limit is split over several shards is not held. The
+refund at an order's end comes back off the shards the order was booked to,
+as an ordinary request's unused hold does, whatever happened to the shards
+while the order was open: a limit cut, a reshard that added shards, or the
+key's deletion. A reshard that would spread the order's usage over the
+shards anew waits until the order has ended.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
 from tests.test_key_usage_row_sharding import _auth_body, _seed
 from trusted_router.pool_budget import POOL_OPEN_KIND
-from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic, settle_atomic
+from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_key_shard_admin import reshard_key_usage
 from trusted_router.token_auction.ledger import HoldOutcome, StoreAuctionLedger, hold_event_id
@@ -49,123 +49,68 @@ def _reserve(store, key, estimate: int, scope: str, shard: int) -> dict[str, Any
     )
 
 
-def _settle(store, reservation: dict[str, Any], actual: int) -> None:  # type: ignore[no-untyped-def]
-    assert reservation["outcome"] == AuthorizeOutcome.ACCEPTED
-    settled = settle_atomic(
-        store._database, store._param_types, reservation_id=reservation["reservation_id"],
-        actual_micro=actual, settled_usage_type="Credits", success=True,
-    )
-    assert settled["outcome"] == "settled"
+def _usage(database, key, shards: int) -> list[int]:  # type: ignore[no-untyped-def]
+    return [database.typed[KEY_LIMIT_TABLE][(key.hash, s)]["usage"] for s in range(shards)]
 
 
-@dataclass(frozen=True)
-class _Case:
-    """A key spread over ``shards`` counter shards whose lifetime limit is cut
-    from ``limit`` to ``cut`` while a Pool order of ``order`` and ordinary
-    requests (``requests``: shard, hold, charged at the end) are open."""
-
-    shards: int
-    limit: int
-    cut: int
-    order: int
-    charged: int  # what the order ends up costing
-    requests: tuple[tuple[int, int, int], ...] = ()
-    spent: tuple[tuple[int, int], ...] = ()  # (shard, usage)
-    byok: tuple[tuple[int, int], ...] = ()  # (shard, BYOK usage)
-
-
-CASES = {
-    # Review rounds 5-7 and round 3 each found a re-split of the limit after
-    # the refund that opened more room than this; the refund now does what
-    # an ordinary request's settle does, and nothing else.
-    "open-request-beside-spent-usage": _Case(
-        2, 1_000, 600, 120, 0, requests=((0, 400, 0),), spent=((1, 450),),
-    ),
-    "three-shards-byok-and-open-request": _Case(
-        3, 1_500, 600, 300, 0, requests=((0, 500, 0),), byok=((1, 500),),
-    ),
-    "requests-charged-differently": _Case(
-        2, 1_000, 500, 100, 0, requests=((0, 500, 0), (1, 350, 350)),
-    ),
-    "byok-over-its-share-order-partly-charged": _Case(2, 1_000, 700, 450, 300, byok=((0, 400),)),
-    "spent-shard-beside-the-order": _Case(2, 1_000, 600, 300, 0, spent=((0, 500),)),
-}
+def test_a_lifetime_limit_split_over_shards_is_not_held() -> None:
+    """A limit set or cut while requests are open can leave one shard's
+    share larger than the room the whole key has, so Pool holds a key with
+    a lifetime limit only while it has one counter shard: the order is
+    refused and nothing moves."""
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    before = _usage(database, key, 2)
+    assert StoreAuctionLedger(store).hold(
+        workspace_id=key.workspace_id, amount_microdollars=100,
+        event_id=hold_event_id(BOOK, "ord-split"), pool_key_hash=key.hash,
+    ) is HoldOutcome.REFUSED
+    assert _usage(database, key, 2) == before
+    assert _open_orders(store, key) is None
 
 
-def _rows(rows: dict[Any, dict[str, Any]], key_hash: str, shards: int) -> list[tuple[int, int]]:
-    """Each shard's share of the limit and what counts against it."""
-    return [
-        (row["limit_micro"], row["usage"] + row["byok_usage"] + row["reserved"])
-        for row in (rows[(key_hash, s)] for s in range(shards))
-    ]
-
-
-def _run(case: _Case, *, pool: bool, twin: list[tuple[int, int, int]] | None = None) -> Any:
-    """Run ``case`` with the Pool order, or (``pool`` false) with ordinary
-    requests in its place: one per shard the order was booked to (``twin``:
-    shard, hold, charged). Returns the final rows and, with the Pool order,
-    the twin that mirrors it."""
-    store, database, key = _ready(case.shards)
-    store.api_keys.update(key.hash, {"limit_microdollars": case.limit})
-    rows = database.typed[KEY_LIMIT_TABLE]
-    for shard, used in case.spent:
-        rows[(key.hash, shard)]["usage"] = used
-    for shard, used in case.byok:
-        rows[(key.hash, shard)]["byok_usage"] = used
-    held = [
-        (_reserve(store, key, hold, f"request-{i}", shard), charge)
-        for i, (shard, hold, charge) in enumerate(case.requests)
-    ]
-    assert all(r["outcome"] == AuthorizeOutcome.ACCEPTED for r, _ in held)
-
-    event = hold_event_id(BOOK, "ord-twin")
+def test_window_limits_alone_are_held_on_a_key_with_several_shards() -> None:
+    """Window limits are checked over every shard, so a key with only those
+    is held whatever its shard count: on its first shard, refunded there."""
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_daily_microdollars": 5_000})
+    before = _usage(database, key, 2)
     ledger = StoreAuctionLedger(store)
-    before = [rows[(key.hash, s)]["usage"] for s in range(case.shards)]
-    if pool:
-        assert ledger.hold(
-            workspace_id=key.workspace_id, amount_microdollars=case.order, event_id=event,
-            pool_key_hash=key.hash,
-        ) is HoldOutcome.ACCEPTED
-        parts = [rows[(key.hash, s)]["usage"] - before[s] for s in range(case.shards)]
-        stand_ins = []
-    else:
-        assert twin is not None
-        stand_ins = [
-            (_reserve(store, key, hold, f"twin-{shard}", shard), charge) for shard, hold, charge in twin
-        ]
-    store.api_keys.update(key.hash, {"limit_microdollars": case.cut})
-    after_cut = _rows(rows, key.hash, case.shards)
-    mirrored = None
-    if pool:
-        booked = [rows[(key.hash, s)]["usage"] for s in range(case.shards)]
-        ledger.settle_key(
-            workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
-            hold_microdollars=case.order, actual_microdollars=case.charged,
-        )
-        refunded = [booked[s] - rows[(key.hash, s)]["usage"] for s in range(case.shards)]
-        assert sum(refunded) == case.order - case.charged
-        mirrored = [(s, parts[s], parts[s] - refunded[s]) for s in range(case.shards) if parts[s]]
-    for reservation, charge in stand_ins + held:
-        _settle(store, reservation, charge)
-    return after_cut, _rows(rows, key.hash, case.shards), mirrored
+    event = hold_event_id(BOOK, "ord-windows")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=1_000, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    assert _usage(database, key, 2) == [before[0] + 1_000, before[1]]
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=1_000, actual_microdollars=200,
+    )
+    assert _usage(database, key, 2) == [before[0] + 200, before[1]]
+    assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["day_usage"] == 200
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
-def test_a_pool_order_leaves_the_key_as_ordinary_requests_on_its_shards_would(name: str) -> None:
-    """A Pool order is booked to the key's shards as usage and its unused
-    part comes back off them, as an ordinary request's unused hold does.
-    Through a limit cut while everything is open, the key ends with the same
-    shares and the same consumption on every shard, so the same room, as
-    when ordinary requests of the same size on the same shards, charged the
-    same, stand in for the order. (What a key spread over shards can still
-    spend after a limit cut is the same for both: see the design doc.)"""
-    case = CASES[name]
-    pool_cut, pool_end, twin = _run(case, pool=True)
-    assert twin
-    ordinary_cut, ordinary_end, _ = _run(case, pool=False, twin=twin)
-    assert pool_cut == ordinary_cut
-    assert pool_end == ordinary_end
-    assert sum(share for share, _ in pool_end) == case.cut
+def test_after_a_refund_an_ordinary_request_has_exactly_the_room_left() -> None:
+    """Round 9's case on a key on one shard: 500 spent, a Pool order of 300
+    open, a lifetime limit of 600 set, the order cancelled. The key has 100
+    left, and an ordinary request gets that and not a microdollar more."""
+    store, database, key = _ready(1)
+    store.api_keys.update(key.hash, {"limit_daily_microdollars": 1_000_000})
+    database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] = 500
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-room")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=300, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    store.api_keys.update(key.hash, {"limit_microdollars": 600})
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=300, actual_microdollars=0,
+    )
+    assert _usage(database, key, 1) == [500]
+    assert _reserve(store, key, 101, "past-the-limit", 0)["outcome"] != AuthorizeOutcome.ACCEPTED
+    assert _reserve(store, key, 100, "the-room-left", 0)["outcome"] == AuthorizeOutcome.ACCEPTED
 
 
 def _open_orders(store, key) -> Any:  # type: ignore[no-untyped-def]
@@ -208,6 +153,37 @@ def test_a_reshard_that_spreads_usage_waits_for_open_pool_orders() -> None:
     assert reshard_key_usage(store, key.hash, 2, apply=True).applied
 
 
+def test_the_open_order_count_follows_each_order_once() -> None:
+    """Two orders open: closing one, even twice, leaves the other counted
+    and the spreading reshard waiting; closing the other at its full cost
+    (nothing to refund) ends the count."""
+    store, _database, key = _ready(1)
+    store.api_keys.update(key.hash, {"limit_microdollars": 10_000})
+    ledger = StoreAuctionLedger(store)
+    first, second = hold_event_id(BOOK, "ord-a"), hold_event_id(BOOK, "ord-b")
+    for event, amount in ((first, 800), (second, 500)):
+        assert ledger.hold(
+            workspace_id=key.workspace_id, amount_microdollars=amount, event_id=event,
+            pool_key_hash=key.hash,
+        ) is HoldOutcome.ACCEPTED
+    assert _open_orders(store, key) == {"open": 2}
+    for _ in range(2):
+        ledger.settle_key(
+            workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=first,
+            hold_microdollars=800, actual_microdollars=100,
+        )
+    assert _open_orders(store, key) == {"open": 1}
+    waiting = reshard_key_usage(store, key.hash, 2, apply=True)
+    assert not waiting.applied
+    assert any("Pool orders booked to this key are still open" in r for r in waiting.reasons)
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=second,
+        hold_microdollars=500, actual_microdollars=500,
+    )
+    assert _open_orders(store, key) is None
+    assert reshard_key_usage(store, key.hash, 2, apply=True).applied
+
+
 def test_a_pool_order_booked_after_the_reshard_check_stops_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """The reshard reads the open orders again in its own transaction: an
     order booked after the first check (round 8's two-order case starts so)
@@ -230,7 +206,7 @@ def test_a_pool_order_booked_after_the_reshard_check_stops_it(monkeypatch: pytes
 
 
 def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
-    store, database, key = _ready(2)
+    store, database, key = _ready(1)
     store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
     ledger = StoreAuctionLedger(store)
     event = hold_event_id(BOOK, "ord-deleted")
@@ -243,9 +219,8 @@ def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
         workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
         hold_microdollars=500, actual_microdollars=100,
     )
-    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in (0, 1)]
-    assert sum(row["usage"] for row in rows) == 100
-    assert sum(row["day_usage"] for row in rows) == 100
+    row = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    assert row["usage"] == 100 and row["day_usage"] == 100
 
 
 def test_a_key_resharded_then_deleted_still_gets_its_whole_refund() -> None:

@@ -6609,3 +6609,21 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     desk.ready = True
     desk.unavailable = True
     _assert_typed_error(post(life.lookup_hash, "ord-kb-race"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+
+    # A lifetime limit split over several counter shards is not held
+    # (pool_budget.holdable), and the buyer is told so before any order;
+    # window limits alone on such a key are.
+    desk.unavailable = False
+    placed = len(desk.key_limits)
+    from trusted_router.routes.internal import auction as route_mod
+
+    real_lookup = route_mod._lookup_buyer_key
+
+    def split(lookup_hash: str) -> Any:
+        return dataclasses.replace(real_lookup(lookup_hash), usage_shard_count=2)
+
+    monkeypatch.setattr(route_mod, "_lookup_buyer_key", split)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-split"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert "several usage counters" in err["message"]
+    assert len(desk.key_limits) == placed
+    assert post(daily.lookup_hash, "ord-kb-split-daily").json()["data"]["status"] == "new"

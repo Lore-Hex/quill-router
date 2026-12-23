@@ -138,6 +138,25 @@ def enforces_limit(key: ApiKey) -> bool:
     return key.limit_microdollars is not None or bool(enforced_window_limits(key))
 
 
+def holdable(key: ApiKey) -> bool:
+    """Whether a Pool order can be held against the key's limits.
+
+    Not while its lifetime limit is split over several counter shards: a
+    limit set or cut while requests are open can leave one shard's share
+    larger than the room the key as a whole has, and a Pool order, open far
+    longer than a request, would widen that gap (until ordinary requests
+    check the whole key in that case, Pool holds only keys on one shard, the
+    default). Window limits are checked over every shard, so a key with only
+    those may be on several.
+    """
+    if key.limit_microdollars is None:
+        return True
+    try:
+        return key_usage_shard_count(key) == 1
+    except ValueError:
+        return False
+
+
 def counters_needed(key: ApiKey | None, workspace_id: str, key_hash: str) -> int:
     """How many counter rows ``reserve`` needs: 0 when it decides without them.
 
@@ -177,6 +196,9 @@ def reserve(
     assert key is not None
     if not has_limit(key):
         return {"key": key_hash, "parts": [], "booked": 0, "at": now.isoformat()}
+    if not holdable(key):
+        logger.info("pool_budget.key_limit_sharded key_hash=%s", key_hash)
+        return None
     shard_count = counters_needed(key, workspace_id, key_hash)
     limit = key.limit_microdollars
     if (
@@ -369,9 +391,10 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     no other, as an ordinary request's unused hold comes off its shard when
     it settles: the order's shards that are furthest over their share of the
     lifetime limit get theirs first (a limit cut while the order was open),
-    then the rest in shard order. Each window's part comes back only while
-    its shard is still in the period the order was booked to; once that
-    period has ended there, its usage went with it. Returns the shards it
+    then the rest in shard order, and each shard's portion comes off its
+    windows as well as its lifetime counter. A window's portion comes back
+    only while its shard is still in the period the order was booked to;
+    once that period has ended there, its usage went with it. Returns the shards it
     changed. What a shard cannot take (a row lost, or usage a repair took)
     is logged and skipped: the key keeps that much extra usage, never less,
     and the order's money still moves.
@@ -401,29 +424,25 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
             changed.add(row.shard)
         return want - taken
 
-    # The refund is taken part by part, each off its own shard: off each
-    # window still in the period that part was booked to (parts in shard
-    # order), and off the lifetime counter (parts on shards over their share
-    # first).
-    refund = amount - actual
-    for name in WINDOWS:
-        want = refund
-        for shard, held, starts in sorted(parts):
-            portion = min(want, held)
-            want -= portion
-            take(shard, portion, name, starts[name])
-
     def over_first(part: tuple[int, int, Any]) -> tuple[int, int]:
         row = by_shard.get(part[0])
         room = 0 if row is None or row.cap is None else row.cap - row.consumed()
         return min(room, 0), part[0]
 
-    left = refund
-    short = 0
+    # Which part keeps what the order cost is decided once (parts on shards
+    # over their share of the lifetime limit give theirs back first), and
+    # each part's portion comes off its own shard's lifetime counter and its
+    # windows alike, so both agree on where the charge stays.
+    portions: dict[int, int] = {}
+    left = amount - actual
     for shard, held, _starts in sorted(parts, key=over_first):
-        portion = min(left, held)
-        left -= portion
-        short += take(shard, portion, "usage")
+        portions[shard] = min(left, held)
+        left -= portions[shard]
+    for shard, _held, starts in parts:
+        for name in WINDOWS:
+            take(shard, portions[shard], name, starts[name])
+    short = sum(take(shard, portions[shard], "usage") for shard, _held, _starts in parts)
+    refund = amount - actual
     if short:
         logger.error(
             "pool_budget.refund_short key_hash=%s refund=%d left=%d",
