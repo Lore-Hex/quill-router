@@ -327,31 +327,33 @@ def pending(
     return budget
 
 
+# The tr_entities kind, keyed by the key's hash, that counts the Pool orders
+# booked to a key and not yet closed (``{"open": n}``; absent at zero).
+# Spanner keeps it, in the hold's and the close's own transactions, because
+# only Spanner can reshard a key: a reshard that spreads usage over the
+# shards anew is refused while it exists, so booked usage stays where the
+# order's close looks for it.
+POOL_OPEN_KIND = "pool_key_open"
+
+
 def settle_shards(
     key: ApiKey | None, budget: dict[str, Any], amount: int, actual: int,
     *, rows_outlive_key: bool = False,
 ) -> list[int]:
-    """The counter shards ``settle`` needs now: all of the key's, or none
-    when there is nothing to refund.
+    """The counter shards ``settle`` needs now: the ones the order was booked
+    to, or none when there is nothing to refund.
 
-    A deleted key's rows are gone with it, unless the backend keeps them
-    (``rows_outlive_key``, Spanner): then every shard a key may have is
-    read (a reshard may have changed its count since the order was booked),
-    and whichever still exist get the refund.
+    Booked usage stays on those shards while the order is open: a reshard
+    that would spread it over others is refused until the order has ended
+    (``POOL_OPEN_KIND``). A deleted key's rows are gone with it, unless the
+    backend keeps them (``rows_outlive_key``, Spanner).
     """
     if not budget["parts"] or actual == amount:
         return []
-    if key is None:
-        if rows_outlive_key:
-            return list(range(MAX_KEY_USAGE_SHARDS))
+    if key is None and not rows_outlive_key:
         logger.info("pool_budget.key_gone key_hash=%s", budget.get("key"))
         return []
-    try:
-        return list(range(key_usage_shard_count(key)))
-    except ValueError:
-        logger.error("pool_budget.refund_short key_hash=%s refund=%d left=%d",
-                     budget.get("key"), amount - actual, amount - actual)
-        return []
+    return part_shards(budget)
 
 
 def part_shards(budget: dict[str, Any]) -> list[int]:
@@ -362,18 +364,17 @@ def part_shards(budget: dict[str, Any]) -> list[int]:
 def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int) -> set[int]:
     """Take the unused part of a ``pending`` budget back off the key, once.
 
-    ``rows`` are all the key's counter shards now. Each part of the refund
-    comes off the shard that part was booked to, as an ordinary request's
-    unused hold comes off its shard when it settles: the order's shards that
-    are furthest over their share of the lifetime limit get theirs first
-    (a limit cut while the order was open), then the rest in shard order.
-    What a shard no longer holds (a reshard moved the order's usage since)
-    comes off the other shards in shard order. Each window's part comes back
-    only off rows still in the period the order was booked to, its own
-    shard first; once that period has ended on its own shard, nothing comes
-    back for it. Returns the shards it changed. What no row can take is
-    logged and skipped: the key keeps that much extra usage, and the order's
-    money still moves.
+    ``rows`` are the shards the order was booked to (``settle_shards``).
+    Each part of the refund comes off the shard that part was booked to and
+    no other, as an ordinary request's unused hold comes off its shard when
+    it settles: the order's shards that are furthest over their share of the
+    lifetime limit get theirs first (a limit cut while the order was open),
+    then the rest in shard order. Each window's part comes back only while
+    its shard is still in the period the order was booked to; once that
+    period has ended there, its usage went with it. Returns the shards it
+    changed. What a shard cannot take (a row lost, or usage a repair took)
+    is logged and skipped: the key keeps that much extra usage, never less,
+    and the order's money still moves.
     """
     parts = _parts(budget, amount)
     if not parts or actual == amount:
@@ -381,31 +382,26 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     by_shard = {row.shard: row for row in rows}
     changed: set[int] = set()
 
-    def take(order: list[Counter], want: int, field: str, start: datetime | None = None) -> int:
+    def take(shard: int, want: int, field: str, start: datetime | None = None) -> int:
         """Take up to ``want`` off ``field`` (usage, or a window by name) of
-        the rows in ``order``; return what was left over."""
-        for row in order:
-            if not want:
-                break
-            if field == "usage":
-                taken = min(want, row.usage)
-                row.usage -= taken
-            else:
-                row_start, used = row.windows[field]
-                if row_start != start:
-                    continue
-                taken = min(want, used)
-                row.windows[field] = (row_start, used - taken)
-            if taken:
-                changed.add(row.shard)
-                want -= taken
-        return want
+        the shard's row; return what was left over."""
+        row = by_shard.get(shard)
+        if row is None or not want:
+            return want
+        if field == "usage":
+            taken = min(want, row.usage)
+            row.usage -= taken
+        else:
+            row_start, used = row.windows[field]
+            if row_start != start:
+                return want  # a later period: the order's usage went with the last
+            taken = min(want, used)
+            row.windows[field] = (row_start, used - taken)
+        if taken:
+            changed.add(row.shard)
+        return want - taken
 
-    def others(first: list[int]) -> list[Counter]:
-        rest = [row for row in rows if row.shard not in first]
-        return [by_shard[s] for s in first if s in by_shard] + sorted(rest, key=lambda r: r.shard)
-
-    # The refund is taken part by part, each part's own shard first: off each
+    # The refund is taken part by part, each off its own shard: off each
     # window still in the period that part was booked to (parts in shard
     # order), and off the lifetime counter (parts on shards over their share
     # first).
@@ -415,14 +411,8 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
         for shard, held, starts in sorted(parts):
             portion = min(want, held)
             want -= portion
-            own = by_shard.get(shard)
-            own_start = None if own is None else own.windows[name][0]
-            if own_start is not None and starts[name] is not None and own_start > starts[name]:
-                # The period ended on this shard and its usage went with it:
-                # what other rows still count for that period is not this
-                # order's, so nothing comes back.
-                continue
-            take(others([shard]), portion, name, starts[name])  # a passed period keeps it
+            take(shard, portion, name, starts[name])
+
     def over_first(part: tuple[int, int, Any]) -> tuple[int, int]:
         row = by_shard.get(part[0])
         room = 0 if row is None or row.cap is None else row.cap - row.consumed()
@@ -433,7 +423,7 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     for shard, held, _starts in sorted(parts, key=over_first):
         portion = min(left, held)
         left -= portion
-        short += take(others([shard]), portion, "usage")
+        short += take(shard, portion, "usage")
     if short:
         logger.error(
             "pool_budget.refund_short key_hash=%s refund=%d left=%d",

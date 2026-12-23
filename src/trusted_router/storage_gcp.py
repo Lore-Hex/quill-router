@@ -169,6 +169,7 @@ from trusted_router.storage_gcp_counter_dml import (
     credit_credit_shard,
     debit_credit_shard,
     debit_workspace_credit,
+    delete_entity_dml,
     insert_entity_dml_at,
     lock_key_row_statement,
     update_entity_body_dml,
@@ -4021,7 +4022,29 @@ class SpannerStore(OperationalAnalyticsReads):
         if budget is None:
             raise pool_budget.KeyRefused
         self._write_pool_counters_tx(tx, key_hash, rows, set(pool_budget.part_shards(budget)))
+        if budget["booked"]:
+            self._note_pool_open_tx(tx, key_hash, 1)
         return budget
+
+    def _note_pool_open_tx(self, tx: Any, key_hash: str, change: int) -> None:
+        """Count a Pool order booked to the key (+1) or closed (-1), in that
+        hold's or close's transaction (``pool_budget.POOL_OPEN_KIND``)."""
+        kind = pool_budget.POOL_OPEN_KIND
+        record = self._read_entity_tx(tx, kind, key_hash, dict)
+        count = (0 if record is None else int(record.get("open") or 0)) + change
+        if count < 0:
+            log.error("pool_budget.open_count_negative key_hash=%s", key_hash)
+            count = 0
+        now = dt.datetime.now(dt.UTC)
+        if record is None:
+            if count:
+                insert_entity_dml_at(tx, self._param_types, kind, key_hash, _json_body({"open": count}), now)
+        elif count == 0:
+            delete_entity_dml(tx, self._param_types, kind, key_hash)
+        elif update_entity_body_dml(
+            tx, self._param_types, kind, key_hash, _json_body({"open": count}), now,
+        ) != 1:
+            raise RuntimeError("Pool open count disappeared")
 
     def _remember_refusal_tx(self, tx: Any, workspace_id: str, event_id: str) -> str:
         """Record a refused guarded debit unless the id already has an answer."""
@@ -4108,6 +4131,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 rows = self._pool_counters_tx(tx, key_hash, shards)
                 changed = pool_budget.settle(rows, budget, held, actual)
                 self._write_pool_counters_tx(tx, key_hash, rows, changed)
+            if budget["booked"]:
+                self._note_pool_open_tx(tx, key_hash, -1)
             budget["actual"] = actual
             # DML, like every other write here: these transactions never mix
             # in mutations (storage_gcp_counter_dml).

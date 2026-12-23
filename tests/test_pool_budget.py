@@ -112,21 +112,6 @@ def test_an_excess_held_by_an_open_request_stays_where_it_is() -> None:
     assert [(r.usage, r.reserved) for r in rows] == [(0, 500), (0, 0)]
 
 
-def test_a_refund_after_a_reshard_comes_off_wherever_the_usage_went() -> None:
-    key = _key(limit_microdollars=1_000, usage_shard_count=1)
-    one = [_row(0, 1_000)]
-    budget = pool_budget.reserve(key, one, "ws", "kh", 800, NOW)
-    assert budget is not None and budget["shards"] == 1
-    # Resharded to two: usage and the windows split between the rows.
-    rows = [
-        _row(0, 500, usage=400, windows={w: (one[0].windows[w][0], 400) for w in pool_budget.WINDOWS}),
-        _row(1, 500, usage=400, windows={w: (one[0].windows[w][0], 400) for w in pool_budget.WINDOWS}),
-    ]
-    assert pool_budget.settle(rows, budget, 800, 100) == {0, 1}
-    assert sum(r.usage for r in rows) == 100
-    assert sum(r.windows["monthly"][1] for r in rows) == 100
-
-
 def test_lifetime_order_beyond_the_key_or_the_shards_is_refused() -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=2)
     rows = [_row(0, 500, usage=400), _row(1, 500, reserved=450)]
@@ -247,27 +232,6 @@ def test_a_period_that_ended_on_the_orders_shard_takes_nothing_from_another() ->
     assert [r.windows["daily"] for r in rows] == [(later, 100), (DAY, 500)]
     # The week has not ended on the order's shard: its part comes back there.
     assert rows[0].windows["weekly"] == (WEEK, 0)
-
-
-def test_after_a_reshard_a_period_ended_on_the_orders_shard_keeps_what_moved() -> None:
-    """A reshard spread the order's day over two rows; then a faster clock
-    rolled the order's own row into the next day. The other row's part of
-    that day cannot be told from other requests' usage, so it stays: the key
-    counts too much for the rest of that day (a refusal too early, never a
-    spend past its limit). The lifetime refund still comes back in full.
-    Only a key whose windows are not strict can be resharded."""
-    key = _key(limit_daily_microdollars=1_000, limit_microdollars=10_000)
-    one = [_row(0, 10_000)]
-    budget = pool_budget.reserve(key, one, "ws", "kh", 800, NOW)
-    assert budget is not None and pool_budget.part_shards(budget) == [0]
-    later = DAY + dt.timedelta(days=1)
-    rows = [
-        _row(0, 5_000, usage=400, windows={"daily": (later, 50)}),
-        _row(1, 5_000, usage=400, windows={"daily": (DAY, 400)}),
-    ]
-    pool_budget.settle(rows, budget, 800, 0)
-    assert [r.windows["daily"] for r in rows] == [(later, 50), (DAY, 400)]
-    assert [r.usage for r in rows] == [0, 0]
 
 
 def test_settle_logs_what_a_lost_or_short_row_cannot_take(caplog: pytest.LogCaptureFixture) -> None:

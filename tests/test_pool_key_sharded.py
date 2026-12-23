@@ -2,8 +2,9 @@
 
 The refund at an order's end comes back off the shards the order was booked
 to, as an ordinary request's unused hold does, whatever happened to the
-shards while the order was open: a limit cut, a reshard that moved the
-order's usage, or the key's deletion.
+shards while the order was open: a limit cut, a reshard that added
+shards, or the key's deletion. A reshard that would spread the order's usage
+over the shards anew waits until the order has ended.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.test_key_usage_row_sharding import _auth_body, _seed
+from trusted_router.pool_budget import POOL_OPEN_KIND
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic, settle_atomic
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_key_shard_admin import reshard_key_usage
@@ -166,7 +168,15 @@ def test_a_pool_order_leaves_the_key_as_ordinary_requests_on_its_shards_would(na
     assert sum(share for share, _ in pool_end) == case.cut
 
 
-def test_a_refund_after_a_reshard_comes_back_off_every_shard() -> None:
+def _open_orders(store, key) -> Any:  # type: ignore[no-untyped-def]
+    return store._read_entity(POOL_OPEN_KIND, key.hash, dict)
+
+
+def test_a_reshard_that_spreads_usage_waits_for_open_pool_orders() -> None:
+    """An open order's usage is booked to particular shards and its close
+    takes the refund back off them. A reshard that spreads usage over the
+    shards anew would mix it with other usage, so it waits until the key's
+    Pool orders have ended; one that only adds shards may run."""
     store, database, key = _ready(1)
     store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
     ledger = StoreAuctionLedger(store)
@@ -175,22 +185,48 @@ def test_a_refund_after_a_reshard_comes_back_off_every_shard() -> None:
         workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
         pool_key_hash=key.hash,
     ) is HoldOutcome.ACCEPTED
+    assert _open_orders(store, key) == {"open": 1}
 
-    split = reshard_key_usage(store, key.hash, 4, apply=True)
-    assert split.ready and split.applied
+    spread = reshard_key_usage(store, key.hash, 4, apply=True)
+    assert not spread.ready and not spread.applied
+    assert any("Pool orders booked to this key are still open" in r for r in spread.reasons)
+    added = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
+    assert added.ready and added.applied
     rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
-    assert sum(row["usage"] for row in rows) == 800
+    assert [row["usage"] for row in rows] == [800, 0, 0, 0]  # kept where it was booked
 
     ledger.settle_key(
         workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
         hold_microdollars=800, actual_microdollars=100,
     )
     rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
-    assert sum(row["usage"] for row in rows) == 100
-    assert sum(row["day_usage"] for row in rows) == 100
-    assert sum(row["month_usage"] for row in rows) == 100
+    assert [row["usage"] for row in rows] == [100, 0, 0, 0]
+    assert rows[0]["day_usage"] == 100 and rows[0]["month_usage"] == 100
     headroom = sum(max(0, row["limit_micro"] - row["usage"] - row["reserved"]) for row in rows)
     assert headroom == 900
+    assert _open_orders(store, key) is None
+    assert reshard_key_usage(store, key.hash, 2, apply=True).applied
+
+
+def test_a_pool_order_booked_after_the_reshard_check_stops_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reshard reads the open orders again in its own transaction: an
+    order booked after the first check (round 8's two-order case starts so)
+    stops it."""
+    from trusted_router import storage_gcp_key_shard_admin as admin
+
+    store, _database, key = _ready(1)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    checked = admin.inspect_key_usage_reshard(store, key.hash, 2)
+    assert checked.ready
+    monkeypatch.setattr(admin, "inspect_key_usage_reshard", lambda *_a, **_k: checked)
+    assert StoreAuctionLedger(store).hold(
+        workspace_id=key.workspace_id, amount_microdollars=600,
+        event_id=hold_event_id(BOOK, "ord-late"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    late = admin.reshard_key_usage(store, key.hash, 2, apply=True)
+    assert not late.applied
+    assert late.reasons[-1].startswith("Pool orders booked to this key are still open")
+    assert store.api_keys.get_by_hash(key.hash).usage_shard_count == 1
 
 
 def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
@@ -221,7 +257,7 @@ def test_a_key_resharded_then_deleted_still_gets_its_whole_refund() -> None:
         workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
         pool_key_hash=key.hash,
     ) is HoldOutcome.ACCEPTED
-    split = reshard_key_usage(store, key.hash, 4, apply=True)
+    split = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
     assert split.ready and split.applied
     assert store.api_keys.delete(key.hash)
     ledger.settle_key(
