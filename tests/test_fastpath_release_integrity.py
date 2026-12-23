@@ -192,8 +192,9 @@ def _newest_way_back(tf: str) -> str:
         # An entry begins with its release's short commit and its pull requests.
         if re.match(r"[0-9a-f]{9} \(", text):
             break
-    named = re.findall(r"The way back is ([0-9a-f]{9})\b", " ".join(reversed(block)))
-    assert len(named) == 1, block
+    entry = " ".join(reversed(block))
+    named = re.findall(r"The way back is ([0-9a-f]{9})\b", entry)
+    assert len(named) == 1 and not entry.startswith(named[0]), block
     entries = [release for release in _digest_keys(tf) if release.startswith(named[0])]
     assert len(entries) == 1, (named, entries)
     return entries[0]
@@ -207,10 +208,23 @@ def test_the_way_back_of_the_newest_pin_keeps_its_digests() -> None:
     holds to the same rules."""
     tf = _read(TF)
     back = _newest_way_back(tf)
-    assert back != PIN.findall(tf)[0][1] and _digest_problems(tf) == []
+    assert _digest_problems(tf) == []
     gone_back = PIN.sub(lambda found: found.group(1) + back + found.group(3), tf)
     assert [found[1] for found in PIN.findall(gone_back)] == [back]
     assert _newest_way_back(gone_back) == back and _digest_problems(gone_back) == []
+
+
+def test_a_rolled_node_is_healthy_at_the_balancer_before_the_next() -> None:
+    """A node's ring row and owner can answer while its edge serves nothing
+    yet, so the roll waits for the balancer to see the node healthy before
+    it touches the other one."""
+    deploy = _read(ROOT / "docs" / "runbooks" / "fastpath-deploy.md")
+    pinned = " ".join(deploy.split("## Taking a pinned release", 1)[1].split("\n## ", 1)[0].split())
+    assert (
+        "Then wait for the balancer to say `HEALTHY` of it (`gcloud compute backend-services get-health "
+        "tr-fastpath-edge-backend --global --project=quill-cloud-proxy`) before touching the next node, going "
+        "back as going forward"
+    ) in pinned
 
 
 def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:

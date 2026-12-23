@@ -776,7 +776,8 @@ locals {
   #   - the edge serves no request until its writes of those three all-zero
   #     lines have returned (a write that fails is dropped, as any log line's
   #     is), and one that has not returned within StartStall fails the
-  #     process, which exits as a stalled start does;
+  #     process, unless systemd is already stopping it, and the process then
+  #     exits as a stalled start does;
   #   - to time them, the edge wraps the caller's body and its connections to
   #     Python; no answer, status or connection handling changes.
   #   No flag, policy member, permission, startup attribute or table is new.
