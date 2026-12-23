@@ -193,6 +193,7 @@ def test_batch_docs_unsealed_request_format_is_a_create(client: TestClient) -> N
     request = json.loads(shown)
     assert list(request) == ["endpoint", "model", "requests"]
     assert request["endpoint"] == "/v1/responses"
+    assert request["model"] == "your/model"
     assert request["requests"] == [
         {
             "custom_id": "task-001",
