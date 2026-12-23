@@ -326,7 +326,7 @@ html.signed-in .trnav [data-header-signin] { display: none; }
 .trnav .menu {
   display: none;
   height: var(--tr-space-header-control);
-  min-width: 44px;
+  min-width: var(--tr-space-header-control);
   margin-left: auto;
   padding: 0 12px;
   border: 1px solid var(--tr-color-line-control);
@@ -385,7 +385,6 @@ html.signed-in .trnav [data-header-signin] { display: none; }
     width: auto;
     min-width: 0;
     max-width: 360px;
-    height: var(--tr-space-header-control);
     padding: 0 12px;
     font-size: 14px;
   }
@@ -505,7 +504,7 @@ html.signed-in .trnav [data-header-signin] { display: none; }
 @media (max-width: 600px) {
   .trnav .tbar { gap: 14px; padding-inline: 20px; }
   .trnav .brand-link .brand-word { display: none; }
-  .trnav .menu { width: 44px; padding: 0; }
+  .trnav .menu { width: var(--tr-space-header-control); padding: 0; }
   .trnav .menu > span { display: none; }
   .trnav .signin.button-primary { padding-inline: 12px; font-size: 14px; }
 }
