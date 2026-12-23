@@ -11732,11 +11732,13 @@ func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
 		answer  bool
 		retry   bool
 		writer  bool
+		flush   bool
 		aborted bool
 		cut     int64
 	}{
 		{name: "no answer", cut: 1},
 		{name: "a failed writer", writer: true, cut: 1},
+		{name: "a failed final flush", flush: true, cut: 1},
 		{name: "an early answer", answer: true, aborted: true, cut: 0},
 		{name: "a retry", retry: true, cut: 0},
 	} {
@@ -11764,6 +11766,20 @@ func TestAFailedWriteTakesTheCallerWhenItFails(t *testing.T) {
 					trace.GetConn("python.internal:80")
 					var wc *writeTimedConn
 					var err error
+					if c.flush {
+						// WroteRequest reports success; Go's flush of the rest of
+						// its buffer then fails on the connection.
+						wc = &writeTimedConn{Conn: failingWrites{local}}
+						trace.GotConn(httptrace.GotConnInfo{Conn: wc})
+						trace.WroteRequest(httptrace.WroteRequestInfo{})
+						_, err = wc.Write([]byte("POST"))
+						if err == nil {
+							t.Fatal("the flush succeeded")
+						}
+						time.Sleep(1200 * time.Millisecond)
+						_ = wc.Close()
+						return nil, err
+					}
 					if c.writer {
 						// The headers go out; the incoming body breaks, so the
 						// request's writer fails with no failed connection write.
@@ -12005,4 +12021,67 @@ func TestARejectedUpgradeTakesTheCallerWhenPythonAnswers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAFailedWriterReadsTheCallerFromTheRequestItWasBuiltFor checks that the
+// WroteRequest hook reads the caller through the request's Done taken when
+// the hooks were built, not by looking it up under the pass's lock at the
+// failure, which can wait behind another hook while the caller leaves.
+func TestAFailedWriterReadsTheCallerFromTheRequestItWasBuiltFor(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		p := &passTrace{timer: pt, entered: true, arrived: time.Now(), forwarded: time.Now(), reqDone: make(chan struct{})}
+		hooks := p.hooks()
+		// The pass's field now names a request that has ended; the hooks'
+		// request has not.
+		gone := make(chan struct{})
+		close(gone)
+		p.mu.Lock()
+		p.reqDone = gone
+		p.mu.Unlock()
+		hooks.GetConn("python.internal:80")
+		hooks.GotConn(httptrace.GotConnInfo{Conn: &writeTimedConn{}})
+		hooks.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("malformed chunked encoding from the caller")})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		pt.finish(p, ctx, false)
+		if c := pt.counts(); c.Passes != 1 || c.Cut != 1 {
+			t.Fatalf("counts = %+v, want one pass, cut", c)
+		}
+	})
+}
+
+// TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome checks that a break
+// marked once the pass's end has taken its outcomes (the end read the caller
+// as present and no reading was in flight) does not make the pass aborted,
+// so it is not counted as a cut the edge made.
+func TestATunnelBreakMarkedAfterThePassEndsIsNotItsOutcome(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		var p *passTrace
+		// Armed for one call: the end's, which holds the pass's lock when it
+		// takes its time.
+		var late atomic.Bool
+		now := func() time.Time {
+			if late.CompareAndSwap(true, false) {
+				p.tunnelBroke = true
+			}
+			return time.Now()
+		}
+		pt := newPassTimer((&logLines{}).logf, now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		start := time.Now()
+		p = &passTrace{timer: pt, entered: true, arrived: start, forwarded: start, gotConn: start, wrote: start,
+			headers: start, status: http.StatusSwitchingProtocols}
+		late.Store(true)
+		pt.finish(p, context.Background(), false)
+		if late.Load() || !p.tunnelBroke {
+			t.Fatal("the break was not marked while the end took its time")
+		}
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 {
+			t.Fatalf("counts = %+v, want one pass, neither aborted nor cut", c)
+		}
+	})
 }

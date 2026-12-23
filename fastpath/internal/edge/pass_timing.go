@@ -743,6 +743,11 @@ func (p *passTrace) at(set func(now time.Time)) {
 // stays bound until final headers return from RoundTrip (tracedTransport) so
 // request writes that finish during a 1xx still land in write.
 func (p *passTrace) hooks() *httptrace.ClientTrace {
+	// The request's Done is taken now, so a hook that reads the caller never
+	// waits on the pass's lock to find it.
+	p.mu.Lock()
+	reqDone := p.reqDone
+	p.mu.Unlock()
 	return &httptrace.ClientTrace{
 		GetConn: func(string) {
 			var prev *writeTimedConn
@@ -833,10 +838,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 				// The request's writer can fail with no failed write on the
 				// connection (a broken incoming body): the caller is read
 				// then, as at a failed connection write.
-				p.mu.Lock()
-				done := p.reqDone
-				p.mu.Unlock()
-				gone := p.callerWriteFailed.Load() || isClosed(done)
+				gone := p.callerWriteFailed.Load() || isClosed(reqDone)
 				p.at(func(time.Time) {
 					// A write that failed has no end: its time stays the write's.
 					p.failWriteLocked()
@@ -1220,8 +1222,22 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
 	p.knowCaller(ctx)
-	p.awaitCallerReadings()
-	p.mu.Lock()
+	// The outcomes counted are those marked by now: a mark is made while its
+	// reading of the caller is in flight, so with no reading in flight under
+	// both locks, every mark taken here has its reading kept, and a later
+	// mark, made after this reading of the caller, is not the pass's outcome.
+	for {
+		p.awaitCallerReadings()
+		p.mu.Lock()
+		p.callerMu.Lock()
+		if p.callerReading == 0 {
+			break
+		}
+		p.callerMu.Unlock()
+		p.mu.Unlock()
+	}
+	p.callerMu.Unlock()
+	tunnelBroke, answerDropped := p.tunnelBroke, p.answerDropped
 	if !p.entered {
 		p.mu.Unlock()
 		return
@@ -1242,7 +1258,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	done := pt.now()
 	p.ended = done
 	s := p.phasesLocked(done)
-	s.callerWriteFailed = callerWriteFailed
+	s.callerWriteFailed, s.tunnelBroke, s.answerDropped = callerWriteFailed, tunnelBroke, answerDropped
 	p.mu.Unlock()
 	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke || s.answerDropped)
 }

@@ -616,11 +616,13 @@ and the read of the request's headers fall outside every phase: a small
     closing its connection to Python included (a TLS close can take a second
     or more): once the caller has gone, nothing more is added to its request,
     so none of that time counts in `added`, and the pass is not `cut`. Go's
-    transport also reports a failure of Python's answer (headers it cannot
-    read, or a body that breaks off) only after it has closed that
-    connection, so the pass takes the caller's state and Python's end when
-    Go reports it: a caller that leaves during that close is read as gone and
-    the pass is not `cut`. A close before the headers counts in `python_ms`;
+    transport can report a failure of Python's answer (headers it cannot
+    read, or a body that breaks off) after it has closed that connection or
+    while it is closing it, and the pass takes the caller's state and
+    Python's end when Go reports it: a caller that leaves during a close
+    done before the report is read as gone and the pass is not `cut`, while
+    one that leaves during a close still running after it can read as
+    present. A close before the headers counts in `python_ms`;
     a failed read of the answer's body, close included, counts in
     `response_ms` and so in the added time, since the edge cannot tell it
     from its own: it can overstate the added time, never understate it.
