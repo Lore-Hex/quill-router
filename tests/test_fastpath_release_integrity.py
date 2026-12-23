@@ -177,6 +177,25 @@ def _ways_back(tf: str) -> tuple[str, str]:
     return whole[0], whole[1]
 
 
+def test_the_way_back_of_the_newest_pin_keeps_its_digests() -> None:
+    """The newest entry above the pin names its way back, the release before
+    it. A node refuses a release that the map has no digests for, so that way
+    back holds only while its entry stays beside the pin's."""
+    tf = _read(TF)
+    lines = tf.splitlines()
+    at = next(i for i, line in enumerate(lines) if PIN.match(line))
+    block = []
+    for line in reversed(lines[:at]):
+        if not line.strip().startswith("#"):
+            break
+        block.append(line.strip().lstrip("#").strip())
+    named = re.findall(r"The way back is ([0-9a-f]{9})\b", " ".join(reversed(block)))
+    assert named, block
+    pinned = PIN.findall(tf)[0][1]
+    entries = [release for release in _digest_keys(tf) if release.startswith(named[-1])]
+    assert len(entries) == 1 and entries[0] != pinned, (named, entries)
+
+
 def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
     """A node refuses a release that the map has no digests for, so each of
     the two is a way back only while its entry stays, beside the pin's. And
