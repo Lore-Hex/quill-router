@@ -294,10 +294,10 @@
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true,
       "input_token_price_per_m": 47000,
-      "output_token_price_per_m": 181000,
+      "output_token_price_per_m": 176000,
       "cached_input_token_price_per_m": 2000
     }
   ],
-  "generated_at": "2026-12-23T17:49:19Z",
+  "generated_at": "2026-12-23T18:45:51Z",
   "model_count": 12
 }
