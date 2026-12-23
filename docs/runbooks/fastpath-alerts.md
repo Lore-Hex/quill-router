@@ -600,10 +600,11 @@ and the read of the request's headers fall outside every phase: a small
     the totals, below).
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
-    `python_ms` (request written to Python's first response headers, a 1xx
-    or the final ones, and none when a 1xx came before the request was all
-    written) and `response_ms` (those headers to the answer written back,
-    or to the abort, so a 1xx's forwarding to the caller counts in it). A phase whose end never came takes the rest.
+    `python_ms` (request written to Python's final response headers, less
+    the time the edge spent forwarding a 1xx answer to the caller meanwhile)
+    and `response_ms` (the final headers to the answer written back, or to
+    the abort, plus that 1xx forwarding). A phase whose end never came takes
+    the rest.
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat
@@ -652,10 +653,11 @@ and the read of the request's headers fall outside every phase: a small
     and `added` rather than `python`. It forwards `CloseWrite` where the
     connection has it, so an upgraded connection half-closes as on main. It
     offers in TLS the protocols its config names less `h2`, and none when the
-    config names none, as main's transport does. A
-    proxied answer with headers and no body has its headers flushed to the
-    caller before the pass ends, so a blocked header write counts in
-    `response` and `added`.
+    config names none or the request is a WebSocket upgrade, as main's
+    transport does. A proxied answer with headers and no body whose framing
+    is fixed (a HEAD, a 204 or 304, or a stated `Content-Length`) has its
+    headers flushed to the caller before the pass ends, so a blocked header
+    write counts in `response` and `added`.
 - `fastpath edge settle pass slow: ...`: the same fields as
   `fastpath edge pass slow: ...`, for each settle passed to Python with the
   internal token that took over 1 s in all, at most 30 in each counts period.
@@ -702,11 +704,17 @@ and the read of the request's headers fall outside every phase: a small
     aborted or ended with `none` while the caller had not gone (its request's
     context not done, no write to it failed) when the pass's outcome was first
     known: when the call to Python failed, when a read of Python's answer
-    failed, or else when the pass ended. A 101 answer's tunnel, which Go's
-    proxy copies itself, counts the pass aborted when a read or write on it
-    fails: on Python's side as a failed read of Python's answer, on the
-    caller's side as a failed write to the caller. A side's end, or a failure
-    after the proxy closed that side, is not a failure. Every pass counted in `passes` is in
+    failed, when Python's status could not be written, when the proxy
+    dropped Python's answer, or else when the pass ended. A 101 answer's
+    tunnel, which Go's proxy copies itself, counts the pass aborted when a
+    read, a write or a half-close on it fails: on Python's side as a failed
+    read of Python's answer, on the caller's side as a failed write to the
+    caller. A side's end, a half-close the side cannot do, or a failure after
+    the proxy closed that side, is not a failure. A 101 the proxy does not
+    switch to (an `Upgrade` other than the one asked for, a failed hijack, or
+    a 101 it cannot write to the caller) is answered with the proxy's own
+    502, and counts the pass aborted with Python's status.
+    Every pass counted in `passes` is in
     one `added` bucket and one `status`. A caller that holds back the end of
     its body after Python has answered (an early 413) is waited for by Go's
     server outside the timed body, and that wait counts in `added`.
@@ -717,9 +725,12 @@ and the read of the request's headers fall outside every phase: a small
     writes inside the first read of the caller's body, so it counts in
     `body_ms`; and Go's transport returning a connection to its idle pool
     before it hands over an empty answer's headers, which counts in
-    `python`. The first two wait on a caller that is not reading, which the
-    gateway, reading each answer whole, does not do; the third needs another
-    connection's close to stall under the pool's lock.
+    `python`; and the headers of an empty answer of unstated length, which
+    Go's server writes after the handler returns unless the proxy's flush
+    came first, as on main. The first two and the last wait on a caller
+    that is not reading, which the gateway, reading each answer whole, does
+    not do; the third needs another connection's close to stall under the
+    pool's lock.
   - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
     which implements the journal span bounds directly in code.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log

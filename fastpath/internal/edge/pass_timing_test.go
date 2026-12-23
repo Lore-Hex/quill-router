@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -495,11 +496,17 @@ func TestASlowPythonIsThePythonPhase(t *testing.T) {
 	}
 }
 
-func TestA1xxReachesTheCallerAndEndsThePythonPhase(t *testing.T) {
+func TestA1xxReachesTheCallerAndDoesNotEndThePythonPhase(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		late bool
-	}{{"on time", false}, {"the write marked late", true}} {
+		name  string
+		late  bool
+		code  int
+		added string
+	}{
+		{"on time", false, http.StatusEarlyHints, "le_5ms"},
+		{"the write marked late", true, http.StatusEarlyHints, "le_25ms"},
+		{"a 100 Continue", false, http.StatusContinue, "le_5ms"},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				h, logs := newTimedHarness(t, timedOpts{})
@@ -508,7 +515,7 @@ func TestA1xxReachesTheCallerAndEndsThePythonPhase(t *testing.T) {
 				h.respond = func(w http.ResponseWriter) {
 					wait()
 					w.Header().Set("Link", "</x>; rel=preload")
-					w.WriteHeader(http.StatusEarlyHints)
+					w.WriteHeader(c.code)
 					time.Sleep(200 * time.Millisecond)
 					w.Header().Del("Link")
 					w.Header().Set("Content-Type", "application/json")
@@ -517,7 +524,7 @@ func TestA1xxReachesTheCallerAndEndsThePythonPhase(t *testing.T) {
 				}
 				var hints atomic.Int32
 				trace := &httptrace.ClientTrace{Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
-					if code == http.StatusEarlyHints {
+					if code == c.code {
 						hints.Add(1)
 					}
 					return nil
@@ -530,14 +537,16 @@ func TestA1xxReachesTheCallerAndEndsThePythonPhase(t *testing.T) {
 				_ = resp.Body.Close()
 				waitPasses(t, h, logs, 1, 1)
 				if hints.Load() != 1 || resp.StatusCode != http.StatusPaymentRequired {
-					t.Fatalf("the 103 or the 402 did not reach the caller: hints=%d status=%d", hints.Load(), resp.StatusCode)
+					t.Fatalf("the 1xx or the 402 did not reach the caller: hints=%d status=%d", hints.Load(), resp.StatusCode)
 				}
+				// Python's work after its 1xx is Python's; the 1xx's quick
+				// forward to the caller is the response's.
 				f := fields(t, logs.with(slowPrefix)[0])
-				if f["phase"] != PassPhaseResponse || ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 200 {
-					t.Fatalf("time after Python's 1xx: %v", f)
+				if f["phase"] != PassPhasePython || ms(t, f, "python_ms") != 200 || ms(t, f, "response_ms") != 0 {
+					t.Fatalf("Python's time after its 1xx: %v", f)
 				}
-				if counts := h.edge.PassCounts(); counts.Added["le_250ms"] != 1 || counts.Added["le_5ms"] != 0 {
-					t.Fatalf("counts after 1xx: %+v, want added[le_250ms]=1", counts)
+				if counts := h.edge.PassCounts(); counts.Added[c.added] != 1 {
+					t.Fatalf("counts after 1xx: %+v, want added[%s]=1", counts, c.added)
 				}
 			})
 		})
@@ -967,6 +976,14 @@ func TestPhasesTellAPassApart(t *testing.T) {
 			headers: at(10)}, at(210), 1, 1, 8, 0, 200, PassPhaseResponse, PassConnNew},
 		{"a write that failed keeps the rest", &passTrace{arrived: at(0), forwarded: at(1), gotConn: at(2),
 			headers: at(10), writeErrors: 1}, at(210), 1, 1, 208, 0, 0, PassPhaseWrite, PassConnNew},
+		{"a 1xx forward inside Python's time is the response's", &passTrace{arrived: at(0), forwarded: at(1),
+			gotConn: at(2), wrote: at(4), headers: at(100), interims: []interval{{at(6), at(56)}}},
+			at(102), 1, 1, 2, 46, 52, PassPhaseResponse, PassConnNew},
+		{"a 1xx forward before the write's end is the write's", &passTrace{arrived: at(0), forwarded: at(1),
+			gotConn: at(2), wrote: at(10), headers: at(30), interims: []interval{{at(5), at(8)}}},
+			at(32), 1, 1, 8, 20, 2, PassPhasePython, PassConnNew},
+		{"a 1xx forward still going at the end is the response's", &passTrace{arrived: at(0), forwarded: at(1),
+			gotConn: at(2), wrote: at(4), interimFrom: at(10)}, at(1010), 1, 1, 2, 6, 1000, PassPhaseResponse, PassConnNew},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := c.p.phases(c.done)
@@ -5261,8 +5278,8 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 				t.Fatalf("held final writes = %d, want 1", heldWrites.Load())
 			}
 			c := e.SettlePassCounts()
-			if c.Passes != 1 || c.Added["le_250ms"] != 1 || c.Added["le_5ms"] != 0 {
-				t.Fatalf("settle counts during split 103: %+v, want le_250ms=1 le_5ms=0", c)
+			if c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("settle counts during split 103: %+v, want le_100ms=1 le_5ms=0", c)
 			}
 			slowLines := logs.with(settleSlowPrefix)
 			if len(slowLines) != 1 {
@@ -5270,7 +5287,7 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 			}
 			f := fields(t, slowLines[0])
 			if ms(t, f, "conn_ms") != 2 || ms(t, f, "write_ms") != 80 ||
-				ms(t, f, "python_ms") != 0 || ms(t, f, "response_ms") != 20 || ms(t, f, "total_ms") != 102 {
+				ms(t, f, "python_ms") != 20 || ms(t, f, "response_ms") != 0 || ms(t, f, "total_ms") != 102 {
 				t.Fatalf("settle slow line during split 103: %v", f)
 			}
 		})
@@ -5940,14 +5957,17 @@ func TestDialTLSContextSettingsAndHooks(t *testing.T) {
 			name           string
 			port           int
 			noConfig       bool
+			websocket      bool
 			configuredName string
 			wantServerName string
 			wantProtos     []string
 		}{
-			{"defaults from address", 10463, false, "", "upstream.internal", []string{"http/1.1"}},
-			{"preserves configured ServerName", 10464, false, "custom.internal", "custom.internal", []string{"http/1.1"}},
+			{"defaults from address", 10463, false, false, "", "upstream.internal", []string{"http/1.1"}},
+			{"preserves configured ServerName", 10464, false, false, "custom.internal", "custom.internal", []string{"http/1.1"}},
 			// Production sets no TLS config: no ALPN, as main's transport.
-			{"no config offers no protocols", 10465, true, "", "upstream.internal", nil},
+			{"no config offers no protocols", 10465, true, false, "", "upstream.internal", nil},
+			// Go's transport offers none for a WebSocket upgrade.
+			{"a websocket upgrade offers no protocols", 10466, false, true, "", "upstream.internal", nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bubble.Test(t, func(t *testing.T) {
@@ -5989,7 +6009,11 @@ func TestDialTLSContextSettingsAndHooks(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					resp, err := tr.RoundTrip(req)
+					if tc.websocket {
+						req.Header.Set("Connection", "keep-alive, Upgrade")
+						req.Header.Set("Upgrade", "WebSocket")
+					}
+					resp, err := tracedTransport{base: tr}.RoundTrip(req)
 					if err == nil {
 						_ = resp.Body.Close()
 					}
@@ -8525,12 +8549,12 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 	type outcome struct {
 		status1    int
 		resp1Close bool
-		// got100 is whether the caller received a 100 Continue, not how many:
-		// on main the server's automatic 100 (written at the first read of the
+		// n100 is how many 100 Continue answers the caller received. On main
+		// the server's automatic 100 (written at the first read of the
 		// caller's body) races the proxy forwarding Python's own, and whichever
 		// is first decides whether the other is also sent, so main itself
 		// answers with one or two.
-		got100    bool
+		n100      int32
 		status2   int
 		reused    bool
 		counts    PassCounts
@@ -8593,7 +8617,7 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 			t.Cleanup(clientTr.CloseIdleConnections)
 			client := &http.Client{Transport: clientTr}
 
-			var got100 atomic.Bool
+			var n100 atomic.Int32
 			req1 := tc.makeReq1(srv.URL + path)
 			req1.Header.Set(TokenHeader, token)
 			req1 = req1.WithContext(httptrace.WithClientTrace(req1.Context(), &httptrace.ClientTrace{
@@ -8601,7 +8625,7 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 				// Got100Continue does not.
 				Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
 					if code == http.StatusContinue {
-						got100.Store(true)
+						n100.Add(1)
 					}
 					return nil
 				},
@@ -8649,7 +8673,7 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 			out = outcome{
 				status1:    resp1.StatusCode,
 				resp1Close: resp1.Close,
-				got100:     got100.Load(),
+				n100:       n100.Load(),
 				status2:    resp2.StatusCode,
 				reused:     reused.Load(),
 				counts:     e.SettlePassCounts(),
@@ -8959,15 +8983,23 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 			if untimed.status1 != tc.wantStatus || untimed.status2 != http.StatusOK {
 				t.Fatalf("untimed statuses = (%d, %d), want (%d, 200)", untimed.status1, untimed.status2, tc.wantStatus)
 			}
-			if untimed.reused != tc.wantReused || untimed.got100 != tc.wantGot100 {
-				t.Fatalf("untimed oracle reused=%v got100=%v, want reused=%v got100=%v",
-					untimed.reused, untimed.got100, tc.wantReused, tc.wantGot100)
+			// Main sends one or two 100s when the caller should get one, and
+			// none otherwise; the timed run must stay in the same range.
+			ok100 := func(n int32) bool {
+				if tc.wantGot100 {
+					return n == 1 || n == 2
+				}
+				return n == 0
+			}
+			if untimed.reused != tc.wantReused || !ok100(untimed.n100) {
+				t.Fatalf("untimed oracle reused=%v 100s=%d, want reused=%v got100=%v",
+					untimed.reused, untimed.n100, tc.wantReused, tc.wantGot100)
 			}
 			if timed.status1 != untimed.status1 || timed.status2 != untimed.status2 ||
-				timed.resp1Close != untimed.resp1Close || timed.reused != untimed.reused || timed.got100 != untimed.got100 {
-				t.Fatalf("timed diverged from main oracle:\n timed:   status=(%d,%d) close=%v reused=%v got100=%v\n untimed: status=(%d,%d) close=%v reused=%v got100=%v",
-					timed.status1, timed.status2, timed.resp1Close, timed.reused, timed.got100,
-					untimed.status1, untimed.status2, untimed.resp1Close, untimed.reused, untimed.got100)
+				timed.resp1Close != untimed.resp1Close || timed.reused != untimed.reused || !ok100(timed.n100) {
+				t.Fatalf("timed diverged from main oracle:\n timed:   status=(%d,%d) close=%v reused=%v 100s=%d\n untimed: status=(%d,%d) close=%v reused=%v 100s=%d",
+					timed.status1, timed.status2, timed.resp1Close, timed.reused, timed.n100,
+					untimed.status1, untimed.status2, untimed.resp1Close, untimed.reused, untimed.n100)
 			}
 			if tc.checkTimed != nil {
 				tc.checkTimed(t, timed)
@@ -10721,24 +10753,70 @@ func (l resetAtEOFListener) Accept() (net.Conn, error) {
 	return resetAtEOFConn{Conn: c, reset: l.reset}, nil
 }
 
+// failHalfCloseConn can half-close, and its half-close fails, as a TLS
+// close_notify that cannot be sent does.
+type failHalfCloseConn struct{ net.Conn }
+
+func (failHalfCloseConn) CloseWrite() error { return errors.New("half-close failed") }
+
+// goneCallerConn's writes fail, as a caller's connection that has gone does.
+type goneCallerConn struct{ net.Conn }
+
+func (goneCallerConn) Write([]byte) (int, error) { return 0, syscall.EPIPE }
+
+type goneCallerListener struct{ net.Listener }
+
+func (l goneCallerListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return goneCallerConn{c}, nil
+}
+
+type failHalfCloseListener struct{ net.Listener }
+
+func (l failHalfCloseListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return failHalfCloseConn{c}, nil
+}
+
 // TestTimedSettleTunnelThatBreaksIsAborted checks that a timed settle's 101
-// tunnel that breaks on either side is counted aborted, and cut unless the
-// caller broke it, as a broken copy of any other answer is, and that a
-// tunnel Python ends is neither.
+// tunnel that breaks on either side, or a 101 the proxy drops for an answer
+// of its own, is counted aborted, and cut unless the caller broke it, as a
+// broken copy of any other answer is, and that a tunnel Python ends is
+// neither.
 func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		port                      int
-		pythonCloses, resetPython bool
-		resetCaller               bool
-		wantAborted, wantCut      int64
+		name                     string
+		port                     int
+		upgradeTo                string
+		pythonCloses             bool
+		resetPython, resetCaller bool
+		failPythonHalfClose      bool
+		failCallerHalfClose      bool
+		failCallerWrites         bool
+		callerEnds               bool
+		wantAborted, wantCut     int64
 	}{
-		{"python ends it", 10975, true, false, false, 0, 0},
-		{"python resets it", 10977, true, true, false, 1, 1},
-		{"caller resets it", 10979, false, false, true, 1, 0},
+		{name: "python ends it", port: 10975, pythonCloses: true},
+		{name: "python resets it", port: 10977, pythonCloses: true, resetPython: true, wantAborted: 1, wantCut: 1},
+		{name: "caller resets it", port: 10979, resetCaller: true, callerEnds: true, wantAborted: 1},
+		{name: "python's half-close fails", port: 10981, failPythonHalfClose: true, callerEnds: true,
+			wantAborted: 1, wantCut: 1},
+		{name: "the caller's half-close fails", port: 10983, pythonCloses: true, failCallerHalfClose: true,
+			wantAborted: 1},
+		{name: "python switches to another protocol", port: 10985, upgradeTo: "other", pythonCloses: true,
+			wantAborted: 1, wantCut: 1},
+		{name: "the 101 cannot reach the caller", port: 10987, pythonCloses: true, failCallerWrites: true,
+			wantAborted: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
+				upgradeTo := cmp.Or(tc.upgradeTo, "echo")
 				upstream, upPipe := newPipeServer(tc.port, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.ReadAll(r.Body)
 					conn, brw, err := http.NewResponseController(w).Hijack()
@@ -10746,7 +10824,7 @@ func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
 						return
 					}
 					defer conn.Close()
-					_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nbye")
+					_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + upgradeTo + "\r\n\r\nbye")
 					_ = brw.Flush()
 					if !tc.pythonCloses {
 						_, _ = io.ReadAll(brw)
@@ -10765,6 +10843,9 @@ func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
 					if err != nil {
 						return nil, err
 					}
+					if tc.failPythonHalfClose {
+						return failHalfCloseConn{c}, nil
+					}
 					return resetAtEOFConn{Conn: c, reset: &resetPython}, nil
 				})
 				t.Cleanup(tr.CloseIdleConnections)
@@ -10774,6 +10855,12 @@ func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
 				}
 				t.Cleanup(e.FlushPasses)
 				srv, edgePipe := newPipeServer(tc.port+1, false, func(l net.Listener) net.Listener {
+					if tc.failCallerHalfClose {
+						return failHalfCloseListener{l}
+					}
+					if tc.failCallerWrites {
+						return goneCallerListener{l}
+					}
 					return resetAtEOFListener{Listener: l, reset: &resetCaller}
 				}, e)
 				t.Cleanup(srv.Close)
@@ -10788,17 +10875,32 @@ func TestTimedSettleTunnelThatBreaksIsAborted(t *testing.T) {
 				}
 				br := bufio.NewReader(conn)
 				resp, err := http.ReadResponse(br, nil)
-				if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
-					t.Fatalf("answer = %v, %v, want 101", resp, err)
-				}
-				reply := make([]byte, 3)
-				if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "bye" {
-					t.Fatalf("reply = %q, %v, want bye", reply, err)
-				}
-				if tc.resetCaller {
+				if tc.failCallerWrites {
+					if err == nil {
+						t.Fatalf("answer = %d, want none", resp.StatusCode)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				} else if tc.upgradeTo != "" {
+					// The proxy answers itself, as on main.
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusBadGateway {
+						t.Fatalf("answer = %d, want 502", resp.StatusCode)
+					}
 					_ = conn.Close()
-				} else if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
-					t.Fatalf("after the reply = %q, %v, want the end", rest, err)
+				} else {
+					if resp.StatusCode != http.StatusSwitchingProtocols {
+						t.Fatalf("answer = %d, want 101", resp.StatusCode)
+					}
+					reply := make([]byte, 3)
+					if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "bye" {
+						t.Fatalf("reply = %q, %v, want bye", reply, err)
+					}
+					if tc.callerEnds {
+						_ = conn.Close()
+					} else if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+						t.Fatalf("after the reply = %q, %v, want the end", rest, err)
+					}
 				}
 				synctest.Wait()
 				e.FlushPasses()
@@ -10862,4 +10964,131 @@ func TestTunnelEndCountsOnlyBreaks(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown checks that a pass
+// whose outcome is known before it ends (a broken tunnel, an answer the proxy
+// dropped, a status that cannot be written) is cut by the caller's state
+// then, not by a later failure or cancellation.
+func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
+	answer := func(pt *passTimer, status int) *passTrace {
+		now := time.Now()
+		return &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: status}
+	}
+	for _, c := range []struct {
+		name                 string
+		outcome              func(p *passTrace, ctx context.Context, cancel func())
+		wantAborted, wantCut int64
+	}{
+		{"python broke the tunnel, then the caller failed", func(p *passTrace, ctx context.Context, cancel func()) {
+			p.markTunnelBroke(ctx)
+			p.markCallerWriteFailed()
+			cancel()
+		}, 1, 1},
+		{"the caller failed, then python broke the tunnel", func(p *passTrace, ctx context.Context, cancel func()) {
+			p.markCallerWriteFailed()
+			p.markTunnelBroke(ctx)
+		}, 1, 0},
+		{"the proxy dropped the answer, then the caller left", func(p *passTrace, ctx context.Context, cancel func()) {
+			p.markAnswerDropped(ctx)
+			cancel()
+		}, 1, 1},
+		{"the caller left, then the proxy dropped the answer", func(p *passTrace, ctx context.Context, cancel func()) {
+			cancel()
+			p.markAnswerDropped(ctx)
+		}, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				p := answer(pt, http.StatusSwitchingProtocols)
+				c.outcome(p, ctx, cancel)
+				pt.finish(p, ctx, false)
+				if got := e.PassCounts(); got.Passes != 1 || got.Aborted != c.wantAborted || got.Cut != c.wantCut {
+					t.Fatalf("counts = %+v, want aborted %d and cut %d", got, c.wantAborted, c.wantCut)
+				}
+			})
+		})
+	}
+	t.Run("a call that failed before Python answered is not dropped again", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+			e := &Edge{passes: pt}
+			t.Cleanup(e.FlushPasses)
+			p := answer(pt, 0)
+			p.markAnswerDropped(context.Background())
+			pt.finish(p, context.Background(), false)
+			if got := e.PassCounts(); got.Passes != 1 || got.Aborted != 0 || got.Cut != 1 || got.Status["none"] != 1 {
+				t.Fatalf("counts = %+v, want one pass with status none, cut and not aborted", got)
+			}
+		})
+	})
+	t.Run("an unwritable status takes the caller as it was then", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+			e := &Edge{passes: pt}
+			t.Cleanup(e.FlushPasses)
+			p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), passKey{}, p))
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://python.internal"+settlePath, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := tracedTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 99, Header: http.Header{}, Body: http.NoBody}, nil
+			})}
+			if _, err := tr.RoundTrip(req); err != nil {
+				t.Fatal(err)
+			}
+			// The proxy's forward of the status fails after the caller has left.
+			cancel()
+			pt.finish(p, ctx, true)
+			if got := e.PassCounts(); got.Passes != 1 || got.Status["none"] != 1 || got.Cut != 1 {
+				t.Fatalf("counts = %+v, want one pass with status none and cut", got)
+			}
+		})
+	})
+}
+
+// TestAnEmptyAnswerIsFlushedOnlyWhenItsFramingIsFixed checks which answers
+// without a body forward flushes inside the pass: those framed alike either
+// way, not one whose framing Go's server picks by when its headers go.
+func TestAnEmptyAnswerIsFlushedOnlyWhenItsFramingIsFixed(t *testing.T) {
+	for _, c := range []struct {
+		name, method string
+		status       int
+		length       string
+		want         bool
+	}{
+		{"a HEAD", http.MethodHead, http.StatusOK, "", true},
+		{"a 204", http.MethodPost, http.StatusNoContent, "", true},
+		{"a 304", http.MethodGet, http.StatusNotModified, "", true},
+		{"a stated length", http.MethodPost, http.StatusOK, "0", true},
+		{"an unstated length", http.MethodPost, http.StatusOK, "", false},
+		{"an unstated length on a 202", http.MethodPost, http.StatusAccepted, "", false},
+	} {
+		h := http.Header{}
+		if c.length != "" {
+			h.Set("Content-Length", c.length)
+		}
+		if got := fixedEmptyFraming(c.method, c.status, h); got != c.want {
+			t.Errorf("%s: fixed = %t, want %t", c.name, got, c.want)
+		}
+		rec := httptest.NewRecorder()
+		pw := &passResponseWriter{ResponseWriter: rec}
+		for k, v := range h {
+			rec.Header()[k] = v
+		}
+		pw.WriteHeader(c.status)
+		pass := &passTrace{status: c.status}
+		if got := pw.flushEmptyInsidePass(c.method, pass); got != c.want {
+			t.Errorf("%s: the pass flushes = %t, want %t", c.name, got, c.want)
+		}
+	}
 }

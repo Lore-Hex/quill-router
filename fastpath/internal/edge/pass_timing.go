@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -182,7 +183,7 @@ func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) 
 		// As main's transport: no ALPN unless the config names protocols, and
 		// never h2, which this transport does not speak.
 		cfg.NextProtos = slices.DeleteFunc(slices.Clone(cfg.NextProtos), func(p string) bool { return p == "h2" })
-		if len(cfg.NextProtos) == 0 {
+		if len(cfg.NextProtos) == 0 || ctx.Value(websocketKey{}) != nil {
 			cfg.NextProtos = nil
 		}
 		tlsConn := tls.Client(c, cfg)
@@ -325,13 +326,24 @@ func (c *tunnelConn) Close() error {
 
 type tunnelCloseWriteBody struct{ *tunnelBody }
 
+// A failed half-close breaks the tunnel; one the side cannot do is its end.
 func (b tunnelCloseWriteBody) CloseWrite() error {
-	return b.ReadWriteCloser.(closeWriter).CloseWrite()
+	err := b.ReadWriteCloser.(closeWriter).CloseWrite()
+	if !errors.Is(err, http.ErrNotSupported) {
+		b.end.saw(err, false)
+	}
+	return err
 }
 
 type tunnelCloseWriteConn struct{ *tunnelConn }
 
-func (c tunnelCloseWriteConn) CloseWrite() error { return c.Conn.(closeWriter).CloseWrite() }
+func (c tunnelCloseWriteConn) CloseWrite() error {
+	err := c.Conn.(closeWriter).CloseWrite()
+	if !errors.Is(err, http.ErrNotSupported) {
+		c.end.saw(err, false)
+	}
+	return err
+}
 
 func wrapTunnelBody(b io.ReadWriteCloser, broke func()) io.ReadWriteCloser {
 	t := &tunnelBody{ReadWriteCloser: b, end: tunnelEnd{broke: broke}}
@@ -393,15 +405,20 @@ func unwrapWriteTimedConn(c net.Conn) *writeTimedConn {
 // pass has ended (a dial the transport keeps for its pool), so every field
 // is read and written under mu.
 type passTrace struct {
-	timer                        *passTimer
-	mu                           sync.Mutex
-	entered                      bool
-	arrived, forwarded           time.Time
-	gotConn                      time.Time
-	dnsStart, dnsDone            time.Time
-	connectStart, connectDone    time.Time
-	tlsStart, tlsDone            time.Time
-	wrote, firstHeaders, headers time.Time
+	timer                     *passTimer
+	mu                        sync.Mutex
+	entered                   bool
+	arrived, forwarded        time.Time
+	gotConn                   time.Time
+	dnsStart, dnsDone         time.Time
+	connectStart, connectDone time.Time
+	tlsStart, tlsDone         time.Time
+	wrote, headers            time.Time
+	// interims are the spans in which the proxy forwarded Python's interim
+	// (1xx) answers to the caller, interimFrom the start of one in progress:
+	// Python's phase leaves them out.
+	interimFrom time.Time
+	interims    []interval
 	// reqCtx is the outbound request's context while RoundTrip is running, so
 	// writes that begin after cancellation are not recorded as the request's
 	// write. conn, lastWrite, activeWrites and attempt track writes on the
@@ -435,9 +452,11 @@ type passTrace struct {
 	callerDone        bool
 	callerDoneKnown   bool
 	callerWriteFailed bool
-	// tunnelBroke is a 101 tunnel's failed read or write on Python's side.
-	tunnelBroke bool
-	ended       time.Time
+	// tunnelBroke is a 101 tunnel's failed read or write on Python's side;
+	// answerDropped is Python's answer that the proxy dropped for one of its
+	// own.
+	tunnelBroke, answerDropped bool
+	ended                      time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -538,10 +557,33 @@ func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Unlock()
 }
 
-func (p *passTrace) markTunnelBroke() {
+// markTunnelBroke records a failure on Python's side of a 101 tunnel, and
+// the caller's state then, when the pass's outcome is known.
+func (p *passTrace) markTunnelBroke(ctx context.Context) {
 	p.mu.Lock()
 	p.tunnelBroke = true
+	p.knowCallerLocked(ctx)
 	p.mu.Unlock()
+}
+
+// markAnswerDropped records that the proxy dropped Python's answer and
+// answered the caller itself (a 101 it could not switch to, or a failed
+// hijack or 101 write), and the caller's state then. A call that failed
+// before Python answered has status none, which is never aborted.
+func (p *passTrace) markAnswerDropped(ctx context.Context) {
+	p.mu.Lock()
+	p.answerDropped = true
+	p.knowCallerLocked(ctx)
+	p.mu.Unlock()
+}
+
+// knowCallerLocked takes the caller's state when the pass's outcome is first
+// known, unless an earlier one already was.
+func (p *passTrace) knowCallerLocked(ctx context.Context) {
+	if !p.callerDoneKnown {
+		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+		p.callerDoneKnown = true
+	}
 }
 
 func (p *passTrace) hasStatus() bool {
@@ -555,10 +597,7 @@ func (p *passTrace) hasStatus() bool {
 // reading once the pass's outcome is known.
 func (p *passTrace) sampleCallerDone(ctx context.Context) {
 	p.mu.Lock()
-	if !p.callerDoneKnown {
-		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
-		p.callerDoneKnown = true
-	}
+	p.knowCallerLocked(ctx)
 	p.mu.Unlock()
 }
 
@@ -587,7 +626,8 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.conn = nil
 			p.gotConn = time.Time{}
 			p.reused, p.wasIdle, p.idle = false, false, 0
-			p.wrote, p.firstHeaders, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, time.Time{}, 0
+			p.wrote, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, 0
+			p.interimFrom, p.interims = time.Time{}, nil
 			p.priorWriteErrors = p.writeErrors
 			p.attempt++
 			p.mu.Unlock()
@@ -672,15 +712,48 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 				}
 			})
 		},
+		// Runs before the proxy's own hook forwards the interim answer;
+		// forward's hook, after it, ends the span.
 		Got1xxResponse: func(int, textproto.MIMEHeader) error {
-			p.at(func(now time.Time) {
-				if p.firstHeaders.IsZero() {
-					p.firstHeaders = now
-				}
-			})
+			p.at(func(now time.Time) { p.interimFrom = now })
 			return nil
 		},
 	}
+}
+
+type interval struct{ from, to time.Time }
+
+// endInterim ends the forward of an interim answer to the caller.
+func (p *passTrace) endInterim() {
+	p.at(func(now time.Time) {
+		if !p.interimFrom.IsZero() {
+			p.interims = append(p.interims, interval{p.interimFrom, now})
+			p.interimFrom = time.Time{}
+		}
+	})
+}
+
+// interimWithin is how much of [from, to] the proxy spent forwarding interim
+// answers, a forward still in progress running to to.
+func (p *passTrace) interimWithin(from, to time.Time) time.Duration {
+	spans := p.interims
+	if !p.interimFrom.IsZero() {
+		spans = append(slices.Clip(spans), interval{p.interimFrom, to})
+	}
+	var in time.Duration
+	for _, sp := range spans {
+		a, b := sp.from, sp.to
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(to) {
+			b = to
+		}
+		if b.After(a) {
+			in += b.Sub(a)
+		}
+	}
+	return in
 }
 
 // passPhases is a pass's time, by phase and in all, with what its
@@ -694,6 +767,7 @@ type passPhases struct {
 	status                              int
 	callerDone                          bool
 	callerWriteFailed, tunnelBroke      bool
+	answerDropped                       bool
 	dnsErrors, connectErrors            int
 	tlsErrors, writeErrors              int
 	slowest                             string
@@ -715,7 +789,7 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	}
 	s := passPhases{total: total, body: body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
-		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed, tunnelBroke: p.tunnelBroke,
+		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed, tunnelBroke: p.tunnelBroke, answerDropped: p.answerDropped,
 		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
 	case p.gotConn.IsZero():
@@ -754,13 +828,9 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	if !p.headers.IsZero() && p.writeErrors == p.priorWriteErrors && (wrote.IsZero() || p.headers.Before(wrote)) {
 		wrote = p.headers
 	}
-	// The python phase ends at Python's first response headers, interim or
-	// final. If an interim header arrived before the request write ended,
-	// python took no time and the remainder after write goes to response.
+	// The python phase ends at Python's final response headers, never before
+	// the write's end.
 	pythonEnd := p.headers
-	if !p.firstHeaders.IsZero() && (pythonEnd.IsZero() || p.firstHeaders.Before(pythonEnd)) {
-		pythonEnd = p.firstHeaders
-	}
 	if !pythonEnd.IsZero() && !wrote.IsZero() && pythonEnd.Before(wrote) {
 		pythonEnd = wrote
 	}
@@ -775,6 +845,17 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 			break
 		}
 		*phase.took, from = phase.to.Sub(from), phase.to
+	}
+	// Forwarding Python's interim answers to the caller is the response's
+	// time, not Python's, so a caller slow to take a 1xx is not Python's.
+	if s.python > 0 {
+		to := pythonEnd
+		if to.IsZero() {
+			to = done
+		}
+		f := min(p.interimWithin(wrote, to), s.python)
+		s.python -= f
+		s.response += f
 	}
 	s.slowest = PassPhaseEdge
 	longest := s.edge
@@ -989,10 +1070,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 		p.mu.Unlock()
 		return
 	}
-	if !p.callerDoneKnown {
-		p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
-		p.callerDoneKnown = true
-	}
+	p.knowCallerLocked(ctx)
 	p.mu.Unlock()
 
 	pt.mu.Lock()
@@ -1002,7 +1080,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	p.ended = done
 	s := p.phasesLocked(done)
 	p.mu.Unlock()
-	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke)
+	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke || s.answerDropped)
 }
 
 // observe counts a pass that ended at done (aborted when the proxy's copy
@@ -1556,7 +1634,45 @@ func (e *Edge) HeartbeatPassCounts() PassCounts {
 // in its context unbinds any previous pass when it takes an idle connection.
 type tracedTransport struct{ base http.RoundTripper }
 
+// websocketKey marks a WebSocket upgrade, which Go's own TLS dial offers no
+// protocols for, so NewTransport's dial offers none either.
+type websocketKey struct{}
+
+// websocketUpgrade is net/http's requiresHTTP1, with its token rule.
+func websocketUpgrade(r *http.Request) bool {
+	return hasToken(r.Header.Get("Connection"), "upgrade") && asciiEqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+// hasToken is net/http's.
+func hasToken(v, token string) bool {
+	if len(token) > len(v) || token == "" {
+		return false
+	}
+	if v == token {
+		return true
+	}
+	boundary := func(b byte) bool { return b == ' ' || b == ',' || b == '\t' }
+	for sp := 0; sp <= len(v)-len(token); sp++ {
+		if b := v[sp]; b != token[0] && b|0x20 != token[0] {
+			continue
+		}
+		if sp > 0 && !boundary(v[sp-1]) {
+			continue
+		}
+		if end := sp + len(token); end != len(v) && !boundary(v[end]) {
+			continue
+		}
+		if asciiEqualFold(v[sp:sp+len(token)], token) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if websocketUpgrade(r) {
+		r = r.WithContext(context.WithValue(r.Context(), websocketKey{}, true))
+	}
 	p, ok := r.Context().Value(passKey{}).(*passTrace)
 	if !ok {
 		return t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
@@ -1578,18 +1694,23 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		p.sampleCallerDone(r.Context())
 		return nil, err
 	}
+	// A status Go's server cannot write (outside 100 to 999) makes the
+	// proxy's forward panic, so Python's answer never reaches the caller: the
+	// pass counts it as none, its outcome known now.
+	writable := resp.StatusCode >= 100 && resp.StatusCode <= 999
 	p.at(func(now time.Time) {
 		p.headers = now
-		// A status Go's server cannot write (outside 100 to 999) makes the
-		// proxy's forward panic, so Python's answer never reaches the caller:
-		// the pass counts it as none.
-		if resp.StatusCode >= 100 && resp.StatusCode <= 999 {
+		if writable {
 			p.status = resp.StatusCode
 		}
 	})
+	if !writable {
+		p.sampleCallerDone(r.Context())
+	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
-			resp.Body = wrapTunnelBody(rwc, p.markTunnelBroke)
+			ctx := r.Context()
+			resp.Body = wrapTunnelBody(rwc, func() { p.markTunnelBroke(ctx) })
 		}
 	} else if resp.Body != nil && resp.Body != http.NoBody {
 		resp.Body = &passResponseBody{ReadCloser: resp.Body, pass: p, ctx: r.Context()}
@@ -1619,9 +1740,35 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	defer func() {
 		pt.finish(pass, inCtx, !completed)
 	}()
-	e.proxy.ServeHTTP(pw, r.WithContext(context.WithValue(inCtx, passKey{}, pass)))
-	if pw.done && !pw.wrote && !pw.flushed.Load() && pass.hasStatus() {
+	// Attached before the proxy's own trace, so it runs after the proxy's
+	// hook has forwarded an interim answer to the caller.
+	ctx := httptrace.WithClientTrace(context.WithValue(inCtx, passKey{}, pass), &httptrace.ClientTrace{
+		Got1xxResponse: func(int, textproto.MIMEHeader) error {
+			pass.endInterim()
+			return nil
+		},
+	})
+	e.proxy.ServeHTTP(pw, r.WithContext(ctx))
+	if pw.flushEmptyInsidePass(r.Method, pass) {
 		_ = pw.FlushError()
 	}
 	completed = true
+}
+
+// flushEmptyInsidePass is whether the pass writes the headers of Python's
+// answer itself, when the proxy wrote no body and flushed nothing and
+// waiting for Go's server would not change the answer's framing.
+func (w *passResponseWriter) flushEmptyInsidePass(method string, pass *passTrace) bool {
+	return w.done && !w.wrote && !w.flushed.Load() && pass.hasStatus() && fixedEmptyFraming(method, w.status, w.Header())
+}
+
+// fixedEmptyFraming is whether an answer with no body is framed alike when
+// its headers are flushed before the handler returns and when Go's server
+// writes them after: a HEAD, a status without a body, or a stated
+// Content-Length. Otherwise the server frames it by when the headers go
+// (chunked at a flush, Content-Length: 0 at the handler's return), which on
+// main falls as the proxy's flush timer does, so the pass leaves it to Go.
+func fixedEmptyFraming(method string, status int, h http.Header) bool {
+	return method == http.MethodHead || status == http.StatusNoContent || status == http.StatusNotModified ||
+		h.Get("Content-Length") != ""
 }

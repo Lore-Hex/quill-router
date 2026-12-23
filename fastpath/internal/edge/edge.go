@@ -431,6 +431,9 @@ func New(cfg Config) (*Edge, error) {
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			if pass, ok := r.Context().Value(passKey{}).(*passTrace); ok {
+				pass.markAnswerDropped(r.Context())
+			}
 			if p, ok := r.Context().Value(decidePassedKey{}).(decidePassed); ok {
 				e.decider.answeredUpstream(p)
 			}
@@ -729,6 +732,7 @@ type passResponseWriter struct {
 	http.ResponseWriter
 	pass    *passTrace
 	done    bool
+	status  int
 	wrote   bool
 	flushed atomic.Bool
 }
@@ -743,12 +747,16 @@ func (w *passResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if err != nil {
 		return c, brw, err
 	}
-	return wrapTunnelConn(c, w.pass.markCallerWriteFailed), brw, nil
+	wc := wrapTunnelConn(c, w.pass.markCallerWriteFailed)
+	// The proxy writes the 101 to the caller through brw's writer, which the
+	// server hands over empty.
+	brw.Writer.Reset(wc)
+	return wc, brw, nil
 }
 
 func (w *passResponseWriter) WriteHeader(code int) {
 	if !w.done && (code < 100 || code >= 200) {
-		w.done = true
+		w.done, w.status = true, code
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
