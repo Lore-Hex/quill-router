@@ -3,7 +3,7 @@
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
     settle_weight_gate.py --weight W --configured-weight N --start S --end E \\
-        --scope hour|pool [--previous-end PREV] --nodes NODE,NODE \\
+        --scope hour|pool [--closing] [--previous-end PREV] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -40,6 +40,11 @@ from pathlib import Path
 from typing import Any
 
 VALID_WEIGHTS = (0, 1, 5, 50, 100)
+NEXT_WEIGHT: dict[int, int] = {
+    1: 5,
+    5: 50,
+    50: 100,
+}
 VALID_SCOPES = ("hour", "pool")
 MAX_LOG_ENTRIES = 100_000
 HOUR_MS = 3_600_000
@@ -47,10 +52,18 @@ HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
 LB_FILE_KEYS = frozenset({"backend", "start", "end", "entries"})
 START_LINE_WINDOW_MS = 5_000
-# fastpath/internal/service/service.go WarmStall (store.WarmSessionWait 2 min
-# plus StartDeadline 15 s): started_ms is taken when the edge is created, after
-# Spanner session warmup, and fastpath.service sets no TimeoutStartSec.
-SYSTEMD_START_WINDOW_MS = 135_000
+# Margin above startBudget plus service.WarmStall covering execve, Go runtime
+# init and flag parsing between systemd's start line and main arming
+# startWatch, local listener and edge setup between WarmSession returning and
+# edge.New taking started_ms, and journald timestamp skew. Keeps the whole
+# bound (240 s) below the 5-minute journal lookback.
+SYSTEMD_START_MARGIN_MS = 15_000
+# Whole start bound from systemd's "Started fastpath.service" line to
+# edge.New taking started_ms: startBudget(2) in fastpath/cmd/fastpath/main.go
+# (2 secret reads at secretDeadline 15 s plus service.StartStall 60 s = 90 s),
+# plus service.WarmStall (store.WarmSessionWait 2 min plus StartDeadline
+# 15 s = 135 s), plus SYSTEMD_START_MARGIN_MS (15 s) = 240 s.
+SYSTEMD_START_WINDOW_MS = 240_000
 TWO_MINUTES_MS = 120_000
 THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
@@ -1123,7 +1136,7 @@ def read_journal(
 
     # Match systemd's "Started fastpath.service" lines per node against
     # processes starting within the journal read window, within
-    # SYSTEMD_START_WINDOW_MS (service.WarmStall).
+    # SYSTEMD_START_WINDOW_MS (whole start bound).
     read_end_ms = end_ms + THREE_MINUTES_MS
     for node in nodes:
         sys_starts = sorted(systemd_starts.get(node, ()))
@@ -1575,6 +1588,7 @@ def evaluate(
     journal_differs: JournalDiffers,
     compare: CompareSummary | None = None,
     previous_end: str | None = None,
+    closing: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate all gates and compute the report and exit code."""
     gates: dict[str, dict[str, Any]] = {}
@@ -1601,18 +1615,23 @@ def evaluate(
     else:
         no_passes = totals.narrow_passes == 0
         min_passes = COUNT_MINIMUMS[weight]
+        count_met = totals.narrow_passes >= min_passes
 
-        # added: conservative bound for met; opposite bound for missed uses at
-        # least min_passes so an early overage that the qualifying count could
-        # still absorb stays not_met instead of failing, while an overage past
-        # the allowance at min_passes still fails at once.
-        miss_passes = max(totals.passes, min_passes)
+        # added: conservative bound for met; more than one pass over 1 s misses
+        # at once at any count, while the proportional allowances (over 25 ms,
+        # 100 ms, and 250 ms) miss only once count is met, using the pool's own
+        # wide passes.
         max_25 = totals.narrow_passes // 10
         max_100 = totals.narrow_passes // 100
         max_250 = totals.narrow_passes // 500
-        miss_max_25 = miss_passes // 10
-        miss_max_100 = miss_passes // 100
-        miss_max_250 = miss_passes // 500
+        miss_max_25 = totals.passes // 10
+        miss_max_100 = totals.passes // 100
+        miss_max_250 = totals.passes // 500
+        proportional_missed = count_met and (
+            totals.narrow_over_25ms > miss_max_25
+            or totals.narrow_over_100ms > miss_max_100
+            or totals.narrow_over_250ms > miss_max_250
+        )
         if (
             not no_passes
             and totals.over_25ms <= max_25
@@ -1621,12 +1640,7 @@ def evaluate(
             and totals.over_1s <= 1
         ):
             added_state = "met"
-        elif (
-            totals.narrow_over_25ms > miss_max_25
-            or totals.narrow_over_100ms > miss_max_100
-            or totals.narrow_over_250ms > miss_max_250
-            or totals.narrow_over_1s > 1
-        ):
+        elif totals.narrow_over_1s > 1 or proportional_missed:
             added_state = "missed"
         else:
             added_state = "not_met"
@@ -1652,7 +1666,7 @@ def evaluate(
         }
 
         # count: narrow completed passes reach the step's minimum.
-        cnt_state = "met" if totals.narrow_passes >= min_passes else "not_met"
+        cnt_state = "met" if count_met else "not_met"
         gates["count"] = {
             "state": cnt_state,
             "passes": totals.narrow_passes,
@@ -1685,6 +1699,8 @@ def evaluate(
         "totals": totals.to_dict(),
         "gates": gates,
     }
+    if closing:
+        report["closing"] = True
     if previous_end is not None:
         report["previous_end"] = previous_end
     if compare is not None:
@@ -1702,6 +1718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
+    parser.add_argument("--closing", action="store_true")
     parser.add_argument("--previous-end", default=None)
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -1711,7 +1728,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.configured_weight != args.weight:
+        if args.closing:
+            if args.scope != "pool":
+                raise Refused("--closing is only valid for --scope pool")
+            if args.weight not in NEXT_WEIGHT:
+                raise Refused(f"--closing is not valid for --weight {args.weight}")
+            expected_configured = NEXT_WEIGHT[args.weight]
+            if args.configured_weight != expected_configured:
+                raise Refused(
+                    f"--configured-weight {args.configured_weight} does not match "
+                    f"next weight {expected_configured} for closing --weight {args.weight}"
+                )
+        elif args.configured_weight != args.weight:
             raise Refused(
                 f"--configured-weight {args.configured_weight} does not match --weight {args.weight}"
             )
@@ -1799,6 +1827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         journal_differs=journal_differs,
         compare=compare,
         previous_end=args.previous_end,
+        closing=args.closing,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return exit_code

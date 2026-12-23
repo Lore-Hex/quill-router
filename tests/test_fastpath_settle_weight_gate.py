@@ -455,6 +455,7 @@ def _run_gate(
     start: str = START_ISO,
     end: str = END_ISO,
     previous_end: str | None = None,
+    closing: bool = False,
     nodes: str = ",".join(NODES),
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
     other_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
@@ -519,6 +520,8 @@ def _run_gate(
         "--journal",
         str(journal_path),
     ]
+    if closing:
+        argv.append("--closing")
     if previous_end is not None:
         argv.extend(["--previous-end", previous_end])
     if compare == "AUTO":
@@ -2041,8 +2044,8 @@ def test_holding_rules_and_no_hourly_statistical_gates(
     assert "still not met 24 hours after its start" not in flat
 
     # An hour with poor added latency STILL exits 0 on --scope hour (only hard and comparison
-    # are read), and misses immediately on --scope pool.
-    bad_pool_j = _steady_journal(50, 0, added_n1={"le_5ms": 0, "le_250ms": 50})
+    # are read), and misses immediately on --scope pool once count is reached.
+    bad_pool_j = _steady_journal(500, 500, added_n1={"le_5ms": 450, "le_250ms": 50})
     code_h, out_h, _ = _run_gate(
         tmp_path, capsys, weight=50, scope="hour", edge_lb=[], journal=bad_pool_j
     )
@@ -2521,7 +2524,18 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
         "fall before the read's five-minute lookback."
     ) in flat
-    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat
+    assert (
+        "Pools are contiguous: each later step's pool starts at the first hour boundary at least "
+        "five minutes after its apply completed (the same rule as the timing release's restart, "
+        "so the passes of the apply's own hour are at the old weight or in flight to the new one), "
+        "and the step before it is read once more as a closing pool read (`--scope pool --closing`, "
+        "with `--weight` set to the step it closes and `--configured-weight` at the next weight now "
+        "held) from its own pool start to that same boundary, where its `added` must still be met "
+        "(its `count` already is) and a miss is a failed read of the step it closes with the same "
+        "way back from the weight now held as any missed pool read (section 6); passing that "
+        "closing read's end as `--previous-end` keeps every pass in exactly one pool while hourly "
+        "`hard` and `comparison` reads continue without a gap across the handoff."
+    ) in flat
     assert "only the first step applied after the timing release" not in flat
     assert "at the first hour that begins after that node started it." not in flat
 
@@ -3619,16 +3633,51 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
 def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Pools are contiguous: each later step starts at the end of the read that
-    qualified the previous step, so slow settles between qualification and the
-    next weight apply fall into the next step's pool and fail it."""
+    """Each later weight's pool starts at the first hour boundary at least five
+    minutes after its apply completed, and the step before it runs one closing
+    pool read to that same boundary with --closing and the live next weight.
+    A pass over 1 s between the qualifying read and the apply fails the closing
+    read, and the next weight's pool does not count passes before its start."""
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat = " ".join(step5.split())
-    assert "Pools are contiguous: each step's pool starts at the end of the read that qualified the step before it" in flat
-    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool" in flat
+    assert (
+        "Pools are contiguous: each weight's pool starts at the first hour boundary at least five "
+        "minutes after its apply completed (the same rule as the timing release's restart, so the "
+        "passes of the apply's own hour are at the old weight or in flight to the new one). When "
+        "raising from a positive weight (`1`, `5`, or `50`), read the step before it once more as a "
+        "closing pool read (`--scope pool --closing`, with `--weight` set to the step it closes and "
+        "`--configured-weight` read live at the next weight now held), from its own pool start to "
+        "that same boundary: its `added` must still be met (its `count` already is). A missed "
+        "closing read is a failed read of the step it closes, with the same way back from the "
+        "weight now held as any missed pool read (section 6). Every pass is still in exactly one "
+        "pool, and `--previous-end` chains the reads (the closing read's end is the next pool's "
+        "start; omit `--previous-end` only on weight `1`'s pool)."
+    ) in flat
+    assert (
+        "Pools are contiguous: each later step's pool starts at the first hour boundary at least "
+        "five minutes after its apply completed"
+    ) in flat
 
-    # Weight 5 qualifies at 11:00 on [10:00, 11:00).
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    started = START_MS - 10 * MINUTE
+    t_1109 = gate.parse_utc_ms("2026-12-22T11:09:00Z")
+    t_1120 = gate.parse_utc_ms("2026-12-22T11:20:00Z")
+
+    # Weight 5 qualifies at 11:00 on [10:00, 11:00) with 500 passes and one
+    # pass over 1 s.
+    p2_h1 = _steady_journal(250, 250, start_ms=START_MS, end_ms=END_MS)[8:]
+    w5_qual_j = [
+        _pass_entry(NODES[0], "p1", started, START_MS - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _settle_entry(NODES[0], "p1", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", END_MS + 30_000, totals={"arrived": 350, "same": 350}),
+    ] + p2_h1
     code_w5, out_w5, err_w5 = _run_gate(
         tmp_path,
         capsys,
@@ -3638,107 +3687,229 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         end=END_ISO,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(250, 250, start_ms=START_MS, end_ms=END_MS),
+        journal=w5_qual_j,
     )
     assert code_w5 == 0 and out_w5 is not None, err_w5
+    assert out_w5["gates"]["added"]["over_1s"] == 1
 
-    # Weight 50 applies at 11:20. Trying to start its pool at 11:20 with
-    # --previous-end 11:00 is refused because of the gap.
-    apply_start = "2026-12-22T11:20:00Z"
-    apply_end = "2026-12-22T12:20:00Z"
-    apply_s_ms, apply_e_ms = gate.parse_utc_ms(apply_start), gate.parse_utc_ms(apply_end)
-    code_gap, out_gap, err_gap = _run_gate(
-        tmp_path,
-        capsys,
-        weight=50,
-        scope="pool",
-        start=apply_start,
-        end=apply_end,
-        previous_end=END_ISO,
-        edge_lb=[],
-        other_lb=[],
-        journal=_steady_journal(500, 500, start_ms=apply_s_ms, end_ms=apply_e_ms),
-    )
-    assert code_gap == 2 and out_gap is None
-    assert "does not match --previous-end" in err_gap
-
-    # Two settles adding 1.1 s land at 11:09 and 11:10, between 11:00 and 11:20.
-    # All settles after 11:20 are fast. The continuous hourly read [11:00, 12:00)
-    # skips added and passes, while weight 50's contiguous pool [11:00, 12:00)
-    # with --previous-end 11:00 catches both passes and fails with exit 1.
-    started = START_MS - 10 * MINUTE
-    t_1109 = gate.parse_utc_ms("2026-12-22T11:09:00Z")
-    t_1110 = gate.parse_utc_ms("2026-12-22T11:10:00Z")
-    t_1120 = gate.parse_utc_ms("2026-12-22T11:20:00Z")
-    p2_h2 = _steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
-    gap_passes_journal = [
-        _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 350}),
-        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 350}),
-        _pass_entry(NODES[0], "p1", started, t_1109, added={"le_5ms": 350, "gt_1s": 1}),
-        _pass_entry(NODES[0], "p1", started, t_1110, added={"le_5ms": 350, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, t_1120, added={"le_5ms": 350, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 848, "gt_1s": 2}),
-        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 848, "gt_1s": 2}),
+    # Another pass over 1 s lands at 11:09 while still at weight 5. Weight 50
+    # is applied at 11:20, so the first hour boundary at least five minutes
+    # after apply completed is 12:00.
+    p2_2h = _steady_journal(250, 500, start_ms=START_MS, end_ms=HOUR2_END_MS)[8:]
+    w5_closing_miss_j = [
+        _pass_entry(NODES[0], "p1", started, START_MS - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, START_MS + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1109, added={"le_5ms": 349, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, t_1120, added={"le_5ms": 349, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 648, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 648, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", START_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", START_MS + 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 650, "same": 650}),
+    ] + p2_2h
+    # The hourly read for [11:00, 12:00) stays without a gap at live weight 50.
+    p2_h2 = _steady_journal(300, 250, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
+    h2_journal = [
+        _pass_entry(NODES[0], "p1", started, END_MS - 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, END_MS + 30_000, added={"le_5ms": 349, "gt_1s": 1}),
+        _pass_entry(NODES[0], "p1", started, t_1109, added={"le_5ms": 349, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added={"le_5ms": 648, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added={"le_5ms": 648, "gt_1s": 2}),
         _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", END_MS + 30_000, totals={"arrived": 350, "same": 350}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 850, "same": 850}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 650, "same": 650}),
     ] + p2_h2
     cmp_h2 = [
         _settle_entry(NODES[0], "p1", END_MS - 30_000, totals={"arrived": 350, "same": 350}),
-        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 650, "same": 650}),
         _settle_entry(NODES[1], "p2", END_MS - 30_000, totals={"arrived": 100, "same": 100}),
-        _settle_entry(NODES[1], "p2", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
     ]
-
     code_hr, out_hr, err_hr = _run_gate(
         tmp_path,
         capsys,
         weight=50,
+        configured_weight=50,
         scope="hour",
         start=HOUR2_ISO,
         end=HOUR2_END_ISO,
         previous_end=END_ISO,
         edge_lb=[],
         other_lb=[],
-        journal=gap_passes_journal,
+        journal=h2_journal,
         compare=cmp_h2,
     )
     assert code_hr == 0 and out_hr is not None, err_hr
     assert out_hr["gates"]["added"]["state"] == "skipped"
 
-    code_pool, out_pool, err_pool = _run_gate(
+    # Weight 5's closing pool read [10:00, 12:00) runs against live weight 50
+    # with --closing and misses on the second pass over 1 s at 11:09.
+    code_close_miss, out_close_miss, err_close_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        previous_end=START_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=w5_closing_miss_j,
+    )
+    assert code_close_miss == 1 and out_close_miss is not None, err_close_miss
+    assert out_close_miss["closing"] is True
+    assert out_close_miss["weight"] == 5
+    assert out_close_miss["configured_weight"] == 50
+    assert out_close_miss["gates"]["added"]["state"] == "missed"
+    assert out_close_miss["gates"]["added"]["narrow_over_1s"] == 2
+    assert out_close_miss["gates"]["count"]["state"] == "met"
+
+    # Without a second pass over 1 s, weight 5's closing pool read [10:00, 12:00)
+    # exits 0.
+    w5_closing_ok_j = _steady_journal(550, 500, added_n1={"le_5ms": 549, "gt_1s": 1}, start_ms=START_MS, end_ms=HOUR2_END_MS)
+    code_close_ok, out_close_ok, err_close_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        previous_end=START_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=w5_closing_ok_j,
+    )
+    assert code_close_ok == 0 and out_close_ok is not None, err_close_ok
+    assert out_close_ok["closing"] is True
+    assert out_close_ok["gates"]["added"]["state"] == "met"
+
+    # Closing weight 1 after applying weight 5 judges proportional added using
+    # weight 1's minimum count (100), not weight 5's (500).
+    code_w1_close, out_w1_close, err_w1_close = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(140, 0, added_n1={"le_5ms": 138, "le_250ms": 2}, start_ms=START_MS, end_ms=HOUR2_END_MS),
+    )
+    assert code_w1_close == 1 and out_w1_close is not None, err_w1_close
+    assert out_w1_close["gates"]["count"]["state"] == "met"
+    assert out_w1_close["gates"]["added"]["state"] == "missed"
+
+    # --closing validates scope, step weight, and next configured weight; a
+    # non-closing pool read still refuses any configured-weight mismatch.
+    for w, cw, sc, use_closing in (
+        (5, 50, "pool", False),
+        (5, 50, "hour", True),
+        (0, 1, "pool", True),
+        (100, 100, "pool", True),
+        (5, 5, "pool", True),
+        (5, 100, "pool", True),
+        (1, 50, "pool", True),
+    ):
+        rc_bad, out_bad, _ = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            configured_weight=cw,
+            closing=use_closing,
+            scope=sc,
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS),
+        )
+        assert rc_bad == 2 and out_bad is None, (w, cw, sc, use_closing)
+
+    # Weight 50's new pool starts at 12:00 (the closing read's end, chained via
+    # --previous-end 12:00). Passes from before 12:00 (here 1,000 passes on the
+    # process before 12:00, including two over 1 s) do not count toward weight
+    # 50's minimum count or added allowances.
+    w50_p1_pre = {"le_5ms": 648, "gt_1s": 2}
+    w50_p1_end = {"le_5ms": 848, "gt_1s": 2}
+    p2_h3 = _steady_journal(0, 200, base_passes=600, base_arrived=600, start_ms=HOUR2_END_MS, end_ms=hour3_ms)[8:]
+    w50_only_own_j = [
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS - 30_000, added=w50_p1_pre),
+        _pass_entry(NODES[0], "p1", started, HOUR2_END_MS + 30_000, added=w50_p1_pre),
+        _pass_entry(NODES[0], "p1", started, hour3_ms - 30_000, added=w50_p1_end),
+        _pass_entry(NODES[0], "p1", started, hour3_ms + 30_000, added=w50_p1_end),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS + 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
+    ] + p2_h3
+    code_w50_short, out_w50_short, err_w50_short = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=50,
+        scope="pool",
+        start=HOUR2_END_ISO,
+        end=hour3_iso,
+        previous_end=HOUR2_END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=w50_only_own_j,
+    )
+    assert code_w50_short == 3 and out_w50_short is not None, err_w50_short
+    assert out_w50_short["previous_end"] == HOUR2_END_ISO
+    assert out_w50_short["totals"]["passes"] == 400
+    assert out_w50_short["totals"]["narrow_passes"] == 400
+    assert out_w50_short["totals"]["over_1s"] == 0
+    assert out_w50_short["gates"]["count"]["state"] == "not_met"
+    assert out_w50_short["gates"]["added"]["state"] == "met"
+
+    # A gap between the closing read's end (12:00) and the next pool's start
+    # (12:20) is refused by --previous-end.
+    gap_start = "2026-12-22T12:20:00Z"
+    gap_end = "2026-12-22T13:20:00Z"
+    gap_s_ms, gap_e_ms = gate.parse_utc_ms(gap_start), gate.parse_utc_ms(gap_end)
+    code_gap, out_gap, err_gap = _run_gate(
         tmp_path,
         capsys,
         weight=50,
         scope="pool",
-        start=HOUR2_ISO,
-        end=HOUR2_END_ISO,
-        previous_end=END_ISO,
+        start=gap_start,
+        end=gap_end,
+        previous_end=HOUR2_END_ISO,
         edge_lb=[],
         other_lb=[],
-        journal=gap_passes_journal,
+        journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
     )
-    assert code_pool == 1 and out_pool is not None, err_pool
-    assert out_pool["previous_end"] == END_ISO
-    assert out_pool["gates"]["added"]["state"] == "missed"
-    assert out_pool["gates"]["added"]["narrow_over_1s"] == 2
+    assert code_gap == 2 and out_gap is None
+    assert "does not match --previous-end" in err_gap
 
-    # Clean contiguous pool [11:00, 12:00) with --previous-end 11:00 succeeds.
+    # Clean new weight 50 pool [12:00, 13:00) with 1,000 of its own fast passes
+    # and --previous-end 12:00 passes with exit 0.
     code_clean, out_clean, err_clean = _run_gate(
         tmp_path,
         capsys,
         weight=50,
         scope="pool",
-        start=HOUR2_ISO,
-        end=HOUR2_END_ISO,
-        previous_end=END_ISO,
+        start=HOUR2_END_ISO,
+        end=hour3_iso,
+        previous_end=HOUR2_END_ISO,
         edge_lb=[],
         other_lb=[],
-        journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
+        journal=_steady_journal(500, 500, start_ms=HOUR2_END_MS, end_ms=hour3_ms),
     )
     assert code_clean == 0 and out_clean is not None, err_clean
-    assert out_clean["previous_end"] == END_ISO
+    assert out_clean["previous_end"] == HOUR2_END_ISO
 
 
 def test_answer_statuses_from_edge_totals_and_logging_sampling_exclusions(
@@ -3913,13 +4084,72 @@ def test_answer_statuses_from_edge_totals_and_logging_sampling_exclusions(
 def test_early_added_overage_absorbable_by_minimum_count(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Before a pool reaches its step's minimum qualifying count, an added
-    count above the current allowance stays not_met unless it already exceeds
-    the allowance at the minimum count; at or after the minimum count, the
-    existing wide-pass bound governs."""
-    # Exact review scenario at weight 1 (min 100): 20 passes an hour for five
-    # hours, one adding 120 ms (le_250ms), the rest under 25 ms. Hours 1-4 hold
-    # with exit 3 (not_met); hour 5 (100 passes) qualifies with exit 0.
+    """Before a pool reaches its step's minimum count, the proportional parts
+    of added (over 25 ms, 100 ms, 250 ms) are never missed (only met or
+    not_met), while more than one pass over 1 s still misses at once at any
+    count. Once count is met, added is decided against the pool's own passes."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "before `count` is met (`narrow_passes < min_passes`), the proportional parts "
+        "(over 25 ms, 100 ms, and 250 ms) are never `missed` (only `met` or `not_met`), "
+        "while the absolute cap (`narrow_over_1s > 1`, more than one pass over 1 s) still "
+        "misses at once at any count; once `count` is met, `added` is missed when the "
+        "opposite bound fails against the pool's own passes"
+    ) in flat
+
+    # Weight 1 (min 100): 90 passes in hour 1 with 2 passes over 100 ms
+    # (le_250ms), then 120 fast passes in hour 2 (210 passes total). Hour 1
+    # must hold as not_met (exit 3), and hour 2 must qualify (exit 0).
+    rc_h1, out_h1, err_h1 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(90, 0, added_n1={"le_5ms": 88, "le_250ms": 2}, start_ms=START_MS, end_ms=END_MS),
+    )
+    assert rc_h1 == 3 and out_h1 is not None, err_h1
+    assert out_h1["gates"]["count"]["state"] == "not_met"
+    assert out_h1["gates"]["added"]["state"] == "not_met"
+
+    rc_h2, out_h2, err_h2 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(210, 0, added_n1={"le_5ms": 208, "le_250ms": 2}, start_ms=START_MS, end_ms=HOUR2_END_MS),
+    )
+    assert rc_h2 == 0 and out_h2 is not None, err_h2
+    assert out_h2["gates"]["count"]["state"] == "met"
+    assert out_h2["gates"]["added"]["state"] == "met"
+
+    # A second pass over 1 s before count is reached still misses at once.
+    rc_1s_early, out_1s_early, err_1s_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(90, 0, added_n1={"le_5ms": 88, "gt_1s": 2}, start_ms=START_MS, end_ms=END_MS),
+    )
+    assert rc_1s_early == 1 and out_1s_early is not None, err_1s_early
+    assert out_1s_early["gates"]["count"]["state"] == "not_met"
+    assert out_1s_early["gates"]["added"]["state"] == "missed"
+
+    # Weight 1 (min 100): 20 passes an hour for five hours, one adding 120 ms
+    # (le_250ms), the rest under 25 ms. Hours 1-4 hold; hour 5 qualifies.
     for hours, passes, want_code, want_added, want_count in (
         (1, 20, 3, "not_met", "not_met"),
         (2, 40, 3, "not_met", "not_met"),
@@ -3950,28 +4180,30 @@ def test_early_added_overage_absorbable_by_minimum_count(
         assert out["gates"]["added"]["state"] == want_added, (hours, passes)
         assert out["gates"]["count"]["state"] == want_count, (hours, passes)
 
-    # Both sides before the minimum qualifying count across weights and buckets:
-    # at or under the minimum-count allowance -> not_met (exit 3);
-    # strictly above the minimum-count allowance -> missed (exit 1).
+    # Before count is met, proportional overages stay not_met (exit 3) while
+    # more than one pass over 1 s misses immediately (exit 1). Once count is
+    # met, proportional overages miss against the pool's own passes.
     cases: tuple[tuple[int, int, str, int, int, str], ...] = (
-        # weight 1 (min 100): allowances are 10 (>25ms), 1 (>100ms), 0 (>250ms), 1 (>1s)
+        # weight 1 (min 100) before count: proportional never misses, gt_1s > 1 misses
         (1, 20, "le_50ms", 10, 3, "not_met"),
-        (1, 20, "le_50ms", 11, 1, "missed"),
+        (1, 20, "le_50ms", 11, 3, "not_met"),
         (1, 20, "le_250ms", 1, 3, "not_met"),
-        (1, 20, "le_250ms", 2, 1, "missed"),
-        (1, 20, "le_1s", 1, 1, "missed"),
-        # weight 5 (min 500): allowances are 50 (>25ms), 5 (>100ms), 1 (>250ms), 1 (>1s)
+        (1, 20, "le_250ms", 2, 3, "not_met"),
+        (1, 20, "le_1s", 1, 3, "not_met"),
+        (1, 20, "gt_1s", 1, 3, "not_met"),
+        (1, 20, "gt_1s", 2, 1, "missed"),
+        # weight 5 (min 500) before count: proportional never misses, gt_1s > 1 misses
         (5, 40, "le_250ms", 5, 3, "not_met"),
-        (5, 40, "le_250ms", 6, 1, "missed"),
+        (5, 40, "le_250ms", 6, 3, "not_met"),
         (5, 40, "le_1s", 1, 3, "not_met"),
-        (5, 40, "le_1s", 2, 1, "missed"),
+        (5, 40, "le_1s", 2, 3, "not_met"),
         (5, 40, "gt_1s", 1, 3, "not_met"),
         (5, 40, "gt_1s", 2, 1, "missed"),
-        # weight 50 (min 1000): allowances are 100 (>25ms), 10 (>100ms), 2 (>250ms), 1 (>1s)
+        # weight 50 (min 1000) before count: proportional never misses, gt_1s > 1 misses
         (50, 40, "le_250ms", 10, 3, "not_met"),
-        (50, 40, "le_250ms", 11, 1, "missed"),
+        (50, 40, "le_250ms", 11, 3, "not_met"),
         (50, 40, "le_1s", 2, 3, "not_met"),
-        (50, 40, "le_1s", 3, 1, "missed"),
+        (50, 40, "le_1s", 3, 3, "not_met"),
         (50, 40, "gt_1s", 1, 3, "not_met"),
         (50, 40, "gt_1s", 2, 1, "missed"),
         # At or after minimum count: wide_passes governs as before.
@@ -4204,21 +4436,103 @@ def test_configured_weight_reader_verifies_gateway_host_rules(tmp_path: Path) ->
 def test_slow_warmup_and_close_restarts_systemd_matching(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """SYSTEMD_START_WINDOW_MS matches service.WarmStall (135 s), so a 12 s
-    Spanner warmup passes while the 5 s start-line rule stays strict, and two
-    restarts closer together than the startup bound match 1-to-1 to their
-    latest unmatched systemd start lines."""
-    # Pin SYSTEMD_START_WINDOW_MS against fastpath/internal/service/service.go
-    # WarmStall (store.WarmSessionWait 2 min + StartDeadline 15 s = 135 s).
+    """SYSTEMD_START_WINDOW_MS covers the whole start: startBudget for the
+    deployed unit's secret reads plus service.WarmStall plus the start margin,
+    so a restart whose first line lands 150 s after its systemd line passes
+    while the 5 s start-line rule stays strict and close restarts match 1-to-1."""
+    # Parse secretDeadline, StartStall, and WarmStall from the Go sources and
+    # count the secret flags from the deployed unit so the constant cannot drift.
+    unit_ms = {"Second": 1_000, "Minute": 60_000}
+
+    def go_const_ms(path: Path, name: str) -> int:
+        text = path.read_text(encoding="utf-8")
+        match = re.search(rf"\bconst\s+{name}\s*=\s*(\d+)\s*\*\s*time\.(Second|Minute)\b", text)
+        assert match is not None, (path, name)
+        return int(match.group(1)) * unit_ms[match.group(2)]
+
+    store_deadline_ms = go_const_ms(ROOT / "fastpath" / "internal" / "auditor" / "deadline.go", "StoreDeadline")
+    commit_stall_ms = go_const_ms(ROOT / "fastpath" / "internal" / "auditor" / "runtime.go", "CommitStall")
+    warm_wait_ms = go_const_ms(ROOT / "fastpath" / "internal" / "store" / "gatewayauth.go", "WarmSessionWait")
+
     svc_text = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
-    store_text = (ROOT / "fastpath" / "internal" / "store" / "gatewayauth.go").read_text(encoding="utf-8")
-    aud_text = (ROOT / "fastpath" / "internal" / "auditor" / "deadline.go").read_text(encoding="utf-8")
-    assert "const WarmStall = store.WarmSessionWait + StartDeadline" in svc_text
+    keys_text = (ROOT / "fastpath" / "cmd" / "fastpath" / "keys.go").read_text(encoding="utf-8")
+    main_text = (ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8")
     assert "const StartDeadline = auditor.StoreDeadline" in svc_text
-    assert "const WarmSessionWait = 2 * time.Minute" in store_text
-    assert "const StoreDeadline = 15 * time.Second" in aud_text
-    assert gate.SYSTEMD_START_WINDOW_MS == 135_000
+    assert "const StartStall = auditor.CommitStall" in svc_text
+    assert "const WarmStall = store.WarmSessionWait + StartDeadline" in svc_text
+    assert "var secretDeadline = service.StartDeadline" in keys_text
+    assert "return time.Duration(reads)*secretDeadline + service.StartStall" in main_text
+    assert 'append(strings.Split(*acceptSecrets, ","), *keySecret, *edgeTokenSecret)' in main_text
+    assert 'flag.String("key-secret"' in main_text
+    assert 'flag.String("accept-key-secrets"' in main_text
+    assert 'flag.String("edge-token-secret"' in main_text
+
+    secret_deadline_ms = store_deadline_ms
+    start_stall_ms = commit_stall_ms
+    warm_stall_ms = warm_wait_ms + store_deadline_ms
+
+    # Count the secret flags the deployed unit passes in fastpath_node_startup.sh.tftpl
+    # and infra/fastpath.tf (-key-secret, -edge-token-secret, -accept-key-secrets).
+    startup_text = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    tf_text = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    unit_match = re.search(r"cat > /etc/systemd/system/fastpath\.service <<UNIT\n(.*?)\nUNIT", startup_text, flags=re.S)
+    assert unit_match is not None
+    unit_body = unit_match.group(1)
+    exec_lines: list[str] = []
+    collecting = False
+    for line in unit_body.splitlines():
+        if line.startswith("ExecStart="):
+            collecting = True
+            line = line[len("ExecStart=") :]
+        if collecting:
+            exec_lines.append(line.rstrip("\\").strip())
+            if not line.rstrip().endswith("\\"):
+                break
+    assert exec_lines
+    exec_cmd = " ".join(exec_lines)
+
+    # Expand every flag shell variable appended to ExecStart from its script assignments.
+    expanded_cmd = exec_cmd
+    for var_name in re.findall(r"\$([a-z_]+_flags)\b", exec_cmd):
+        assignments = re.findall(rf'{var_name}="([^"]*)"', startup_text)
+        assert assignments, var_name
+        expanded_cmd += " " + " ".join(assignments)
+
+    secret_flags = re.findall(r"(?:^|\s)(-[a-z-]*secrets?)\b", expanded_cmd)
+    assert set(secret_flags) <= {"-key-secret", "-edge-token-secret", "-accept-key-secrets", "-accept-secrets"}, secret_flags
+
+    secret_reads = 0
+    if "-key-secret" in secret_flags:
+        assert re.search(r'key_secret\s*=\s*"projects/\$\{local\.gcp_project_id\}/secrets/[^"]+"', tf_text)
+        secret_reads += 1
+    if "-edge-token-secret" in secret_flags:
+        assert "fastpath-edge-upstream" in tf_text
+        assert re.search(r"fastpath-edge-token-secret\s*=\s*local\.fastpath_edge_token_secret", tf_text)
+        assert re.search(
+            r'fastpath_edge_token_secret\s*=\s*"projects/\$\{local\.gcp_project_id\}/secrets/[^"]+"',
+            tf_text,
+        )
+        secret_reads += 1
+    for accept_flag in ("-accept-key-secrets", "-accept-secrets"):
+        if accept_flag in secret_flags:
+            accept_match = re.search(rf"{accept_flag}\s+([^\s\"']+)", expanded_cmd)
+            assert accept_match is not None
+            secret_reads += len([p for p in accept_match.group(1).split(",") if p])
+
+    start_budget_ms = secret_reads * secret_deadline_ms + start_stall_ms
+    expected_window_ms = start_budget_ms + warm_stall_ms + gate.SYSTEMD_START_MARGIN_MS
+    assert secret_reads == 2
+    assert gate.SYSTEMD_START_MARGIN_MS > 0
+    assert gate.SYSTEMD_START_WINDOW_MS == expected_window_ms
+    assert gate.SYSTEMD_START_WINDOW_MS < gate.FIVE_MINUTES_MS
     assert gate.START_LINE_WINDOW_MS == 5_000
+
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert "within 240 s (`startBudget` in `fastpath/cmd/fastpath/main.go`" in flat
+    assert "less than 240 s after `S - 5 minutes`" in flat
+    assert "less than 240 s before `E + 3 minutes`" in flat
 
     p2 = _steady_journal(500, 500)[8:]
     t_stop = START_MS + 20 * MINUTE
@@ -4251,12 +4565,12 @@ def test_slow_warmup_and_close_restarts_systemd_matching(
     )
     assert rc_lz == 2 and out_lz is None
 
-    # Two restarts 30 s apart (closer than SYSTEMD_START_WINDOW_MS = 135 s),
+    # Two restarts 30 s apart (closer than SYSTEMD_START_WINDOW_MS),
     # each with a 12 s warmup.
     sys1 = t_stop + 1_000
     start1 = sys1 + 12_000
     stop1 = start1 + 15_000
-    sys2 = stop1 + 3_000  # 30 s after sys1, well inside 135 s
+    sys2 = stop1 + 3_000  # 30 s after sys1, well inside SYSTEMD_START_WINDOW_MS
     start2 = sys2 + 12_000
     j_close = [
         _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS - 30_000, added={"le_5ms": 100}),
@@ -4284,7 +4598,7 @@ def test_slow_warmup_and_close_restarts_systemd_matching(
     assert out_close["totals"]["passes"] == 900
 
     # Missing the second systemd start line must fail even though sys1 is
-    # within 135 s of c's started_ms (1-to-1 matching refuses reuse of sys1).
+    # within SYSTEMD_START_WINDOW_MS of c's started_ms (1-to-1 matching refuses reuse).
     j_close_no_sys2 = [e for i, e in enumerate(j_close) if i != 10]
     rc_ns2, out_ns2, _ = _run_gate(
         tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_close_no_sys2 + p2
@@ -4292,9 +4606,282 @@ def test_slow_warmup_and_close_restarts_systemd_matching(
     assert rc_ns2 == 2 and out_ns2 is None
 
     # Adding an intervening crashed systemd start between b and c (still closer
-    # than 135 s) must fail.
+    # than SYSTEMD_START_WINDOW_MS) must fail.
     j_close_crash = j_close + [_systemd_start_entry(NODES[0], stop1 + 1_000)]
     rc_cr, out_cr, _ = _run_gate(
         tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_close_crash + p2
     )
     assert rc_cr == 2 and out_cr is None
+
+
+def test_restart_first_line_150s_after_systemd_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A restart taking 10 s to begin, 25 s of secret reads and clients, and
+    115 s of warming writes its first line 150 s after its systemd line and
+    reads clean under the whole-start bound."""
+    p2 = _steady_journal(500, 500)[8:]
+    pre_stop = START_MS - 4 * MINUTE
+    sys_150 = START_MS - 3 * MINUTE - 30_000
+    start_150 = sys_150 + 150_000  # START_MS - 1 min (exact 150 s after sys_150)
+    j_150s = [
+        _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, pre_stop, added={"le_5ms": 100}, last=1),
+        _settle_entry(NODES[0], "a", pre_stop, totals={"arrived": 100, "same": 100}, last=1),
+        _systemd_start_entry(NODES[0], sys_150),
+        _start_pass_entry(NODES[0], "b", start_150, at_ms=start_150),
+        _pass_entry(NODES[0], "b", start_150, START_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "b", start_150, START_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "b", start_150, END_MS - 30_000, added={"le_5ms": 300}),
+        _pass_entry(NODES[0], "b", start_150, END_MS + 30_000, added={"le_5ms": 300}),
+        _settle_entry(NODES[0], "b", START_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "b", START_MS + 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "b", END_MS - 30_000, totals={"arrived": 300, "same": 300}),
+        _settle_entry(NODES[0], "b", END_MS + 30_000, totals={"arrived": 300, "same": 300}),
+    ]
+    rc_150, out_150, err_150 = _run_gate(
+        tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_150s + p2
+    )
+    assert rc_150 == 0 and out_150 is not None, err_150
+    assert out_150["totals"]["passes"] == 800
+
+    # Exact whole-start bound (240 s) passes; 1 ms past it is refused.
+    start_bound = START_MS - 30_000
+    for delta_ms, want in ((gate.SYSTEMD_START_WINDOW_MS, 0), (gate.SYSTEMD_START_WINDOW_MS + 1, 2)):
+        j_bound = [
+            _systemd_start_entry(NODES[0], start_bound - delta_ms),
+            _start_pass_entry(NODES[0], "b", start_bound, at_ms=start_bound),
+            _pass_entry(NODES[0], "b", start_bound, START_MS + 30_000, added={"le_5ms": 0}),
+            _pass_entry(NODES[0], "b", start_bound, END_MS - 30_000, added={"le_5ms": 300}),
+            _pass_entry(NODES[0], "b", start_bound, END_MS + 30_000, added={"le_5ms": 300}),
+            _settle_entry(NODES[0], "b", START_MS + 30_000, totals={"arrived": 0}),
+            _settle_entry(NODES[0], "b", END_MS - 30_000, totals={"arrived": 300, "same": 300}),
+            _settle_entry(NODES[0], "b", END_MS + 30_000, totals={"arrived": 300, "same": 300}),
+        ]
+        rc_b, _, err_b = _run_gate(
+            tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=j_bound + p2
+        )
+        assert rc_b == want, (delta_ms, err_b)
+
+
+def test_unclean_stop_restart_rule_clears_lookback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """After an unclean stop, restarting the step at the first hour boundary at
+    least five minutes after the replacement process's systemd start line puts
+    the stopped process's lines before the read's lookback so the restarted step
+    reads clean."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert (
+        "once why it stopped is known, the step starts again at the first hour boundary at "
+        "least five minutes after the systemd start line that replaced the stopped process, "
+        "the same rule as the timing release's, so the stopped process's lines fall before "
+        "the read's five-minute lookback, its hours, count and baselines included."
+    ) in flat
+    assert "read as if it had been applied at the start of the next hour" not in flat
+
+    # Same stopped process and replacement as unclean_old: old wrote its last
+    # totals line at 09:59:30 without last=1, and systemd started new at
+    # 09:59:40. Both hours' reads slice this single node journal by [S - 5m, E + 3m].
+    old_started = START_MS - 10 * MINUTE
+    new_started = START_MS - 20_000
+    full_journal = [
+        _pass_entry(NODES[0], "old", old_started, START_MS - 30_000, added={"le_5ms": 10}, last=0),
+        _settle_entry(NODES[0], "old", START_MS - 30_000, totals={"arrived": 10, "same": 10}, last=0),
+        _systemd_start_entry(NODES[0], new_started),
+        _start_pass_entry(NODES[0], "new", new_started),
+        _pass_entry(NODES[0], "new", new_started, START_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "new", new_started, END_MS - 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[0], "new", new_started, END_MS + 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[0], "new", new_started, HOUR2_END_MS - 30_000, added={"le_5ms": 1000}),
+        _pass_entry(NODES[0], "new", new_started, HOUR2_END_MS + 30_000, added={"le_5ms": 1000}),
+        _settle_entry(NODES[0], "new", START_MS + 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "new", END_MS - 30_000, totals={"arrived": 500, "same": 500}),
+        _settle_entry(NODES[0], "new", END_MS + 30_000, totals={"arrived": 500, "same": 500}),
+        _settle_entry(NODES[0], "new", HOUR2_END_MS - 30_000, totals={"arrived": 1000, "same": 1000}),
+        _settle_entry(NODES[0], "new", HOUR2_END_MS + 30_000, totals={"arrived": 1000, "same": 1000}),
+    ]
+
+    def slice_journal(entries: list[dict[str, Any]], s_ms: int, e_ms: int) -> list[dict[str, Any]]:
+        lo_ns = (s_ms - 5 * MINUTE) * 1_000_000
+        hi_ns = (e_ms + 3 * MINUTE) * 1_000_000
+        return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) < hi_ns]
+
+    # Starting at the next hour (10:00) keeps old inside [09:55, 11:03) and is refused.
+    p2_h1 = _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)[8:]
+    rc_10, out_10, _ = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(full_journal, START_MS, END_MS) + p2_h1,
+    )
+    assert rc_10 == 2 and out_10 is None
+
+    # Starting by the rule at 11:00 (first hour boundary at least five minutes
+    # after 09:59:40) puts old before the 10:55 lookback, so both hour and pool
+    # reads are clean.
+    p2_h2 = _steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
+    h2_journal = slice_journal(full_journal, END_MS, HOUR2_END_MS) + p2_h2
+    h2_compare = [
+        _settle_entry(NODES[0], "new", END_MS - 30_000, totals={"arrived": 500, "same": 500}),
+        _settle_entry(NODES[0], "new", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 1000, "same": 1000}),
+        _settle_entry(NODES[1], "p2", END_MS - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600}),
+    ]
+    rc_11_h, out_11_h, err_11_h = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="hour",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=h2_journal,
+        compare=h2_compare,
+    )
+    assert rc_11_h == 0 and out_11_h is not None, err_11_h
+    assert out_11_h["totals"]["processes"] == 2
+
+    rc_11_p, out_11_p, err_11_p = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=h2_journal,
+    )
+    assert rc_11_p == 0 and out_11_p is not None, err_11_p
+    assert out_11_p["totals"]["passes"] == 1000
+
+    # Exact five-minute boundary: old stopped at 09:54:50 and systemd replaced
+    # it at 09:55:00 (exact 5 minutes before 10:00), so old falls before 09:55
+    # and the restart at 10:00 reads clean.
+    boundary_journal = [
+        _pass_entry(NODES[0], "old", old_started, START_MS - 5 * MINUTE - 10_000, added={"le_5ms": 10}, last=0),
+        _settle_entry(NODES[0], "old", START_MS - 5 * MINUTE - 10_000, totals={"arrived": 10, "same": 10}, last=0),
+        _systemd_start_entry(NODES[0], START_MS - 5 * MINUTE),
+        _start_pass_entry(NODES[0], "new", START_MS - 5 * MINUTE + 1_000),
+        _pass_entry(NODES[0], "new", START_MS - 5 * MINUTE + 1_000, START_MS - 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "new", START_MS - 5 * MINUTE + 1_000, START_MS + 30_000, added={"le_5ms": 0}),
+        _pass_entry(NODES[0], "new", START_MS - 5 * MINUTE + 1_000, END_MS - 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[0], "new", START_MS - 5 * MINUTE + 1_000, END_MS + 30_000, added={"le_5ms": 500}),
+        _settle_entry(NODES[0], "new", START_MS - 30_000, totals={"arrived": 0}),
+        _settle_entry(NODES[0], "new", END_MS + 30_000, totals={"arrived": 500, "same": 500}),
+    ]
+    rc_ex, out_ex, err_ex = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=slice_journal(boundary_journal, START_MS, END_MS) + p2_h1,
+    )
+    assert rc_ex == 0 and out_ex is not None, err_ex
+
+
+def test_configured_weight_reader_verifies_whole_backend_identity(tmp_path: Path) -> None:
+    """The configured-weight reader checks each weighted backend's whole
+    resource identity (project, global scope, and backend name) and refuses a
+    same-named backend in another project, a regional backend, or any other
+    unexpected resource."""
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    weight_block = next(b for b in blocks if "url-maps describe trusted-router-control-map" in b)
+
+    def make_map(c1_link: str, edge_link: str, *, edge_weight: int = 50) -> dict[str, Any]:
+        obj = _url_map_json(edge_weight)
+        obj["pathMatchers"][0]["pathRules"][0]["routeAction"]["weightedBackendServices"] = [
+            {"backendService": c1_link, "weight": 100 - edge_weight},
+            {"backendService": edge_link, "weight": edge_weight},
+        ]
+        return obj
+
+    def run_reader(label: str, obj: dict[str, Any]) -> tuple[subprocess.CompletedProcess[str], Path]:
+        sub = tmp_path / f"bid_{label}"
+        sub.mkdir()
+        sbin = sub / "bin"
+        sbin.mkdir()
+        payload = json.dumps(obj)
+        (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
+        (sbin / "gcloud").chmod(0o755)
+        (sbin / "python3").symlink_to(sys.executable)
+        res = subprocess.run(  # noqa: S603
+            [bash, "-c", weight_block],
+            cwd=sub,
+            env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res, sub / "configured_weight.txt"
+
+    edge_rel = "projects/quill-cloud-proxy/global/backendServices/tr-fastpath-edge-backend"
+    c1_rel = "projects/quill-cloud-proxy/global/backendServices/trusted-router-control-terminal-c1-backend"
+    edge_www = f"https://www.googleapis.com/compute/v1/{edge_rel}"
+    c1_www = f"https://www.googleapis.com/compute/v1/{c1_rel}"
+    edge_compute = f"https://compute.googleapis.com/compute/v1/{edge_rel}"
+    c1_compute = f"https://compute.googleapis.com/compute/v1/{c1_rel}"
+
+    # Valid whole resource identities in this project (full URL or relative path) pass.
+    for label, c1_link, edge_link in (
+        ("www_full", c1_www, edge_www),
+        ("compute_full", c1_compute, edge_compute),
+        ("relative", c1_rel, edge_rel),
+    ):
+        res_ok, out_ok = run_reader(label, make_map(c1_link, edge_link, edge_weight=50))
+        assert res_ok.returncode == 0 and res_ok.stdout == "", (label, res_ok.stderr)
+        assert out_ok.read_text(encoding="utf-8").strip() == "50"
+
+    # Same-named backend in another project, in a region, wrong resource type,
+    # bare name, wrong API host, or duplicate across forms must all be refused.
+    bad_identities: dict[str, tuple[str, str]] = {
+        "edge_other_project_full": (
+            c1_www,
+            "https://www.googleapis.com/compute/v1/projects/other-project/global/backendServices/tr-fastpath-edge-backend",
+        ),
+        "edge_other_project_rel": (
+            c1_rel,
+            "projects/other-project/global/backendServices/tr-fastpath-edge-backend",
+        ),
+        "c1_other_project_full": (
+            "https://www.googleapis.com/compute/v1/projects/other-project/global/backendServices/trusted-router-control-terminal-c1-backend",
+            edge_www,
+        ),
+        "edge_regional_full": (
+            c1_www,
+            "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/regions/us-central1/backendServices/tr-fastpath-edge-backend",
+        ),
+        "edge_regional_rel": (
+            c1_rel,
+            "projects/quill-cloud-proxy/regions/us-central1/backendServices/tr-fastpath-edge-backend",
+        ),
+        "c1_regional_full": (
+            "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/regions/us-central1/backendServices/trusted-router-control-terminal-c1-backend",
+            edge_www,
+        ),
+        "edge_bare_name": (c1_www, "tr-fastpath-edge-backend"),
+        "edge_backend_bucket": (
+            c1_www,
+            "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/global/backendBuckets/tr-fastpath-edge-backend",
+        ),
+        "edge_wrong_host": (c1_www, f"https://example.com/compute/v1/{edge_rel}"),
+        "dup_full_and_rel": (edge_www, edge_rel),
+    }
+    for label, (c1_link, edge_link) in bad_identities.items():
+        res_bad, out_bad = run_reader(label, make_map(c1_link, edge_link))
+        assert res_bad.returncode != 0 and res_bad.stdout == "" and not out_bad.exists(), label

@@ -1236,14 +1236,26 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing." in flat_step5
     assert "No rate gate or hourly statistical gate remains." in flat_step5
     assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
-    assert "Pools are contiguous: every later step's pool starts at the end of the read that qualified the step before it (not at the next weight's apply), passing that end as `--previous-end`, so every pass is in exactly one pool while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat_step5
+    assert (
+        "Pools are contiguous: each later step's pool starts at the first hour boundary at least "
+        "five minutes after its apply completed (the same rule as the timing release's restart, "
+        "so the passes of the apply's own hour are at the old weight or in flight to the new one), "
+        "and the step before it is read once more as a closing pool read (`--scope pool --closing`, "
+        "with `--weight` set to the step it closes and `--configured-weight` at the next weight now "
+        "held) from its own pool start to that same boundary, where its `added` must still be met "
+        "(its `count` already is) and a miss is a failed read of the step it closes with the same "
+        "way back from the weight now held as any missed pool read (section 6); passing that "
+        "closing read's end as `--previous-end` keeps every pass in exactly one pool while hourly "
+        "`hard` and `comparison` reads continue without a gap across the handoff."
+    ) in flat_step5
     assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
             "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
             "closing line") in flat_step5
     assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
             "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
-            "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
-            "baselines included.") in flat_step5
+            "step starts again at the first hour boundary at least five minutes after the systemd start line that "
+            "replaced the stopped process, the same rule as the timing release's, so the stopped process's lines "
+            "fall before the read's five-minute lookback, its hours, count and baselines included.") in flat_step5
     assert "no sooner than five minutes after the hour's end" in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
