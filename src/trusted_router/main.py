@@ -25,6 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from trusted_router.analytics_sink import create_analytics_sink
+from trusted_router.authorize_refusal_log import note_refusal, raise_site, schema_site
 from trusted_router.axiom_config import init_axiom
 from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
@@ -805,7 +806,16 @@ def create_app(
             location = (exc.headers or {}).get("Location")
             if location:
                 return RedirectResponse(url=location, status_code=exc.status_code)
-        if isinstance(exc.detail, dict) and "error" in exc.detail:
+        detail = exc.detail
+        enveloped = isinstance(detail, dict) and "error" in detail
+        error = detail.get("error") if isinstance(detail, dict) else None
+        note_refusal(
+            request,
+            exc.status_code,
+            (error.get("type") if isinstance(error, dict) else None) if enveloped else ErrorType.HTTP_ERROR,
+            lambda: raise_site(exc),
+        )
+        if enveloped:
             return JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers)
         if exc.status_code == 404 and _is_public_html_request(request):
             headers = dict(exc.headers or {})
@@ -844,11 +854,12 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
-        _request: Request, exc: RequestValidationError
+        request: Request, exc: RequestValidationError
     ) -> JSONResponse:
         first = exc.errors()[0] if exc.errors() else {}
         loc = ".".join(str(part) for part in first.get("loc", []) if part != "body") or "body"
         message = first.get("msg") or "Invalid request body"
+        note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))
         return error_response(400, f"{loc}: {message}", ErrorType.BAD_REQUEST)
 
     def _log_storage_503(request: Request, exc: Exception, event: str) -> None:
