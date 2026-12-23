@@ -1,4 +1,4 @@
-"""What TrustedRouter tells Stripe Radar about its accounts.
+"""Stripe Radar account signals, fraud reporting and card retry protection.
 
 Two signals. Every checkout carries account facts as metadata, which the
 payment's dashboard page shows and Radar rules can read. And when an operator
@@ -19,11 +19,80 @@ from typing import Any
 import stripe
 
 from trusted_router.config import Settings
+from trusted_router.errors import api_error
 from trusted_router.safe_logging import safe_log
+from trusted_router.services.stripe_outcome_log import (
+    valid_credit_amount_microdollars,
+    valid_entity_uuid,
+)
 from trusted_router.storage import STORE
 from trusted_router.storage_models import User, Workspace
+from trusted_router.types import ErrorType
 
 log = logging.getLogger(__name__)
+
+CARD_COOLDOWN = "card_cooldown"
+CARD_COOLDOWN_MESSAGE = (
+    "Card payments are temporarily unavailable for this workspace. "
+    "Please wait 24 hours or contact support."
+)
+_BLOCK_NAMESPACE = "stripe_card_highest_risk"
+_BLOCK_SECONDS = 24 * 60 * 60
+_NEW_WORKSPACE_MINUTES = 7 * 24 * 60
+
+
+def request_card_authentication(signals: Mapping[str, str]) -> bool:
+    """Ask for 3DS on new, unverified workspaces, including repeat top-ups."""
+    age = signals.get("tr_workspace_age_minutes")
+    return signals.get("tr_identity_verified") != "true" and (
+        age is None or int(age) < _NEW_WORKSPACE_MINUTES
+    )
+
+
+def record_card_block(charge: Mapping[str, Any]) -> None:
+    """Handle a verified charge.failed. An issuer decline alone isn't a Radar block."""
+    outcome = charge.get("outcome") or {}
+    details = charge.get("payment_method_details") or {}
+    metadata = charge.get("metadata") or {}
+    if (
+        charge.get("status") != "failed"
+        or details.get("type") != "card"
+        or outcome.get("type") != "blocked"
+        or outcome.get("reason") != "highest_risk_level"
+        or metadata.get("payment_method") != "card"
+        or valid_credit_amount_microdollars(metadata.get("credit_amount_microdollars")) is None
+    ):
+        return
+    workspace_id = valid_entity_uuid(metadata.get("workspace_id"))
+    created = charge.get("created")
+    if not workspace_id or not isinstance(created, int):
+        return
+    # Anchor expiry to Stripe's charge, not a webhook retry or a delayed delivery.
+    now = datetime.now(UTC)
+    remaining = created + _BLOCK_SECONDS - int(now.timestamp())
+    if remaining <= 0 or remaining > _BLOCK_SECONDS + 300:
+        return
+    previous = STORE.get_ephemeral_marker(namespace=_BLOCK_NAMESPACE, subject=workspace_id, now=now)
+    if previous is not None and int(previous) >= created:
+        return
+    STORE.put_ephemeral_marker(
+        namespace=_BLOCK_NAMESPACE, subject=workspace_id, value=str(created),
+        ttl_seconds=remaining, now=now,
+    )
+    safe_log(log, logging.WARNING, "stripe_radar.card_cooldown workspace=%s", workspace_id)
+
+
+def card_cooldown_active(workspace_id: str, *, now: datetime | None = None) -> bool:
+    return STORE.get_ephemeral_marker(
+        namespace=_BLOCK_NAMESPACE, subject=workspace_id, now=now,
+    ) is not None
+
+
+def refuse_card_retry(workspace_id: str) -> None:
+    if card_cooldown_active(workspace_id):
+        raise api_error(
+            403, CARD_COOLDOWN_MESSAGE, ErrorType.FORBIDDEN, extra={"checkout_guard": CARD_COOLDOWN},
+        )
 
 
 def account_signals(
