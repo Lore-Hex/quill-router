@@ -1401,9 +1401,9 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
         "cannot be written, its standard error no longer draining."
     ) in normalized
     assert (
-        "The edge starts first among the parts, and the node takes its ring row only once the edge's start lines "
-        "are written, within the parts' `StartStall`; the edge's server also waits for them, under a `StartStall` "
-        "of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "The edge starts first among the parts, and the node takes its ring row only once its writes of the "
+        "edge's start lines have returned, within the parts' `StartStall`; the edge's server also waits for them, "
+        "under a `StartStall` of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
         "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
         "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
     ) in normalized
@@ -1426,10 +1426,20 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
     ) in stalled
     assert "systemctl status fastpath --no-pager" in stalled and "systemctl status systemd-journald --no-pager" in stalled
     assert (
-        "A write to a standard error that has closed ends the process by `SIGPIPE`, which systemd counts as a "
-        "clean stop and does not restart (`Restart=on-failure`): once the journal takes writes again, start it "
-        "with `sudo systemctl start fastpath`."
+        "A write to a standard error whose reader has gone (`EPIPE`, as when the journal's end of the stream is "
+        "closed) ends the process by `SIGPIPE`, which systemd counts as a clean stop and does not restart "
+        "(`Restart=on-failure`): once the journal takes writes again, start it with "
+        "`sudo systemctl start fastpath`."
     ) in stalled
+    assert (
+        "The edge's start lines, and every line the process writes, go to its standard error, which the journal "
+        "reads."
+    ) in stalled
+    assert "whose own line may then reach the journal late or not at all" in stalled
+    assert (
+        "A warming or a parts' start that stalls while systemd is stopping the process fails nothing: the parts "
+        "are cancelled, and systemd's stop timeout (`TimeoutStopSec`, 60 s) ends a start that still does not end."
+    ) in normalized
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:

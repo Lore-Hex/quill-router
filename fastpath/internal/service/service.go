@@ -175,6 +175,10 @@ type Config struct {
 	// edgeMade, when set, is given the edge once it is made: the tests'
 	// view of it.
 	edgeMade func(*edge.Edge)
+	// edgeLinesWaited, when set, runs as start's wait for the edge's start
+	// lines ends, before start looks at its contexts again: a test's stop
+	// at that moment.
+	edgeLinesWaited func()
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
@@ -668,8 +672,13 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 			select {
 			case <-p.edgeStarted:
 			case <-p.ctx.Done():
-				return
 			case <-ctx.Done():
+			}
+			if cfg.edgeLinesWaited != nil {
+				cfg.edgeLinesWaited()
+			}
+			// Lines written as the stop came may be the case chosen.
+			if p.ctx.Err() != nil || ctx.Err() != nil {
 				return
 			}
 		}
@@ -1165,11 +1174,20 @@ func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, 
 	return false
 }
 
-// watching fails the process with why once stall has passed; what it
+// watching fails the process with why once stall has passed, unless the
+// caller has ended by then: a stop fails nothing, as a start call's error
+// in a stop does not (startFailed), and the parts are cancelled instead;
+// systemd's stop timeout ends a start that still does not end. What it
 // returns notes the work watched ended. Set p.exit first, so that the
 // failure arms the process's exit.
 func (p *parts) watching(stall time.Duration, why error) (ended func()) {
-	t := time.AfterFunc(stall, func() { p.fail(fmt.Errorf("%w (%v)", why, stall)) })
+	t := time.AfterFunc(stall, func() {
+		if p.caller != nil && p.caller.Err() != nil {
+			p.cancel()
+			return
+		}
+		p.fail(fmt.Errorf("%w (%v)", why, stall))
+	})
 	return func() { t.Stop() }
 }
 

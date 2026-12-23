@@ -1232,14 +1232,17 @@ start: the Spanner calls they make before they run (the ring row's join,
 the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
 has a minute (`service.StartStall`). The edge starts first among the
-parts, and the node takes its ring row only once the edge's start lines
-are written, within the parts' `StartStall`; the edge's server also waits
+parts, and the node takes its ring row only once its writes of the edge's
+start lines have returned, within the parts' `StartStall`; the edge's server also waits
 for them, under a `StartStall` of its own from when it begins to wait. A
 process whose start stalls anywhere exits within the
 sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
 the edge's start lines' `StartStall` and `service.FailStop`, with a second
 more if its standard error does not drain): under seven minutes for a
-node's two or three secret reads. Without these bounds a stalled read held the start
+node's two or three secret reads. A warming or a parts' start that stalls
+while systemd is stopping the process fails nothing: the parts are
+cancelled, and systemd's stop timeout (`TimeoutStopSec`, 60 s) ends a
+start that still does not end. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
@@ -1278,7 +1281,8 @@ systemctl status fastpath --no-pager
 systemctl status systemd-journald --no-pager
 ```
 
-A write to a standard error that has closed ends the process by `SIGPIPE`,
+A write to a standard error whose reader has gone (`EPIPE`, as when the
+journal's end of the stream is closed) ends the process by `SIGPIPE`,
 which systemd counts as a clean stop and does not restart
 (`Restart=on-failure`): once the journal takes writes again, start it with
 `sudo systemctl start fastpath`.

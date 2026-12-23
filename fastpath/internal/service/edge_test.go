@@ -3391,6 +3391,10 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeClock = func() time.Time { return startedAt }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
+			// Making the edge takes 100 ms, so the parts' StartStall, armed
+			// before it, ends 100 ms before the edge's own: the failure at
+			// 300 ms is the parts' watchdog's.
+			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
 			exited := make(chan int, 2)
 			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
 				300*time.Millisecond
@@ -3778,6 +3782,84 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			waitOnce()
 			if ring.hasRow(cfg.Address) {
 				t.Fatal("the node took its ring row after its standard error drained")
+			}
+		})
+	})
+
+	// stopAsTheLinesAreWritten runs start with its start lines written at
+	// once and the caller ended by waited, as start's wait for them ends,
+	// and returns the ring, the parts and the config.
+	stopAsTheLinesAreWritten := func(t *testing.T, ids [2]int, waited func(cancel context.CancelFunc)) (*recordingRing, *parts, Config) {
+		admLn := newServicePipeListener(ids[0])
+		edgeLn := newServicePipeListener(ids[1])
+		ring := &recordingRing{}
+		cfg := Defaults()
+		cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+		cfg.Edge = EdgeConfig{
+			Address:  edgeLn.Addr().String(),
+			Listener: edgeLn,
+			Upstream: "http://python.internal",
+			Token:    "token-1",
+		}
+		cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
+		cfg.warm = func() error { return nil }
+		cfg.ringStore = ring
+		cfg.failStop, cfg.startStall = 100*time.Millisecond, 300*time.Millisecond
+		callerCtx, cancelCaller := context.WithCancel(context.Background())
+		cfg.edgeLinesWaited = func() { waited(cancelCaller) }
+		p := &parts{caller: callerCtx, armed: make(chan struct{})}
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+		startDone := make(chan struct{})
+		go func() {
+			defer close(startDone)
+			p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+		}()
+		t.Cleanup(func() {
+			cancelCaller()
+			p.cancel()
+			_ = edgeLn.Close()
+			_ = admLn.Close()
+			<-startDone
+			p.wait()
+		})
+		<-startDone
+		return ring, p, cfg
+	}
+
+	t.Run("a_stop_as_the_start_lines_are_written_takes_no_ring_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ring, p, cfg := stopAsTheLinesAreWritten(t, [2]int{19144, 19145}, func(cancel context.CancelFunc) { cancel() })
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row though the caller ended as its start lines were written")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a stop as the start lines were written failed the process: %v", err)
+			}
+		})
+	})
+
+	t.Run("the_parts_start_stall_in_a_stop_fails_nothing", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ring, p, cfg := stopAsTheLinesAreWritten(t, [2]int{19146, 19147}, func(cancel context.CancelFunc) {
+				// The stop comes, and the parts' StartStall ends, before start
+				// returns to stop its watchdog.
+				cancel()
+				time.Sleep(time.Second)
+			})
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("the parts' StartStall in a stop failed the process: %v", err)
+			}
+			if p.ctx.Err() == nil {
+				t.Fatal("the parts' StartStall in a stop left the parts running")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row in a stop")
 			}
 		})
 	})
