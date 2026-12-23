@@ -676,13 +676,16 @@
     help.querySelector(".models-help-link").hidden = owner.dataset.modelsHelp === "origin";
     help.hidden = false;
     const box = owner.getBoundingClientRect();
-    const host = help.offsetParent ? help.offsetParent.getBoundingClientRect() : { left: 0, top: -window.scrollY };
+    const host = help.offsetParent ? help.offsetParent.getBoundingClientRect() : { left: -window.scrollX, top: -window.scrollY };
     const width = help.offsetWidth;
     const left = Math.max(16, Math.min(box.left, document.documentElement.clientWidth - width - 16));
     help.style.left = `${left - host.left}px`;
     help.style.top = `${box.bottom - host.top + 8}px`;
     owner.setAttribute("aria-expanded", "true");
     helpOwner = owner;
+    // Move focus into the dialog so screen readers announce the definition
+    // and keyboard users reach its link with one Tab.
+    help.focus({ preventScroll: true });
   }
   if (help) {
     explorer.addEventListener("click", (event) => {
@@ -701,6 +704,14 @@
       if (event.key === "Escape" && helpOwner) closeHelp(true);
     });
     window.addEventListener("resize", () => closeHelp(false));
+    // Typing in search or changing a filter re-renders the rows, which would
+    // leave the popover pointing at a row that moved or disappeared.
+    explorer.addEventListener("input", () => closeHelp(false));
+    explorer.addEventListener("change", () => closeHelp(false));
+    // Tabbing out of the dialog closes it.
+    help.addEventListener("focusout", (event) => {
+      if (helpOwner && event.relatedTarget && !help.contains(event.relatedTarget) && event.relatedTarget !== helpOwner) closeHelp(false);
+    });
   }
 
   render();

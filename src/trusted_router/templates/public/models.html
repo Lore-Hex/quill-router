@@ -18,18 +18,20 @@
 {%- endif -%}
 {%- endmacro %}
 {% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
-{#- One definition per label, opened by the badges and the (i) markers through
-    the shared popover in models.js. The same wording appears in the privacy
-    legend under the table, so it reads without JavaScript too. #}
+{#- One definition per label. The privacy legend under the table renders
+    from this same dict, and the shared popover in models.js shows it when a
+    badge or (i) marker is opened, so the two never drift. Without JavaScript
+    the legend still carries every definition. #}
 {% set models_help = {
-  'trusted': {'title': 'Trusted', 'text': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.'},
-  'confidential': {'title': 'Verified', 'text': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).'},
-  'zdr': {'title': 'ZDR: zero data retention', 'text': 'Zero data retention is a provider retention commitment, separate from confidential compute.'},
+  'trusted': {'label': 'Trusted', 'title': 'Trusted', 'text': 'Verified routes from operators selected for operator physical security and reliability history.'},
+  'confidential': {'label': 'Verified', 'title': 'Verified', 'text': 'Attested provider compute, end-to-end encryption and explicit zero retention. Model identity and quantization are verified only when the route evidence identifies them.'},
+  'zdr': {'label': 'ZDR', 'title': 'ZDR: zero data retention', 'text': 'Zero data retention: a provider retention commitment, separate from confidential compute.'},
+  'open': {'label': 'Open', 'title': 'Open', 'text': "The provider's data policy applies. No zero-retention or verified-compute guarantee."},
   'origin': {'title': 'Origin', 'text': 'Where the model maker is based. Not where your requests run.'},
   'privacy': {'title': 'Privacy', 'text': 'The strongest privacy level available on at least one provider route.'},
 } %}
 {% macro privacy_badge(level, extra_class='') -%}
-<button type="button" class="models-badge models-badge-{{ level }}{% if extra_class %} {{ extra_class }}{% endif %}" data-privacy="{{ level }}" data-models-help="{{ level }}" aria-haspopup="dialog" aria-expanded="false">{{ privacy_badge_label[level] }}</button>
+<button type="button" class="models-badge models-badge-{{ level }}{% if extra_class %} {{ extra_class }}{% endif %}" data-privacy="{{ level }}" data-models-help="{{ level }}" aria-haspopup="dialog" aria-controls="models-help" aria-expanded="false">{{ privacy_badge_label[level] }}</button>
 {%- endmacro %}
 {#- Shared by model rows and the pinned TrustedRouter routes. #}
 {% macro model_name_lines(model) -%}
@@ -160,8 +162,8 @@
       <tr>
         <th scope="col" class="models-col-toggle"><span class="models-sr">Providers panel</span></th>
         <th scope="col">Model</th>
-        <th scope="col" data-col="origin">Origin <button type="button" class="models-info" data-models-help="origin" aria-haspopup="dialog" aria-expanded="false" aria-label="What Origin means">i</button></th>
-        <th scope="col" data-col="privacy">Privacy <button type="button" class="models-info" data-models-help="privacy" aria-haspopup="dialog" aria-expanded="false" aria-label="What Privacy means">i</button></th>
+        <th scope="col" data-col="origin">Origin <button type="button" class="models-info" data-models-help="origin" aria-haspopup="dialog" aria-controls="models-help" aria-expanded="false" aria-label="What Origin means">i</button></th>
+        <th scope="col" data-col="privacy">Privacy <button type="button" class="models-info" data-models-help="privacy" aria-haspopup="dialog" aria-controls="models-help" aria-expanded="false" aria-label="What Privacy means">i</button></th>
         <th scope="col" data-col="providers" class="models-th-num"><button type="button" data-sort-key="providers">Providers</button></th>
         <th scope="col" data-col="in" class="models-th-num"><button type="button" data-sort-key="price">Input</button></th>
         <th scope="col" data-col="out" class="models-th-num"><button type="button" data-sort-key="output">Output</button></th>
@@ -323,11 +325,11 @@
   <h2 id="privacy-levels-title">Privacy levels</h2>
   <div class="catalog-privacy-legend">
     <dl>
-      <div><dt>Trusted</dt><dd>Verified routes from operators selected for operator physical security and reliability history.</dd></div>
-      <div><dt>Verified</dt><dd>Attested provider compute, end-to-end encryption and explicit zero retention. Model identity and quantization are verified only when the route evidence identifies them.</dd></div>
-      <div><dt>ZDR</dt><dd>Zero data retention: a provider retention commitment, separate from confidential compute.</dd></div>
-      <div><dt>Open</dt><dd>The provider's data policy applies. No zero-retention or verified-compute guarantee.</dd></div>
+      {%- for level in ['trusted', 'confidential', 'zdr', 'open'] %}
+      <div><dt>{{ models_help[level].label }}</dt><dd>{{ models_help[level].text }}</dd></div>
+      {%- endfor %}
     </dl>
+    <p>The Privacy column shows the strongest level available on at least one provider route. Origin is where the model maker is based, which can differ from where your requests are served.</p>
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>
   </section>
@@ -339,9 +341,9 @@
     <p>Prices are customer prices per one million tokens unless another billing unit is shown. Character-billed speech is labeled per million input characters; Gemini speech uses text-input and audio-output tokens. Cached input is shown only when a provider publishes a distinct cache-read rate. Filter open weights or browse <a href="/us-ai-models">US</a>, <a href="/eu-ai-models">European</a>, and <a href="/china-ai-models">Chinese</a> model guides.</p>
   </div>
   </details>
-  <div class="models-help" id="models-help" role="dialog" aria-labelledby="models-help-title" hidden data-models-help-popover>
+  <div class="models-help" id="models-help" role="dialog" aria-labelledby="models-help-title" aria-describedby="models-help-text" tabindex="-1" hidden data-models-help-popover>
     <p class="models-help-title" id="models-help-title"></p>
-    <p class="models-help-text"></p>
+    <p class="models-help-text" id="models-help-text"></p>
     <a class="models-help-link" href="#privacy-levels">All privacy levels</a>
   </div>
   <script type="application/json" id="models-help-data">{{ models_help|tojson }}</script>

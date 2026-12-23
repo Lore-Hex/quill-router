@@ -173,6 +173,7 @@ for (const width of [1280, 390]) {
     await badge.click();
     await expect(help).toBeVisible();
     await expect(badge).toHaveAttribute("aria-expanded", "true");
+    await expect(help).toBeFocused();
     await expect(help.locator(".models-help-link")).toHaveAttribute("href", "#privacy-levels");
     expect(await card.getAttribute("class")).toBe(cardClassBefore);
     const box = await help.boundingBox();
@@ -197,6 +198,16 @@ test("the Origin info marker opens with the keyboard and closes on an outside cl
   await expect(help).toContainText("Origin");
   await expect(help.locator(".models-help-link")).toBeHidden();
   await page.mouse.click(5, 400);
+  await expect(help).toBeHidden();
+});
+
+test("filtering the catalog closes an open definition popover", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  await page.locator("[data-model-card] button.models-badge:visible").first().click();
+  await expect(help).toBeVisible();
+  await page.locator("[data-model-search]").first().fill("glm");
   await expect(help).toBeHidden();
 });
 

@@ -415,3 +415,5 @@ button.models-badge:focus-visible{outline:1px solid var(--tr-color-focus);outlin
 .models-privacy-levels>h2{margin:0 0 16px;font:600 20px/1.25 var(--mt-sans);color:var(--mt-ink)}
 .models-privacy-levels+.models-dev-notes{margin-top:32px}
 .models-help-link[hidden]{display:none}
+.models-privacy-levels{scroll-margin-top:120px}
+.models-help:focus{outline:none}
