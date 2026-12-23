@@ -64,6 +64,16 @@ pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
 
 
 @pytest.fixture(autouse=True)
+def _plain_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests follow the book's money with made-up API key ids, which a
+    key hold would refuse as unknown keys. They run with key holds off
+    (TR_AUCTION_KEY_BUDGETS=false, the setting's way back). Key holds are
+    covered in tests/test_pool_key_budget_worker.py,
+    tests/conformance/test_pool_key_budgets.py and the routes tests."""
+    monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
+
+
+@pytest.fixture(autouse=True)
 def _reset_auction_singleton() -> Iterator[None]:
     reset_auction_service_for_tests()
     try:

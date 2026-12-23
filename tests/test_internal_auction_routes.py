@@ -1027,6 +1027,11 @@ def test_register_key_refusals_allow_list_and_precedence_order(
     allowed_calls: list[dict[str, Any]] = []
 
     class _RecordingDesk:
+        def key_holds_ready(self) -> bool:
+            # The exchange database lacks the release trigger (before the
+            # schema job runs): keys with limits are refused as capped.
+            return False
+
         def register_order(self, **kwargs: Any) -> RegisteredOrder:
             allowed_calls.append(kwargs)
             return RegisteredOrder(
