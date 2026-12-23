@@ -702,6 +702,16 @@ and the read of the request's headers fall outside every phase: a small
     one `added` bucket and one `status`. A caller that holds back the end of
     its body after Python has answered (an early 413) is waited for by Go's
     server outside the timed body, and that wait counts in `added`.
+    What a pass does not time, all of it Go's own work rather than the
+    edge's: the terminating chunk of a chunked answer, which Go's server
+    writes after the handler returns, so a caller that stops reading just
+    before it is not seen; the automatic 100 Continue, which Go's server
+    writes inside the first read of the caller's body, so it counts in
+    `body_ms`; and Go's transport returning a connection to its idle pool
+    before it hands over an empty answer's headers, which counts in
+    `python`. The first two wait on a caller that is not reading, which the
+    gateway, reading each answer whole, does not do; the third needs another
+    connection's close to stall under the pool's lock.
   - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
     which implements the journal span bounds directly in code.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log

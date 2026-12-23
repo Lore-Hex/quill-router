@@ -8508,11 +8508,16 @@ func TestPassConnectionReuseMatchesMain(t *testing.T) {
 	type outcome struct {
 		status1    int
 		resp1Close bool
-		got100     bool
-		status2    int
-		reused     bool
-		counts     PassCounts
-		slowLines  []string
+		// got100 is whether the caller received a 100 Continue, not how many:
+		// on main the server's automatic 100 (written at the first read of the
+		// caller's body) races the proxy forwarding Python's own, and whichever
+		// is first decides whether the other is also sent, so main itself
+		// answers with one or two.
+		got100    bool
+		status2   int
+		reused    bool
+		counts    PassCounts
+		slowLines []string
 	}
 	type caseSpec struct {
 		name       string
@@ -10253,253 +10258,260 @@ func TestEarly413WhileUpstreamWriteBlockedMatchesMainAndCountsAdded(t *testing.T
 
 	runMode := func(t *testing.T, portBase int, path string, chunked bool) outcome {
 		t.Helper()
-		baseTime := time.Date(2026, 11, 4, 16, 0, 0, 0, time.UTC)
-		var nowNS atomic.Int64
-		nowNS.Store(baseTime.UnixNano())
-		clock := func() time.Time { return time.Unix(0, nowNS.Load()).UTC() }
-		setAt := func(d time.Duration) { nowNS.Store(baseTime.Add(d).UnixNano()) }
-		sinceStart := func() time.Duration { return time.Duration(nowNS.Load() - baseTime.UnixNano()) }
+		// In a bubble, so the caller's and the edge's transports wait on the
+		// bubble's clock (the caller's reuse waits up to 50 ms for its write to
+		// report done) and the staged times are the clock argument's alone.
+		var out outcome
+		bubble.Test(t, func(t *testing.T) {
+			baseTime := time.Date(2026, 11, 4, 16, 0, 0, 0, time.UTC)
+			var nowNS atomic.Int64
+			nowNS.Store(baseTime.UnixNano())
+			clock := func() time.Time { return time.Unix(0, nowNS.Load()).UTC() }
+			setAt := func(d time.Duration) { nowNS.Store(baseTime.Add(d).UnixNano()) }
+			sinceStart := func() time.Duration { return time.Duration(nowNS.Load() - baseTime.UnixNano()) }
 
-		var reqNum atomic.Int32
-		writeHeld := make(chan struct{})
-		markWriteHeld := sync.OnceFunc(func() { close(writeHeld) })
-		upstreamAnswered := make(chan struct{})
-		markUpstreamAnswered := sync.OnceFunc(func() { close(upstreamAnswered) })
-		body413Read := make(chan struct{})
-		markBody413Read := sync.OnceFunc(func() { close(body413Read) })
-		releaseWrite := make(chan struct{})
-		unblockWrite := sync.OnceFunc(func() { close(releaseWrite) })
-		t.Cleanup(unblockWrite)
-		wroteReqErr := make(chan struct{})
-		markWroteReqErr := sync.OnceFunc(func() { close(wroteReqErr) })
-		releaseLastByte := make(chan struct{})
-		unblockLastByte := sync.OnceFunc(func() { close(releaseLastByte) })
-		t.Cleanup(unblockLastByte)
+			var reqNum atomic.Int32
+			writeHeld := make(chan struct{})
+			markWriteHeld := sync.OnceFunc(func() { close(writeHeld) })
+			upstreamAnswered := make(chan struct{})
+			markUpstreamAnswered := sync.OnceFunc(func() { close(upstreamAnswered) })
+			body413Read := make(chan struct{})
+			markBody413Read := sync.OnceFunc(func() { close(body413Read) })
+			releaseWrite := make(chan struct{})
+			unblockWrite := sync.OnceFunc(func() { close(releaseWrite) })
+			t.Cleanup(unblockWrite)
+			wroteReqErr := make(chan struct{})
+			markWroteReqErr := sync.OnceFunc(func() { close(wroteReqErr) })
+			releaseLastByte := make(chan struct{})
+			unblockLastByte := sync.OnceFunc(func() { close(releaseLastByte) })
+			t.Cleanup(unblockLastByte)
 
-		var answeredAt, writeFailedAt, lastByteAt atomic.Int64
+			var answeredAt, writeFailedAt, lastByteAt atomic.Int64
 
-		upstream, upPipe := newPipeServer(portBase, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if reqNum.Load() == 1 {
-				// Read one body byte so upstream's bufio.Reader drains the
-				// first 512 bytes from upPipe and the next bytes hit
-				// holdWriteConn's limit.
-				if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
+			upstream, upPipe := newPipeServer(portBase, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if reqNum.Load() == 1 {
+					// Read one body byte so upstream's bufio.Reader drains the
+					// first 512 bytes from upPipe and the next bytes hit
+					// holdWriteConn's limit.
+					if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
+						return
+					}
+					<-writeHeld
+					setAt(10 * time.Millisecond)
+					// Connection: close lets the upstream test server send 413
+					// without draining; ReverseProxy strips hop-by-hop headers.
+					w.Header().Set("Connection", "close")
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Length", strconv.Itoa(len(want413Body)))
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					_, _ = io.WriteString(w, want413Body)
+					w.(http.Flusher).Flush()
+					answeredAt.Store(int64(sinceStart()))
+					markUpstreamAnswered()
 					return
 				}
-				<-writeHeld
-				setAt(10 * time.Millisecond)
-				// Connection: close lets the upstream test server send 413
-				// without draining; ReverseProxy strips hop-by-hop headers.
-				w.Header().Set("Connection", "close")
+				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Content-Length", strconv.Itoa(len(want413Body)))
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_, _ = io.WriteString(w, want413Body)
-				w.(http.Flusher).Flush()
-				answeredAt.Store(int64(sinceStart()))
-				markUpstreamAnswered()
-				return
-			}
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, want200Body)
-		}))
-		t.Cleanup(upstream.Close)
-		target, err := url.Parse(upstream.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Drive the exact causal sequence with no real-time sleeps:
-		// 10 ms: 413 headers and body arrive while upstream write is held;
-		// 100 ms: upstream write fails and WroteRequest reports the error;
-		// 1.5 s: caller sends its last byte.
-		coordDone := make(chan struct{})
-		stopCoord := make(chan struct{})
-		go func() {
-			defer close(coordDone)
-			select {
-			case <-body413Read:
-			case <-stopCoord:
-				return
-			}
-			select {
-			case <-upstreamAnswered:
-			case <-stopCoord:
-				return
-			}
-			setAt(100 * time.Millisecond)
-			unblockWrite()
-			select {
-			case <-wroteReqErr:
-			case <-stopCoord:
-				return
-			}
-			setAt(1500 * time.Millisecond)
-			unblockLastByte()
-		}()
-		t.Cleanup(func() {
-			close(stopCoord)
-			unblockWrite()
-			unblockLastByte()
-			<-coordDone
-		})
-
-		tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := upPipe.dial(ctx, network, addr)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, want200Body)
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
 			if err != nil {
-				return nil, err
+				t.Fatal(err)
 			}
-			if reqNum.Load() == 1 {
-				return &holdWriteConn{
-					Conn:    c,
-					limit:   512,
-					release: releaseWrite,
-					entered: markWriteHeld,
-					onDone:  func() { writeFailedAt.Store(int64(sinceStart())) },
-					err:     errors.New("upstream write failed"),
-				}, nil
-			}
-			return c, nil
-		})
-		t.Cleanup(tr.CloseIdleConnections)
 
-		logs := &logLines{}
-		e, err := New(Config{
-			Token:     token,
-			Upstream:  target,
-			Boots:     &boots{},
-			Clock:     clock,
-			Transport: tr,
-			Logf:      logs.logf,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.FlushPasses)
-		e.settlePasses.slow = -1
+			// Drive the exact causal sequence with no real-time sleeps:
+			// 10 ms: 413 headers and body arrive while upstream write is held;
+			// 100 ms: upstream write fails and WroteRequest reports the error;
+			// 1.5 s: caller sends its last byte.
+			coordDone := make(chan struct{})
+			stopCoord := make(chan struct{})
+			go func() {
+				defer close(coordDone)
+				select {
+				case <-body413Read:
+				case <-stopCoord:
+					return
+				}
+				select {
+				case <-upstreamAnswered:
+				case <-stopCoord:
+					return
+				}
+				setAt(100 * time.Millisecond)
+				unblockWrite()
+				select {
+				case <-wroteReqErr:
+				case <-stopCoord:
+					return
+				}
+				setAt(1500 * time.Millisecond)
+				unblockLastByte()
+			}()
+			t.Cleanup(func() {
+				close(stopCoord)
+				unblockWrite()
+				unblockLastByte()
+				<-coordDone
+			})
 
-		// Observe when the 413 body has been read to EOF and when
-		// WroteRequest has reported the failed upstream write.
-		origModify := e.proxy.ModifyResponse
-		e.proxy.ModifyResponse = func(resp *http.Response) error {
-			if err := origModify(resp); err != nil {
-				return err
+			tr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := upPipe.dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				if reqNum.Load() == 1 {
+					return &holdWriteConn{
+						Conn:    c,
+						limit:   512,
+						release: releaseWrite,
+						entered: markWriteHeld,
+						onDone:  func() { writeFailedAt.Store(int64(sinceStart())) },
+						err:     errors.New("upstream write failed"),
+					}, nil
+				}
+				return c, nil
+			})
+			t.Cleanup(tr.CloseIdleConnections)
+
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Clock:     clock,
+				Transport: tr,
+				Logf:      logs.logf,
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			if resp.StatusCode == http.StatusRequestEntityTooLarge {
-				resp.Body = &hookBody{
-					ReadCloser: resp.Body,
-					onAfterRead: func(_ int, err error) {
-						if err == io.EOF {
-							markBody413Read()
+			t.Cleanup(e.FlushPasses)
+			e.settlePasses.slow = -1
+
+			// Observe when the 413 body has been read to EOF and when
+			// WroteRequest has reported the failed upstream write.
+			origModify := e.proxy.ModifyResponse
+			e.proxy.ModifyResponse = func(resp *http.Response) error {
+				if err := origModify(resp); err != nil {
+					return err
+				}
+				if resp.StatusCode == http.StatusRequestEntityTooLarge {
+					resp.Body = &hookBody{
+						ReadCloser: resp.Body,
+						onAfterRead: func(_ int, err error) {
+							if err == io.EOF {
+								markBody413Read()
+							}
+						},
+					}
+				}
+				return nil
+			}
+			e.proxy.Transport = afterTheEdge{RoundTripper: e.proxy.Transport, trace: func() *httptrace.ClientTrace {
+				return &httptrace.ClientTrace{
+					WroteRequest: func(info httptrace.WroteRequestInfo) {
+						if info.Err != nil {
+							markWroteReqErr()
 						}
 					},
 				}
+			}}
+
+			handlerDone := make(chan struct{}, 2)
+			srv, edgePipe := newPipeServer(portBase+1, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { handlerDone <- struct{}{} }()
+				e.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			clientTr := &http.Transport{
+				DisableCompression: true,
+				DialContext:        edgePipe.dial,
 			}
-			return nil
-		}
-		e.proxy.Transport = afterTheEdge{RoundTripper: e.proxy.Transport, trace: func() *httptrace.ClientTrace {
-			return &httptrace.ClientTrace{
-				WroteRequest: func(info httptrace.WroteRequestInfo) {
-					if info.Err != nil {
-						markWroteReqErr()
-					}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			part1 := bytes.Repeat([]byte("a"), 8192)
+			part2 := []byte("z")
+			reqBody := &stagedEarlyAnswerBody{
+				parts:          [][]byte{part1, part2},
+				waitBeforeLast: releaseLastByte,
+				onLastByte:     func() { lastByteAt.Store(int64(sinceStart())) },
+			}
+			req1, err := http.NewRequest(http.MethodPost, srv.URL+path, reqBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chunked {
+				req1.ContentLength = -1
+			} else {
+				req1.ContentLength = int64(len(part1) + len(part2))
+			}
+			req1.Header.Set(TokenHeader, token)
+
+			reqNum.Store(1)
+			resp1, err := client.Do(req1)
+			if err != nil {
+				t.Fatalf("request 1 failed: %v", err)
+			}
+			body1, err := io.ReadAll(resp1.Body)
+			closeErr1 := resp1.Body.Close()
+			if err != nil {
+				t.Fatalf("read request 1 body: %v", err)
+			}
+			if closeErr1 != nil {
+				t.Fatalf("close request 1 body: %v", closeErr1)
+			}
+			<-handlerDone
+
+			var reused, sawConn atomic.Bool
+			req2, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(`{"ok":2}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req2.Header.Set(TokenHeader, token)
+			req2 = req2.WithContext(httptrace.WithClientTrace(req2.Context(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					sawConn.Store(true)
+					reused.Store(info.Reused)
 				},
+			}))
+			reqNum.Store(2)
+			resp2, err := client.Do(req2)
+			if err != nil {
+				t.Fatalf("request 2 failed: %v", err)
 			}
-		}}
+			body2, err := io.ReadAll(resp2.Body)
+			closeErr2 := resp2.Body.Close()
+			if err != nil {
+				t.Fatalf("read request 2 body: %v", err)
+			}
+			if closeErr2 != nil {
+				t.Fatalf("close request 2 body: %v", closeErr2)
+			}
+			if !sawConn.Load() {
+				t.Fatal("request 2 did not report GotConn")
+			}
+			<-handlerDone
 
-		handlerDone := make(chan struct{}, 2)
-		srv, edgePipe := newPipeServer(portBase+1, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer func() { handlerDone <- struct{}{} }()
-			e.ServeHTTP(w, r)
-		}))
-		t.Cleanup(srv.Close)
-
-		clientTr := &http.Transport{
-			DisableCompression: true,
-			DialContext:        edgePipe.dial,
-		}
-		t.Cleanup(clientTr.CloseIdleConnections)
-		client := &http.Client{Transport: clientTr}
-
-		part1 := bytes.Repeat([]byte("a"), 8192)
-		part2 := []byte("z")
-		reqBody := &stagedEarlyAnswerBody{
-			parts:          [][]byte{part1, part2},
-			waitBeforeLast: releaseLastByte,
-			onLastByte:     func() { lastByteAt.Store(int64(sinceStart())) },
-		}
-		req1, err := http.NewRequest(http.MethodPost, srv.URL+path, reqBody)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if chunked {
-			req1.ContentLength = -1
-		} else {
-			req1.ContentLength = int64(len(part1) + len(part2))
-		}
-		req1.Header.Set(TokenHeader, token)
-
-		reqNum.Store(1)
-		resp1, err := client.Do(req1)
-		if err != nil {
-			t.Fatalf("request 1 failed: %v", err)
-		}
-		body1, err := io.ReadAll(resp1.Body)
-		closeErr1 := resp1.Body.Close()
-		if err != nil {
-			t.Fatalf("read request 1 body: %v", err)
-		}
-		if closeErr1 != nil {
-			t.Fatalf("close request 1 body: %v", closeErr1)
-		}
-		<-handlerDone
-
-		var reused, sawConn atomic.Bool
-		req2, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(`{"ok":2}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req2.Header.Set(TokenHeader, token)
-		req2 = req2.WithContext(httptrace.WithClientTrace(req2.Context(), &httptrace.ClientTrace{
-			GotConn: func(info httptrace.GotConnInfo) {
-				sawConn.Store(true)
-				reused.Store(info.Reused)
-			},
-		}))
-		reqNum.Store(2)
-		resp2, err := client.Do(req2)
-		if err != nil {
-			t.Fatalf("request 2 failed: %v", err)
-		}
-		body2, err := io.ReadAll(resp2.Body)
-		closeErr2 := resp2.Body.Close()
-		if err != nil {
-			t.Fatalf("read request 2 body: %v", err)
-		}
-		if closeErr2 != nil {
-			t.Fatalf("close request 2 body: %v", closeErr2)
-		}
-		if !sawConn.Load() {
-			t.Fatal("request 2 did not report GotConn")
-		}
-		<-handlerDone
-
-		e.FlushPasses()
-		return outcome{
-			status1:       resp1.StatusCode,
-			body1:         string(body1),
-			resp1Close:    resp1.Close,
-			status2:       resp2.StatusCode,
-			body2:         string(body2),
-			reused:        reused.Load(),
-			answeredAt:    time.Duration(answeredAt.Load()),
-			writeFailedAt: time.Duration(writeFailedAt.Load()),
-			lastByteAt:    time.Duration(lastByteAt.Load()),
-			counts:        e.SettlePassCounts(),
-			slowLines:     logs.with(settleSlowPrefix),
-		}
+			e.FlushPasses()
+			out = outcome{
+				status1:       resp1.StatusCode,
+				body1:         string(body1),
+				resp1Close:    resp1.Close,
+				status2:       resp2.StatusCode,
+				body2:         string(body2),
+				reused:        reused.Load(),
+				answeredAt:    time.Duration(answeredAt.Load()),
+				writeFailedAt: time.Duration(writeFailedAt.Load()),
+				lastByteAt:    time.Duration(lastByteAt.Load()),
+				counts:        e.SettlePassCounts(),
+				slowLines:     logs.with(settleSlowPrefix),
+			}
+		})
+		return out
 	}
 
 	for i, tc := range []struct {
