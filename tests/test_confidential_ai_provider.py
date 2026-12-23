@@ -151,6 +151,7 @@ def _catalog(
 ) -> DirectOpenAIProvider:
     monkeypatch.setenv("CONFIDENTIAL_AI_API_KEY", "test-only-key")
     monkeypatch.setattr(confidential_ai, "fetch_html", lambda url: html)
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": []})
 
     def fetch(url, *, extra_headers):
         assert url == confidential_ai.URL
@@ -168,6 +169,67 @@ def _catalog(
     return DirectOpenAIProvider(
         replace(confidential_ai.CATALOG.spec), manifest_path=tmp_path / "confidential-ai.json"
     )
+
+
+def _offer():
+    return {
+        "id": confidential_ai.NATIVE_1214,
+        "hugging_face_id": confidential_ai.NATIVE_1214,
+        "is_ready": True,
+        "input_modalities": [{"type": "text", "pricing": [
+            {"type": "cached_prompt", "unit": "token", "cost_usd": "0.0000000021"},
+            {"type": "prompt", "unit": "token", "cost_usd": "0.00000021"},
+        ]}],
+        "output_modalities": [{"type": "text", "streaming": True, "pricing": [
+            {"type": "completion", "unit": "token", "cost_usd": "0.0000011"},
+        ]}],
+    }
+
+
+@pytest.mark.parametrize("listed,ready", [(False, True), (True, False), (True, "false")])
+def test_1214_requires_both_catalogs(tmp_path, monkeypatch, listed, ready):
+    rows = [{"id": NATIVE_FLASH}]
+    if listed:
+        rows.append({"id": confidential_ai.NATIVE_1214})
+    catalog = _catalog(tmp_path, monkeypatch, rows=rows)
+    offer = {**_offer(), "is_ready": ready}
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": [offer]})
+    assert set(catalog.fetch().prices) == {FLASH}
+    assert catalog.upstream_id_map[FLASH] == NATIVE_FLASH
+
+
+def test_1214_exact_tariff_stays_held_until_gateway_qualification(tmp_path, monkeypatch):
+    model, native = confidential_ai.FLASH_1214, confidential_ai.NATIVE_1214
+    catalog = _catalog(tmp_path, monkeypatch, rows=[{"id": native}])
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": [_offer()]})
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: pytest.fail("held"))
+    result = catalog.fetch()
+    assert result.prices == {model: ModelPrice(210_000, 1_100_000, prompt_cached_micro_per_m=2100)}
+    catalog.write_provider_manifest(result)
+    row, = json.loads(catalog.manifest_path.read_text())["models"]
+    assert (row["id"], row["upstream_id"]) == (model, native)
+    assert row["routable"] is False
+    assert row["routable_reason"] == "provider-route-unavailable"
+
+
+@pytest.mark.parametrize("bad", ["identity", "unit", "duplicate", "missing", "overpriced", "precision"])
+def test_invalid_1214_offer_never_inherits_a_family_price(bad):
+    offer = _offer()
+    prices = offer["input_modalities"][0]["pricing"]
+    if bad == "identity":
+        offer["hugging_face_id"] = NATIVE_FLASH
+    elif bad == "unit":
+        prices[0]["unit"] = "million"
+    elif bad == "duplicate":
+        prices.append(prices[0])
+    elif bad == "missing":
+        prices.pop(0)
+    elif bad == "overpriced":
+        prices[0]["cost_usd"] = "0.01"
+    else:
+        prices[0]["cost_usd"] = "0.0000000000001"
+    with pytest.raises(RuntimeError, match="confidential-ai"):
+        confidential_ai._flash_offer({"data": [offer]})
 
 
 def test_discovery_publishes_only_available_priced_canary_and_preserves_pending(
