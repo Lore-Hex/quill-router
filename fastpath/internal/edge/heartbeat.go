@@ -739,7 +739,7 @@ func fastapiParsesJSON(h http.Header) bool {
 // unchanged. When it returns true, it never buffers the request ahead of
 // passing it on: the body streams to Python through settleBodyTap while the
 // edge copies a bounded slice for comparison.
-func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
+func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *passTrace) bool {
 	h := e.heartbeats
 	at := e.cfg.Clock()
 	hp := e.heldPolicy()
@@ -778,13 +778,13 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 
 	if r.ContentLength > maxBody {
 		defer req.finish("-", 0, "failed.body", "")
-		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
+		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)), pass)
 		return true
 	}
 
 	if !fastapiParsesJSON(r.Header) {
 		defer req.finish("-", 0, "passed.content_type", "")
-		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
+		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)), pass)
 		return true
 	}
 
@@ -794,7 +794,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
-		e.proxy.ServeHTTP(w, r.WithContext(ctx))
+		e.forward(w, r.WithContext(ctx), pass)
 		if !busy.observed.Load() {
 			h.cache.forgetAll()
 		}
@@ -848,7 +848,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 			}
 			job.deliver(heartbeatAnswer{missing: true})
 		}()
-		e.proxy.ServeHTTP(w, out)
+		e.forward(w, out, pass)
 		return true
 	}
 
@@ -882,7 +882,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 			req.finish("-", 0, "unanswered", "")
 		}
 	}()
-	e.proxy.ServeHTTP(w, out)
+	e.forward(w, out, pass)
 	return true
 }
 

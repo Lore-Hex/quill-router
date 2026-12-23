@@ -72,8 +72,21 @@ type harness struct {
 	boots    *boots
 	last     *seen
 	private  ed25519.PrivateKey
+	nowMu    sync.Mutex // the edge reads the clock from its handlers, after a response too
 	now      time.Time
 	respond  func(w http.ResponseWriter)
+}
+
+func (h *harness) clock() time.Time {
+	h.nowMu.Lock()
+	defer h.nowMu.Unlock()
+	return h.now
+}
+
+func (h *harness) advance(d time.Duration) {
+	h.nowMu.Lock()
+	h.now = h.now.Add(d)
+	h.nowMu.Unlock()
 }
 
 var plainClient = &http.Client{Transport: &http.Transport{DisableCompression: true}}
@@ -111,7 +124,7 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(h.upstream.Close)
 	upstream, _ := url.Parse(h.upstream.URL)
 	edge, err := New(Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: time.Minute,
-		Clock: func() time.Time { return h.now }})
+		Clock: h.clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +370,7 @@ func TestABootReaderThatIsAwayOrSlowLeavesTheVerdictUnread(t *testing.T) {
 		tr := &http.Transport{DisableCompression: true, DialContext: upPipe.dial}
 		target, _ := url.Parse(upstream.URL)
 		e, err := New(Config{Token: token, Upstream: target, Boots: h.boots, BootWait: 200 * time.Millisecond,
-			Clock: func() time.Time { return h.now }, Transport: tr})
+			Clock: h.clock, Transport: tr})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +407,7 @@ func TestABootIsReadOnceWithinItsTTLAndAMissForATenth(t *testing.T) {
 	if h.boots.reads.Load() != 1 {
 		t.Fatalf("reads within the TTL: %d", h.boots.reads.Load())
 	}
-	h.now = h.now.Add(10*time.Minute + time.Second)
+	h.advance(10*time.Minute + time.Second)
 	h.signed(t, "boot-1", http.MethodPost, authorizePath, authorizeBody, nil)
 	if h.boots.reads.Load() != 2 {
 		t.Fatalf("reads past the TTL: %d", h.boots.reads.Load())
@@ -404,7 +417,7 @@ func TestABootIsReadOnceWithinItsTTLAndAMissForATenth(t *testing.T) {
 	if h.boots.reads.Load() != 3 {
 		t.Fatalf("a miss within a tenth: %d", h.boots.reads.Load())
 	}
-	h.now = h.now.Add(time.Minute + time.Second)
+	h.advance(time.Minute + time.Second)
 	h.signed(t, "boot-9", http.MethodPost, authorizePath, authorizeBody, nil)
 	if h.boots.reads.Load() != 4 {
 		t.Fatalf("a miss past a tenth: %d", h.boots.reads.Load())
@@ -641,7 +654,7 @@ func TestTheBootCacheIsBounded(t *testing.T) {
 		t.Fatalf("the cache grew to %d", size)
 	}
 	// Once the misses expire, the next read sweeps them.
-	h.now = h.now.Add(2 * time.Minute)
+	h.advance(2 * time.Minute)
 	h.signed(t, "boot-1", http.MethodPost, authorizePath, authorizeBody, nil)
 	h.edge.mu.Lock()
 	size = len(h.edge.boots)

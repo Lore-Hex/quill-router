@@ -49,6 +49,7 @@ from trusted_router.services.stripe_outcome_log import (
     valid_stripe_event_id,
     valid_stripe_payment_intent_id,
 )
+from trusted_router.services.stripe_radar import record_card_block
 from trusted_router.services.topup_failure_notice import (
     handle_manual_topup_failure,
     handle_manual_topup_session_expired,
@@ -179,6 +180,14 @@ def _handle_stripe_event(
                 }
             )
         return {"data": {"event_id": event_id, "adverse": results}}
+
+    # The payment backs an outstanding gift, not a top-up for its buyer.
+    # Refunds/disputes above still reconcile against the recipient's PI.
+    if (obj.get("metadata") or {}).get("kind") == "gift_card":
+        return {"data": {"gift_card": True, "credited": False}}
+
+    if event_type == "charge.failed":
+        record_card_block(obj)
 
     if event_type in {
         "checkout.session.completed",

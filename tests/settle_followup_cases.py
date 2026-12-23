@@ -30,6 +30,8 @@ EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 TODAY = dt.datetime(2026, 12, 19, tzinfo=dt.UTC)
 TOMORROW = TODAY + dt.timedelta(days=1)
 LEASE = dt.timedelta(seconds=followups.CLAIM_SECONDS)
+# How long a row asked for again waits before it may be claimed again.
+PAUSE = dt.timedelta(seconds=followups.ASKED_AGAIN_SECONDS)
 _KEY, _COLUMNS = followups._KEY, followups._COLUMNS
 # What says whether there is work to do, and whose it is.
 _WORK = ("due_at", "pending_since", "claim_id", "claimed_until", "refill_generation", "called_at")
@@ -371,12 +373,15 @@ def a_check_answers_for_no_settle_after_its_claim(table: Table) -> None:
         claim = table.claimed()
         table.now += dt.timedelta(seconds=1)
         table.batch(charged=False)
+        at = table.now
         assert table.queue.finish(claim, made) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
-        assert (claim.row.refill_generation, claim.row.called_at) == (None, table.now)
+        assert (claim.row.refill_generation, claim.row.called_at) == (None, at)
         # One that charged, but was made before the latest.
         table.batch(called_at=table.now - LATER)
         assert table.queue.finish(claim, made) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
         assert (claim.row.refill_generation, claim.row.called_at) == (claim.row.generation, None)
         assert table.queue.finish(claim, MADE) == "finished"
@@ -406,16 +411,39 @@ def a_batch_during_a_check_is_checked_after_it(table: Table) -> None:
         assert not table.claims()
         table.now += dt.timedelta(seconds=2)
         end = MADE if made else Checked("x", LATER)
+        at = table.now
         assert {table.queue.finish(claim, end) for claim in claims.values()} == {"asked_again"}
+        table.now += PAUSE
         again = {window: claim.row for window, claim in table.claims().items()}
         for window, claim in claims.items():
-            since = table.now if made else claim.row.pending_since
-            assert (again[window].due_at, again[window].pending_since) == (table.now, since)
+            since = at if made else claim.row.pending_since
+            assert (again[window].due_at, again[window].pending_since) == (at, since)
             assert again[window].generation == claim.row.generation + 1
         assert [(again[window].total, again[window].refill_generation) for window in ("", "daily")] == [
             (0, again[""].generation), (9, None)]
         table.now += LEASE
         assert {table.queue.finish(claim, MADE) for claim in table.claims().values()} == {"finished"}
+
+
+def a_row_asked_again_waits_before_it_is_claimed_again(table: Table) -> None:
+    """So that a busy workspace's row is not claimed on each look of each worker: the
+    batches that ask for it meanwhile do not end the wait, and the next check takes
+    what they all asked."""
+    table.batch()
+    claim = table.claimed()
+    table.batch()
+    assert table.queue.finish(claim, MADE) == "asked_again"
+    row = table.row()
+    assert row is not None and (row["claim_id"], row["claimed_until"], row["due_at"]) == (
+        None, table.now + PAUSE, table.now)
+    end = table.now + PAUSE
+    table.now = end - dt.timedelta(microseconds=1)
+    table.batch()
+    assert not table.claims()
+    table.now = end
+    claim = table.claimed()
+    assert (claim.row.generation, claim.row.due_at, claim.row.pending_since) == (3, end - PAUSE, end - PAUSE)
+    assert table.queue.finish(claim, MADE) == "finished"
 
 
 def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
@@ -426,14 +454,17 @@ def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
     for charged in (True, False):
         table.batch(charged=charged)
         assert table.queue.finish(claim, MADE) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
         assert (claim.row.generation, claim.row.refill_generation) == ((2, 2) if charged else (3, None))
     # One put off is still to be made, whatever comes meanwhile.
     table.batch()
     assert table.queue.finish(claim, MADE) == "asked_again"
+    table.now += PAUSE
     claim = table.claimed()
     table.batch(charged=False)
     assert table.queue.finish(claim, Checked("pending", LATER)) == "asked_again"
+    table.now += PAUSE
     again = table.claimed().row
     assert (again.generation, again.refill_generation) == (5, 4)
 
@@ -607,6 +638,208 @@ def burst_followups_across_turned_days_drain_cleanly(table: Table) -> None:
     }
 
 
+class _CountingDatabase:
+    """Wrap a database (Rows or Spanner Database) to count strong single-use
+    snapshots and read-write transactions."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        before_transaction: Callable[[], None] | None = None,
+        snapshot_fails: Exception | None = None,
+    ) -> None:
+        self._inner = inner
+        self._before_transaction = before_transaction
+        self._snapshot_fails = snapshot_fails
+        self.snapshots = 0
+        self.snapshot_options: list[dict[str, Any]] = []
+        self.transactions = 0
+
+    def snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        self.snapshots += 1
+        self.snapshot_options.append(dict(kwargs))
+        if self._snapshot_fails is not None:
+            raise self._snapshot_fails
+        return self._inner.snapshot(*args, **kwargs)
+
+    def run_in_transaction(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._before_transaction is not None:
+            self._before_transaction()
+        self.transactions += 1
+        return self._inner.run_in_transaction(func, *args, **kwargs)
+
+
+def _is_strong_single_use(options: dict[str, Any]) -> bool:
+    return not options.get("multi_use") and all(
+        options.get(name) is None
+        for name in ("read_timestamp", "min_read_timestamp", "max_staleness", "exact_staleness")
+    )
+
+
+def a_row_claimed_by_another_worker_is_refused_without_a_transaction(table: Table) -> None:
+    """A worker whose due list is behind another's claim sees claimed_until > now in
+    its snapshot read and returns None without starting a read-write transaction or
+    recording a refusal."""
+    table.batch(windows={("daily", TODAY): 7})
+    won = table.claims()
+    assert set(won) == {"", "daily"}
+    before = table.rows()
+    counting = _CountingDatabase(table.database)
+    late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    # Just after the claim, and one microsecond before it runs out.
+    for at in (NOW, NOW + LEASE - dt.timedelta(microseconds=1)):
+        table.now = at
+        for claim in won.values():
+            assert late.claim(claim.row.key) is None
+    assert counting.transactions == 0
+    assert counting.snapshots == 4
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not late._refused
+    assert late.passed_over == {"read": 4}
+    assert table.rows() == before
+    assert all(table.queue.holds(claim) for claim in won.values())
+
+
+def a_free_due_row_is_claimed_with_one_transaction(table: Table) -> None:
+    """A free, due row (never claimed, or with an expired claim) passes the snapshot
+    check and is claimed in one read-write transaction."""
+    table.batch(model="b/y", provider="b")
+    key = (table.workspace, "", "", EPOCH)
+    counting = _CountingDatabase(table.database)
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    first = worker.claim(key)
+    assert first is not None
+    assert (first.at, first.until) == (NOW, NOW + LEASE)
+    assert first.row == Followup(
+        table.workspace, "", "", EPOCH, 1, NOW, NOW,
+        refill_generation=1, model="b/y", provider="b", called_at=NOW,
+    )
+    assert counting.snapshots == 1 and counting.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not worker._refused and not worker.passed_over
+    assert table.queue.holds(first)
+
+    # Once the claim runs out (claimed_until == now), another worker claims it in one transaction.
+    table.now = first.until
+    counting_next = _CountingDatabase(table.database)
+    next_worker = SpannerSettleFollowups(counting_next, param_types, clock=lambda: table.now)
+    second = next_worker.claim(key)
+    assert second is not None and second.id != first.id and second.row == first.row
+    assert counting_next.snapshots == 1 and counting_next.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting_next.snapshot_options)
+    assert not next_worker._refused
+    assert table.queue.holds(second) and not table.queue.holds(first)
+
+
+def a_row_claimed_between_snapshot_and_transaction_is_refused(table: Table) -> None:
+    """When the snapshot read finds a row free but another worker claims it before this
+    worker's transaction runs, the transaction still refuses it and leaves the first
+    worker's claim standing."""
+    table.batch()
+    key = (table.workspace, "", "", EPOCH)
+    first: list[Claim] = []
+
+    def other_worker_claims() -> None:
+        assert counting.snapshots == 1
+        if not first:
+            won = table.queue.claim(key)
+            assert won is not None
+            first.append(won)
+
+    counting = _CountingDatabase(table.database, before_transaction=other_worker_claims)
+    late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    assert late.claim(key) is None
+    assert len(first) == 1
+    assert counting.snapshots == 1 and counting.transactions == 1
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not late._refused
+    assert late.passed_over == {"transaction": 1}
+    assert table.queue.holds(first[0])
+    row = table.row()
+    assert row is not None and row["claim_id"] == first[0].id and row["claimed_until"] == first[0].until
+
+
+def a_row_not_yet_due_or_missing_is_refused_without_a_transaction(table: Table) -> None:
+    """A missing row, a row not yet due (due_at > now), and a finished row (due_at null)
+    are all refused by the snapshot read with no read-write transaction."""
+    counting = _CountingDatabase(table.database)
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+
+    # No row in the table.
+    missing = (table.workspace, "kh-missing", "daily", TODAY)
+    assert worker.claim(missing) is None
+    assert counting.snapshots == 1 and counting.transactions == 0
+
+    # A row put off until NOW + LATER is not yet due one microsecond before then.
+    table.batch()
+    put_off_claim = table.claimed()
+    assert table.queue.finish(put_off_claim, Checked("pending", LATER)) == "put_off"
+    table.now = NOW + LATER - dt.timedelta(microseconds=1)
+    assert worker.claim(put_off_claim.row.key) is None
+    assert counting.snapshots == 2 and counting.transactions == 0
+
+    # A finished row has due_at = NULL.
+    table.batch(windows={("daily", TODAY): 7}, workspace=False)
+    finished_claim = table.claimed()
+    assert finished_claim.row.window == "daily"
+    assert table.queue.finish(finished_claim, Checked()) == "finished"
+    assert worker.claim(finished_claim.row.key) is None
+    assert counting.snapshots == 3 and counting.transactions == 0
+
+    assert all(_is_strong_single_use(opts) for opts in counting.snapshot_options)
+    assert not worker._refused
+    assert worker.passed_over == {"read": 3}
+
+
+def a_row_ended_or_put_off_between_snapshot_and_transaction_is_refused(table: Table) -> None:
+    """When another worker claims a row and ends or puts off its check after this
+    worker's read found it free, this worker's transaction refuses it by its due time,
+    though nobody holds a claim on it any more."""
+    table.batch()
+    table.batch(windows={("daily", TODAY): 7}, workspace=False)
+    for key, end, ended in (
+        ((table.workspace, "", "", EPOCH), Checked("pending", LATER), "put_off"),
+        ((table.workspace, table.key, "daily", TODAY), Checked(), "finished"),
+    ):
+        left: list[dict[tuple[Any, ...], dict[str, Any]]] = []
+
+        def other_worker_ends(
+            key: Any = key, end: Checked = end, ended: str = ended,
+            left: list[dict[tuple[Any, ...], dict[str, Any]]] = left,
+        ) -> None:
+            if not left:
+                won = table.worker().claim(key)
+                assert won is not None
+                assert table.worker().finish(won, end) == ended
+                left.append(table.rows())
+
+        counting = _CountingDatabase(table.database, before_transaction=other_worker_ends)
+        late = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+        assert late.claim(key) is None, ended
+        assert counting.snapshots == 1 and counting.transactions == 1
+        assert late.passed_over == {"transaction": 1} and not late._refused
+        assert table.rows() == left[0]
+
+
+def a_claim_whose_read_fails_is_refused(table: Table) -> None:
+    """A failed read before the transaction is the claim's failure, and the row is
+    refused as for a failed transaction."""
+    table.batch()
+    key = (table.workspace, "", "", EPOCH)
+    counting = _CountingDatabase(table.database, snapshot_fails=RuntimeError("store unavailable"))
+    worker = SpannerSettleFollowups(counting, param_types, clock=lambda: table.now)
+    try:
+        worker.claim(key)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the failed read was not raised")
+    assert counting.transactions == 0
+    assert worker._refused == {key: table.now}
+    assert not worker.passed_over
+
+
 CASES = (
     a_claim_takes_what_has_waited_longest, a_claim_holds_its_row_until_it_runs_out,
     a_claim_has_no_other_row_of_its_key,
@@ -615,8 +848,15 @@ CASES = (
     what_the_settle_path_told_of_is_checked_no_more, a_check_put_off_is_due_again_later,
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,
     a_batch_before_the_claim_is_checked_with_it, a_batch_during_a_check_is_checked_after_it,
+    a_row_asked_again_waits_before_it_is_claimed_again,
     a_batch_at_no_cost_asks_for_no_refill, batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
     a_row_that_is_gone_is_nobodys,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
     burst_followups_across_turned_days_drain_cleanly,
+    a_row_claimed_by_another_worker_is_refused_without_a_transaction,
+    a_free_due_row_is_claimed_with_one_transaction,
+    a_row_claimed_between_snapshot_and_transaction_is_refused,
+    a_row_not_yet_due_or_missing_is_refused_without_a_transaction,
+    a_row_ended_or_put_off_between_snapshot_and_transaction_is_refused,
+    a_claim_whose_read_fails_is_refused,
 )

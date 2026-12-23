@@ -83,6 +83,7 @@ from trusted_router.safe_logging import safe_log
 from trusted_router.services.abuse_tripwires import github_account_was_new, parse_time
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
+from trusted_router.services.stripe_radar import CARD_COOLDOWN
 from trusted_router.signup_gate import CHECKOUT_GUARD_DISPOSABLE_EMAIL, is_disposable_email
 from trusted_router.storage_models import AdverseTrustEvent, AdverseTrustResult, User, Workspace
 from trusted_router.synthetic.alerts import ops_alert
@@ -439,12 +440,11 @@ def _refusal(enforced: Sequence[str], settings: Settings) -> Exception:
 
 
 def checkout_guard_code(exc: Exception) -> str | None:
-    """The refusal code on an HTTPException this guard, the abuse-pause
-    refusal or the disposable-email billing refusal raised, else None."""
+    """Return only recognized checkout refusal codes for console redirects."""
     detail = getattr(exc, "detail", None)
     error = detail.get("error") if isinstance(detail, dict) else None
     code = error.get("checkout_guard") if isinstance(error, dict) else None
-    known = GUARD_CODES | {CHECKOUT_GUARD_BILLING_PAUSED, CHECKOUT_GUARD_DISPOSABLE_EMAIL}
+    known = GUARD_CODES | {CARD_COOLDOWN, CHECKOUT_GUARD_BILLING_PAUSED, CHECKOUT_GUARD_DISPOSABLE_EMAIL}
     return code if code in known else None
 
 

@@ -33,7 +33,7 @@ whole site in one change.
 | 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | Done |
 | 2 | Model pages | `/models/z-ai/glm-5.3` | Done |
 | 3 | Home | `/` | In review |
-| 4 | SEO pages | `/abliterated-deepseek` and `/uncensored-ai-models` | Not started |
+| 4 | SEO pages | `/abliterated-deepseek` and `/uncensored-ai-models` | In review |
 | 5 | App and model usage rankings | `/encrypted-ai`, `/app-rankings` | In review |
 
 Skipped, by phone traffic (Axiom, 3 to 21 Dec 2026): provider pages, the models

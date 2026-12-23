@@ -4394,7 +4394,7 @@ def test_checkout_session_exact_kwargs_when_link_test_off(
             "quantity": 1,
         },
     ]
-    pre_change_auto = {
+    expected_auto = {
         "mode": "payment",
         "success_url": "https://router.example.com/ok",
         "cancel_url": "https://router.example.com/cancel",
@@ -4402,6 +4402,7 @@ def test_checkout_session_exact_kwargs_when_link_test_off(
         "metadata": base_metadata,
         "customer_creation": "always",
         "customer_email": "exact-kwargs@example.com",
+        "payment_method_options": {"card": {"request_three_d_secure": "any"}},
         "payment_intent_data": {"setup_future_usage": "off_session", "metadata": base_metadata},
     }
 
@@ -4431,7 +4432,7 @@ def test_checkout_session_exact_kwargs_when_link_test_off(
                 stripe_no_link_test_percent=pct,
             ),
         )
-        assert captured == {**pre_change_auto, "expires_at": expected_expiry}, (cfg_id, pct)
+        assert captured == {**expected_auto, "expires_at": expected_expiry}, (cfg_id, pct)
 
 
 def test_routable_external_id_lookup_and_privacy_in_every_allowed_field(

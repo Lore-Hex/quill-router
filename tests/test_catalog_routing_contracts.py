@@ -135,6 +135,7 @@ from trusted_router.catalog_ingest import (
     _modalities,
 )
 from trusted_router.config import Settings
+from trusted_router.gateway_confidential_routes import local_peanut_endpoint
 from trusted_router.main import create_app
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_lifecycle import (
@@ -324,12 +325,16 @@ def test_parasail_liberty_catalog_publishes_fixed_credits_only_price() -> None:
 
 
 def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None:
-    credits_providers = {
-        endpoint.provider
-        for endpoint in MODEL_ENDPOINTS.values()
-        if endpoint.usage_type == "Credits"
-    }
-    assert credits_providers <= GATEWAY_PREPAID_PROVIDER_SLUGS
+    # Only the measured local worker has no external provider adapter.
+    assert "trustedrouter" not in GATEWAY_PREPAID_PROVIDER_SLUGS
+    for endpoint in MODEL_ENDPOINTS.values():
+        if endpoint.usage_type != "Credits":
+            continue
+        if endpoint.provider == "trustedrouter":
+            assert endpoint.id == "hixtube/peanut@trustedrouter/prepaid"
+            assert local_peanut_endpoint(endpoint)
+        else:
+            assert endpoint.provider in GATEWAY_PREPAID_PROVIDER_SLUGS
 
 
 def test_model_storage_flag_is_gateway_scoped_endpoint_flag_is_provider_scoped(

@@ -41,6 +41,7 @@ from trusted_router.catalog_capabilities import (
     union_supported_parameters,
 )
 from trusted_router.chat_capabilities import reasoning_modes
+from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import (
     IMAGE_MODEL_ID_SET,
     OPENAI_IMAGE_26,
@@ -780,10 +781,10 @@ def register_catalog_routes(router: APIRouter) -> None:
         return {
             "data": [
                 {
-                    "name": PROVIDERS[endpoint.provider].name,
-                    "provider_name": PROVIDERS[endpoint.provider].name,
+                    "name": PROVIDERS[listing_provider(endpoint)].name,
+                    "provider_name": PROVIDERS[listing_provider(endpoint)].name,
                     "endpoint_id": endpoint.id,
-                    "provider": endpoint.provider,
+                    "provider": listing_provider(endpoint),
                     "context_length": endpoint.effective_context_length(_model),
                     "pricing": _endpoint_pricing_payload(endpoint),
                     "usage_type": endpoint.usage_type,
@@ -822,7 +823,7 @@ def register_catalog_routes(router: APIRouter) -> None:
                             == PROVIDER_JURISDICTION_US
                         ),
                         "provider_eu_focused": endpoint.provider in EU_FOCUSED_PROVIDER_ORDER,
-                        "inference_location": inference_location_metadata(endpoint.provider, endpoint.model_id),
+                        "inference_location": inference_location_metadata(listing_provider(endpoint), endpoint.model_id),
                         # The remaining per-route facts from the list's
                         # trustedrouter.endpoints, which the default list omits.
                         "renewable_energy_inference": PROVIDERS[

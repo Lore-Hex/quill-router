@@ -114,6 +114,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
         raise RuntimeError("the settle follow-ups are the control plane's")
     counts: Counter[str] = Counter()
     failure: Exception | None = None
+    queue.passed_over.clear()
     ends, asked = queue.clock() + timedelta(seconds=PASS_SECONDS), set[str]()
     for _ in range(LOOKS_PER_PASS):
         at = queue.clock()
@@ -131,10 +132,11 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
                 break
         if failure is not None or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
             break
-    if counts:
+    if counts or queue.passed_over:
         safe_log(
-            logger, logging.INFO, "settle_followups.pass ended=%s",
+            logger, logging.INFO, "settle_followups.pass ended=%s passed_over=%s",
             ",".join(f"{end}:{count}" for end, count in sorted(counts.items())),
+            ",".join(f"{where}:{count}" for where, count in sorted(queue.passed_over.items())),
         )
     if failure is not None:
         raise failure

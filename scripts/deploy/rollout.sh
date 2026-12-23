@@ -163,6 +163,9 @@ SECRET_ENVS=(
   "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
+  # Existing codes must stay readable even when new purchases are paused.
+  # Pin the keyring across all issuing regions; see docs/gift-cards.md.
+  "TR_GIFT_CARD_SECRET=trustedrouter-gift-card-keyring:1"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
   # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
   # are added by hand, and presence is checked before the mutex above.
@@ -541,6 +544,7 @@ ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_GIFT_CARD_SALES_ENABLED=true"
   "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
   # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in
@@ -953,8 +957,9 @@ ENV_VARS=(
   "TR_FASTPATH_SETTLE_MARK_PERCENT=${TR_FASTPATH_SETTLE_MARK_PERCENT}"
   # Step 12 of the same design: leased streams of the workspaces that the
   # heartbeat mark lists name carry the second mark at admission, but for the
-  # hundredth held back at step 12, so their heartbeats live in the lease
-  # instead of the row; Python sends X-TR-Heartbeat-Refusal-By on heartbeat
+  # hundredth held back at step 12 (and step 8's own held-back hundredth,
+  # which has neither mark), so their heartbeats live in the lease instead of
+  # the row; Python sends X-TR-Heartbeat-Refusal-By on heartbeat
   # refusals, and second-marked reservations expire past the longest stream.
   # On before anything is second-marked, and marks nobody itself. It waits for every
   # node and the load generator to run the release with step 12's readers

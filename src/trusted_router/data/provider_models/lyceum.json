@@ -917,11 +917,87 @@
       "input_token_price_per_m": 330000,
       "output_token_price_per_m": 1300000,
       "cached_input_token_price_per_m": 33000
+    },
+    {
+      "display_name": "deepseek/deepseek-flash-latest",
+      "title": "deepseek/deepseek-flash-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-flash-latest",
+      "upstream_id": "deepseek/deepseek-flash-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "moonshotai/kimi-pro-latest",
+      "title": "moonshotai/kimi-pro-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-pro-latest",
+      "upstream_id": "moonshotai/kimi-pro-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "z-ai/glm-flash-latest",
+      "title": "z-ai/glm-flash-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-flash-latest",
+      "upstream_id": "z-ai/glm-flash-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "z-ai/glm-latest",
+      "title": "z-ai/glm-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-latest",
+      "upstream_id": "z-ai/glm-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
     }
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-22T11:00:04Z",
+  "generated_at": "2026-12-23T17:07:07Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 37
+  "model_count": 41
 }

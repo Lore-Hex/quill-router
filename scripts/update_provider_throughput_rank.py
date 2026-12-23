@@ -29,18 +29,24 @@ def parse_snapshot(html: str, *, now: datetime | None = None) -> dict[str, Any]:
         raise ValueError("leaderboard timestamp not found")
     rows = []
     for row in soup.select("#lb-providers [data-lb-row]"):
-        if not row.get("data-completion"):
+        if not row.has_attr("data-completion"):
+            raise ValueError("leaderboard completion rate field missing")
+        if not row["data-completion"]:
             continue
-        count = row.select_one('[data-label="Effective throughput"] small')
+        count = row.get("data-throughput-samples")
         if count is None:
-            raise ValueError("throughput sample count not found")
+            # Older pages only expose this count in their display copy.
+            label = row.select_one('[data-label="Effective throughput"] small')
+            if label is None:
+                raise ValueError("throughput sample count not found")
+            count = label.get_text().split()[0]
         rows.append({
             "provider": str(row["data-provider"]),
             "completion_rate": float(str(row["data-completion"])),
             "p50_ttft_ms": int(str(row["data-ttft"])) if row["data-ttft"] else None,
             "tokens_per_second": float(str(row["data-throughput"])) if row["data-throughput"] else None,
             "samples": int(str(row["data-samples"])),
-            "throughput_samples": int(count.get_text().split()[0]),
+            "throughput_samples": int(str(count)),
         })
     payload = {
         "source": LEADERBOARD_URL, "window": "7d",

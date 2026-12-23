@@ -1472,7 +1472,10 @@ asks the lease the same way, so it answers finished, not `intent_durable`, for a
 settle that won.
 
 Step 7 measures how soon a record is ready to write, and step 8's first
-workspace how soon it is written. Neither goes on unless 99% are under 30
+size, a tenth (§8), how soon a marked settle's pack has its work done
+(`work_done_at`, which waits for every winner of the pack, so a late winner
+makes its pack's settles late too; the comparer in
+`fastpath/internal/auditor/compare.go` times each from its publish). Neither goes on unless 99% are under 30
 seconds. Past two minutes pages.
 
 ## 5. Stage B: Go answers
@@ -1683,7 +1686,7 @@ it (step 5).
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), a winner's record waited for with its pack's other winners written (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), a winner's record waited for with its pack's other winners written (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark 10%, then all (§8: step 8 has no size of one workspace) | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says with its verdict on an open hold the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
@@ -1703,7 +1706,10 @@ each take two days that count: one workspace and then a tenth in the first,
 and all in the second, with a hundredth of their authorizations left on the
 path before them as the reference (§8.1). The gates of steps 11 and 14 read
 the second day of the step before: step 10's comparison runs on step 8's, and
-step 13's on step 12's, so that each adds no day.
+step 13's on step 12's, so that each adds no day. Step 8 is the one exception,
+by the owner's choice of 2026-12-22: it has no size of one workspace, and its
+first day is a tenth's alone, its second all's
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -2221,7 +2227,8 @@ day is twenty-four hours in a row, and it counts when:
   size, the new path itself (the auditor's writes, the edge's answers,
   the owner's second-marked heartbeats) served at least a thousand
   requests across the size's workspaces together, and its hundredth
-  compared at least ten. The first size's one workspace is chosen busy
+  compared at least ten (step 8 begins at a tenth, as §8 says). The first
+  size's one workspace is chosen busy
   enough for that alone; no workspace of a later size has to be, most of
   them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
   that a step's first two sizes share, each reaches these numbers by itself:

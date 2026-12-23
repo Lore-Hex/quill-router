@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import io
+import itertools
 import json
 import runpy
 import shutil
@@ -228,10 +230,98 @@ def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
         worker_plan(revision)
 
 
+_RUNNING = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
+_DONE = {**_RUNNING, "status": "completed", "conclusion": "success"}
+_PUSH = {"headSha": "a" * 40, "status": "completed", "conclusion": "success", "event": "push", "attempt": 1}
+# The commit's push run, listed last.
+PUSH_RUN = {
+    "ci": {"conclusion": "failure"},
+    "ci_pending": {"status": "in_progress", "conclusion": None},
+    "ci_pull_request": {"conclusion": "failure"},
+    "ci_rerun_failed": {"conclusion": "failure"},
+    "ci_redispatched_green": {"conclusion": "cancelled"},
+}
+# Runs listed above the push run, newest first. ci_rerun and
+# ci_redispatched_green deploy: newest first attempts still running have no
+# result yet, and the newest run below them decides.
+CI_RERUNS = {
+    "ci_rerun": [_RUNNING, _RUNNING],
+    "ci_redispatched_green": [_RUNNING, _DONE],
+    "ci_rerun_failed": [_RUNNING],
+    "ci_rerun_after_failure": [_RUNNING, {**_DONE, "conclusion": "failure"}],
+    "ci_retry": [{**_RUNNING, "attempt": 2}],  # hides the result of its first attempt
+    "ci_retry_below": [_RUNNING, {**_RUNNING, "attempt": 2}],
+    "ci_no_attempt": [{k: v for k, v in _RUNNING.items() if k != "attempt"}],
+    "ci_attempt_true": [{**_RUNNING, "attempt": True}],
+    "ci_no_status": [{k: v for k, v in _RUNNING.items() if k != "status"}],
+    "ci_running_with_conclusion": [{**_RUNNING, "conclusion": "failure"}],
+    "ci_running_conclusion_false": [{**_RUNNING, "conclusion": False}],
+    "ci_running_no_conclusion": [{k: v for k, v in _RUNNING.items() if k != "conclusion"}],
+    "ci_running_other_commit": [{**_RUNNING, "headSha": "b" * 40}],
+}
+CI_DEPLOYS = {"ci_rerun", "ci_redispatched_green"}
+
+
+
+def _ci_gate_passes(listing: list[dict], sha: str = "a" * 40) -> bool:
+    """Runs the worker step's own CI check on a listing."""
+    script = (ROOT / SCRIPT).read_text()
+    code = script[script.index("python3 -c '\nimport json,sys") + len("python3 -c '"):]
+    code = code[:code.index("' \"$SOURCE_REVISION\"")]
+    stdin, argv = io.StringIO(json.dumps(listing)), ["-c", sha]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("sys.stdin", stdin)
+        patch.setattr("sys.argv", argv)
+        try:
+            exec(compile(code, SCRIPT, "exec"), {})  # noqa: S102 - the repository's own script
+        except (AssertionError, KeyError, TypeError, IndexError):
+            return False
+    return True
+
+
+def _newest_run_is_green(listing: list[dict], sha: str = "a" * 40) -> bool:
+    """The rule before runs still running were passed over: the newest push or
+    dispatch run must be this commit's, finished and green."""
+    runs = [run for run in listing if run.get("event") in ("push", "workflow_dispatch")]
+    return bool(runs) and runs[0].get("headSha") == sha and runs[0].get("status") == "completed" \
+        and runs[0].get("conclusion") == "success"
+
+
+def test_the_ci_check_differs_only_by_passing_over_first_attempts_still_running():
+    running = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
+    set_aside = [
+        running, {**running, "event": "push"}, {**running, "conclusion": ""},
+        *({**running, "status": status} for status in ("requested", "queued", "pending", "waiting")),
+    ]
+    rows = [
+        *set_aside,
+        {**running, "attempt": 2}, {**running, "attempt": True}, {**running, "conclusion": "failure"},
+        {**running, "conclusion": False}, {k: v for k, v in running.items() if k != "conclusion"},
+        {**running, "headSha": "b" * 40}, {k: v for k, v in running.items() if k != "status"},
+        {**running, "status": "completed", "conclusion": "success"},
+        {**running, "status": "completed", "conclusion": "failure", "event": "push"},
+        {**running, "status": "completed", "conclusion": "cancelled"},
+        {**running, "status": "completed", "conclusion": "success", "headSha": "b" * 40},
+        {**running, "status": "completed", "conclusion": "success", "event": "pull_request"},
+    ]
+    def first_attempt_running(run: dict) -> bool:
+        # By identity: attempt True equals 1, and False equals 0, in Python.
+        return any(run is row for row in set_aside)
+    for size in range(4):
+        for listing in itertools.product(rows, repeat=size):
+            runs = [run for run in listing if run.get("event") in ("push", "workflow_dispatch")]
+            rest = list(itertools.dropwhile(first_attempt_running, runs))
+            # Exactly the old rule, applied once the newest first attempts
+            # still running are set aside; with none, exactly the old rule.
+            assert _ci_gate_passes(list(listing)) == _newest_run_is_green(rest), listing
+            if not runs or not first_attempt_running(runs[0]):
+                assert _ci_gate_passes(list(listing)) == _newest_run_is_green(list(listing)), listing
+
+
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
 @pytest.mark.parametrize("failure,network,subnet", [
     ("", None, None), ("", "worker-network", "worker-subnet"), ("", "", ""),
-    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
+    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", *CI_RERUNS, "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
 ])
 def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, failure, network, subnet, hotfix):
     harness = DeployScriptHarness(tmp_path)
@@ -275,10 +365,8 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         (r"gh run list ", json.dumps(
             ([{"headSha": "a" * 40, "status": "completed", "conclusion": "success", "event": "pull_request"}]
              if failure == "ci_pull_request" else [])
-            + [{"headSha": "a" * 40, "status": "in_progress" if failure == "ci_pending" else "completed",
-                "conclusion": None if failure == "ci_pending" else (
-                    "failure" if failure in {"ci", "ci_pull_request"} else "success"),
-                "event": "push"}])),
+            + CI_RERUNS.get(failure, [])
+            + [{**_PUSH, **PUSH_RUN.get(failure, {})}])),
         (r"run services get-iam-policy ", json.dumps({"bindings": [{"members": ["allUsers"]}]}) if failure == "public" else "{}"),
     )
     failures = (f"worker-test-{failure}",) if failure in {"bake", "mutex"} else ()
@@ -299,7 +387,7 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         assert not run.calls, summarise(run)
         return
     if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud", "lost_value", "lost_bool"} or (
-        failure in {"ci", "ci_pending", "ci_pull_request"} and hotfix != "true"
+        failure in {"ci", "ci_pending", "ci_pull_request", *CI_RERUNS} - CI_DEPLOYS and hotfix != "true"
     ):
         assert run.returncode != 0, summarise(run)
         # What is checked of the worker after it is deployed fails the deploy:
@@ -317,6 +405,9 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
     else:
         assert len(ci_calls) == 1
         assert ci_calls[0][ci_calls[0].index("--commit") + 1] == "a" * 40
+        assert ci_calls[0][ci_calls[0].index("--limit") + 1] == "50"
+        assert set(ci_calls[0][ci_calls[0].index("--json") + 1].split(",")) == {
+            "headSha", "status", "conclusion", "event", "attempt"}
         assert warning not in run.stdout
     [call] = deploys
     assert call[5] == "trusted-router-settle-drain"

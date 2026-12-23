@@ -8,7 +8,7 @@ creates a live analytics query of its own.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -250,6 +250,14 @@ def _model_row(
             endpoints,
             "completion_price_microdollars_per_million_tokens",
         ),
+        "prompt_price_row": _endpoint_row_price(
+            endpoints,
+            lambda endpoint: endpoint.prompt_price_microdollars_per_million_tokens,
+        ),
+        "completion_price_row": _endpoint_row_price(
+            endpoints,
+            lambda endpoint: endpoint.completion_price_microdollars_per_million_tokens,
+        ),
         "has_zdr": any(endpoint_zero_data_retention(endpoint) is True for endpoint in endpoints),
         "has_confidential": any(
             endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
@@ -372,6 +380,24 @@ def _endpoint_price_range(endpoints: Sequence[ModelEndpoint], attr: str) -> str:
     low = _format_price(min(values))
     high = _format_price(max(values))
     return low if low == high else f"{low} to {high}"
+
+
+def _endpoint_row_price(
+    endpoints: Sequence[ModelEndpoint],
+    price_of: Callable[[ModelEndpoint], int],
+) -> str:
+    """The lowest rate, rounded to cents, for the stacked phone row."""
+    values = [
+        int(price_of(endpoint)) for endpoint in endpoints
+        if price_of(endpoint) >= (
+            0 if (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS else 1
+        )
+    ]
+    if not values:
+        return ""
+    dollars = Decimal(min(values)) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    label = "under $0.01" if 0 < dollars < Decimal("0.01") else f"${dollars:,.2f}"
+    return label if min(values) == max(values) else f"from {label}"
 
 
 def _format_price(microdollars_per_million: int) -> str:

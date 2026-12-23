@@ -23,6 +23,7 @@ they did (told): the settle path's email is then not sent again for the auditor.
 from __future__ import annotations
 
 import secrets
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,6 +33,12 @@ from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 
 # How long a claim holds its rows.
 CLAIM_SECONDS = 300
+# How long a row asked for again while it was checked waits before it may be
+# claimed again: about a drain pass's interval. A busy workspace's batches ask
+# for its row again all the time; without the wait every look of every worker
+# claims it again, and those transactions queue on the row with each batch. Its
+# next check then takes all that the batches asked meanwhile.
+ASKED_AGAIN_SECONDS = 5
 # How many shards tr_settle_followup.due_shard splits pending rows across.
 DUE_SHARDS = 16
 
@@ -147,6 +154,10 @@ class SpannerSettleFollowups:
         # The due rows that the store did not let this worker claim, and when it last
         # tried. One that was claimed after all is due later than that again.
         self._refused: dict[Key, datetime] = {}
+        # The claims that found their row not claimable, by where: in the read before the
+        # transaction, or only in the transaction, when another worker took the row in
+        # between. The second are what still contend.
+        self.passed_over: Counter[str] = Counter()
 
     def due(self, *, limit: int) -> list[Due]:
         """The rows that may be claimed, those first that could have been for longest, or
@@ -168,32 +179,41 @@ class SpannerSettleFollowups:
 
     def claim(self, key: Key) -> Claim | None:
         """None if it may not be claimed any more: another worker has it, or has ended
-        its check."""
+        its check. Reads due_at and claimed_until from a strong snapshot first, without
+        locks, so workers whose due list is behind another's claim do not open a locking
+        transaction on a row the winner or a settle batch is writing; the transaction
+        checks again in case another worker takes the row in between."""
         now = self.clock()
-        claim_id = secrets.token_hex(16)
-        until = now + timedelta(seconds=CLAIM_SECONDS)
-
-        def txn(transaction: Any) -> Followup | None:
-            row = self._read(transaction, key)
-            if row is None or row["due_at"] is None or row["due_at"] > now or (
-                row["claimed_until"] is not None and row["claimed_until"] > now
-            ):
-                return None
-            self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
-            return Followup(
-                workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
-                window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
-                pending_since=row["pending_since"],
-                refill_generation=row["refill_generation"], model=row["model"] or "",
-                provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
-            )
-
         try:
-            row = self._run(txn)
+            with self._database.snapshot() as snapshot:
+                found = [tuple(row) for row in snapshot.read(_TABLE, ("due_at", "claimed_until"), self._keys([key]))]
+            if not found or not _claimable(found[0][0], found[0][1], now):
+                self.passed_over["read"] += 1
+                return None
+            claim_id = secrets.token_hex(16)
+            until = now + timedelta(seconds=CLAIM_SECONDS)
+
+            def txn(transaction: Any) -> Followup | None:
+                row = self._read(transaction, key)
+                if row is None or not _claimable(row["due_at"], row["claimed_until"], now):
+                    return None
+                self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
+                return Followup(
+                    workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
+                    window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
+                    pending_since=row["pending_since"],
+                    refill_generation=row["refill_generation"], model=row["model"] or "",
+                    provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
+                )
+
+            row = self._run(txn, "claim")
         except Exception:
             self._refused[key] = now
             raise
-        return Claim(claim_id, now, until, row) if row is not None else None
+        if row is None:
+            self.passed_over["transaction"] += 1
+            return None
+        return Claim(claim_id, now, until, row)
 
     def holds(self, claim: Claim) -> bool:
         """Whether nobody has taken its row since, or was told of it: one that has run
@@ -213,7 +233,7 @@ class SpannerSettleFollowups:
             transaction.insert_or_update(
                 _TABLE, _TOLD, [[*key, found.get(key, 0), None, None, total, True] for key, total in of.items()])
 
-        self._run(txn)
+        self._run(txn, "told")
 
     def finish(self, claim: Claim, checked: Checked) -> Ended:
         """End the check of the claim's row, and only under the claim."""
@@ -228,10 +248,11 @@ class SpannerSettleFollowups:
             self._write(transaction, row)
             return ended
 
-        return self._run(txn)
+        return self._run(txn, "finish")
 
-    def _run(self, txn: Callable[[Any], Any]) -> Any:
-        return run_in_transaction_with_retry(self._database, txn, transaction_tag="app=settle-followups")
+    def _run(self, txn: Callable[[Any], Any], what: str) -> Any:
+        # A tag each, so Spanner's statistics tell the claims' aborts from the ends'.
+        return run_in_transaction_with_retry(self._database, txn, transaction_tag=f"app=settle-followups-{what}")
 
     @staticmethod
     def _keys(keys: Iterable[Key]) -> Any:
@@ -249,6 +270,10 @@ class SpannerSettleFollowups:
         transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN]])
 
 
+def _claimable(due_at: datetime | None, claimed_until: datetime | None, now: datetime) -> bool:
+    return due_at is not None and due_at <= now and (claimed_until is None or claimed_until <= now)
+
+
 def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:
     """Write the end of a claimed row's check in what the row says now."""
     # A batch can have asked for either again since, of a later settle.
@@ -263,7 +288,8 @@ def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) ->
     if not end.failed:
         row.update(due_at=None, pending_since=None)
     if again:
-        row.update(due_at=now, pending_since=row["pending_since"] or now)
+        row.update(due_at=now, pending_since=row["pending_since"] or now,
+                   claimed_until=now + timedelta(seconds=ASKED_AGAIN_SECONDS))
         return "asked_again"
     if end.failed:
         row["due_at"] = now + end.retry_after
