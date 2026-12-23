@@ -1271,8 +1271,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert (
         "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`"
     ) in flat_step5
-    assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
-            "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
+    assert ("Every restart within a pool, planned or not, starts the step again (on a `--scope pool` read, "
+            "closing reads included, any process of a node in `--nodes` whose `started_ms` is at or after the "
+            "read's start `S` refuses the read with exit `2`), and a process that stopped within the step "
+            "without a `last=1` line leaves differences that cannot be read: once why it stopped is known, the "
             "step starts again at the first hour boundary at least five minutes after the systemd start line that "
             "replaced the stopped process, the same rule as the timing release's, so the stopped process's lines "
             "fall before the read's five-minute lookback, its hours, count and baselines included. That prescribed "
@@ -1283,6 +1285,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and "
             "`1`, since weight `0` sends the edge no settles) so the restart line is verified to fall at or after "
             "`B1 + 5 minutes` when the weight was surely held.") in flat_step5
+    assert "roll or replacement made by hand" not in flat_step5
     assert "no sooner than five minutes after the hour's end" in flat_step5
     assert (
         "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
@@ -2387,20 +2390,24 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # way_back.txt, removes ramp.txt and handoff.txt, and unsets RAMP once
     # weight 0 is confirmed.
     assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in flat_step5
+    assert "--way-back way_back.txt" in flat_step5
     assert "evidence from before a way back must not count toward a later ramp" in flat_step5
     assert "before this record existed" in flat_step5
     assert not re.search(r"\bPOOL_END\b", step5)
+    assert "WAY_BACK_OUT" not in step5 and "WAY_BACK_OUT" not in step6
     assert "S - 5 minutes < T < S" in flat_step5
+    assert "starts on nodes not in `--nodes` are ignored" not in flat_step5
     ramp_block = next(b for b in step5_blocks if "RAMP_OUT:-ramp.txt" in b and "--scope pool" not in b)
     pool_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b]
     assert len(pool_blocks) == 2
     for blk in pool_blocks:
         assert '--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"' in blk, blk
+        assert "--way-back way_back.txt" in blk, blk
     non_closing_pool = next(b for b in pool_blocks if "--closing" not in b)
     assert "LAST_HOUR_END_OUT:-last_hour_end.txt" in non_closing_pool
     assert not re.search(r"\bPOOL_END\b", non_closing_pool)
     cleanup_block = next(b for b in step6_blocks if "RAMP_OUT:-ramp.txt" in b and "HANDOFF_OUT:-handoff.txt" in b)
-    assert "WAY_BACK_OUT:-way_back.txt" in cleanup_block and "unset RAMP" in cleanup_block
+    assert "way_back.txt" in cleanup_block and "WAY_BACK_OUT" not in cleanup_block and "unset RAMP" in cleanup_block
     ramp_dir = tmp_path / "ramp_lifecycle"
     ramp_dir.mkdir()
     res_ramp_write = subprocess.run(  # noqa: S603

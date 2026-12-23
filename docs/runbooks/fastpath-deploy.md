@@ -818,9 +818,9 @@ both are refused on the first step's pool and on weight `1`'s pool after weight
 `0`, whether `--applied` or `--start`, because weight `0` sends the edge no
 settles). When applying weight `1` after weight `0`, record its apply start and
 completion (`R0,R1`, the same two times as weight `1`'s `--applied`) to
-`${RAMP_OUT:-ramp.txt}`, and pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` on
-every positive-weight `--scope pool` and closing read so evidence from before a
-way back cannot count toward a later ramp. For example, if weight `5` applied from
+`${RAMP_OUT:-ramp.txt}`, and pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` and
+`--way-back way_back.txt` on every positive-weight `--scope pool` and closing
+read so evidence from before a way back cannot count toward a later ramp. For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -951,7 +951,7 @@ PY
 
 Ramp record (run once when applying weight `1` after weight `0`, writing that
 apply's start and completion `R0,R1` atomically to `${RAMP_OUT:-ramp.txt}`;
-refuses without writing if `${WAY_BACK_OUT:-way_back.txt}` exists and `R0` is
+refuses without writing if `way_back.txt` exists and `R0` is
 not after its recorded UTC time `W0`; evidence from before a way back must not
 count toward a later ramp). A ramp whose weight `1` was applied before this
 record existed is recorded once, before its first pool read, by running this
@@ -963,8 +963,7 @@ of the infra apply that set the weight):
 (
   ramp="${RAMP:?set RAMP to R0,R1, the start and completion of the weight 1 apply}"
   ramp_file="${RAMP_OUT:-ramp.txt}"
-  way_back_file="${WAY_BACK_OUT:-way_back.txt}"
-  python3 - "$ramp" "$ramp_file" "$way_back_file" <<'PY' || exit 1
+  python3 - "$ramp" "$ramp_file" "way_back.txt" <<'PY' || exit 1
 import datetime as d, os, re, sys
 raw, out_path, way_back_path = sys.argv[1], sys.argv[2], sys.argv[3]
 parts = raw.split(",")
@@ -1124,7 +1123,7 @@ refused on the first step's pool and on weight `1`'s pool after weight `0`,
 whether `--applied` or `--start`, with contiguous `HOUR=FILE` entries covering
 the
 whole overage span to `--edge-lb` and `--other-lb`, together with
-`--configured-weight`, `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`, the pool's `--journal` starting at `A0 - 5 minutes` or
+`--configured-weight`, `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`, `--way-back way_back.txt`, the pool's `--journal` starting at `A0 - 5 minutes` or
 `S - 5 minutes`, and optional `--compare`; after applying the next weight
 `B0,B1`, run the step's closing pool read no earlier than `E + 7 minutes` (with
 `E = B1 + 5 minutes` and `--journal` covering through `E + 7 minutes` when
@@ -1164,7 +1163,8 @@ Closing pool read after applying the next weight (when `--compare` is omitted,
 run the journal read above no earlier than `E + 7 minutes` covering
 `S - 5 minutes` through `E + 7 minutes`, where `E` is `B1 + 5 minutes`, so for
 the example below `J_START=2026-12-22T10:15:00Z` and
-`J_END=2026-12-22T11:32:30Z`; always pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`;
+`J_END=2026-12-22T11:32:30Z`; always pass `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"`
+and `--way-back way_back.txt`;
 omit `prev_end`, `handoff`, `--previous-end`, and
 `--handoff` when closing weight `1`; on a restarted pool, use `--start S
 --restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
@@ -1203,6 +1203,7 @@ closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
     --previous-end "$prev_end" \
     --handoff "$handoff" \
     --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
+    --way-back way_back.txt \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
@@ -1244,7 +1245,8 @@ PY
 Pool read of the next weight (reads `--end` from
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}`, which the hourly read writes on
 success and which must be an hour boundary `YYYY-MM-DDTHH:00:00Z`; always
-passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` at every positive weight, and
+passes `--ramp "$(cat "${RAMP_OUT:-ramp.txt}")"` and `--way-back way_back.txt`
+at every positive weight, and
 passes `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
 `--handoff` from `${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a
 weight following a closing read; omit `prev_end`, `handoff`, `--previous-end`,
@@ -1281,6 +1283,7 @@ and `--handoff` on the first step's pool and on weight `1`'s pool after weight
     --previous-end "$prev_end" \
     --handoff "$handoff" \
     --ramp "$(cat "${RAMP_OUT:-ramp.txt}")" \
+    --way-back way_back.txt \
     --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
@@ -1341,10 +1344,13 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   process at the same `at_ms` with different totals, the read is refused. A
   process with neither closing line in `--compare`, or in `--journal` on a
   closing read without `--compare`, fails the read (read again
-  later), and any file at 100,000 entries is refused. A process that stopped
-  within the step without a `last=1` line, or for anything but a roll or
-  replacement made by hand, leaves differences that cannot be read: once why
-  it stopped is known, the step starts again at the first hour boundary at
+  later), and any file at 100,000 entries is refused. Every restart within a
+  pool, planned or not, starts the step again (on a `--scope pool` read,
+  closing reads included, any process of a node in `--nodes` whose `started_ms`
+  is at or after the read's start `S` refuses the read with exit `2`), and a
+  process that stopped within the step without a `last=1` line leaves
+  differences that cannot be read: once why it stopped is known, the step
+  starts again at the first hour boundary at
   least five minutes after the systemd start line that replaced the stopped
   process, the same rule as the timing release's, so the stopped process's
   lines fall before the read's five-minute lookback, its hours, count and
@@ -1409,9 +1415,9 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   `--scope hour`). On any `--start S` pool read (closing reads included),
   `--journal` must also hold no systemd `Started fastpath.service` line for a
   node in `--nodes` at a time `T` with `S - 5 minutes < T < S` (a start at
-  exactly `S - 5 minutes` is allowed, and starts on nodes not in `--nodes` are
-  ignored), so an earlier boot cannot open a pool less than five minutes after
-  a later restart. On any non-closing `--scope pool` read, `--end` must be an
+  exactly `S - 5 minutes` is allowed, and any journal line of a node not in
+  `--nodes` is refused), so an earlier boot cannot open a pool less than five
+  minutes after a later restart. On any non-closing `--scope pool` read, `--end` must be an
   hour boundary written as `YYYY-MM-DDTHH:00:00Z` (refused otherwise, exit
   `2`), and the pool command reads it from
   `${LAST_HOUR_END_OUT:-last_hour_end.txt}`. At weights `5`, `50`, and `100`, a `--start` pool read
@@ -1432,7 +1438,13 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   be at or after `R1`; on any closing read with `--next-applied B0,B1`, `B0`
   must be at or after `R1`; and with `--start S` at any positive weight, the
   qualifying restart line must also be at or after `R1 + 5 minutes` (when
-  weight `1` surely held in this ramp).
+  weight `1` surely held in this ramp). Every positive-weight `--scope pool`
+  read (closing reads included) must also pass `--way-back way_back.txt`
+  (required wherever `--ramp` is; refused when missing, on `--scope hour`, or
+  at weight `0`): if `way_back.txt` does not exist no way back has been taken,
+  and when it exists the script reads its UTC confirmation time `W0`
+  (unreadable or malformed exits `2`) and refuses (exit `2`) when `R0` is not
+  after `W0`.
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -1455,14 +1467,22 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   all-zero `last=0` start line within 5 s of `started_ms`; at the read's
   boundaries, a leading process starting less than 240 s after `S - 5 minutes`
   before any systemd line in the read may have its systemd line before the
-  read, and a trailing systemd start line less than 240 s before `E + 3
+  read (except on a `--start` pool read, closing reads included, where that
+  leading process is accepted only if `--restart-journal` holds a systemd
+  `Started fastpath.service` line for its node at or before its `started_ms`
+  and within 240 s of it, and is refused otherwise), and a trailing systemd
+  start line less than 240 s before `E + 3
   minutes` (or `E + 7 minutes` on a closing read without `--compare`) after every process started in the read need not yet have a process
   in the read; every other systemd line and every other process must match
   1-to-1; an unmatched systemd line, a process without its start line, or a
   process without a clean stop (`last=1`) that is not still running fails the
-  read; a restart gap after a clean stop (`last=1`) may be at most 60 seconds,
-  including a clean stop before `E` followed by a verified start (systemd
-  start line and pass start line) after `E` within 60 seconds; the process
+  read; on `--scope pool` (closing reads included), any process of a node in
+  `--nodes` whose `started_ms` is at or after the read's start `S` (`A0` on an
+  apply pool, `--start` on a restarted pool) refuses the read (exit `2`), so
+  every restart within a pool, planned or not, starts the step again; on
+  `--scope hour`, a restart gap after a clean stop (`last=1`) may be at most
+  60 seconds, including a clean stop before `E` followed by a verified start
+  (systemd start line and pass start line) after `E` within 60 seconds; the process
   sets of settles totals and pass totals are compared over each process's
   whole life within the read (start to `last=1`), so a clean stop whose two
   final lines straddle `S` or `E` is one process in both; and a process's
@@ -2110,12 +2130,12 @@ To stop routing settles through the edge at any point:
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
 4. Once the url-map read-back confirms weight `0`, write that UTC confirmation
-   time (`W0`) atomically to `${WAY_BACK_OUT:-way_back.txt}`, remove the ramp
+   time (`W0`) atomically to `way_back.txt`, remove the ramp
    and handoff files, and unset `RAMP` so a later ramp cannot read or reuse an
    earlier ramp or handoff:
 
    ```bash
-   python3 - "${WAY_BACK_OUT:-way_back.txt}" <<'PY' && rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}" && unset RAMP
+   python3 - "way_back.txt" <<'PY' && rm -f "${RAMP_OUT:-ramp.txt}" "${HANDOFF_OUT:-handoff.txt}" && unset RAMP
    import datetime as d, os, sys
    out_path = sys.argv[1]
    tmp = out_path + ".tmp"

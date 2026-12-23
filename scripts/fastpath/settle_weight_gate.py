@@ -6,7 +6,7 @@
         (--start S [--restart-journal FILE] | --applied A0,A1) \\
         (--end E | --closing --next-applied B0,B1) \\
         --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] \\
-        [--ramp R0,R1] --nodes NODE,NODE \\
+        [--ramp R0,R1 --way-back PATH] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sys
 import time
@@ -1226,7 +1227,6 @@ def _parse_journal_envelope(
     min_ts_ns: int,
     max_ts_ns: int,
     allowed_nodes: set[str],
-    allow_unlisted_systemd_start: bool = False,
 ) -> list[tuple[str, int, str, str, str, dict[str, Any]]]:
     """Validate insertId, timestamp bounds, node label, and MESSAGE on journal entries."""
     seen_ids: set[str] = set()
@@ -1252,6 +1252,8 @@ def _parse_journal_envelope(
         node = labels.get("compute.googleapis.com/resource_name")
         if not isinstance(node, str) or not node:
             raise Refused(f"{label} entry {idx} is missing compute.googleapis.com/resource_name")
+        if node not in allowed_nodes:
+            raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
 
         payload = entry.get("jsonPayload")
         if not isinstance(payload, dict):
@@ -1259,12 +1261,7 @@ def _parse_journal_envelope(
         message = payload.get("MESSAGE")
         if not isinstance(message, str):
             raise Refused(f"{label} entry {idx} is missing jsonPayload.MESSAGE")
-        text = message.rstrip("\r\n")
-        if node not in allowed_nodes:
-            if allow_unlisted_systemd_start and _is_systemd_start(text, payload, require_fields=False):
-                continue
-            raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
-        parsed.append((insert_id, ts_ns, ts_raw, node, text, payload))
+        parsed.append((insert_id, ts_ns, ts_raw, node, message.rstrip("\r\n"), payload))
     return parsed
 
 
@@ -1357,10 +1354,11 @@ def read_restart_journal(
     nodes: Sequence[str],
     min_restart_ms: int | None = None,
     ramp_min_restart_ms: int | None = None,
-) -> None:
+) -> dict[str, list[int]]:
     """Require at least one systemd start line for --nodes in (S - 65m, S - 5m],
     at or after ramp_min_restart_ms when given, and at or after min_restart_ms
-    when given.
+    when given. Return each listed node's systemd start timestamps (in ns) in
+    that window.
 
     Entries outside that interval or on other nodes are ignored; any entry
     that is not systemd's Started fastpath.service line (with UNIT
@@ -1373,6 +1371,7 @@ def read_restart_journal(
     min_restart_ns = min_restart_ms * 1_000_000 if min_restart_ms is not None else None
     ramp_min_restart_ns = ramp_min_restart_ms * 1_000_000 if ramp_min_restart_ms is not None else None
     seen_ids: set[str] = set()
+    starts_by_node: dict[str, list[int]] = defaultdict(list)
     in_window = 0
     in_ramp = 0
     qualifying = 0
@@ -1411,6 +1410,7 @@ def read_restart_journal(
             )
 
         if node in allowed_nodes and window_start_ns < ts_ns <= window_end_ns:
+            starts_by_node[node].append(ts_ns)
             in_window += 1
             if ramp_min_restart_ns is None or ts_ns >= ramp_min_restart_ns:
                 in_ramp += 1
@@ -1455,6 +1455,7 @@ def read_restart_journal(
         raise Refused(
             f"restart journal has no Started fastpath.service entry for --nodes in ({w_lo}, {w_hi}]"
         )
+    return {node: sorted(ts_list) for node, ts_list in starts_by_node.items()}
 
 
 def read_journal(
@@ -1467,6 +1468,8 @@ def read_journal(
     narrow_end_ms: int | None = None,
     require_compare_close: bool = False,
     reject_pre_start_restarts: bool = False,
+    reject_pool_restarts: bool = False,
+    restart_systemd_starts: dict[str, list[int]] | None = None,
 ) -> tuple[
     SpanTotals,
     dict[str, list[PassLine]],
@@ -1496,7 +1499,6 @@ def read_journal(
             min_ts_ns=min_ts_ns,
             max_ts_ns=max_ts_ns,
             allowed_nodes=allowed_nodes,
-            allow_unlisted_systemd_start=True,
         )
     ):
         pass_match = PASS_TOTAL_RE.search(text)
@@ -1563,12 +1565,32 @@ def read_journal(
         # A leading process started less than SYSTEMD_START_WINDOW_MS after the
         # read begins may have its systemd line before the read, where it
         # cannot be seen, provided no systemd line in the read precedes it.
+        # On a --start pool read, that systemd start must appear for the node
+        # in --restart-journal at or before started_ms within
+        # SYSTEMD_START_WINDOW_MS.
         if (
             proc_starts
             and proc_starts[0][0] < start_line_floor_ms + SYSTEMD_START_WINDOW_MS
             and (not sys_starts or proc_starts[0][0] < sys_starts[0])
         ):
-            proc_starts.pop(0)
+            if restart_systemd_starts is None:
+                proc_starts.pop(0)
+            else:
+                lead_started_ms, lead_proc = proc_starts[0]
+                lead_started_ns = lead_started_ms * 1_000_000
+                node_restart_starts = restart_systemd_starts.get(node, ())
+                if any(
+                    ts_ns <= lead_started_ns
+                    and lead_started_ns - ts_ns <= SYSTEMD_START_WINDOW_MS * 1_000_000
+                    for ts_ns in node_restart_starts
+                ):
+                    proc_starts.pop(0)
+                else:
+                    raise Refused(
+                        f"node {node} process {lead_proc} started_ms {lead_started_ms} "
+                        f"has no matching systemd start in --restart-journal within "
+                        f"{SYSTEMD_START_WINDOW_MS} ms"
+                    )
 
         # Match each process to the latest unmatched systemd start line at or
         # before its started_ms within SYSTEMD_START_WINDOW_MS. Scanning
@@ -1615,6 +1637,23 @@ def read_journal(
         if proc in pass_by_proc:
             _validate_cross_stream(proc, pass_by_proc[proc], slines, start_ms=start_ms, end_ms=end_ms)
 
+    if reject_pool_restarts:
+        for proc, lines in sorted(pass_by_proc.items()):
+            if lines[0].started_ms >= start_ms:
+                raise Refused(
+                    f"node {lines[0].node} process {proc} started at "
+                    f"{format_utc_ms(lines[0].started_ms)!r} (started_ms={lines[0].started_ms}), "
+                    f"at or after pool start {format_utc_ms(start_ms)!r}"
+                )
+        for proc, slines in sorted(settle_by_proc.items()):
+            s_start = next((ln.started_ms for ln in slines if ln.started_ms is not None), None)
+            if s_start is not None and s_start >= start_ms:
+                raise Refused(
+                    f"node {slines[0].node} process {proc} started at "
+                    f"{format_utc_ms(s_start)!r} (started_ms={s_start}), "
+                    f"at or after pool start {format_utc_ms(start_ms)!r}"
+                )
+
     active_pass_procs: set[str] = set()
     active_settle_procs: set[str] = set()
     for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
@@ -1660,9 +1699,10 @@ def read_journal(
     )
 
     for node in nodes:
-        # A node is covered when its processes leave no gap within [S, E),
-        # except for a restart gap of at most 60 seconds beginning at a clean
-        # stop (last=1) and ending at the next process's start.
+        # On --scope hour, a node is covered when its processes leave no gap
+        # within [S, E), except for a restart gap of at most 60 seconds
+        # beginning at a clean stop (last=1) and ending at the next process's
+        # start. On --scope pool, no restart gap is allowed.
         intervals = sorted(intervals_by_node.get(node, ()))
         if not intervals or intervals[0][0] > start_ms:
             first = intervals[0][0] if intervals else end_ms
@@ -1670,7 +1710,7 @@ def read_journal(
         covered, clean = intervals[0][1], intervals[0][2]
         for lo, hi, stopped in intervals[1:]:
             if lo > covered and covered < end_ms and lo > start_ms:
-                if not (clean and lo - covered <= MAX_RESTART_GAP_MS):
+                if not (not reject_pool_restarts and clean and lo - covered <= MAX_RESTART_GAP_MS):
                     raise Refused(f"node {node} has a coverage gap from {covered} to {lo}")
             if hi > covered:
                 covered, clean = hi, stopped
@@ -2118,6 +2158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--previous-end", default=None)
     parser.add_argument("--handoff", default=None, metavar="WEIGHT,START,END")
     parser.add_argument("--ramp", default=None, metavar="START,END")
+    parser.add_argument("--way-back", default=None, metavar="PATH")
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -2164,6 +2205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--handoff is only valid for --scope pool")
             if args.ramp is not None:
                 raise Refused("--ramp is only valid for --scope pool")
+            if args.way_back is not None:
+                raise Refused("--way-back is only valid for --scope pool")
             if args.restart_journal is not None:
                 raise Refused("--restart-journal is only valid with --start on --scope pool")
             if args.start is None or args.end is None:
@@ -2190,11 +2233,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.weight == 0:
                 if args.ramp is not None:
                     raise Refused("--ramp is only valid at positive weights")
+                if args.way_back is not None:
+                    raise Refused("--way-back is only valid at positive weights")
             else:
                 if args.ramp is None:
                     raise Refused(f"--scope pool at --weight {args.weight} requires --ramp")
+                if args.way_back is None:
+                    raise Refused(f"--scope pool at --weight {args.weight} requires --way-back")
                 r0_ms, r1_ms, r0_raw, r1_raw = parse_applied_window(args.ramp, "--ramp")
                 ramp_pair = (r0_raw, r1_raw)
+                if not args.way_back:
+                    raise Refused("--way-back path must not be empty")
+                if os.path.lexists(args.way_back):
+                    wb_path = Path(args.way_back)
+                    try:
+                        wb_content = wb_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        raise Refused(f"cannot read --way-back {wb_path}: {exc}") from exc
+                    w0_raw = wb_content.rstrip("\r\n")
+                    try:
+                        w0_ms = parse_utc_ms(w0_raw)
+                    except Refused as exc:
+                        raise Refused(f"--way-back {wb_path} is {exc}") from exc
+                    if r0_ms <= w0_ms:
+                        raise Refused(
+                            f"--ramp {args.ramp!r} start {r0_raw!r} is not after "
+                            f"--way-back {wb_path} time {w0_raw!r}"
+                        )
 
             if args.closing:
                 if args.next_applied is None:
@@ -2376,8 +2441,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if [h for h, _ in edge_windows] != [h for h, _ in other_windows]:
             raise Refused("edge_lb and other_lb must cover the exact same hours")
 
+        restart_systemd_starts: dict[str, list[int]] | None = None
         if args.restart_journal is not None:
-            read_restart_journal(
+            restart_systemd_starts = read_restart_journal(
                 read_log_files([args.restart_journal]),
                 start_ms=wide_start_ms,
                 nodes=nodes,
@@ -2422,6 +2488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             narrow_end_ms=narrow_end_ms,
             require_compare_close=args.closing and not args.compare,
             reject_pre_start_restarts=args.scope == "pool" and args.start is not None,
+            reject_pool_restarts=args.scope == "pool",
+            restart_systemd_starts=restart_systemd_starts,
         )
         hold_ms: int | None = None
         hold_narrow_end_ms: int | None = None
