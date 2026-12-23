@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-23T03:19:34Z",
+  "generated_at": "2026-12-23T04:55:34Z",
   "model_count": 194,
   "models": [
     {
@@ -4230,7 +4230,8 @@
       "input_token_price_per_m": 600,
       "output_token_price_per_m": 1800,
       "cached_input_token_price_per_m": 120,
-      "pricing_source": "https://api.novita.ai/openai/v1/models"
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "missing_since": "2026-12-23"
     },
     {
       "id": "mindai/macaron-v1-venti",
@@ -4545,7 +4546,8 @@
       "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
-      "cached_input_token_price_per_m": 150
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23"
     },
     {
       "id": "qwen/qwen3.8-2.4t-a95b",
@@ -4710,7 +4712,8 @@
       "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
-      "cached_input_token_price_per_m": 150
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23"
     },
     {
       "id": "inclusionai/ling-3.0-flash-vl",
@@ -4743,7 +4746,8 @@
       "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
-      "cached_input_token_price_per_m": 150
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-expires-on-0910",

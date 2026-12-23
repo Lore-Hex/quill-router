@@ -30,6 +30,8 @@ EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 TODAY = dt.datetime(2026, 12, 19, tzinfo=dt.UTC)
 TOMORROW = TODAY + dt.timedelta(days=1)
 LEASE = dt.timedelta(seconds=followups.CLAIM_SECONDS)
+# How long a row asked for again waits before it may be claimed again.
+PAUSE = dt.timedelta(seconds=followups.ASKED_AGAIN_SECONDS)
 _KEY, _COLUMNS = followups._KEY, followups._COLUMNS
 # What says whether there is work to do, and whose it is.
 _WORK = ("due_at", "pending_since", "claim_id", "claimed_until", "refill_generation", "called_at")
@@ -371,12 +373,15 @@ def a_check_answers_for_no_settle_after_its_claim(table: Table) -> None:
         claim = table.claimed()
         table.now += dt.timedelta(seconds=1)
         table.batch(charged=False)
+        at = table.now
         assert table.queue.finish(claim, made) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
-        assert (claim.row.refill_generation, claim.row.called_at) == (None, table.now)
+        assert (claim.row.refill_generation, claim.row.called_at) == (None, at)
         # One that charged, but was made before the latest.
         table.batch(called_at=table.now - LATER)
         assert table.queue.finish(claim, made) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
         assert (claim.row.refill_generation, claim.row.called_at) == (claim.row.generation, None)
         assert table.queue.finish(claim, MADE) == "finished"
@@ -406,16 +411,39 @@ def a_batch_during_a_check_is_checked_after_it(table: Table) -> None:
         assert not table.claims()
         table.now += dt.timedelta(seconds=2)
         end = MADE if made else Checked("x", LATER)
+        at = table.now
         assert {table.queue.finish(claim, end) for claim in claims.values()} == {"asked_again"}
+        table.now += PAUSE
         again = {window: claim.row for window, claim in table.claims().items()}
         for window, claim in claims.items():
-            since = table.now if made else claim.row.pending_since
-            assert (again[window].due_at, again[window].pending_since) == (table.now, since)
+            since = at if made else claim.row.pending_since
+            assert (again[window].due_at, again[window].pending_since) == (at, since)
             assert again[window].generation == claim.row.generation + 1
         assert [(again[window].total, again[window].refill_generation) for window in ("", "daily")] == [
             (0, again[""].generation), (9, None)]
         table.now += LEASE
         assert {table.queue.finish(claim, MADE) for claim in table.claims().values()} == {"finished"}
+
+
+def a_row_asked_again_waits_before_it_is_claimed_again(table: Table) -> None:
+    """So that a busy workspace's row is not claimed on each look of each worker: the
+    batches that ask for it meanwhile do not end the wait, and the next check takes
+    what they all asked."""
+    table.batch()
+    claim = table.claimed()
+    table.batch()
+    assert table.queue.finish(claim, MADE) == "asked_again"
+    row = table.row()
+    assert row is not None and (row["claim_id"], row["claimed_until"], row["due_at"]) == (
+        None, table.now + PAUSE, table.now)
+    end = table.now + PAUSE
+    table.now = end - dt.timedelta(microseconds=1)
+    table.batch()
+    assert not table.claims()
+    table.now = end
+    claim = table.claimed()
+    assert (claim.row.generation, claim.row.due_at, claim.row.pending_since) == (3, end - PAUSE, end - PAUSE)
+    assert table.queue.finish(claim, MADE) == "finished"
 
 
 def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
@@ -426,14 +454,17 @@ def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
     for charged in (True, False):
         table.batch(charged=charged)
         assert table.queue.finish(claim, MADE) == "asked_again"
+        table.now += PAUSE
         claim = table.claimed()
         assert (claim.row.generation, claim.row.refill_generation) == ((2, 2) if charged else (3, None))
     # One put off is still to be made, whatever comes meanwhile.
     table.batch()
     assert table.queue.finish(claim, MADE) == "asked_again"
+    table.now += PAUSE
     claim = table.claimed()
     table.batch(charged=False)
     assert table.queue.finish(claim, Checked("pending", LATER)) == "asked_again"
+    table.now += PAUSE
     again = table.claimed().row
     assert (again.generation, again.refill_generation) == (5, 4)
 
@@ -817,6 +848,7 @@ CASES = (
     what_the_settle_path_told_of_is_checked_no_more, a_check_put_off_is_due_again_later,
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,
     a_batch_before_the_claim_is_checked_with_it, a_batch_during_a_check_is_checked_after_it,
+    a_row_asked_again_waits_before_it_is_claimed_again,
     a_batch_at_no_cost_asks_for_no_refill, batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
     a_row_that_is_gone_is_nobodys,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
