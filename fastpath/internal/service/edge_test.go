@@ -3365,9 +3365,9 @@ func (r *recordingRing) hasRow(address string) bool {
 }
 
 // TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing: start waits for the
-// edge's pass totals start lines under StartStall before admission takes the
-// node's ring row, and ends the wait without joining or failing when systemd
-// stops the process.
+// edge's pass totals start lines, under a quarter of the parts' StartStall,
+// before admission takes the node's ring row, and ends the wait without
+// joining or failing when systemd stops the process.
 func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 	t.Run("start_line_write_that_never_returns_takes_no_ring_row_and_fails", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
@@ -3391,13 +3391,14 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeClock = func() time.Time { return startedAt }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
-			// Making the edge takes 100 ms, so the parts' StartStall, armed
-			// before it, ends 100 ms before the edge's own: the failure at
-			// 300 ms is the parts' watchdog's.
+			// The lines' limit is a quarter of the parts' StartStall, 300 ms,
+			// from before the edge is made: the failure at 300 ms is start's,
+			// the parts' watchdog not due until 1200 ms and the edge's own
+			// wait, the edge taking 100 ms to make, until 1300 ms.
 			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
 			exited := make(chan int, 2)
 			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
-				300*time.Millisecond
+				1200*time.Millisecond
 
 			done := make(chan error, 1)
 			finished := make(chan struct{})
@@ -3530,7 +3531,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeMade = func(e *edge.Edge) { edgeStarted = e.PassTotalsStarted() }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
-			cfg.startStall = 300 * time.Millisecond
+			cfg.startStall = 1200 * time.Millisecond
 
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
@@ -3632,7 +3633,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.ringStore = ring
 			exited := make(chan int, 2)
 			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
-				300*time.Millisecond
+				1200*time.Millisecond
 
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
@@ -3677,7 +3678,8 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 				t.Fatal("the node took its ring row after systemd stopped the process")
 			}
 
-			time.Sleep(time.Second)
+			// Past the lines' limit and the parts' StartStall.
+			time.Sleep(2 * time.Second)
 			synctest.Wait()
 			p.mu.Lock()
 			err := p.err
@@ -3732,7 +3734,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeClock = func() time.Time { return startedAt }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
-			cfg.failStop, cfg.startStall = 100*time.Millisecond, 300*time.Millisecond
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
 
 			callerCtx, cancelCaller := context.WithCancel(context.Background())
 			p := &parts{caller: callerCtx, armed: make(chan struct{})}
@@ -3781,9 +3783,10 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 				t.Fatal("the node took its ring row though the caller had ended")
 			}
 
-			// Past the parts' StartStall: the watchdog was stopped as start
-			// returned, so it neither failed the process nor ended its parts.
-			time.Sleep(time.Second)
+			// Past the lines' limit and the parts' StartStall: the watchdog
+			// was stopped as start returned, so it neither failed the process
+			// nor ended its parts.
+			time.Sleep(2 * time.Second)
 			synctest.Wait()
 			p.mu.Lock()
 			err := p.err
@@ -3804,7 +3807,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 		})
 	})
 
-	t.Run("lines_that_come_as_the_parts_start_stall_runs_out_take_no_ring_row", func(t *testing.T) {
+	t.Run("lines_that_come_as_their_limit_runs_out_take_no_ring_row", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			stderr := &stuckLog{release: make(chan struct{})}
 			saved := log.Writer()
@@ -3825,19 +3828,11 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 			cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
 			cfg.warm = func() error { return nil }
 			cfg.ringStore = ring
-			cfg.failStop, cfg.startStall = 100*time.Millisecond, 300*time.Millisecond
-			// Making the edge takes 100 ms, so the edge's own wait for its
-			// lines runs out 100 ms after the parts' StartStall does.
+			// The lines' limit is 300 ms, a quarter of the parts' StartStall;
+			// the parts' watchdog is not due until 1200 ms, nor the edge's own
+			// wait until 1300 ms, so what fails the process at 300 ms is start.
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
 			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
-			// The parts' watchdog is held as its stall runs out, as while its
-			// goroutine has yet to run: what fails the process at the
-			// deadline is start itself.
-			held, release := make(chan struct{}, 1), make(chan struct{})
-			releaseOnce := sync.OnceFunc(func() { close(release) })
-			cfg.stallRanOut = func() {
-				held <- struct{}{}
-				<-release
-			}
 
 			callerCtx, cancelCaller := context.WithCancel(context.Background())
 			p := &parts{caller: callerCtx, armed: make(chan struct{})}
@@ -3848,7 +3843,6 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
 			}()
 			t.Cleanup(func() {
-				releaseOnce()
 				cancelCaller()
 				stderr.open()
 				p.cancel()
@@ -3858,22 +3852,18 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 				p.wait()
 			})
 
-			// The lines come as the parts' StartStall runs out.
+			// The lines come as their limit runs out, whichever of the two
+			// the wait takes up.
 			time.Sleep(300 * time.Millisecond)
 			stderr.open()
 			synctest.Wait()
 			select {
-			case <-held:
-			default:
-				t.Fatal("the parts' watchdog did not run out at 300ms")
-			}
-			select {
 			case <-startDone:
 			default:
-				t.Fatal("start did not return once its StartStall had run out")
+				t.Fatal("start did not return once its start lines' limit had run out")
 			}
 			if ring.hasRow(cfg.Address) {
-				t.Fatal("the node took its ring row with lines that came as its StartStall ran out")
+				t.Fatal("the node took its ring row with lines that came as their limit ran out")
 			}
 			p.mu.Lock()
 			err := p.err
@@ -3905,7 +3895,7 @@ func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
 		cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
 		cfg.warm = func() error { return nil }
 		cfg.ringStore = ring
-		cfg.failStop, cfg.startStall = 100*time.Millisecond, 300*time.Millisecond
+		cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
 		callerCtx, cancelCaller := context.WithCancel(context.Background())
 		cfg.edgeLinesWaited = func() { waited(cancelCaller) }
 		p := &parts{caller: callerCtx, armed: make(chan struct{})}

@@ -1402,13 +1402,20 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
     ) in normalized
     assert (
         "The edge starts first among the parts, and the node takes its ring row only once its writes of the "
-        "edge's start lines have returned, within the parts' `StartStall`; the edge's server also waits for them, "
-        "under a `StartStall` of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "edge's start lines have returned, within a quarter of the parts' `StartStall` (one `StartDeadline`), "
+        "which leaves the start's three Spanner calls after them the other three; the edge's server also waits "
+        "for them, under a `StartStall` of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
         "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
         "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
     ) in normalized
     assert "under six minutes" not in normalized
-    assert "as do the edge's start lines whose writes have not returned within theirs" in normalized
+    assert (
+        "A call deaf to its deadline trips a watchdog instead: a warming still under way past `WarmStall` fails "
+        "with `service: the Spanner client's session was not warm within its limit`, a parts' start past "
+        "`StartStall` with `service: the process had not started within its limit`, as do the edge's start lines "
+        "whose writes have not returned within a quarter of it, and either exits within `service.FailStop`, as "
+        "above."
+    ) in normalized
     stalled = normalized.split("### A start that stalls", 1)[1].split("### ", 1)[0]
     assert (
         "A node that restarts again and again with one of these Spanner lines points at Spanner from that node, "
@@ -1468,8 +1475,8 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     ) in normalized
     assert (
         "The node takes its ring row, and the edge serves, only once its writes of the three start lines have "
-        "returned; a write of one that has not returned by `StartStall` fails the process before the node takes "
-        "its ring row, and it then exits as a stalled start does, whether or not its standard error still "
+        "returned; a write of one that has not returned within a quarter of `StartStall` (15 s) fails the process "
+        "before the node takes its ring row, and it then exits as a stalled start does, whether or not its standard error still "
         "drains. A stop (`SIGTERM` or `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and the "
         "node takes no ring row."
     ) in normalized

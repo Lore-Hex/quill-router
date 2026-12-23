@@ -710,8 +710,8 @@ and the read of the request's headers fall outside every phase: a small
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
   writes no totals line. The node takes its ring row, and the edge serves,
   only once its writes of the three start lines have returned; a write of
-  one that has not returned by `StartStall` fails the process before the
-  node takes its ring row, and it then exits as a stalled start does,
+  one that has not returned within a quarter of `StartStall` (15 s) fails
+  the process before the node takes its ring row, and it then exits as a stalled start does,
   whether or not its standard error still drains. A stop (`SIGTERM` or
   `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and
   the node takes no ring row.
@@ -1234,8 +1234,9 @@ the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
 has a minute (`service.StartStall`). The edge starts first among the
 parts, and the node takes its ring row only once its writes of the edge's
-start lines have returned, within the parts' `StartStall`; the edge's server also waits
-for them, under a `StartStall` of its own from when it begins to wait. A
+start lines have returned, within a quarter of the parts' `StartStall`
+(one `StartDeadline`), which leaves the start's three Spanner calls after
+them the other three; the edge's server also waits for them, under a `StartStall` of its own from when it begins to wait. A
 process whose start stalls anywhere exits within the
 sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
 the edge's start lines' `StartStall` and `service.FailStop`, with a second
@@ -1259,7 +1260,7 @@ deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
 the process had not started within its limit`, as do the edge's start
-lines whose writes have not returned within theirs, and either exits within
+lines whose writes have not returned within a quarter of it, and either exits within
 `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
 later read succeeds. A node that restarts again and again with one of these

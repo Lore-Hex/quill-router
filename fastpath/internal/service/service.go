@@ -179,10 +179,6 @@ type Config struct {
 	// lines ends, before start looks at its contexts again: a test's stop
 	// at that moment.
 	edgeLinesWaited func()
-	// stallRanOut, when set, runs as a watchdog's stall (WarmStall's, the
-	// parts' StartStall's) runs out, before it fails the process: a test's
-	// hold on it.
-	stallRanOut func()
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
@@ -648,7 +644,6 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
 	p.exit, p.failStop = cfg.Exit, cmp.Or(cfg.failStop, FailStop)
-	p.stallRanOut = cfg.stallRanOut
 	// The client's session before anything else uses it: no session take
 	// of the process's ever waits, so none is served on an ended context
 	// (which ends the client's session worker for good) and none blocks the
@@ -664,8 +659,14 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		return
 	}
 	stall := cmp.Or(cfg.startStall, StartStall)
-	deadline := time.Now().Add(stall)
 	defer p.watching(stall, ErrStartStalled)()
+	// The edge's start lines get a quarter of the parts' StartStall, one
+	// StartDeadline: the start's three Spanner calls after them (the ring's
+	// join, the members' and the switch's first reads) keep the other three,
+	// so lines that come late fail the process before it takes its ring row,
+	// not after it.
+	linesStall := stall / 4
+	linesDeadline := time.Now().Add(linesStall)
 	// The edge and its pass totals start lines come before the admission node:
 	// one that cannot listen, has no upstream or stalls writing its start
 	// lines fails the process before the node takes its ring row and work
@@ -676,11 +677,14 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		} else {
 			// A stop while the lines are held ends the start here: the node
 			// takes no ring row it would only have to leave.
+			limit := time.NewTimer(time.Until(linesDeadline))
 			select {
 			case <-p.edgeStarted:
+			case <-limit.C:
 			case <-p.ctx.Done():
 			case <-ctx.Done():
 			}
+			limit.Stop()
 			if cfg.edgeLinesWaited != nil {
 				cfg.edgeLinesWaited()
 			}
@@ -688,11 +692,10 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 			if p.ctx.Err() != nil || ctx.Err() != nil {
 				return
 			}
-			// The watchdog runs on a goroutine of its own, so lines that
-			// came as the parts' StartStall ran out can be seen before it
-			// has ended the parts: fail as it does, before the ring row.
-			if !time.Now().Before(deadline) {
-				p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, stall))
+			// Lines that came as their limit ran out are late, whichever case
+			// was chosen.
+			if !time.Now().Before(linesDeadline) {
+				p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, linesStall))
 				return
 			}
 		}
@@ -1023,9 +1026,6 @@ type parts struct {
 	// part runs.
 	exit     func(code int)
 	failStop time.Duration
-	// stallRanOut, when set, runs as a watchdog's stall runs out, before it
-	// fails the process (Config.stallRanOut).
-	stallRanOut func()
 
 	mu  sync.Mutex
 	err error
@@ -1195,12 +1195,7 @@ func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, 
 // returns notes the work watched ended. Set p.exit first, so that the
 // failure arms the process's exit.
 func (p *parts) watching(stall time.Duration, why error) (ended func()) {
-	t := time.AfterFunc(stall, func() {
-		if p.stallRanOut != nil {
-			p.stallRanOut()
-		}
-		p.fail(fmt.Errorf("%w (%v)", why, stall))
-	})
+	t := time.AfterFunc(stall, func() { p.fail(fmt.Errorf("%w (%v)", why, stall)) })
 	return func() { t.Stop() }
 }
 
