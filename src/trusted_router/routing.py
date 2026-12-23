@@ -55,6 +55,7 @@ from trusted_router.errors import api_error
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
@@ -1099,6 +1100,10 @@ def _routing_for_body(
         settings,
         include_fallback_models=prefs.allow_fallbacks,
     )
+    # This is a request constraint, not a rewrite rule. The edge delegates
+    # Peanut to this check even when an alias resolves to the same model.
+    if PEANUT_ID in ids and (body.get("model") != PEANUT_ID or body.get("models") or ids != [PEANUT_ID]):
+        raise api_error(400, "Peanut requires a single exact model", ErrorType.BAD_REQUEST)
     if "pool_model_ids" in overrides:
         prefs = dataclasses.replace(prefs, pool_model_ids=overrides["pool_model_ids"])
     if "sort" in overrides:

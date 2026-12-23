@@ -18,9 +18,21 @@ from trusted_router.catalog_data import (
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     CONFIDENTIAL_AI_NATIVE,
+    PEANUT_ENDPOINT,
+    PEANUT_ID,
+    PEANUT_NATIVE,
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
 )
+
+
+def local_peanut_endpoint(endpoint: ModelEndpoint) -> bool:
+    """The measured gateway is the only operator. No remote Hixtube API."""
+    return (
+        endpoint.provider == "trustedrouter" and endpoint.model_id == PEANUT_ID
+        and endpoint.upstream_id == PEANUT_NATIVE and endpoint.id == PEANUT_ENDPOINT
+        and endpoint.usage_type == "Credits" and endpoint.input_modalities == ("text",)
+    )
 
 
 def phala_managed_embedding(endpoint: ModelEndpoint) -> bool:
@@ -92,6 +104,8 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
 
 
 def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int]) -> bool:
+    if endpoint.model_id == PEANUT_ID:
+        return local_peanut_endpoint(endpoint)
     if PRIVACY_TIER_TRUSTED in requirements and endpoint.provider not in {"tinfoil", "privatemode"}:
         return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
