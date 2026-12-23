@@ -58,7 +58,9 @@ plans and Terraform state out of Git and build contexts.
 2. Use the existing dedicated Terraform backend in `infra/versions.tf`,
    not the router root state. Initialize with `terraform -chdir=infra init
    -reconfigure -lockfile=readonly`. The reader role and views already
-   exist. Stop on a missing state, a proposed replacement, a schema replay
+   exist. `infra/welcome.sql` records the original views and grant; Terraform
+   checks its checksum but never executes it. Changes to the views require a
+   separately reviewed migration. Stop on missing state, a proposed replacement, a schema replay
    or a second scheduler. Review every saved plan before applying.
 3. For sender changes plan with `-var=phase=canary` and `-var=image=...`
    (full registry URL including the digest). Confirm scheduling is paused

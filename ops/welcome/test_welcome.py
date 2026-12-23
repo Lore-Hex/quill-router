@@ -101,6 +101,17 @@ def test_multipart_tracking(step):
     assert "ses:no-track" in msg["Content"]["Simple"]["Body"]["Html"]["Data"]
 
 
+def test_all_production_templates_include_postal_address_and_unsubscribe_once():
+    messages = mailing.messages(False)
+    assert set(messages) == {1, 2, 3, 4}
+    for message in messages.values():
+        body = message["Content"]["Simple"]["Body"]
+        assert set(body) == {"Html", "Text"}
+        for part in body.values():
+            assert part["Data"].count("Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131") == 1
+            assert part["Data"].count(mailing.UNSUB) == 1
+
+
 def test_pinned_welcome_and_reject_unreviewed_links():
     src = (mailing.BASE / "templates" / mailing.FILES[1][0]).read_text()
     assert "utm_campaign=welcome-v1-treatment-1" in str(mailing.render(src, 1, test=False))

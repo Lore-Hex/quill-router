@@ -60,19 +60,22 @@ resource "google_storage_bucket_iam_member" "ledger" {
   }
 }
 
-# The first DDL applied only CREATE ROLE tr_welcome_reader. Retain that
+# The first migration created only the tr_welcome_reader role. Retain that
 # verified role; retire only the failed local provisioner's state marker.
 removed {
   from = terraform_data.views_v1
   lifecycle { destroy = false }
 }
 
-# The provider cannot own individual views. Never adopt or replace the shared database.
+# Record the applied migration without replaying it against the shared database.
 resource "terraform_data" "views_v2" {
   input = filesha256("${path.module}/welcome.sql")
-  lifecycle { prevent_destroy = true }
-  provisioner "local-exec" {
-    command = "gcloud spanner databases ddl update trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --ddl-file=welcome.sql"
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition     = filesha256("${path.module}/welcome.sql") == "6b359f6d2c142b4984dc8d18ced4fe75c4c5f6ac6fa4bb2590208298c7445402"
+      error_message = "The welcome views are a historical snapshot. Use a separately reviewed database migration to change them."
+    }
   }
 }
 
