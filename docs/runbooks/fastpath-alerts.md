@@ -710,8 +710,9 @@ and the read of the request's headers fall outside every phase: a small
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
   writes no totals line. The edge serves no request until the three start
   lines are written; a write of one that has not returned by `StartStall`
-  fails the process, unless it is already leaving, and it then exits as a
-  stalled start does, whether or not its standard error still drains.
+  fails the process, unless systemd is already stopping it (a `SIGUSR1`
+  leave does not count), and it then exits as a stalled start does, whether
+  or not its standard error still drains.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -1201,7 +1202,9 @@ exited by then, another part wedged as well, it logs
 service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
-and exits with code 1 all the same. The Pub/Sub client also stops holding
+and exits with code 1 all the same, at most a second later
+(`service.failStopLogWait`) if that line cannot be written, its standard
+error no longer draining. The Pub/Sub client also stops holding
 a record after five minutes (`maxExtension` in
 `fastpath/internal/settlelog`), a backstop behind the watchdog: a record
 that lapses is delivered again, perhaps to the same member, and a member

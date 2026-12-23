@@ -1003,7 +1003,8 @@ const defaultStopping = 25 * time.Second
 // a part wedged in a call that does not heed its context would keep it
 // running, failed and serving nothing, and systemd restarts a unit only
 // once its process exits. So from the first failure the process has
-// FailStop, and then it exits with code 1 whatever still runs. Its parts
+// FailStop, and then it exits with code 1 whatever still runs, at most
+// failStopLogWait later if its standard error takes no more lines. Its parts
 // let go of what they hold when the failure cancels them, the auditor's
 // subscription its records among it (within its own releaseWait, 15 s), so
 // the exit loses nothing another member needs; 40 s is past that, and
@@ -1114,37 +1115,36 @@ var (
 )
 
 // startLinesWritten waits for the edge's start lines and reports whether
-// they were written before ctx ended. They are part of the start: a write of
-// one that has not returned within stall fails the process with
-// ErrStartStalled, as any stalled start does, so that it exits and systemd
-// starts it again rather than staying up and never serving. The limit is
-// read here, where the wait is, so lines written as it runs out still count,
-// and a process already leaving (its caller's context ended) is not failed
-// for them: a slow write then holds up nothing that leaving does not end.
+// they were written before ctx or the caller's context ended. They are part
+// of the start: a write of one that has not returned within stall fails the
+// process with ErrStartStalled, as any stalled start does, so that it exits
+// and systemd starts it again rather than staying up and never serving. The
+// limit is read here, where the wait is, so lines written as it runs out
+// still count; and the wait ends with the caller's context, systemd's stop,
+// which fails nothing: the process is leaving, and serves no more.
 func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, stall time.Duration) bool {
+	var stopping <-chan struct{}
+	if p.caller != nil {
+		stopping = p.caller.Done()
+	}
 	limit := time.NewTimer(stall)
 	defer limit.Stop()
-	expired := limit.C
-	for {
+	select {
+	case <-written:
+		return true
+	case <-ctx.Done():
+	case <-stopping:
+	case <-limit.C:
 		select {
 		case <-written:
 			return true
-		case <-ctx.Done():
-			return false
-		case <-expired:
-			select {
-			case <-written:
-				return true
-			default:
-			}
-			if p.caller != nil && p.caller.Err() != nil {
-				expired = nil
-				continue
-			}
+		default:
+		}
+		if p.caller == nil || p.caller.Err() == nil {
 			p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, stall))
-			return false
 		}
 	}
+	return false
 }
 
 // watching fails the process with why once stall has passed; what it

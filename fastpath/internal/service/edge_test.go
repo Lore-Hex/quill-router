@@ -2983,8 +2983,9 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 		})
 	})
 
-	// A process already leaving is not failed for a start line still being
-	// written, however long the hand-off keeps its parts running.
+	// A process that systemd begins stopping stops waiting for its start
+	// lines at once, and is not failed for one still being written, however
+	// long the hand-off keeps its parts running.
 	t.Run("leaving_while_a_start_line_is_written_does_not_fail_the_process", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
@@ -3057,6 +3058,15 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 			time.Sleep(100 * time.Millisecond)
 			cancel()
 			<-inHandoff
+			synctest.Wait()
+			if p.ctx.Err() != nil {
+				t.Fatalf("parts context ended before the hand-off finished: %v", p.ctx.Err())
+			}
+			select {
+			case <-edgeLn.closed:
+			default:
+				t.Fatal("the edge still waited for its start lines once systemd began stopping it")
+			}
 			time.Sleep(time.Second)
 			synctest.Wait()
 			p.mu.Lock()
@@ -3315,6 +3325,26 @@ func TestStartLinesWrittenAsTheirLimitRunsOutCount(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("lines written as their limit ran out failed the process: %v", err)
+		}
+	})
+}
+
+// A process that systemd is stopping as the start lines' limit runs out is
+// not failed for them, whichever of the two the wait sees first.
+func TestStartLinesStoppedAsTheirLimitRunsOutFailNothing(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		unwritten := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		err := lifecycle(ctx, func(p *parts) {
+			cancel()
+			for i := range 200 {
+				if p.startLinesWritten(context.Background(), unwritten, 0) {
+					t.Fatalf("unwritten lines counted as written, try %d", i)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("a process stopped as its start lines' limit ran out failed: %v", err)
 		}
 	})
 }

@@ -1416,8 +1416,9 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     ) in normalized
     assert (
         "The edge serves no request until the three start lines are written; a write of one that has not "
-        "returned by `StartStall` fails the process, unless it is already leaving, and it then exits as a "
-        "stalled start does, whether or not its standard error still drains."
+        "returned by `StartStall` fails the process, unless systemd is already stopping it (a `SIGUSR1` leave "
+        "does not count), and it then exits as a stalled start does, whether or not its standard error still "
+        "drains."
     ) in normalized
 
     totals_entries = [
