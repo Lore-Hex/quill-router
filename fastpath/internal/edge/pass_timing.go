@@ -261,19 +261,6 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Close tells the bound pass that the transport is closing Python's
-// connection (see passTrace.connClosed) before the close itself, which on
-// TLS sends a close notification and can wait on it.
-func (c *writeTimedConn) Close() error {
-	c.mu.Lock()
-	pass, attempt := c.pass, c.attempt
-	c.mu.Unlock()
-	if pass != nil {
-		pass.connClosed(attempt)
-	}
-	return c.Conn.Close()
-}
-
 type closeWriter interface {
 	CloseWrite() error
 }
@@ -286,21 +273,6 @@ type closeWriter interface {
 type tunnelEnd struct {
 	closed atomic.Bool
 	broke  func()
-	// pass, on Python's side only, counts each operation pending from before
-	// it begins until its failure, if any, is recorded (see passTrace.pending).
-	pass *passTrace
-}
-
-func (t *tunnelEnd) begin() {
-	if t.pass != nil {
-		t.pass.beginPending()
-	}
-}
-
-func (t *tunnelEnd) end() {
-	if t.pass != nil {
-		t.pass.endPending()
-	}
 }
 
 func (t *tunnelEnd) saw(err error, read bool) {
@@ -316,16 +288,12 @@ type tunnelBody struct {
 }
 
 func (b *tunnelBody) Read(p []byte) (int, error) {
-	b.end.begin()
-	defer b.end.end()
 	n, err := b.ReadWriteCloser.Read(p)
 	b.end.saw(err, true)
 	return n, err
 }
 
 func (b *tunnelBody) Write(p []byte) (int, error) {
-	b.end.begin()
-	defer b.end.end()
 	n, err := b.ReadWriteCloser.Write(p)
 	b.end.saw(err, false)
 	return n, err
@@ -363,8 +331,6 @@ type tunnelCloseWriteBody struct{ *tunnelBody }
 
 // A failed half-close breaks the tunnel; one the side cannot do is its end.
 func (b tunnelCloseWriteBody) CloseWrite() error {
-	b.end.begin()
-	defer b.end.end()
 	err := b.ReadWriteCloser.(closeWriter).CloseWrite()
 	if !errors.Is(err, http.ErrNotSupported) {
 		b.end.saw(err, false)
@@ -382,8 +348,8 @@ func (c tunnelCloseWriteConn) CloseWrite() error {
 	return err
 }
 
-func wrapTunnelBody(b io.ReadWriteCloser, pass *passTrace, broke func()) io.ReadWriteCloser {
-	t := &tunnelBody{ReadWriteCloser: b, end: tunnelEnd{broke: broke, pass: pass}}
+func wrapTunnelBody(b io.ReadWriteCloser, broke func()) io.ReadWriteCloser {
+	t := &tunnelBody{ReadWriteCloser: b, end: tunnelEnd{broke: broke}}
 	if _, ok := b.(closeWriter); ok {
 		return tunnelCloseWriteBody{t}
 	}
@@ -453,17 +419,12 @@ type passTrace struct {
 	wrote, headers            time.Time
 	// interims are the spans in which the proxy forwarded Python's interim
 	// (1xx) answers to the caller, interimFrom the start of one in progress:
-	// Python's phase leaves them out. The first maxInterims are kept as they
-	// were; later ones only as their sum (interimRest) and the start of the
-	// first of them and the end of the last, so an answer with many interims
-	// cannot grow the pass or the scan of it without bound. Python's phase
-	// starts once the request is written, and the kept spans are the earliest,
-	// so the later ones are all Python's to leave out unless more than
-	// maxInterims came before the request was written (see interimWithin).
-	interimFrom                    time.Time
-	interims                       []interval
-	interimRest                    time.Duration
-	interimRestFrom, interimRestTo time.Time
+	// Python's phase leaves them out. Only the first maxInterims are kept, so
+	// an answer with many interims cannot grow the pass or the scan of it
+	// without bound; forwarding any later one counts as Python's, which can
+	// understate added but never overstates it.
+	interimFrom time.Time
+	interims    []interval
 	// reqDone is the outbound request's context's Done while RoundTrip is
 	// running, so writes that begin after cancellation are not recorded as the
 	// request's write. It is fetched before the pass's lock is taken and only
@@ -477,11 +438,6 @@ type passTrace struct {
 	lastWrite    time.Time
 	activeWrites int
 	attempt      uint64
-	// closedAt is when the transport closed the attempt's connection to
-	// Python before Python's final headers, and closedCallerGone whether the
-	// caller had gone then (see connClosed).
-	closedAt         time.Time
-	closedCallerGone bool
 	// reused, wasIdle and idle are the connection's (GotConnInfo).
 	reused, wasIdle bool
 	idle            time.Duration
@@ -509,17 +465,14 @@ type passTrace struct {
 	// it under callerMu. A caller that has gone does not come back, so the
 	// earliest reading is "still there" if any reading is: the pass keeps
 	// "gone" only while every reading kept says so, whichever order the
-	// readings are kept in. pending counts readings begun and not yet kept,
-	// and reads and writes on Python's side of a tunnel begun and not yet
-	// reported (a failed one marks the tunnel broken and reads the caller
-	// before it is uncounted): the pass's end waits for them (pendingDone is
-	// signalled when the count falls to zero), so nothing begun before it is
-	// lost behind it.
+	// readings are kept in. callerReading counts readings made and not yet
+	// kept: the pass's end waits for them (callerKept is signalled when the
+	// count falls to zero), so no reading made before it is lost.
 	callerMu        sync.Mutex
 	callerDone      bool
 	callerDoneKnown bool
-	pending         int
-	pendingDone     *sync.Cond
+	callerReading   int
+	callerKept      *sync.Cond
 	// callerWriteFailed is read without the lock, with the request's
 	// context, before the lock is taken.
 	callerWriteFailed atomic.Bool
@@ -654,93 +607,35 @@ func (p *passTrace) markCallerWriteFailed() {
 // on the pass, and none of the pass's locks is held while the context is
 // read. The earliest reading is the one the pass keeps (see callerDone).
 func (p *passTrace) knowCaller(ctx context.Context) {
-	p.beginPending()
+	p.callerMu.Lock()
+	p.callerReading++
+	p.callerMu.Unlock()
 	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
 	p.callerMu.Lock()
-	p.keepReadingLocked(gone)
-	p.endPendingLocked()
-	p.callerMu.Unlock()
-}
-
-// keepReadingLocked keeps one reading of the caller (see callerDone).
-func (p *passTrace) keepReadingLocked(gone bool) {
 	if p.callerDoneKnown {
 		p.callerDone = p.callerDone && gone
 	} else {
 		p.callerDone, p.callerDoneKnown = gone, true
 	}
-}
-
-// beginPending counts a reading of the caller, or an operation on Python's
-// side of a tunnel, as begun (see pending).
-func (p *passTrace) beginPending() {
-	p.callerMu.Lock()
-	p.pending++
+	p.callerReading--
+	if p.callerReading == 0 && p.callerKept != nil {
+		p.callerKept.Broadcast()
+	}
 	p.callerMu.Unlock()
 }
 
-func (p *passTrace) endPending() {
+// awaitCallerReadings waits until every reading of the caller made so far
+// is kept, as the pass's end does before it counts the pass: a reading made
+// on another goroutine (a tunnel's copier) is then never lost behind it.
+func (p *passTrace) awaitCallerReadings() {
 	p.callerMu.Lock()
-	p.endPendingLocked()
-	p.callerMu.Unlock()
-}
-
-func (p *passTrace) endPendingLocked() {
-	p.pending--
-	if p.pending == 0 && p.pendingDone != nil {
-		p.pendingDone.Broadcast()
-	}
-}
-
-// connClosed notes the transport closing Python's connection for this
-// attempt before Python's final headers came: Python's answer failed, or the
-// caller went and the transport gave up on it. The transport tells the
-// caller only after the close, which can take seconds, so the pass's outcome
-// is known now: the caller's state is read now (after the time is taken,
-// with no lock held), and kept at the pass's end if no later attempt began.
-// When the caller was still there, Python's phase ends here, and the close
-// and the edge's own answer after it are the edge's time.
-func (p *passTrace) connClosed(attempt uint64) {
-	p.beginPending()
-	defer p.endPending()
-	p.mu.Lock()
-	done, ok := p.reqDone, p.attempt == attempt && p.headers.IsZero() && p.closedAt.IsZero()
-	p.mu.Unlock()
-	if !ok {
-		return
-	}
-	now := p.now()
-	gone := p.callerWriteFailed.Load() || isClosed(done)
-	p.mu.Lock()
-	if p.attempt == attempt && p.headers.IsZero() && p.closedAt.IsZero() {
-		p.closedAt, p.closedCallerGone = now, gone
-	}
-	p.mu.Unlock()
-}
-
-// awaitPending waits until everything counted in pending so far is done, as
-// the pass's end does before it counts the pass: a reading or a tunnel's
-// failure on another goroutine (a copier the proxy does not wait for) is then
-// never lost behind it. A tunnel's operations end once the proxy has closed
-// the tunnel, which it does as it returns. It gives the time the wait began,
-// or the zero time when there was nothing to wait for.
-func (p *passTrace) awaitPending() time.Time {
-	p.callerMu.Lock()
-	waiting := p.pending > 0
-	p.callerMu.Unlock()
-	if !waiting {
-		return time.Time{}
-	}
-	began := p.now()
-	p.callerMu.Lock()
-	for p.pending > 0 {
-		if p.pendingDone == nil {
-			p.pendingDone = sync.NewCond(&p.callerMu)
+	for p.callerReading > 0 {
+		if p.callerKept == nil {
+			p.callerKept = sync.NewCond(&p.callerMu)
 		}
-		p.pendingDone.Wait()
+		p.callerKept.Wait()
 	}
 	p.callerMu.Unlock()
-	return began
 }
 
 // knowUpgradeRejected reads the caller once a 101 that the proxy will drop is
@@ -757,12 +652,14 @@ func (p *passTrace) knowUpgradeRejected(req *http.Request, resp *http.Response) 
 }
 
 // markTunnelBroke records a failure on Python's side of a 101 tunnel, and
-// the caller's state then, when the pass's outcome is known.
+// the caller's state then, when the pass's outcome is known. The mark comes
+// first, so a pass's end that waits for this reading (see callerReading)
+// sees the failure too.
 func (p *passTrace) markTunnelBroke(ctx context.Context) {
-	p.knowCaller(ctx)
 	p.mu.Lock()
 	p.tunnelBroke = true
 	p.mu.Unlock()
+	p.knowCaller(ctx)
 }
 
 // markAnswerDropped records that the proxy dropped Python's answer and
@@ -823,9 +720,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 			p.reused, p.wasIdle, p.idle = false, false, 0
 			p.wrote, p.lastWrite, p.activeWrites = time.Time{}, time.Time{}, 0
 			p.interimFrom, p.interims = time.Time{}, nil
-			p.interimRest, p.interimRestFrom, p.interimRestTo = 0, time.Time{}, time.Time{}
 			p.priorWriteErrors, p.writeFailed = p.writeErrors, false
-			p.closedAt, p.closedCallerGone = time.Time{}, false
 			p.attempt++
 			p.mu.Unlock()
 			if prev != nil {
@@ -912,7 +807,11 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 		// Runs before the proxy's own hook forwards the interim answer;
 		// forward's hook, after it, ends the span.
 		Got1xxResponse: func(int, textproto.MIMEHeader) error {
-			p.at(func(now time.Time) { p.interimFrom = now })
+			p.at(func(now time.Time) {
+				if len(p.interims) < maxInterims {
+					p.interimFrom = now
+				}
+			})
 			return nil
 		},
 	}
@@ -927,57 +826,33 @@ const maxInterims = 16
 func (p *passTrace) endInterim() {
 	p.at(func(now time.Time) {
 		if !p.interimFrom.IsZero() {
-			if len(p.interims) < maxInterims {
-				p.interims = append(p.interims, interval{p.interimFrom, now})
-			} else {
-				if p.interimRestFrom.IsZero() {
-					p.interimRestFrom = p.interimFrom
-				}
-				p.interimRest += span(p.interimFrom, now)
-				p.interimRestTo = now
-			}
+			p.interims = append(p.interims, interval{p.interimFrom, now})
 			p.interimFrom = time.Time{}
 		}
 	})
 }
 
 // interimWithin is how much of [from, to] the proxy spent forwarding interim
-// answers, a forward still in progress running to to. The spans past
-// maxInterims count whole when they all began at or after from; when some
-// began before it (more than maxInterims interims before the request was
-// written), they count at most their sum and at most from to the last one's
-// end, which may leave out of Python's phase some of their time before from.
+// answers, a forward still in progress running to to.
 func (p *passTrace) interimWithin(from, to time.Time) time.Duration {
-	var in time.Duration
-	for _, sp := range p.interims {
-		in += spanWithin(sp, from, to)
+	spans := p.interims
+	if !p.interimFrom.IsZero() {
+		spans = append(slices.Clip(spans), interval{p.interimFrom, to})
 	}
-	if p.interimRest > 0 {
-		if !p.interimRestFrom.Before(from) {
-			in += p.interimRest
-		} else {
-			in += min(p.interimRest, spanWithin(interval{from, p.interimRestTo}, from, to))
+	var in time.Duration
+	for _, sp := range spans {
+		a, b := sp.from, sp.to
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(to) {
+			b = to
+		}
+		if b.After(a) {
+			in += b.Sub(a)
 		}
 	}
-	if !p.interimFrom.IsZero() {
-		in += spanWithin(interval{p.interimFrom, to}, from, to)
-	}
 	return in
-}
-
-// spanWithin is how much of sp lies in [from, to].
-func spanWithin(sp interval, from, to time.Time) time.Duration {
-	a, b := sp.from, sp.to
-	if a.Before(from) {
-		a = from
-	}
-	if b.After(to) {
-		b = to
-	}
-	if b.After(a) {
-		return b.Sub(a)
-	}
-	return 0
 }
 
 // passPhases is a pass's time, by phase and in all, with what its
@@ -1058,13 +933,8 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 		wrote = p.headers
 	}
 	// The python phase ends at Python's final response headers, never before
-	// the write's end. With none, it ends where Python's connection was closed
-	// while the caller was still there: Python failed, and what came after is
-	// the edge's (connClosed).
+	// the write's end.
 	pythonEnd := p.headers
-	if pythonEnd.IsZero() && !p.closedCallerGone {
-		pythonEnd = p.closedAt
-	}
 	if !pythonEnd.IsZero() && !wrote.IsZero() && pythonEnd.Before(wrote) {
 		pythonEnd = wrote
 	}
@@ -1300,31 +1170,20 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
 	p.knowCaller(ctx)
-	// The pass ended before the wait: what it waits for is the proxy's own
-	// close of a tunnel, which adds nothing to the caller's request.
-	ended := p.awaitPending()
+	p.awaitCallerReadings()
 	p.mu.Lock()
 	if !p.entered {
 		p.mu.Unlock()
 		return
 	}
-	closed, closedGone := !p.closedAt.IsZero(), p.closedCallerGone
 	p.mu.Unlock()
-	if closed {
-		p.callerMu.Lock()
-		p.keepReadingLocked(closedGone)
-		p.callerMu.Unlock()
-	}
 
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	p.mu.Lock()
 	done := pt.now()
-	if ended.IsZero() || ended.After(done) {
-		ended = done
-	}
-	p.ended = ended
-	s := p.phasesLocked(ended)
+	p.ended = done
+	s := p.phasesLocked(done)
 	p.mu.Unlock()
 	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed || s.tunnelBroke || s.answerDropped)
 }
@@ -1979,7 +1838,7 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 			ctx := r.Context()
-			resp.Body = wrapTunnelBody(rwc, p, func() { p.markTunnelBroke(ctx) })
+			resp.Body = wrapTunnelBody(rwc, func() { p.markTunnelBroke(ctx) })
 		}
 	} else if resp.Body != nil && resp.Body != http.NoBody {
 		resp.Body = &passResponseBody{ReadCloser: resp.Body, pass: p, ctx: r.Context()}

@@ -607,16 +607,22 @@ and the read of the request's headers fall outside every phase: a small
     since the edge cannot tell whether Python saw it, so `added` may
     overstate such a pass but never understates it)
     and `response_ms` (the final headers to the answer written back, or to
-    the abort, plus that 1xx forwarding). A phase whose end never came takes
+    the abort, plus that 1xx forwarding; only the first 16 interim answers'
+    forwarding is kept, and any later one's counts in `python_ms`, so `added`
+    may understate such a pass but never overstates it). A phase whose end
+    never came takes
     the rest. So a pass whose caller's request is cancelled while it waits
     for Python's final headers keeps the rest in `python_ms`, Go's transport
     closing its connection to Python included (a TLS close can take a second
     or more): once the caller has gone, nothing more is added to its request,
-    so none of that time counts in `added`, and the pass is not `cut`. When
-    Python's answer fails first (Go's transport closes the connection before
-    any final headers while the caller is still there), `python_ms` ends at
-    that close: the close and the edge's own answer after it count in
-    `added`, and the pass is `cut` even if the caller leaves during the close.
+    so none of that time counts in `added`, and the pass is not `cut`. Go's
+    transport also reports a failure of Python's answer (headers it cannot
+    read, or a body that breaks off) only after it has closed that
+    connection, so the pass takes the caller's state and Python's end when
+    Go reports it: a caller that leaves during that close is read as gone and
+    the pass is not `cut`, and the close counts in `python_ms`. That needs
+    Python's answer to fail and the close to be slow (a TLS close
+    notification is a small write the kernel normally takes at once).
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat
@@ -725,7 +731,12 @@ and the read of the request's headers fall outside every phase: a small
     read, a write or a half-close on it fails: on Python's side as a failed
     read of Python's answer, on the caller's side as a failed write to the
     caller. A side's end, a half-close the side cannot do, or a failure after
-    the proxy closed that side, is not a failure. A 101 the proxy does not
+    the proxy closed that side, is not a failure. Go's proxy returns when the
+    first side ends, without waiting for the other, and closes Python's side
+    as it returns, so a failure on Python's side that its copier has not
+    marked by the time the pass ends is not counted (a mark made while its
+    reading of the caller is in flight is). The gateway's settles never ask
+    for a tunnel. A 101 the proxy does not
     switch to (an `Upgrade` other than the one asked for) or cannot complete
     (a failed hijack, or a 101 it cannot write to the caller) counts the pass
     aborted with Python's status. The proxy answers the first two with its
