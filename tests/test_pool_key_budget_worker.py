@@ -35,6 +35,7 @@ from trusted_router.token_auction.book import (
     key_release_idempotency_key,
 )
 from trusted_router.token_auction.ledger import (
+    AUCTION_HOLD_KIND,
     AuctionLedgerWorker,
     DrainReport,
     HoldOutcome,
@@ -445,12 +446,14 @@ def test_key_disabled_before_the_hold_refuses_the_order(env: LedgerEnv) -> None:
     assert _available(store, ws) == 1_000_000
 
 
-def test_a_key_booking_runs_the_budget_alert_check_once(
+def test_a_key_booking_runs_the_budget_alert_check(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Pool usage counts toward an alert-only key's budget, so booking an
     order to the key runs the same alert check an ordinary settle does:
-    after the hold commits, once per hold, never for a refusal."""
+    after the hold commits, and again on each retry of it (the first answer
+    may have been lost before the check ran), never for a refusal. The
+    check itself tells of each window once."""
     store = InMemoryStore()
     ws, key = _buyer(store, limit_daily_microdollars=5_000, budget_alert_only=True)
     calls: list[tuple[str, str]] = []
@@ -460,7 +463,8 @@ def test_a_key_booking_runs_the_budget_alert_check_once(
         assert ledger.hold(
             workspace_id=ws, amount_microdollars=6_000, event_id=event, pool_key_hash=key.hash
         ) is HoldOutcome.ACCEPTED
-    assert calls == [(ws, key.hash)]
+    assert calls == [(ws, key.hash)] * 2
+    calls.clear()
     # A plain hold (no key), a refused key hold and a failing check change nothing.
     assert ledger.hold(
         workspace_id=ws, amount_microdollars=1, event_id=hold_event_id("0123456789ab", "ord-plain")
@@ -472,7 +476,7 @@ def test_a_key_booking_runs_the_budget_alert_check_once(
         workspace_id=ws, amount_microdollars=1_000,
         event_id=hold_event_id("0123456789ab", "ord-refused"), pool_key_hash=capped.hash,
     ) is HoldOutcome.REFUSED
-    assert len(calls) == 1
+    assert calls == []
 
     def broken(_w: str, _k: str) -> None:
         raise RuntimeError("mail down at smtp-sentinel-8231")
@@ -512,7 +516,16 @@ def test_a_key_booking_runs_the_budget_alert_check_once(
         limit_daily_microdollars=5_000, budget_alert_only=True,
     )
     hooked = StoreAuctionLedger(STORE, on_key_booked=service_mod._budget_alerts(Settings(environment="test")))
-    for order_id in ("ord-alert-1", "ord-alert-2"):
+    # The first hold commits but its answer is lost before the check runs
+    # (the store is called as the ledger would, and nothing follows); the
+    # worker's retry finds it held and runs the check then.
+    lost = hold_event_id("0123456789ab", "ord-alert-1")
+    assert STORE.debit_workspace_guarded(
+        owner_ws, 6_000, lost, kind=AUCTION_HOLD_KIND, remember_refusal=True,
+        pool_key_hash=alert_key.hash,
+    ) == "accepted"
+    assert mail.sent == []
+    for order_id in ("ord-alert-1", "ord-alert-1", "ord-alert-2"):
         assert hooked.hold(
             workspace_id=owner_ws, amount_microdollars=6_000,
             event_id=hold_event_id("0123456789ab", order_id), pool_key_hash=alert_key.hash,

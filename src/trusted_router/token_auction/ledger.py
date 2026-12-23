@@ -445,7 +445,10 @@ class StoreAuctionLedger:
         # in the dedicated ``auction_hold:<book_id>:<order_id>`` namespace that
         # nothing else uses.
         if result in ("accepted", "duplicate"):
-            if result == "accepted" and pool_key_hash is not None and self._on_key_booked:
+            # A duplicate too: its first attempt may have committed and lost
+            # its answer before the hook ran. The alerts mark each window they
+            # have told of, so a second check sends nothing twice.
+            if pool_key_hash is not None and self._on_key_booked:
                 try:
                     self._on_key_booked(workspace_id, pool_key_hash)
                 except Exception as exc:
