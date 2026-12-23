@@ -9,6 +9,7 @@ deletion.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import pytest
@@ -184,7 +185,8 @@ def test_a_pool_order_booked_after_the_reshard_check_stops_it(monkeypatch: pytes
     store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
     checked = admin.inspect_key_usage_reshard(store, key.hash, 2, preserve_open_holds=True)
     assert checked.ready
-    monkeypatch.setattr(admin, "inspect_key_usage_reshard", lambda *_a, **_k: checked)
+    # A fresh copy each time: a refusal appends its reason to the result.
+    monkeypatch.setattr(admin, "inspect_key_usage_reshard", lambda *_a, **_k: copy.deepcopy(checked))
     assert StoreAuctionLedger(store).hold(
         workspace_id=key.workspace_id, amount_microdollars=600,
         event_id=hold_event_id(BOOK, "ord-late"), pool_key_hash=key.hash,
