@@ -805,28 +805,24 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 			return ctx.Err() == nil && (p.caller == nil || p.caller.Err() == nil)
 		}
 		if canServe() {
-			select {
-			case <-e.PassTotalsStarted():
-				if canServe() {
-					served := make(chan error, 1)
-					go func() { served <- srv.Serve(ln) }()
-					var err error
-					select {
-					case err = <-served:
-					case <-ctx.Done():
-						stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
-						_ = srv.Shutdown(stopping)
-						cancel()
-						err = <-served
-					}
-					// A server that failed, not one shut down, fails the process at
-					// once, whatever the context did meanwhile; either way it is
-					// closed, its connections with it, and its handlers waited for.
-					if !errors.Is(err, http.ErrServerClosed) {
-						p.fail(fmt.Errorf("service: edge: %w", err))
-					}
+			if p.startLinesWritten(ctx, e.PassTotalsStarted(), cmp.Or(cfg.startStall, StartStall)) && canServe() {
+				served := make(chan error, 1)
+				go func() { served <- srv.Serve(ln) }()
+				var err error
+				select {
+				case err = <-served:
+				case <-ctx.Done():
+					stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
+					_ = srv.Shutdown(stopping)
+					cancel()
+					err = <-served
 				}
-			case <-ctx.Done():
+				// A server that failed, not one shut down, fails the process at
+				// once, whatever the context did meanwhile; either way it is
+				// closed, its connections with it, and its handlers waited for.
+				if !errors.Is(err, http.ErrServerClosed) {
+					p.fail(fmt.Errorf("service: edge: %w", err))
+				}
 			}
 		}
 		_ = srv.Close()
@@ -1007,7 +1003,8 @@ const defaultStopping = 25 * time.Second
 // a part wedged in a call that does not heed its context would keep it
 // running, failed and serving nothing, and systemd restarts a unit only
 // once its process exits. So from the first failure the process has
-// FailStop, and then it exits with code 1 whatever still runs. Its parts
+// FailStop, and then it exits with code 1 whatever still runs, at most
+// failStopLogWait later if its standard error takes no more lines. Its parts
 // let go of what they hold when the failure cancels them, the auditor's
 // subscription its records among it (within its own releaseWait, 15 s), so
 // the exit loses nothing another member needs; 40 s is past that, and
@@ -1039,6 +1036,10 @@ func settleDrainBound(failStop, stopping time.Duration) time.Duration {
 	return bound
 }
 
+// failStopLogWait is how long the exit FailStop arms waits for its line to
+// be written before it exits without it.
+const failStopLogWait = time.Second
+
 // fail ends the process with err, the first failure kept; the first arms
 // the process's exit (FailStop).
 func (p *parts) fail(err error) {
@@ -1051,7 +1052,17 @@ func (p *parts) fail(err error) {
 	if first && p.exit != nil {
 		exit, stop := p.exit, p.failStop
 		time.AfterFunc(stop, func() {
-			log.Printf("service: the process had not stopped %v after its failure (%v); exiting", stop, err)
+			// The line goes beside the exit, not before it: a process whose
+			// standard error has stopped draining still exits.
+			logged := make(chan struct{})
+			go func() {
+				log.Printf("service: the process had not stopped %v after its failure (%v); exiting", stop, err)
+				close(logged)
+			}()
+			select {
+			case <-logged:
+			case <-time.After(failStopLogWait):
+			}
 			exit(1)
 		})
 	}
@@ -1102,6 +1113,39 @@ var (
 	ErrWarmStalled = errors.New("service: the Spanner client's session was not warm within its limit, its " +
 		"deadline notwithstanding")
 )
+
+// startLinesWritten waits for the edge's start lines and reports whether
+// they were written before ctx or the caller's context ended. They are part
+// of the start: a write of one that has not returned within stall fails the
+// process with ErrStartStalled, as any stalled start does, so that it exits
+// and systemd starts it again rather than staying up and never serving. The
+// limit is read here, where the wait is, so lines written as it runs out
+// still count; and the wait ends with the caller's context, systemd's stop,
+// which fails nothing: the process is leaving, and serves no more.
+func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, stall time.Duration) bool {
+	var stopping <-chan struct{}
+	if p.caller != nil {
+		stopping = p.caller.Done()
+	}
+	limit := time.NewTimer(stall)
+	defer limit.Stop()
+	select {
+	case <-written:
+		return true
+	case <-ctx.Done():
+	case <-stopping:
+	case <-limit.C:
+		select {
+		case <-written:
+			return true
+		default:
+		}
+		if p.caller == nil || p.caller.Err() == nil {
+			p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, stall))
+		}
+	}
+	return false
+}
 
 // watching fails the process with why once stall has passed; what it
 // returns notes the work watched ended. Set p.exit first, so that the

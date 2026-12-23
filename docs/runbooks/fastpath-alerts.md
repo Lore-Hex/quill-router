@@ -708,7 +708,11 @@ and the read of the request's headers fall outside every phase: a small
   each timer's running totals since the process started, written whole at once
   when the writer starts (`last=0`), every minute whether or not any pass came
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
-  writes no totals line.
+  writes no totals line. The edge serves no request until the three start
+  lines are written; a write of one that has not returned by `StartStall`
+  fails the process, unless systemd is already stopping it (a `SIGUSR1`
+  leave does not count), and it then exits as a stalled start does, whether
+  or not its standard error still drains.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -786,8 +790,8 @@ and the read of the request's headers fall outside every phase: a small
     each answer whole, does not do; a failed write of the last means the
     caller has gone; the third needs another connection's close to stall
     under the pool's lock.
-  - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
-    which implements the journal span bounds directly in code.
+  - The totals are for the settle route's weight gate, which PR #3818 adds and
+    which is not merged yet.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so a request never waits for a timing or proxy
@@ -1198,7 +1202,9 @@ exited by then, another part wedged as well, it logs
 service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
-and exits with code 1 all the same. The Pub/Sub client also stops holding
+and exits with code 1 all the same, at most a second later
+(`service.failStopLogWait`) if that line cannot be written, its standard
+error no longer draining. The Pub/Sub client also stops holding
 a record after five minutes (`maxExtension` in
 `fastpath/internal/settlelog`), a backstop behind the watchdog: a record
 that lapses is delivered again, perhaps to the same member, and a member
@@ -1224,10 +1230,13 @@ creations, watched for 2 min 15 s (`service.WarmStall`). Then its parts
 start: the Spanner calls they make before they run (the ring row's join,
 the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
-has a minute (`service.StartStall`). A process whose start stalls
-anywhere exits within the sum of the four (the first budget, `WarmStall`,
-`StartStall` and `service.FailStop`): under six minutes for a node's two or
-three secret reads. Without these bounds a stalled read held the start
+has a minute (`service.StartStall`). The edge, which starts among the
+parts, then has a `StartStall` of its own from when it begins to wait for
+its start lines. A process whose start stalls anywhere exits within the
+sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
+the edge's start lines' `StartStall` and `service.FailStop`, with a second
+more if its standard error does not drain): under seven minutes for a
+node's two or three secret reads. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
@@ -1243,7 +1252,8 @@ five seconds later, with a Spanner client of its own. A call deaf to its
 deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
-the process had not started within its limit`, and either exits within
+the process had not started within its limit`, as do the edge's start
+lines not written within theirs, and either exits within
 `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
 later read succeeds. A node that restarts again and again this way points
