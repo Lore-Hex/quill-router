@@ -237,12 +237,31 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     assert _settled(store, book, "ord-n") == 0
     assert _available(store, ws) == 1_000_000
 
-    # Switching key budgets off later does not rename an open order's release.
+    # Switching key budgets off later does not rename an open order's release,
+    # and a worker beside the switched-off book still closes the key side.
     off = AuctionBook(env.pool)
+    on_worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
     _place(book, "ord-m", ws, key, 10_000)
+    assert on_worker.drain().hold.applied == 1
+    assert _key(store, key) == (0, 10_000)
     off.cancel_order("ord-m")
     names = [r.idempotency_key for r in off.list_order_outbox("ord-m")]
     assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
+    assert AuctionLedgerWorker(off, StoreAuctionLedger(store)).drain().release.applied == 1
+    assert _key(store, key) == (0, 0)
+    assert _available(store, ws) == 1_000_000
+
+    # And the reverse: an order placed as a plain hold while the setting was
+    # off is closed as one by a book and worker with it on. Its key is
+    # untouched throughout.
+    _place(off, "ord-p", ws, key, 10_000)
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-p")] == ["hold:ord-p"]
+    assert on_worker.drain().hold.applied == 1
+    assert (_key(store, key), _available(store, ws)) == ((0, 0), 990_000)
+    book.cancel_order("ord-p")
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-p")] == ["hold:ord-p", "release:ord-p"]
+    assert on_worker.drain().release.applied == 1
+    assert (_key(store, key), _available(store, ws)) == ((0, 0), 1_000_000)
 
 
 def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.LogCaptureFixture) -> None:
@@ -558,12 +577,13 @@ def test_a_key_booking_runs_the_budget_alert_check(
     service_mod._budget_alerts(Settings(environment="test"))(owner_ws, alert_key.hash)
 
 
-def test_the_budget_alert_check_runs_after_the_hold_answers(
+def test_the_budget_alert_check_does_not_hold_up_the_hold(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The service's hook only hands the check to the post-commit runner, so
-    a hold whose check would wait on mail answers first. The check runs
-    later, and a failure in it is logged in fixed text."""
+    """The service's hook only submits the check to the post-commit runner,
+    so the hold answers without waiting for it (here the runner holds the
+    check until the test runs it). A failure in the check is logged in
+    fixed text."""
     from collections.abc import Callable
 
     from trusted_router import post_commit

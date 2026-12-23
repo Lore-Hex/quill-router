@@ -418,7 +418,11 @@ def test_ordinary_requests_and_pool_orders_racing_share_the_key_exactly(
         kind, name = job
         barrier.wait()
         if kind == "pool":
-            return _hold(store, workspace_id, key, 400, name) is HoldOutcome.ACCEPTED
+            outcome = _hold(store, workspace_id, key, 400, name)
+            # Every hold is answered: a short balance or a store error
+            # (UNANSWERED) would make this race prove nothing.
+            assert outcome in (HoldOutcome.ACCEPTED, HoldOutcome.REFUSED), outcome
+            return outcome is HoldOutcome.ACCEPTED
         return _ordinary(store, workspace_id, key, 400)
 
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
@@ -431,6 +435,29 @@ def test_ordinary_requests_and_pool_orders_racing_share_the_key_exactly(
     assert _available(store, workspace_id) == 10_000 - 400 * pool_in - (
         400 * ordinary_in if hasattr(store, "authorize_gateway_typed") else 0
     )
+
+
+@pytest.mark.parametrize("first", ["ordinary", "pool"])
+def test_an_ordinary_request_and_a_pool_order_see_each_other(
+    store: Store, workspace_id: str, unique: str, first: str
+) -> None:
+    """Either order of arrival: an open ordinary request leaves the Pool
+    order only the room it has left, and a booked Pool order does the same
+    for an ordinary request. 600 and 500 cannot both fit a 1,000 limit;
+    600 and 400 can."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=1_000)
+    if first == "ordinary":
+        assert _ordinary(store, workspace_id, key, 600)
+        assert _hold(store, workspace_id, key, 500, hold_event_id(unique, "ord-late")) is HoldOutcome.REFUSED
+        assert _hold(store, workspace_id, key, 400, hold_event_id(unique, "ord-fits")) is HoldOutcome.ACCEPTED
+    else:
+        assert _hold(store, workspace_id, key, 600, hold_event_id(unique, "ord-first")) is HoldOutcome.ACCEPTED
+        assert not _ordinary(store, workspace_id, key, 500)
+        assert _ordinary(store, workspace_id, key, 400)
+    after = _counters(store, workspace_id, key)
+    assert after["usage"] + after["reserved"] == 1_000
+    assert after["usage"] == (400 if first == "ordinary" else 600)
 
 
 def test_two_closes_of_one_order_at_once_close_it_once(
@@ -472,10 +499,16 @@ def test_a_relaxed_window_counts_open_requests_only_once_booked(
     daily limit, and the day can end over it (approximate admission). A
     strict window counts the open request too, and refuses the order."""
     _funded(store, workspace_id, unique)
-    relaxed = _key(store, workspace_id, limit_daily_microdollars=1_000)
+    # A lifetime limit too, so the ordinary request holds its 700 on the key
+    # (a relaxed window alone reserves nothing) and the order must see it.
+    relaxed = _key(
+        store, workspace_id, limit_microdollars=100_000, limit_daily_microdollars=1_000
+    )
     assert _ordinary(store, workspace_id, relaxed, 700)
+    assert _counters(store, workspace_id, relaxed)["reserved"] == 700
     assert _hold(store, workspace_id, relaxed, 400, hold_event_id(unique, "ord-relaxed")) is HoldOutcome.ACCEPTED
-    assert _counters(store, workspace_id, relaxed)["daily"] == 400
+    after = _counters(store, workspace_id, relaxed)
+    assert (after["daily"], after["reserved"]) == (400, 700)
 
     strict = _key(store, workspace_id, limit_daily_microdollars=1_000, budget_strict=True)
     assert _ordinary(store, workspace_id, strict, 700)

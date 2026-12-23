@@ -539,17 +539,23 @@ def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
     """Email a key's alert-only budget crossings once a Pool order is booked
     to it, as a settle does for an ordinary request.
 
-    The hook only hands the check to the bounded post-commit runner
+    The hook only submits the check to the bounded post-commit runner
     (``post_commit.POST_COMMIT``, as an ordinary settle's alert check runs
-    after its response), so a slow mail server never holds up the hold's
-    answer or the ledger drain behind it. Like the ordinary check it is best
-    effort: the runner drops it when full, and the key's next booking in the
-    same window checks again. Each window is told of once whoever checks."""
+    after its response) and never waits for it, so a slow mail server does
+    not hold up the hold's answer or the ledger drain behind it. The check
+    may run before or after the hold answers. It reads the key's usage when
+    it runs: normally soon after the booking, when the whole hold counts; if
+    the order has ended by then, only what the order spent counts, so a hold
+    that crossed a threshold but spent less may send nothing. Like the
+    ordinary check it is best effort: the runner drops it when full or
+    shutting down, and the key's next booking in the same window checks
+    again. A window is marked once told of, so a later check does not repeat
+    it; two checks running at the same moment may both send."""
 
     def pool_budget_alert_check(workspace_id: str, key_hash: str) -> None:
-        from trusted_router.services.budget_alerts import maybe_send_budget_alerts
-
         try:
+            from trusted_router.services.budget_alerts import maybe_send_budget_alerts
+
             maybe_send_budget_alerts(api_key_hash=key_hash, workspace_id=workspace_id, settings=settings)
         except NotImplementedError:
             # Postgres does not read typed counters yet, so it sends no
