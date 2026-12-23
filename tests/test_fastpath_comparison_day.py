@@ -1304,6 +1304,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert all("EDGE_LB_OUT" not in b and "OTHER_LB_OUT" not in b for b in step5_blocks)
     assert "EDGE_LB_OUT" not in step5 and "OTHER_LB_OUT" not in step5
     journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-journal.json" in b)
+    assert (
+        '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
+        'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+    ) in journal_block
+    restart_block = next(b for b in step5_blocks if "RESTART_JOURNAL_OUT:-restart_journal.json" in b)
+    assert 'jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
     real_mktemp = shutil.which("mktemp")
@@ -2249,6 +2258,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     _run_failing_read(
         "journal_gate",
         journal_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "restart_journal_gate",
+        restart_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
             'printf \'[]\\n\'\n'

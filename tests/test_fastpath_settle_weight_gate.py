@@ -36,8 +36,15 @@ HOUR = 60 * MINUTE
 NODES = ("tr-fastpath-19", "tr-fastpath-20")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
+DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
 
 _ID_SEQ = itertools.count(1)
+
+
+@pytest.fixture(autouse=True)
+def _fixed_gate_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fix the script's clock later than every fixture fetched time."""
+    monkeypatch.setattr(gate, "utc_now_ns", lambda: DEFAULT_NOW_NS)
 
 
 def _next_id(prefix: str = "id") -> str:
@@ -499,6 +506,7 @@ def _run_gate(
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
     other_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
     journal: list[dict[str, Any]] | None = None,
+    restart_journal: list[dict[str, Any]] | None | str | Path = "AUTO",
     compare: list[dict[str, Any]] | None | str = "AUTO",
     extra_args: list[str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
@@ -605,6 +613,21 @@ def _run_gate(
         argv.extend(["--previous-end", previous_end])
     if handoff is not None:
         argv.extend(["--handoff", handoff])
+    if restart_journal == "AUTO":
+        if scope == "pool" and start_arg is not None and applied is None:
+            first_node = nodes.split(",")[0] or NODES[0]
+            rj_path = tmp_path / "restart_journal.json"
+            rj_path.write_text(
+                json.dumps([_systemd_start_entry(first_node, wide_start_val - 10 * MINUTE)]),
+                encoding="utf-8",
+            )
+            argv.extend(["--restart-journal", str(rj_path)])
+    elif isinstance(restart_journal, (str, Path)):
+        argv.extend(["--restart-journal", str(restart_journal)])
+    elif restart_journal is not None:
+        rj_path = tmp_path / "restart_journal.json"
+        rj_path.write_text(json.dumps(restart_journal), encoding="utf-8")
+        argv.extend(["--restart-journal", str(rj_path)])
     if compare == "AUTO":
         if weight > 0 and scope == "hour":
             cmp_path = tmp_path / "compare.json"
@@ -1127,6 +1150,8 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     omitting the backend field is refused with exit 2."""
     j_path = tmp_path / "j_f3.json"
     j_path.write_text(json.dumps(_steady_journal(500, 500)), encoding="utf-8")
+    rj_path = tmp_path / "rj_f3.json"
+    rj_path.write_text(json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]), encoding="utf-8")
 
     empty_direct = tmp_path / "empty_direct.json"
     empty_direct.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
@@ -1141,6 +1166,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--edge-lb", f"{START_ISO}={empty_direct}",
         "--other-lb", f"{START_ISO}={empty_direct}",
         "--journal", str(j_path),
+        "--restart-journal", str(rj_path),
     ])
     cap_dup = capsys.readouterr()
     assert code_dup == 2 and cap_dup.out == "" and "backend" in cap_dup.err
@@ -1153,6 +1179,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_edge}",
         "--journal", str(j_path),
+        "--restart-journal", str(rj_path),
     ])
     cap_swap = capsys.readouterr()
     assert code_swap == 2 and cap_swap.out == "" and "backend" in cap_swap.err
@@ -1165,6 +1192,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_direct}",
         "--journal", str(j_path),
+        "--restart-journal", str(rj_path),
     ])
     cap_ok = capsys.readouterr()
     assert code_ok == 0 and json.loads(cap_ok.out)["gates"]["hard"]["state"] == "met"
@@ -3558,12 +3586,23 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     hourly_lb_block = next(b for b in blocks if 'mv "$work/edge_out.json" "edge_lb_${tag}.json"' in b)
     assert 'mv "$work/other_out.json" "other_lb_${tag}.json"' in hourly_lb_block
     journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
+    restart_block = next(b for b in blocks if "RESTART_JOURNAL_OUT:-restart_journal.json" in b)
     compare_block = next(b for b in blocks if "COMPARE_OUT:-compare_journal.json" in b)
     script_block = next(b for b in blocks if "scripts/fastpath/settle_weight_gate.py" in b)
     assert '--edge-lb "${hour}=edge_lb_${tag}.json"' in script_block
     assert '--other-lb "${hour}=other_lb_${tag}.json"' in script_block
 
-    assert "Started fastpath.service" in journal_block
+    assert (
+        '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
+        'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+    ) in journal_block
+    assert "Started fastpath.service" in restart_block
+    assert "--project=quill-cloud-proxy" in restart_block
+    assert "--limit=100000" in restart_block
+    assert "--format=json" in restart_block
     assert "fastpath.settle_differs" in compare_block
     assert "fastpath edge settles total: metric=edge_settles " in compare_block
     assert "11:07:00Z" in compare_block
@@ -3593,6 +3632,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     cmp_h1 = _steady_compare(start_ms=START_MS, end_ms=END_MS)
     j_pool = _steady_journal(500, 500, start_ms=START_MS, end_ms=end_2h_ms)
     cmp_pool = _steady_compare(start_ms=START_MS, end_ms=end_2h_ms)
+    rj_pool = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
 
     fixtures: dict[str, Any] = {
         "url_map": _url_map_json(50),
@@ -3604,6 +3644,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "compare|2026-12-22T09:55:00Z|2026-12-22T11:07:00Z": cmp_h1,
         "journal|2026-12-22T09:55:00Z|2026-12-22T12:03:00Z": j_pool,
         "compare|2026-12-22T09:55:00Z|2026-12-22T12:07:00Z": cmp_pool,
+        "restart|2026-12-22T08:55:00Z|2026-12-22T09:55:00Z": rj_pool,
     }
     fixtures_path = tmp_path / "fixtures.json"
     fixtures_path.write_text(json.dumps(fixtures), encoding="utf-8")
@@ -3619,18 +3660,23 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
         "query = sys.argv[3]\n"
         "assert '--limit=100000' in sys.argv and '--format=json' in sys.argv, sys.argv\n"
-        "start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
-        "end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
+        "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
+        "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
         "if 'fastpath_journal' in query:\n"
-        "    assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
-        "    if 'fastpath.settle_differs' in query:\n"
+        "    if 'fastpath edge settle pass total: ' in query:\n"
+        "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
         "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
-        "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
-        "    else:\n"
-        "        assert 'fastpath edge settle pass total: ' in query, query\n"
-        "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
+        "        assert 'fastpath.settle_differs' in query, query\n"
         "        assert 'Started fastpath.service' in query, query\n"
         "        print(json.dumps(fixtures[f'journal|{start}|{end}']))\n"
+        "    elif 'fastpath edge settles total: metric=edge_settles ' in query:\n"
+        "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
+        "        assert 'fastpath.settle_differs' in query, query\n"
+        "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
+        "    else:\n"
+        "        assert 'Started fastpath.service' in query, query\n"
+        "        assert 'labels.\"unit\"=\"fastpath.service\"' not in query, query\n"
+        "        print(json.dumps(fixtures[f'restart|{start}|{end}']))\n"
         "else:\n"
         "    assert 'httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\"' in query, query\n"
         "    backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
@@ -3711,6 +3757,15 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         check=False,
     )
     assert cp_res.returncode == 0, cp_res.stderr
+    rj_res = subprocess.run(  # noqa: S603
+        [bash, "-c", restart_block],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rj_res.returncode == 0, rj_res.stderr
 
     cw = (work / "configured_weight.txt").read_text(encoding="utf-8").strip()
     pool_res = subprocess.run(  # noqa: S603
@@ -3735,6 +3790,8 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
             *other_args,
             "--journal",
             str(work / "journal_pool.json"),
+            "--restart-journal",
+            str(work / "restart_journal.json"),
             "--compare",
             str(work / "compare_pool.json"),
         ],
@@ -3761,6 +3818,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         ("weight", weight_block),
         ("hourly_lb", hourly_lb_block),
         ("journal", journal_block),
+        ("restart_journal", restart_block),
         ("compare", compare_block),
     ):
         sub = tmp_path / f"fail_{name}"
@@ -8132,6 +8190,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             expected_backend=backend,
             expected_start_ns=gate.parse_utc_ns("2026-12-22T09:59:30Z"),
             expected_end_ns=gate.parse_utc_ns(END_ISO),
+            now_ns=gate.parse_utc_ns(obj["fetched"]),
         ) == []
 
 
@@ -8291,3 +8350,701 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
     assert len(gcloud_calls.read_text(encoding="utf-8").splitlines()) == 2
     assert (work / "edge_lb_2026-12-22T110000Z.json").exists()
     assert (work / "other_lb_2026-12-22T110000Z.json").exists()
+
+
+def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every --start pool requires --restart-journal showing a systemd start
+    in (S - 65m, S - 5m]; bad files, other messages, and disallowed flag
+    combinations are refused, and the runbook restart command feeds the script."""
+    # Round 18 case: weight 50 applied at 11:20 with processes running for days
+    # and two passes over 1 s at 11:35 and 11:40; passing --start 12:00 without
+    # --restart-journal is refused so those passes cannot be skipped.
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    days_ago = HOUR2_END_MS - 48 * HOUR
+    j_12_13 = [
+        _pass_entry(NODES[0], "p1", days_ago, HOUR2_END_MS - 30_000, added={"le_5ms": 500, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", days_ago, HOUR2_END_MS + 30_000, added={"le_5ms": 500, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", days_ago, hour3_ms - 30_000, added={"le_5ms": 1000, "gt_1s": 2}),
+        _pass_entry(NODES[0], "p1", days_ago, hour3_ms + 30_000, added={"le_5ms": 1000, "gt_1s": 2}),
+        _settle_entry(NODES[0], "p1", HOUR2_END_MS - 30_000, totals={"arrived": 502, "same": 502}),
+        _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 1002, "same": 1002}),
+        _pass_entry(NODES[1], "p2", days_ago, HOUR2_END_MS - 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[1], "p2", days_ago, HOUR2_END_MS + 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[1], "p2", days_ago, hour3_ms - 30_000, added={"le_5ms": 1000}),
+        _pass_entry(NODES[1], "p2", days_ago, hour3_ms + 30_000, added={"le_5ms": 1000}),
+        _settle_entry(NODES[1], "p2", HOUR2_END_MS - 30_000, totals={"arrived": 500, "same": 500}),
+        _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 1000, "same": 1000}),
+    ]
+    rc_r18, out_r18, err_r18 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=HOUR2_END_ISO,
+        end=hour3_iso,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_12_13,
+        restart_journal=None,
+    )
+    assert rc_r18 == 2 and out_r18 is None and "--restart-journal" in err_r18
+
+    # Missing --restart-journal is refused at every weight, including weight 0
+    # and closing --start pools.
+    for w in (0, 1, 5, 50, 100):
+        j_w = _steady_journal(0, 0) if w == 0 else _steady_journal(500, 500)
+        rc_w, out_w, err_w = _run_gate(
+            tmp_path,
+            capsys,
+            weight=w,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=j_w,
+            restart_journal=None,
+        )
+        assert rc_w == 2 and out_w is None and "--restart-journal" in err_w, w
+
+    b_spec = "2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
+    b0_ms = gate.parse_utc_ms("2026-12-22T11:20:00Z")
+    b1_p_ms = gate.parse_utc_ms("2026-12-22T11:20:30Z") + 5 * MINUTE
+    rc_cl_no_rj, out_cl_no_rj, err_cl_no_rj = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        configured_weight=100,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            500, 500, start_ms=START_MS, end_ms=b1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=b0_ms
+        ),
+        restart_journal=None,
+    )
+    assert rc_cl_no_rj == 2 and out_cl_no_rj is None and "--restart-journal" in err_cl_no_rj
+
+    # Exact (S - 65m, S - 5m] boundaries for S = 10:00:00Z.
+    clean_j = _steady_journal(500, 500)
+    boundary_cases: tuple[tuple[str, list[dict[str, Any]], int], ...] = (
+        ("at_s_minus_5m", [_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE)], 0),
+        ("at_s_minus_5m_plus_1ms", [_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE + 1)], 2),
+        ("at_s_minus_65m", [_systemd_start_entry(NODES[0], START_MS - 65 * MINUTE)], 2),
+        ("at_s_minus_65m_plus_1ms", [_systemd_start_entry(NODES[0], START_MS - 65 * MINUTE + 1)], 0),
+        (
+            "outside_entries_ignored_when_valid_present",
+            [
+                _systemd_start_entry(NODES[0], START_MS - 65 * MINUTE),
+                _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE),
+                _systemd_start_entry(NODES[1], START_MS - 5 * MINUTE + 1),
+            ],
+            0,
+        ),
+        ("other_node_only_refused", [_systemd_start_entry("tr-fastpath-99", START_MS - 10 * MINUTE)], 2),
+        (
+            "other_node_ignored_when_listed_node_present",
+            [
+                _systemd_start_entry("tr-fastpath-99", START_MS - 15 * MINUTE),
+                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE),
+            ],
+            0,
+        ),
+    )
+    for label, entries, want_rc in boundary_cases:
+        rc_b, out_b, err_b = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+            restart_journal=entries,
+        )
+        assert rc_b == want_rc, (label, err_b)
+        if want_rc == 0:
+            assert out_b is not None and out_b["gates"]["hard"]["state"] == "met", label
+        else:
+            assert out_b is None and "restart journal" in err_b, (label, err_b)
+
+    # Missing file, empty array, non-array, other message, and 100,000-entry file are refused.
+    missing_rj = tmp_path / "does_not_exist_rj.json"
+    rc_miss, out_miss, err_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=missing_rj,
+    )
+    assert rc_miss == 2 and out_miss is None and "cannot read" in err_miss
+
+    rc_empty, out_empty, err_empty = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=[],
+    )
+    assert rc_empty == 2 and out_empty is None and "Started fastpath.service" in err_empty
+
+    non_array_rj = tmp_path / "non_array_rj.json"
+    non_array_rj.write_text('{"timestamp": "2026-12-22T09:50:00Z"}', encoding="utf-8")
+    rc_na, out_na, err_na = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=non_array_rj,
+    )
+    assert rc_na == 2 and out_na is None and "JSON array" in err_na
+
+    for bad_msg_label, entries in (
+        ("other_message_alone", [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, message="Stopped fastpath.service.")]),
+        (
+            "other_message_with_valid_start",
+            [
+                _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE),
+                _systemd_start_entry(NODES[0], START_MS - 70 * MINUTE, message="Starting fastpath.service."),
+            ],
+        ),
+    ):
+        rc_m, out_m, err_m = _run_gate(
+            tmp_path,
+            capsys,
+            weight=50,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+            restart_journal=entries,
+        )
+        assert rc_m == 2 and out_m is None and "Started fastpath.service" in err_m, (bad_msg_label, err_m)
+
+    full_rj = tmp_path / "full_rj.json"
+    one_valid = (
+        '{"insertId":"rj-%d","timestamp":"2026-12-22T09:50:00Z",'
+        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-19"},'
+        '"jsonPayload":{"MESSAGE":"Started fastpath.service"}}'
+    )
+    full_rj.write_text("[" + ",".join(one_valid % i for i in range(100_000)) + "]", encoding="utf-8")
+    rc_full, out_full, err_full = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=full_rj,
+    )
+    assert rc_full == 2 and out_full is None and "100000" in err_full
+
+    # --restart-journal is refused with --applied (pool and closing) and on --scope hour.
+    valid_rj = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
+    a_spec = "2026-12-22T10:20:00Z,2026-12-22T10:20:30Z"
+    a0_ms = gate.parse_utc_ms("2026-12-22T10:20:00Z")
+    a1_p_ms = gate.parse_utc_ms("2026-12-22T10:20:30Z") + 5 * MINUTE
+    rc_ap, out_ap, err_ap = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        applied=a_spec,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(50, 50, start_ms=a0_ms, end_ms=END_MS, narrow_start_ms=a1_p_ms, narrow_end_ms=END_MS),
+        restart_journal=valid_rj,
+    )
+    assert rc_ap == 2 and out_ap is None and "--restart-journal" in err_ap
+
+    rc_ap_cl, out_ap_cl, err_ap_cl = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        configured_weight=5,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(50, 50, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms),
+        restart_journal=valid_rj,
+    )
+    assert rc_ap_cl == 2 and out_ap_cl is None and "--restart-journal" in err_ap_cl
+
+    rc_hr, out_hr, err_hr = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="hour",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=valid_rj,
+    )
+    assert rc_hr == 2 and out_hr is None and "--restart-journal" in err_hr
+
+    # Runbook restart journal read command writes a file the script accepts,
+    # and step 5 names --restart-journal on --start pool commands and checks.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    assert "RESTART_JOURNAL_OUT:-restart_journal.json" in step5
+    assert "A `--scope pool` read given `--start S` at any weight must also pass `--restart-journal FILE`" in flat
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    restart_block = next(b for b in blocks if "RESTART_JOURNAL_OUT:-restart_journal.json" in b)
+    assert "(set -o pipefail;" in restart_block
+    assert "--project=quill-cloud-proxy" in restart_block
+    assert "--limit=100000" in restart_block
+    assert "--format=json" in restart_block
+
+    work = tmp_path / "rb_restart"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    fixture_path = work / "rj_fixture.json"
+    fixture_path.write_text(
+        json.dumps([_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE)]),
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
+        "query = sys.argv[3]\n"
+        "assert 'logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"' in query, query\n"
+        "assert 'jsonPayload.MESSAGE:\"Started fastpath.service\"' in query, query\n"
+        "assert 'timestamp>\"2026-12-22T08:55:00Z\"' in query, query\n"
+        "assert 'timestamp<=\"2026-12-22T09:55:00Z\"' in query, query\n"
+        "assert '--project=quill-cloud-proxy' in sys.argv, sys.argv\n"
+        "assert '--limit=100000' in sys.argv, sys.argv\n"
+        "assert '--format=json' in sys.argv, sys.argv\n"
+        "print(open(os.environ['RJ_FIXTURE'], encoding='utf-8').read())\n",
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").chmod(0o755)
+    rb_res = subprocess.run(  # noqa: S603
+        [bash, "-c", restart_block],
+        cwd=work,
+        env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}", "RJ_FIXTURE": str(fixture_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rb_res.returncode == 0, rb_res.stdout + rb_res.stderr
+    rj_out = work / "restart_journal.json"
+    assert rj_out.exists()
+
+    rc_rb_ok, out_rb_ok, err_rb_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=50,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        restart_journal=rj_out,
+    )
+    assert rc_rb_ok == 0 and out_rb_ok is not None, err_rb_ok
+
+
+def test_lb_fetched_in_future_is_refused_against_injected_clock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load balancer file fetched after the script's own UTC clock is refused
+    with exit 2; one fetched exactly at now is accepted; the clock is taken once
+    per run."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+
+    close_j_path = tmp_path / "j_future_close.json"
+    close_j_path.write_text(
+        json.dumps(
+            _steady_journal(
+                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    def run_closing_at_now(
+        label: str,
+        *,
+        now_iso: str,
+        h11_edge_f: str,
+        h11_other_f: str,
+    ) -> tuple[int, str, str, dict[str, Path], int]:
+        calls = 0
+        now_ns = gate.parse_utc_ns(now_iso)
+
+        def fake_now() -> int:
+            nonlocal calls
+            calls += 1
+            return now_ns
+
+        monkeypatch.setattr(gate, "utc_now_ns", fake_now)
+        sub = tmp_path / f"future_{label}"
+        sub.mkdir()
+        files: dict[str, Path] = {}
+        for key, h_iso, backend, f_val in (
+            ("e10", START_ISO, gate.EDGE_BACKEND, "2026-12-22T11:05:00Z"),
+            ("o10", START_ISO, gate.OTHER_BACKEND, "2026-12-22T11:05:00Z"),
+            ("e11", HOUR2_ISO, gate.EDGE_BACKEND, h11_edge_f),
+            ("o11", HOUR2_ISO, gate.OTHER_BACKEND, h11_other_f),
+        ):
+            p = sub / f"{key}.json"
+            p.write_text(json.dumps(_wrap_lb(h_iso, [], backend=backend, fetched=f_val)), encoding="utf-8")
+            files[key] = p
+        rc = gate.main([
+            "--weight", "5", "--configured-weight", "50",
+            "--applied", a_spec, "--closing", "--next-applied", b_spec,
+            "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
+            "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
+            "--journal", str(close_j_path),
+        ])
+        cap = capsys.readouterr()
+        return rc, cap.out, cap.err, files, calls
+
+    # Round 18 case: fetched 11:31:00Z read at now 11:30:40Z is refused.
+    rc_r18, out_r18, err_r18, files_r18, calls_r18 = run_closing_at_now(
+        "round18",
+        now_iso="2026-12-22T11:30:40Z",
+        h11_edge_f="2026-12-22T11:31:00Z",
+        h11_other_f="2026-12-22T11:30:40Z",
+    )
+    assert rc_r18 == 2 and out_r18 == "" and str(files_r18["e11"]) in err_r18
+    assert calls_r18 == 1
+
+    # Exact now is accepted, and the clock is read once across all four LB files.
+    rc_eq, out_eq, err_eq, _, calls_eq = run_closing_at_now(
+        "exact_now",
+        now_iso="2026-12-22T11:30:40Z",
+        h11_edge_f="2026-12-22T11:30:40Z",
+        h11_other_f="2026-12-22T11:30:40Z",
+    )
+    assert rc_eq == 0 and json.loads(out_eq)["gates"]["hard"]["state"] == "met", err_eq
+    assert calls_eq == 1
+
+    # One millisecond after now is refused on either backend.
+    rc_e1ms, out_e1ms, err_e1ms, files_e1ms, calls_e1ms = run_closing_at_now(
+        "edge_1ms_future",
+        now_iso="2026-12-22T11:30:40Z",
+        h11_edge_f="2026-12-22T11:30:40.001Z",
+        h11_other_f="2026-12-22T11:30:40Z",
+    )
+    assert rc_e1ms == 2 and out_e1ms == "" and str(files_e1ms["e11"]) in err_e1ms
+    assert calls_e1ms == 1
+
+    rc_o1ms, out_o1ms, err_o1ms, files_o1ms, calls_o1ms = run_closing_at_now(
+        "other_1ms_future",
+        now_iso="2026-12-22T11:30:40Z",
+        h11_edge_f="2026-12-22T11:30:40Z",
+        h11_other_f="2026-12-22T11:30:40.001Z",
+    )
+    assert rc_o1ms == 2 and out_o1ms == "" and str(files_o1ms["o11"]) in err_o1ms
+    assert calls_o1ms == 1
+
+    # Hourly and non-closing pool reads enforce the same boundary against now.
+    hr_j = tmp_path / "j_future_hr.json"
+    hr_j.write_text(json.dumps(_steady_journal(0, 0)), encoding="utf-8")
+    hr_now_ns = gate.parse_utc_ns("2026-12-22T11:05:00Z")
+    monkeypatch.setattr(gate, "utc_now_ns", lambda: hr_now_ns)
+    for lbl, f_val, want_rc in (
+        ("hr_exact_now", "2026-12-22T11:05:00Z", 0),
+        ("hr_1ms_future", "2026-12-22T11:05:00.001Z", 2),
+    ):
+        sub = tmp_path / f"future_{lbl}"
+        sub.mkdir()
+        e10 = sub / "e10.json"
+        o10 = sub / "o10.json"
+        e10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND, fetched=f_val)), encoding="utf-8")
+        o10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND, fetched="2026-12-22T11:05:00Z")), encoding="utf-8")
+        rc_h = gate.main([
+            "--weight", "0", "--configured-weight", "0",
+            "--start", START_ISO, "--end", END_ISO,
+            "--scope", "hour", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={e10}",
+            "--other-lb", f"{START_ISO}={o10}",
+            "--journal", str(hr_j),
+        ])
+        cap_h = capsys.readouterr()
+        assert rc_h == want_rc, (lbl, cap_h.err)
+        if want_rc == 2:
+            assert cap_h.out == "" and str(e10) in cap_h.err, (lbl, cap_h.err)
+
+    pool_j = tmp_path / "j_future_pool.json"
+    pool_j.write_text(
+        json.dumps(
+            _steady_journal(250, 250, start_ms=a0_ms, end_ms=END_MS, narrow_start_ms=a1_p_ms, narrow_end_ms=END_MS)
+        ),
+        encoding="utf-8",
+    )
+    for lbl, f_val, want_rc in (
+        ("pool_exact_now", "2026-12-22T11:05:00Z", 0),
+        ("pool_1ms_future", "2026-12-22T11:05:00.001Z", 2),
+    ):
+        sub = tmp_path / f"future_{lbl}"
+        sub.mkdir()
+        e10 = sub / "e10.json"
+        o10 = sub / "o10.json"
+        e10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND, fetched=f_val)), encoding="utf-8")
+        o10.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND, fetched="2026-12-22T11:05:00Z")), encoding="utf-8")
+        rc_p = gate.main([
+            "--weight", "5", "--configured-weight", "5",
+            "--applied", a_spec, "--end", END_ISO,
+            "--previous-end", a1_p_iso, "--handoff", a_handoff,
+            "--scope", "pool", "--nodes", ",".join(NODES),
+            "--edge-lb", f"{START_ISO}={e10}",
+            "--other-lb", f"{START_ISO}={o10}",
+            "--journal", str(pool_j),
+        ])
+        cap_p = capsys.readouterr()
+        assert rc_p == want_rc, (lbl, cap_p.err)
+        if want_rc == 2:
+            assert cap_p.out == "" and str(e10) in cap_p.err, (lbl, cap_p.err)
+
+
+def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The runbook journal query selects fastpath.settle_differs inside the
+    fastpath.service unit clause, and a closing read without --compare stops on
+    a fastpath.settle_differs line inside its span and passes without it."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+
+    clean_j = _steady_journal(
+        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+    )
+    diff_line = _differs_entry(NODES[0], a1_p_ms + 5 * MINUTE, auth_id="gwa-retry-diff")
+    pre_diff_line = _differs_entry(NODES[0], a0_ms - 1_000, auth_id="gwa-before-span")
+
+    # Closing read without fastpath.settle_differs exits 0.
+    rc_clean, out_clean, err_clean = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+        compare=None,
+    )
+    assert rc_clean == 0 and out_clean is not None, err_clean
+    assert out_clean["gates"]["comparison"]["state"] == "skipped"
+
+    # A fastpath.settle_differs line before A0 does not stop the closing read.
+    rc_pre, out_pre, err_pre = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=[*clean_j, pre_diff_line],
+        compare=None,
+    )
+    assert rc_pre == 0 and out_pre is not None, err_pre
+    assert out_pre["gates"]["comparison"]["state"] == "skipped"
+
+    # A fastpath.settle_differs line inside the closing span stops as a comparison failure.
+    rc_diff, out_diff, err_diff = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=[*clean_j, diff_line],
+        compare=None,
+    )
+    assert rc_diff == 4 and out_diff is not None, err_diff
+    assert out_diff["gates"]["comparison"]["state"] == "stop"
+    assert out_diff["gates"]["comparison"]["differs_lines"] == 1
+
+    # End-to-end through the runbook's journal read and closing pool read:
+    # stub gcloud filters entries by the actual clauses in the runbook query.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
+    closing_block = next(b for b in blocks if "--closing --next-applied" in b)
+    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+    assert (
+        '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
+        'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+    ) in journal_block
+
+    work = tmp_path / "rb_close_differs"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    (sbin / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, re, sys\n"
+        "query = sys.argv[3]\n"
+        "all_entries = json.loads(open(os.environ['ALL_JOURNAL'], encoding='utf-8').read())\n"
+        "m = re.search(r'\\(labels\\.\"unit\"=\"fastpath\\.service\" AND \\(([^)]+)\\)\\)', query)\n"
+        "assert m, query\n"
+        "unit_terms = re.findall(r'jsonPayload\\.MESSAGE:\"([^\"]+)\"', m.group(1))\n"
+        "selected = []\n"
+        "for e in all_entries:\n"
+        "    msg = e['jsonPayload']['MESSAGE']\n"
+        "    unit = e['labels'].get('unit')\n"
+        "    if unit == 'fastpath.service' and any(t in msg for t in unit_terms):\n"
+        "        selected.append(e)\n"
+        "    elif 'Started fastpath.service' in query and 'Started fastpath.service' in msg:\n"
+        "        selected.append(e)\n"
+        "print(json.dumps(selected))\n",
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").chmod(0o755)
+
+    for h_iso in (START_ISO, HOUR2_ISO):
+        tag = h_iso.replace(":", "")
+        (work / f"edge_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+        )
+        (work / f"other_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+        )
+    (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+
+    all_with_diff = work / "all_with_diff.json"
+    all_with_diff.write_text(json.dumps([*clean_j, diff_line]), encoding="utf-8")
+    all_clean = work / "all_clean.json"
+    all_clean.write_text(json.dumps(clean_j), encoding="utf-8")
+    base_env = {
+        **os.environ,
+        "PATH": f"{sbin}:{os.environ['PATH']}",
+        "J_START": "2026-12-22T10:15:00Z",
+        "J_END": "2026-12-22T11:28:30Z",
+    }
+
+    res_j_diff = subprocess.run(  # noqa: S603
+        [bash, "-c", journal_block],
+        cwd=work,
+        env={**base_env, "ALL_JOURNAL": str(all_with_diff)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_j_diff.returncode == 0, res_j_diff.stderr
+    res_cl_diff = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cl_diff.returncode == 4, res_cl_diff.stdout + res_cl_diff.stderr
+    assert json.loads(res_cl_diff.stdout)["gates"]["comparison"]["state"] == "stop"
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff
+
+    res_j_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", journal_block],
+        cwd=work,
+        env={**base_env, "ALL_JOURNAL": str(all_clean)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_j_ok.returncode == 0, res_j_ok.stderr
+    res_cl_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cl_ok.returncode == 0, res_cl_ok.stdout + res_cl_ok.stderr
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == f"50,{b_spec}"

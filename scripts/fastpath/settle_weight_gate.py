@@ -3,12 +3,14 @@
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
     settle_weight_gate.py --weight W --configured-weight N \\
-        (--start S | --applied A0,A1) (--end E | --closing --next-applied B0,B1) \\
+        (--start S [--restart-journal FILE] | --applied A0,A1) \\
+        (--end E | --closing --next-applied B0,B1) \\
         --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
-Each journal or compare FILE is one `gcloud logging read --format=json` output.
+Each journal, restart-journal, or compare FILE is one `gcloud logging read
+--format=json` output.
 Each backend's load balancer evidence is one JSON object file per hour on the
 step's hour grid covering the whole overage span, recording the queried backend,
 query interval [H - 30s, H + 1h), and fetch start time beside its entries and
@@ -35,6 +37,7 @@ import datetime as dt
 import json
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -69,10 +72,12 @@ SYSTEMD_START_WINDOW_MS = 240_000
 TWO_MINUTES_MS = 120_000
 THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
+SIXTY_FIVE_MINUTES_MS = HOUR_MS + FIVE_MINUTES_MS
 # Margin for the load balancer to take up a newly applied weight.
 WEIGHT_PROPAGATION_MS = 5 * 60_000
 MAX_RESTART_GAP_MS = 60_000
 FIVE_MINUTES_NS = 5 * 60 * 1_000_000_000
+SIXTY_FIVE_MINUTES_NS = HOUR_NS + FIVE_MINUTES_NS
 THREE_MINUTES_NS = 3 * 60 * 1_000_000_000
 SEVEN_MINUTES_NS = 7 * 60 * 1_000_000_000
 EDGE_BACKEND = "tr-fastpath-edge-backend"
@@ -469,6 +474,11 @@ def parse_lb_hour_specs(
     return [(hour_ms, by_hour[hour_ms]) for hour_ms in hours]
 
 
+def utc_now_ns() -> int:
+    """Return the current UTC time in nanoseconds since the epoch."""
+    return time.time_ns()
+
+
 def read_lb_file(
     raw_path: str | Path,
     *,
@@ -476,11 +486,12 @@ def read_lb_file(
     expected_start_ns: int,
     expected_end_ns: int,
     read_end_ns: int | None = None,
+    now_ns: int | None = None,
 ) -> list[dict[str, Any]]:
     """Read one hourly LB file, require its recorded backend, query interval
     [H - 30s, H + 1h), and fetch time (at least 5 minutes after the earlier of
-    the file's end and the read's end) to match (even when empty), and refuse
-    truncation."""
+    the file's end and the read's end, and not later than the current UTC time)
+    to match (even when empty), and refuse truncation."""
     path = Path(raw_path)
     try:
         content = path.read_text(encoding="utf-8")
@@ -516,6 +527,12 @@ def read_lb_file(
             f"{path} was fetched at {fetched_raw!r}, earlier than 5 minutes after "
             f"{format_utc_ms(cutoff_end_ns // 1_000_000)!r}"
         )
+    effective_now_ns = utc_now_ns() if now_ns is None else now_ns
+    if fetched_ns > effective_now_ns:
+        raise Refused(
+            f"{path} was fetched at {fetched_raw!r}, later than current time "
+            f"{format_utc_ms(effective_now_ns // 1_000_000)!r}"
+        )
     entries = data["entries"]
     if not isinstance(entries, list):
         raise Refused(f"{path} entries must be a JSON array")
@@ -539,6 +556,7 @@ def read_lb_windows(
     selected_ids: set[str],
     span_start_ms: int | None = None,
     span_end_ms: int | None = None,
+    now_ns: int | None = None,
 ) -> list[dict[str, Any]]:
     """Validate each hourly LB file over [H - 30s, H + 1h) and select entries
     whose completion time (start plus latency, or start when untimed) lies in
@@ -549,6 +567,7 @@ def read_lb_windows(
     expected_by_hour: dict[int, set[str]] = defaultdict(set)
     span_start_ns = span_start_ms * 1_000_000 if span_start_ms is not None else None
     span_end_ns = span_end_ms * 1_000_000 if span_end_ms is not None else None
+    effective_now_ns = utc_now_ns() if now_ns is None else now_ns
     for hour_ms, path in windows:
         hour_ns = hour_ms * 1_000_000
         hour_end_ns = hour_ns + HOUR_NS
@@ -559,6 +578,7 @@ def read_lb_windows(
             expected_start_ns=query_start_ns,
             expected_end_ns=hour_end_ns,
             read_end_ns=span_end_ns,
+            now_ns=effective_now_ns,
         )
         file_ids: set[str] = set()
 
@@ -1273,6 +1293,68 @@ def _settle_differs_baseline(
     raise Refused(f"process {proc} has no {label} baseline strictly before S")
 
 
+def read_restart_journal(
+    entries: Sequence[dict[str, Any]],
+    *,
+    start_ms: int,
+    nodes: Sequence[str],
+) -> None:
+    """Require at least one systemd start line for --nodes in (S - 65m, S - 5m].
+
+    Entries outside that interval or on other nodes are ignored; any entry
+    with a message other than systemd's Started fastpath.service line is
+    refused.
+    """
+    allowed_nodes = set(nodes)
+    start_ns = start_ms * 1_000_000
+    window_start_ns = start_ns - SIXTY_FIVE_MINUTES_NS
+    window_end_ns = start_ns - FIVE_MINUTES_NS
+    seen_ids: set[str] = set()
+    qualifying = 0
+
+    for idx, entry in enumerate(entries):
+        insert_id = entry.get("insertId")
+        if not isinstance(insert_id, str) or not insert_id:
+            raise Refused(f"restart journal entry {idx} is missing insertId")
+        if insert_id in seen_ids:
+            raise Refused(f"duplicate restart journal insertId {insert_id!r}")
+        seen_ids.add(insert_id)
+
+        ts_raw = entry.get("timestamp")
+        if not isinstance(ts_raw, str):
+            raise Refused(f"restart journal entry {idx} is missing timestamp")
+        ts_ns = parse_utc_ns(ts_raw)
+
+        labels = entry.get("labels")
+        if not isinstance(labels, dict):
+            raise Refused(f"restart journal entry {idx} is missing labels")
+        node = labels.get("compute.googleapis.com/resource_name")
+        if not isinstance(node, str) or not node:
+            raise Refused(f"restart journal entry {idx} is missing compute.googleapis.com/resource_name")
+
+        payload = entry.get("jsonPayload")
+        if not isinstance(payload, dict):
+            raise Refused(f"restart journal entry {idx} is missing jsonPayload")
+        message = payload.get("MESSAGE")
+        if not isinstance(message, str):
+            raise Refused(f"restart journal entry {idx} is missing jsonPayload.MESSAGE")
+        text = message.rstrip("\r\n")
+        if not SYSTEMD_START_RE.search(text):
+            raise Refused(
+                f"restart journal entry {idx} is not a Started fastpath.service line: {text!r}"
+            )
+
+        if node in allowed_nodes and window_start_ns < ts_ns <= window_end_ns:
+            qualifying += 1
+
+    if qualifying == 0:
+        raise Refused(
+            "restart journal has no Started fastpath.service entry for --nodes in "
+            f"({format_utc_ms(start_ms - SIXTY_FIVE_MINUTES_MS)}, "
+            f"{format_utc_ms(start_ms - FIVE_MINUTES_MS)}]"
+        )
+
+
 def read_journal(
     entries: Sequence[dict[str, Any]],
     *,
@@ -1925,6 +2007,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--journal", action="extend", nargs="+", required=True, metavar="FILE")
+    parser.add_argument("--restart-journal", default=None, metavar="FILE")
     parser.add_argument("--compare", action="extend", nargs="+", default=None, metavar="FILE")
     args = parser.parse_args(argv)
 
@@ -1959,6 +2042,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--next-applied is only valid for --closing")
             if args.handoff is not None:
                 raise Refused("--handoff is only valid for --scope pool")
+            if args.restart_journal is not None:
+                raise Refused("--restart-journal is only valid with --start on --scope pool")
             if args.start is None or args.end is None:
                 raise Refused("--scope hour requires --start and --end")
             start_ms = parse_utc_ms(args.start)
@@ -2002,6 +2087,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report_end = args.end
 
             if args.applied is not None:
+                if args.restart_journal is not None:
+                    raise Refused("--restart-journal is only valid with --start on --scope pool")
                 a0_ms, a1_ms, a0_raw, a1_raw = parse_applied_window(args.applied, "--applied")
                 applied_pair = (a0_raw, a1_raw)
                 wide_start_ms = a0_ms
@@ -2020,6 +2107,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 exact_lb_grid = False
             else:
                 assert args.start is not None
+                if args.restart_journal is None:
+                    raise Refused("--start on --scope pool requires --restart-journal")
                 start_ms = parse_utc_ms(args.start)
                 anchor_start_ms = start_ms
                 wide_start_ms = start_ms
@@ -2100,6 +2189,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if [h for h, _ in edge_windows] != [h for h, _ in other_windows]:
             raise Refused("edge_lb and other_lb must cover the exact same hours")
 
+        if args.restart_journal is not None:
+            read_restart_journal(
+                read_log_files([args.restart_journal]),
+                start_ms=wide_start_ms,
+                nodes=nodes,
+            )
+
+        now_ns = utc_now_ns()
         edge_ids: set[str] = set()
         other_ids: set[str] = set()
         selected_ids: set[str] = set()
@@ -2112,6 +2209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             selected_ids=selected_ids,
             span_start_ms=wide_start_ms,
             span_end_ms=wide_end_ms,
+            now_ns=now_ns,
         )
         other_entries = read_lb_windows(
             other_windows,
@@ -2122,6 +2220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             selected_ids=selected_ids,
             span_start_ms=wide_start_ms,
             span_end_ms=wide_end_ms,
+            now_ns=now_ns,
         )
         edge_lb = summarize_lb(edge_entries)
         other_lb = summarize_lb(other_entries)
