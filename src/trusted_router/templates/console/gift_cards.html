@@ -10,7 +10,13 @@
 {% elif not owner %}
   <p class="notice">Switch to a workspace you own to buy or redeem a gift card.</p>
 {% else %}
-  {% if checkout_error %}<p class="notice bad" role="alert">Checkout was unavailable or the price expired. Check your purchases before trying again.</p>{% endif %}
+  {% if checkout_error == "payment_method" %}
+    <p class="notice bad" role="alert">We couldn't verify a saved card or Stripe Link for this workspace. <a href="/console/credits">Check your payment method</a>.</p>
+  {% elif checkout_error == "limit" %}
+    <p class="notice bad" role="alert">Daily gift checkout limit reached. Try again after 00:00 UTC.</p>
+  {% elif checkout_error == "checkout" %}
+    <p class="notice bad" role="alert">Checkout was unavailable or the price expired. Check your purchases before trying again.</p>
+  {% endif %}
   <section id="redeem">
     <h2>Redeem a code</h2>
     <form method="post" action="/console/gift-cards/redeem" data-gift-action="redeem" autocomplete="off">
@@ -29,7 +35,7 @@
     {% if not sales %}
       <p>New purchases are paused. Existing cards can still be redeemed.</p>
     {% elif not verified or not ready %}
-      <p>Purchases require <a href="/console/account/verification#identity">Level 4 identity verification</a> and a <a href="/console/credits">saved payment card</a>.</p>
+      <p>Purchases require <a href="/console/account/verification#identity">Level 4 identity verification</a> and a <a href="/console/credits">saved card or Stripe Link payment method</a>.</p>
     {% else %}
       <p>Your friend gets the full gift amount. The total includes the card processing fee.</p>
       <form action="/console/gift-cards/checkout" method="post">

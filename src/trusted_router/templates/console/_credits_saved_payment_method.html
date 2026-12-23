@@ -4,7 +4,9 @@
     the Credits page and refreshed by the /stripe-details fragment once Stripe
     answers. -#}
 {%- if saved_payment_method -%}
-{%- if saved_payment_method.brand and saved_payment_method.last4 -%}
+{%- if saved_payment_method.get("type") == "link" -%}
+Stripe Link
+{%- elif saved_payment_method.brand and saved_payment_method.last4 -%}
 {{ saved_payment_method.brand|capitalize }} ····{{ saved_payment_method.last4 }}
 {%- elif saved_payment_method.last4 -%}
 Card ····{{ saved_payment_method.last4 }}
