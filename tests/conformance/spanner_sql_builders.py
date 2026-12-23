@@ -471,7 +471,6 @@ def builder_cases() -> list[SQLCase]:
             types = {name: pt.TIMESTAMP if name == "now" else pt.STRING for name in params}
             cases.append(SQLCase("guarded-done-returning", [(_DONE_ROW_SQL, params, types)],
                                  seed=[capture.statements[0]], expected_counts=[1]))
-    from time import monotonic
     from unittest.mock import patch
 
     from trusted_router.async_settle_fence import APPLY_PAYLOAD
@@ -491,19 +490,26 @@ def builder_cases() -> list[SQLCase]:
     cases.append(SQLCase("async-base-builder", intent_insert_statements(
         pt, async_row, now=stamp, next_attempt_at=stamp,
     ), batch=True))
-    capture = Capture()
-    database = SimpleNamespace(run_in_transaction=lambda fn, **_kw: fn(capture))
-    with patch("trusted_router.storage_gcp_async_settle._iso_now", return_value=stamp):
-        async_enqueue(SpannerSettleOutbox(database, pt), async_row, monotonic()+.5)
+
+    def capture_enqueue(*, zero_reap: bool) -> Capture:
+        # No RPC takes place during SQL capture. Give the handoff and its
+        # nested RPC budget the same clock without changing process-wide time.
+        clock = SimpleNamespace(monotonic=lambda: 100.0)
+        captured = Capture()
+        db = SimpleNamespace(run_in_transaction=lambda fn, **_kw: fn(captured))
+        with (
+            patch("trusted_router.storage_gcp_async_settle._iso_now", return_value=stamp),
+            patch("trusted_router.storage_gcp_async_settle.time", clock),
+            patch("trusted_router.storage_gcp_io.time", clock),
+            admit_zero_reap_settle(zero_reap),
+        ):
+            async_enqueue(SpannerSettleOutbox(db, pt), async_row, clock.monotonic() + .5)
+        return captured
+
+    capture = capture_enqueue(zero_reap=False)
     cases.append(SQLCase("async-enqueue-batch", capture.statements, batch=True,
                          seed=[insert_auth, insert_reservation], expected_counts=[1, 0, 0, 1]))
-    zr_capture = Capture()
-    zr_database = SimpleNamespace(run_in_transaction=lambda fn, **_kw: fn(zr_capture))
-    with (
-        patch("trusted_router.storage_gcp_async_settle._iso_now", return_value=stamp),
-        admit_zero_reap_settle(True),
-    ):
-        async_enqueue(SpannerSettleOutbox(zr_database, pt), async_row, monotonic()+.5)
+    zr_capture = capture_enqueue(zero_reap=True)
     assert zr_capture.statements[-1] == async_zero_reap_admission_statement(pt, async_row)
     seed_closed_res = (
         "UPDATE tr_reservation SET settled=true, actual_micro=0, settled_usage_type='Credits' "

@@ -2314,6 +2314,10 @@ class InMemoryStore:
             money.total_usage_microdollars += cost
             return "applied"
 
+    def credit_event_recorded(self, event_id: str) -> bool:
+        with self._lock:
+            return event_id in self.stripe_events
+
     def credit_workspace_once(
         self, workspace_id: str, amount_microdollars: int, event_id: str,
         *, required_owner_user_id: str | None = None,

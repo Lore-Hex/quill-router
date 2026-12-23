@@ -163,6 +163,9 @@ SECRET_ENVS=(
   "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
+  # Existing codes must stay readable even when new purchases are paused.
+  # Pin the keyring across all issuing regions; see docs/gift-cards.md.
+  "TR_GIFT_CARD_SECRET=trustedrouter-gift-card-keyring:1"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
   # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
   # are added by hand, and presence is checked before the mutex above.
@@ -541,6 +544,7 @@ ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_GIFT_CARD_SALES_ENABLED=true"
   "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
   # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in

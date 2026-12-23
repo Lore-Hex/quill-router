@@ -3655,6 +3655,10 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             credited_fact_event_ids: tuple[str, ...] = ()
             if not trust_event_inserted:
+                if provenance.source == "gift_card":
+                    # No backfill can know the intended recipient of a bearer
+                    # gift. Never adopt an unrelated workspace's payment fact.
+                    return False, ()
                 # The guarded insert found a fact for this provider and
                 # PaymentIntent under another event id. Two cases, and only the
                 # stripe_event marker tells them apart:
@@ -3821,6 +3825,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 param_types={"older_than": self._param_types.TIMESTAMP},
             )
             return tuple(TrustInboxRow(*row) for row in rows)
+
+    def credit_event_recorded(self, event_id: str) -> bool:
+        return self._read_entity("stripe_event", event_id, dict) is not None
 
     def credit_workspace_once(
         self, workspace_id: str, amount_microdollars: int, event_id: str,

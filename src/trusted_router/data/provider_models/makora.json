@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-23T00:22:35Z",
+  "generated_at": "2026-12-23T01:52:07Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27,
   "models": [
@@ -999,7 +999,9 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 340000,
       "cached_input_token_price_per_m": 75000,
-      "missing_since": "2026-12-23"
+      "missing_since": "2026-12-23",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "inclusionAI/Ling-3.2-flash",

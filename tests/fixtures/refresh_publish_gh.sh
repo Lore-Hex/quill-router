@@ -21,6 +21,7 @@ ref_arg=''
 event_arg=''
 failed_arg=''
 commit_arg=''
+attempt_arg=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --jq) filter=$2; shift ;;
@@ -32,6 +33,7 @@ while [ "$#" -gt 0 ]; do
     --event) event_arg=$2; shift ;;
     --failed) failed_arg=1 ;;
     --commit) commit_arg=$2; shift ;;
+    --attempt) attempt_arg=$2; shift ;;
     repos/*/statuses/*) endpoint=$1 ;;
   esac
   shift
@@ -250,6 +252,17 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then
   fi
   record_event poll "${poll}" "${answer}" "${main_sha}"
   printf '%s\n' "${answer}"
+elif [ "${command}" = run ] && [ "${subcommand}" = view ] && [ -n "${attempt_arg}" ]; then
+  # Diagnostics are a read of the failed attempt, not another poll.
+  known_run "${third}" || exit 1
+  jq -c --arg id "${third}" --argjson attempt "${attempt_arg}" '
+    {headSha: first(.polls[][] | select((.databaseId | tostring) == $id and
+             (.attempt // 1) == $attempt) | .headSha),
+     jobs: [(.failed_jobs // ["test (1)", "CI"])[] | {name: ., conclusion: "failure"}]}
+  ' "${scenario}"
+elif [ "${command}" = run ] && [ "${subcommand}" = view ] && [ "${third}" = 9876 ]; then
+  [ -f "${TMPDIR}/base-retry" ] || exit 1
+  jq -c '.main_ci[0] + (.base_retry // {attempt: 2, status: "queued", conclusion: null})' "${scenario}"
 elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   # The run selected by id: the scenario's answer for this poll whose
   # databaseId is the requested one, whatever else the listing holds.
@@ -296,6 +309,14 @@ elif [ "${command}" = run ] && [ "${subcommand}" = cancel ]; then
     exit 1
   fi
 elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
+  if [ "${third}" = 9876 ] && [ -n "${failed_arg}" ]; then
+    origin_main
+    jq -e --arg sha "${main_sha}" '.main_ci[0] | .databaseId == 9876 and .headSha == $sha
+      and .event == "push" and .attempt == 1 and .conclusion == "failure"' "${scenario}" >/dev/null
+    [ ! -f "${TMPDIR}/base-retry" ] || exit 1
+    : > "${TMPDIR}/base-retry"
+    exit 0
+  fi
   # Only the failed jobs of a run the poll found, by its id: never a whole
   # rerun, another run or a fresh dispatch. The scenario's later polls answer
   # for the rerun's attempt.
