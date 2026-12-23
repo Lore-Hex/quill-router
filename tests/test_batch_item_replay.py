@@ -387,12 +387,14 @@ def test_an_item_is_offered_only_routes_of_its_new_region(two_routes: tuple[str,
 
 
 @pytest.mark.parametrize("idempotency_key", [ITEM_KEY, "an ordinary request"])
+@pytest.mark.parametrize("region", ["us-central1", None])
 @pytest.mark.parametrize("fingerprint", ["in both records", "in the reservation alone"])
 def test_a_repeat_from_the_first_region_keeps_its_routes(
-    monkeypatch: pytest.MonkeyPatch, idempotency_key: str, fingerprint: str,
+    monkeypatch: pytest.MonkeyPatch, idempotency_key: str, region: str | None, fingerprint: str,
 ) -> None:
-    """As every repeat does, also when a new request would no longer get one of
-    them, and when its authorization's record does not name the fingerprint."""
+    """Also when the regional rules would no longer give a new request one of
+    them, when neither request names its region, and when the authorization's
+    record does not name the fingerprint."""
     store, database, key = _seed_typed_gateway_store()
     settings = Settings(environment="test")
 
@@ -404,7 +406,7 @@ def test_a_repeat_from_the_first_region_keeps_its_routes(
 
     def authorize(another_key: str = idempotency_key) -> dict[str, Any]:
         item = _item(
-            key.hash, model=SAKANA_FUGU_MODEL_ID, idempotency_key=another_key,
+            key.hash, model=SAKANA_FUGU_MODEL_ID, region=region, idempotency_key=another_key,
             provider=_in_order(first_route, second_route),
         )
         return gateway._authorize_gateway_sync(_request(), item, settings)["data"]
