@@ -709,8 +709,7 @@ and the read of the request's headers fall outside every phase: a small
   when the writer starts (`last=0`), every minute whether or not any pass came
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
   writes no totals line. The edge serves no request until its writes of the
-  three start lines have returned (a write that fails is dropped, as any log
-  line's is); a write of one that has not returned by `StartStall`
+  three start lines have returned; a write of one that has not returned by `StartStall`
   fails the process, unless systemd is already stopping it (a `SIGUSR1`
   leave does not count), and it then exits as a stalled start does, whether
   or not its standard error still drains.
@@ -1254,11 +1253,29 @@ deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
 the process had not started within its limit`, as do the edge's start
-lines not written within theirs, and either exits within
+lines whose writes have not returned within theirs, and either exits within
 `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
-later read succeeds. A node that restarts again and again this way points
-at Spanner from that node, as above.
+later read succeeds. A node that restarts again and again with one of these
+Spanner lines points at Spanner from that node, as above.
+
+The edge's start lines, and every line the process writes, go to its
+standard error, which the journal reads. A journal that takes no writes
+stalls the start lines as Spanner would, after the node has taken its ring
+row, and the failure's own line may never reach the journal. So a node that
+restarts again and again with no `service:` line of its own, or whose ring
+row says serving while the balancer says it is unhealthy, points at the
+journal instead:
+
+```bash
+systemctl status fastpath --no-pager
+systemctl status systemd-journald --no-pager
+```
+
+A write to a standard error that has closed ends the process by `SIGPIPE`,
+which systemd counts as a clean stop and does not restart
+(`Restart=on-failure`): once the journal takes writes again, start it with
+`sudo systemctl start fastpath`.
 
 ### The auditor's own lines
 

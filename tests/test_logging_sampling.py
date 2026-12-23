@@ -1407,7 +1407,22 @@ def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
         "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
     ) in normalized
     assert "under six minutes" not in normalized
-    assert "as do the edge's start lines not written within theirs" in normalized
+    assert "as do the edge's start lines whose writes have not returned within theirs" in normalized
+    stalled = normalized.split("### A start that stalls", 1)[1].split("### ", 1)[0]
+    assert (
+        "A node that restarts again and again with one of these Spanner lines points at Spanner from that node, "
+        "as above."
+    ) in stalled
+    assert (
+        "So a node that restarts again and again with no `service:` line of its own, or whose ring row says "
+        "serving while the balancer says it is unhealthy, points at the journal instead:"
+    ) in stalled
+    assert "systemctl status fastpath --no-pager" in stalled and "systemctl status systemd-journald --no-pager" in stalled
+    assert (
+        "A write to a standard error that has closed ends the process by `SIGPIPE`, which systemd counts as a "
+        "clean stop and does not restart (`Restart=on-failure`): once the journal takes writes again, start it "
+        "with `sudo systemctl start fastpath`."
+    ) in stalled
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
@@ -1435,8 +1450,8 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
         "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
     ) in normalized
     assert (
-        "The edge serves no request until its writes of the three start lines have returned (a write that "
-        "fails is dropped, as any log line's is); a write of one that has not "
+        "The edge serves no request until its writes of the three start lines have returned; a write of one "
+        "that has not "
         "returned by `StartStall` fails the process, unless systemd is already stopping it (a `SIGUSR1` leave "
         "does not count), and it then exits as a stalled start does, whether or not its standard error still "
         "drains."
