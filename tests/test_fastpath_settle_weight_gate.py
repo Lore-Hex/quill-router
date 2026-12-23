@@ -280,17 +280,27 @@ def _start_pass_entry(
     )
 
 
+_UNSET: Any = object()
+
+
 def _systemd_start_entry(
     node: str,
     at_ms: int,
     *,
     message: str = "Started fastpath.service - TrustedRouter fast admission node (test).",
+    unit: Any = "fastpath.service",
+    syslog_identifier: Any = "systemd",
     timestamp: str | None = "AUTO",
     insert_id: str | None = "AUTO",
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {"MESSAGE": message}
+    if unit is not _UNSET:
+        payload["UNIT"] = unit
+    if syslog_identifier is not _UNSET:
+        payload["SYSLOG_IDENTIFIER"] = syslog_identifier
     entry: dict[str, Any] = {
         "labels": {"compute.googleapis.com/resource_name": node, "unit": "init.scope"},
-        "jsonPayload": {"MESSAGE": message},
+        "jsonPayload": payload,
     }
     if timestamp == "AUTO":
         entry["timestamp"] = _ms_to_iso(at_ms)
@@ -381,6 +391,7 @@ def _steady_journal(
     end_ms: int = END_MS,
     narrow_start_ms: int | None = None,
     narrow_end_ms: int | None = None,
+    compare_close: bool = False,
 ) -> list[dict[str, Any]]:
     """Build two steady processes covering [start_ms, end_ms) across NODES with
     lines around both wide and narrow boundaries."""
@@ -458,6 +469,12 @@ def _steady_journal(
                 _pass_entry(NODES[1], "p2", started, h_before, added={"le_5ms": base_passes + passes_n2}, cut=cut_n2),
                 _pass_entry(NODES[1], "p2", started, h_after, added={"le_5ms": base_passes + passes_n2}, cut=cut_n2),
             ])
+    if compare_close:
+        cmp_close = end_ms + 5 * MINUTE + 30_000
+        entries.extend([
+            _settle_entry(NODES[0], "p1", cmp_close, totals=s1_close, held_back={}),
+            _settle_entry(NODES[1], "p2", cmp_close, totals={"arrived": base_arrived + a2, "same": base_arrived + a2}),
+        ])
     return entries
 
 
@@ -485,9 +502,6 @@ def _steady_compare(
     ]
 
 
-_UNSET: Any = object()
-
-
 def _run_gate(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -500,7 +514,7 @@ def _run_gate(
     applied: str | None = None,
     next_applied: str | None = None,
     previous_end: str | None = None,
-    handoff: str | None = None,
+    handoff: str | None = "AUTO",
     closing: bool = False,
     nodes: str = ",".join(NODES),
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
@@ -569,6 +583,7 @@ def _run_gate(
     edge_specs = write_lb_map("edge_lb", edge_lb, _lb, gate.EDGE_BACKEND)
     other_specs = write_lb_map("other_lb", other_lb, _other_lb, gate.OTHER_BACKEND)
     journal_path = tmp_path / "journal.json"
+    closing_without_compare = closing and (compare is None or compare == "AUTO")
     journal_path.write_text(
         json.dumps(
             _steady_journal(
@@ -576,6 +591,7 @@ def _run_gate(
                 end_ms=wide_end_val,
                 narrow_start_ms=narrow_start_val,
                 narrow_end_ms=narrow_end_val,
+                compare_close=closing_without_compare,
             )
             if journal is None
             else journal
@@ -611,7 +627,20 @@ def _run_gate(
         argv.append("--closing")
     if previous_end is not None:
         argv.extend(["--previous-end", previous_end])
-    if handoff is not None:
+    has_extra_handoff = any(a == "--handoff" or a.startswith("--handoff=") for a in (extra_args or ()))
+    if handoff == "AUTO":
+        if (
+            scope == "pool"
+            and start_arg is not None
+            and applied is None
+            and weight in gate.NEXT_WEIGHT.values()
+            and previous_end is None
+            and not has_extra_handoff
+        ):
+            auto_b0 = wide_start_val - 2 * HOUR
+            auto_b1 = auto_b0 + 30_000
+            argv.extend(["--handoff", f"{weight},{_ms_to_iso(auto_b0)},{_ms_to_iso(auto_b1)}"])
+    elif handoff is not None:
         argv.extend(["--handoff", handoff])
     if restart_journal == "AUTO":
         if scope == "pool" and start_arg is not None and applied is None:
@@ -1159,9 +1188,11 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     empty_edge.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8")
 
     # Finding 3 exact attack at weight 100: pass the empty direct file for both backends.
+    w100_handoff = "100,2026-12-22T09:30:00Z,2026-12-22T09:35:00Z"
     code_dup = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
+        "--handoff", w100_handoff,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_direct}",
         "--other-lb", f"{START_ISO}={empty_direct}",
@@ -1175,6 +1206,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     code_swap = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
+        "--handoff", w100_handoff,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_edge}",
@@ -1188,6 +1220,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     code_ok = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
+        "--handoff", w100_handoff,
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_direct}",
@@ -1301,7 +1334,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         )
         assert code_bp == 2 and out_bp is None, bad_prev
 
-    # On --scope pool, --previous-end alone is refused without --handoff.
+    # On --scope pool with --start, --previous-end is refused.
     code_pool_prev, out_pool_prev, err_pool_prev = _run_gate(
         tmp_path,
         capsys,
@@ -1314,7 +1347,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
     )
-    assert code_pool_prev == 2 and out_pool_prev is None and "--handoff" in err_pool_prev
+    assert code_pool_prev == 2 and out_pool_prev is None and "--previous-end" in err_pool_prev
 
     code_pool_gap, out_pool_gap, err_pool_gap = _run_gate(
         tmp_path,
@@ -1328,7 +1361,7 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=gap_s_ms, end_ms=gap_e_ms),
     )
-    assert code_pool_gap == 2 and out_pool_gap is None and "--handoff" in err_pool_gap
+    assert code_pool_gap == 2 and out_pool_gap is None and "--previous-end" in err_pool_gap
 
     # Continuous apply-holding hour [11:00, 12:00) with --previous-end 11:00 passes when
     # clean (including equivalent +00:00 formatting) and stops (exit 4) when a difference
@@ -2686,8 +2719,13 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least "
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
         "fall before the read's five-minute lookback. That prescribed restart starts both continuity chains "
-        "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its "
-        "first hourly read likewise without `--previous-end`."
+        "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end`, and read its "
+        "first hourly read likewise without `--previous-end`. Pass `--restart-journal "
+        "\"${RESTART_JOURNAL_OUT:-restart_journal.json}\"` on every `--start` pool read so the script verifies "
+        "the restart, and at weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from "
+        "`${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`, since weight `0` sends the "
+        "edge no settles) so the restart line is verified to fall at or after `B1 + 5 minutes` when the weight "
+        "was surely held."
     ) in flat
     assert (
         "Otherwise, each positive weight's pool is read by its own apply times (`--applied A0,A1`, not an "
@@ -3597,9 +3635,9 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
-        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+        ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
-    assert "Started fastpath.service" in restart_block
+    assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     assert "--project=quill-cloud-proxy" in restart_block
     assert "--limit=100000" in restart_block
     assert "--format=json" in restart_block
@@ -3667,6 +3705,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
         "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
         "        assert 'fastpath.settle_differs' in query, query\n"
+        "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
         "        assert 'Started fastpath.service' in query, query\n"
         "        print(json.dumps(fixtures[f'journal|{start}|{end}']))\n"
         "    elif 'fastpath edge settles total: metric=edge_settles ' in query:\n"
@@ -3674,6 +3713,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "        assert 'fastpath.settle_differs' in query, query\n"
         "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
         "    else:\n"
+        "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
         "        assert 'Started fastpath.service' in query, query\n"
         "        assert 'labels.\"unit\"=\"fastpath.service\"' not in query, query\n"
         "        print(json.dumps(fixtures[f'restart|{start}|{end}']))\n"
@@ -3780,6 +3820,8 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
             START_ISO,
             "--end",
             end_2h,
+            "--handoff",
+            "50,2026-12-22T09:30:00Z,2026-12-22T09:35:00Z",
             "--scope",
             "pool",
             "--nodes",
@@ -3892,7 +3934,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
     # applies from 11:20:00Z to 11:20:30Z.
     p2_close = _steady_journal(
         250, 500, start_ms=a0_ms, end_ms=b1_plus_p_ms, narrow_start_ms=a1_plus_p_ms, narrow_end_ms=b0_ms
-    )[8:]
+    )[8:] + [_settle_entry(NODES[1], "p2", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600})]
     w5_closing_miss_j = [
         _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[0], "p1", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
@@ -3904,6 +3946,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 650, "same": 650}),
         _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 650, "same": 650}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 650, "same": 650}),
     ] + p2_close
     # The hourly read for [11:00, 12:00) stays without a gap at live weight 50.
     p2_h2 = _steady_journal(300, 250, start_ms=END_MS, end_ms=HOUR2_END_MS)[8:]
@@ -3977,6 +4020,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
         end_ms=b1_plus_p_ms,
         narrow_start_ms=a1_plus_p_ms,
         narrow_end_ms=b0_ms,
+        compare_close=True,
     )
     code_close_ok, out_close_ok, err_close_ok = _run_gate(
         tmp_path,
@@ -4019,6 +4063,7 @@ def test_contiguous_pools_catch_pass_between_qualify_and_apply(
             end_ms=b1_plus_p_ms,
             narrow_start_ms=a1_plus_p_ms,
             narrow_end_ms=b0_ms,
+            compare_close=True,
         ),
     )
     assert code_w1_close == 1 and out_w1_close is not None, err_w1_close
@@ -4911,8 +4956,14 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "the same rule as the timing release's, so the stopped process's lines fall before "
         "the read's five-minute lookback, its hours, count and baselines included. That "
         "prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first "
-        "hourly read likewise without `--previous-end`."
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first "
+        "hourly read likewise without `--previous-end`. Pass `--restart-journal "
+        "\"${RESTART_JOURNAL_OUT:-restart_journal.json}\"` on every `--start` pool read so "
+        "the script verifies the restart, and at weights `5`, `50`, and `100` (closing reads "
+        "included) also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and "
+        "refused at weights `0` and `1`, since weight `0` sends the edge no settles) so the "
+        "restart line is verified to fall at or after `B1 + 5 minutes` when the weight was "
+        "surely held."
     ) in flat
     assert "read as if it had been applied at the start of the next hour" not in flat
 
@@ -5150,9 +5201,11 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
     hour3_ms = gate.parse_utc_ms(hour3_iso)
     started = a0_ms - 30 * MINUTE
 
-    def slice_journal(entries: list[dict[str, Any]], w_start: int, w_end: int) -> list[dict[str, Any]]:
+    def slice_journal(
+        entries: list[dict[str, Any]], w_start: int, w_end: int, *, tail_min: int = 3
+    ) -> list[dict[str, Any]]:
         lo_ns = (w_start - 5 * MINUTE) * 1_000_000
-        hi_ns = (w_end + 3 * MINUTE) * 1_000_000
+        hi_ns = (w_end + tail_min * MINUTE) * 1_000_000
         return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
 
     # Reviewer case 1: weight 50 applies at 11:20, with one pass over 1 s at
@@ -5173,6 +5226,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
         _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
         _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
@@ -5185,6 +5239,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _settle_entry(NODES[1], "p2", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[1], "p2", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[1], "p2", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[1], "p2", hour3_ms - 30_000, totals={"arrived": 850, "same": 850}),
         _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
     ]
@@ -5201,7 +5256,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
-        journal=slice_journal(r1_timeline, a0_ms, b1_plus_p_ms),
+        journal=slice_journal(r1_timeline, a0_ms, b1_plus_p_ms, tail_min=7),
     )
     assert rc_w5_c == 0 and out_w5_c is not None, err_w5_c
     assert out_w5_c["totals"]["over_1s"] == 0
@@ -5245,9 +5300,10 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _settle_entry(NODES[0], "p1", a1_plus_p_ms + 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", b0_ms - 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 351, "same": 351}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 351, "same": 351}),
         _settle_entry(NODES[0], "p1", hour3_ms - 30_000, totals={"arrived": 851, "same": 851}),
         _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 851, "same": 851}),
-        *r1_timeline[14:],
+        *r1_timeline[15:],
     ]
     rc_ov_w5, out_ov_w5, err_ov_w5 = _run_gate(
         tmp_path,
@@ -5262,7 +5318,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
-        journal=slice_journal(overlap_timeline, a0_ms, b1_plus_p_ms),
+        journal=slice_journal(overlap_timeline, a0_ms, b1_plus_p_ms, tail_min=7),
     )
     assert rc_ov_w5 == 5 and out_ov_w5 is not None, err_ov_w5
     assert out_ov_w5["totals"]["over_1s"] == 2
@@ -5368,8 +5424,9 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _pass_entry(NODES[0], "p1", started, t_1140, added={"le_5ms": 848, "le_1s": 2}),
         _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
-        *r1_timeline[14:18],
-        *r1_timeline[20:24],
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
+        *r1_timeline[15:19],
+        *r1_timeline[21:26],
     ]
     rc_no_inflate, out_no_inflate, err_no_inflate = _run_gate(
         tmp_path,
@@ -5384,7 +5441,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         handoff=a_handoff,
         edge_lb=[],
         other_lb=[],
-        journal=slice_journal(fast_after_b, a0_ms, b1_plus_p_ms),
+        journal=slice_journal(fast_after_b, a0_ms, b1_plus_p_ms, tail_min=7),
     )
     assert rc_no_inflate == 1 and out_no_inflate is not None, err_no_inflate
     assert out_no_inflate["totals"]["narrow_passes"] == 500
@@ -5403,12 +5460,14 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _pass_entry(NODES[0], "p1", started, b1_plus_p_ms + 30_000, added={"le_5ms": 598, "le_1s": 2}),
         _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", b1_plus_p_ms + 30_000, totals={"arrived": 600, "same": 600}),
+        _settle_entry(NODES[0], "p1", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600}),
         _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[1], "p2", started, a1_plus_p_ms + 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[1], "p2", started, b0_ms - 30_000, added={"le_5ms": 600}),
         _pass_entry(NODES[1], "p2", started, b1_plus_p_ms + 30_000, added={"le_5ms": 600}),
         _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[1], "p2", b1_plus_p_ms + 30_000, totals={"arrived": 600, "same": 600}),
+        _settle_entry(NODES[1], "p2", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600}),
     ]
     rc_margin, out_margin, err_margin = _run_gate(
         tmp_path,
@@ -5434,7 +5493,13 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
     # Journal lookback starts at A0 - 5 minutes (earliest time read): entry at
     # A0 - 5m is accepted, and 1 ns earlier is refused.
     base_j = _steady_journal(
-        250, 250, start_ms=a0_ms, end_ms=b1_plus_p_ms, narrow_start_ms=a1_plus_p_ms, narrow_end_ms=b0_ms
+        250,
+        250,
+        start_ms=a0_ms,
+        end_ms=b1_plus_p_ms,
+        narrow_start_ms=a1_plus_p_ms,
+        narrow_end_ms=b0_ms,
+        compare_close=True,
     )
     at_lookback = list(base_j)
     at_lookback[0] = {**at_lookback[0], "timestamp": "2026-12-22T10:15:00Z"}
@@ -5496,7 +5561,9 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         _start_pass_entry(NODES[0], "p_late", t_late_start),
         _pass_entry(NODES[0], "p_late", t_late_start, b1_plus_p_ms + 30_000, added={"le_5ms": 5}),
         _settle_entry(NODES[0], "p_late", b1_plus_p_ms + 30_000, totals={"arrived": 5, "same": 5}),
-        *base_j[8:],
+        _settle_entry(NODES[0], "p_late", b1_plus_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 5, "same": 5}),
+        *base_j[8:16],
+        base_j[-1],
     ]
     rc_mr, out_mr, err_mr = _run_gate(
         tmp_path,
@@ -5543,7 +5610,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
     started = a0_ms - 30 * MINUTE
     p2_close = _steady_journal(
         0, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
-    )[8:]
+    )[8:] + [_settle_entry(NODES[1], "p2", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 600, "same": 600})]
 
     # 1. A0 boundary (wide start, strictly < A0 baseline):
     # A pass over 1 s in a snapshot at A0 - 1 ms is excluded from wide;
@@ -5562,6 +5629,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
             _settle_entry(NODES[0], "p1", a0_ms - 10_000, totals={"arrived": 100, "same": 100}),
             _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+            _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 101, "same": 101}),
         ]
         rc, out, err = _run_gate(
             tmp_path,
@@ -5599,7 +5667,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             edge_lb={START_ISO: [_lb(502, "0.100s", timestamp=lb_ts)], HOUR2_ISO: []},
             other_lb={START_ISO: [], HOUR2_ISO: []},
             journal=_steady_journal(
-                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms, compare_close=True
             ),
         )
         assert rc_lb == want_rc, (offset_ms, err_lb)
@@ -5625,6 +5693,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
             _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
             _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+            _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 101, "same": 101}),
         ]
         rc, out, err = _run_gate(
             tmp_path,
@@ -5659,6 +5728,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             _pass_entry(NODES[0], "p_new", new_start, b0_ms - 1, added={"gt_1s": 1}),
             _pass_entry(NODES[0], "p_new", new_start, b1_p_ms, added={"gt_1s": 1}),
             _settle_entry(NODES[0], "p_new", b1_p_ms, totals={"arrived": 1, "same": 1}),
+            _settle_entry(NODES[0], "p_new", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 1, "same": 1}),
         ]
         rc_r, out_r, err_r = _run_gate(
             tmp_path,
@@ -5695,6 +5765,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             _pass_entry(NODES[0], "p1", started, b1_p_ms, added={"le_5ms": 100, "gt_1s": 1}),
             _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
             _settle_entry(NODES[0], "p1", b1_p_ms, totals={"arrived": 101, "same": 101}),
+            _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 101, "same": 101}),
         ]
         rc, out, err = _run_gate(
             tmp_path,
@@ -5742,6 +5813,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             ),
             _settle_entry(NODES[0], "p1", a0_ms - 1, totals={"arrived": 100, "same": 100}),
             _settle_entry(NODES[0], "p1", b1_p_ms + max(offset_ms, 0), totals={"arrived": 101, "same": 101}),
+            _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 101, "same": 101}),
         ]
         rc, out, err = _run_gate(
             tmp_path,
@@ -5779,7 +5851,7 @@ def test_apply_window_boundaries_one_ms_either_side_and_out_of_order_refusals(
             edge_lb={START_ISO: [], HOUR2_ISO: [_lb(502, "0.100s", timestamp=lb_ts)]},
             other_lb={START_ISO: [], HOUR2_ISO: []},
             journal=_steady_journal(
-                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms, compare_close=True
             ),
         )
         assert rc_lb == want_rc, (offset_ms, err_lb)
@@ -5903,7 +5975,9 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
     # Reviewer's exact numbers: 999 narrow passes, 1,010 wide passes (11 fast
     # passes outside narrow), and 2 passes adding 300 ms (le_1s) inside narrow.
     # Conservative allowance floor(999/500) = 1 < 2; opposite floor(1010/500) = 2 >= 2.
-    def undecided_journal(n_end_ms: int, w_end_ms: int) -> list[dict[str, Any]]:
+    def undecided_journal(
+        n_end_ms: int, w_end_ms: int, *, compare_close: bool = False
+    ) -> list[dict[str, Any]]:
         p1 = [
             _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
             _pass_entry(NODES[0], "p1", started, a1_p_ms + 30_000, added={"le_5ms": 106}),
@@ -5915,6 +5989,10 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
         p2 = _steady_journal(
             500, 500, start_ms=a0_ms, end_ms=w_end_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=n_end_ms
         )[8:]
+        if compare_close:
+            cmp_close = w_end_ms + 5 * MINUTE + 30_000
+            p1.append(_settle_entry(NODES[0], "p1", cmp_close, totals={"arrived": 610, "same": 610}))
+            p2.append(_settle_entry(NODES[1], "p2", cmp_close, totals={"arrived": 600, "same": 600}))
         return p1 + p2
 
     for weight, next_w, want_count_state in ((1, 5, "met"), (5, 50, "met"), (50, 100, "not_met")):
@@ -5933,7 +6011,7 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
             handoff=ho_arg,
             edge_lb=[],
             other_lb=[],
-            journal=undecided_journal(b0_ms, b1_p_ms),
+            journal=undecided_journal(b0_ms, b1_p_ms, compare_close=True),
         )
         assert rc_close == 5 and out_close is not None, (weight, err_close)
         assert out_close["closing"] is True
@@ -5980,7 +6058,7 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
         handoff=f"5,{a_spec}",
         edge_lb={START_ISO: [_lb(502, "0.100s", timestamp="2026-12-22T10:30:00Z")], HOUR2_ISO: []},
         other_lb={START_ISO: [], HOUR2_ISO: []},
-        journal=undecided_journal(b0_ms, b1_p_ms),
+        journal=undecided_journal(b0_ms, b1_p_ms, compare_close=True),
     )
     assert rc_stop == 4 and out_stop is not None and out_stop["gates"]["hard"]["state"] == "stop"
 
@@ -6005,6 +6083,7 @@ def test_undecided_closing_read_exits_5_and_ordinary_pool_exits_3(
             end_ms=b1_p_ms,
             narrow_start_ms=a1_p_ms,
             narrow_end_ms=b0_ms,
+            compare_close=True,
         ),
     )
     assert rc_miss == 1 and out_miss is not None and out_miss["gates"]["added"]["state"] == "missed"
@@ -6022,8 +6101,14 @@ def test_prescribed_restart_resets_both_continuity_chains(
     flat = " ".join(step5.split())
     reset_sentence = (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first hourly "
-        "read likewise without `--previous-end`."
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "read likewise without `--previous-end`. Pass `--restart-journal "
+        "\"${RESTART_JOURNAL_OUT:-restart_journal.json}\"` on every `--start` pool read so the "
+        "script verifies the restart, and at weights `5`, `50`, and `100` (closing reads "
+        "included) also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and "
+        "refused at weights `0` and `1`, since weight `0` sends the edge no settles) so the "
+        "restart line is verified to fall at or after `B1 + 5 minutes` when the weight was "
+        "surely held."
     )
     assert flat.count(reset_sentence) == 2
 
@@ -6044,9 +6129,11 @@ def test_prescribed_restart_resets_both_continuity_chains(
     for weight, stale_pool_prev in ((50, stale_closing_end), (1, stale_w0_end)):
         fresh_j = _steady_journal(500, 500, start_ms=fresh_s_ms, end_ms=fresh_e_ms)
         fresh_cmp = _steady_compare(start_ms=fresh_s_ms, end_ms=fresh_e_ms)
+        w_handoff = f"{weight},2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
 
-        # Fresh pool read: accepted without --previous-end or --handoff,
-        # refused with stale --previous-end or --handoff.
+        # Fresh pool read: accepted without --previous-end (with --handoff at
+        # weight 50, without --handoff at weight 1); refused with stale
+        # --previous-end, and with the opposite --handoff presence.
         rc_pool_ok, out_pool_ok, err_pool_ok = _run_gate(
             tmp_path,
             capsys,
@@ -6054,15 +6141,18 @@ def test_prescribed_restart_resets_both_continuity_chains(
             scope="pool",
             start=fresh_start,
             end=fresh_end,
+            handoff=w_handoff if weight > 1 else None,
             edge_lb=[],
             other_lb=[],
             journal=fresh_j,
         )
         assert rc_pool_ok == 0 and out_pool_ok is not None, (weight, err_pool_ok)
         assert "previous_end" not in out_pool_ok
-        assert "handoff" not in out_pool_ok
+        if weight > 1:
+            assert out_pool_ok["handoff"] == {"weight": weight, "applied": ["2026-12-22T11:20:00Z", "2026-12-22T11:20:30Z"]}
+        else:
+            assert "handoff" not in out_pool_ok
 
-        stale_handoff = f"{weight},2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
         rc_pool_ho, out_pool_ho, err_pool_ho = _run_gate(
             tmp_path,
             capsys,
@@ -6070,12 +6160,12 @@ def test_prescribed_restart_resets_both_continuity_chains(
             scope="pool",
             start=fresh_start,
             end=fresh_end,
-            handoff=stale_handoff,
+            handoff=None if weight > 1 else w_handoff,
             edge_lb=[],
             other_lb=[],
             journal=fresh_j,
         )
-        assert rc_pool_ho == 2 and out_pool_ho is None and "--previous-end" in err_pool_ho, weight
+        assert rc_pool_ho == 2 and out_pool_ho is None and "--handoff" in err_pool_ho, weight
 
         for stale_prev in (stale_pool_prev, stale_hour_end):
             rc_pool_bad, out_pool_bad, err_pool_bad = _run_gate(
@@ -6086,12 +6176,13 @@ def test_prescribed_restart_resets_both_continuity_chains(
                 start=fresh_start,
                 end=fresh_end,
                 previous_end=stale_prev,
+                handoff=None,
                 edge_lb=[],
                 other_lb=[],
                 journal=fresh_j,
             )
             assert rc_pool_bad == 2 and out_pool_bad is None, (weight, stale_prev)
-            assert "--handoff" in err_pool_bad
+            assert "--previous-end" in err_pool_bad
 
             rc_pool_both, out_pool_both, _ = _run_gate(
                 tmp_path,
@@ -6101,7 +6192,7 @@ def test_prescribed_restart_resets_both_continuity_chains(
                 start=fresh_start,
                 end=fresh_end,
                 previous_end=stale_prev,
-                handoff=stale_handoff,
+                handoff=w_handoff,
                 edge_lb=[],
                 other_lb=[],
                 journal=fresh_j,
@@ -6158,7 +6249,8 @@ def test_prescribed_restart_resets_both_continuity_chains(
         assert out_hr2["previous_end"] == fresh_end
 
     # When restarted weight 50 later moves to weight 100, its closing read
-    # starts at fresh_start without --previous-end and chains weight 100's pool.
+    # starts at fresh_start without --previous-end (with weight 50's --handoff)
+    # and chains weight 100's pool.
     next_apply = "2026-12-22T16:20:00Z,2026-12-22T16:20:30Z"
     b0_ms = gate.parse_utc_ms("2026-12-22T16:20:00Z")
     b1_p_ms = gate.parse_utc_ms("2026-12-22T16:20:30Z") + 5 * MINUTE
@@ -6172,10 +6264,17 @@ def test_prescribed_restart_resets_both_continuity_chains(
         scope="pool",
         start=fresh_start,
         next_applied=next_apply,
+        handoff="50,2026-12-22T11:20:00Z,2026-12-22T11:20:30Z",
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(
-            500, 500, start_ms=fresh_s_ms, end_ms=b1_p_ms, narrow_start_ms=fresh_s_ms, narrow_end_ms=b0_ms
+            500,
+            500,
+            start_ms=fresh_s_ms,
+            end_ms=b1_p_ms,
+            narrow_start_ms=fresh_s_ms,
+            narrow_end_ms=b0_ms,
+            compare_close=True,
         ),
     )
     assert rc_close == 0 and out_close is not None, err_close
@@ -6249,6 +6348,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
         h_before_ms: int | None = None,
         h_after_ms: int | None = None,
         extra_p1_points: list[tuple[int, dict[str, int]]] | None = None,
+        compare_close: bool = False,
     ) -> list[dict[str, Any]]:
         n_end = end_ms if narrow_end_ms is None else narrow_end_ms
         hb = hold_ms - 30_000 if h_before_ms is None else h_before_ms
@@ -6305,6 +6405,12 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
             _settle_entry(NODES[1], "p2", end_ms + 30_000, totals={"arrived": 100 + p2_end, "same": 100 + p2_end}),
         ])
+        if compare_close:
+            cmp_close = end_ms + 5 * MINUTE + 30_000
+            p1_entries.append(_settle_entry(NODES[0], "p1", cmp_close, totals={"arrived": p1_total, "same": p1_total}))
+            p2_entries.append(
+                _settle_entry(NODES[1], "p2", cmp_close, totals={"arrived": 100 + p2_end, "same": 100 + p2_end})
+            )
         return p1_entries + p2_entries
 
     # 1. Reviewer's case: weight 5 applies at 11:20. Three days later 499 passes
@@ -6604,6 +6710,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             end_ms=b_after_wend,
             narrow_end_ms=b_after_b0,
             extra_p1_points=[(t_1130, rev_after_h)],
+            compare_close=True,
         ),
     )
     assert rc_cl_a == 5 and out_cl_a is not None, err_cl_a
@@ -6643,6 +6750,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             end_ms=b_str_wend,
             narrow_end_ms=b_str_b0,
             extra_p1_points=[(t_1119, rev_after_h)],
+            compare_close=True,
         ),
     )
     assert rc_cl_b == 5 and out_cl_b is not None, err_cl_b
@@ -6676,6 +6784,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             end_ms=b_str_wend,
             narrow_end_ms=b_str_b0,
             extra_p1_points=[(t_1119, {"le_5ms": 249, "le_1s": 2})],
+            compare_close=True,
         ),
     )
     assert rc_cl_b2 == 5 and out_cl_b2 is not None, err_cl_b2
@@ -6708,6 +6817,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             p1_end=met_clean_h,
             end_ms=hold_ms,
             narrow_end_ms=b_exact_b0,
+            compare_close=True,
         ),
     )
     assert rc_eq_h == 0 and out_eq_h is not None, err_eq_h
@@ -6734,6 +6844,7 @@ def test_hold_point_72h_keeps_undecided_pool_held(
             p1_end=met_clean_h,
             end_ms=hold_ms + 1,
             narrow_end_ms=b_exact_b0,
+            compare_close=True,
         ),
     )
     assert rc_past_1ms == 0 and out_past_1ms is not None, err_past_1ms
@@ -6859,16 +6970,22 @@ def test_handoff_comes_whole_or_not_at_all(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """On --scope pool, --previous-end and --handoff are both required when
-    --applied is given at weights 5, 50, and 100 (closing reads included), and
-    both are refused at weight 1 and on a restarted pool given --start."""
+    --applied is given at weights 5, 50, and 100 (closing reads included) and
+    both are refused at weight 1. On --start pools, --previous-end is always
+    refused, --handoff is required at weights 5, 50, and 100 (closing reads
+    included), and --handoff is refused at weights 0 and 1."""
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat = " ".join(step5.split())
     assert (
         "On `--scope pool`, `--previous-end` and `--handoff` are both required when "
         "`--applied` is given at weights `5`, `50`, and `100` (closing reads included) "
-        "and both refused on the first step's pool, on weight `1`'s pool after weight `0`, "
-        "and on a fresh pool after a prescribed restart (`--start`)"
+        "and both refused on weight `1`'s apply pool after weight `0`"
+    ) in flat
+    assert (
+        "At weights `5`, `50`, and `100`, a `--start` pool read (closing reads included) "
+        "must also pass `--handoff WEIGHT,B0,B1` (its `WEIGHT` must equal `--weight`), "
+        "and the qualifying restart line must be at or after `B1 + 5 minutes`"
     ) in flat
 
     b0_iso = "2026-12-22T11:20:00Z"
@@ -6889,7 +7006,7 @@ def test_handoff_comes_whole_or_not_at_all(
         500, 500, start_ms=b0_ms, end_ms=hour3_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=hour3_ms
     )
     clean_close_j = _steady_journal(
-        500, 500, start_ms=b0_ms, end_ms=c1_p_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=c0_ms
+        500, 500, start_ms=b0_ms, end_ms=c1_p_ms, narrow_start_ms=b1_p_ms, narrow_end_ms=c0_ms, compare_close=True
     )
 
     # Round 15 case: mistaken --applied start with --previous-end alone is
@@ -7012,9 +7129,9 @@ def test_handoff_comes_whole_or_not_at_all(
         assert out_cb["previous_end"] == b1_p_iso
         assert out_cb["handoff"] == {"weight": close_w, "applied": [b0_iso, b1_iso]}
 
-    # Neither flag is accepted only on the three exceptions: weight 0 first
-    # pool, weight 1 pool after weight 0 (closing and not), and a fresh pool
-    # after a prescribed restart (closing and not).
+    # Neither flag is accepted only on weight 0's first pool, weight 1's pool
+    # after weight 0 (closing and not), and weight 1's fresh pool after a
+    # prescribed restart (closing and not).
     neither_cases: tuple[tuple[str, dict[str, Any]], ...] = (
         ("weight_0_first_pool", {"weight": 0, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(0, 0)}),
         (
@@ -7033,12 +7150,14 @@ def test_handoff_comes_whole_or_not_at_all(
             },
         ),
         (
-            "restarted_fresh_pool",
-            {"weight": 50, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(500, 500)},
+            "restarted_weight_1_pool",
+            {"weight": 1, "start": START_ISO, "end": END_ISO, "journal": _steady_journal(500, 500)},
         ),
     )
     for label, kwargs in neither_cases:
-        rc_n, out_n, err_n = _run_gate(tmp_path, capsys, scope="pool", edge_lb=[], other_lb=[], **kwargs)
+        rc_n, out_n, err_n = _run_gate(
+            tmp_path, capsys, scope="pool", handoff=None, edge_lb=[], other_lb=[], **kwargs
+        )
         assert rc_n == 0 and out_n is not None, (label, err_n)
         assert "previous_end" not in out_n and "handoff" not in out_n, label
 
@@ -7080,13 +7199,15 @@ def test_handoff_comes_whole_or_not_at_all(
         )
         assert rc_w1c == 2 and out_w1c is None, ("w1_closing", flag_label)
 
-    # Either or both flags are refused on any restarted or weight-0 pool given --start.
+    # On --start pools: --previous-end is refused at every weight (closing or
+    # not); --handoff is refused at weights 0 and 1, and required (without
+    # --previous-end) at weights 5, 50, and 100.
+    start_handoff_spec = "2026-12-22T09:30:00Z,2026-12-22T09:35:00Z"
     for weight in (0, 1, 5, 50, 100):
         j_start = _steady_journal(0, 0) if weight == 0 else _steady_journal(500, 500)
         for flag_label, prev_v, ho_v in (
             ("prev_only", START_ISO, None),
-            ("handoff_only", None, f"{weight},{b_spec}"),
-            ("both", START_ISO, f"{weight},{b_spec}"),
+            ("both", START_ISO, f"{weight},{start_handoff_spec}"),
         ):
             rc_st, out_st, _ = _run_gate(
                 tmp_path,
@@ -7102,15 +7223,61 @@ def test_handoff_comes_whole_or_not_at_all(
                 journal=j_start,
             )
             assert rc_st == 2 and out_st is None, ("start_pool", weight, flag_label)
+        if weight in (0, 1):
+            rc_ho_bad, out_ho_bad, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=START_ISO,
+                end=END_ISO,
+                handoff=f"{weight},{start_handoff_spec}",
+                edge_lb=[],
+                other_lb=[],
+                journal=j_start,
+            )
+            assert rc_ho_bad == 2 and out_ho_bad is None, ("start_pool_ho_refused", weight)
+        else:
+            rc_ho_miss, out_ho_miss, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=START_ISO,
+                end=END_ISO,
+                handoff=None,
+                edge_lb=[],
+                other_lb=[],
+                journal=j_start,
+            )
+            assert rc_ho_miss == 2 and out_ho_miss is None, ("start_pool_ho_missing", weight)
+            rc_ho_ok, out_ho_ok, err_ho_ok = _run_gate(
+                tmp_path,
+                capsys,
+                weight=weight,
+                scope="pool",
+                start=START_ISO,
+                end=END_ISO,
+                handoff=f"{weight},{start_handoff_spec}",
+                edge_lb=[],
+                other_lb=[],
+                journal=j_start,
+            )
+            assert rc_ho_ok == 0 and out_ho_ok is not None, ("start_pool_ho_ok", weight, err_ho_ok)
 
     for close_w, next_w in ((1, 5), (5, 50), (50, 100)):
         j_sc = _steady_journal(
-            500, 500, start_ms=START_MS, end_ms=c1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=c0_ms
+            500,
+            500,
+            start_ms=START_MS,
+            end_ms=c1_p_ms,
+            narrow_start_ms=START_MS,
+            narrow_end_ms=c0_ms,
+            compare_close=True,
         )
         for flag_label, prev_v, ho_v in (
             ("prev_only", START_ISO, None),
-            ("handoff_only", None, f"{close_w},{b_spec}"),
-            ("both", START_ISO, f"{close_w},{b_spec}"),
+            ("both", START_ISO, f"{close_w},{start_handoff_spec}"),
         ):
             rc_sc, out_sc, _ = _run_gate(
                 tmp_path,
@@ -7128,6 +7295,53 @@ def test_handoff_comes_whole_or_not_at_all(
                 journal=j_sc,
             )
             assert rc_sc == 2 and out_sc is None, ("start_closing", close_w, flag_label)
+        if close_w == 1:
+            rc_sc_ho, out_sc_ho, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=close_w,
+                configured_weight=next_w,
+                closing=True,
+                scope="pool",
+                start=START_ISO,
+                next_applied=c_spec,
+                handoff=f"{close_w},{start_handoff_spec}",
+                edge_lb=[],
+                other_lb=[],
+                journal=j_sc,
+            )
+            assert rc_sc_ho == 2 and out_sc_ho is None, ("start_closing_w1_ho", close_w)
+        else:
+            rc_sc_miss, out_sc_miss, _ = _run_gate(
+                tmp_path,
+                capsys,
+                weight=close_w,
+                configured_weight=next_w,
+                closing=True,
+                scope="pool",
+                start=START_ISO,
+                next_applied=c_spec,
+                handoff=None,
+                edge_lb=[],
+                other_lb=[],
+                journal=j_sc,
+            )
+            assert rc_sc_miss == 2 and out_sc_miss is None, ("start_closing_ho_miss", close_w)
+            rc_sc_ok, out_sc_ok, err_sc_ok = _run_gate(
+                tmp_path,
+                capsys,
+                weight=close_w,
+                configured_weight=next_w,
+                closing=True,
+                scope="pool",
+                start=START_ISO,
+                next_applied=c_spec,
+                handoff=f"{close_w},{start_handoff_spec}",
+                edge_lb=[],
+                other_lb=[],
+                journal=j_sc,
+            )
+            assert rc_sc_ok == 0 and out_sc_ok is not None, ("start_closing_ho_ok", close_w, err_sc_ok)
 
 
 def test_handoff_flag_and_runbook_commands(
@@ -7162,9 +7376,11 @@ def test_handoff_flag_and_runbook_commands(
     t_112015 = gate.parse_utc_ms("2026-12-22T11:20:15Z")
     t_1140 = gate.parse_utc_ms("2026-12-22T11:40:00Z")
 
-    def slice_journal(entries: list[dict[str, Any]], w_start: int, w_end: int) -> list[dict[str, Any]]:
+    def slice_journal(
+        entries: list[dict[str, Any]], w_start: int, w_end: int, *, tail_min: int = 3
+    ) -> list[dict[str, Any]]:
         lo_ns = (w_start - 5 * MINUTE) * 1_000_000
-        hi_ns = (w_end + 3 * MINUTE) * 1_000_000
+        hi_ns = (w_end + tail_min * MINUTE) * 1_000_000
         return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
 
     # Reviewer's case: pass over 1 s at 11:20:10 (in snapshot at 11:20:15) and
@@ -7181,6 +7397,7 @@ def test_handoff_flag_and_runbook_commands(
         _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1", t_111950, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[0], "p1", b1_p_ms + 30_000, totals={"arrived": 351, "same": 351}),
+        _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 351, "same": 351}),
         _settle_entry(NODES[0], "p1", hour3_ms + 30_000, totals={"arrived": 851, "same": 851}),
         _pass_entry(NODES[1], "p2", started, a0_ms - 30_000, added={"le_5ms": 100}),
         _pass_entry(NODES[1], "p2", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
@@ -7191,9 +7408,10 @@ def test_handoff_flag_and_runbook_commands(
         _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[1], "p2", t_111950, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[1], "p2", b1_p_ms + 30_000, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 850, "same": 850}),
     ]
-    w5_close_j = slice_journal(reviewer_timeline, a0_ms, b1_p_ms)
+    w5_close_j = slice_journal(reviewer_timeline, a0_ms, b1_p_ms, tail_min=7)
     w50_rev_j = slice_journal(reviewer_timeline, b0_ms, hour3_ms)
 
     # Weight 5 closes cleanly (sees 1 wide pass over 1 s) and emits next_weight
@@ -7223,7 +7441,7 @@ def test_handoff_flag_and_runbook_commands(
     # Closing weight 1 reports next_weight 5 without handoff flags; closing
     # weight 50 requires its handoff flags and reports next_weight 100.
     close_nw_j = _steady_journal(
-        500, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+        500, 500, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms, compare_close=True
     )
     rc_w50_no_ho, out_w50_no_ho, err_w50_no_ho = _run_gate(
         tmp_path,
@@ -7581,6 +7799,7 @@ def test_handoff_flag_and_runbook_commands(
                 end_ms=b1_p_ms,
                 narrow_start_ms=a1_p_ms,
                 narrow_end_ms=b0_ms,
+                compare_close=True,
             )
         ),
         encoding="utf-8",
@@ -7896,7 +8115,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
     b1_p_iso = gate.format_utc_ms(b1_p_ms)
 
     close_j = _steady_journal(
-        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms, compare_close=True
     )
     close_j_path = tmp_path / "j_close_fetched.json"
     close_j_path.write_text(json.dumps(close_j), encoding="utf-8")
@@ -8623,7 +8842,10 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat = " ".join(step5.split())
     assert "RESTART_JOURNAL_OUT:-restart_journal.json" in step5
-    assert "A `--scope pool` read given `--start S` at any weight must also pass `--restart-journal FILE`" in flat
+    assert (
+        "A `--scope pool` read given `--start S` at any weight (closing reads included) "
+        "refuses `--previous-end` and must pass `--restart-journal FILE`"
+    ) in flat
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     restart_block = next(b for b in blocks if "RESTART_JOURNAL_OUT:-restart_journal.json" in b)
     assert "(set -o pipefail;" in restart_block
@@ -8646,6 +8868,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
         "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
         "query = sys.argv[3]\n"
         "assert 'logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"' in query, query\n"
+        "assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
         "assert 'jsonPayload.MESSAGE:\"Started fastpath.service\"' in query, query\n"
         "assert 'timestamp>\"2026-12-22T08:55:00Z\"' in query, query\n"
         "assert 'timestamp<=\"2026-12-22T09:55:00Z\"' in query, query\n"
@@ -8707,7 +8930,13 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
     close_j_path.write_text(
         json.dumps(
             _steady_journal(
-                250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+                250,
+                250,
+                start_ms=a0_ms,
+                end_ms=b1_p_ms,
+                narrow_start_ms=a1_p_ms,
+                narrow_end_ms=b0_ms,
+                compare_close=True,
             )
         ),
         encoding="utf-8",
@@ -8874,7 +9103,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
     b1_p_iso = gate.format_utc_ms(b1_p_ms)
 
     clean_j = _steady_journal(
-        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms, compare_close=True
     )
     diff_line = _differs_entry(NODES[0], a1_p_ms + 5 * MINUTE, auth_id="gwa-retry-diff")
     pre_diff_line = _differs_entry(NODES[0], a0_ms - 1_000, auth_id="gwa-before-span")
@@ -8954,7 +9183,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
-        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+        ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
 
     work = tmp_path / "rb_close_differs"
@@ -8969,6 +9198,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         "all_entries = json.loads(open(os.environ['ALL_JOURNAL'], encoding='utf-8').read())\n"
         "m = re.search(r'\\(labels\\.\"unit\"=\"fastpath\\.service\" AND \\(([^)]+)\\)\\)', query)\n"
         "assert m, query\n"
+        "assert '(jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\")' in query, query\n"
         "unit_terms = re.findall(r'jsonPayload\\.MESSAGE:\"([^\"]+)\"', m.group(1))\n"
         "selected = []\n"
         "for e in all_entries:\n"
@@ -8976,7 +9206,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         "    unit = e['labels'].get('unit')\n"
         "    if unit == 'fastpath.service' and any(t in msg for t in unit_terms):\n"
         "        selected.append(e)\n"
-        "    elif 'Started fastpath.service' in query and 'Started fastpath.service' in msg:\n"
+        "    elif e['jsonPayload'].get('UNIT') == 'fastpath.service' and 'Started fastpath.service' in msg:\n"
         "        selected.append(e)\n"
         "print(json.dumps(selected))\n",
         encoding="utf-8",
@@ -9003,7 +9233,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         **os.environ,
         "PATH": f"{sbin}:{os.environ['PATH']}",
         "J_START": "2026-12-22T10:15:00Z",
-        "J_END": "2026-12-22T11:28:30Z",
+        "J_END": "2026-12-22T11:32:30Z",
     }
 
     res_j_diff = subprocess.run(  # noqa: S603
@@ -9046,5 +9276,917 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         check=False,
     )
     assert res_cl_ok.returncode == 0, res_cl_ok.stdout + res_cl_ok.stderr
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == f"50,{b_spec}"
+
+
+def test_start_pool_handoff_binds_restart_to_held_weight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """At weights 5, 50, and 100, a --start pool (closing or not) requires
+    --handoff WEIGHT,B0,B1 matching --weight and a restart line at or after
+    B1 + 5 minutes; --previous-end stays refused, and weight 1 keeps refusing
+    --handoff with --start."""
+    # Round 19 case: weight 5 applied 11:20:00Z..11:20:30Z; a restart at 09:50
+    # while weight 1 was held cannot permit --start 10:00 at weight 5 so that
+    # 200 clean passes from weight 1 inflate weight 5's >100 ms allowance from
+    # 5 to 7 (hiding 6 passes over 100 ms out of 500 at weight 5).
+    w5_apply_spec = "2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
+    w5_handoff = f"5,{w5_apply_spec}"
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+    j_r19 = _steady_journal(
+        350,
+        350,
+        added_n1={"le_5ms": 344, "le_250ms": 6},
+        start_ms=START_MS,
+        end_ms=hour3_ms,
+    )
+    rc_r19, out_r19, err_r19 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=hour3_iso,
+        handoff=w5_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=j_r19,
+    )
+    assert rc_r19 == 2 and out_r19 is None
+    assert "earlier than handoff apply end plus 5 minutes" in err_r19
+    assert "2026-12-22T11:25:30Z" in err_r19
+
+    # Exact B1 + 5 minutes boundary: B1 = 09:45:00Z -> B1 + 5m = 09:50:00Z,
+    # inside (08:55:00Z, 09:55:00Z] for S = 10:00:00Z.
+    b1_plus_5m = gate.parse_utc_ms("2026-12-22T09:50:00Z")
+    bound_handoff = "5,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z"
+    clean_w5_j = _steady_journal(250, 250, start_ms=START_MS, end_ms=END_MS)
+
+    rc_exact, out_exact, err_exact = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff=bound_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w5_j,
+    )
+    assert rc_exact == 0 and out_exact is not None, err_exact
+    assert out_exact["handoff"] == {"weight": 5, "applied": ["2026-12-22T09:44:30Z", "2026-12-22T09:45:00Z"]}
+
+    rc_1ms_early, out_1ms_early, err_1ms_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff=bound_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w5_j,
+    )
+    assert rc_1ms_early == 2 and out_1ms_early is None
+    assert "earlier than handoff apply end plus 5 minutes" in err_1ms_early
+    assert "2026-12-22T09:50:00Z" in err_1ms_early
+
+    # An earlier line in the window is ignored once a line at or after B1 + 5m is present.
+    rc_mixed, out_mixed, err_mixed = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff=bound_handoff,
+        restart_journal=[
+            _systemd_start_entry(NODES[0], b1_plus_5m - 1),
+            _systemd_start_entry(NODES[1], b1_plus_5m),
+        ],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w5_j,
+    )
+    assert rc_mixed == 0 and out_mixed is not None, err_mixed
+
+    # Missing --handoff, wrong weight in --handoff, and --previous-end are refused
+    # at weights 5, 50, and 100.
+    for weight in (5, 50, 100):
+        j_w = _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)
+        rc_no_ho, out_no_ho, err_no_ho = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            handoff=None,
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            edge_lb=[],
+            other_lb=[],
+            journal=j_w,
+        )
+        assert rc_no_ho == 2 and out_no_ho is None and "--handoff" in err_no_ho, weight
+
+        other_w = 50 if weight == 5 else 5
+        rc_wrong_w, out_wrong_w, err_wrong_w = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            handoff=f"{other_w},2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            edge_lb=[],
+            other_lb=[],
+            journal=j_w,
+        )
+        assert rc_wrong_w == 2 and out_wrong_w is None, weight
+        assert "--handoff" in err_wrong_w and "--weight" in err_wrong_w, weight
+
+        rc_prev, out_prev, err_prev = _run_gate(
+            tmp_path,
+            capsys,
+            weight=weight,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            previous_end=START_ISO,
+            handoff=f"{weight},2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            edge_lb=[],
+            other_lb=[],
+            journal=j_w,
+        )
+        assert rc_prev == 2 and out_prev is None and "--previous-end" in err_prev, weight
+
+    # Weight 1 with --start refuses --handoff and accepts omitting it.
+    clean_w1_j = _steady_journal(50, 50, start_ms=START_MS, end_ms=END_MS)
+    rc_w1_ho, out_w1_ho, err_w1_ho = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff="1,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w1_j,
+    )
+    assert rc_w1_ho == 2 and out_w1_ho is None and "--handoff" in err_w1_ho
+
+    rc_w1_ok, out_w1_ok, err_w1_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        handoff=None,
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_w1_j,
+    )
+    assert rc_w1_ok == 0 and out_w1_ok is not None, err_w1_ok
+    assert "handoff" not in out_w1_ok
+
+    # Closing read at weight 5 with --start follows the same rules.
+    next_spec = "2026-12-22T12:20:00Z,2026-12-22T12:20:30Z"
+    next_b0 = gate.parse_utc_ms("2026-12-22T12:20:00Z")
+    next_b1_p = gate.parse_utc_ms("2026-12-22T12:20:30Z") + 5 * MINUTE
+    close_w5_j = _steady_journal(
+        250,
+        250,
+        start_ms=START_MS,
+        end_ms=next_b1_p,
+        narrow_start_ms=START_MS,
+        narrow_end_ms=next_b0,
+        compare_close=True,
+    )
+
+    rc_cl_r19, out_cl_r19, err_cl_r19 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=next_spec,
+        handoff=w5_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=close_w5_j,
+    )
+    assert rc_cl_r19 == 2 and out_cl_r19 is None
+    assert "earlier than handoff apply end plus 5 minutes" in err_cl_r19
+
+    rc_cl_exact, out_cl_exact, err_cl_exact = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=next_spec,
+        handoff=bound_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        edge_lb=[],
+        other_lb=[],
+        journal=close_w5_j,
+    )
+    assert rc_cl_exact == 0 and out_cl_exact is not None, err_cl_exact
+
+    rc_cl_early, out_cl_early, err_cl_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=next_spec,
+        handoff=bound_handoff,
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1)],
+        edge_lb=[],
+        other_lb=[],
+        journal=close_w5_j,
+    )
+    assert rc_cl_early == 2 and out_cl_early is None
+    assert "earlier than handoff apply end plus 5 minutes" in err_cl_early
+
+    for lbl, kw in (
+        ("closing_missing_handoff", {"handoff": None}),
+        ("closing_wrong_weight", {"handoff": "50,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z"}),
+        ("closing_with_previous_end", {"handoff": bound_handoff, "previous_end": START_ISO}),
+    ):
+        rc_cb, out_cb, _ = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            start=START_ISO,
+            next_applied=next_spec,
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            edge_lb=[],
+            other_lb=[],
+            journal=close_w5_j,
+            **kw,
+        )
+        assert rc_cb == 2 and out_cb is None, lbl
+
+    # Runbook step 5 describes --handoff on --start pools at weights 5, 50,
+    # and 100 and why in the closing-read paragraph, the input-check list,
+    # and the prescribed-restart rule.
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    for required in (
+        "on a fresh `--start` pool after a prescribed restart at weights `5`, `50`, and `100`, closing reads included, pass `--handoff` without `--previous-end` so the restart line is verified to fall at or after `B1 + 5 minutes` when the weight was surely held and passes from an earlier weight cannot count toward the pool",
+        "At weights `5`, `50`, and `100`, a `--start` pool read (closing reads included) must also pass `--handoff WEIGHT,B0,B1` (its `WEIGHT` must equal `--weight`), and the qualifying restart line must be at or after `B1 + 5 minutes` (when the weight was surely held) so passes from an earlier weight cannot count toward the pool",
+        "at weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`, since weight `0` sends the edge no settles) so the restart line is verified to fall at or after `B1 + 5 minutes` when the weight was surely held.",
+    ):
+        assert required in flat, required
+
+
+def test_systemd_start_line_exact_unit_and_syslog_identifier(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only systemd's start of fastpath.service itself counts: MESSAGE must
+    match ^Started fastpath\\.service( - .*)?\\.$, with UNIT fastpath.service
+    and SYSLOG_IDENTIFIER systemd (required in the restart journal and checked
+    when present in the journal read)."""
+    clean_j = _steady_journal(50, 50, start_ms=START_MS, end_ms=END_MS)
+    t_mid = START_MS + 30 * MINUTE
+    p2 = _steady_journal(50, 50, start_ms=START_MS, end_ms=END_MS)[8:]
+
+    def journal_with_start_entry(start_entry: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS - 30_000, added={"le_5ms": 50}),
+            _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, START_MS + 30_000, added={"le_5ms": 50}),
+            _pass_entry(NODES[0], "a", START_MS - 10 * MINUTE, t_mid, added={"le_5ms": 100}, last=1),
+            _settle_entry(NODES[0], "a", START_MS - 30_000, totals={"arrived": 50, "same": 50}),
+            _settle_entry(NODES[0], "a", START_MS + 30_000, totals={"arrived": 50, "same": 50}),
+            _settle_entry(NODES[0], "a", t_mid, totals={"arrived": 100, "same": 100}, last=1),
+            start_entry,
+            _start_pass_entry(NODES[0], "b", t_mid + 1_000),
+            _pass_entry(NODES[0], "b", t_mid + 1_000, END_MS - 30_000, added={"le_5ms": 50}),
+            _pass_entry(NODES[0], "b", t_mid + 1_000, END_MS + 30_000, added={"le_5ms": 50}),
+            _settle_entry(NODES[0], "b", END_MS - 30_000, totals={"arrived": 50, "same": 50}),
+            _settle_entry(NODES[0], "b", END_MS + 30_000, totals={"arrived": 50, "same": 50}),
+            *p2,
+        ]
+
+    # Real node form and bare form are accepted in both restart journal and journal read.
+    for msg in (
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service.",
+    ):
+        real_rj = _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, message=msg)
+        rc_rj, out_rj, err_rj = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            restart_journal=[real_rj],
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+        )
+        assert rc_rj == 0 and out_rj is not None, (msg, err_rj)
+
+        real_j = _systemd_start_entry(NODES[0], t_mid, message=msg)
+        rc_j, out_j, err_j = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=journal_with_start_entry(real_j),
+        )
+        assert rc_j == 0 and out_j is not None, (msg, err_j)
+
+    # Another unit's start line (Started fastpath.service-check.service - x.)
+    # and near-miss messages are refused in the restart journal and not taken
+    # as start lines in the journal read.
+    for bad_msg, bad_unit in (
+        ("Started fastpath.service-check.service - x.", "fastpath.service-check.service"),
+        ("Started fastpath.service-check.service - x.", "fastpath.service"),
+        ("Started fastpath.service-check.service.", "fastpath.service"),
+        ("Started fastpath.service", "fastpath.service"),
+        ("Started fastpath.service - no period", "fastpath.service"),
+        ("Started fastpath.service extra.", "fastpath.service"),
+    ):
+        bad_rj = _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, message=bad_msg, unit=bad_unit)
+        rc_brj, out_brj, err_brj = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            restart_journal=[bad_rj],
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+        )
+        assert rc_brj == 2 and out_brj is None and "Started fastpath.service" in err_brj, (bad_msg, bad_unit)
+
+        bad_j = _systemd_start_entry(NODES[0], t_mid, message=bad_msg, unit=bad_unit)
+        rc_bj, out_bj, err_bj = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=journal_with_start_entry(bad_j),
+        )
+        assert rc_bj == 2 and out_bj is None and "does not parse" in err_bj, (bad_msg, bad_unit, err_bj)
+
+    # In the restart journal, missing or wrong UNIT or SYSLOG_IDENTIFIER is refused.
+    for label, unit_val, ident_val in (
+        ("missing_unit", _UNSET, "systemd"),
+        ("wrong_unit", "fastpath.service-check.service", "systemd"),
+        ("none_unit", None, "systemd"),
+        ("missing_syslog_id", "fastpath.service", _UNSET),
+        ("wrong_syslog_id", "fastpath.service", "fastpath"),
+        ("none_syslog_id", "fastpath.service", None),
+    ):
+        bad_entry = _systemd_start_entry(
+            NODES[0], START_MS - 10 * MINUTE, unit=unit_val, syslog_identifier=ident_val
+        )
+        rc_f, out_f, err_f = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            restart_journal=[bad_entry],
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+        )
+        assert rc_f == 2 and out_f is None and "Started fastpath.service" in err_f, (label, err_f)
+
+    # In the journal read, omitted UNIT or SYSLOG_IDENTIFIER is accepted, while
+    # a present wrong UNIT or SYSLOG_IDENTIFIER is not taken as a start line.
+    for label, unit_val, ident_val, want_rc in (
+        ("omitted_both", _UNSET, _UNSET, 0),
+        ("omitted_unit", _UNSET, "systemd", 0),
+        ("omitted_syslog_id", "fastpath.service", _UNSET, 0),
+        ("wrong_unit", "fastpath.service-check.service", "systemd", 2),
+        ("wrong_syslog_id", "fastpath.service", "logger", 2),
+    ):
+        j_entry = _systemd_start_entry(NODES[0], t_mid, unit=unit_val, syslog_identifier=ident_val)
+        rc_jf, out_jf, err_jf = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            edge_lb=[],
+            other_lb=[],
+            journal=journal_with_start_entry(j_entry),
+        )
+        assert rc_jf == want_rc, (label, err_jf)
+        if want_rc == 0:
+            assert out_jf is not None, label
+        else:
+            assert out_jf is None, label
+
+
+def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """On a closing read without --compare, --journal must carry each active
+    process's first settles total at or after E + 5 minutes (or last=1), accepts
+    lines through E + 7 minutes, takes differs delta to that closing line, and
+    the runbook's closing journal read covers through E + 7 minutes."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    started = a0_ms - 10 * MINUTE
+
+    base_no_cmp_close = _steady_journal(
+        250, 250, start_ms=a0_ms, end_ms=b1_p_ms, narrow_start_ms=a1_p_ms, narrow_end_ms=b0_ms
+    )
+    p2_cmp_close = _settle_entry(
+        NODES[1], "p2", b1_p_ms + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}
+    )
+
+    # Round 19 case: journal has both pass closes (narrow and wide), and p2
+    # closes past E + 5 minutes, but p1's settles lines stop at E + 30s with
+    # no last=1 -> refused (exit 2).
+    rc_r19, out_r19, err_r19 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=[*base_no_cmp_close, p2_cmp_close],
+        compare=None,
+    )
+    assert rc_r19 == 2 and out_r19 is None
+    assert "p1" in err_r19 and "E + 5 minutes" in err_r19 and "last=1" in err_r19
+
+    # Exact E + 5 minutes boundary: accepted at E + 5m, refused 1 ms earlier.
+    for offset_ms, want_rc in ((0, 0), (-1, 2)):
+        p1_close = _settle_entry(
+            NODES[0], "p1", b1_p_ms + 5 * MINUTE + offset_ms, totals={"arrived": 350, "same": 350}
+        )
+        rc_b, out_b, err_b = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
+            edge_lb=[],
+            other_lb=[],
+            journal=[*base_no_cmp_close, p1_close, p2_cmp_close],
+            compare=None,
+        )
+        assert rc_b == want_rc, (offset_ms, err_b)
+        if want_rc == 0:
+            assert out_b is not None and out_b["end"] == b1_p_iso, offset_ms
+        else:
+            assert out_b is None and "E + 5 minutes" in err_b, (offset_ms, err_b)
+
+    # Lines up to exact E + 7 minutes are accepted on a closing read without
+    # --compare, and 1 ms past E + 7 minutes is refused; a periodic pass line
+    # at E + 6 minutes does not change wide pass totals.
+    p1_at_5m = _settle_entry(
+        NODES[0], "p1", b1_p_ms + 5 * MINUTE, totals={"arrived": 350, "same": 350}
+    )
+    p1_pass_6m = _pass_entry(
+        NODES[0], "p1", started, b1_p_ms + 6 * MINUTE, added={"le_5ms": 350, "gt_1s": 5}
+    )
+    for tail_offset_ms, want_rc in ((0, 0), (1, 2)):
+        p1_tail = _settle_entry(
+            NODES[0], "p1", b1_p_ms + 7 * MINUTE + tail_offset_ms, totals={"arrived": 355, "same": 355}
+        )
+        rc_t, out_t, err_t = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
+            edge_lb=[],
+            other_lb=[],
+            journal=[*base_no_cmp_close, p1_at_5m, p1_pass_6m, p1_tail, p2_cmp_close],
+            compare=None,
+        )
+        assert rc_t == want_rc, (tail_offset_ms, err_t)
+        if want_rc == 0:
+            assert out_t is not None and out_t["totals"]["over_1s"] == 0, tail_offset_ms
+        else:
+            assert out_t is None and "outside allowed span" in err_t, (tail_offset_ms, err_t)
+
+    # A process with last=1 before E + 5 minutes is accepted (both stopping
+    # before E with a clean replacement and stopping between E and E + 5m).
+    t_stop_mid = a1_p_ms + 20 * MINUTE
+    t_start_new = t_stop_mid + 10_000
+    j_last_before_e = [
+        _pass_entry(NODES[0], "p1_old", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1_old", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1_old", started, t_stop_mid, added={"le_5ms": 200}, last=1),
+        _settle_entry(NODES[0], "p1_old", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1_old", t_stop_mid, totals={"arrived": 200, "same": 200}, last=1),
+        _systemd_start_entry(NODES[0], t_start_new),
+        _start_pass_entry(NODES[0], "p1_new", t_start_new),
+        _pass_entry(NODES[0], "p1_new", t_start_new, b0_ms - 30_000, added={"le_5ms": 150}),
+        _pass_entry(NODES[0], "p1_new", t_start_new, b1_p_ms + 30_000, added={"le_5ms": 150}),
+        _settle_entry(NODES[0], "p1_new", b0_ms - 30_000, totals={"arrived": 150, "same": 150}),
+        _settle_entry(NODES[0], "p1_new", b1_p_ms + 5 * MINUTE, totals={"arrived": 150, "same": 150}),
+        *base_no_cmp_close[8:],
+        p2_cmp_close,
+    ]
+    rc_lb, out_lb, err_lb = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_last_before_e,
+        compare=None,
+    )
+    assert rc_lb == 0 and out_lb is not None, err_lb
+
+    # Stopping cleanly at E + 2 minutes (last=1 before E + 5 minutes) is also accepted.
+    j_last_after_e = [
+        *base_no_cmp_close,
+        _settle_entry(NODES[0], "p1", b1_p_ms + 2 * MINUTE, totals={"arrived": 350, "same": 350}, last=1),
+        _pass_entry(NODES[0], "p1", started, b1_p_ms + 2 * MINUTE, added={"le_5ms": 350}, last=1),
+        p2_cmp_close,
+    ]
+    rc_la, out_la, err_la = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_last_after_e,
+        compare=None,
+    )
+    assert rc_la == 0 and out_la is not None, err_la
+
+    # A differs increase in a line after E (at E + 4m) and at the closing line
+    # (at E + 5m) fails the comparison gate (exit 4).
+    j_diff_after_e = [
+        *base_no_cmp_close,
+        _settle_entry(
+            NODES[0], "p1", b1_p_ms + 4 * MINUTE, totals={"arrived": 351, "same": 350, "differs": 1}
+        ),
+        _settle_entry(
+            NODES[0], "p1", b1_p_ms + 5 * MINUTE, totals={"arrived": 351, "same": 350, "differs": 1}
+        ),
+        p2_cmp_close,
+    ]
+    rc_df, out_df, err_df = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_diff_after_e,
+        compare=None,
+    )
+    assert rc_df == 4 and out_df is not None, err_df
+    assert out_df["gates"]["comparison"]["state"] == "stop"
+    assert out_df["gates"]["comparison"]["differs_delta"] == 1
+
+    # A differs increase only AFTER the closing line (at E + 6m, after a clean
+    # closing line at E + 5m) does not count in differs_delta because the delta
+    # is taken to the closing line, not the latest.
+    j_diff_after_close = [
+        *base_no_cmp_close,
+        _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE, totals={"arrived": 350, "same": 350}),
+        _settle_entry(
+            NODES[0], "p1", b1_p_ms + 6 * MINUTE, totals={"arrived": 351, "same": 350, "differs": 1}
+        ),
+        p2_cmp_close,
+    ]
+    rc_dc, out_dc, err_dc = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_diff_after_close,
+        compare=None,
+    )
+    assert rc_dc == 0 and out_dc is not None, err_dc
+
+    # Trailing systemd start near the closing read's E + 7m journal end:
+    # less than 240 s before E + 7m (E + 3m + 1 ms) is allowed; at exactly
+    # 240 s before E + 7m (E + 3m) is refused as unmatched.
+    clean_close_j = [*base_no_cmp_close, p1_at_5m, p2_cmp_close]
+    for sys_at, want_rc in (
+        (b1_p_ms + 7 * MINUTE - gate.SYSTEMD_START_WINDOW_MS + 1, 0),
+        (b1_p_ms + 7 * MINUTE - gate.SYSTEMD_START_WINDOW_MS, 2),
+    ):
+        rc_ts, out_ts, err_ts = _run_gate(
+            tmp_path,
+            capsys,
+            weight=5,
+            configured_weight=50,
+            closing=True,
+            scope="pool",
+            applied=a_spec,
+            next_applied=b_spec,
+            previous_end=a1_p_iso,
+            handoff=a_handoff,
+            edge_lb=[],
+            other_lb=[],
+            journal=[*clean_close_j, _systemd_start_entry(NODES[0], sys_at)],
+            compare=None,
+        )
+        assert rc_ts == want_rc, (sys_at, err_ts)
+        if want_rc == 0:
+            assert out_ts is not None, sys_at
+        else:
+            assert out_ts is None and "unmatched systemd start" in err_ts, (sys_at, err_ts)
+
+    # When --compare is supplied on a closing read, --compare enforces E + 5m
+    # while --journal stays at E + 3m.
+    cmp_close = [
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", b1_p_ms + 5 * MINUTE, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", b1_p_ms + 5 * MINUTE, totals={"arrived": 350, "same": 350}),
+    ]
+    rc_with_cmp, out_with_cmp, err_with_cmp = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=base_no_cmp_close,
+        compare=cmp_close,
+    )
+    assert rc_with_cmp == 0 and out_with_cmp is not None, err_with_cmp
+    assert out_with_cmp["gates"]["comparison"]["state"] == "met"
+
+    # A closing read with --start (restarted pool) without --compare enforces
+    # the same E + 5 minutes / last=1 rule on --journal.
+    start_close_no_5m = _steady_journal(
+        250, 250, start_ms=START_MS, end_ms=b1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=b0_ms
+    )
+    rc_sc_ref, out_sc_ref, err_sc_ref = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=b_spec,
+        handoff="5,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=start_close_no_5m,
+        compare=None,
+    )
+    assert rc_sc_ref == 2 and out_sc_ref is None and "E + 5 minutes" in err_sc_ref
+
+    start_close_ok = _steady_journal(
+        250,
+        250,
+        start_ms=START_MS,
+        end_ms=b1_p_ms,
+        narrow_start_ms=START_MS,
+        narrow_end_ms=b0_ms,
+        compare_close=True,
+    )
+    rc_sc_ok, out_sc_ok, err_sc_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        start=START_ISO,
+        next_applied=b_spec,
+        handoff="5,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=start_close_ok,
+        compare=None,
+    )
+    assert rc_sc_ok == 0 and out_sc_ok is not None, err_sc_ok
+
+    # Runbook closing journal read wording and end-to-end check through E + 7m.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat = " ".join(step5.split())
+    for required in (
+        "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`",
+        "J_START=2026-12-22T10:15:00Z` and `J_END=2026-12-22T11:32:30Z`",
+        "its first line at or after `E + 5 minutes` or its `last=1` line in `--compare` and in `--journal` on a closing read without `--compare`, or its latest line in `--journal` otherwise",
+        "A process with neither closing line in `--compare`, or in `--journal` on a closing read without `--compare`, fails the read (read again later)",
+    ):
+        assert required in flat, required
+
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
+    closing_block = next(b for b in blocks if "--closing --next-applied" in b)
+    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
+
+    work = tmp_path / "rb_close_7m"
+    work.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    (sbin / "gcloud").write_text(
+        f"#!{sys.executable}\n"
+        "import datetime as dt, json, os, re, sys\n"
+        "query = sys.argv[3]\n"
+        "j_start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
+        "j_end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
+        "def to_dt(s):\n"
+        "    return dt.datetime.fromisoformat(s.replace('Z', '+00:00'))\n"
+        "lo, hi = to_dt(j_start), to_dt(j_end)\n"
+        "entries = json.loads(open(os.environ['ALL_JOURNAL'], encoding='utf-8').read())\n"
+        "print(json.dumps([e for e in entries if lo <= to_dt(e['timestamp']) < hi]))\n",
+        encoding="utf-8",
+    )
+    (sbin / "gcloud").chmod(0o755)
+    for h_iso in (START_ISO, HOUR2_ISO):
+        tag = h_iso.replace(":", "")
+        (work / f"edge_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+        )
+        (work / f"other_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+        )
+    (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (work / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (work / "handoff.txt").write_text(f"{a_handoff}\n", encoding="utf-8")
+
+    all_delayed = work / "all_delayed.json"
+    all_delayed.write_text(json.dumps(j_diff_after_e), encoding="utf-8")
+    rb_env = {**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}", "ALL_JOURNAL": str(all_delayed)}
+
+    # Reading only to E + 3m (11:28:30Z) misses the closing settles line -> refused (exit 2).
+    res_short_j = subprocess.run(  # noqa: S603
+        [bash, "-c", journal_block],
+        cwd=work,
+        env={**rb_env, "J_START": "2026-12-22T10:15:00Z", "J_END": "2026-12-22T11:28:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_short_j.returncode == 0, res_short_j.stderr
+    res_short_cl = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env=rb_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_short_cl.returncode == 2 and res_short_cl.stdout == ""
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+
+    # Reading through E + 7m (11:32:30Z) catches the delayed differs at E + 4m -> stop (exit 4).
+    res_full_j = subprocess.run(  # noqa: S603
+        [bash, "-c", journal_block],
+        cwd=work,
+        env={**rb_env, "J_START": "2026-12-22T10:15:00Z", "J_END": "2026-12-22T11:32:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_full_j.returncode == 0, res_full_j.stderr
+    res_full_cl = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env=rb_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_full_cl.returncode == 4, res_full_cl.stdout + res_full_cl.stderr
+    assert json.loads(res_full_cl.stdout)["gates"]["comparison"]["state"] == "stop"
+    assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
+    assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff
+
+    # Clean journal read through E + 7m (11:32:30Z) exits 0 and publishes the handoff.
+    all_clean_7m = work / "all_clean_7m.json"
+    all_clean_7m.write_text(json.dumps(clean_close_j), encoding="utf-8")
+    res_ok_j = subprocess.run(  # noqa: S603
+        [bash, "-c", journal_block],
+        cwd=work,
+        env={
+            **rb_env,
+            "ALL_JOURNAL": str(all_clean_7m),
+            "J_START": "2026-12-22T10:15:00Z",
+            "J_END": "2026-12-22T11:32:30Z",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok_j.returncode == 0, res_ok_j.stderr
+    res_ok_cl = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_cmd],
+        cwd=work,
+        env=rb_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok_cl.returncode == 0, res_ok_cl.stdout + res_ok_cl.stderr
     assert (work / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
     assert (work / "handoff.txt").read_text(encoding="utf-8").strip() == f"50,{b_spec}"

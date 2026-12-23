@@ -1238,8 +1238,14 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
     assert (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
-        "(`--start` at that hour boundary) without `--previous-end` or `--handoff`, and read its first hourly "
-        "read likewise without `--previous-end`."
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "read likewise without `--previous-end`. Pass `--restart-journal "
+        "\"${RESTART_JOURNAL_OUT:-restart_journal.json}\"` on every `--start` pool read so the "
+        "script verifies the restart, and at weights `5`, `50`, and `100` (closing reads "
+        "included) also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and "
+        "refused at weights `0` and `1`, since weight `0` sends the edge no settles) so the "
+        "restart line is verified to fall at or after `B1 + 5 minutes` when the weight was "
+        "surely held."
     ) in flat_step5
     assert (
         "Otherwise, each positive weight's pool is read by its own apply times (`--applied A0,A1`, "
@@ -1260,14 +1266,23 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "first hour boundary at least five minutes after its apply completed" not in flat_step5
     assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
             "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
-            "closing line") in flat_step5
+            "closing line (its first line at or after `E + 5 minutes` or its `last=1` line in `--compare` and in "
+            "`--journal` on a closing read without `--compare`, or its latest line in `--journal` otherwise).") in flat_step5
+    assert (
+        "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`"
+    ) in flat_step5
     assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
             "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
             "step starts again at the first hour boundary at least five minutes after the systemd start line that "
             "replaced the stopped process, the same rule as the timing release's, so the stopped process's lines "
             "fall before the read's five-minute lookback, its hours, count and baselines included. That prescribed "
             "restart starts both continuity chains afresh: read the fresh pool (`--start` at that hour boundary) "
-            "without `--previous-end` or `--handoff`, and read its first hourly read likewise without `--previous-end`.") in flat_step5
+            "without `--previous-end`, and read its first hourly read likewise without `--previous-end`. Pass "
+            "`--restart-journal \"${RESTART_JOURNAL_OUT:-restart_journal.json}\"` on every `--start` pool read "
+            "so the script verifies the restart, and at weights `5`, `50`, and `100` (closing reads included) "
+            "also pass `--handoff` from `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and "
+            "`1`, since weight `0` sends the edge no settles) so the restart line is verified to fall at or after "
+            "`B1 + 5 minutes` when the weight was surely held.") in flat_step5
     assert "no sooner than five minutes after the hour's end" in flat_step5
     assert (
         "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
@@ -1309,10 +1324,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
-        ')) OR jsonPayload.MESSAGE:\\"Started fastpath.service\\")'
+        ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
     restart_block = next(b for b in step5_blocks if "RESTART_JOURNAL_OUT:-restart_journal.json" in b)
-    assert 'jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
+    assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
     real_mktemp = shutil.which("mktemp")

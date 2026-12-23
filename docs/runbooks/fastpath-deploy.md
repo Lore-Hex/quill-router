@@ -797,17 +797,26 @@ read the step before it once more as a closing pool read (`--scope pool
 --restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
 `--applied A0,A1` after a prescribed restart, with `--weight` set to the step
 it closes and `--configured-weight` read live at the next weight now held): its
-`added` must still be met (its `count` already is). A missed closing read is a
+`added` must still be met (its `count` already is), and when `--compare` is
+omitted its `--journal` read is run no earlier than `E + 7 minutes` (where `E`
+is `B1 + 5 minutes`) and covers through `E + 7 minutes` so every active
+process's closing settles line at or after `E + 5 minutes` has landed. A missed
+closing read is a
 failed read of the step it closes, with the same way back from the weight now
 held as any missed pool read (section 6); an undecided closing read (neither
 met nor missed) exits `5` at once for a person to decide. Record the closing
 report's `end` (`B1 + 5 minutes`) in `${LAST_POOL_END_OUT:-last_pool_end.txt}`
 and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in `${HANDOFF_OUT:-handoff.txt}` beside
 `${LAST_HOUR_END_OUT:-last_hour_end.txt}`, and pass them as `--previous-end`
-and `--handoff` on every pool read of the next weight (both are required on
-apply pools at weights `5`, `50`, and `100`, closing reads included, and both
-are refused on the first step's pool, on weight `1`'s pool after weight `0`,
-and on a fresh pool after a prescribed restart). For example, if weight `5` applied from
+and `--handoff` on every apply pool read of the next weight (both are required
+on apply pools at weights `5`, `50`, and `100`, closing reads included; on a
+fresh `--start` pool after a prescribed restart at weights `5`, `50`, and
+`100`, closing reads included, pass `--handoff` without `--previous-end` so the
+restart line is verified to fall at or after `B1 + 5 minutes` when the weight
+was surely held and passes from an earlier weight cannot count toward the pool;
+both are refused on the first step's pool and on weight `1`'s pool after weight
+`0`, whether `--applied` or `--start`, because weight `0` sends the edge no
+settles). For example, if weight `5` applied from
 `10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
 `11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
 11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
@@ -988,31 +997,37 @@ except ValueError:
 ) || exit $?
 ```
 
-Journal read covering `S - 5 minutes` through `E + 3 minutes`, where `S` is
+Journal read covering `S - 5 minutes` through `E + 3 minutes` (or through
+`E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read
+without `--compare`), where `S` is
 the earliest time read (`A0` on an apply pool, or `--start` on an hour or
 restarted pool) and `E` is the overage end (`B1 + 5 minutes` on a closing
 read, or `--end` otherwise) (includes `fastpath.service` pass totals, settle
 totals, and `fastpath.settle_differs` lines together with systemd's
-`Started fastpath.service` lines, writes `${JOURNAL_OUT:-journal.json}`; read
+`Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"`,
+writes `${JOURNAL_OUT:-journal.json}`; read
 in disjoint windows and pass all files to `--journal` if a long pool approaches
 100,000 entries):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")) OR jsonPayload.MESSAGE:\"Started fastpath.service\")
+  AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
   AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
   --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-journal.json}") || exit 1
 ```
 
 Restart journal read for a fresh `--start S` pool after a prescribed restart,
 covering `(S - 65 minutes, S - 5 minutes]` (selects systemd's
-`Started fastpath.service` lines in `fastpath_journal` so the script can verify
-that `S` is the first hour boundary at least five minutes after a restart,
+`Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"` in
+`fastpath_journal` so the script can verify
+that `S` is the first hour boundary at least five minutes after a restart, and
+at weights `5`, `50`, and `100` that the restart came at or after
+`B1 + 5 minutes` from `--handoff`,
 writes `${RESTART_JOURNAL_OUT:-restart_journal.json}`):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND jsonPayload.MESSAGE:\"Started fastpath.service\"
+  AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
   AND timestamp>\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
   --project=quill-cloud-proxy --limit=100000 --format=json > "${RESTART_JOURNAL_OUT:-restart_journal.json}") || exit 1
 ```
@@ -1041,15 +1056,20 @@ At every positive weight, also evaluate the step's pool (`--scope pool
 --applied A0,A1 --end E`, or `--start S --restart-journal
 "${RESTART_JOURNAL_OUT:-restart_journal.json}" --end E` after a prescribed
 restart, passing `--previous-end` from `${LAST_POOL_END_OUT:-last_pool_end.txt}` and
-`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, which are required on apply
-pools at weights `5`, `50`, and `100`, closing reads included, and refused on
-the first step's pool, on weight `1`'s pool after weight `0`, and on a fresh
-pool after a prescribed restart, with contiguous `HOUR=FILE` entries covering
+`--handoff` from `${HANDOFF_OUT:-handoff.txt}`, where both are required on apply
+pools at weights `5`, `50`, and `100`, closing reads included, `--handoff`
+alone without `--previous-end` is required on fresh `--start` pools at weights
+`5`, `50`, and `100`, closing reads included, so the restart is verified to fall
+at or after `B1 + 5 minutes` when the weight was surely held, and both are
+refused on the first step's pool and on weight `1`'s pool after weight `0`,
+whether `--applied` or `--start`, with contiguous `HOUR=FILE` entries covering
 the
 whole overage span to `--edge-lb` and `--other-lb`, together with
 `--configured-weight`, the pool's `--journal` starting at `A0 - 5 minutes` or
 `S - 5 minutes`, and optional `--compare`; after applying the next weight
-`B0,B1`, run the step's closing pool read with `--scope pool --closing
+`B0,B1`, run the step's closing pool read no earlier than `E + 7 minutes` (with
+`E = B1 + 5 minutes` and `--journal` covering through `E + 7 minutes` when
+`--compare` is omitted) with `--scope pool --closing
 --applied A0,A1 --next-applied B0,B1`, or `--start S --restart-journal
 "${RESTART_JOURNAL_OUT:-restart_journal.json}"` after a prescribed
 restart, `--weight` set to the step it closes, and `--configured-weight` at the
@@ -1081,10 +1101,16 @@ once it exits `0`):
 ) || exit $?
 ```
 
-Closing pool read after applying the next weight (omit `prev_end`, `handoff`,
-`--previous-end`, and `--handoff` when closing weight `1` or a restarted pool,
-and use `--start S --restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"`
-in place of `--applied` on a restarted pool; records the
+Closing pool read after applying the next weight (when `--compare` is omitted,
+run the journal read above no earlier than `E + 7 minutes` covering
+`S - 5 minutes` through `E + 7 minutes`, where `E` is `B1 + 5 minutes`, so for
+the example below `J_START=2026-12-22T10:15:00Z` and
+`J_END=2026-12-22T11:32:30Z`; omit `prev_end`, `handoff`, `--previous-end`, and
+`--handoff` when closing weight `1`; on a restarted pool, use `--start S
+--restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place of
+`--applied` and omit `prev_end` and `--previous-end`, keeping `--handoff` at
+weights `5`, `50`, and `100` so the restart is verified to fall at or after
+`B1 + 5 minutes`; records the
 closing report's `end` to `${LAST_POOL_END_OUT:-last_pool_end.txt}` and its
 `next_weight,B0,B1` (from `next_weight` and `next_applied`) to
 `${HANDOFF_OUT:-handoff.txt}` only on exit `0`):
@@ -1155,12 +1181,13 @@ PY
 
 Pool read of the next weight (passes `--previous-end` from
 `${LAST_POOL_END_OUT:-last_pool_end.txt}` and `--handoff` from
-`${HANDOFF_OUT:-handoff.txt}` on every pool read of a weight following a
+`${HANDOFF_OUT:-handoff.txt}` on every apply pool read of a weight following a
 closing read; omit `prev_end`, `handoff`, `--previous-end`, and `--handoff`
-only on the first step's pool, on weight `1`'s pool after weight `0`, and on a
-fresh pool after a prescribed restart, where `--start S` and
-`--restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` take the
-place of `--applied`):
+on the first step's pool and on weight `1`'s pool after weight `0`, and on a
+fresh pool after a prescribed restart at weights `5`, `50`, and `100` omit
+`prev_end` and `--previous-end` while keeping `--handoff` alongside `--start S`
+and `--restart-journal "${RESTART_JOURNAL_OUT:-restart_journal.json}"` in place
+of `--applied`):
 
 ```bash
 (
@@ -1239,10 +1266,12 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   in its `fastpath edge settles total:` lines grew in either read from its
   last line strictly before the span's start (`at_ms < S`, zero for a process
   started after) to its closing line (its first line at or after
-  `E + 5 minutes` or its `last=1` line in `--compare`, or its latest line in
-  `--journal`). If `--journal` and `--compare` carry a line for the same
+  `E + 5 minutes` or its `last=1` line in `--compare` and in `--journal` on a
+  closing read without `--compare`, or its latest line in `--journal`
+  otherwise). If `--journal` and `--compare` carry a line for the same
   process at the same `at_ms` with different totals, the read is refused. A
-  process with neither closing line in `--compare` fails the read (read again
+  process with neither closing line in `--compare`, or in `--journal` on a
+  closing read without `--compare`, fails the read (read again
   later), and any file at 100,000 entries is refused. A process that stopped
   within the step without a `last=1` line, or for anything but a roll or
   replacement made by hand, leaves differences that cannot be read: once why
@@ -1252,10 +1281,14 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   lines fall before the read's five-minute lookback, its hours, count and
   baselines included. That prescribed restart starts both continuity chains
   afresh: read the fresh pool (`--start` at that hour boundary) without
-  `--previous-end` or `--handoff`, and read its first hourly read likewise
-  without `--previous-end`. Pass `--restart-journal
+  `--previous-end`, and read its first hourly read likewise without
+  `--previous-end`. Pass `--restart-journal
   "${RESTART_JOURNAL_OUT:-restart_journal.json}"` on every `--start` pool read
-  so the script verifies the restart.
+  so the script verifies the restart, and at weights `5`, `50`, and `100`
+  (closing reads included) also pass `--handoff` from
+  `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`,
+  since weight `0` sends the edge no settles) so the restart line is verified
+  to fall at or after `B1 + 5 minutes` when the weight was surely held.
 - `added` (pool scope only): met when the conservative bound holds (wide
   over-counts within `floor(narrow_passes/10)` over 25 ms,
   `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
@@ -1289,20 +1322,28 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   only on the first hour of the first step and on the first hour after a
   prescribed restart). On `--scope pool`, `--previous-end` and `--handoff` are
   both required when `--applied` is given at weights `5`, `50`, and `100`
-  (closing reads included) and both refused on the first step's pool, on
-  weight `1`'s pool after weight `0`, and on a fresh pool after a prescribed
-  restart (`--start`): `--previous-end` must equal the narrow start
+  (closing reads included) and both refused on weight `1`'s apply pool after
+  weight `0`: `--previous-end` must equal the narrow start
   (`A1 + 5 minutes`, matching the previous step's closing read end
   `B1 + 5 minutes`), and `--handoff WEIGHT,B0,B1` (recorded from the previous
   closing report's `next_weight` and `next_applied`) must match `--weight` and
   `--applied` exactly. A `--scope pool` read given `--start S` at any weight
-  must also pass `--restart-journal FILE` (one JSON array of fewer than 100,000
-  log entries holding only systemd `Started fastpath.service` lines, with at
-  least one on `--nodes` whose timestamp `T` is in `(S - 65 minutes, S - 5
-  minutes]`, so `S` is the first hour boundary at least five minutes after `T`;
-  entries outside that interval are ignored, any entry with another message is
+  (closing reads included) refuses `--previous-end` and must pass
+  `--restart-journal FILE` (one JSON array of fewer than 100,000 log entries
+  holding only systemd `Started fastpath.service` lines whose `MESSAGE` matches
+  `^Started fastpath\.service( - .*)?\.$`, with `UNIT` equal to
+  `fastpath.service` and `SYSLOG_IDENTIFIER` equal to `systemd`, and at least
+  one on `--nodes` whose timestamp `T` is in `(S - 65 minutes, S - 5 minutes]`,
+  so `S` is the first hour boundary at least five minutes after `T`; entries
+  outside that interval are ignored, any entry that is not such a line is
   refused, and `--restart-journal` is refused without `--start` or on
-  `--scope hour`).
+  `--scope hour`). At weights `5`, `50`, and `100`, a `--start` pool read
+  (closing reads included) must also pass `--handoff WEIGHT,B0,B1` (its
+  `WEIGHT` must equal `--weight`), and the qualifying restart line must be at
+  or after `B1 + 5 minutes` (when the weight was surely held) so passes from an
+  earlier weight cannot count toward the pool; at weights `0` and `1`,
+  `--handoff` is refused with `--start` (weight `0` sends the edge no settles,
+  so no earlier pass can count toward weight `1`).
   So `hard` and `comparison` cover every hour without a gap through every apply
   and weight change, and every pass at a positive weight is covered from its
   apply. Wide baselines use the last line strictly before the overage start
@@ -1311,10 +1352,13 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   start (`at_ms >= A1 + 5 minutes`, or `>= S`), and narrow closes use the last
   line strictly before the narrow end (`at_ms < B0` on a closing read, or `< E`
   otherwise). Journal lookbacks are taken from the earliest time read
-  (`S - 5 minutes` through `E + 3 minutes`, and `E + 7 minutes` for
-  `--compare`). Every node in `--nodes` must cover `[S, E)` in the journal; each
+  (`S - 5 minutes` through `E + 3 minutes`, or through `E + 7 minutes` for
+  `--compare` and for `--journal` on a closing read without `--compare`). Every node in `--nodes` must cover `[S, E)` in the journal; each
   process starting within the read matches the latest unmatched systemd
-  `Started fastpath.service` line on that node at or before its `started_ms`
+  `Started fastpath.service` line (`MESSAGE` matching
+  `^Started fastpath\.service( - .*)?\.$`, with `UNIT` equal to
+  `fastpath.service` and `SYSLOG_IDENTIFIER` equal to `systemd` when present)
+  on that node at or before its `started_ms`
   within 240 s (`startBudget` in `fastpath/cmd/fastpath/main.go` for the
   deployed unit's two secret reads, `2 * 15 s + 60 s = 90 s`, plus `WarmStall`
   `135 s` in `fastpath/internal/service/service.go`, plus a 15 s margin for
@@ -1323,7 +1367,7 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   boundaries, a leading process starting less than 240 s after `S - 5 minutes`
   before any systemd line in the read may have its systemd line before the
   read, and a trailing systemd start line less than 240 s before `E + 3
-  minutes` after every process started in the read need not yet have a process
+  minutes` (or `E + 7 minutes` on a closing read without `--compare`) after every process started in the read need not yet have a process
   in the read; every other systemd line and every other process must match
   1-to-1; an unmatched systemd line, a process without its start line, or a
   process without a clean stop (`last=1`) that is not still running fails the
@@ -1364,10 +1408,14 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   the release, so the old binary's start lines fall before the read's
   five-minute lookback. That prescribed restart starts both continuity chains
   afresh: read the fresh pool (`--start` at that hour boundary) without
-  `--previous-end` or `--handoff`, and read its first hourly read likewise
-  without `--previous-end`. Pass `--restart-journal
+  `--previous-end`, and read its first hourly read likewise without
+  `--previous-end`. Pass `--restart-journal
   "${RESTART_JOURNAL_OUT:-restart_journal.json}"` on every `--start` pool read
-  so the script verifies the restart. Otherwise, each positive weight's pool is read by its own
+  so the script verifies the restart, and at weights `5`, `50`, and `100`
+  (closing reads included) also pass `--handoff` from
+  `${HANDOFF_OUT:-handoff.txt}` (omitted and refused at weights `0` and `1`,
+  since weight `0` sends the edge no settles) so the restart line is verified
+  to fall at or after `B1 + 5 minutes` when the weight was surely held. Otherwise, each positive weight's pool is read by its own
   apply times (`--applied A0,A1`, not an hour boundary), with overages from
   `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and minimum count and
   proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing

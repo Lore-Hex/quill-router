@@ -72,6 +72,7 @@ SYSTEMD_START_WINDOW_MS = 240_000
 TWO_MINUTES_MS = 120_000
 THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
+SEVEN_MINUTES_MS = 7 * 60_000
 SIXTY_FIVE_MINUTES_MS = HOUR_MS + FIVE_MINUTES_MS
 # Margin for the load balancer to take up a newly applied weight.
 WEIGHT_PROPAGATION_MS = 5 * 60_000
@@ -156,7 +157,24 @@ SETTLES_TOTAL_RE = re.compile(
     r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
 )
 SETTLE_DIFFERS_RE = re.compile(r"\bfastpath\.settle_differs\b")
-SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service\b")
+SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service( - .*)?\.$")
+
+
+def _is_systemd_start(text: str, payload: dict[str, Any], *, require_fields: bool) -> bool:
+    """Return True when a journal entry is systemd's start of fastpath.service."""
+    if not SYSTEMD_START_RE.fullmatch(text):
+        return False
+    if "UNIT" in payload:
+        if payload["UNIT"] != "fastpath.service":
+            return False
+    elif require_fields:
+        return False
+    if "SYSLOG_IDENTIFIER" in payload:
+        if payload["SYSLOG_IDENTIFIER"] != "systemd":
+            return False
+    elif require_fields:
+        return False
+    return True
 
 
 class Refused(Exception):
@@ -1193,10 +1211,10 @@ def _parse_journal_envelope(
     min_ts_ns: int,
     max_ts_ns: int,
     allowed_nodes: set[str],
-) -> list[tuple[str, int, str, str]]:
+) -> list[tuple[str, int, str, str, dict[str, Any]]]:
     """Validate insertId, timestamp bounds, node label, and MESSAGE on journal entries."""
     seen_ids: set[str] = set()
-    parsed: list[tuple[str, int, str, str]] = []
+    parsed: list[tuple[str, int, str, str, dict[str, Any]]] = []
     for idx, entry in enumerate(entries):
         insert_id = entry.get("insertId")
         if not isinstance(insert_id, str) or not insert_id:
@@ -1227,7 +1245,7 @@ def _parse_journal_envelope(
         message = payload.get("MESSAGE")
         if not isinstance(message, str):
             raise Refused(f"{label} entry {idx} is missing jsonPayload.MESSAGE")
-        parsed.append((insert_id, ts_ns, node, message.rstrip("\r\n")))
+        parsed.append((insert_id, ts_ns, node, message.rstrip("\r\n"), payload))
     return parsed
 
 
@@ -1293,23 +1311,47 @@ def _settle_differs_baseline(
     raise Refused(f"process {proc} has no {label} baseline strictly before S")
 
 
+def _select_compare_close_line(
+    proc: str,
+    slines: Sequence[SettleLine],
+    *,
+    end_ms: int,
+    label: str,
+) -> SettleLine:
+    """Return the first settles total at or after E + 5 minutes, or last=1."""
+    close_cutoff_ms = end_ms + FIVE_MINUTES_MS
+    last_line = slines[-1] if slines[-1].last else None
+    after_5m = next((ln for ln in slines if ln.at_ms >= close_cutoff_ms), None)
+    if after_5m is not None:
+        return after_5m
+    if last_line is not None:
+        return last_line
+    raise Refused(
+        f"process {proc} has no {label} close line at or after E + 5 minutes and no last=1"
+    )
+
+
 def read_restart_journal(
     entries: Sequence[dict[str, Any]],
     *,
     start_ms: int,
     nodes: Sequence[str],
+    min_restart_ms: int | None = None,
 ) -> None:
-    """Require at least one systemd start line for --nodes in (S - 65m, S - 5m].
+    """Require at least one systemd start line for --nodes in (S - 65m, S - 5m]
+    and, when min_restart_ms is given, at or after min_restart_ms.
 
     Entries outside that interval or on other nodes are ignored; any entry
-    with a message other than systemd's Started fastpath.service line is
-    refused.
+    that is not systemd's Started fastpath.service line (with UNIT
+    fastpath.service and SYSLOG_IDENTIFIER systemd) is refused.
     """
     allowed_nodes = set(nodes)
     start_ns = start_ms * 1_000_000
     window_start_ns = start_ns - SIXTY_FIVE_MINUTES_NS
     window_end_ns = start_ns - FIVE_MINUTES_NS
+    min_restart_ns = min_restart_ms * 1_000_000 if min_restart_ms is not None else None
     seen_ids: set[str] = set()
+    in_window = 0
     qualifying = 0
 
     for idx, entry in enumerate(entries):
@@ -1339,19 +1381,34 @@ def read_restart_journal(
         if not isinstance(message, str):
             raise Refused(f"restart journal entry {idx} is missing jsonPayload.MESSAGE")
         text = message.rstrip("\r\n")
-        if not SYSTEMD_START_RE.search(text):
+        if not _is_systemd_start(text, payload, require_fields=True):
             raise Refused(
-                f"restart journal entry {idx} is not a Started fastpath.service line: {text!r}"
+                f"restart journal entry {idx} is not a systemd Started fastpath.service line "
+                f"(UNIT={payload.get('UNIT')!r}, SYSLOG_IDENTIFIER={payload.get('SYSLOG_IDENTIFIER')!r}): {text!r}"
             )
 
         if node in allowed_nodes and window_start_ns < ts_ns <= window_end_ns:
-            qualifying += 1
+            in_window += 1
+            if min_restart_ns is None or ts_ns >= min_restart_ns:
+                qualifying += 1
 
     if qualifying == 0:
+        w_lo = format_utc_ms(start_ms - SIXTY_FIVE_MINUTES_MS)
+        w_hi = format_utc_ms(start_ms - FIVE_MINUTES_MS)
+        if min_restart_ms is not None and in_window > 0:
+            raise Refused(
+                "restart journal Started fastpath.service entries for --nodes in "
+                f"({w_lo}, {w_hi}] are earlier than handoff apply end plus 5 minutes "
+                f"({format_utc_ms(min_restart_ms)})"
+            )
+        if min_restart_ms is not None:
+            raise Refused(
+                "restart journal has no Started fastpath.service entry for --nodes in "
+                f"({w_lo}, {w_hi}] at or after handoff apply end plus 5 minutes "
+                f"({format_utc_ms(min_restart_ms)})"
+            )
         raise Refused(
-            "restart journal has no Started fastpath.service entry for --nodes in "
-            f"({format_utc_ms(start_ms - SIXTY_FIVE_MINUTES_MS)}, "
-            f"{format_utc_ms(start_ms - FIVE_MINUTES_MS)}]"
+            f"restart journal has no Started fastpath.service entry for --nodes in ({w_lo}, {w_hi}]"
         )
 
 
@@ -1363,6 +1420,7 @@ def read_journal(
     nodes: Sequence[str],
     narrow_start_ms: int | None = None,
     narrow_end_ms: int | None = None,
+    require_compare_close: bool = False,
 ) -> tuple[
     SpanTotals,
     dict[str, list[PassLine]],
@@ -1377,13 +1435,15 @@ def read_journal(
     n_end_ms = end_ms if narrow_end_ms is None else narrow_end_ms
     start_ns = start_ms * 1_000_000
     min_ts_ns = start_ns - FIVE_MINUTES_NS
-    max_ts_ns = end_ms * 1_000_000 + THREE_MINUTES_NS
+    tail_ns = SEVEN_MINUTES_NS if require_compare_close else THREE_MINUTES_NS
+    tail_ms = SEVEN_MINUTES_MS if require_compare_close else THREE_MINUTES_MS
+    max_ts_ns = end_ms * 1_000_000 + tail_ns
     pass_raw: dict[str, list[PassLine]] = defaultdict(list)
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
     systemd_starts: dict[str, list[int]] = defaultdict(list)
     differs_ids: set[str] = set()
 
-    for idx, (insert_id, ts_ns, node, text) in enumerate(
+    for idx, (insert_id, ts_ns, node, text, payload) in enumerate(
         _parse_journal_envelope(
             entries,
             label="journal",
@@ -1404,7 +1464,7 @@ def read_journal(
             settle_raw[sline.process].append(sline)
             continue
 
-        if SYSTEMD_START_RE.search(text):
+        if _is_systemd_start(text, payload, require_fields=False):
             systemd_starts[node].append(ts_ns // 1_000_000)
             continue
 
@@ -1436,7 +1496,7 @@ def read_journal(
     # Match systemd's "Started fastpath.service" lines per node against
     # processes starting within the journal read window, within
     # SYSTEMD_START_WINDOW_MS (whole start bound).
-    read_end_ms = end_ms + THREE_MINUTES_MS
+    read_end_ms = end_ms + tail_ms
     for node in nodes:
         sys_starts = sorted(systemd_starts.get(node, ()))
         proc_starts = sorted(
@@ -1567,7 +1627,13 @@ def read_journal(
         base_differs = _settle_differs_baseline(
             proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal settle-total"
         )
-        end_differs = slines[-1].totals.get("differs", 0)
+        if require_compare_close:
+            close_line = _select_compare_close_line(
+                proc, slines, end_ms=end_ms, label="journal settle-total"
+            )
+            end_differs = close_line.totals.get("differs", 0)
+        else:
+            end_differs = slines[-1].totals.get("differs", 0)
         journal_differs_by_proc[proc] = max(0, end_differs - base_differs)
 
     journal_differs = JournalDiffers(
@@ -1629,7 +1695,7 @@ def read_compare(
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
     compare_differs_ids: set[str] = set()
 
-    for idx, (insert_id, ts_ns, node, text) in enumerate(
+    for idx, (insert_id, ts_ns, node, text, _payload) in enumerate(
         _parse_journal_envelope(
             entries,
             label="compare",
@@ -1675,24 +1741,13 @@ def read_compare(
     if missing_procs:
         raise Refused(f"compare journal is missing active processes: {missing_procs}")
 
-    close_cutoff_ms = end_ms + FIVE_MINUTES_MS
     differs_delta = 0
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
         base_differs = _settle_differs_baseline(
             proc, slines, started_ms=started_ms, start_ms=start_ms, label="compare"
         )
-
-        last_line = slines[-1] if slines[-1].last else None
-        after_5m = next((ln for ln in slines if ln.at_ms >= close_cutoff_ms), None)
-        if after_5m is not None:
-            close_line = after_5m
-        elif last_line is not None:
-            close_line = last_line
-        else:
-            raise Refused(
-                f"process {proc} has no compare close line at or after E + 5 minutes and no last=1"
-            )
+        close_line = _select_compare_close_line(proc, slines, end_ms=end_ms, label="compare")
         cmp_delta = max(0, close_line.totals.get("differs", 0) - base_differs)
         j_delta = journal_differs.per_proc_delta.get(proc, 0)
         differs_delta += max(cmp_delta, j_delta)
@@ -2126,31 +2181,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise Refused("span from --start to --end must be a whole number of hours")
                     exact_lb_grid = True
 
-            if (args.previous_end is None) != (args.handoff is None):
-                if args.handoff is None:
-                    raise Refused("--previous-end on --scope pool requires --handoff")
-                raise Refused("--handoff requires --previous-end")
-            if args.applied is not None and args.weight in NEXT_WEIGHT.values():
-                if args.previous_end is None:
+            if args.applied is not None:
+                if (args.previous_end is None) != (args.handoff is None):
+                    if args.handoff is None:
+                        raise Refused("--previous-end on --scope pool requires --handoff")
+                    raise Refused("--handoff with --applied requires --previous-end")
+                if args.weight in NEXT_WEIGHT.values():
+                    if args.previous_end is None:
+                        raise Refused(
+                            f"--scope pool with --applied at --weight {args.weight} "
+                            "requires --previous-end and --handoff"
+                        )
+                elif args.previous_end is not None:
+                    raise Refused(f"--previous-end and --handoff are not valid for --weight {args.weight}")
+            else:
+                if args.previous_end is not None:
+                    raise Refused("--previous-end is not valid with --start on --scope pool")
+                if args.weight in NEXT_WEIGHT.values():
+                    if args.handoff is None:
+                        raise Refused(
+                            f"--scope pool with --start at --weight {args.weight} requires --handoff"
+                        )
+                elif args.handoff is not None:
                     raise Refused(
-                        f"--scope pool with --applied at --weight {args.weight} "
-                        "requires --previous-end and --handoff"
+                        f"--handoff is not valid with --start at --weight {args.weight}"
                     )
-            elif args.previous_end is not None:
-                if args.start is not None:
-                    raise Refused("--previous-end and --handoff are not valid with --start on --scope pool")
-                raise Refused(f"--previous-end and --handoff are not valid for --weight {args.weight}")
 
+        min_restart_ms: int | None = None
         if args.handoff is not None:
-            assert a0_ms is not None and a1_ms is not None
             handoff_weight, h0_ms, h1_ms, h0_raw, h1_raw = parse_handoff(args.handoff)
             if handoff_weight != args.weight:
                 raise Refused(
                     f"--handoff {args.handoff!r} is for weight {handoff_weight}, "
                     f"not --weight {args.weight}"
                 )
-            if (a0_ms, a1_ms) != (h0_ms, h1_ms):
-                raise Refused(f"--applied {args.applied!r} does not match --handoff {args.handoff!r}")
+            if args.applied is not None:
+                assert a0_ms is not None and a1_ms is not None
+                if (a0_ms, a1_ms) != (h0_ms, h1_ms):
+                    raise Refused(f"--applied {args.applied!r} does not match --handoff {args.handoff!r}")
+            else:
+                min_restart_ms = h1_ms + WEIGHT_PROPAGATION_MS
             handoff_value = (handoff_weight, h0_raw, h1_raw)
 
         pool_hours = (wide_end_ms - wide_start_ms) // HOUR_MS
@@ -2194,6 +2264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 read_log_files([args.restart_journal]),
                 start_ms=wide_start_ms,
                 nodes=nodes,
+                min_restart_ms=min_restart_ms,
             )
 
         now_ns = utc_now_ns()
@@ -2231,6 +2302,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             nodes=nodes,
             narrow_start_ms=narrow_start_ms,
             narrow_end_ms=narrow_end_ms,
+            require_compare_close=args.closing and not args.compare,
         )
         hold_ms: int | None = None
         hold_narrow_end_ms: int | None = None
