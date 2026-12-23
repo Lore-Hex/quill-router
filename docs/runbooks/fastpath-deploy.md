@@ -2540,6 +2540,545 @@ also that of a hold which ended at nothing long ago and whose settle comes now, 
 then nobody reads it. The last is deleted some 30 days after it ended. The lists and the
 setting are the way back; the code goes forward.
 
+## Answering settles
+
+In Stage B, the Go edge answers a marked `async-v1` settle with a live ticket
+itself when the signed edge policy's `fastpath_edge_settles` member names its
+workspace in `answer_workspaces` or takes it in `answer_percent`
+(`docs/design/fast-admission-terminals.md` section 5.1, and section 8, step 11;
+`fastpath/internal/edge/settle.go`, `fastpath/internal/routingsnapshot/edgepolicy.go`).
+The edge reads the authorization row, builds the full record and response body,
+and asks the lease owner directly through `SettleByOwner` without writing the
+drain log. Everything else passes through to Python unchanged: refunds, the
+older wire, `sync` mode, expired tickets, unmarked or already settled rows,
+unreached owners, past cutoffs, and any answer the lease cannot confirm as a
+matching win. Because nothing about a settle lives in the process that answered
+it after stage A (design section 1), Go or Python can answer any request in
+either order, and the switch can move back at any time without a census or a
+wait for open rows.
+
+Whom the edge answers for is set by `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+(comma-separated workspace ids, 1 to 32 when non-empty) and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` (`0` to `100`, by `marks.Share` at step 11)
+in the `ENV_VARS` array of `scripts/deploy/rollout.sh`, deployed across every
+region in `TR_CONTROL_PLANE_REGIONS` (`scripts/deploy/_lib.sh`: `us-central1`,
+`us-east4`, `europe-west4`, `southamerica-east1`) via
+`.github/workflows/deploy-production.yml`. `src/trusted_router/config.py`
+validates both settings at startup and
+`src/trusted_router/services/edge_policy_publisher.py` publishes them inside
+`fastpath_edge_settles` as `answer_workspaces` (sorted and unique) and
+`answer_percent`, omitting either member when it is empty or `0`. Only
+`trusted-router` reads these two settings (`trusted-router-settle-drain`,
+`trusted-router-public`, and `trusted-router-fastpath-enabler` read neither,
+and neither setting lives in `scripts/deploy/fastpath_lists.sh`). Because
+`test_the_deployed_marks_are_ones_the_settings_start_with` in
+`tests/test_fastpath_lists.py` holds both unset in `scripts/deploy/rollout.sh`
+while step 11 is off, the change that adds them for step 11 updates that test
+in the same pull request.
+
+Every workspace named in `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` must be covered
+by the fast-path pilot (never in `TR_FASTPATH_PILOT_EXCLUDE` in
+`scripts/deploy/fastpath_lists.sh`, which holds out the Stage D probe's,
+synthetic monitor's, and async settle pilot probe's workspaces) and must not
+appear in `TR_ASYNC_SETTLE_SHADOW_WORKSPACES`. Whenever either answer setting
+is non-empty or non-zero, `src/trusted_router/config.py` refuses startup if the
+pilot covers any excluded workspace or any synthetic workspace in
+`TR_CLIENT_EVENTS_SYNTHETIC_WORKSPACE_IDS`.
+
+**Everything step 11 needs is live before the first size.** In order:
+
+1. **Step 8 ("Marking settles") is live and complete at all (`100`).**
+   `fastpath/internal/asyncsettle/record.go` (`Compose`) passes any unmarked
+   row through as `passed.not_marked`, so the edge answers only marked
+   `async-v1` settles. Confirm step 8's second day at
+   `TR_FASTPATH_SETTLE_MARK_PERCENT=100` has counted ("Marking settles"),
+   `TR_FASTPATH_FULL_RECORD=true`, `TR_FASTPATH_MARKED_SETTLES=true`, and
+   `TR_FASTPATH_SETTLE_FOLLOWUPS=true` are live across every `trusted-router`
+   region and copied to `trusted-router-settle-drain`, every serving node runs
+   with `-write-settles`, and `tr_lease_quarantine` has no unresolved entry
+   (checked by "Stopping, and going back", step 7, and step 10's reconciliation
+   step 1).
+2. **Every serving node and the load generator run step 10's Go release, with
+   healthy backends and stopping timeouts past the 24 s route.**
+   Every serving node runs the commit pinned in `infra/fastpath.tf`
+   (`f2d71bb2e`, `#3802`, or later), which reads `fastpath_edge_settles`
+   including `answer_workspaces` and `answer_percent`, answers settles, and
+   sets `Stopping` past the 24 s settle route timeout. On every serving node,
+   confirm `/opt/fastpath/release` equals `local.fastpath_release` in
+   `infra/fastpath.tf`, the running binary matches `/opt/fastpath/fastpath`,
+   the node serves, the balancer sees every node `HEALTHY`, the unit's stop
+   timeout is `1min`, and the backend's draining timeout is `60`:
+
+   ```bash
+   cat /opt/fastpath/release
+   sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+   fastpathctl -database projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router node ADDRESS
+   gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+   systemctl show fastpath -p TimeoutStopUSec
+   gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+   ```
+
+   On the load generator (`tr-fastpath-loadgen`), confirm `/opt/fastpath/release`
+   matches the pin and verify `loadgen`, `fastpathwatch`, and `load-mix.json`
+   against `SHA256SUMS` as in "Marking heartbeats", step 1.
+3. **Every active `trusted-router` revision carries the required settings, and
+   every serving node polls fresh edge policies and routing snapshots.**
+   `src/trusted_router/config.py` and
+   `src/trusted_router/services/edge_policy_publisher.py` publish
+   `fastpath_edge_settles` only when `TR_FASTPATH_EDGE_SETTLES=true`,
+   `TR_FASTPATH_MARKED_SETTLES=true`, `TR_ASYNC_SETTLE_ENABLED=true`,
+   `TR_ASYNC_SETTLE_PROTECTION=true`, `TR_EDGE_POLICY_PUBLISH_ENABLED=true`,
+   and ticket authority is active (`TR_ASYNC_SETTLE_AUTHORITY_EPOCH` from `1`
+   to `2^63 - 1`, a non-empty journal region, and at most 4 distinct ticket
+   keys across `TR_ASYNC_SETTLE_TICKET_KID` and
+   `TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS`). Read the active revision across all
+   four regions of `TR_CONTROL_PLANE_REGIONS`:
+
+   ```bash
+   (
+     set -euo pipefail
+     for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
+       trusted-router/southamerica-east1; do
+       rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
+         --format=json | python3 scripts/deploy/resolve_active_revision.py)
+       echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+         --format=json | python3 -c 'import json,sys; env={v["name"]:v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; names=("TR_FASTPATH_FULL_RECORD","TR_FASTPATH_MARKED_SETTLES","TR_FASTPATH_SETTLE_FOLLOWUPS","TR_FASTPATH_SETTLE_MARK_PERCENT","TR_FASTPATH_EDGE_SETTLES","TR_FASTPATH_EDGE_SETTLE_WORKSPACES","TR_FASTPATH_EDGE_SETTLE_PERCENT","TR_ASYNC_SETTLE_ENABLED","TR_ASYNC_SETTLE_PROTECTION","TR_EDGE_POLICY_PUBLISH_ENABLED","TR_FASTPATH_PILOT_ALL","TR_ASYNC_SETTLE_AUTHORITY_EPOCH","TR_ASYNC_SETTLE_TICKET_KID"); print({k: env.get(k) for k in names})')"
+     done
+   ) || exit 1
+   ```
+
+   Confirm every serving node logs fresh edge policy polls and fresh routing
+   snapshot polls in `fastpath_journal` (`fastpath/internal/edge/settle.go`
+   passes settles through without answering whenever either the policy or the
+   routing snapshot is absent or expired):
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND (jsonPayload.MESSAGE:"fastpath edge policy:" OR jsonPayload.MESSAGE:"fastpath edge snapshot:")
+     AND timestamp>="2026-12-23T00:00:00Z"' \
+     --project=quill-cloud-proxy --limit=5000 \
+     --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > edge_settle_policy.log \
+     && test "$(wc -l < edge_settle_policy.log)" -lt 5000) || exit 1
+   ```
+
+   Every serving node must show `fastpath edge policy: poll status=200
+   outcome=installed` (or `outcome=unchanged`) and `fastpath edge snapshot:
+   poll status=200 outcome=installed` (or `status=304 outcome=unchanged`), with
+   zero `outcome=refused`, `outcome=unavailable`, or `expired` entries.
+4. **Step 10 ("Raising the settle route weight") is at weight `100` with its
+   gate met.**
+   Confirm `fastpath_edge_settle_weight = 100` in
+   `infra/fastpath_edge_backend.tf` is live on `trusted-router-control-map`:
+
+   ```bash
+   gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+   ```
+
+   Confirm `/internal/gateway/settle` carries `routeAction.timeout.seconds = 24`
+   with weight `100` on `tr-fastpath-edge-backend` and `0` on
+   `trusted-router-control-terminal-c1-backend` (never
+   `trusted-router-control-backend`), while `/v1/internal/gateway/settle`, both
+   heartbeats, and both refunds stay on the plain
+   `trusted-router-control-terminal-c1-backend` rule. Confirm step 10's hourly
+   ramp gates (`0 -> 1 -> 5 -> 50 -> 100`) and Cloud Armor request ceiling
+   check (busiest minute across both backends under 6,000, half of the 12,000
+   requests per minute per-IP limit in `infra/cloud_armor.tf` rule 1150) passed.
+   Confirm step 10's 24-hour counted gate day at weight `100` passed ("Raising
+   the settle route weight", step 5): `scripts/fastpath/comparison_day.py`
+   invoked with `--of settle` exited `0`, and step 10's three-step
+   marked-winner origin reconciliation passed with `problem_count = 0`, zero
+   pending packs, and zero quarantined settles. Confirm no `"TR Gateway:
+   billing path 5xx"`, `"TR Gateway: settle 503 not marked retryable"`,
+   `"TR Fast path"`, `"TR Fast path control plane"`, or settle follow-up alert
+   is open (`docs/runbooks/fastpath-alerts.md`), and section 4.6 latency checks
+   hold for that day (99 percent of timed full records under 30 seconds, zero
+   `over_2m` and zero `untimed` in `close_off.py windows`).
+5. **The synthetic match has passed on the releases being gated**
+   (`docs/design/fast-admission-terminals.md`, section 8.1).
+   Confirm a full dispatch on the router, fast-path, and gateway commits being
+   gated passed the corpus (`fastpath/testdata/edge_settles_v1.json`,
+   `fastpath/testdata/edge_policy_settles_v1.json`,
+   `tests/terminal_corpus/async_v1_answers.jsonl`), the calendar cases
+   (including retired ticket keys kept 55 hours in Python and five minutes past
+   the edge policy cache and clock skew at the edge), the fault suite
+   (including a policy refresh changing authority epoch or journal region
+   across nodes), and the TLA+ model checks (`proofs/check.sh`, including
+   `proofs/SettleAnswers.tla` and `proofs/SettleAnswers.guards.toml`). Confirm
+   the production `settle_shapes` coverage check over 7 to 30 daily files
+   (`docs/runbooks/fastpath-terminal-counts.md`) exited `0`:
+
+   ```bash
+   uv run python -m tests.terminal_corpus.observed --check settle_shapes-2026-12-19.txt
+   ```
+
+   Two items from design section 8.1 are not yet buildable in the repository
+   today:
+   - **Not yet buildable (`SettleAnswers` code-guard planting):** Design
+     section 8.1 asks for `SettleAnswers`'s guards to be checked against the
+     real code by `proofs/code_guards.py`
+     (`.github/workflows/proofs-code-guards.yml`) before the second gate. Today
+     `proofs/code_guards.py` checks only `AuditorCommit`, `RecordHandover`,
+     `TerminalOrder`, and `WinnerRepair`; `proofs/SettleAnswers.code.toml` does
+     not exist yet (`proofs/README.md` lists it as planned).
+   - **Not yet buildable (automatic paging on `fastpath.settle_differs`):**
+     Design section 8.1 ("The reference after a cut-over") requires a
+     difference in the reference hundredth to page. Today
+     `fastpath/internal/service/service.go` writes `fastpath.settle_differs`
+     through `writeError` as plain error text without `labels.fastpath_alert`,
+     and no Cloud Monitoring alert policy in `infra/fastpath_alerts.tf`,
+     `infra/fastpath_control_plane_alerts.tf`, or
+     `scripts/deploy/gateway-alerts/` matches `fastpath.settle_differs`. Check
+     `fastpath_journal` directly for `fastpath.settle_differs` (below) until an
+     alert policy is built.
+
+**Then answer**, each size by editing `ENV_VARS` in `scripts/deploy/rollout.sh`
+(updating `test_the_deployed_marks_are_ones_the_settings_start_with` in
+`tests/test_fastpath_lists.py` in the same change) and deploying
+`trusted-router` to all four regions of `TR_CONTROL_PLANE_REGIONS` via
+`.github/workflows/deploy-production.yml`:
+
+- **Before each size:** confirm every serving node is `HEALTHY` in
+  `tr-fastpath-edge-backend`, no `"TR Gateway: billing path 5xx"`,
+  `"TR Gateway: settle 503 not marked retryable"`, `"TR Fast path"`,
+  `"TR Fast path control plane"`, or settle follow-up alert is open, zero
+  `fastpath.settle_differs` lines have appeared in `fastpath_journal`, and
+  Cloud Armor request ceiling headroom still holds (busiest minute across both
+  backends under 6,000, using the Monitoring check in "Raising the settle route
+  weight", step 5).
+- **Size 1 (one workspace):** choose one workspace by id as "Marking settles"
+  and "Marking heartbeats" choose a first workspace (name no real workspace
+  here): it must be covered by the fast-path pilot (never in
+  `TR_FASTPATH_PILOT_EXCLUDE`), absent from
+  `TR_ASYNC_SETTLE_SHADOW_WORKSPACES`, already marked for settles
+  (`TR_FASTPATH_SETTLE_MARK_PERCENT=100`), and busy enough to produce at least
+  1,000 edge-answered marked `async-v1` settles (`answered`) and compare at
+  least 10 of its step-11 held-back hundredth on its own (within the first
+  twelve hours if sharing Day 1 with the tenth). Set
+  `TR_FASTPATH_EDGE_SETTLE_WORKSPACES="WS"` and
+  `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (or leave
+  `TR_FASTPATH_EDGE_SETTLE_PERCENT` unset) in `scripts/deploy/rollout.sh`.
+- **Size 2 (a tenth, `10`):** keep the first workspace in
+  `TR_FASTPATH_EDGE_SETTLE_WORKSPACES="WS"` (so it stays answering even if its
+  step-11 share is 10 or higher) and set `TR_FASTPATH_EDGE_SETTLE_PERCENT=10`
+  in `scripts/deploy/rollout.sh`.
+- **Size 3 (all, `100`):** set `TR_FASTPATH_EDGE_SETTLE_WORKSPACES=""` (or
+  omit it) and set `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` in
+  `scripts/deploy/rollout.sh`.
+
+**The reference hundredth** is kept at every size (`docs/design/fast-admission-terminals.md`,
+section 8.1). Of the marked `async-v1` authorizations whose settles the edge
+would answer, one in a hundred is held back by
+`marks.HeldBack(authorization_id, marks.StepAnswers)`
+(`sha256("11:" + authorization_id)` mod 100 == 0 in
+`fastpath/internal/marks/marks.go`, matching
+`fastpath_shares.held_back(authorization_id, 11)` in
+`src/trusted_router/services/fastpath_shares.py`). Because step 11 hashes with
+its own step number, its hundredth is independent of step 8's hundredth (which
+left one in a hundred unmarked, passed through as `passed.not_marked`). For
+each held-back settle of an answering workspace, `fastpath/internal/edge/settle.go`
+never calls `SettleByOwner`, passes the settle to Python, compares it beside
+Python as in step 10, and counts its end in `held_back={...}` beside
+`totals={...}` on every `fastpath edge settles total: metric=edge_settles`
+line. Non-answering workspaces' settles during Sizes 1 and 2 continue to be
+compared in `totals={...}` and do not enter `held_back={...}`.
+
+**Two days that count, and continuous coverage across transitions.** Step 11
+takes two days that count (design section 8 and section 8.1): Size 1 (one
+workspace) and then Size 2 (a tenth) share Day 1 (`[D0, D0 + 24h)`), and Size 3
+(all) takes Day 2. Size 2 shares Day 1 only if Size 1 is closed off early
+enough for Size 2 to begin within the first twelve hours of Day 1, leaving Size
+2 at least twelve hours of Day 1 to reach its own 1,000 answered settles and 10
+held-back compared. If Size 1 does not reach its numbers in time for Size 2 to
+begin by the twelfth hour, Day 1 is Size 1's alone, Size 2 takes Day 2, and
+Size 3 takes Day 3. Never jump from one workspace straight to all in one day.
+Keep continuous coverage across every transition (`[E1, S2)` between Size 1's
+close-off and Size 2's start, and `[D1, S3)` between Day 1's end and Size 3's
+start) so no error or difference between sizes goes unread. Once step 11 is
+running, step 12's 24-hour `heartbeat_rules` gate day ("Marking heartbeats",
+step 4) is taken on one of step 11's qualifying days, never while step 11 is
+still off.
+
+**Seeing every node has the new setting, and when the size starts (`S`).**
+After each size's `deploy-production.yml` run finishes across all four regions:
+
+1. Run the four-region active-revision check from prerequisite step 3 above,
+   confirm every region prints the size's `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+   and `TR_FASTPATH_EDGE_SETTLE_PERCENT` values, save the four
+   `trusted-router/REGION REVISION` lines to `edge_settle_serving.txt`, and
+   write down `DEPLOYED` as when the last region's deploy ended.
+2. Confirm no earlier `trusted-router` revision still has instances left across
+   all four regions (in particular `us-central1`, which is
+   `fastpath_edge_upstream` in `infra/fastpath.tf` that the edge polls) over
+   ten minutes beginning after `DEPLOYED` and ending at least five minutes ago,
+   then re-run the four-region loop into `edge_settle_serving_after.txt` and
+   confirm `cmp edge_settle_serving.txt edge_settle_serving_after.txt` prints
+   nothing:
+
+   ```bash
+   (
+     set -euo pipefail
+     DEPLOYED=2026-12-24T10:00:00Z
+     token="$(gcloud auth print-access-token)"
+     test -n "$token"
+     read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
+     curl -fsS -G -H "Authorization: Bearer ${token}" \
+       https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+       --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name="trusted-router"' \
+       --data-urlencode "interval.startTime=$START" \
+       --data-urlencode "interval.endTime=$END" \
+       --data-urlencode 'aggregation.alignmentPeriod=60s' \
+       --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+       --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+       --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
+       --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+       --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+       | python3 scripts/fastpath/instances_left.py --serving edge_settle_serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END"
+   ) || exit 1
+   ```
+
+3. Confirm every serving node installed a signed edge policy published by the
+   new `us-central1` `trusted-router` revision: match each node's installed
+   `sha256` in `fastpath_journal` against the `sha256` logged by the new
+   `us-central1` revision's `edge policy published:` lines, with `issued_at`
+   later than `DEPLOYED` and zero `outcome=refused`, `outcome=unavailable`, or
+   `expired` entries:
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="trusted-router"
+     AND resource.labels.location="us-central1"
+     AND resource.labels.revision_name="NEW_US_CENTRAL1_REVISION"
+     AND textPayload:"edge policy published:"
+     AND timestamp>="2026-12-24T10:00:00Z"' \
+     --project=quill-cloud-proxy --limit=500 \
+     --format='value(timestamp,textPayload)' > edge_policy_published.log \
+     && test "$(wc -l < edge_policy_published.log)" -lt 500) || exit 1
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath edge policy:"
+     AND timestamp>="2026-12-24T10:00:00Z"' \
+     --project=quill-cloud-proxy --limit=5000 \
+     --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > edge_policy_installed.log \
+     && test "$(wc -l < edge_policy_installed.log)" -lt 5000) || exit 1
+   ```
+
+   Once marked `async-v1` settles arrive for the answering cohort, confirm each
+   serving node's `fastpath edge settles: arrived=` minute line shows
+   `answered` rising above `0`:
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath edge settles: arrived="
+     AND timestamp>="2026-12-24T10:02:00Z"' \
+     --project=quill-cloud-proxy --limit=1000 \
+     --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > edge_settles_minute.log \
+     && test "$(wc -l < edge_settles_minute.log)" -lt 1000) || exit 1
+   ```
+
+4. **When the size starts (`S`):** An edge policy lives 60 seconds
+   (`PolicyLifetimeSeconds = 60`, refreshed every 15 seconds in
+   `fastpath/internal/routingsnapshot/edgepolicy.go`), so every node holds the
+   new policy within two minutes after the last old `us-central1` instance
+   stops serving. Once every serving node has logged `fastpath edge policy:
+   poll status=200 outcome=installed` for a `sha256` published by the new
+   revision (at least two minutes after `DEPLOYED` with no older revision
+   serving), write down that UTC timestamp as `S`. Choose and write down `E`
+   (the size's end) before reading any gate, and leave the settings unchanged
+   until close-off finishes.
+
+### Closing off an answering size, or a day
+
+Close off each size `[S, E)` and each 24-hour day `[S, S + 24h)` after its end
+`E`, keeping the settings unchanged until every check passes.
+
+1. **Per-hour load-balancer 5xx, throttle, and latency check on
+   `tr-fastpath-edge-backend`.**
+   For every hour of the size or day, read no sooner than 44 s after the hour's
+   end using the `gcloud logging read` and `jq` hour command (and its
+   disjoint-window split whenever `rows >= 100000`) from "Raising the settle
+   route weight", step 5, with `BACKEND=tr-fastpath-edge-backend` for
+   `/internal/gateway/settle`:
+   - Hard: `failed` has nothing except 503s with `response_sent_by_backend`
+     (Python's own designed retryable 503s passed through; Go answers no 5xx of
+     its own other than 502 when upstream cannot be reached), and `throttled`
+     is `0`.
+   - Latency: `quick_median_ms` is within 1.2 times the step 10 baseline (the
+     pool of every hour held at weight `50` and the counted day at weight
+     `100`), and `slow` over `all` is within 1.5 times that baseline (at most
+     one in a thousand if the baseline had none slow).
+   - Health: every serving node stays `HEALTHY` in
+     `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy`.
+2. **Zero `fastpath.settle_differs` lines on every node.**
+   Read no sooner than five minutes after `E` (record-diff retries in
+   `fastpath/internal/edge/settle_compare.go` can wait up to four minutes):
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath.settle_differs"
+     AND timestamp>="2026-12-24T10:00:00Z" AND timestamp<"2026-12-25T10:10:00Z"' \
+     --project=quill-cloud-proxy --limit=1000 \
+     --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > edge_settle_differs.log \
+     && test "$(wc -l < edge_settle_differs.log)" -eq 0) || exit 1
+   ```
+
+   It must exit 0 with zero lines. Any `fastpath.settle_differs` line blocks
+   the next size, restarts the hold, and must be explained and added to the
+   synthetic match corpus before restarting (design section 8.1).
+3. **Step 11 size and day gate over `metric=edge_settles` (not yet buildable).**
+   Design section 8.1 ("A day that counts") requires, for each size `[S, E)`,
+   each 24-hour day, and each transition span (`[E1, S2)`, `[D1, S3)`):
+   - every serving node reported `fastpath edge settles total:
+     metric=edge_settles` within ten minutes of every served settle in
+     `served.txt`, with at most five forced stops each explained from its
+     journal;
+   - every settle that arrived has its end, every `fastpath.settle_apart` line
+     is numbered without gaps, and `differs`, `failed.*`, and
+     `passed.no_rules` are all `0` (while `answered` and `asked.<reason>` are
+     normal step 11 outcomes, unlike step 10);
+   - the new path served at least `1,000` settles (`answered`, counting only
+     settles that arrived and ended within `[S, E)`, subtracting requests in
+     flight at the first in-window line); and
+   - step 11's reference hundredth (`held_back={...}` on `fastpath edge settles
+     total:`) is validated (valid JSON, whole numbers, monotonic, bounded by
+     `totals` cumulatively and per step) and compared at least `10` settles
+     (`held_back` `same` plus `differs`, subtracting requests in flight at the
+     first in-window line, with `differs = 0`).
+
+   **No reader in the repository makes this reading yet; it is not yet
+   buildable:**
+   - `scripts/fastpath/comparison_day.py` refuses `--size` and `--end` for
+     `--of settle` (`--size` is accepted only for `--of heartbeat`), treats
+     both `answered` and `asked.*` as wrong ends (`WRONG_WORDS["settle"]` and
+     `WRONG_PREFIXES`), ignores `held_back={...}` for `--of settle`, and checks
+     `compared >= least` over all `totals` rather than `answered >= 1,000` and
+     `held_back` compared `>= 10`.
+   - `scripts/fastpath/close_off.py` (`held-back`) reads Python's
+     `metric=settle_held_back` (step 8's held-back hundredth), not the edge's
+     `metric=edge_settles` `held_back={...}`, and has no subcommand to check
+     `fastpath.settle_apart` authorizations (unlike `heartbeat-apart`).
+   - `fastpathwatch edge` (`fastpath/cmd/fastpathwatch/edge.go`) reads only
+     `fastpath edge decide` lines and ignores `fastpath edge settles`.
+   - Step 10's marked-winner origin reconciliation script in "Raising the
+     settle route weight", step 5, rejects `origin == "edge"` as a fault and
+     assumes zero edge answers; and in the current code
+     (`fastpath/internal/asyncsettle/record.go` and
+     `fastpath/internal/edge/settle.go`), an edge-answered settle still sends
+     `Origin: "async_v1"` rather than `"edge"`, so pack and authorization
+     `settle_origins` do not separate edge-answered settles from
+     Python-answered `async-v1` settles.
+
+   The raw logs (`settles.log` and `served.txt`) can still be exported whole
+   using the `gcloud logging read` commands in "Raising the settle route
+   weight", step 5, with `[S - 10m, E + 10m)` and `[S, E)`, and checking both
+   under `--limit=1000000`. Do not pass step 11 logs to `comparison_day.py
+   --of settle` expecting exit 0 until a step-11 reader is built and tested.
+4. **Section 4.6 latency bounds, delayed work close-off, and record comparer
+   integrity.**
+   Close off delayed work past `E` using steps 1 and 2 of "Closing off a day,
+   or a size" (`close_off.py age` to find `T`, then the strong Spanner read
+   checked with `close_off.py waiting` until `undecided = 0` and
+   `still_waiting = 0` to find `R`, waiting about 20 minutes after `R` so the
+   comparer finishes `window_of(R)`). Read comparer lines whole from
+   `floor_10m(S)` onward using step 3 of "Closing off a day, or a size"
+   (checking `wc -l < limit`), and verify them with `close_off.py windows`
+   using `--day-end E` for a 24-hour day aligned to a ten-minute boundary or
+   `--size-end E` ("Marking heartbeats", step 4) for a shorter or mid-minute
+   size window (never `--of`, which checks step 8's marked-settle count). Every
+   covering window from `floor_10m(S)` through `window_of(R)` must be
+   `complete=true`, with zero `differing`, zero missing records or rows, zero
+   `over_2m`, zero `untimed`, `python_short` within `--too-large`, and 99
+   percent of timed full records (`timed - short_timed` over complete windows
+   inside `[S, E)`) ready and written under 30 seconds.
+5. **Winners, fleet audit, and open marked rows.**
+   Confirm a pass of the fleet audit (`fastpath fleet audit: due=...` in
+   `fastpath_journal`; `docs/runbooks/fastpath-alerts.md`, "The fleet audit")
+   that began after the last covering window ended has `complete=true` and
+   `faults=0`, and run `fastpathctl -database ... audit WS` for any workspace
+   turned off more than 26 hours before that pass. Confirm open marked rows
+   (using the low-priority `tr_gateway_authorization_by_mark` index query in
+   "Marking settles") stay small and go down as well as up.
+
+**While any workspace has its settles answered by Go**, all of these hold, and
+a day or size with one that does not is not a day that counts:
+
+- None of `"TR Gateway: billing path 5xx"`, `"TR Gateway: settle 503 not marked
+  retryable"`, `"TR Fast path"` alerts (`settle_quarantined`,
+  `pending_work_overdue`, `record_compare_diff`, `record_compare_late`, `gap`,
+  `audit_fault`, `fleet_audit_fault`, `fleet_audit_stale`, `auditor lag`,
+  `auditor acknowledges nothing`, `subscription lag`, and `record subscription
+  lag`), `"TR Fast path control plane"` alerts (`heartbeat_divergence`,
+  `settled_without_intent`, `leased_reap_overdue`), or the settle follow-ups'
+  two alerts has fired (`docs/runbooks/fastpath-alerts.md`).
+- Zero `fastpath.settle_differs` lines appear in `fastpath_journal`, and no
+  serving node logs `fastpath edge policy:` or `fastpath edge snapshot:` with
+  `outcome=refused`, `outcome=unavailable`, or `expired`.
+- Every serving node stays `HEALTHY` in `tr-fastpath-edge-backend`, per-hour
+  edge settle request logs show zero unexpected 5xx and zero 429s, and section
+  4.6 latency checks pass.
+
+### Stopping edge settle answers, and going back
+
+The way back follows design section 8's order: **the policy's workspaces first,
+then the route.** No lease census and no wait for open rows is needed to stop
+Go from answering settles: answering sets no admission mark, live in-flight
+settles on the edge finish under the policy captured at arrival
+(`fastpath/internal/edge/settle.go`), and retries go safely to Python.
+
+1. **First: the policy's workspaces and percent (`scripts/deploy/rollout.sh`).**
+   - At any size (one workspace, a tenth, or all), to stop Go from answering
+     settles completely in a hurry, clear `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+     (set to `""` or remove it from `ENV_VARS`) and set
+     `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (or remove it from `ENV_VARS`) in
+     `scripts/deploy/rollout.sh`, update
+     `test_the_deployed_marks_are_ones_the_settings_start_with` in
+     `tests/test_fastpath_lists.py` to match, and deploy `trusted-router` to
+     every region of `TR_CONTROL_PLANE_REGIONS` via
+     `.github/workflows/deploy-production.yml`.
+   - To step back one size instead of stopping completely (for example from all
+     back to `10`, or from `10` back to the one workspace), set
+     `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and `TR_FASTPATH_EDGE_SETTLE_PERCENT`
+     to the previous size's values and deploy the same way.
+   - Only `trusted-router` reads these settings (`trusted-router-settle-drain`,
+     `trusted-router-public`, and `trusted-router-fastpath-enabler` need no
+     deploy).
+   - Verify the rollback took effect: run the four-region active-revision check
+     into `edge_settle_serving.txt` and record `DEPLOYED`; confirm no earlier
+     `trusted-router` revision still has instances left with
+     `scripts/fastpath/instances_left.py --serving edge_settle_serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END"`
+     and `cmp edge_settle_serving.txt edge_settle_serving_after.txt`; confirm
+     every serving node's `fastpath_journal` shows `fastpath edge policy: poll
+     status=200 outcome=installed` with `issued_at` later than `DEPLOYED`
+     (within two minutes after the last old `us-central1` instance stops
+     serving); and confirm `fastpath edge settles: arrived=` shows
+     `answered=0`. With `TR_FASTPATH_EDGE_SETTLES=true` still on and
+     `fastpath_edge_settle_weight = 100`, every settle passes back to Python
+     while step 10's shadow comparison continues. This is all that is done in a
+     hurry for a fault in Go's answering path alone.
+2. **Second: the route (`infra/fastpath_edge_backend.tf`), if settles must also
+   stop reaching the edge.**
+   Follow "Raising the settle route weight", step 6: set
+   `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
+   merge, and apply via `.github/workflows/infra-apply.yml` (`0 to add, 1 to
+   change, 0 to destroy` on `google_compute_url_map.control`). Read back
+   `gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json`
+   to confirm weight `100` on `trusted-router-control-terminal-c1-backend` and
+   `0` on `tr-fastpath-edge-backend`, and confirm `/internal/gateway/settle`
+   traffic on `tr-fastpath-edge-backend` drops to zero.
+3. **Going further back (turning off `TR_FASTPATH_EDGE_SETTLES`, removing the
+   weighted settle rule, or pinning a Go release from before step 10).**
+   Follow "Raising the settle route weight", step 6: set
+   `TR_FASTPATH_EDGE_SETTLES=false` in `scripts/deploy/rollout.sh` and
+   `tests/test_fastpath_lists.py`, deploy every region, and confirm zero
+   instances of earlier revisions remain across all four regions and every node
+   installed a policy issued after the deploy before changing any Go pin. Never
+   pin any Go node below `6cca24c2e` once `lease_id` has been written ("Taking
+   a pinned release"), and once any settle has been marked, no node or load
+   generator goes back to a release from before the mark ("Stopping, and going
+   back", step 7).
+
 ## Turning the fleet audit on
 
 The fleet audit (`docs/design/fast-admission-widening.md` §7,
