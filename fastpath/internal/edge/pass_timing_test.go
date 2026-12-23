@@ -6120,7 +6120,7 @@ func TestWriteTimedConnIgnoresWritesAfterCancelOrHeaders(t *testing.T) {
 
 			t0 := time.Now()
 			reqCtx, cancel := context.WithCancel(context.Background())
-			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqCtx: reqCtx}
+			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqDone: reqCtx.Done()}
 			wc := &writeTimedConn{Conn: c1}
 			wc.bind(p, 0)
 
@@ -6142,7 +6142,7 @@ func TestWriteTimedConnIgnoresWritesAfterCancelOrHeaders(t *testing.T) {
 			defer c1.Close()
 
 			t0 := time.Now()
-			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqCtx: context.Background()}
+			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqDone: context.Background().Done()}
 			wc := &writeTimedConn{Conn: c1}
 			wc.bind(p, 0)
 
@@ -6397,7 +6397,7 @@ func TestRetryResetsEarlierAttemptTiming(t *testing.T) {
 
 			t0 := time.Now()
 			time.Sleep(2 * time.Millisecond)
-			p := &passTrace{arrived: t0, forwarded: time.Now(), reqCtx: context.Background()}
+			p := &passTrace{arrived: t0, forwarded: time.Now(), reqDone: context.Background().Done()}
 			hooks := p.hooks()
 			wc1 := &writeTimedConn{Conn: c1}
 
@@ -6460,7 +6460,7 @@ func TestRetryResetsEarlierAttemptTiming(t *testing.T) {
 	t.Run("prior attempt write error does not mask retry header before WroteRequest", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			t0 := time.Now()
-			p := &passTrace{arrived: t0, forwarded: t0, reqCtx: context.Background()}
+			p := &passTrace{arrived: t0, forwarded: t0, reqDone: context.Background().Done()}
 			hooks := p.hooks()
 
 			hooks.GetConn("upstream:80")
@@ -8210,8 +8210,8 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 
 // finishCheckContext calls onErr after the pass reads the caller's state
 // from it once ready: a read made without the pass's lock, as every read of
-// the caller's state at a pass's outcome is (the pass's own other read, of a
-// connection write, holds the lock). The state is read before onErr runs, so
+// the caller's state is (a connection write polls the request's Done under
+// the lock, and never reads its Err). The state is read before onErr runs, so
 // a cancellation onErr allows does not change it.
 type finishCheckContext struct {
 	context.Context
@@ -11148,6 +11148,95 @@ func (c *lockCheckingCtx) Err() error {
 	return c.Context.Err()
 }
 
+// TestAPassKeepsABoundedNumberOfInterimSpans checks that an answer with
+// many interim (1xx) answers keeps at most maxInterims spans, the last one
+// running on over the later ones, so the time between those is counted the
+// response's and never Python's.
+func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		p := &passTrace{timer: pt}
+		hooks := p.hooks()
+		from := time.Now()
+		const forwards = maxInterims + 4
+		for range forwards {
+			if err := hooks.Got1xxResponse(http.StatusEarlyHints, nil); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+			p.endInterim()
+			time.Sleep(90 * time.Millisecond)
+		}
+		to := time.Now()
+		p.mu.Lock()
+		kept, within := len(p.interims), p.interimWithin(from, to)
+		p.mu.Unlock()
+		// The first maxInterims-1 spans as they were, then one from the start
+		// of the next to the end of the last.
+		want := (maxInterims-1)*10*time.Millisecond + (forwards-maxInterims)*100*time.Millisecond + 10*time.Millisecond
+		if kept != maxInterims || within != want {
+			t.Fatalf("kept %d spans covering %v, want %d covering %v", kept, within, maxInterims, want)
+		}
+	})
+}
+
+// TestAConnectionWriteDoesNotReadTheRequestUnderTheLocks checks that a write
+// on a pass's connection learns whether the request has been cancelled
+// without reading its context's Err, which can wait on a cancellation under
+// way, while it holds the connection's lock and the pass's; and that a write
+// beginning after the cancellation is still not the request's.
+func TestAConnectionWriteDoesNotReadTheRequestUnderTheLocks(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+		cancelable, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx := &lockCheckingCtx{Context: cancelable, p: p}
+		local, remote := net.Pipe()
+		defer local.Close()
+		defer remote.Close()
+		go func() { _, _ = io.Copy(io.Discard, remote) }()
+		wc := &writeTimedConn{Conn: local}
+		req, err := http.NewRequestWithContext(context.WithValue(ctx, passKey{}, p), http.MethodPost,
+			"http://python.internal"+settlePath, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent time.Time
+		tr := tracedTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			trace := httptrace.ContextClientTrace(r.Context())
+			trace.GetConn("python.internal:80")
+			trace.GotConn(httptrace.GotConnInfo{Conn: wc})
+			time.Sleep(time.Second)
+			if _, err := wc.Write([]byte("POST")); err != nil {
+				t.Error(err)
+			}
+			sent = time.Now()
+			cancel()
+			time.Sleep(time.Second)
+			if _, err := wc.Write([]byte("tail")); err != nil {
+				t.Error(err)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+		})}
+		if _, err := tr.RoundTrip(req); err != nil {
+			t.Fatal(err)
+		}
+		if ctx.readsLocked != 0 {
+			t.Fatalf("the request's context was read %d times with the pass's lock held", ctx.readsLocked)
+		}
+		p.mu.Lock()
+		lastWrite, active := p.lastWrite, p.activeWrites
+		p.mu.Unlock()
+		if !lastWrite.Equal(sent) || active != 0 {
+			t.Fatalf("last write = %v (want %v), active writes = %d: the write after the cancellation was the request's",
+				lastWrite, sent, active)
+		}
+	})
+}
+
 // TestTheCallerIsReadWithoutThePassLock checks that each place a pass's
 // outcome becomes known reads the caller's state before it takes the pass's
 // lock or the caller's.
@@ -11254,6 +11343,71 @@ func TestAComparisonsTapOfAnUpgradeTakesTheCaller(t *testing.T) {
 		e.passes.finish(p, ctx, false)
 		if got := e.PassCounts(); got.Passes != 1 || got.Aborted != 1 || got.Cut != 1 {
 			t.Fatalf("counts = %+v, want one aborted pass, cut", got)
+		}
+	})
+}
+
+// tapOrderCtx records, at each reading of the caller, whether the answer's
+// body was already a comparison's tap while the full shadow's tap was not yet
+// in.
+type tapOrderCtx struct {
+	context.Context
+	resp                 *http.Response
+	job                  *fullJob
+	reads, beforeFullTap int
+}
+
+func (c *tapOrderCtx) Err() error {
+	c.reads++
+	if _, writable := c.resp.Body.(io.ReadWriteCloser); !writable && c.job.tap == nil {
+		c.beforeFullTap++
+	}
+	return c.Context.Err()
+}
+
+// TestTheFirstTapOfAnUpgradeTakesTheCaller checks that an authorize with
+// both comparisons, whose 101 the routing shadow's tap took first, reads the
+// caller then, before the full shadow's tap (which waits on its job's lock)
+// is put in.
+func TestTheFirstTapOfAnUpgradeTakesTheCaller(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		target, err := url.Parse("http://python.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := New(Config{Token: token, Upstream: target, Boots: &boots{}, Logf: (&logLines{}).logf,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: e.passes, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		job := &fullJob{}
+		order := &tapOrderCtx{Context: context.Background(), job: job}
+		ctx := context.WithValue(context.WithValue(context.WithValue(order, passKey{}, p), shadowKey{}, &shadowCall{}),
+			fullKey{}, job)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://python.internal"+authorizePath, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "echo")
+		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		resp := &http.Response{StatusCode: http.StatusSwitchingProtocols, Request: req, Body: a,
+			Header: http.Header{"Connection": {"Upgrade"}, "Upgrade": {"echo"}}}
+		order.resp = resp
+		if err := e.proxy.ModifyResponse(resp); err != nil {
+			t.Fatal(err)
+		}
+		if job.tap == nil {
+			t.Fatal("the full shadow did not tap the answer")
+		}
+		if order.reads == 0 || order.beforeFullTap == 0 {
+			t.Fatalf("caller read %d times, %d before the full shadow's tap: want the first tap to read it",
+				order.reads, order.beforeFullTap)
 		}
 	})
 }
@@ -11395,6 +11549,66 @@ func TestTheCallerIsGoneOnlyIfEveryReadingSaysSo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// heldReading is a caller still there whose reading pauses after it is
+// taken: Err says so once read is closed, and returns once release is.
+type heldReading struct {
+	context.Context
+	once          sync.Once
+	read, release chan struct{}
+}
+
+func (h *heldReading) Err() error {
+	h.once.Do(func() { close(h.read) })
+	<-h.release
+	return nil
+}
+
+// brokenSide is Python's side of a tunnel that has broken.
+type brokenSide struct{}
+
+func (brokenSide) Read([]byte) (int, error)  { return 0, errors.New("connection reset by Python") }
+func (brokenSide) Write([]byte) (int, error) { return 0, errors.New("connection reset by Python") }
+func (brokenSide) Close() error              { return nil }
+
+// TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted checks that a
+// reading of the caller another goroutine made before the pass ended is kept
+// before the pass is counted. Python's side of a tunnel breaks and its copier
+// finds the caller still there; the caller's copier then fails and the proxy
+// returns without waiting for the first copier, whose reading is not yet kept.
+// The pass is cut: Python broke the tunnel while the caller was there.
+func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		python := &heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}
+		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
+		go func() { _, _ = side.Read(make([]byte, 1)) }()
+		<-python.read
+		p.markCallerWriteFailed()
+		counted := make(chan struct{})
+		go func() {
+			pt.finish(p, context.Background(), true)
+			close(counted)
+		}()
+		synctest.Wait()
+		select {
+		case <-counted:
+			close(python.release)
+			t.Fatal("the pass was counted before the copier's reading of the caller was kept")
+		default:
+		}
+		close(python.release)
+		<-counted
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
+			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
+		}
+	})
 }
 
 // TestAFailedHijackTakesTheCallerWhenItFails checks that a 101 whose hijack

@@ -419,16 +419,21 @@ type passTrace struct {
 	wrote, headers            time.Time
 	// interims are the spans in which the proxy forwarded Python's interim
 	// (1xx) answers to the caller, interimFrom the start of one in progress:
-	// Python's phase leaves them out.
+	// Python's phase leaves them out. At most maxInterims are kept; past that
+	// the last span runs on to the end of each later one, so the time between
+	// them is the response's, not Python's, and an answer with many interims
+	// cannot grow the pass or the scan of it without bound.
 	interimFrom time.Time
 	interims    []interval
-	// reqCtx is the outbound request's context while RoundTrip is running, so
-	// writes that begin after cancellation are not recorded as the request's
-	// write. conn, lastWrite, activeWrites and attempt track writes on the
+	// reqDone is the outbound request's context's Done while RoundTrip is
+	// running, so writes that begin after cancellation are not recorded as the
+	// request's write. It is fetched before the pass's lock is taken and only
+	// polled under it: a context's Err can wait on a cancellation under way,
+	// which would hold up the pass and the connection's writes. conn, lastWrite, activeWrites and attempt track writes on the
 	// pass's current HTTP/1.1 connection until the final response headers are
 	// read so the final flush after WroteRequest lands in write rather than
 	// python, and a retry resets the earlier attempt's connection and writes.
-	reqCtx       context.Context
+	reqDone      <-chan struct{}
 	conn         *writeTimedConn
 	lastWrite    time.Time
 	activeWrites int
@@ -460,10 +465,14 @@ type passTrace struct {
 	// it under callerMu. A caller that has gone does not come back, so the
 	// earliest reading is "still there" if any reading is: the pass keeps
 	// "gone" only while every reading kept says so, whichever order the
-	// readings are kept in.
+	// readings are kept in. callerReading counts readings made and not yet
+	// kept: the pass's end waits for them (callerKept is signalled when the
+	// count falls to zero), so no reading made before it is lost.
 	callerMu        sync.Mutex
 	callerDone      bool
 	callerDoneKnown bool
+	callerReading   int
+	callerKept      *sync.Cond
 	// callerWriteFailed is read without the lock, with the request's
 	// context, before the lock is taken.
 	callerWriteFailed atomic.Bool
@@ -530,13 +539,23 @@ func (p *passTrace) now() time.Time {
 	return time.Now()
 }
 
+// isClosed is whether done is closed, without waiting; a nil done never is.
+func isClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *passTrace) beginConnWrite(attempt uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// A write from an earlier attempt, or one that begins after the request's
 	// context is done or after final headers have been read, does not belong
 	// to sending this request.
-	if p.attempt != attempt || !p.headers.IsZero() || (p.reqCtx != nil && p.reqCtx.Err() != nil) {
+	if p.attempt != attempt || !p.headers.IsZero() || isClosed(p.reqDone) {
 		return false
 	}
 	p.activeWrites++
@@ -588,12 +607,33 @@ func (p *passTrace) markCallerWriteFailed() {
 // on the pass, and none of the pass's locks is held while the context is
 // read. The earliest reading is the one the pass keeps (see callerDone).
 func (p *passTrace) knowCaller(ctx context.Context) {
+	p.callerMu.Lock()
+	p.callerReading++
+	p.callerMu.Unlock()
 	gone := p.callerWriteFailed.Load() || (ctx != nil && ctx.Err() != nil)
 	p.callerMu.Lock()
 	if p.callerDoneKnown {
 		p.callerDone = p.callerDone && gone
 	} else {
 		p.callerDone, p.callerDoneKnown = gone, true
+	}
+	p.callerReading--
+	if p.callerReading == 0 && p.callerKept != nil {
+		p.callerKept.Broadcast()
+	}
+	p.callerMu.Unlock()
+}
+
+// awaitCallerReadings waits until every reading of the caller made so far
+// is kept, as the pass's end does before it counts the pass: a reading made
+// on another goroutine (a tunnel's copier) is then never lost behind it.
+func (p *passTrace) awaitCallerReadings() {
+	p.callerMu.Lock()
+	for p.callerReading > 0 {
+		if p.callerKept == nil {
+			p.callerKept = sync.NewCond(&p.callerMu)
+		}
+		p.callerKept.Wait()
 	}
 	p.callerMu.Unlock()
 }
@@ -773,11 +813,18 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 
 type interval struct{ from, to time.Time }
 
+// maxInterims bounds the interim spans a pass keeps (see interims).
+const maxInterims = 16
+
 // endInterim ends the forward of an interim answer to the caller.
 func (p *passTrace) endInterim() {
 	p.at(func(now time.Time) {
 		if !p.interimFrom.IsZero() {
-			p.interims = append(p.interims, interval{p.interimFrom, now})
+			if n := len(p.interims); n == maxInterims {
+				p.interims[n-1].to = now
+			} else {
+				p.interims = append(p.interims, interval{p.interimFrom, now})
+			}
 			p.interimFrom = time.Time{}
 		}
 	})
@@ -1121,6 +1168,7 @@ func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
 	// the pass's end time is taken, because a cancellation after that did not
 	// cause the break and the pass is cut.
 	p.knowCaller(ctx)
+	p.awaitCallerReadings()
 	p.mu.Lock()
 	if !p.entered {
 		p.mu.Unlock()
@@ -1755,9 +1803,10 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			},
 		})))
 	}
+	done := r.Context().Done()
 	p.mu.Lock()
 	p.entered = true
-	p.reqCtx = r.Context()
+	p.reqDone = done
 	p.mu.Unlock()
 	defer p.unbindConn()
 	out := r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks()))

@@ -608,7 +608,11 @@ and the read of the request's headers fall outside every phase: a small
     overstate such a pass but never understates it)
     and `response_ms` (the final headers to the answer written back, or to
     the abort, plus that 1xx forwarding). A phase whose end never came takes
-    the rest.
+    the rest. So a pass whose caller's request is cancelled while it waits
+    for Python's final headers keeps the rest in `python_ms`, Go's transport
+    closing its connection to Python included (a TLS close can take a second
+    or more): once the caller has gone, nothing more is added to its request,
+    so none of that time counts in `added`, and the pass is not `cut`.
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat

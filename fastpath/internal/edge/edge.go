@@ -461,27 +461,36 @@ func New(cfg Config) (*Edge, error) {
 					e.decider.answeredUpstream(p)
 				}
 				scope, job := e.evictionFor(resp)
+				// A comparison's tap cannot be written to, so a 101 a tap took
+				// is one the proxy drops: the pass's outcome is known as soon
+				// as the first tap is in, before a later tap's work (the full
+				// shadow's waits on its job's lock).
+				pass, _ := resp.Request.Context().Value(passKey{}).(*passTrace)
+				tapped := func() {
+					if pass != nil {
+						pass.knowUpgradeRejected(resp.Request, resp)
+					}
+				}
 				// The comparator reads a copy of the bytes as they pass;
 				// the status, the headers and the bytes are Python's.
 				if call, ok := resp.Request.Context().Value(shadowKey{}).(*shadowCall); ok {
 					e.shadow.tapResponse(resp, call)
+					tapped()
 				}
 				if job != nil {
 					e.full.tapFull(resp, job, scope)
+					tapped()
 				}
 				if sjob, ok := resp.Request.Context().Value(settleJobKey{}).(*settleJob); ok {
 					e.settles.tapResponse(resp, sjob)
+					tapped()
 				}
 				if hjob, ok := resp.Request.Context().Value(heartbeatJobKey{}).(*heartbeatJob); ok {
 					e.heartbeats.tapResponse(resp, hjob)
+					tapped()
 				}
 				if hbusy, ok := resp.Request.Context().Value(heartbeatBusyKey{}).(*heartbeatBusy); ok {
 					e.heartbeats.observeBusyStatus(resp.StatusCode, hbusy)
-				}
-				// A comparison's tap cannot be written to, so a 101 it took
-				// is one the proxy drops: the pass's outcome is known now.
-				if pass, ok := resp.Request.Context().Value(passKey{}).(*passTrace); ok {
-					pass.knowUpgradeRejected(resp.Request, resp)
 				}
 			}
 			location := resp.Header.Get("Location")
