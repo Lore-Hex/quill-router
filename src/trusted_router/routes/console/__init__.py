@@ -25,6 +25,7 @@ from trusted_router.routes.console import (
     credit_transfers,
     credits,
     earnings,
+    gift_cards,
     preferences,
     root,
     routing_page,
@@ -47,6 +48,7 @@ def register_console_routes(app: FastAPI) -> None:
     api_keys.register(app)
     authorized_apps.register(app)
     credits.register(app)
+    gift_cards.register(app)
     social_rewards.register(app)
     support.register(app)
     credit_transfers.register(app)

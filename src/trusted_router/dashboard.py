@@ -136,6 +136,7 @@ from trusted_router.fortanix_launch import (
     launch_offer_facts,
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
+from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
@@ -411,6 +412,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/ultra-low-latency-llm-api",
     "/llm-provider-latency-benchmarks",
     "/pricing",
+    "/gift-cards",
     "/api/reference",
     "/apps",
     "/app-rankings",
@@ -2522,6 +2524,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
+    "gift-cards": PublicPage(
+        template="public/gift_cards.html",
+        title="AI Gift Cards for TrustedRouter Credits",
+        description=(
+            "Give a friend $10, $25, $50 or $100 in TrustedRouter credits for AI models. "
+            "Share one private code. No payment card is needed to redeem it."
+        ),
+    ),
     "pricing": PublicPage(
         template="public/pricing.html",
         og_card="pricing.png",
@@ -4155,6 +4165,8 @@ def public_page_html(
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
                   "asr_chart": transcription_chart()}
             if page_key == "pricing"
+            else {"products": gift_products(settings), "sales": settings.gift_card_sales_enabled}
+            if page_key == "gift-cards"
             else free_api if free_api is not None
             else None
         ),

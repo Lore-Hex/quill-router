@@ -516,6 +516,7 @@ fi
 ENV_VARS=(
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=public"
+  "TR_GIFT_CARD_SALES_ENABLED=$(revision_env "$LEGACY_REVISION_JSON" TR_GIFT_CARD_SALES_ENABLED false)"
   "TR_JUICE_DESIGNS_ENABLED=$(revision_env "$LEGACY_REVISION_JSON" TR_JUICE_DESIGNS_ENABLED 0)"
   # Pool's public pages are up exactly while the control plane runs Pool. This
   # service gets none of Pool's other settings.

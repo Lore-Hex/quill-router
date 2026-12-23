@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import Depends, HTTPException, Request
 
@@ -23,6 +24,8 @@ from trusted_router.config import Settings
 from trusted_router.console_search import console_search_payload
 from trusted_router.dashboard import _static_version
 from trusted_router.domains import request_api_base_url
+from trusted_router.gift_catalog import PATH as GIFT_PATH
+from trusted_router.gift_catalog import VALUE_STRINGS as GIFT_VALUES
 from trusted_router.money import format_money_display
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.storage import (
@@ -60,6 +63,12 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
         else None
     )
     if context is None or context.session.state != "active":
+        if request.method == "GET" and request.url.path == GIFT_PATH:
+            amount = request.query_params.get("amount")
+            target = GIFT_PATH + (f"?amount={amount}" if amount in GIFT_VALUES else "")
+            raise HTTPException(status_code=302, headers={
+                "Location": "/?" + urlencode({"reason": "signin", "next": target}),
+            })
         raise HTTPException(status_code=302, headers={"Location": "/?reason=signin"})
     session = context.session
     user = context.user
@@ -99,6 +108,17 @@ def require_manager(ctx: ConsoleContext) -> None:
         raise HTTPException(status_code=403, detail="Requires workspace manager role")
 
 
+def header_credit_summary(workspace_id: str) -> dict[str, str | bool | None]:
+    """Optional display only. A failed read must not undo a successful redemption."""
+    try:
+        summary = live_credit_summary(workspace_id)
+    except Exception as exc:
+        logger.warning("Console header balance unavailable: %s", type(exc).__name__)
+        return {"credits_available": None}
+    available = summary["available"] if summary else 0
+    return {"credits_available": format_money_display(available), "credits_empty": available <= 0}
+
+
 def render(
     template: str,
     *,
@@ -116,16 +136,7 @@ def render(
     if "credits_available" not in context:
         # Reuse the Credits helper: on Spanner this reads credit metadata plus
         # bounded typed shards. Credits supplies its summary to avoid duplicate reads.
-        try:
-            summary = live_credit_summary(ctx.workspace.id)
-        except Exception as exc:
-            # Optional display only: never substitute a zero balance on read failure.
-            logger.warning("Console header balance unavailable: %s", type(exc).__name__)
-            context["credits_available"] = None
-        else:
-            available = summary["available"] if summary else 0
-            context["credits_available"] = format_money_display(available)
-            context["credits_empty"] = available <= 0
+        context.update(header_credit_summary(ctx.workspace.id))
     context.setdefault("pool_enabled", settings.auction_enabled)
     if "console_search" not in context:
         context["console_search"] = console_search_payload(

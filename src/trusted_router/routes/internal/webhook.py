@@ -180,6 +180,11 @@ def _handle_stripe_event(
             )
         return {"data": {"event_id": event_id, "adverse": results}}
 
+    # The payment backs an outstanding gift, not a top-up for its buyer.
+    # Refunds/disputes above still reconcile against the recipient's PI.
+    if (obj.get("metadata") or {}).get("kind") == "gift_card":
+        return {"data": {"gift_card": True, "credited": False}}
+
     if event_type in {
         "checkout.session.completed",
         "checkout.session.async_payment_succeeded",
