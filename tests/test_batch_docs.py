@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import json
 import sys
 import time
 from collections.abc import Iterator
@@ -78,6 +80,19 @@ def _run_example(soup, title: str, monkeypatch: pytest.MonkeyPatch, **modules: A
     exec(compile(code, title, "exec"), {"__name__": "__main__"})  # noqa: S102
 
 
+def _answered(text: str) -> dict[str, Any]:
+    """One result of a batch, as the gateway gives it for an item that succeeded."""
+    return {
+        "custom_id": "summary-001",
+        "response": {
+            "status_code": 200,
+            "request_id": "req-1",
+            "body": {"choices": [{"message": {"role": "assistant", "content": text}}]},
+        },
+        "error": None,
+    }
+
+
 # The model that both examples name.
 MODEL = "deepseek/deepseek-v4-flash"
 ONE_REQUEST = [
@@ -121,14 +136,16 @@ def test_batch_docs_unsealed_example_creates_polls_and_prints(
 ) -> None:
     batches = "https://api.trustedrouter.com/api/beta/batches"
     headers = {"Authorization": "Bearer sk-tr-reader", "Content-Type": "application/json"}
-    results = [{"custom_id": "summary-001", "response": "PONG"}] if ending == "completed" else None
+    batch_id = f"batch_{ending}"
+    results = [_answered("PONG")] if ending == "completed" else None
+    printed = f"{results}\n"  # as it is before the example has it
 
     class Response:
         """Its body is the batch as it was when this was answered."""
 
         def __init__(self, status: str) -> None:
             self.checked = False
-            self.body = {"id": "batch_1", "status": status, "results": None}
+            self.body = {"id": batch_id, "status": status, "results": None}
             if status == ending:
                 self.body["results"] = results
 
@@ -137,13 +154,13 @@ def test_batch_docs_unsealed_example_creates_polls_and_prints(
 
         def json(self) -> dict[str, Any]:
             assert self.checked
-            return dict(self.body)
+            return copy.deepcopy(self.body)  # each reading is parsed anew
 
     created: list[Response] = []
     polled = iter([Response("in_progress"), Response(ending)])
 
     def post(url: str, *, headers: Any, json: Any, timeout: int) -> Response:
-        assert (url, headers) == (batches, sent_headers) and not created
+        assert (url, headers, timeout) == (batches, sent_headers, 30) and not created
         # The gateway takes the two clear members before the requests alone.
         assert list(json) == ["endpoint", "model", "requests"]
         assert (json["endpoint"], json["model"]) == ("/v1/chat/completions", MODEL)
@@ -152,7 +169,7 @@ def test_batch_docs_unsealed_example_creates_polls_and_prints(
         return created[0]
 
     def get(url: str, *, headers: Any, timeout: int) -> Response:
-        assert (url, headers) == (f"{batches}/batch_1", sent_headers) and created
+        assert (url, headers, timeout) == (f"{batches}/{batch_id}", sent_headers, 30) and created
         response = next(polled, None)
         assert response is not None, "it polls on after the batch ended"
         return response
@@ -164,7 +181,24 @@ def test_batch_docs_unsealed_example_creates_polls_and_prints(
         soup, "Create and poll, unsealed", monkeypatch, requests=SimpleNamespace(post=post, get=get)
     )
     assert next(polled, None) is None and waited == [5, 5]
-    assert capsys.readouterr().out == f"{results}\n"
+    assert capsys.readouterr().out == printed
+
+
+def test_batch_docs_unsealed_request_format_is_a_create(client: TestClient) -> None:
+    [shown] = [
+        terminal.find("pre").get_text()
+        for terminal in _page(client).select(".copy-terminal")
+        if _words(terminal.select_one(".code-head span")) == "Unsealed request format"
+    ]
+    request = json.loads(shown)
+    assert list(request) == ["endpoint", "model", "requests"]
+    assert request["endpoint"] == "/v1/responses"
+    assert request["requests"] == [
+        {
+            "custom_id": "task-001",
+            "body": {"input": "Summarize this text.", "max_output_tokens": 300},
+        }
+    ]
 
 
 def test_batch_docs_label_the_unsealed_example(client: TestClient) -> None:
@@ -233,7 +267,9 @@ def test_batch_docs_say_what_execution_and_the_limits_are(client: TestClient) ->
         "Resuming after a restart": [
             "In a managed batch, each item has a deterministic idempotency key. Workers can resume "
             "from stored checkpoints if they still have the keys they need. An item whose answer "
-            "was not stored may run again."
+            "was not stored may run again. TrustedRouter charges an item of a sealed batch at most "
+            "once, even if it runs again. With your own provider key, your provider may bill each "
+            "run."
         ],
         "Regional lease safety": [
             "Workers claim jobs with generation-checked leases. One region at a time holds a job's "
@@ -303,24 +339,30 @@ def test_public_privacy_and_legal_pages_scope_batch_retention(client: TestClient
 
 
 @pytest.mark.parametrize(
-    ("response", "error"), [("PONG", None), (None, {"code": "batch_item_not_run"})]
+    "answer",
+    [
+        {"response": _answered("PONG")["response"], "error": None},
+        {"response": None, "error": {"code": "batch_item_not_run", "message": "It did not run."}},
+    ],
 )
 def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
-    response: str | None,
-    error: dict[str, str] | None,
+    answer: dict[str, Any],
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     did: list[object] = []
+    # What is printed has to come from the result, so its id is not the request's here.
+    printed = f"the-result-s-own-id {answer['response']} {answer['error']}\n"
 
     class Job:
-        def wait(self, *, timeout: float) -> None:
+        def wait(self, *, timeout: float) -> SimpleNamespace:
             did.append(("wait", timeout))
+            return SimpleNamespace(status="completed", ended=True, summary=SimpleNamespace(count=1))
 
         def results(self) -> Iterator[SimpleNamespace]:
             did.append("results")
-            yield SimpleNamespace(custom_id="summary-001", response=response, error=error)
+            yield SimpleNamespace(custom_id="the-result-s-own-id", **copy.deepcopy(answer))
 
     class Batches:
         def create(self, *, endpoint: str, model: str, requests: Any, job_file: str) -> Job:
@@ -359,7 +401,7 @@ def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
         ("open", "summary.sealed.json"),
         "exit",
     ]
-    assert capsys.readouterr().out == f"summary-001 {response} {error}\n"
+    assert capsys.readouterr().out == printed
     assert "# The job file opens the answers. Keep it safe." in soup.find(id="sealed-batches").text
 
 
@@ -471,7 +513,12 @@ def test_batch_docs_say_what_a_sealed_batch_is_and_promises(client: TestClient) 
     section = soup.find(id="sealed-batches")
     assert section is not None
     assert _words(section.find(class_="eyebrow")) == "Sealed batches (preview)"
-    assert _text(section.find(class_="marketing-copy")) == SEALED_INTRODUCTION
+    introduction = section.find(class_="marketing-copy")
+    assert _text(introduction) == SEALED_INTRODUCTION
+    assert {_words(link): link["href"] for link in introduction.find_all("a")} == {
+        "Python SDK": "https://github.com/Lore-Hex/trusted-router-py",
+        "can be checked": "https://trust.trustedrouter.com",
+    }
     cards = {
         _words(card.find(class_="card-label")): _text(card)
         for card in section.select(".marketing-card")

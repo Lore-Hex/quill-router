@@ -140,7 +140,7 @@ print(batch["results"])</code></pre>
   <div class="marketing-grid three">
     <div class="marketing-card">
       <h3>Resuming after a restart</h3>
-      <p>In a managed batch, each item has a deterministic idempotency key. Workers can resume from stored checkpoints if they still have the keys they need. An item whose answer was not stored may run again.</p>
+      <p>In a managed batch, each item has a deterministic idempotency key. Workers can resume from stored checkpoints if they still have the keys they need. An item whose answer was not stored may run again. TrustedRouter charges an item of a sealed batch at most once, even if it runs again. With your own provider key, your provider may bill each run.</p>
     </div>
     <div class="marketing-card">
       <h3>Regional lease safety</h3>
