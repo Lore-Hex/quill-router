@@ -581,23 +581,61 @@ gates or for an incident's minutes.
 The decide path's slow passes (`at_edge.*`) end at the forwarding. The rest
 of an authorize's way, to Python and back, is timed for every authorize the
 edge passes with the internal token, with or without `-edge-decide`
-(`fastpath/internal/edge/pass_timing.go`). The timing starts when the
-handler runs, so the balancer's connection to the edge, the accept queue and
-the read of the request's headers fall outside every phase: a small
+(`fastpath/internal/edge/pass_timing.go`). Every settle (`POST
+/internal/gateway/settle`) and every stream heartbeat (`POST
+/internal/gateway/heartbeat`) the edge passes to Python with the internal
+token is timed the same way, each on its own timer. The timing starts when
+the handler runs, so the balancer's connection to the edge, the accept queue
+and the read of the request's headers fall outside every phase: a small
 `edge_ms` does not clear the edge's front door.
 
-- `fastpath edge pass slow: ...`: one line for each pass over 500 ms in
-  all, at most 30 in each counts period (so up to 60 can fall in one minute
-  across a period's end).
+- `fastpath edge pass slow: ...`: one line for each authorize pass over
+  500 ms in all, at most 30 in each counts period (so up to 60 can fall in
+  one minute across a period's end).
   - `status` is Python's (`unreached` when no answer came). `aborted=true`
     means the proxy's copy of the answer broke off: the caller hung up, or
-    Python's answer stopped short. The caller did not get it whole.
+    Python's answer stopped short. The caller did not get it whole. `cut=true`
+    means the pass was aborted or ended with no status from Python while the
+    caller had not gone when the pass's outcome was first known (as `cut` in
+    the totals, below).
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
-    `python_ms` (request written to Python's final response headers; a 1xx
-    does not end it) and `response_ms` (those headers to the answer written
-    back, or to the abort). A phase whose end never came takes the rest.
+    `python_ms` (request written to Python's final response headers, less
+    the time the edge spent forwarding a 1xx answer to the caller meanwhile;
+    when Go's transport retried a request, the earlier attempt's time is in
+    `conn_ms`, Python's own work before it closed the connection included,
+    since the edge cannot tell whether Python saw it, so `added` may
+    overstate such a pass but never understates it)
+    and `response_ms` (the final headers to the answer written back, or to
+    the abort, plus that 1xx forwarding; only the first 16 interim answers'
+    forwarding is kept, and any later one's counts in `python_ms`, so `added`
+    may understate such a pass but never overstates it). A phase whose end
+    never came takes
+    the rest. So a pass whose caller's request is cancelled while it waits
+    for Python's final headers keeps the rest in `python_ms`, Go's transport
+    closing its connection to Python included (a TLS close can take a second
+    or more): once the caller has gone, nothing more is added to its request,
+    so none of that time counts in `added`, and the pass is not `cut`. Go's
+    transport can report a failure of Python's answer (headers it cannot
+    read, or a body that breaks off) after it has closed that connection or
+    while it is closing it, and the pass takes the caller's state and
+    Python's end when Go reports it: a caller that leaves during a close
+    done before the report is read as gone and the pass is not `cut`, while
+    one that leaves during a close still running after it can read as
+    present. A close before the headers counts in `python_ms`;
+    a failed read of the answer's body, close included, counts in
+    `response_ms` and so in the added time, since the edge cannot tell it
+    from its own: it can overstate the added time, never understate it.
+    That needs Python's answer to fail and the close to be slow (a TLS close
+    notification is a small write the kernel normally takes at once).
     `phase` names the longest.
+  - `body_ms` is the time spent inside reads of the incoming request's body,
+    whether the edge read it before forwarding (the settle and heartbeat
+    branches, the boot check) or the transport read it while writing to
+    Python. A pending incoming read counts in `body_ms` for as long as it is
+    pending, up to the pass's end, whichever phase runs beside it (the five
+    phases still add up to `total_ms`), and `added` subtracts `body_ms` once
+    (clamped at zero).
   - `connection` is `idle` (taken from the pool, with `idle_ms`), `handed`
     (no idle one was free: the pass waited until another put one back,
     freed or freshly dialed), `new` (its own dial) or `none`.
@@ -609,9 +647,9 @@ the read of the request's headers fall outside every phase: a small
   - `dns_errors`, `connect_errors`, `tls_errors` and `write_errors` count
     failed attempts. A dial over several addresses can fail on one and
     connect on the next, so an error does not mean the pass failed.
-- `fastpath edge pass: ...`: the counts since the last such line. The line
-  is written by the first pass after a minute has passed, and the last one
-  when the service stops, so a quiet node writes none.
+- `fastpath edge pass: ...`: the authorize pass counts since the last such
+  line. The line is written by the first pass after a minute has passed, and
+  the last one when the service stops, so a quiet node writes none.
   - `seconds` is the span covered.
   - `connection` counts passes by connection kind, and `aborted` the
     aborted ones.
@@ -620,19 +658,175 @@ the read of the request's headers fall outside every phase: a small
     is resent after a second, then again two seconds later, so lost SYNs
     show up as `le_2s` and `gt_2s`.
   - `slow_by_phase` counts slow passes by `phase`. `unlogged` counts slow
-    passes past the 30 lines. `dropped` counts lines the writer's queue
+    passes past the 30 lines. `dropped` counts slow lines the writer's queue
     could not take: the lines go through one writer goroutine, so a slow
-    log never holds a pass.
+    log never holds a pass. If a counts line cannot be queued, that period's
+    tally is kept and merged into the next period's (with `seconds` spanning
+    both) so no pass is lost from the counts.
+  - `added` buckets each pass's time in all less its `python` phase and
+    less its `body_ms` (what the edge, the connection, the write outside
+    caller body reads and the copy back added), in `le_5ms`, `le_10ms`,
+    `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`, `le_1s` and `gt_1s`.
+    Every pass of the period is counted in one bucket.
+    The `python` phase begins at the later of the transport's `WroteRequest`
+    report and the return of the last `Write` on that connection before
+    Python's final response headers. The edge's and service's HTTP/1.1 transport
+    (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
+    when each `Write` returns, so a blocked final buffer flush lands in `write`
+    and `added` rather than `python`. A request whose write failed, whether
+    `WroteRequest` or a `Write` on its connection told of it, has no `python`
+    phase: its time after the failure is the write's, and it counts once in
+    `write_errors`. It forwards `CloseWrite` where the
+    connection has it, so an upgraded connection half-closes as on main. It
+    offers in TLS the protocols its config names less `h2`, and none when the
+    config names none or the request is a WebSocket upgrade, as main's
+    transport does.
+- `fastpath edge settle pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each settle passed to Python with the
+  internal token that took over 1 s in all, at most 30 in each counts period.
+  A settle the edge answers itself is not a pass and is not timed, and a
+  settle passed without the internal token is not timed.
+- `fastpath edge settle pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting settles apart from
+  authorizes and heartbeats each period, written by the first settle pass
+  after a minute has passed and when the service stops. Its writer goroutine
+  and queue are its own, so timing never holds a settle.
+- `fastpath edge heartbeat pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each stream heartbeat passed to Python
+  with the internal token that took over 1 s in all, at most 30 in each
+  counts period. A heartbeat the edge answers itself is not a pass and is
+  not timed, and a heartbeat passed without the internal token is not timed.
+- `fastpath edge heartbeat pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting stream heartbeats
+  apart from authorizes and settles each period, written by the first
+  heartbeat pass after a minute has passed and when the service stops. Its
+  writer goroutine and queue are its own, so timing never holds a heartbeat.
+- `fastpath edge pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`,
+  `fastpath edge settle pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`
+  and
+  `fastpath edge heartbeat pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`:
+  each timer's running totals since the process started, written whole at once
+  when the writer starts (`last=0`), every minute whether or not any pass came
+  (`last=0`), and once more at shutdown (`last=1`), after which that timer
+  writes no totals line.
+  - `process` is the same process id the settles' totals line uses.
+  - `started_ms` (Unix milliseconds) is the time the process's edge was
+    created, from the edge's clock. A reader uses it to tell a process that
+    started within a span from one whose earlier lines were lost.
+  - `at_ms` (Unix milliseconds) and `totals` are taken under the one lock
+    that counts each pass, so a line holds exactly what was counted by its
+    time. All three timers' snapshots are captured before writing any of them,
+    so a blocked write on one timer does not delay another timer's snapshot.
+  - `totals` is
+    `{"passes":N,"aborted":N,"cut":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
+    every `added` bucket is written in bucket order, zeros included, and
+    `status` counts Python's answer status as the proxy received it, or
+    `none` when no answer came, keys sorted. A status Go's server cannot
+    write (below 100 or above 999) counts as `none`: the caller gets no
+    answer. `cut` counts the passes that were
+    aborted or ended with `none` while the caller had not gone (its request's
+    context not done and no write to it failed) when the pass's outcome was
+    first known: when the call to Python failed (when a read of the
+    caller's request body or a write of the request to Python failed, for
+    a request Python never answered), when Python
+    answered with a
+    status that cannot be written or a 101 the proxy will not switch to, when
+    a read of Python's answer failed, when the proxy dropped Python's answer,
+    or else when the pass ended. A caller that hangs up partway through its
+    body can fail that read before its request's context is done; it then
+    reads as present and, if Python never answered, the pass counts as
+    `cut`: the count can overstate cuts there, never understate them.
+    `knowCaller` in
+    `fastpath/internal/edge/pass_timing.go` says how those readings are
+    ordered. Each outcome reads the caller as soon as Go reports it, not at
+    the failure's own instant, which no reading can reach: a caller that
+    leaves in the moment between (a few instructions, unless that goroutine
+    is paused there) reads as gone, so a failure on Python's side and the
+    caller's leaving at nearly the same moment can count as the caller's.
+    A reading taken before each read or write instead would count every
+    caller that hangs up mid-answer as a cut. A 101 answer's
+    tunnel, which Go's proxy copies itself, counts the pass aborted when a
+    read, a write or a half-close on it fails: on Python's side as a failed
+    read of Python's answer, on the caller's side as a failed write to the
+    caller. A side's end, a half-close the side cannot do, or a failure after
+    the proxy closed that side, is not a failure. A failure on Python's side
+    reads the caller by its request's context alone, since the two sides are
+    copied on their own goroutines and a failed write to the caller cannot be
+    ordered against it: a tunnel that breaks on both sides counts as `cut`
+    (it can overstate cuts, and a failure on the caller's side never hides
+    the edge's). Go's proxy returns as soon
+    as either side's copy reports an error (a half-close it cannot do
+    included), without waiting for the other, and closes Python's side as it
+    returns, so a failure on Python's side whose copier has not begun its
+    reading of the caller (which marks the failure) by the time the pass's
+    end begins its own reading is not counted, nor is a failed write to the
+    caller that the pass's end has not seen when it reads the caller. The gateway's settles never
+    ask for a tunnel. A 101 the proxy does not
+    switch to (an `Upgrade` other than the one asked for) or cannot complete
+    (a failed hijack, or a 101 it cannot write to the caller) counts the pass
+    aborted with Python's status. The proxy answers the first two with its
+    own 502; after a failed 101 write the caller gets no answer, or part of
+    the 101.
+    Every pass counted in `passes` is in
+    one `added` bucket and one `status`. A caller that holds back the end of
+    its body after Python has answered (an early 413) is waited for by Go's
+    server outside the timed body, and that wait counts in `added`.
+    What a pass does not time, all of it Go's own work rather than the
+    edge's: the terminating chunk of a chunked answer, which Go's server
+    writes after the handler returns, so a caller that stops reading just
+    before it is not seen; the automatic 100 Continue, which Go's server
+    writes inside the first read of the caller's body, so it counts in
+    `body_ms`; and Go's transport returning a connection to its idle pool
+    before it hands over an empty answer's headers, which counts in
+    `python`; and the headers of an answer with no body, which Go's server
+    writes after the handler returns unless the proxy's own immediate flush
+    comes first, as on main, so a blocked or failed write of them by the
+    server is not seen. The first two, and a blocked write of the
+    last, wait on a caller that is not reading, which the gateway, reading
+    each answer whole, does not do; a failed write of the last means the
+    caller has gone; the third needs another connection's close to stall
+    under the pool's lock.
+  - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
+    which implements the journal span bounds directly in code.
+- `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
+  also writes through a bounded queue and the pass timing logger, separate
+  from Go's standard logger, so a request never waits for a timing or proxy
+  error line; lines that do not fit are dropped and counted in this line when
+  the queue drains or at shutdown. Every line, Go's own included, still goes
+  to standard error, which takes one write at a time. When it cannot take
+  more bytes, a line Go's transport logs while holding a connection's lock
+  (an unsolicited response on an idle connection) waits, as on main.
 
 No line carries a body, an id, a key, a path or an address. The slow lines
 of a span, and the counts:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass slow"' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass: seconds"' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
