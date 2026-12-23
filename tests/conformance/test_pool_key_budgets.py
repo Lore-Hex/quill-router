@@ -81,9 +81,11 @@ class _Clock:
     at = dt.datetime(2030, 3, 5, 23, 0, tzinfo=dt.UTC)  # a Tuesday
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> type[_Clock]:
-    """The clock every spend window is read by, set by the test."""
+    """The clock every spend window is read by, set by the test. Every test
+    here gets it, so none can see a period end between booking and settling
+    (a real UTC midnight would reset the daily window between assertions)."""
 
     class Fixed(dt.datetime):
         @classmethod
