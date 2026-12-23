@@ -31,7 +31,7 @@ class NyteV2Tests(unittest.TestCase):
             with self.subTest(page=name):
                 page = render_nyte(name)
                 self.assertNotIn("sensitive work", page.lower())
-                self.assertIn("Frontier AI for confidential work", page)
+                self.assertIn("The confidential API for frontier AI", page)
                 self.assertIn("A desktop agent for confidential work", page)
 
     def test_retired_geography_page_is_not_built(self):
@@ -66,7 +66,7 @@ class NyteV2Tests(unittest.TestCase):
     def test_navigation_and_ctas(self):
         for name in ('home', 'api', 'sup', 'providers', 'cowork'):
             page = render_nyte(name)
-            self.assertEqual(page.count('>Confidential API</span>'), 1)
+            self.assertEqual(page.count('>TrustedRouter</span>'), 1)
             self.assertNotIn('Plan a pilot', page)
             self.assertNotIn('data-go=', page)
             self.assertNotIn('/confidential-api', page)
@@ -86,8 +86,8 @@ class NyteV2Tests(unittest.TestCase):
 
         page = render_nyte('api')
         lede = re.search(r'<p class="lede">(.*?)</p>', page).group(1)
-        full_copy = ('For prompts that carry client material, regulated records or your own '
-                     'source code. Every request runs on verified confidential hardware, '
+        full_copy = ('TrustedRouter’s confidential API is for prompts that carry client material, '
+                     'regulated records or your own source code. Every request to it runs on verified confidential hardware, '
                      'encrypted end to end, and is never stored.')
         self.assertEqual(re.sub(r'<[^>]+>', '', lede), full_copy)
         self.assertEqual(re.sub(r'<[^>]+>', '', page).count(full_copy), 1)

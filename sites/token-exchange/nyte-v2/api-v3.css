@@ -111,7 +111,7 @@
 
 /* Hero: cream field, copy only, a trail in place of the eyebrow bar. */
 .cf-hero{background:var(--cream)}
-.cf-hero .inner{grid-column:span 9}
+.cf-hero .inner{grid-column:span 10}
 /* Desktop: space and headline size follow the screen height, so the button and the top of the next section show on short laptop screens too. */
 @media (min-width:901px){
   .cf-hero{padding:clamp(32px,7vh,96px) 0 clamp(48px,10.7vh,96px)}
