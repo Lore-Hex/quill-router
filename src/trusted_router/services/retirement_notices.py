@@ -12,6 +12,7 @@ import hashlib
 import html
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,8 @@ _REMAINING_SHOWN = 4
 _DISCOVERY_EVENT = "retirement_notice_discovery"
 # A pass that fails retries itself, a minute apart: it holds its hour.
 _DISCOVERY_ATTEMPTS = 3
+# Notices of a cutover stop this long before it.
+_NOTICES_STOP = timedelta(hours=1)
 _DISCOVERY_RETRY_SECONDS = 60.0
 # Each control instance runs the pass this often, and one discovers in each
 # UTC hour for the fleet. Notices stop an hour before a cutover (see `due`), so
@@ -340,7 +343,7 @@ def run_retirement_notice_pass(
     current = (now or datetime.now(UTC)).astimezone(UTC)
     due = [
         retirement for retirement in provider_retirements()
-        if timedelta(hours=1) <= retirement.effective_at - current <= timedelta(days=45)
+        if _NOTICES_STOP <= retirement.effective_at - current <= timedelta(days=45)
     ]
     if not due:
         if settings.retirement_notices_mode == "preview":
@@ -375,13 +378,22 @@ def run_retirement_notice_pass(
     hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}|{inventory}"
     if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
         return RetirementNoticePassResult()
+    started = pass_clock()
+    found: dict[str, list[RouteNotice]] | None = None
+    counts: Counter[str] = Counter()
     attempt = 1
     while True:
+        # Each attempt tells as of when it began: a retry's notices whose window
+        # has closed since the pass began are not sent.
+        at = current if attempt == 1 else current + timedelta(seconds=pass_clock() - started)
         try:
-            return _discover_and_send(settings, current, routes, analytics, email_service)
+            # No other pass discovers in this hour, so this one retries. A
+            # discovery that completed is kept: a retry only tells. Notices it
+            # claimed stay claimed, so a retry sends nothing twice.
+            if found is None:
+                found = _discover(settings, current, routes, analytics)
+            return _tell(settings, current, at, found, email_service, counts)
         except Exception:
-            # No other pass discovers in this hour, so this one retries. Notices
-            # it claimed stay claimed, so a retry sends nothing twice.
             if attempt >= _DISCOVERY_ATTEMPTS:
                 raise
             log.exception("retirement_notice.pass_failed attempt=%d of %d", attempt, _DISCOVERY_ATTEMPTS)
@@ -389,18 +401,16 @@ def run_retirement_notice_pass(
             sleep(_DISCOVERY_RETRY_SECONDS)
 
 
-def _discover_and_send(
+def _discover(
     settings: Settings, current: datetime,
-    routes: list[tuple[_Retirement, list[str]]],
-    analytics: OperationalAnalyticsClient | None, email_service: EmailService | None,
-) -> RetirementNoticePassResult:
+    routes: list[tuple[_Retirement, list[str]]], analytics: OperationalAnalyticsClient | None,
+) -> dict[str, list[RouteNotice]]:
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
         user=settings.operational_analytics_clickhouse_user,
         password=settings.operational_analytics_clickhouse_password,
         database=settings.operational_analytics_clickhouse_database,
     )
-    service = email_service or get_email_service(settings)
     by_workspace: dict[str, list[RouteNotice]] = {}
     # Complete discovery before claiming anything. An analytics outage can be
     # retried without consuming notices or delivering a partial summary.
@@ -418,20 +428,31 @@ def _discover_and_send(
                 notices = by_workspace.setdefault(workspace_id, [])
                 if notice not in notices:
                     notices.append(notice)
+    return by_workspace
 
+
+def _tell(
+    settings: Settings, current: datetime, at: datetime, by_workspace: dict[str, list[RouteNotice]],
+    email_service: EmailService | None, counts: Counter[str],
+) -> RetirementNoticePassResult:
+    """Claim and send what discovery found, as of at; counts add up over a pass's attempts."""
+    service = email_service or get_email_service(settings)
     recipients = {workspace: _recipients(workspace, service) for workspace in sorted(by_workspace)}
     if settings.retirement_notices_mode == "preview":
         return _preview(settings, current, by_workspace, recipients, service)
 
-    claimed_count = sent = failed = 0
     for workspace_id, addresses in recipients.items():
         if not addresses:
             continue
-        notices = by_workspace[workspace_id]
+        # A notice whose window (until an hour before its cutover) closed
+        # before this attempt began is not sent.
+        notices = [notice for notice in by_workspace[workspace_id] if notice.cutover - at >= _NOTICES_STOP]
+        if not notices:
+            continue
         claimed = STORE.claim_retirement_notices(
             workspace_id, [notice.retirement_id for notice in notices], occurred_at=current.isoformat(),
         )
-        claimed_count += len(claimed)
+        counts["claimed"] += len(claimed)
         notices = [notice for notice in notices if notice.retirement_id in claimed]
         if not notices:
             continue
@@ -440,14 +461,11 @@ def _discover_and_send(
                 settings, recipient=address, workspace_id=workspace_id, notices=notices,
             )
             try:
-                if service.send(message):
-                    sent += 1
-                else:
-                    failed += 1
+                counts["sent" if service.send(message) else "failed"] += 1
             except Exception:  # best effort after the durable at-most-once claim
-                failed += 1
+                counts["failed"] += 1
                 log.exception("retirement_notice.send_failed workspace_id=%s", workspace_id)
-    result = RetirementNoticePassResult(len(by_workspace), claimed_count, sent, failed)
+    result = RetirementNoticePassResult(len(by_workspace), counts["claimed"], counts["sent"], counts["failed"])
     log.info("retirement_notice.pass_completed %s", result)
     return result
 

@@ -48,18 +48,23 @@ No additional cron or public route is needed.
 Every instance runs that loop, so each pass claims the current UTC hour (per
 mode and set of due routes) before it reads analytics, and one instance
 discovers in each hour. The pass that holds the hour retries itself if it
-fails, a minute apart, three times in all, each attempt as of the pass's
-start; notices it claimed stay claimed, so nothing is sent twice. An instance whose pass runs
+fails, a minute apart, three attempts in all. A discovery that completed is
+kept, so a retry only claims and sends, as of when it began: a notice whose
+window has closed by then is not sent. Notices it claimed stay claimed, so
+nothing is sent twice. An instance whose pass runs
 past an hour misses that hour itself, but the other instances' passes in it
 still discover. In a rollout, a revision
 that knows of other routes discovers once more in the same hour, and a
 discovery still running when the next hour begins can overlap the next one.
 Discovery reads what operational analytics holds, which takes in use
-asynchronously. A workspace is told when its use of the route is there by an
-hour's discovery that completes and that hour is before the notices stop, an hour before the
+asynchronously. A workspace is told when its use of the route is there by the
+discovery of an hour's pass that completes (its sends included), and that
+hour is before the notices stop, an hour before the
 cutover. Use that reaches operational analytics after the last discovery
 before they stop is not told: a first use in the last hour or so before then,
-or one held up in ingestion. Discovery at every start would catch some of
+or one held up in ingestion. A pass whose process ends before it completes,
+or whose three attempts fail, leaves the next hour to try, which in the last
+hour before the notices stop is too late. Discovery at every start would catch some of
 that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so an hour
 whose attempts all failed leaves the next one to try again without losing the
 oldest use. In preview

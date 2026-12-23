@@ -485,7 +485,7 @@ def consumer_snapshots(monkeypatch, query_log, *, now=None):
             "delivery reconciliation and fingerprints": (verified, hashes),
             "retirement discovery": notices.run_retirement_notice_pass(
                 notice_settings, now=now + dt.timedelta(hours=next(discovery_hour)),
-                analytics=database.client, email_service=notice_email,
+                analytics=database.client, email_service=notice_email, sleep=lambda _seconds: None,
             ).workspaces,
             "all-traffic coverage": client_section["all_traffic"],
             "synthetic samples": samples,

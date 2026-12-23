@@ -415,9 +415,51 @@ def test_a_pass_that_fails_after_its_claims_sends_nothing_twice(setup_notice, mo
         return claim(workspace_id, *args, **kwargs)
 
     monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_second_claim)
-    # The retry finds the first workspace's notices claimed and sends the rest.
-    assert run(case).sent == 1
+    # The retry finds the first workspace's notices claimed and sends the rest;
+    # the pass counts what each attempt sent.
+    assert run(case).sent == 2
     assert sorted(message.to for message in case.email.messages) == ["owner@example.com", "second@example.com"]
+    assert case.analytics.route_workspaces.call_count == 1
+
+
+def test_a_retry_keeps_the_discovery_that_completed(setup_notice, monkeypatch):
+    case = setup_notice
+    recipients = notices._recipients
+    calls: list[str] = []
+
+    def lookup_fails_once(workspace_id, service):
+        calls.append(workspace_id)
+        if len(calls) == 1:
+            raise RuntimeError("store unavailable")
+        return recipients(workspace_id, service)
+
+    monkeypatch.setattr(notices, "_recipients", lookup_fails_once)
+    assert run(case).sent == 1
+    # The retry tells what the first attempt found; it does not read analytics again.
+    assert case.analytics.route_workspaces.call_count == 1
+
+
+def test_a_retry_after_the_notices_stopped_sends_nothing(setup_notice, monkeypatch):
+    case = setup_notice
+    soon = replace(case.retirement, effective_at=NOW + timedelta(hours=1, seconds=30))
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (soon,))
+    elapsed = [0.0]
+    monkeypatch.setattr(notices, "pass_clock", lambda: elapsed[0])
+    case.sleep.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+    claim = STORE.target.claim_retirement_notices
+    claims: list[str] = []
+
+    def store_fails_on_the_first_claim(workspace_id, *args, **kwargs):
+        claims.append(workspace_id)
+        if len(claims) == 1:
+            raise RuntimeError("store unavailable")
+        return claim(workspace_id, *args, **kwargs)
+
+    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_first_claim)
+    # The retry comes a minute later, when the cutover is under an hour away.
+    assert run(case) == notices.RetirementNoticePassResult(workspaces=1)
+    assert claims == [case.workspace.id]
+    assert case.email.messages == []
 
 
 def test_partial_analytics_discovery_is_not_sent_or_claimed(setup_notice, monkeypatch):
