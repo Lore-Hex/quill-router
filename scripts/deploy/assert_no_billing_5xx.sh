@@ -53,9 +53,11 @@
 # Every other 5xx fails at once, and a designed-shape 503 with no line fails
 # after the line has had time to arrive.
 #
-# In us-central1 for trusted-router, unversioned /internal/gateway/settle and
-# /internal/gateway/heartbeat each carry a 24 s route timeout across both
-# tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend. An
+# In us-central1 for trusted-router, unversioned /internal/gateway/settle
+# carries a 24 s route timeout across both tr-fastpath-edge-backend and
+# trusted-router-control-terminal-c1-backend, and unversioned
+# /internal/gateway/heartbeat will carry the same 24 s route timeout once its
+# weighted route is applied. An
 # answer the edge or balancer makes itself (a 502 when Cloud Run cannot be
 # reached, a 504 balancer timeout, a balancer 503 when no backend is healthy,
 # or a future Go 5xx answer) is in no Cloud Run log. After the candidate
@@ -67,8 +69,8 @@
 # (trace reads, candidate reads and overlap reads, over every attempt) finds
 # exactly one Cloud Run entry of that trace and path wholly inside the edge
 # entry's window with the same status, and that Cloud Run entry lies within no
-# other load balancer entry of that trace and path that the gate read (either
-# backend included). Every read's evidence is kept across attempts; every
+# other load balancer entry of that trace and path (or untraced entry of that
+# path) that the gate read (either backend included). Every read's evidence is kept across attempts; every
 # candidate-revision (or missing-revision) non-503 5xx fails at once, every
 # candidate 503 excusing an edge entry counts regardless of start time, and
 # every candidate 503 returned by any read takes part in mark ambiguity. When
@@ -253,7 +255,7 @@ check_edge_billing_5xx() {
   if [ "${REGION}" != "us-central1" ] || [ "${SERVICE}" != "trusted-router" ]; then
     return 0
   fi
-  local edge_query edge_overlap_scope edge_cr_scope edge_attempt=0 edge_new_count edge_count edge_cr_cutoff latest_edge_end trace_clause edge_cr_chunk_count edge_overlap_chunk_count edge_report edge_status
+  local edge_query edge_overlap_scope edge_cr_scope edge_attempt=0 edge_new_count edge_count edge_cr_cutoff latest_edge_end trace_clause edge_cr_chunk_count edge_overlap_count edge_report edge_status
   edge_query="resource.type=\"http_load_balancer\"
 timestamp>=\"${SINCE}\"
 timestamp<=\"${CUTOFF}\"
@@ -340,31 +342,33 @@ ${trace_clause}" \
         echo "billing-path 5xx gate could not merge Cloud Run settle/heartbeat logs for ${REGION} after ${SINCE}; failing closed"
         return 1
       fi
-      if [ "${latest_edge_end}" != "${CUTOFF}" ]; then
-        if ! gcloud logging read "${edge_overlap_scope}
-timestamp<=\"${latest_edge_end}\"
-${trace_clause}" \
-          --project="${PROJECT_ID}" \
-          --limit="${LEASE_503_LIMIT}" \
-          --order=desc \
-          --format='json(insertId,timestamp,trace,resource.type,resource.labels.backend_service_name,httpRequest.requestUrl,httpRequest.status,httpRequest.latency,jsonPayload.statusDetails)' >"${work}/edge_overlap.new.json"; then
-          echo "billing-path 5xx gate could not read overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
-          return 1
-        fi
-        if ! edge_overlap_chunk_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/edge_overlap.new.json")"; then
-          echo "billing-path 5xx gate could not read overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
-          return 1
-        fi
-        if [ "${edge_overlap_chunk_count}" -ge "${LEASE_503_LIMIT}" ]; then
-          echo "billing-path 5xx gate: ${edge_overlap_chunk_count} overlapping load balancer settle/heartbeat 5xx entries for ${REGION} after ${SINCE} reach the read limit; cannot pair edge logs"
-          return 1
-        fi
-        if ! keep_seen edge_overlap; then
-          echo "billing-path 5xx gate could not merge overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
-          return 1
-        fi
-      fi
     done <"${work}/edge_traces.txt"
+    # Fetch post-cutoff overlapping load balancer 5xx by time overlap, not by
+    # trace, so an untraced direct C1 failure in the window is retrieved and
+    # keeps pairing ambiguous.
+    if [ -s "${work}/edge_traces.txt" ] && [ "${latest_edge_end}" != "${CUTOFF}" ]; then
+      if ! gcloud logging read "${edge_overlap_scope}
+timestamp<=\"${latest_edge_end}\"" \
+        --project="${PROJECT_ID}" \
+        --limit="${LEASE_503_LIMIT}" \
+        --order=desc \
+        --format='json(insertId,timestamp,trace,resource.type,resource.labels.backend_service_name,httpRequest.requestUrl,httpRequest.status,httpRequest.latency,jsonPayload.statusDetails)' >"${work}/edge_overlap.new.json"; then
+        echo "billing-path 5xx gate could not read overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
+        return 1
+      fi
+      if ! edge_overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/edge_overlap.new.json")"; then
+        echo "billing-path 5xx gate could not read overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
+        return 1
+      fi
+      if [ "${edge_overlap_count}" -ge "${LEASE_503_LIMIT}" ]; then
+        echo "billing-path 5xx gate: ${edge_overlap_count} overlapping load balancer settle/heartbeat 5xx entries for ${REGION} after ${SINCE} reach the read limit; cannot pair edge logs"
+        return 1
+      fi
+      if ! keep_seen edge_overlap; then
+        echo "billing-path 5xx gate could not merge overlapping load balancer settle/heartbeat 5xx logs for ${REGION} after ${SINCE}; failing closed"
+        return 1
+      fi
+    fi
     if ! build_cr_union; then
       echo "billing-path 5xx gate could not merge Cloud Run logs for ${REGION} after ${SINCE}; failing closed"
       return 1

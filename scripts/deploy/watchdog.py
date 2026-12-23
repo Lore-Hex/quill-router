@@ -152,10 +152,11 @@ _routes_cache: list[Routes] = []
 class Routes(NamedTuple):
     """Where the load balancer sends the control-plane probe paths."""
 
-    terminal: str | None  # region serving /v1/internal/gateway/settle (and plain terminal paths); None = monitor's region
+    terminal: str | None  # region serving /v1/internal/gateway/settle (and plain refund paths); None = monitor's region
     hosts: frozenset[str]  # hosts whose requests follow these routes
     unversioned_settle: str | None  # region serving unversioned /internal/gateway/settle; None = monitor's region
     unversioned_heartbeat: str | None = None  # region serving unversioned /internal/gateway/heartbeat; None = monitor's region
+    versioned_heartbeat: str | None = None  # region serving /v1/internal/gateway/heartbeat; None = monitor's region
 
 
 def terraform_lb_hosts(path: Path = CONTROL_LB_URL_MAP_TF) -> frozenset[str]:
@@ -260,7 +261,7 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
     else:
         v1_region = rule_region(v1_rules[0])
 
-    def unversioned_rule_region(path: str) -> str | None:
+    def path_rule_region(path: str) -> str | None:
         rules = [r for r in path_rules if path in r.get("paths", [])]
         if len(rules) > 1:
             return UNREADABLE
@@ -271,16 +272,17 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
         try:
             return rule_region(rules[0])
         except (RuntimeError, ValueError, subprocess.TimeoutExpired):
-            # A failure or timeout describing the edge backend must not hide
-            # failures or disagreements on the versioned
+            # A failure or timeout describing another path's backend must not
+            # hide failures or disagreements on the versioned
             # /v1/internal/gateway/settle probe route.
             return UNREADABLE
 
     return Routes(
         v1_region,
         hosts,
-        unversioned_rule_region(SETTLE_PATH),
-        unversioned_rule_region(HEARTBEAT_PATH),
+        path_rule_region(SETTLE_PATH),
+        path_rule_region(HEARTBEAT_PATH),
+        path_rule_region(f"/v1{HEARTBEAT_PATH}"),
     )
 
 
@@ -288,17 +290,17 @@ def load_routes(run: Any = subprocess.run) -> Routes:
     """Live URL map, cross-checked against infra/; cached for the process."""
     if _routes_cache:
         return _routes_cache[0]
-    tf_terminal, tf_unv_settle, tf_unv_heartbeat = _terraform_terminal_regions()
+    tf_terminal, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat = _terraform_terminal_regions()
     tf_hosts = terraform_lb_hosts()
     if os.environ.get("TR_WATCHDOG_LIVE_ROUTES") == "0":
-        routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat)
+        routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat)
     else:
         try:
             live = live_routes(run)
         except Exception as exc:  # noqa: BLE001 - any failure falls back to the reviewed Terraform
             print(f"::warning::watchdog: live URL map unreadable ({type(exc).__name__}: {exc}); "
                   "using the routes in infra/", flush=True)
-            routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat)
+            routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat)
         else:
             def check_live(label: str, live_val: str | None, tf_val: str | None) -> str | None:
                 if live_val == UNREADABLE:
@@ -316,6 +318,7 @@ def load_routes(run: Any = subprocess.run) -> Routes:
                 live.hosts,
                 check_live("unversioned settle", live.unversioned_settle, tf_unv_settle),
                 check_live("unversioned heartbeat", live.unversioned_heartbeat, tf_unv_heartbeat),
+                check_live("versioned heartbeat", live.versioned_heartbeat, tf_v1_heartbeat),
             )
     _routes_cache.append(routes)
     return routes
@@ -401,26 +404,27 @@ def _terraform_terminal_regions(
     url_map_path: Path = CONTROL_LB_URL_MAP_TF,
     edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
     fastpath_path: Path = FASTPATH_TF,
-) -> tuple[str | None, str | None, str | None]:
-    """Return (versioned terminal, unversioned settle, unversioned heartbeat) regions from infra/."""
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return (versioned settle, unversioned settle, unversioned heartbeat,
+    versioned heartbeat) regions from infra/."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return UNREADABLE, UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE, UNREADABLE
     enabled = re.findall(r"^\s*terminal_c1_route_enabled\s*=\s*(true|false)\s*$", text, re.MULTILINE)
     regions = set(re.findall(r"/regions/([a-z0-9-]+)/networkEndpointGroups/", text))
     if len(enabled) != 1 or len(regions) != 1:
-        return UNREADABLE, UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE, UNREADABLE
     if enabled[0] == "false":
-        return None, None, None
+        return None, None, None, None
     c1_region = regions.pop()
     try:
         url_map_text = _strip_tf_comments(url_map_path.read_text(encoding="utf-8"))
     except OSError:
-        return UNREADABLE, UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE, UNREADABLE
     matcher_match = re.search(r'name\s*=\s*"' + re.escape(SURFACE_MATCHER) + r'"', url_map_text)
     if matcher_match is None:
-        return UNREADABLE, UNREADABLE, UNREADABLE
+        return UNREADABLE, UNREADABLE, UNREADABLE, UNREADABLE
     matcher = url_map_text[matcher_match.end():].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
     v1_blocks = [b for b in blocks if f'"/v1{SETTLE_PATH}"' in b]
@@ -429,6 +433,17 @@ def _terraform_terminal_regions(
         if len(v1_blocks) == 1
         else UNREADABLE
     )
+    v1_hb_blocks = [b for b in blocks if f'"/v1{HEARTBEAT_PATH}"' in b]
+    if not v1_hb_blocks:
+        v1_hb_region: str | None = None
+    elif len(v1_hb_blocks) > 1:
+        v1_hb_region = UNREADABLE
+    elif len(v1_blocks) == 1 and v1_hb_blocks[0] == v1_blocks[0]:
+        v1_hb_region = v1_region
+    else:
+        v1_hb_region = _tf_terminal_block_region(
+            v1_hb_blocks[0], c1_region, edge_backend_path, fastpath_path,
+        )
 
     def tf_unversioned_region(target_path: str) -> str | None:
         found = [b for b in blocks if f'"{target_path}"' in b]
@@ -444,7 +459,7 @@ def _terraform_terminal_regions(
             weight_local=_EDGE_WEIGHT_LOCALS[target_path],
         )
 
-    return v1_region, tf_unversioned_region(SETTLE_PATH), tf_unversioned_region(HEARTBEAT_PATH)
+    return v1_region, tf_unversioned_region(SETTLE_PATH), tf_unversioned_region(HEARTBEAT_PATH), v1_hb_region
 
 
 def terminal_route_region(
@@ -480,6 +495,18 @@ def unversioned_heartbeat_route_region(
     split between control_terminal_c1 and fastpath_edge), None when off,
     UNREADABLE when its Terraform or edge split cannot be read."""
     return _terraform_terminal_regions(path, url_map_path, edge_backend_path, fastpath_path)[2]
+
+
+def versioned_heartbeat_route_region(
+    path: Path = TERMINAL_BACKEND_TF,
+    url_map_path: Path = CONTROL_LB_URL_MAP_TF,
+    edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
+    fastpath_path: Path = FASTPATH_TF,
+) -> str | None:
+    """us-central1 when /v1/internal/gateway/heartbeat is routed to
+    control_terminal_c1, None when it falls through to the regional backend,
+    UNREADABLE when its own Terraform rule cannot be read."""
+    return _terraform_terminal_regions(path, url_map_path, edge_backend_path, fastpath_path)[3]
 
 
 def normalize_watchdog_status(status: object) -> str:
@@ -569,11 +596,14 @@ def sample_stages(check: dict) -> frozenset[str]:
     if raw_path == HEARTBEAT_PATH:
         # Unversioned /internal/gateway/heartbeat follows its weighted split rule.
         return frozenset({"unversioned_heartbeat"})
+    if raw_path == f"/v1{HEARTBEAT_PATH}":
+        # Versioned /v1/internal/gateway/heartbeat follows its own path rule.
+        return frozenset({"versioned_heartbeat"})
     path = raw_path.removeprefix("/v1")
     if path in TERMINAL_PATHS:
-        # /v1/internal/gateway/settle, /v1/internal/gateway/heartbeat and refunds
-        # follow the plain terminal rule. A settle sample is written only after
-        # its authorize succeeded, so its status is the terminal call's.
+        # /v1/internal/gateway/settle and refunds follow the plain terminal
+        # rule. A settle sample is written only after its authorize succeeded,
+        # so its status is the terminal call's.
         return frozenset({"settle"})
     if path == AUTHORIZE_PATH:
         return frozenset({"authorize"})
@@ -605,7 +635,7 @@ def control_plane_region(check: dict, routes: Routes, authorize_up: set[str] | N
         return None
     stages = sample_stages(check)
     if (
-        stages & {"settle", "unversioned_settle", "unversioned_heartbeat"}
+        stages & {"settle", "unversioned_settle", "unversioned_heartbeat", "versioned_heartbeat"}
         and authorize_up is not None
         and monitor not in authorize_up
     ):
@@ -624,6 +654,10 @@ def control_plane_region(check: dict, routes: Routes, authorize_up: set[str] | N
             if routes.unversioned_heartbeat == UNREADABLE:
                 return None
             served.add(routes.unversioned_heartbeat or str(monitor))
+        elif stage == "versioned_heartbeat":
+            if routes.versioned_heartbeat == UNREADABLE:
+                return None
+            served.add(routes.versioned_heartbeat or str(monitor))
         else:
             served.add(str(monitor))
     # A sample that crossed two regions cannot be blamed on either.
@@ -683,6 +717,9 @@ def control_plane_per_region(checks: Iterable[object], regions: Iterable[str], r
     if routes.unversioned_heartbeat == UNREADABLE and "unversioned_heartbeat" not in _warned_unknown:
         _warned_unknown.add("unversioned_heartbeat")
         print("::warning::watchdog: the unversioned heartbeat route is unknown; unversioned heartbeat evidence is inconclusive", flush=True)
+    if routes.versioned_heartbeat == UNREADABLE and "versioned_heartbeat" not in _warned_unknown:
+        _warned_unknown.add("versioned_heartbeat")
+        print("::warning::watchdog: the versioned heartbeat route is unknown; versioned heartbeat evidence is inconclusive", flush=True)
     for region in regions:
         if region in inconclusive:
             print(f"  watchdog: {region}: {', '.join(sorted(inconclusive[region]))} are enclave-only; "

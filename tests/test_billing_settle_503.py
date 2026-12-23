@@ -1595,12 +1595,25 @@ def fmt_ns(ns: int) -> str:
 
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
 
+def norm_trace(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    m = re.fullmatch(r"(projects/[^/]+/traces/)([0-9a-fA-F]{32})", raw)
+    return f"{m.group(1)}{m.group(2).lower()}" if m else None
+
+queried_traces = {
+    norm_trace(t)
+    for t in re.findall(r'trace="(projects/[^"/]+/traces/[0-9a-fA-F]{32})"', query)
+}
+
 def emit_items(items: list[list[object]], *, require_after_cutoff: bool = False) -> None:
     out = []
     for offset_ns, entry in items:
         assert isinstance(offset_ns, int) and isinstance(entry, dict)
         ts_ns = cutoff_ns + offset_ns
         if require_after_cutoff and ts_ns <= cutoff_ns:
+            continue
+        if queried_traces and norm_trace(entry.get("trace")) not in queried_traces:
             continue
         if ts_ns <= bound_ns:
             out.append({**entry, "timestamp": fmt_ns(ts_ns)})
@@ -1611,6 +1624,8 @@ def emit(key: str, *, require_after_cutoff: bool = False) -> None:
 
 if 'resource.type="http_load_balancer"' in query:
     if 'timestamp>"' in query:
+        with (stub_dir / "edge_overlap_queries.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(query) + "\n")
         emit("edge_overlap", require_after_cutoff=True)
     else:
         emit("edge")
@@ -2300,3 +2315,69 @@ def test_gate_counts_edge_heartbeat_5xx_end_to_end(tmp_path: Path) -> None:
     )
     assert ambig_res.returncode == 1
     assert "edge settle/heartbeat 5xx not matched by a Cloud Run request log" in ambig_res.stdout
+
+
+def test_post_cutoff_untraced_direct_c1_502_blocks_edge_heartbeat_502(tmp_path: Path) -> None:
+    """The post-cutoff load balancer overlap query fetches by time overlap,
+    not by trace alone, so an untraced direct C1 502 in the edge window is
+    retrieved and prevents an old-revision Cloud Run 502 from excusing the
+    edge heartbeat 502."""
+    edge_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        details="response_sent_by_backend", latency="0.100s",
+    )
+    untraced_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend", latency="0.079s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    old_cr_hb_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-01999-old", latency="0.050s",
+    )
+
+    # Edge heartbeat 502 spans cutoff -10 ms to +90 ms, untraced direct C1 502
+    # spans +1 ms to +80 ms, and old-revision Cloud Run 502 spans +10 ms to +60 ms.
+    blocked_dir = tmp_path / "blocked"
+    blocked_dir.mkdir()
+    blocked = _run_cutoff_relative_edge_gate(
+        blocked_dir,
+        edge=[(-10_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(1_000_000, untraced_c1_hb_502)],
+    )
+    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+    assert "edge own: 1" in blocked.stdout
+    overlap_queries = [
+        json.loads(line)
+        for line in (blocked_dir / "edge_overlap_queries.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(overlap_queries) == 1
+    assert 'trace="' not in overlap_queries[0]
+
+    # Control: when the untraced post-cutoff direct C1 502 does not contain the
+    # Cloud Run 502 (or hits /internal/gateway/settle instead), pairing passes.
+    disjoint_dir = tmp_path / "disjoint"
+    disjoint_dir.mkdir()
+    disjoint = _run_cutoff_relative_edge_gate(
+        disjoint_dir,
+        edge=[(-10_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(70_000_000, untraced_c1_hb_502)],
+    )
+    assert disjoint.returncode == 0, disjoint.stdout + disjoint.stderr
+
+    other_path_dir = tmp_path / "other_path"
+    other_path_dir.mkdir()
+    untraced_c1_settle_502 = _edge_lb_log(
+        502, "/internal/gateway/settle", trace=None,
+        details="response_sent_by_backend", latency="0.079s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    other_path = _run_cutoff_relative_edge_gate(
+        other_path_dir,
+        edge=[(-10_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(1_000_000, untraced_c1_settle_502)],
+    )
+    assert other_path.returncode == 0, other_path.stdout + other_path.stderr

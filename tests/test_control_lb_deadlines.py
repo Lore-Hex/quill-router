@@ -198,6 +198,24 @@ def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rul
     live_url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     assert "fastpath_edge_heartbeat_weight" not in live_url_map
 
+    # The fixture comment matches infra/control_terminal_backend.tf (timeout_sec
+    # does not apply to serverless NEGs) and the gate/alert docs describe the
+    # 24 s heartbeat route timeout as upcoming, not already deployed.
+    def _flat_comments(text: str) -> str:
+        return " ".join(re.sub(r"^\s*#\s?", "", text, flags=re.MULTILINE).split())
+
+    fixture_doc = _flat_comments((HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf").read_text(encoding="utf-8"))
+    assert "control_terminal_c1's 30 s default" not in fixture_doc
+    assert "timeout_sec does not apply" in fixture_doc
+    gate_doc = _flat_comments((ROOT / "scripts" / "deploy" / "assert_no_billing_5xx.sh").read_text(encoding="utf-8"))
+    alert_doc = _flat_comments(
+        (ROOT / "scripts" / "deploy" / "gateway-alerts" / "billing-5xx.yaml").read_text(encoding="utf-8")
+    )
+    assert "and /internal/gateway/heartbeat each carry a 24 s" not in gate_doc
+    assert "and /internal/gateway/heartbeat each carry a 24 s" not in alert_doc
+    assert "/internal/gateway/heartbeat will carry the same 24 s route timeout once its weighted route is applied" in gate_doc
+    assert "/internal/gateway/heartbeat will carry the same 24 s route timeout once its weighted route is applied" in alert_doc
+
 
 def test_heartbeat_weight_fixture_accepts_every_runbook_step_and_rejects_other_weights() -> None:
     source = (HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8")

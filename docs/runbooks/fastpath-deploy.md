@@ -1851,6 +1851,7 @@ and the hour's start in place of the time:
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$"
   AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
   --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
+(set -o pipefail; jq -se 'length == 1 and (.[0] | type == "array")' hour.json >/dev/null) || exit 1
 (set -o pipefail; jq '[.[] | {
     s: .httpRequest.status,
     l: (if (.httpRequest.latency | type) == "string" then (.httpRequest.latency | rtrimstr("s") | tonumber) else null end),
@@ -2155,82 +2156,74 @@ That is all that is done in a hurry, and it leaves two things as they were:
   before step 1 refuses.** Such a node keeps the policy that it holds and,
   once that has expired, passes every request to Python. So before any node
   is given such a release: set `TR_FASTPATH_EDGE_HEARTBEATS=false` in
-  `scripts/deploy/rollout.sh` and deploy every region; confirm every region
-  serves 100% traffic on the new revision and wait until no instance of any
-  earlier revision remains (also compare the revision check in "Backfilling
-  `lease_id` and running the lease census", "1. The old-writer wait"):
+  `scripts/deploy/rollout.sh` and deploy every region, noting `DEPLOYED` as
+  when the last region's deploy ended. Wait at least 15 minutes after
+  `DEPLOYED` so a ten-minute window beginning at or after `DEPLOYED` ends at
+  least five minutes ago (settled samples), and run the same settled, positive
+  four-region `scripts/fastpath/instances_left.py` check used in "Stopping
+  heartbeat marks, and going back", step 5 (confirming every active
+  `trusted-router` revision carries `TR_FASTPATH_EDGE_HEARTBEATS=false` before
+  and after the Monitoring read):
 
   ```bash
   (
     umask 077
     work="$(mktemp -d)" || exit 1
     trap 'rm -rf "$work"' EXIT
-    : > "$work/traffic.txt"
-    for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-      (set -o pipefail; gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy --format='value(status.traffic)' > "$work/traffic-${region}.txt") || exit 1
-      test -s "$work/traffic-${region}.txt" || exit 1
-      awk -v r="$region" '{print r, $0}' "$work/traffic-${region}.txt" >> "$work/traffic.txt" || exit 1
-    done
+    DEPLOYED="${DEPLOYED:-2026-12-22T12:00:00Z}"
+    read_serving() {
+      local dest="$1" at rev flag
+      : > "$dest" || return 1
+      for at in trusted-router/us-central1 trusted-router/us-east4 \
+        trusted-router/europe-west4 trusted-router/southamerica-east1; do
+        (set -o pipefail; gcloud run services describe "${at%/*}" --region="${at#*/}" \
+          --project=quill-cloud-proxy --format=json > "$work/service.json") || return 1
+        rev="$(python3 scripts/deploy/resolve_active_revision.py < "$work/service.json")" || return 1
+        test -n "$rev" || return 1
+        (set -o pipefail; gcloud run revisions describe "$rev" --region="${at#*/}" \
+          --project=quill-cloud-proxy --format=json > "$work/revision.json") || return 1
+        flag="$(python3 -c 'import json, sys; vals = [v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"] == "TR_FASTPATH_EDGE_HEARTBEATS"]; print(vals); sys.exit(0 if vals == ["false"] else 1)' < "$work/revision.json")" || return 1
+        printf '%s %s %s\n' "$at" "$rev" "$flag" >> "$dest" || return 1
+      done
+    }
+    read_serving "$work/edge-hb-serving.txt" || exit 1
     (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
     test -s "$work/token.txt" || exit 1
     token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
     test -n "$token" || exit 1
-    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-    : > "$work/instance_pages.jsonl"
-    page_token=""
-    while :; do
-      page_args=()
-      if [ -n "$page_token" ]; then
-        page_args=(--data-urlencode "pageToken=${page_token}")
-      fi
-      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
-        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
-        --data-urlencode 'filter=resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND metric.type="run.googleapis.com/container/instance_count"' \
-        --data-urlencode "interval.startTime=${start_time}" \
-        --data-urlencode "interval.endTime=${end_time}" \
-        --data-urlencode 'aggregation.alignmentPeriod=60s' \
-        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
-        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
-        --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
-        --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se '
-        if length != 1 or (.[0] | type != "object") then
-          ("monitoring response is not one JSON object\n" | halt_error(1))
-        else .[0] |
-          if .error != null then
-            ("monitoring response carries error\n" | halt_error(1))
-          elif (.executionErrors != null and ((.executionErrors | type != "array") or (.executionErrors | length > 0))) then
-            ("monitoring response carries executionErrors (partial results)\n" | halt_error(1))
-          elif (.partialErrors != null and ((.partialErrors | type != "array") or (.partialErrors | length > 0))) then
-            ("monitoring response carries partialErrors (partial results)\n" | halt_error(1))
-          elif (.unreachable != null and ((.unreachable | type != "array") or (.unreachable | length > 0))) then
-            ("monitoring response carries unreachable (partial results)\n" | halt_error(1))
-          elif (.timeSeries != null and (.timeSeries | type != "array")) then
-            ("monitoring response timeSeries is not an array\n" | halt_error(1))
-          elif (.nextPageToken != null and (.nextPageToken | type != "string")) then
-            ("monitoring response nextPageToken is not a string\n" | halt_error(1))
-          else true end
-        end' "$work/page.json" >/dev/null) || exit 1
-      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
-      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
-      [ -n "$page_token" ] || break
-    done
-    cat "$work/traffic.txt"
-    (set -o pipefail; jq -s '[.[].timeSeries[]? | {region: .resource.labels.location, revision: .resource.labels.revision_name, latest_instances: (.points[0].value.int64Value | tonumber)}]' "$work/instance_pages.jsonl") || exit 1
+    times="$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')" || exit 1
+    START="${times%% *}"
+    END="${times#* }"
+    (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name="trusted-router"' \
+      --data-urlencode "interval.startTime=${START}" \
+      --data-urlencode "interval.endTime=${END}" \
+      --data-urlencode 'aggregation.alignmentPeriod=60s' \
+      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
+      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+      > "$work/monitoring.json") || exit 1
+    python3 scripts/fastpath/instances_left.py --serving "$work/edge-hb-serving.txt" \
+      --expect 4 --after "$DEPLOYED" --start "$START" --end "$END" < "$work/monitoring.json" || exit 1
+    read_serving "$work/edge-hb-serving-after.txt" || exit 1
+    cmp "$work/edge-hb-serving.txt" "$work/edge-hb-serving-after.txt" || exit 1
   ) || exit 1
   ```
 
-  A nonzero exit is a failed read. Each Monitoring page must exit 0, carry
-  one JSON object, and contain no `error`, `executionErrors`,
-  `partialErrors`, or `unreachable` entries (an empty body, any non-object
-  JSON value, or partial results fail the read before any page is added). The Monitoring read follows `nextPageToken`
-  across every page until none remains so no earlier revision on a later page
-  is missed. Proceed only once `latest_instances` is `0` (or no series
-  remains) for every revision from before the
-  `TR_FASTPATH_EDGE_HEARTBEATS=false` deploy across all four regions, and
-  every node's journal has
+  A nonzero exit is a failed read. `scripts/fastpath/instances_left.py` refuses
+  (exit 2) any response that is empty (`{"timeSeries":[]}`), paginated
+  (`nextPageToken`), errored or partial (`error`, `executionErrors`,
+  `unreachable`, or any unexpected member), missing `unit: "1"`, covering an
+  interval that starts before `DEPLOYED` or ends less than five minutes ago,
+  or missing any minute of the ten-minute interval across serving revisions;
+  it fails (exit 1) when any earlier revision has a positive instance count,
+  any of the four serving revisions has no positive instance count, or an
+  unexpected region reports instances. Never treat an empty or stale
+  Monitoring response as proof that old publishers have stopped. Proceed only
+  once the block above exits 0 and every node's journal has
   `fastpath edge policy: poll status=200 outcome=installed` with an
   `issued_at` later than the end of the last region's deploy. Only then pin
   the older release ("Pinning a release"). The first node that takes it must

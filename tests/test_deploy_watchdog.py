@@ -62,10 +62,12 @@ def _routes(
     terminal: Any = "us-central1",
     unversioned_settle: Any = ...,
     unversioned_heartbeat: Any = ...,
+    versioned_heartbeat: Any = ...,
 ) -> Any:
     unv_settle = terminal if unversioned_settle is ... else unversioned_settle
     unv_heartbeat = terminal if unversioned_heartbeat is ... else unversioned_heartbeat
-    return watchdog.Routes(terminal, watchdog.terraform_lb_hosts(), unv_settle, unv_heartbeat)
+    v1_heartbeat = terminal if versioned_heartbeat is ... else versioned_heartbeat
+    return watchdog.Routes(terminal, watchdog.terraform_lb_hosts(), unv_settle, unv_heartbeat, v1_heartbeat)
 
 
 @pytest.fixture(autouse=True)
@@ -1435,7 +1437,7 @@ URL_MAP = {
                   {"hosts": ["exchange.example"], "pathMatcher": "exchange-global"}],
     "pathMatchers": [{"name": "trusted-router-service-surfaces", "pathRules": [
         {"paths": ["/v1/internal/*"], "service": "https://compute/projects/p/global/backendServices/trusted-router-control-backend"},
-        {"paths": ["/internal/gateway/settle", "/v1/internal/gateway/settle", "/internal/gateway/heartbeat"],
+        {"paths": ["/internal/gateway/settle", "/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/v1/internal/gateway/heartbeat"],
          "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
     ]}],
 }
@@ -1464,7 +1466,7 @@ def test_live_url_map_gives_the_terminal_region_and_hosts() -> None:
     watchdog = _load_watchdog()
     run = _gcloud(URL_MAP, {"trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")]})
     assert watchdog.live_routes(run) == watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1", "us-central1",
     )
     assert all("--global" in call for call in run.calls)
 
@@ -1505,6 +1507,7 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
         watchdog.terraform_lb_hosts(),
         watchdog.unversioned_settle_route_region(),
         watchdog.unversioned_heartbeat_route_region(),
+        watchdog.versioned_heartbeat_route_region(),
     )
     assert "live URL map unreadable" in capsys.readouterr().out
 
@@ -1520,7 +1523,7 @@ def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
         ],
         "pathMatchers": [{"name": "trusted-router-service-surfaces", "pathRules": [
             {"paths": ["/v1/internal/*"], "service": "https://compute/projects/p/global/backendServices/trusted-router-control-backend"},
-            {"paths": ["/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund"],
+            {"paths": ["/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/v1/internal/gateway/heartbeat", "/internal/gateway/refund"],
              "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
             {"paths": ["/internal/gateway/settle"], "routeAction": {
                 "timeout": {"seconds": 24},
@@ -1546,7 +1549,7 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
     run = _gcloud(_split_url_map(c1_weight, edge_weight), backends)
     routes = watchdog.load_routes(run)
     assert routes == watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1", "us-central1",
     )
     described = {call[4] for call in run.calls if call[2] == "backend-services"}
     expected_described = (
@@ -1866,7 +1869,7 @@ def test_live_split_heartbeat_route_stays_conclusive_at_any_weight(
     run = _gcloud(_split_settle_and_heartbeat_url_map(100, 0, c1_weight, edge_weight), backends)
     routes = watchdog.load_routes(run)
     assert routes == watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1",
+        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1", "us-central1", "us-central1",
     )
     described = {call[4] for call in run.calls if call[2] == "backend-services"}
     expected_described = (
@@ -2033,3 +2036,97 @@ def test_terraform_unreadable_heartbeat_split_keeps_versioned_usable(
     assert watchdog.unversioned_heartbeat_route_region(
         url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
     ) == watchdog.UNREADABLE
+
+
+def test_versioned_heartbeat_probe_uses_heartbeat_paths_own_rule(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    """Removing /v1/internal/gateway/heartbeat from the plain terminal rule
+    while retaining /v1/internal/gateway/settle must not attribute a European
+    versioned heartbeat probe to us-central1."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "trusted-router-control-terminal-eu-backend": [NEG.format("europe-west4")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+
+    # Live URL map drops /v1/internal/gateway/heartbeat from the plain rule
+    # while retaining /v1/internal/gateway/settle: heartbeats fall through to
+    # the regional /v1/internal/* backend (monitor's own region).
+    no_v1_hb = _split_settle_and_heartbeat_url_map(100, 0, 100, 0)
+    plain_paths = no_v1_hb["pathMatchers"][0]["pathRules"][1]["paths"]
+    plain_paths.remove("/v1/internal/gateway/heartbeat")
+    live = watchdog.live_routes(_gcloud(no_v1_hb, backends))
+    assert live.terminal == "us-central1"
+    assert live.versioned_heartbeat is None
+
+    eu_v1_hb = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/heartbeat",
+    )
+    eu_v1_settle = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/settle",
+    )
+    assert watchdog.control_plane_region(eu_v1_hb, live, {"europe-west4"}) == "europe-west4"
+    assert watchdog.control_plane_region(eu_v1_settle, live, {"europe-west4"}) == "us-central1"
+    checks = [
+        _cp("up", "us-central1", "gateway_authorize"),
+        _cp("up", "europe-west4", "gateway_authorize"),
+        eu_v1_hb,
+    ]
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], live) == {
+        "us-central1": "up",
+        "europe-west4": "down",
+    }
+
+    # Cross-checked against infra/ (which still routes /v1 heartbeat to c1),
+    # load_routes marks versioned heartbeat inconclusive rather than blaming
+    # us-central1, while versioned settle remains conclusive.
+    loaded = watchdog.load_routes(_gcloud(no_v1_hb, backends))
+    assert loaded.terminal == "us-central1"
+    assert loaded.versioned_heartbeat == watchdog.UNREADABLE
+    assert "versioned heartbeat evidence is inconclusive until they agree" in capsys.readouterr().out
+    assert watchdog.control_plane_region(eu_v1_hb, loaded, {"europe-west4"}) is None
+    assert watchdog.control_plane_region(eu_v1_settle, loaded, {"europe-west4"}) == "us-central1"
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], loaded) == {
+        "us-central1": "up",
+        "europe-west4": "up",
+    }
+
+    # A separate rule for /v1/internal/gateway/heartbeat in europe-west4 is
+    # read independently from /v1/internal/gateway/settle in us-central1.
+    separate_v1_hb = json.loads(json.dumps(no_v1_hb))
+    separate_v1_hb["pathMatchers"][0]["pathRules"].append({
+        "paths": ["/v1/internal/gateway/heartbeat"],
+        "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-eu-backend",
+    })
+    separate_live = watchdog.live_routes(_gcloud(separate_v1_hb, backends))
+    assert separate_live.terminal == "us-central1"
+    assert separate_live.versioned_heartbeat == "europe-west4"
+    us_v1_hb = _cp(
+        "down", "us-central1", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/heartbeat",
+    )
+    assert watchdog.control_plane_region(us_v1_hb, separate_live, {"us-central1"}) == "europe-west4"
+
+    # Terraform also reads /v1/internal/gateway/heartbeat from its own rule.
+    tf_map = tmp_path / "control_lb_url_map.tf"
+    tf_map.write_text(
+        _replace_changed(
+            (HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf").read_text(encoding="utf-8"),
+            '"/v1/internal/gateway/heartbeat", ',
+            "",
+        ),
+        encoding="utf-8",
+    )
+    assert watchdog.terminal_route_region(
+        url_map_path=tf_map,
+        edge_backend_path=HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf",
+    ) == "us-central1"
+    assert watchdog.versioned_heartbeat_route_region(
+        url_map_path=tf_map,
+        edge_backend_path=HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf",
+    ) is None

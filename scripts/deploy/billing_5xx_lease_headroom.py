@@ -104,9 +104,9 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
   CLOUD_RUN_JSON: gcloud logging read --format=json of us-central1 Cloud Run
                   settle and heartbeat request logs (any status) for the
                   edge-sent traces
-  OVERLAP_LB_JSON: http_load_balancer settle and heartbeat 5xx entries of those
-                  traces that started after the gate's cutoff, used only to
-                  rule out ambiguous containment
+  OVERLAP_LB_JSON: http_load_balancer settle and heartbeat 5xx entries (traced
+                  or untraced) that started after the gate's cutoff, used only
+                  to rule out ambiguous containment
 --keep-seen prints every entry of either file, so a 503 an earlier read returned
 still counts when a later read leaves it out.
 --unconfirmed prints how many excused requests rest only on marks written after
@@ -121,8 +121,8 @@ Run settle/heartbeat 5xx passed on by the edge (exit 0). An edge failure is
 passed on only when exactly one Cloud Run entry of its trace and path (of any
 status) lies wholly within the edge entry's window, has the edge entry's
 status, and lies within the window of no other load balancer entry of that
-trace and path that the gate read (of either backend, the control terminal
-backend included). One Cloud Run entry excuses at most one edge entry; two
+trace and path (or untraced entry of that path) that the gate read (of either
+backend, the control terminal backend included). One Cloud Run entry excuses at most one edge entry; two
 non-overlapping edge entries of one trace can each be passed on.
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
 unreadable input or setting, 3 on balancer 5xx or over-allowance 503s, and 4 on
@@ -455,9 +455,9 @@ def _match_edge_5xx(
          wholly within the edge entry's window,
       2. it has the edge entry's status, and
       3. it lies within the window of no other load balancer entry of that
-         trace and path that the gate read (of either backend, including
-         trusted-router-control-terminal-c1-backend and any post-cutoff
-         overlap entries).
+         trace and path (or untraced entry of that path) that the gate read (of
+         either backend, including trusted-router-control-terminal-c1-backend
+         and any post-cutoff overlap entries).
     One Cloud Run entry excuses at most one edge entry; non-overlapping edge
     entries of one trace can each be passed on. Every Cloud Run 5xx of
     candidate_revision (or missing revision_name) that is not a 503 is a

@@ -240,11 +240,12 @@ resource "google_compute_url_map" "control" {
           # streams.md section 3.2), while its shared transport waits 25 s for
           # response headers (ResponseHeaderTimeout) and edge nodes drain for
           # 25 s (defaultStopping in fastpath/internal/service/service.go).
-          # Today's infra gives neither heartbeat path a dedicated timeout
-          # (both inherit control_terminal_c1's 30 s default); splitting only
-          # the unversioned path the gateway posts to sets 24 s explicitly so
-          # the edge backend's 8 s default cannot cut a slow Python heartbeat
-          # short even at weight 0.
+          # Today's infra gives neither heartbeat path a dedicated route timeout
+          # (control_terminal_c1 is a serverless NEG backend, where timeout_sec
+          # does not apply and the API default is left unset in
+          # infra/control_terminal_backend.tf); splitting only the unversioned
+          # path the gateway posts to sets 24 s explicitly so the edge backend's
+          # 8 s default cannot cut a slow Python heartbeat short even at weight 0.
           timeout {
             seconds = 24
           }
