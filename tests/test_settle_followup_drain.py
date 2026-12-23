@@ -250,6 +250,7 @@ def test_a_milestone_holds_up_no_refill(drain: Drain) -> None:
     drain.table.batch()
     for _ in range(3):
         assert drain.run() == {"asked_again": 1}
+        drain.table.now += cases.PAUSE
     assert made == [1, 2, 3] and drain.refills == [drain.refill(generation) for generation in (1, 2, 3)]
 
 
@@ -289,6 +290,7 @@ def test_a_settle_written_while_a_payment_is_pending_is_checked_under_a_new_key(
     drain.outcomes = [meanwhile]
     drain.table.batch()
     assert drain.run() == {"asked_again": 1}
+    drain.table.now += cases.PAUSE
     assert drain.run() == {"finished": 1}
     assert drain.refills == [drain.refill(1), drain.refill(2)]
 
@@ -383,6 +385,7 @@ def test_a_check_that_finds_enough_answers_for_its_own_settles_alone(
 
     monkeypatch.setattr(auto_refill, "refill_balance", meanwhile)
     assert drain.run() == {"asked_again": 1} and not payments.charges
+    drain.table.now += cases.PAUSE
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(2)]
 
 
@@ -929,6 +932,7 @@ def test_a_check_whose_claim_was_refused_once_has_no_turn_before_others(
     for made in (0, 1):
         assert drain.run() == {"asked_again": 1, **({"finished": 1} if made else {})}
         assert len(drain.mail) == made
+        drain.table.now += cases.PAUSE
 
 
 def test_a_claim_that_was_written_but_not_answered_is_due_since_it_ran_out(
@@ -1169,8 +1173,13 @@ def test_a_workspace_that_settles_all_the_while_goes_behind_the_rest(
     drain.table.batch()
     drain.table.now += dt.timedelta(seconds=1)
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-    assert drain.run() == {"asked_again": 3, "finished": 1} and len(drain.mail) == 1
-    assert len(drain.refills) == 3
+    # Its row is checked once and then waits, so the other has its turn and the
+    # pass does not go on checking the busy one.
+    assert drain.run() == {"asked_again": 1, "finished": 1} and len(drain.mail) == 1
+    assert len(drain.refills) == 1
+    assert drain.run() == {}
+    drain.table.now += cases.PAUSE
+    assert drain.run() == {"asked_again": 1} and len(drain.refills) == 2
 
 
 @pytest.mark.parametrize("surface", ["internal", "public", "settle-drain"])
