@@ -69,7 +69,7 @@ def seconds_to_next_pass(last_start: datetime, at: datetime, offset: float) -> f
     """Seconds from at to an instance's next pass: offset seconds into the UTC hour
     after the one its last pass began in, or none if that has gone by. A pass that
     runs past its next one is followed at once, and a late wakeup still passes in its
-    hour, so an instance misses an hour only when one pass runs through all of it."""
+    hour, so an instance misses an hour only when one pass, or a wakeup, runs until it ends."""
     hour = last_start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
     return max(0.0, (hour + timedelta(hours=1, seconds=offset) - at).total_seconds())
 _FAILOVER = (

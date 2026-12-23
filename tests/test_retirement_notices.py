@@ -648,7 +648,8 @@ def test_worker_runs_at_startup_and_hourly(test_settings, monkeypatch):
             raise error
 
     def uniform(low, high):
-        return {(5, 30): 12.0, notices.PASS_OFFSET_SECONDS: 300.0}[(low, high)]
+        # The instance's time in each hour is drawn from 1 to 15 minutes past.
+        return {(5, 30): 12.0, (60.0, 900.0): 300.0}[(low, high)]
 
     passes = Mock(side_effect=run_pass)
     monkeypatch.setattr(notices, "run_retirement_notice_pass", passes)

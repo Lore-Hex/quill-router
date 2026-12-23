@@ -45,8 +45,8 @@ control/combined service runs an in-process loop: an initial pass after 5 to
 30 seconds, then one in every UTC hour at the instance's own time in it (1 to
 15 minutes past, drawn when it starts). A pass that runs past that time in the
 next hour is followed at once, so an instance misses an hour only when one of
-its passes runs through all of it. No additional cron or public route is
-needed.
+its passes, or a wakeup, runs until that hour has ended; the other instances
+still pass in it. No additional cron or public route is needed.
 Every instance runs that loop, so each pass claims the current UTC hour (per
 mode and set of due routes) before it reads analytics, and one instance
 discovers in each hour. The pass that holds the hour retries itself if it
@@ -55,17 +55,20 @@ succeeded is kept for the pass's retries, so a retry reads only the routes not
 yet read, and claims and sends only once every route has been read, as of when
 the retry began (measured from the pass's own time): a notice whose window has
 closed by then is not sent. Notices it claimed stay claimed, so nothing is sent
-twice. The other instances still pass in an hour that one instance's pass runs
-through. In a rollout, a revision
+twice. In a rollout, a revision
 that knows of other routes discovers once more in the same hour, and a
 discovery still running when the next hour begins can overlap the next one.
 Discovery reads what operational analytics holds, which takes in use
-asynchronously. A workspace is told when its use of the route is there by the
-discovery of an hour's pass that completes (its sends included), and that
-hour is before the notices stop, an hour before the
-cutover. Use that reaches operational analytics after the last discovery
-before they stop is not told: a first use in the last hour or so before then,
-or one held up in ingestion. A pass whose process ends before it completes,
+asynchronously, from one replica, which may be behind the others by up to the
+delay the ClickHouse load balancer allows (five minutes, by the health check
+in `scripts/deploy/clickhouse-node-config/tr-health.xml`, plus the time the
+check takes to see it). A workspace is told when its use of the route has been
+in operational analytics for longer than that delay when an hour's pass
+discovers, that pass completes (its sends included), and that hour is before
+the notices stop, an hour before the cutover. Use that reaches operational
+analytics later than that before the last discovery before they stop is not
+told: a first use in the last hour or so before then, or one held up in
+ingestion. A pass whose process ends before it completes,
 or whose three attempts fail, leaves the next hour to try, which in the last
 hour before the notices stop is too late. Discovery at every start would catch some of
 that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so an hour
