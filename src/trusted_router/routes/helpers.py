@@ -6,14 +6,14 @@ from typing import Any
 
 from fastapi import Request
 
-from trusted_router.catalog import Model
+from trusted_router.catalog import Model, cache_token_prices_microdollars
 from trusted_router.errors import api_error
 from trusted_router.money import (
     dollars_to_microdollars,
     microdollars_to_float,
     token_cost_microdollars,
 )
-from trusted_router.pricing import resolve_request_rates
+from trusted_router.pricing import CACHE_WRITE_1H_MULTIPLIER, resolve_request_rates
 from trusted_router.storage_models import RateLimitHit
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 
@@ -73,65 +73,65 @@ def cost_microdollars(
     output_tokens: int,
     *,
     cached_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    cache_creation_1h_input_tokens: int = 0,
 ) -> int:
     """Compute the per-request cost in microdollars.
 
-    Picks the right price tier based on `input_tokens` (the prompt
-    size). For models with a single uncapped tier (the common case),
-    this returns the headline rate × tokens. For Gemini-2.5-Pro-shape
-    models with context-conditional tiers, prompts ≤200k pay the low
-    tier and prompts >200k pay the high tier — both prompt AND
-    completion rates flip to the high tier when the prompt does.
-
-    `cached_input_tokens` is the number of input tokens upstream
-    reported as cache hits. Those tokens bill at the cached rate (if
-    the tier defines one) and the remainder at the full prompt rate.
-    Most providers offer a 50-90% discount on cache hits; for example
-    Anthropic Sonnet at $3/M input drops to $0.30/M for cache reads.
-    Convention: `input_tokens` is the TOTAL prompt size and
-    `cached_input_tokens` is a subset of it (NOT additional). This
-    matches how OpenAI, Anthropic, Gemini, DeepSeek all report.
-
-    `model.price_tiers` is empty only for hand-coded meta-models
-    (`trustedrouter/auto`, etc.) whose flat rates are 0 anyway. Fall
-    back to the headline-rate fields in that case.
+    Picks the price tier from total `input_tokens`. `cached_input_tokens`
+    (cache reads) and `cache_creation_input_tokens` (cache writes) are subsets
+    of total `input_tokens`, and `cache_creation_1h_input_tokens` is the
+    clamped subset of `cache_creation_input_tokens` billed at the 1-hour rate.
+    Cache-exclusive providers such as Anthropic must normalize `input_tokens`
+    to the total prompt before calling this function.
     """
-    cached_input_tokens = max(0, min(cached_input_tokens, input_tokens))
-    uncached_input_tokens = input_tokens - cached_input_tokens
+    total_input_tokens = max(input_tokens, 0)
+    cached_read_tokens = max(0, min(cached_input_tokens, total_input_tokens))
+    remaining_input_tokens = total_input_tokens - cached_read_tokens
+    cache_creation_tokens = max(0, min(cache_creation_input_tokens, remaining_input_tokens))
+    uncached_input_tokens = remaining_input_tokens - cache_creation_tokens
+    cache_creation_1h_tokens = min(
+        max(cache_creation_1h_input_tokens, 0),
+        cache_creation_tokens,
+    )
+    cache_creation_5m_tokens = cache_creation_tokens - cache_creation_1h_tokens
 
     rates = resolve_request_rates(
         model.price_tiers,
         headline_prompt_micro_per_m=model.prompt_price_microdollars_per_million_tokens,
         headline_completion_micro_per_m=model.completion_price_microdollars_per_million_tokens,
-        total_prompt_tokens=input_tokens,
+        total_prompt_tokens=total_input_tokens,
     )
-    if not model.price_tiers:
-        return model.request_price_microdollars + (
-            token_cost_microdollars(
-                input_tokens,
-                rates.prompt_price_microdollars_per_million_tokens,
-            )
-            + token_cost_microdollars(
-                output_tokens,
-                rates.completion_price_microdollars_per_million_tokens,
-            )
-        )
+    prompt_rate = rates.prompt_price_microdollars_per_million_tokens
+    completion_rate = rates.completion_price_microdollars_per_million_tokens
+    default_cached_rate, cache_creation_rate = cache_token_prices_microdollars(
+        model.provider,
+        prompt_rate,
+    )
     cached_rate = (
         rates.prompt_cached_price_microdollars_per_million_tokens
         if rates.prompt_cached_price_microdollars_per_million_tokens is not None
-        else rates.prompt_price_microdollars_per_million_tokens
+        else default_cached_rate
     )
-    return model.request_price_microdollars + (
-        token_cost_microdollars(
-            uncached_input_tokens,
-            rates.prompt_price_microdollars_per_million_tokens,
-        )
-        + token_cost_microdollars(cached_input_tokens, cached_rate)
-        + token_cost_microdollars(
-            output_tokens,
-            rates.completion_price_microdollars_per_million_tokens,
-        )
+    cache_creation_1h_rate = CACHE_WRITE_1H_MULTIPLIER * prompt_rate
+    request_fee = model.request_price_microdollars
+    cost = (
+        request_fee
+        + token_cost_microdollars(uncached_input_tokens, prompt_rate)
+        + token_cost_microdollars(cached_read_tokens, cached_rate)
+        + token_cost_microdollars(cache_creation_5m_tokens, cache_creation_rate)
+        + token_cost_microdollars(cache_creation_1h_tokens, cache_creation_1h_rate)
+        + token_cost_microdollars(output_tokens, completion_rate)
     )
+    positive = (
+        request_fee > 0
+        or (uncached_input_tokens > 0 and prompt_rate > 0)
+        or (output_tokens > 0 and completion_rate > 0)
+        or (cached_read_tokens > 0 and cached_rate > 0)
+        or (cache_creation_5m_tokens > 0 and cache_creation_rate > 0)
+        or (cache_creation_1h_tokens > 0 and cache_creation_1h_rate > 0)
+    )
+    return max(cost, 1) if positive else 0
 
 
 def integer_body_field(

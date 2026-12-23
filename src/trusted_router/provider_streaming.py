@@ -214,6 +214,38 @@ def _merge_openai_function_delta(target: dict[Any, Any], delta: dict[Any, Any]) 
         target[normalized_key] = value
 
 
+def anthropic_cache_creation_1h_tokens(usage: dict[str, Any]) -> int | None:
+    """Read the 1-hour cache-write count from an Anthropic usage object."""
+    cache_creation = usage.get("cache_creation")
+    if (
+        isinstance(cache_creation, dict)
+        and cache_creation.get("ephemeral_1h_input_tokens") is not None
+    ):
+        return max(int(cache_creation["ephemeral_1h_input_tokens"]), 0)
+    if usage.get("cache_creation_1h_input_tokens") is not None:
+        return max(int(usage["cache_creation_1h_input_tokens"]), 0)
+    return None
+
+
+def _record_anthropic_usage(state: ProviderStreamState, usage: dict[str, Any]) -> None:
+    if usage.get("input_tokens") is not None:
+        state.input_tokens = max(int(usage["input_tokens"]), 0)
+    if usage.get("output_tokens") is not None:
+        state.output_tokens = max(int(usage["output_tokens"]), 0)
+    if usage.get("cache_read_input_tokens") is not None:
+        state.cached_input_tokens = max(int(usage["cache_read_input_tokens"]), 0)
+    if usage.get("cache_creation_input_tokens") is not None:
+        state.cache_creation_input_tokens = max(int(usage["cache_creation_input_tokens"]), 0)
+    cache_creation_1h = anthropic_cache_creation_1h_tokens(usage)
+    if cache_creation_1h is not None:
+        state.cache_creation_1h_input_tokens = cache_creation_1h
+    state.cache_creation_1h_input_tokens = min(
+        max(state.cache_creation_1h_input_tokens, 0),
+        max(state.cache_creation_input_tokens, 0),
+    )
+    state.usage_estimated = False
+
+
 def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[str, Any]) -> str | None:
     payload_type = payload.get("type")
     if payload_type == "message_start":
@@ -223,17 +255,7 @@ def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[st
                 state.request_id = str(message["id"])
             usage = message.get("usage")
             if isinstance(usage, dict):
-                if usage.get("input_tokens") is not None:
-                    state.input_tokens = int(usage["input_tokens"])
-                if usage.get("output_tokens") is not None:
-                    state.output_tokens = int(usage["output_tokens"])
-                # Anthropic exposes prompt-cache hits via
-                # `cache_read_input_tokens`. Cache writes
-                # (`cache_creation_input_tokens`) bill at full + 25%
-                # uplift but we don't separately track that yet.
-                if usage.get("cache_read_input_tokens") is not None:
-                    state.cached_input_tokens = int(usage["cache_read_input_tokens"])
-                state.usage_estimated = False
+                _record_anthropic_usage(state, usage)
     elif payload_type == "content_block_delta":
         delta = payload.get("delta")
         if isinstance(delta, dict) and delta.get("type") == "text_delta":
@@ -247,11 +269,7 @@ def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[st
             state.finish_reason = str(delta["stop_reason"])
         usage = payload.get("usage")
         if isinstance(usage, dict):
-            if usage.get("input_tokens") is not None:
-                state.input_tokens = int(usage["input_tokens"])
-            if usage.get("output_tokens") is not None:
-                state.output_tokens = int(usage["output_tokens"])
-            state.usage_estimated = False
+            _record_anthropic_usage(state, usage)
     elif payload_type == "error":
         error = payload.get("error")
         if isinstance(error, dict):

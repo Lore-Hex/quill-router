@@ -17,6 +17,7 @@ from trusted_router.provider_payloads import (
     upstream_model_id,
 )
 from trusted_router.provider_streaming import (
+    anthropic_cache_creation_1h_tokens,
     gemini_finish_reason,
     openai_stream_chunk,
     record_anthropic_stream_payload,
@@ -355,18 +356,44 @@ async def anthropic_chat(
     text = "".join(
         part.get("text", "") for part in data.get("content", []) if part.get("type") == "text"
     )
-    usage = data.get("usage") or {}
+    raw_usage = data.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    input_tokens = (
+        max(int(usage["input_tokens"]), 0)
+        if usage.get("input_tokens") is not None
+        else estimate_tokens_from_messages(messages(request))
+    )
+    output_tokens = (
+        max(int(usage["output_tokens"]), 0)
+        if usage.get("output_tokens") is not None
+        else estimate_tokens_from_text(text)
+    )
+    cache_read_tokens = (
+        max(int(usage["cache_read_input_tokens"]), 0)
+        if usage.get("cache_read_input_tokens") is not None
+        else 0
+    )
+    cache_creation_tokens = (
+        max(int(usage["cache_creation_input_tokens"]), 0)
+        if usage.get("cache_creation_input_tokens") is not None
+        else 0
+    )
+    cache_creation_1h_tokens = min(
+        anthropic_cache_creation_1h_tokens(usage) or 0,
+        cache_creation_tokens,
+    )
     return ProviderResult(
         text=text,
-        input_tokens=int(
-            usage.get("input_tokens") or estimate_tokens_from_messages(messages(request))
-        ),
-        output_tokens=int(usage.get("output_tokens") or estimate_tokens_from_text(text)),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         finish_reason=str(data.get("stop_reason") or "stop"),
         provider_name="Anthropic",
         request_id=str(data.get("id") or f"req-{uuid.uuid4()}"),
         usage_estimated=not bool(usage),
         elapsed_seconds=max(time.monotonic() - started, 0.001),
+        cached_input_tokens=cache_read_tokens,
+        cache_creation_input_tokens=cache_creation_tokens,
+        cache_creation_1h_input_tokens=cache_creation_1h_tokens,
     )
 
 

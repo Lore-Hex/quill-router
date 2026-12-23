@@ -11,6 +11,7 @@ fallback candidate list.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -20,6 +21,7 @@ from trusted_router.auth import Principal
 from trusted_router.catalog import MODELS, PROVIDERS, Model, auto_candidate_models
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
+from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.providers import (
     ProviderClient,
     ProviderError,
@@ -42,6 +44,27 @@ from trusted_router.services.inference_quota import (
 )
 from trusted_router.storage import STORE, Generation
 from trusted_router.types import UsageType
+
+
+def _normalize_prompt_accounting(model: Model, result: Any) -> tuple[Any, int, int, int, int]:
+    """Normalize prompt counts using the same provider rule as gateway settle."""
+    input_tokens = max(int(result.input_tokens), 0)
+    cache_read = max(int(getattr(result, "cached_input_tokens", 0) or 0), 0)
+    cache_creation = max(int(getattr(result, "cache_creation_input_tokens", 0) or 0), 0)
+    cache_creation_1h = min(
+        max(int(getattr(result, "cache_creation_1h_input_tokens", 0) or 0), 0),
+        cache_creation,
+    )
+    if (cache_read or cache_creation) and provider_input_excludes_cache(model.provider, model.id):
+        total_input = input_tokens + cache_read + cache_creation
+    else:
+        total_input = input_tokens
+    if total_input != result.input_tokens:
+        if is_dataclass(result) and not isinstance(result, type):
+            result = replace(result, input_tokens=total_input)
+        else:
+            result.input_tokens = total_input
+    return result, total_input, cache_read, cache_creation, cache_creation_1h
 
 
 def provider_client(settings: Settings) -> ProviderClient:
@@ -195,11 +218,16 @@ async def _run_stream(
         if not saw_chunk:
             raise ProviderError(model.provider, 502, "empty provider stream")
         result = state.to_result()
+        result, total_input, cache_read, cache_creation, cache_creation_1h = (
+            _normalize_prompt_accounting(model, result)
+        )
         actual_cost = cost_microdollars(
             model,
-            result.input_tokens,
+            total_input,
             result.output_tokens,
-            cached_input_tokens=getattr(result, "cached_input_tokens", 0),
+            cached_input_tokens=cache_read,
+            cache_creation_input_tokens=cache_creation,
+            cache_creation_1h_input_tokens=cache_creation_1h,
         )
         ticket.settle(actual_cost)
         STORE.add_generation(
@@ -243,11 +271,16 @@ async def run_chat(
         request=request,
     ) as ticket:
         result = await client.chat(model, body)
+        result, total_input, cache_read, cache_creation, cache_creation_1h = (
+            _normalize_prompt_accounting(model, result)
+        )
         actual_cost = cost_microdollars(
             model,
-            result.input_tokens,
+            total_input,
             result.output_tokens,
-            cached_input_tokens=getattr(result, "cached_input_tokens", 0),
+            cached_input_tokens=cache_read,
+            cache_creation_input_tokens=cache_creation,
+            cache_creation_1h_input_tokens=cache_creation_1h,
         )
         ticket.settle(actual_cost)
         generation = Generation.from_chat_result(
