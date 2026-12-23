@@ -760,9 +760,10 @@ locals {
   #   release"). The way back is f2d71bb2e, in the same order, while no router
   #   has published fastpath_edge_heartbeats.
   # 772e8aea1 (#3820 and #3847, and main's other changes under fastpath/
-  #   since 91fa09273, which are test vectors only): the timing the settle
-  #   route's weight steps read (docs/runbooks/fastpath-deploy.md, "Raising
-  #   the settle route weight", step 5). What it adds on a node:
+  #   since 91fa09273, which are test vectors only): timing for the settle
+  #   route's weight gate that PR #3818 adds, which is not merged; nothing on
+  #   main reads it yet, and step 5 as it stands reads the settle totals and
+  #   the load balancer's logs it read before. What it adds on a node:
   #   - the edge times each POST to /internal/gateway/settle and
   #     /internal/gateway/heartbeat that carries the edge's token and that it
   #     passes to Python, as it times each authorize, on timers of its own,
@@ -770,11 +771,12 @@ locals {
   #     adds to each pass, by bucket. Each timer also writes its running
   #     totals since the process started (`fastpath edge pass total:`,
   #     `fastpath edge settle pass total:`, `fastpath edge heartbeat pass
-  #     total:`), an all-zero line before the edge serves a request, then
-  #     every minute, and once more with last=1 at a stop;
-  #   - the edge serves no request until those three all-zero lines are
-  #     written, and one not written within StartStall fails the process,
-  #     which exits as a stalled start does;
+  #     total:`), an all-zero line as the edge starts, then every minute,
+  #     and once more with last=1 at a stop;
+  #   - the edge serves no request until its writes of those three all-zero
+  #     lines have returned (a write that fails is dropped, as any log line's
+  #     is), and one that has not returned within StartStall fails the
+  #     process, which exits as a stalled start does;
   #   - to time them, the edge wraps the caller's body and its connections to
   #     Python; no answer, status or connection handling changes.
   #   No flag, policy member, permission, startup attribute or table is new.

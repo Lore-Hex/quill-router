@@ -708,8 +708,9 @@ and the read of the request's headers fall outside every phase: a small
   each timer's running totals since the process started, written whole at once
   when the writer starts (`last=0`), every minute whether or not any pass came
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
-  writes no totals line. The edge serves no request until the three start
-  lines are written; a write of one that has not returned by `StartStall`
+  writes no totals line. The edge serves no request until its writes of the
+  three start lines have returned (a write that fails is dropped, as any log
+  line's is); a write of one that has not returned by `StartStall`
   fails the process, unless systemd is already stopping it (a `SIGUSR1`
   leave does not count), and it then exits as a stalled start does, whether
   or not its standard error still drains.

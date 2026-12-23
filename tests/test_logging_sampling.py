@@ -1435,7 +1435,8 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
         "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
     ) in normalized
     assert (
-        "The edge serves no request until the three start lines are written; a write of one that has not "
+        "The edge serves no request until its writes of the three start lines have returned (a write that "
+        "fails is dropped, as any log line's is); a write of one that has not "
         "returned by `StartStall` fails the process, unless systemd is already stopping it (a `SIGUSR1` leave "
         "does not count), and it then exits as a stalled start does, whether or not its standard error still "
         "drains."
