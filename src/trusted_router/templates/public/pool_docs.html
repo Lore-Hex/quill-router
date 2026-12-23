@@ -170,7 +170,7 @@ print(batch["results"])</code></pre>
     <div class="panel-head"><h2>Money, holds, and status codes</h2></div>
     <div class="panel-body">
       <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them (for Pool Instant, at your max price); what is left of the hold is released when the order is final.</p>
-      <p>If the API key has spend limits (total, daily, weekly or monthly), the hold counts against them as well, in the day, week and month current when the order is accepted. The key's usage shows the whole hold until the order is final; then what is released comes off the key again, in those same periods only: once a new day has started, the released part does not make room in the new day's limit.</p>
+      <p>If the API key has spend limits (total, daily, weekly or monthly), the hold counts against them as well, in the day, week and month current when the order is accepted. The key's usage shows the whole hold until shortly after the order is final; then what is released comes off the key again, in those same periods only: once a new day has started, the released part does not make room in the new day's limit.</p>
       <ul class="check-list">
         <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
         <li><strong>HTTP 403</strong> <code>key_limit_exceeded</code>: the hold would take the API key past its total spend limit. The message says how much the order can cost and how much of the limit is left; nothing is charged.</li>

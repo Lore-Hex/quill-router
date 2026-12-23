@@ -543,14 +543,16 @@ def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
     (``post_commit.POST_COMMIT``, as an ordinary settle's alert check runs
     after its response) and never waits for it, so a slow mail server does
     not hold up the hold's answer or the ledger drain behind it. The check
-    may run before or after the hold answers. It reads the key's usage when
-    it runs: normally soon after the booking, when the whole hold counts; if
-    the order has ended by then, only what the order spent counts, so a hold
-    that crossed a threshold but spent less may send nothing. Like the
-    ordinary check it is best effort: the runner drops it when full or
-    shutting down, and the key's next booking in the same window checks
-    again. A window is marked once told of, so a later check does not repeat
-    it; two checks running at the same moment may both send."""
+    may run before or after the hold answers. It reads the key's current
+    windows when it runs: the whole hold counts until the order's key
+    release is applied, and after that only what the order spent, so a hold
+    that crossed a threshold but spent less may or may not be told of, and
+    a check delayed into a new period reads that period. Like the ordinary
+    check it is best effort: the runner drops it when full or shutting down,
+    and the key's next booking in the same window checks again. A window is
+    marked before its email is sent (budget_alerts), so later checks skip
+    it even if that email failed; two checks running at the same moment may
+    both send."""
 
     def pool_budget_alert_check(workspace_id: str, key_hash: str) -> None:
         try:

@@ -419,8 +419,8 @@ def test_ordinary_requests_and_pool_orders_racing_share_the_key_exactly(
         barrier.wait()
         if kind == "pool":
             outcome = _hold(store, workspace_id, key, 400, name)
-            # Every hold is answered: a short balance or a store error
-            # (UNANSWERED) would make this race prove nothing.
+            # Every hold is answered: an UNANSWERED hold (the balance could
+            # not be read whole) would make this race prove nothing.
             assert outcome in (HoldOutcome.ACCEPTED, HoldOutcome.REFUSED), outcome
             return outcome is HoldOutcome.ACCEPTED
         return _ordinary(store, workspace_id, key, 400)
@@ -509,6 +509,9 @@ def test_a_relaxed_window_counts_open_requests_only_once_booked(
     assert _hold(store, workspace_id, relaxed, 400, hold_event_id(unique, "ord-relaxed")) is HoldOutcome.ACCEPTED
     after = _counters(store, workspace_id, relaxed)
     assert (after["daily"], after["reserved"]) == (400, 700)
+    # The daily limit still holds against what is booked: 600 of it is left.
+    assert _hold(store, workspace_id, relaxed, 601, hold_event_id(unique, "ord-over-day")) is HoldOutcome.REFUSED
+    assert _hold(store, workspace_id, relaxed, 600, hold_event_id(unique, "ord-day-full")) is HoldOutcome.ACCEPTED
 
     strict = _key(store, workspace_id, limit_daily_microdollars=1_000, budget_strict=True)
     assert _ordinary(store, workspace_id, strict, 700)
