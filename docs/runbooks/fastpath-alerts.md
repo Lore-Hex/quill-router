@@ -612,7 +612,11 @@ and the read of the request's headers fall outside every phase: a small
     for Python's final headers keeps the rest in `python_ms`, Go's transport
     closing its connection to Python included (a TLS close can take a second
     or more): once the caller has gone, nothing more is added to its request,
-    so none of that time counts in `added`, and the pass is not `cut`.
+    so none of that time counts in `added`, and the pass is not `cut`. When
+    Python's answer fails first (Go's transport closes the connection before
+    any final headers while the caller is still there), `python_ms` ends at
+    that close: the close and the edge's own answer after it count in
+    `added`, and the pass is `cut` even if the caller leaves during the close.
     `phase` names the longest.
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat

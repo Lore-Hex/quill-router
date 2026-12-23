@@ -10983,8 +10983,8 @@ func TestTunnelEndCountsOnlyBreaks(t *testing.T) {
 		}{
 			{"caller without", wrapTunnelConn(plain, func() {}), false},
 			{"caller with", wrapTunnelConn(withCW, func() {}), true},
-			{"python without", wrapTunnelBody(plain, func() {}), false},
-			{"python with", wrapTunnelBody(withCW, func() {}), true},
+			{"python without", wrapTunnelBody(plain, nil, func() {}), false},
+			{"python with", wrapTunnelBody(withCW, nil, func() {}), true},
 		} {
 			if _, ok := tc.got.(closeWriter); ok != tc.want {
 				t.Fatalf("%s: %T has CloseWrite %t, want %t", tc.name, tc.got, ok, tc.want)
@@ -11149,33 +11149,42 @@ func (c *lockCheckingCtx) Err() error {
 }
 
 // TestAPassKeepsABoundedNumberOfInterimSpans checks that an answer with
-// many interim (1xx) answers keeps at most maxInterims spans, the last one
-// running on over the later ones, so the time between those is counted the
-// response's and never Python's.
+// many interim (1xx) answers keeps at most maxInterims spans and still leaves
+// out of Python's phase exactly the time spent forwarding them: Python's work
+// between two of the later ones stays Python's.
 func TestAPassKeepsABoundedNumberOfInterimSpans(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
 		p := &passTrace{timer: pt}
 		hooks := p.hooks()
-		from := time.Now()
-		const forwards = maxInterims + 4
-		for range forwards {
+		forward := func(gap time.Duration) {
+			time.Sleep(gap)
 			if err := hooks.Got1xxResponse(http.StatusEarlyHints, nil); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(10 * time.Millisecond)
 			p.endInterim()
-			time.Sleep(90 * time.Millisecond)
 		}
+		from := time.Now()
+		for range maxInterims {
+			forward(time.Millisecond)
+		}
+		forward(1200 * time.Millisecond) // Python works 1.2 s before the next
+		forward(time.Millisecond)
 		to := time.Now()
 		p.mu.Lock()
 		kept, within := len(p.interims), p.interimWithin(from, to)
 		p.mu.Unlock()
-		// The first maxInterims-1 spans as they were, then one from the start
-		// of the next to the end of the last.
-		want := (maxInterims-1)*10*time.Millisecond + (forwards-maxInterims)*100*time.Millisecond + 10*time.Millisecond
-		if kept != maxInterims || within != want {
+		if want := (maxInterims + 2) * 10 * time.Millisecond; kept != maxInterims || within != want {
 			t.Fatalf("kept %d spans covering %v, want %d covering %v", kept, within, maxInterims, want)
+		}
+		// A python phase starting after the kept spans counts only the later
+		// ones.
+		p.mu.Lock()
+		later := p.interimWithin(p.interims[maxInterims-1].to, to)
+		p.mu.Unlock()
+		if later != 20*time.Millisecond {
+			t.Fatalf("after the kept spans %v, want 20ms", later)
 		}
 	})
 }
@@ -11587,7 +11596,7 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
 			headers: now, status: http.StatusSwitchingProtocols}
 		python := &heldReading{Context: context.Background(), read: make(chan struct{}), release: make(chan struct{})}
-		side := wrapTunnelBody(brokenSide{}, func() { p.markTunnelBroke(python) })
+		side := wrapTunnelBody(brokenSide{}, p, func() { p.markTunnelBroke(python) })
 		go func() { _, _ = side.Read(make([]byte, 1)) }()
 		<-python.read
 		p.markCallerWriteFailed()
@@ -11607,6 +11616,188 @@ func TestAReadingMadeBeforeThePassEndsIsKeptBeforeItIsCounted(t *testing.T) {
 		<-counted
 		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
 			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
+		}
+	})
+}
+
+// TestATunnelBreakIsKeptBeforeThePassIsCounted checks that a read on
+// Python's side of a tunnel that began before the pass ended is seen through,
+// its failure and the caller's state then both kept, before the pass is
+// counted: Python's copier has found the tunnel broken while the caller's
+// copier ended cleanly and the proxy returned. The pass's end is taken
+// before the wait, which is the proxy's own close of the tunnel.
+func TestATunnelBreakIsKeptBeforeThePassIsCounted(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		now := time.Now()
+		p := &passTrace{timer: pt, entered: true, arrived: now, forwarded: now, gotConn: now, wrote: now,
+			headers: now, status: http.StatusSwitchingProtocols}
+		hold := make(chan struct{})
+		side := wrapTunnelBody(brokenSide{}, p, func() {
+			<-hold
+			p.markTunnelBroke(context.Background())
+		})
+		go func() { _, _ = side.Read(make([]byte, 1)) }()
+		synctest.Wait()
+		ended := time.Now()
+		counted := make(chan struct{})
+		go func() {
+			pt.finish(p, context.Background(), false)
+			close(counted)
+		}()
+		synctest.Wait()
+		select {
+		case <-counted:
+			close(hold)
+			t.Fatal("the pass was counted before Python's side of the tunnel reported its failure")
+		default:
+		}
+		time.Sleep(2 * time.Second)
+		close(hold)
+		<-counted
+		if c := pt.counts(); c.Passes != 1 || c.Aborted != 1 || c.Cut != 1 {
+			t.Fatalf("counts = %+v, want one pass aborted and cut", c)
+		}
+		p.mu.Lock()
+		got := p.ended
+		p.mu.Unlock()
+		if !got.Equal(ended) {
+			t.Fatalf("the pass ended at %v, want %v: the wait for the tunnel was counted", got, ended)
+		}
+	})
+}
+
+// slowClose is a connection whose close takes a while, as a TLS close can.
+type slowClose struct {
+	net.Conn
+	took time.Duration
+}
+
+func (c slowClose) Close() error {
+	time.Sleep(c.took)
+	return c.Conn.Close()
+}
+
+// TestPythonFailingFirstIsCutAndTheCloseAfterIsAdded checks a pass whose
+// answer from Python fails before its headers, on a connection whose close
+// takes 1.2 s, through the edge's transport. When Python fails first (at
+// 1.5 s, the caller going at 2 s, during the close), the pass is cut and the
+// close counts as the edge's, not Python's. When the caller goes first (at
+// 1 s), the pass is not cut and the rest is Python's.
+func TestPythonFailingFirstIsCutAndTheCloseAfterIsAdded(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		answerAt, goneAt time.Duration
+		cut              int64
+		python, response time.Duration
+	}{
+		{"python fails first", 1500 * time.Millisecond, 2 * time.Second, 1, 1500 * time.Millisecond, 1200 * time.Millisecond},
+		{"the caller goes first", 0, time.Second, 0, 2200 * time.Millisecond, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				local, remote := net.Pipe()
+				defer remote.Close()
+				go func() {
+					if _, err := http.ReadRequest(bufio.NewReader(remote)); err != nil {
+						return
+					}
+					if c.answerAt > 0 {
+						time.Sleep(c.answerAt)
+						_, _ = remote.Write([]byte("HTTP/1.1 abc\r\n\r\n"))
+					}
+					_, _ = io.Copy(io.Discard, remote)
+				}()
+				tr := NewTransport(func(context.Context, string, string) (net.Conn, error) {
+					return slowClose{Conn: local, took: 1200 * time.Millisecond}, nil
+				})
+				defer tr.CloseIdleConnections()
+				p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go func() {
+					time.Sleep(c.goneAt)
+					cancel()
+				}()
+				req, err := http.NewRequestWithContext(context.WithValue(ctx, passKey{}, p), http.MethodPost,
+					"http://python.internal"+settlePath, http.NoBody)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := (tracedTransport{base: tr}).RoundTrip(req); err == nil {
+					t.Fatal("the round trip succeeded")
+				}
+				pt.finish(p, ctx, false)
+				if got := pt.counts(); got.Passes != 1 || got.Cut != c.cut {
+					t.Fatalf("counts = %+v, want one pass, %d cut", got, c.cut)
+				}
+				p.mu.Lock()
+				s := p.phasesLocked(p.ended)
+				p.mu.Unlock()
+				if s.python != c.python || s.response != c.response {
+					t.Fatalf("python %v, response %v, want %v and %v", s.python, s.response, c.python, c.response)
+				}
+			})
+		})
+	}
+}
+
+// TestARetryStartsTheClosedConnectionAfresh checks that a connection the
+// transport closed before Python answered, and then retried, does not carry
+// the caller's state then into the retry: the caller going before the retry
+// fails leaves the pass not cut.
+func TestARetryStartsTheClosedConnectionAfresh(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+		e := &Edge{passes: pt}
+		t.Cleanup(e.FlushPasses)
+		p := &passTrace{timer: pt, arrived: time.Now(), forwarded: time.Now()}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, err := http.NewRequestWithContext(context.WithValue(ctx, passKey{}, p), http.MethodPost,
+			"http://python.internal"+settlePath, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := tracedTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			trace := httptrace.ContextClientTrace(r.Context())
+			for range 2 {
+				local, remote := net.Pipe()
+				defer remote.Close()
+				trace.GetConn("python.internal:80")
+				wc := &writeTimedConn{Conn: local}
+				trace.GotConn(httptrace.GotConnInfo{Conn: wc})
+				trace.WroteRequest(httptrace.WroteRequestInfo{})
+				time.Sleep(time.Second)
+				if ctx.Err() == nil {
+					// Python closed the connection; the transport retries.
+					_ = wc.Close()
+					continue
+				}
+			}
+			return nil, context.Canceled
+		})}
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			cancel()
+		}()
+		if _, err := tr.RoundTrip(req); err == nil {
+			t.Fatal("the round trip succeeded")
+		}
+		pt.finish(p, ctx, false)
+		if got := pt.counts(); got.Passes != 1 || got.Cut != 0 {
+			t.Fatalf("counts = %+v, want one pass, not cut", got)
+		}
+		p.mu.Lock()
+		s := p.phasesLocked(p.ended)
+		p.mu.Unlock()
+		if s.python != time.Second {
+			t.Fatalf("python %v, want the retry's 1s", s.python)
 		}
 	})
 }
