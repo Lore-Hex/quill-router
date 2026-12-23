@@ -61,6 +61,7 @@ from trusted_router.authorize_candidates import (
 from trusted_router.authorize_candidates import (
     CandidateRequest,
     NamedChainRefusal,
+    available_from_gateway,
     finish_candidates,
     openai_priority_applies,
     plan_route,
@@ -1798,6 +1799,15 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
+            # Of all other requests only a batch item gets here with another
+            # fingerprint: it comes back from another region than the one its
+            # routes were chosen for.
+            available=(
+                functools.partial(available_from_gateway, body_region=body.region, region=region)
+                if not catalog_video_request
+                and existing_authorization.idempotency_fingerprint != request_fingerprint
+                else None
+            ),
         )
         _workspace_origin_candidates(workspace, api_key, settings, existing_candidates, replay=True)
         byok_configs = _byok_configs_for_candidates(
@@ -2530,13 +2540,14 @@ def _authorize_gateway_sync_impl(
             or outcome.startswith(AuthorizeOutcome.KEY_WINDOW_LIMIT_EXCEEDED)
         ) and request_idempotency_key and (
             (is_video_request and body.request_fingerprint)
-            or _is_batch_item_idempotency_key(request_idempotency_key)
+            or _is_batch_item(fingerprint_body, request_idempotency_key)
         ):
             # Only a rejected video or batch item pays this lookup: a read of
-            # the reservation by its key, and one of the authorization that
-            # it names. A window precheck can reject before the atomic
-            # idempotency check when the original job consumed its budget.
-            # Recover only that exact hold; neither path made a provider call.
+            # the reservation by its key, and one of the authorization that it
+            # names, or two when the typed table does not hold that one. A
+            # window precheck can reject before the atomic idempotency check
+            # when the original job consumed its budget. Recover only that
+            # exact hold; neither path made a provider call.
             try:
                 existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
                     workspace.id, api_key.hash, request_idempotency_key,
@@ -3647,8 +3658,13 @@ def _video_cross_region_replay_matches(
 _BATCH_ITEM_IDEMPOTENCY_KEY = re.compile(r"tr-batch:batch_[0-9a-f]{32}:(?:0|[1-9][0-9]{0,8})")
 
 
-def _is_batch_item_idempotency_key(idempotency_key: str | None) -> bool:
-    return _BATCH_ITEM_IDEMPOTENCY_KEY.fullmatch(idempotency_key or "") is not None
+def _is_batch_item(body: dict[str, Any], idempotency_key: str | None) -> bool:
+    """Whether the request can be a batch item: it has the key of one, and is
+    no video, which has a rule of its own."""
+    return (
+        _BATCH_ITEM_IDEMPOTENCY_KEY.fullmatch(idempotency_key or "") is not None
+        and body.get("route_type") != "videos"
+    )
 
 
 def _batch_item_replay_matches(
@@ -3668,12 +3684,14 @@ def _batch_item_replay_matches(
     is stored. Stored fingerprints do not change.
 
     This decides nothing about where a model may run. An item whose model the
-    new region cannot serve is refused before, as every request is, and its
-    hold stays for an attempt from a region that can.
+    new region cannot serve is refused before, as every request is, and of the
+    routes the item was authorized for it is offered only those that a gateway
+    in the new region can use (_authorization_endpoint_candidates). Its hold
+    stays for an attempt from a region that can.
     """
     if (
         authorization is None
-        or not _is_batch_item_idempotency_key(idempotency_key)
+        or not _is_batch_item(body, idempotency_key)
         or authorization.workspace_id != workspace_id
         or authorization.key_hash != key_hash
         or authorization.idempotency_key != idempotency_key
@@ -3698,6 +3716,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
     if user_model_pair is not None:
@@ -3706,6 +3725,7 @@ def _authorization_endpoint_candidates(
     endpoint_ids = authorization.candidate_endpoint_ids or []
     if not endpoint_ids and authorization.endpoint_id:
         endpoint_ids = [authorization.endpoint_id]
+    region_excluded = False
     privacy_excluded = False
     modality_excluded = False
     for endpoint_id in endpoint_ids:
@@ -3733,6 +3753,9 @@ def _authorization_endpoint_candidates(
             continue
         if endpoint is None:
             continue
+        if available is not None and not available(endpoint):
+            region_excluded = True
+            continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
         if (measured_privacy_pool and not gateway_supports_floor(endpoint, privacy_requirements)) or not all(
@@ -3748,6 +3771,13 @@ def _authorization_endpoint_candidates(
             modality_excluded = True
             continue
         candidates.append((model, endpoint))
+    if not candidates and region_excluded:
+        # The hold stays for an attempt from a region that can use one.
+        raise api_error(
+            400,
+            "This authorization's routes are not available from this gateway's region",
+            ErrorType.PROVIDER_NOT_SUPPORTED,
+        )
     if not candidates and modality_excluded:
         raise api_error(
             409,
