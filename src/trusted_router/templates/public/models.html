@@ -18,13 +18,26 @@
 {%- endif -%}
 {%- endmacro %}
 {% set privacy_badge_label = {'trusted': 'Trusted', 'confidential': 'Verified', 'zdr': 'ZDR'} %}
+{#- One definition per label, opened by the badges and the (i) markers through
+    the shared popover in models.js. The same wording appears in the privacy
+    legend under the table, so it reads without JavaScript too. #}
+{% set models_help = {
+  'trusted': {'title': 'Trusted', 'text': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.'},
+  'confidential': {'title': 'Verified', 'text': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).'},
+  'zdr': {'title': 'ZDR: zero data retention', 'text': 'Zero data retention is a provider retention commitment, separate from confidential compute.'},
+  'origin': {'title': 'Origin', 'text': 'Where the model maker is based. Not where your requests run.'},
+  'privacy': {'title': 'Privacy', 'text': 'The strongest privacy level available on at least one provider route.'},
+} %}
+{% macro privacy_badge(level, extra_class='') -%}
+<button type="button" class="models-badge models-badge-{{ level }}{% if extra_class %} {{ extra_class }}{% endif %}" data-privacy="{{ level }}" data-models-help="{{ level }}" aria-haspopup="dialog" aria-expanded="false">{{ privacy_badge_label[level] }}</button>
+{%- endmacro %}
 {#- Shared by model rows and the pinned TrustedRouter routes. #}
 {% macro model_name_lines(model) -%}
-<div class="models-name-row"><h2 class="models-name-title"><a href="{{ model.detail_href }}">{% if model.maker_label %}<span class="models-maker">{{ model.maker_label }}</span> {% endif %}{{ model.short_name }}</a></h2>{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }} models-card-badge">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</div>
+<div class="models-name-row"><h2 class="models-name-title"><a href="{{ model.detail_href }}">{% if model.maker_label %}<span class="models-maker">{{ model.maker_label }}</span> {% endif %}{{ model.short_name }}</a></h2>{% if model.privacy_level != 'open' %}{{ privacy_badge(model.privacy_level, 'models-card-badge') }}{% endif %}</div>
 <div class="models-name-meta"><code>{{ model.id }}</code><button type="button" class="tr-code-copy models-id-copy" data-copy-model-id="{{ model.id }}" aria-label="Copy model ID {{ model.id }}" title="Copy model ID" hidden></button>{% if model.open_weights %}<span class="models-ow-tag"> · Open weights</span>{% endif %}</div>
 {%- endmacro %}
 {% macro privacy_cell(model) -%}
-<td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}<span class="models-badge models-badge-{{ model.privacy_level }}" data-privacy="{{ model.privacy_level }}" title="{{ {'trusted': 'Verified route from an operator selected by TrustedRouter for operator physical security and reliability history.', 'confidential': 'Attested provider compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).', 'zdr': 'Zero data retention is a provider retention commitment, separate from confidential compute.'}[model.privacy_level] }}">{{ privacy_badge_label[model.privacy_level] }}</span>{% endif %}</td>
+<td class="models-cell-privacy" data-col="privacy" data-label="Privacy">{% if model.privacy_level != 'open' %}{{ privacy_badge(model.privacy_level) }}{% endif %}</td>
 {%- endmacro %}
 {% block head_extra %}<link rel="stylesheet" href="/static/models-table.css?v={{ static_version|default('local') }}"><link rel="alternate" type="application/atom+xml" title="TrustedRouter model route changes" href="/v1/models/changes.atom">{% endblock %}
 {% block hero %}
@@ -147,8 +160,8 @@
       <tr>
         <th scope="col" class="models-col-toggle"><span class="models-sr">Providers panel</span></th>
         <th scope="col">Model</th>
-        <th scope="col" data-col="origin">Origin <span class="models-info" tabindex="0" role="img" aria-label="Where the model maker is based. Not where your requests run." title="Where the model maker is based. Not where your requests run.">i</span></th>
-        <th scope="col" data-col="privacy">Privacy <span class="models-info" tabindex="0" role="img" aria-label="The strongest privacy level available on at least one provider route." title="The strongest privacy level available on at least one provider route.">i</span></th>
+        <th scope="col" data-col="origin">Origin <button type="button" class="models-info" data-models-help="origin" aria-haspopup="dialog" aria-expanded="false" aria-label="What Origin means">i</button></th>
+        <th scope="col" data-col="privacy">Privacy <button type="button" class="models-info" data-models-help="privacy" aria-haspopup="dialog" aria-expanded="false" aria-label="What Privacy means">i</button></th>
         <th scope="col" data-col="providers" class="models-th-num"><button type="button" data-sort-key="providers">Providers</button></th>
         <th scope="col" data-col="in" class="models-th-num"><button type="button" data-sort-key="price">Input</button></th>
         <th scope="col" data-col="out" class="models-th-num"><button type="button" data-sort-key="output">Output</button></th>
@@ -305,23 +318,33 @@
       </div>
     </nav>
   </section>
-  {#- Label definitions and API notes, folded away on every screen size. #}
-  <details class="models-dev-notes">
-  <summary>For developers</summary>
+  {#- Privacy label definitions, always shown: the badge popovers link here. #}
+  <section class="models-privacy-levels" id="privacy-levels" aria-labelledby="privacy-levels-title">
+  <h2 id="privacy-levels-title">Privacy levels</h2>
   <div class="catalog-privacy-legend">
     <dl>
       <div><dt>Trusted</dt><dd>Verified routes from operators selected for operator physical security and reliability history.</dd></div>
       <div><dt>Verified</dt><dd>Attested provider compute, end-to-end encryption and explicit zero retention. Model identity and quantization are verified only when the route evidence identifies them.</dd></div>
-      <div><dt>ZDR</dt><dd>Zero data retention.</dd></div>
+      <div><dt>ZDR</dt><dd>Zero data retention: a provider retention commitment, separate from confidential compute.</dd></div>
       <div><dt>Open</dt><dd>The provider's data policy applies. No zero-retention or verified-compute guarantee.</dd></div>
     </dl>
     <p>Labels describe available provider routes, not every route. <a href="/docs#trusted-tier">Privacy routing</a></p>
   </div>
+  </section>
+  {#- API notes, folded away on every screen size. #}
+  <details class="models-dev-notes">
+  <summary>For developers</summary>
   <div class="model-catalog-note">
     <p><strong>API JSON remains</strong> at <code>{{ api_base_url }}/models</code> with an API key. Use <code>trustedrouter/auto</code> for general routing, <code>trustedrouter/eu</code> for EU-focused routes, or a privacy floor such as <code>trustedrouter/zdr</code> or <code>trustedrouter/e2e</code>.</p>
     <p>Prices are customer prices per one million tokens unless another billing unit is shown. Character-billed speech is labeled per million input characters; Gemini speech uses text-input and audio-output tokens. Cached input is shown only when a provider publishes a distinct cache-read rate. Filter open weights or browse <a href="/us-ai-models">US</a>, <a href="/eu-ai-models">European</a>, and <a href="/china-ai-models">Chinese</a> model guides.</p>
   </div>
   </details>
+  <div class="models-help" id="models-help" role="dialog" aria-labelledby="models-help-title" hidden data-models-help-popover>
+    <p class="models-help-title" id="models-help-title"></p>
+    <p class="models-help-text"></p>
+    <a class="models-help-link" href="#privacy-levels">All privacy levels</a>
+  </div>
+  <script type="application/json" id="models-help-data">{{ models_help|tojson }}</script>
 </section>
 {% endblock %}
 {% block body_scripts %}

@@ -651,5 +651,57 @@
     if (toggle) toggle.click();
   });
 
+  // Privacy badges and the (i) markers open one shared definition popover.
+  // Click, tap, Enter or Space opens it; Esc, a second click or a click
+  // elsewhere closes it, and focus returns to the control that opened it.
+  const help = explorer.querySelector("[data-models-help-popover]");
+  const helpData = (() => {
+    try { return JSON.parse(document.getElementById("models-help-data").textContent); } catch { return {}; }
+  })();
+  let helpOwner = null;
+  function closeHelp(returnFocus) {
+    if (!help || !helpOwner) return;
+    help.hidden = true;
+    helpOwner.setAttribute("aria-expanded", "false");
+    if (returnFocus) helpOwner.focus();
+    helpOwner = null;
+  }
+  function openHelp(owner) {
+    const entry = helpData[owner.dataset.modelsHelp];
+    if (!help || !entry) return;
+    if (helpOwner) closeHelp(false);
+    help.querySelector(".models-help-title").textContent = entry.title;
+    help.querySelector(".models-help-text").textContent = entry.text;
+    // Origin is not a privacy level, so its popover has no link to the privacy legend.
+    help.querySelector(".models-help-link").hidden = owner.dataset.modelsHelp === "origin";
+    help.hidden = false;
+    const box = owner.getBoundingClientRect();
+    const host = help.offsetParent ? help.offsetParent.getBoundingClientRect() : { left: 0, top: -window.scrollY };
+    const width = help.offsetWidth;
+    const left = Math.max(16, Math.min(box.left, document.documentElement.clientWidth - width - 16));
+    help.style.left = `${left - host.left}px`;
+    help.style.top = `${box.bottom - host.top + 8}px`;
+    owner.setAttribute("aria-expanded", "true");
+    helpOwner = owner;
+  }
+  if (help) {
+    explorer.addEventListener("click", (event) => {
+      const owner = event.target.closest("[data-models-help]");
+      if (!owner) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (helpOwner === owner) closeHelp(false);
+      else openHelp(owner);
+    });
+    document.addEventListener("click", (event) => {
+      if (helpOwner && !help.contains(event.target) && !event.target.closest("[data-models-help]")) closeHelp(false);
+    });
+    help.querySelector(".models-help-link").addEventListener("click", () => closeHelp(false));
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && helpOwner) closeHelp(true);
+    });
+    window.addEventListener("resize", () => closeHelp(false));
+  }
+
   render();
 })();
