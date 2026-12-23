@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from trusted_router.authorize_refusal_log import schema_site
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 
@@ -23,8 +24,8 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 MARKER = "do-not-log-this-value"
 
 
-def _client() -> tuple[TestClient, str]:
-    client = TestClient(create_app(Settings(environment="test"), init_observability=False))
+def _client(**settings: Any) -> tuple[TestClient, str]:
+    client = TestClient(create_app(Settings(environment="test", **settings), init_observability=False))
     created = client.post(
         "/v1/keys",
         headers={"x-trustedrouter-user": "alice@example.com"},
@@ -35,7 +36,10 @@ def _client() -> tuple[TestClient, str]:
 
 
 def _refusals(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("gateway.authorize_refused")]
+    lines = [r for r in caplog.records if r.getMessage().startswith("gateway.authorize_refused")]
+    for r in lines:
+        assert (r.name, r.levelno) == ("trusted_router.authorize_refusal_log", logging.INFO)
+    return [r.getMessage() for r in lines]
 
 
 def _authorize(client: TestClient, path: str, body: dict[str, Any]) -> Any:
@@ -99,4 +103,45 @@ def test_an_answered_authorize_and_other_routes_log_no_refusal(caplog: pytest.Lo
     other = client.post("/v1/keys", headers={"x-trustedrouter-user": "alice@example.com",
                                              "content-type": "application/json"}, content=b"{")
     assert other.status_code == 400, other.text
+    assert _refusals(caplog) == []
+
+
+def test_a_schema_location_outside_the_declared_fields_is_named_body() -> None:
+    assert schema_site({"loc": ("body", "not_a_field", MARKER), "type": "missing"}) == "schema:body:missing"
+    assert schema_site({"loc": ("body", "models", 0), "type": MARKER + " x"}) == "schema:models:unknown"
+
+
+def test_a_400_without_an_error_envelope_is_named_by_where_it_was_raised(caplog: pytest.LogCaptureFixture) -> None:
+    client, _ = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    refused = client.post("/internal/gateway/authorize", content=b'{"model": "\xff"}',
+                          headers={"content-type": "application/json"})
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["type"] == "http_error"
+    [line] = _refusals(caplog)
+    assert re.fullmatch(r"gateway\.authorize_refused status=400 type=http_error at=fastapi\.[\w.]+:\d+", line), line
+
+
+def test_an_answer_the_body_limit_replaced_is_not_logged_as_a_400(caplog: pytest.LogCaptureFixture) -> None:
+    client, key_hash = _client(max_request_body_bytes=64)
+    caplog.set_level(logging.INFO, logger="trusted_router")
+
+    def chunks() -> Any:
+        yield b'{"api_key_hash": "'
+        yield b"x" * 200
+
+    replaced = client.post("/internal/gateway/authorize", content=chunks(),
+                           headers={"content-type": "application/json"})
+    assert replaced.status_code == 413, replaced.text
+    assert _refusals(caplog) == []
+
+
+def test_another_status_answering_an_authorize_logs_no_refusal(caplog: pytest.LogCaptureFixture) -> None:
+    client, _ = _client()
+    caplog.set_level(logging.INFO, logger="trusted_router")
+    unknown = _authorize(client, "/internal/gateway/authorize", {
+        "api_key_hash": "key_not_one_we_issued", "model": "openai/gpt-4o-mini", "route_type": "chat.completions",
+        "estimated_input_tokens": 10, "max_output_tokens": 10, "idempotency_key": "unknown-key",
+    })
+    assert unknown.status_code not in (200, 400), unknown.text
     assert _refusals(caplog) == []

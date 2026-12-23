@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -26,6 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from trusted_router.analytics_sink import create_analytics_sink
+from trusted_router.authorize_refusal_log import note_refusal, raise_site, schema_site
 from trusted_router.axiom_config import init_axiom
 from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
@@ -134,49 +134,6 @@ if TYPE_CHECKING:
 
 # Storage-level 503s leave no other trace: the request log shows a bare 503.
 _storage_error_logger = logging.getLogger(__name__)
-
-# A 400 refusing an internal authorize otherwise leaves only its status: the
-# edge's decide shadow pages on one it would have answered
-# (edge_would_admit_python_refused, docs/runbooks/fastpath-alerts.md), and
-# this line names the check that refused. It logs where Python refused, never
-# a value from the request.
-_GATEWAY_AUTHORIZE_PATHS = frozenset({"/internal/gateway/authorize", "/v1/internal/gateway/authorize"})
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def _raise_site(exc: BaseException) -> str:
-    """The deepest line of this package the exception came through: the line
-    that raised it."""
-    site = "unknown"
-    tb = exc.__traceback__
-    while tb is not None:
-        path = tb.tb_frame.f_code.co_filename
-        if path.startswith(_PACKAGE_DIR + os.sep):
-            site = f"{os.path.relpath(path, os.path.dirname(_PACKAGE_DIR))}:{tb.tb_lineno}"
-        tb = tb.tb_next
-    return site
-
-
-def _schema_site(error: dict[str, Any]) -> str:
-    """The request field the schema refused and pydantic's error type: only a
-    field the authorize schema declares, so a key or value from the request
-    never reaches the line."""
-    from trusted_router.schemas import GatewayAuthorizeRequest
-
-    parts = [part for part in error.get("loc", ()) if part != "body"]
-    field = parts[0] if parts and parts[0] in GatewayAuthorizeRequest.model_fields else "body"
-    kind = error.get("type")
-    return f"schema:{field}:{kind if isinstance(kind, str) and kind.isidentifier() else 'unknown'}"
-
-
-def _log_authorize_refusal(scope: Any, status: int, error_type: Any, site: str) -> None:
-    if status == 400 and scope.get("path") in _GATEWAY_AUTHORIZE_PATHS:
-        _storage_error_logger.info(
-            "gateway.authorize_refused status=%d type=%s at=%s",
-            status,
-            error_type if isinstance(error_type, str) else "unknown",
-            site,
-        )
 
 _APP_CONSOLE_HANDLER_MARKER = "_trusted_router_app_console"
 _ACQUISITION_CLOUD_FIELDS = (
@@ -849,14 +806,16 @@ def create_app(
             location = (exc.headers or {}).get("Location")
             if location:
                 return RedirectResponse(url=location, status_code=exc.status_code)
-        if isinstance(exc.detail, dict) and "error" in exc.detail:
-            error = exc.detail["error"]
-            _log_authorize_refusal(
-                request.scope,
-                exc.status_code,
-                error.get("type") if isinstance(error, dict) else None,
-                _raise_site(exc),
-            )
+        detail = exc.detail
+        enveloped = isinstance(detail, dict) and "error" in detail
+        error = detail.get("error") if isinstance(detail, dict) else None
+        note_refusal(
+            request,
+            exc.status_code,
+            (error.get("type") if isinstance(error, dict) else None) if enveloped else ErrorType.HTTP_ERROR,
+            lambda: raise_site(exc),
+        )
+        if enveloped:
             return JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers)
         if exc.status_code == 404 and _is_public_html_request(request):
             headers = dict(exc.headers or {})
@@ -900,7 +859,7 @@ def create_app(
         first = exc.errors()[0] if exc.errors() else {}
         loc = ".".join(str(part) for part in first.get("loc", []) if part != "body") or "body"
         message = first.get("msg") or "Invalid request body"
-        _log_authorize_refusal(request.scope, 400, ErrorType.BAD_REQUEST, _schema_site(first))
+        note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))
         return error_response(400, f"{loc}: {message}", ErrorType.BAD_REQUEST)
 
     def _log_storage_503(request: Request, exc: Exception, event: str) -> None:

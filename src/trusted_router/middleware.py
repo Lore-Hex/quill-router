@@ -38,6 +38,7 @@ from trusted_router.acquisition import (
     set_attribution_cookie,
 )
 from trusted_router.auth import get_authorization_bearer
+from trusted_router.authorize_refusal_log import AuthorizeRefusalLog
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
     control_domain_for_hostname,
@@ -198,6 +199,9 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         max_concurrent_bodies=settings.max_concurrent_request_bodies,
         read_timeout_seconds=settings.request_body_read_timeout_seconds,
     )
+    # Outside the body limit, so an answer the limit replaced (a 413, a 408) is
+    # not logged as the 400 the application had built.
+    app.add_middleware(AuthorizeRefusalLog)
     ingress_rate_limits = InMemoryRateLimits(lock=threading.RLock())
     federation_settlement_tokens = tuple(
         parse_settlement_inbound_tokens(settings.federation_settlement_inbound_tokens)
