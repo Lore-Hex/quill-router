@@ -3259,7 +3259,7 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 		})
 	})
 
-	t.Run("blocked default timing writer holding standard logger mutex does not block proxy errors", func(t *testing.T) {
+	t.Run("blocked default timing writer does not block proxy errors", func(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -3295,7 +3295,8 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 		}
 		upTr := &http.Transport{DisableCompression: true, DialContext: upPipe.dial}
 
-		// Logf is nil, so New uses the default log.Printf on the standard logger.
+		// Logf is nil, so New writes pass timing through a logger of its own on
+		// the standard logger's writer.
 		e, err := New(Config{Token: token, Upstream: target, Boots: b, Transport: upTr})
 		if err != nil {
 			t.Fatal(err)
@@ -3332,7 +3333,7 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 		}
 
 		// Pass 1 logs a slow line through the default timing writer, which
-		// acquires the standard logger's mutex and blocks inside bw.Write.
+		// holds the timing logger's own lock while it blocks inside bw.Write.
 		resp, err := client.Do(newReq())
 		if err != nil {
 			t.Fatal(err)
@@ -3343,11 +3344,12 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 		select {
 		case <-bw.entered:
 		case <-time.After(15 * time.Second):
-			t.Fatal("default timing writer did not enter blocked standard logger")
+			t.Fatal("default timing writer did not enter its blocked writer")
 		}
 
-		// With the standard logger's mutex held, four aborted requests trigger
-		// ReverseProxy body-copy error logs; none may block.
+		// With the timing line held, four aborted requests trigger
+		// ReverseProxy body-copy error logs on the standard logger; none may
+		// block.
 		abortUpstream.Store(true)
 		for i := range 4 {
 			done := make(chan error, 1)
@@ -3368,7 +3370,7 @@ func TestProxyErrorLogDoesNotBlockRequests(t *testing.T) {
 					t.Fatalf("aborted request %d failed: %v", i+1, err)
 				}
 			case <-time.After(15 * time.Second):
-				t.Fatalf("aborted request %d blocked on standard logger while timing writer held it", i+1)
+				t.Fatalf("aborted request %d blocked while the timing writer was held", i+1)
 			}
 		}
 
@@ -6297,7 +6299,10 @@ func TestRetryResetsEarlierAttemptTiming(t *testing.T) {
 		})
 	})
 
-	t.Run("python's time before a retry stays python's", func(t *testing.T) {
+	// Whether Python saw an attempt Go's transport retried cannot be told
+	// from the edge, so the attempt's time is the connection's: added may
+	// overstate it, never understate it.
+	t.Run("python's time before a retry counts as the connection's", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			var dropped atomic.Bool
 			upstream, upPipe := newPipeServer(10989, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6370,16 +6375,16 @@ func TestRetryResetsEarlierAttemptTiming(t *testing.T) {
 				t.Fatal("python never dropped the first attempt")
 			}
 			c := e.SettlePassCounts()
-			if c.Passes != 2 || c.Added["le_5ms"] != 2 || c.Status["200"] != 2 {
-				t.Fatalf("settle counts = %+v, want two 200 passes in le_5ms", c)
+			if c.Passes != 2 || c.Added["le_5ms"] != 1 || c.Added["gt_1s"] != 1 || c.Status["200"] != 2 {
+				t.Fatalf("settle counts = %+v, want two 200 passes, one in le_5ms and one in gt_1s", c)
 			}
 			slow := logs.with(settleSlowPrefix)
 			if len(slow) != 2 {
 				t.Fatalf("settle slow lines = %v, want 2", slow)
 			}
 			f := fields(t, slow[1])
-			if ms(t, f, "python_ms") != 1200 || ms(t, f, "conn_ms") != 0 || ms(t, f, "total_ms") != 1200 {
-				t.Fatalf("retried settle = %v, want python_ms=1200 conn_ms=0 total_ms=1200", f)
+			if ms(t, f, "conn_ms") != 1200 || ms(t, f, "python_ms") != 0 || ms(t, f, "total_ms") != 1200 {
+				t.Fatalf("retried settle = %v, want conn_ms=1200 python_ms=0 total_ms=1200", f)
 			}
 		})
 	})
@@ -11116,14 +11121,17 @@ func TestAPassKeepsTheCallerAsItWasWhenItsOutcomeWasKnown(t *testing.T) {
 	})
 }
 
-// lockCheckingCtx is a request context that records whether the pass's lock
-// was held when the caller's state was read from it: read under the lock, a
-// cancellation while the reader waited for the lock would change the state.
+// lockCheckingCtx is a request context that records which locks were held
+// when the caller's state was read from it. Read under the pass's lock, a
+// cancellation while the reader waited for that lock would change the state;
+// read outside the caller's lock, two outcomes could keep their readings out
+// of the order they took them.
 type lockCheckingCtx struct {
 	context.Context
 	p           *passTrace
 	reads       int
 	readsLocked int
+	readsLoose  int
 }
 
 func (c *lockCheckingCtx) Err() error {
@@ -11132,6 +11140,10 @@ func (c *lockCheckingCtx) Err() error {
 		c.p.mu.Unlock()
 	} else {
 		c.readsLocked++
+	}
+	if c.p.callerMu.TryLock() {
+		c.p.callerMu.Unlock()
+		c.readsLoose++
 	}
 	return c.Context.Err()
 }
@@ -11179,9 +11191,13 @@ func TestTheCallerIsReadWithoutThePassLock(t *testing.T) {
 					headers: now, status: http.StatusOK}
 				ctx := &lockCheckingCtx{Context: context.Background(), p: p}
 				c.outcome(p, ctx)
+				if early := ctx.reads; c.name != "the pass's end" && early == 0 {
+					t.Fatal("the outcome did not read the caller's state")
+				}
 				pt.finish(p, ctx, false)
-				if ctx.reads == 0 || ctx.readsLocked != 0 {
-					t.Fatalf("caller state read %d times, %d with the pass's lock held", ctx.reads, ctx.readsLocked)
+				if ctx.reads == 0 || ctx.readsLocked != 0 || ctx.readsLoose != 0 {
+					t.Fatalf("caller state read %d times, %d with the pass's lock held, %d without the caller's lock",
+						ctx.reads, ctx.readsLocked, ctx.readsLoose)
 				}
 			})
 		})
@@ -11246,4 +11262,69 @@ func TestThePassEndReadsTheCallerBeforeItsEndTime(t *testing.T) {
 			t.Fatalf("counts = %+v, want one aborted pass, cut", got)
 		}
 	})
+}
+
+// TestARejectedUpgradeTakesTheCallerWhenPythonAnswers checks that a 101 the
+// proxy will not switch to takes the caller's state when Python's answer
+// returns, before the proxy builds its own answer and reaches its
+// ErrorHandler, and that a 101 it switches to does not.
+func TestARejectedUpgradeTakesTheCallerWhenPythonAnswers(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		upgrade  string
+		writable bool
+		rejected bool
+	}{
+		{"another protocol", "other", true, true},
+		{"an unprintable protocol", "echo\x01", true, true},
+		{"a body that cannot be written", "echo", false, true},
+		{"the protocol asked for", "ECHO", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				pt := newPassTimer((&logLines{}).logf, time.Now, "0123456789abcdef", 0, time.Minute)
+				e := &Edge{passes: pt}
+				t.Cleanup(e.FlushPasses)
+				now := time.Now()
+				p := &passTrace{timer: pt, arrived: now, forwarded: now}
+				ctx, cancel := context.WithCancel(context.WithValue(context.Background(), passKey{}, p))
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://python.internal"+settlePath, http.NoBody)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "echo")
+				var body io.ReadCloser = io.NopCloser(strings.NewReader(""))
+				if c.writable {
+					a, b := net.Pipe()
+					t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+					body = a
+				}
+				header := http.Header{"Connection": {"Upgrade"}, "Upgrade": {c.upgrade}}
+				tr := tracedTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: header, Body: body}, nil
+				})}
+				if _, err := tr.RoundTrip(req); err != nil {
+					t.Fatal(err)
+				}
+				p.callerMu.Lock()
+				known := p.callerDoneKnown
+				p.callerMu.Unlock()
+				if known != c.rejected {
+					t.Fatalf("caller taken when Python answered = %v, want %v", known, c.rejected)
+				}
+				if !c.rejected {
+					return
+				}
+				// The caller leaves before the proxy's ErrorHandler runs.
+				cancel()
+				p.markAnswerDropped(ctx)
+				pt.finish(p, ctx, false)
+				if got := e.PassCounts(); got.Passes != 1 || got.Aborted != 1 || got.Cut != 1 {
+					t.Fatalf("counts = %+v, want one aborted pass, cut", got)
+				}
+			})
+		})
+	}
 }

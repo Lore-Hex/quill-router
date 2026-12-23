@@ -601,10 +601,11 @@ and the read of the request's headers fall outside every phase: a small
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
     `python_ms` (request written to Python's final response headers, less
-    the time the edge spent forwarding a 1xx answer to the caller meanwhile,
-    and, when Go's transport retried after Python closed a connection
-    without answering, the earlier attempt's time from its written request
-    to the retry)
+    the time the edge spent forwarding a 1xx answer to the caller meanwhile;
+    when Go's transport retried a request, the earlier attempt's time is in
+    `conn_ms`, Python's own work before it closed the connection included,
+    since the edge cannot tell whether Python saw it, so `added` may
+    overstate such a pass but never understates it)
     and `response_ms` (the final headers to the answer written back, or to
     the abort, plus that 1xx forwarding). A phase whose end never came takes
     the rest.
@@ -702,8 +703,10 @@ and the read of the request's headers fall outside every phase: a small
     write (below 100 or above 999) counts as `none`: the caller gets no
     answer. `cut` counts the passes that were
     aborted or ended with `none` while the caller had not gone (its request's
-    context not done, no write to it failed, both read before the pass's own
-    lock is taken) when the pass's outcome was first known: when the call to Python failed, when a read of Python's answer
+    context not done, no write to it failed, read before the pass's own lock
+    is taken, and the first outcome's reading kept) when the pass's outcome
+    was first known, a 101 the proxy will not switch to included as soon as
+    Python's answer returns: when the call to Python failed, when a read of Python's answer
     failed, when Python's status could not be written, when the proxy
     dropped Python's answer, or else when the pass ended. A 101 answer's
     tunnel, which Go's proxy copies itself, counts the pass aborted when a
