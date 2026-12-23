@@ -1993,12 +1993,12 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="OpenRouter-Compatible Batch API Quickstart",
         description=(
             "Submit OpenRouter-compatible inline batches through the attested "
-            "TrustedRouter gateway and poll encrypted results by batch ID."
+            "TrustedRouter gateway and poll their results by batch ID."
         ),
         faq_items=(
             (
                 "Does TrustedRouter support the OpenRouter Batch API?",
-                "Yes. Submit an inline request to POST /api/beta/batches, then poll GET /api/beta/batches/{id} with the same API key. Switch the hostname and API key in an existing compatible integration; no JSONL upload is required.",
+                "Yes. Submit an inline request to POST /api/beta/batches, then poll GET /api/beta/batches/{id} with the same API key. Switch the hostname and API key in an existing compatible integration; no JSONL upload is required. An integration switched this way sends unsealed batches; sealed batches have their own request format, described under Sealed batches on this page.",
             ),
             (
                 "Which endpoints can I use in a batch?",
@@ -2006,7 +2006,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Does the Batch API retain prompts and outputs?",
-                "Batch is an opt-in encrypted-retention mode. Artifacts are encrypted inside the attested gateway and automatically deleted after 30 days. Eligible provider-native execution has an additional provider retention boundary; review the retention and eligibility details on this page before submitting confidential content.",
+                "Batch is an opt-in encrypted-retention mode. An unsealed batch's artifacts are encrypted inside the attested gateway; a sealed batch's requests are sealed on your machine and its answers to your key, as described under Sealed batches on this page. Each stored part of a batch becomes eligible for automatic deletion 30 days after it was written, and storage deletes it at some time after that. Eligible provider-native execution, which is never sealed, has an additional provider retention boundary; review the retention and eligibility details on this page before submitting confidential content.",
             ),
         ),
     ),
