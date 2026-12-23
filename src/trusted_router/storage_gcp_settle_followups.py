@@ -33,6 +33,12 @@ from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 
 # How long a claim holds its rows.
 CLAIM_SECONDS = 300
+# How long a row asked for again while it was checked waits before it may be
+# claimed again: about a drain pass's interval. A busy workspace's batches ask
+# for its row again all the time; without the wait every look of every worker
+# claims it again, and those transactions queue on the row with each batch. Its
+# next check then takes all that the batches asked meanwhile.
+ASKED_AGAIN_SECONDS = 5
 # How many shards tr_settle_followup.due_shard splits pending rows across.
 DUE_SHARDS = 16
 
@@ -282,7 +288,8 @@ def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) ->
     if not end.failed:
         row.update(due_at=None, pending_since=None)
     if again:
-        row.update(due_at=now, pending_since=row["pending_since"] or now)
+        row.update(due_at=now, pending_since=row["pending_since"] or now,
+                   claimed_until=now + timedelta(seconds=ASKED_AGAIN_SECONDS))
         return "asked_again"
     if end.failed:
         row["due_at"] = now + end.retry_after
