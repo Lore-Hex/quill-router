@@ -52,6 +52,7 @@ from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICT
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
+from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
@@ -1547,9 +1548,11 @@ def endpoint_matches_provider(
     endpoint: ModelEndpoint, prefs: RoutePreferences, privacy_requirements: frozenset[int],
 ) -> bool:
     """Hard provider constraints that can be checked before fetching a price."""
+    # Match the public pin without changing the identity passed to the gateway.
+    listed = listing_provider(endpoint)
     return (
-        (not prefs.only or endpoint.provider in prefs.only)
-        and endpoint.provider not in prefs.ignore
+        (not prefs.only or listed in prefs.only)
+        and endpoint.provider not in prefs.ignore and listed not in prefs.ignore
         and (prefs.usage_type is None or endpoint.usage_type == prefs.usage_type)
         and _provider_matches_jurisdiction(PROVIDERS[endpoint.provider], prefs.provider_jurisdiction)
         and all(endpoint_meets_privacy_requirement(endpoint, req) for req in privacy_requirements)

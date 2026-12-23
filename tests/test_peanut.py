@@ -36,6 +36,8 @@ def test_peanut_single_local_trusted_route() -> None:
     assert ep.upstream_id == "vertex-0.6-15m-instruct-q4-0"
     row = model_to_openrouter_shape(MODELS[PEANUT_ID])
     assert row["trustedrouter"]["privacy_tier_label"] == "Trusted"
+    assert row["trustedrouter"]["provider"] == "hixtube"
+    assert row["trustedrouter"]["endpoints"][0]["provider_name"] == "Hixtube"
     assert row["trustedrouter"]["endpoints"][0]["privacy_tier"] == 4
     assert row["pricing"] == {"prompt": "0.00000001", "completion": "0.00000001"}
     assert row["trustedrouter"]["published_prompt_price_microdollars_per_million_tokens"] == 10_000
@@ -56,11 +58,36 @@ def test_peanut_single_local_trusted_route() -> None:
         {"model": "vertex-0.6-15m-instruct-q4-0"},
         {"models": [PEANUT_ID]},
         {"model": PEANUT_ID, "models": ["trustedrouter/auto"]},
-        {"model": PEANUT_ID, "provider": {"only": ["hixtube"]}},
+        {"model": PEANUT_ID, "provider": {"ignore": ["hixtube"]}},
+        {"model": PEANUT_ID, "provider": {"only": ["trustedrouter"]}},
+        {"model": PEANUT_ID, "provider": {"only": ["hixtube"], "usage": "byok"}},
+        {"model": PEANUT_ID, "provider": {"only": ["maple"]}},
         {"models": ["trustedrouter/auto", PEANUT_ID]},
     ):
         with pytest.raises(HTTPException):
             chat_route_endpoint_candidates(request, Settings())
+
+
+def test_peanut_listing_and_provider_page(client) -> None:
+    page = client.get("/models/hixtube/peanut")
+    assert page.status_code == 200
+    assert 'id="provider-hixtube"' in page.text and 'href="/providers/hixtube"' in page.text
+    assert "378 ms" in page.text and "83 output tokens/s" in page.text
+    assert "TrustedRouter serves this model through TrustedRouter" not in page.text
+    page = client.get("/providers/hixtube")
+    assert page.status_code == 200
+    assert 'href="/models/hixtube/peanut"' in page.text
+    assert "Trusted on Hixtube Peanut only" in page.text
+    assert "Finland (EU)" not in page.text and "Bring your own Hixtube key" not in page.text
+    assert "hixtube/peanut" not in client.get("/providers/trustedrouter").text
+    listing = client.get("/v1/models/hixtube/peanut/endpoints")
+    assert listing.status_code == 200
+    [row] = listing.json()["data"]
+    assert (row["provider"], row["name"]) == ("hixtube", "Hixtube")
+    assert row["endpoint_id"] == PEANUT_ENDPOINT
+    info = row["trustedrouter"]
+    assert info["privacy_tier"] == 4 and not info["byok_available"]
+    assert "Finland (EU)" not in info["inference_location"]["provider_declared_locations"]
 
 
 def test_peanut_does_not_trust_the_namespace_or_other_credentials() -> None:
@@ -117,14 +144,16 @@ def test_peanut_authorization_requires_the_actual_gateway_origin(origin: str | N
     assert [ep.id for _, ep in resolved.candidates] == ([PEANUT_ENDPOINT] if allowed else [])
 
 
-def test_peanut_trusted_gateway_authorization_and_settlement() -> None:
+@pytest.mark.parametrize("pin", [None, "hixtube"])
+def test_peanut_trusted_gateway_authorization_and_settlement(pin: str | None) -> None:
     client, key = _client_and_key()
     request = {
         "api_key_hash": key["hash"], "model": PEANUT_ID,
         "route_type": "chat.completions", "region": "us-central1",
         "estimated_input_tokens": 100, "max_output_tokens": 256,
         "requested_parameters": ["max_tokens"], "input_modalities": ["text"],
-        "provider": {"min_privacy": "trusted", "allow_fallbacks": False, "data_collection": "deny"},
+        "provider": {"min_privacy": "trusted", "allow_fallbacks": False, "data_collection": "deny",
+                     **({"only": [pin]} if pin else {})},
     }
     response = client.post("/v1/internal/gateway/authorize", json=request)
     assert response.status_code == 200

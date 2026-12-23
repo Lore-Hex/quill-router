@@ -45,10 +45,12 @@ def test_unreviewed_provider_stays_unknown_despite_jurisdiction_or_privacy() -> 
 
 def test_hixtube_location_does_not_imply_attestation_or_gateway_residency() -> None:
     claim = provider_inference_locations("hixtube")
-    assert claim.locations == ("Finland (EU)",)
-    assert "not hardware-attested" in claim.declaration
-    assert "does not pin TrustedRouter gateway geography" in claim.trustedrouter_pinning
-    assert "No provider-side geographic failover" in claim.routing
+    assert claim.locations == ("United States", "Netherlands")
+    assert "not a country-specific residency commitment" in claim.declaration
+    assert "does not select a gateway region" in claim.trustedrouter_pinning
+    assert "Hixtube Peanut only" in claim.scope
+    assert not inference_location_metadata("hixtube", "another/model")["provider_declared_locations"]
+    assert inference_location_metadata("hixtube", "hixtube/peanut")["region_pinning_enforced"] is False
     assert not PROVIDERS["hixtube"].provider_confidential_compute
     assert not PROVIDERS["hixtube"].provider_e2ee
 
