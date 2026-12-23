@@ -59,16 +59,13 @@ twice. In a rollout, a revision
 that knows of other routes discovers once more in the same hour, and a
 discovery still running when the next hour begins can overlap the next one.
 Discovery reads what operational analytics holds, which takes in use
-asynchronously, from one replica, which may be behind the others by up to the
-delay the ClickHouse load balancer allows (five minutes, by the health check
-in `scripts/deploy/clickhouse-node-config/tr-health.xml`, plus the time the
-check takes to see it). A workspace is told when its use of the route has been
-in operational analytics for longer than that delay when an hour's pass
-discovers, that pass completes (its sends included), and that hour is before
-the notices stop, an hour before the cutover. Use that reaches operational
-analytics later than that before the last discovery before they stop is not
-told: a first use in the last hour or so before then, or one held up in
-ingestion. A pass whose process ends before it completes,
+asynchronously, from whichever ClickHouse replica answers the read
+(`clickhouse_endpoints.py`), which can be behind the others. A workspace is
+told when its use of the route is on the replica that answers an hour's
+discovery, that pass completes (its sends included), and that hour is before
+the notices stop, an hour before the cutover. Use not yet on the replica that
+answers the last discovery before they stop is not told: a first use in the
+last hour or so before then, or one held up in ingestion or replication. A pass whose process ends before it completes,
 or whose three attempts fail, leaves the next hour to try, which in the last
 hour before the notices stop is too late. Discovery at every start would catch some of
 that, but that is what overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so an hour

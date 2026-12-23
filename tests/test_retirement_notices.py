@@ -406,16 +406,16 @@ def test_a_pass_that_fails_after_its_claims_sends_nothing_twice(setup_notice, mo
     second_user = STORE.ensure_user("second@example.com", email_verified=True)
     second = STORE.create_workspace(second_user.id, "Second")
     case.analytics.route_workspaces.return_value = [case.workspace.id, second.id]
-    claim = STORE.target.claim_retirement_notices
+    claim = type(STORE.target).claim_retirement_notices
     claims: list[str] = []
 
-    def store_fails_on_the_second_claim(workspace_id, *args, **kwargs):
+    def store_fails_on_the_second_claim(store, workspace_id, *args, **kwargs):
         claims.append(workspace_id)
         if len(claims) == 2:
             raise RuntimeError("store unavailable")
-        return claim(workspace_id, *args, **kwargs)
+        return claim(store, workspace_id, *args, **kwargs)
 
-    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_second_claim)
+    monkeypatch.setattr(type(STORE.target), "claim_retirement_notices", store_fails_on_the_second_claim)
     # The retry finds the first workspace's notices claimed and sends the rest;
     # the pass counts what each attempt sent.
     assert run(case).sent == 2
@@ -450,16 +450,16 @@ def test_a_retry_after_the_notices_stopped_sends_nothing(setup_notice, monkeypat
     elapsed = [0.0]
     monkeypatch.setattr(notices, "pass_clock", lambda: elapsed[0])
     case.sleep.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
-    claim = STORE.target.claim_retirement_notices
+    claim = type(STORE.target).claim_retirement_notices
     claims: list[str] = []
 
-    def store_fails_on_the_first_claim(workspace_id, *args, **kwargs):
+    def store_fails_on_the_first_claim(store, workspace_id, *args, **kwargs):
         claims.append(workspace_id)
         if len(claims) == 1:
             raise RuntimeError("store unavailable")
-        return claim(workspace_id, *args, **kwargs)
+        return claim(store, workspace_id, *args, **kwargs)
 
-    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_first_claim)
+    monkeypatch.setattr(type(STORE.target), "claim_retirement_notices", store_fails_on_the_first_claim)
     # The retry comes a minute later, when the cutover is under an hour away.
     assert run(case) == notices.RetirementNoticePassResult(workspaces=1)
     assert claims == [case.workspace.id]
@@ -474,23 +474,23 @@ def test_a_retry_counts_the_time_before_the_hour_claim(setup_notice, monkeypatch
     elapsed = [0.0]
     monkeypatch.setattr(notices, "pass_clock", lambda: elapsed[0])
     case.sleep.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
-    hold = STORE.target.record_webhook_event_once
+    hold = type(STORE.target).record_webhook_event_once
 
-    def slow_hour_claim(*args, **kwargs):
+    def slow_hour_claim(store, *args, **kwargs):
         elapsed[0] += claim_seconds
-        return hold(*args, **kwargs)
+        return hold(store, *args, **kwargs)
 
-    claim = STORE.target.claim_retirement_notices
+    claim = type(STORE.target).claim_retirement_notices
     claims: list[str] = []
 
-    def store_fails_on_the_first_claim(workspace_id, *args, **kwargs):
+    def store_fails_on_the_first_claim(store, workspace_id, *args, **kwargs):
         claims.append(workspace_id)
         if len(claims) == 1:
             raise RuntimeError("store unavailable")
-        return claim(workspace_id, *args, **kwargs)
+        return claim(store, workspace_id, *args, **kwargs)
 
-    monkeypatch.setattr(STORE.target, "record_webhook_event_once", slow_hour_claim)
-    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_first_claim)
+    monkeypatch.setattr(type(STORE.target), "record_webhook_event_once", slow_hour_claim)
+    monkeypatch.setattr(type(STORE.target), "claim_retirement_notices", store_fails_on_the_first_claim)
     # The notices stop 62 s after the pass's time. The retry begins the hour
     # claim's time plus a minute after it: before the stop after a 1 s claim,
     # after it after a 3 s one.
