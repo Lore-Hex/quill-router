@@ -711,7 +711,7 @@ and the read of the request's headers fall outside every phase: a small
   writes no totals line. The edge serves, and the node takes its ring
   row, only once its writes of the three start lines have returned. A
   node whose lines never come fails at `StartStall`, and one that comes to
-  its ring join only after a quarter of `StartStall` (15 s), its lines late
+  its ring join at or after a quarter of `StartStall` (15 s), its lines late
   or anything else, fails there; neither takes its ring row, and it then
   exits as a stalled start does, whether or not its standard error still
   drains. A stop (`SIGTERM` or
@@ -1262,7 +1262,7 @@ deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
 the process had not started within its limit`, as does a node with an
-edge that comes to its ring join only after a quarter of it (`(15s,
+edge that comes to its ring join at or after a quarter of it (`(15s,
 before the ring join)`), and either exits within `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
 later read succeeds. A node that restarts again and again with one of these
