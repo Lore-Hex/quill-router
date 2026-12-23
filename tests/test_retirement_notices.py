@@ -377,16 +377,51 @@ def test_preview_reads_nothing_after_the_days_preview(setup_notice):
     assert case.analytics.route_workspaces.call_count == 2
 
 
-def test_failed_discovery_is_retried_in_a_later_hour(setup_notice):
+def test_a_failed_discovery_leaves_the_hour_to_the_next_pass(setup_notice):
     case = setup_notice
     case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]
     with pytest.raises(RuntimeError, match="analytics unavailable"):
         run(case)
-    # The failed hour stays claimed, so other starts in it do not pile on.
-    assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
-    assert case.analytics.route_workspaces.call_count == 1
-    assert run(case, now=NOW + timedelta(hours=1)).sent == 1
+    # The next pass in the hour, on any instance, discovers again; once one
+    # has, the hour's others read nothing.
+    assert run(case, now=NOW + timedelta(minutes=7)).sent == 1
     assert case.analytics.route_workspaces.call_count == 2
+    assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 2
+
+
+def test_an_hour_starts_at_most_three_discoveries(setup_notice):
+    case = setup_notice
+    case.analytics.route_workspaces.side_effect = RuntimeError("analytics unavailable")
+    for minute in range(3):
+        with pytest.raises(RuntimeError, match="analytics unavailable"):
+            run(case, now=NOW + timedelta(minutes=minute))
+    assert run(case, now=NOW + timedelta(minutes=30)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 3
+    case.analytics.route_workspaces.side_effect = None
+    assert run(case, now=NOW + timedelta(hours=1)).sent == 1
+
+
+def test_a_pass_that_fails_after_its_claims_sends_nothing_twice(setup_notice, monkeypatch):
+    case = setup_notice
+    second_user = STORE.ensure_user("second@example.com", email_verified=True)
+    second = STORE.create_workspace(second_user.id, "Second")
+    case.analytics.route_workspaces.return_value = [case.workspace.id, second.id]
+    claim = STORE.target.claim_retirement_notices
+    claims: list[str] = []
+
+    def store_fails_on_the_second_claim(workspace_id, *args, **kwargs):
+        claims.append(workspace_id)
+        if len(claims) == 2:
+            raise RuntimeError("store unavailable")
+        return claim(workspace_id, *args, **kwargs)
+
+    monkeypatch.setattr(STORE.target, "claim_retirement_notices", store_fails_on_the_second_claim)
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        run(case)
+    assert len(case.email.messages) == 1
+    assert run(case, now=NOW + timedelta(minutes=10)).sent == 1
+    assert sorted(message.to for message in case.email.messages) == ["owner@example.com", "second@example.com"]
 
 
 def test_partial_analytics_discovery_is_not_sent_or_claimed(setup_notice, monkeypatch):

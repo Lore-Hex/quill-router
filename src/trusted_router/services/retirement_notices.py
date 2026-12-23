@@ -38,6 +38,9 @@ log = logging.getLogger(__name__)
 
 _REMAINING_SHOWN = 4
 _DISCOVERY_EVENT = "retirement_notice_discovery"
+_DISCOVERY_FAILED_EVENT = "retirement_notice_discovery_failed"
+# Discoveries an hour may start, the first and one after each that failed.
+_DISCOVERY_ATTEMPTS = 3
 # Each control instance runs the pass this often, and one discovers in each
 # UTC hour for the fleet. Notices stop an hour before a cutover (see `due`), so
 # a workspace first seen in one hour is told in the next.
@@ -346,8 +349,8 @@ def run_retirement_notice_pass(
     # days of activity per due model, so a pass claims the UTC hour (per mode
     # and set of due routes) before it reads, and one instance discovers in
     # each hour. Sends stay claimed at most once (the preview per day, each
-    # notice per workspace); a failed or cut-short pass leaves the next hour
-    # to try again. The preview needs one discovery a day.
+    # notice per workspace); a pass that fails leaves the hour to the next
+    # pass in it (_claim_discovery). The preview needs one discovery a day.
     if settings.retirement_notices_mode == "preview" and STORE.webhook_event_recorded(
         "retirement_notice_preview", current.date().isoformat()
     ):
@@ -367,8 +370,35 @@ def run_retirement_notice_pass(
         for retirement, models in routes
     ).encode()).hexdigest()[:16]
     hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}|{inventory}"
-    if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
+    attempt = _claim_discovery(hour)
+    if attempt is None:
         return RetirementNoticePassResult()
+    try:
+        return _discover_and_send(settings, current, routes, analytics, email_service)
+    except Exception:
+        # The hour is the fleet's: a pass that fails says so, and the next
+        # pass in the hour, on any instance, takes the hour's next attempt.
+        # Notices it claimed stay claimed, so a retry sends nothing twice.
+        STORE.record_webhook_event_once(_DISCOVERY_FAILED_EVENT, f"{hour}|{attempt}")
+        raise
+
+
+def _claim_discovery(hour: str) -> int | None:
+    """The hour's attempt this pass discovers in, or None if another has it."""
+    for attempt in range(_DISCOVERY_ATTEMPTS):
+        key = f"{hour}|{attempt}"
+        if STORE.record_webhook_event_once(_DISCOVERY_EVENT, key):
+            return attempt
+        if not STORE.webhook_event_recorded(_DISCOVERY_FAILED_EVENT, key):
+            return None
+    return None
+
+
+def _discover_and_send(
+    settings: Settings, current: datetime,
+    routes: list[tuple[_Retirement, list[str]]],
+    analytics: OperationalAnalyticsClient | None, email_service: EmailService | None,
+) -> RetirementNoticePassResult:
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
         user=settings.operational_analytics_clickhouse_user,
