@@ -818,7 +818,10 @@ and wait until no keyed order is open and every keyed release is applied.
   it went with it, and nothing comes back. A counter that counts less than
   the order booked to it was changed by something else (a repair): nothing
   comes off it, since what is left may be what the order did spend, and it
-  is logged (`pool_budget.counter_below_booking`). What no shard can take is
+  is logged (`pool_budget.counter_below_booking`). The check compares one
+  order's booking with the whole counter, so other open orders' usage on the
+  same counter can hide a repair that lowered it; nothing in normal operation
+  lowers usage, so it needs earlier damage. What no shard can take is
   logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
