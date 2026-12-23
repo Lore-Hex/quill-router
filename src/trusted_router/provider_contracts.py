@@ -1,5 +1,9 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+PEANUT_ID = "hixtube/peanut"
+PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
+PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
+
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
 MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
@@ -541,6 +545,7 @@ USAGE_TRAILER_ROUTES = frozenset(
     (provider, "deepseek/deepseek-v4.1-flash-1017") for provider in ("cloudflare-workers-ai", "neurometric")
 )
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    ("trustedrouter", PEANUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
