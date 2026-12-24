@@ -14,6 +14,10 @@ pause it committed is such a dated cooldown (``timed_cooldown``); only then
 does the error say so. An undated error pause (the cooldown column missing
 during an upgrade) and every other stop say the offer was turned off.
 
+When Pool pauses an offer for errors, the error names what the gateways
+reported (``PauseCause``): the HTTP statuses, the newest one, and whether a
+report said the provider's own account was out of credit.
+
 These errors have their own budget in ``sentry_config`` (named by the
 fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
 unrelated errors cannot silence them. An error Sentry does not accept is
@@ -25,6 +29,7 @@ Kept free of heavy imports so the order book can call it.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from trusted_router.token_auction.lifecycle import OFFER_PAUSED_FOR_ERRORS, OfferStatus
@@ -41,6 +46,28 @@ OFFER_TURNED_OFF_FINGERPRINT = "pool-offer-turned-off"
 OFFER_COOLDOWN_MINUTES = 15
 
 
+@dataclass(frozen=True)
+class PauseCause:
+    """What the gateways reported for an error pause (``auction_overload_pauses``).
+
+    ``status_codes`` are the distinct HTTP statuses counted in the window,
+    ``last_status_code`` the newest, and ``account_reports`` how many reports
+    said the provider's own upstream account was out of credit.
+    """
+
+    status_codes: tuple[int, ...]
+    last_status_code: int
+    account_reports: int
+
+    def words(self) -> str:
+        """Return the cause as a parenthesis, for example ``(HTTP 429, 502)``."""
+        codes = self.status_codes or (self.last_status_code,)
+        text = "HTTP " + ", ".join(str(code) for code in codes)
+        if self.account_reports:
+            text += "; provider account out of credit"
+        return f"({text})"
+
+
 def offer_off_cause(offer: Offer) -> str:
     """Return the words for why ``offer`` is not live."""
     if offer.status is OfferStatus.PAUSED:
@@ -54,32 +81,38 @@ def offer_off_cause(offer: Offer) -> str:
     return offer.status.value
 
 
-def offer_stopped_message(offer: Offer, *, timed_cooldown: bool = False) -> str:
+def offer_stopped_message(
+    offer: Offer, *, timed_cooldown: bool = False, cause: PauseCause | None = None
+) -> str:
     """Return the Sentry message for ``offer``, which has just stopped being live.
 
     ``timed_cooldown`` is true only when Pool's error pause of ``offer`` has a
-    cooldown deadline, after which the round turns it back on.
+    cooldown deadline, after which the round turns it back on. ``cause``, for
+    an error pause, is what the gateways reported; it is named after the error.
     """
     name = f"{offer.provider} {offer.model} ({offer.grade})"
-    if (
-        timed_cooldown
-        and offer.status is OfferStatus.PAUSED
-        and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
-    ):
+    error_pause = offer.status is OfferStatus.PAUSED and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
+    why = f" {cause.words()}" if error_pause and cause is not None else ""
+    if timed_cooldown and error_pause:
         return (
             f"Pool {OFFER_COOLDOWN_MINUTES}-minute cooldown: {name} is paused after an "
-            "upstream error and comes back on by itself"
+            f"upstream error{why} and comes back on by itself"
         )
-    return f"Pool offer turned off: {name} is {offer_off_cause(offer)}"
+    return f"Pool offer turned off: {name} is {offer_off_cause(offer)}{why}"
 
 
 def report_offer_turned_off(
-    before: Offer, after: Offer, *, timed_cooldown: bool = False
+    before: Offer,
+    after: Offer,
+    *,
+    timed_cooldown: bool = False,
+    cause: PauseCause | None = None,
 ) -> bool:
     """Send one Sentry error when ``before`` was live and ``after`` is not.
 
     ``timed_cooldown`` says the pause that made ``after`` is Pool's dated
-    cooldown (``offer_stopped_message``).
+    cooldown, and ``cause`` what the gateways reported for an error pause
+    (``offer_stopped_message``).
 
     Call only after the change has committed. Returns True only when the
     Sentry SDK took the error for sending (an event id); delivery after that
@@ -89,7 +122,7 @@ def report_offer_turned_off(
     if before.status is not OfferStatus.LIVE or after.status is OfferStatus.LIVE:
         return False
     try:
-        return _send(after, timed_cooldown=timed_cooldown)
+        return _send(after, timed_cooldown=timed_cooldown, cause=cause)
     except Exception:  # noqa: BLE001 - alerting must never fail a committed change
         try:
             log.exception("pool.offer_turned_off capture failed offer_id=%s", after.offer_id)
@@ -98,10 +131,15 @@ def report_offer_turned_off(
         return False
 
 
-def _send(after: Offer, *, timed_cooldown: bool) -> bool:
+def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bool:
     import sentry_sdk
 
-    message = offer_stopped_message(after, timed_cooldown=timed_cooldown)
+    if after.status is not OfferStatus.PAUSED or after.paused_for != OFFER_PAUSED_FOR_ERRORS:
+        cause = None
+    message = offer_stopped_message(after, timed_cooldown=timed_cooldown, cause=cause)
+    statuses = ",".join(str(code) for code in cause.status_codes) if cause else ""
+    last_status = str(cause.last_status_code) if cause else ""
+    out_of_credit = "yes" if cause and cause.account_reports else "no"
     with sentry_sdk.new_scope() as scope:
         # One issue per turn-off, so each one notifies; the operator-alert
         # budget in sentry_config still bounds a burst.
@@ -116,6 +154,10 @@ def _send(after: Offer, *, timed_cooldown: bool) -> bool:
         scope.set_tag("pool_grade", after.grade)
         scope.set_tag("pool_offer_status", after.status.value)
         scope.set_tag("pool_paused_for", after.paused_for or "none")
+        if cause is not None:
+            scope.set_tag("pool_http_statuses", statuses)
+            scope.set_tag("pool_last_http_status", last_status)
+            scope.set_tag("pool_provider_out_of_credit", out_of_credit)
         event_id = sentry_sdk.capture_message(message, level="error")
     fields = (
         after.offer_id,
@@ -124,6 +166,9 @@ def _send(after: Offer, *, timed_cooldown: bool) -> bool:
         after.grade,
         after.status.value,
         after.paused_for,
+        statuses or "-",
+        last_status or "-",
+        out_of_credit if cause else "-",
     )
     if event_id is None:
         # WARNING when Sentry can send but did not take the error (its budget
@@ -133,14 +178,16 @@ def _send(after: Offer, *, timed_cooldown: bool) -> bool:
         log.log(
             logging.WARNING if can_send else logging.INFO,
             "pool.offer_turned_off not sent to Sentry offer_id=%s provider=%s model=%s "
-            "grade=%s status=%s paused_for=%s",
+            "grade=%s status=%s paused_for=%s http_statuses=%s last_http_status=%s "
+            "out_of_credit=%s",
             *fields,
         )
         return False
     # INFO: the Sentry error is the alert; this line records its handoff.
     log.info(
         "pool.offer_turned_off offer_id=%s provider=%s model=%s grade=%s status=%s "
-        "paused_for=%s sentry_event=%s",
+        "paused_for=%s http_statuses=%s last_http_status=%s out_of_credit=%s "
+        "sentry_event=%s",
         *fields,
         event_id,
     )

@@ -2017,9 +2017,13 @@ def test_postpaid_provider_cooldown_and_alerts(
     sentry: list[str] = []
     sentry_messages: list[str] = []
 
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
         sentry.append(offer.offer_id)
-        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
+        sentry_messages.append(
+            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
+        )
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -2039,10 +2043,12 @@ def test_postpaid_provider_cooldown_and_alerts(
     # A second worker reporting against another grade cannot extend the hold.
     assert _make_watch(env, timed=True).report(grant_id=other.grant_id, gateway_id="gw-1", status_code=503).offer_paused
     assert sentry == [offer.offer_id]
-    # The Sentry error for the automatic pause names the 15-minute cooldown.
+    # The Sentry error for the automatic pause names the 15-minute cooldown and
+    # what the counted report said (the uncounted 400 before it is not named).
+    why = f"HTTP {status}" + ("; provider account out of credit" if detail else "")
     assert sentry_messages == [
         f"Pool 15-minute cooldown: {offer.provider} {offer.model} ({offer.grade}) "
-        "is paused after an upstream error and comes back on by itself"
+        f"is paused after an upstream error ({why}) and comes back on by itself"
     ]
     with env.pool.connection() as conn:
         assert conn.execute("SELECT cooldown_until FROM auction_overload_pauses").fetchall() == [(deadline,)]
@@ -2111,8 +2117,12 @@ def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monk
 
     sentry_messages: list[str] = []
 
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
-        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
+        sentry_messages.append(
+            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
+        )
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -2123,10 +2133,11 @@ def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monk
     watch = _make_watch(env, timed=True)
     answers = [watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=503).offer_paused for _ in range(3)]
     assert answers == [False, False, True]
-    # Without the cooldown column the hold is undated, so Sentry must not promise it comes back.
+    # Without the cooldown column the hold is undated, so Sentry must not promise
+    # it comes back; it still names what the reports said.
     assert sentry_messages == [
         f"Pool offer turned off: {offer.provider} {offer.model} ({offer.grade}) "
-        "is paused by Pool after an upstream error"
+        "is paused by Pool after an upstream error (HTTP 503)"
     ]
     service = SimpleNamespace(book_pool=env.pool, close=lambda: None)
     monkeypatch.setattr(schema_cli, "init_sentry", lambda _: None)
@@ -2149,8 +2160,11 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
     _, first = _make_live_offer_and_claimed_grant(env.book)
     _, second = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
     sentry: list[str] = []
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
         assert timed_cooldown
+        assert cause is not None and cause.status_codes == (502,)
         sentry.append(offer.offer_id)
         return True
     monkeypatch.setattr(alerts, "_send", capture)
@@ -2629,6 +2643,53 @@ def test_pg_default_counted_statuses_pause_offer(env: _OverloadEnv, status_code:
     assert len(announcements) == 1
     assert announcements[0].status_codes == (status_code,)
     assert announcements[0].last_status_code == status_code
+
+
+def test_pg_every_report_is_logged_with_its_status_and_whether_it_counted(
+    env: _OverloadEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=2)
+
+    with caplog.at_level(logging.INFO, logger="trusted_router.token_auction.overload"):
+        assert not watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=503
+        ).offer_paused
+        assert not watch.report(
+            grant_id=grant.grant_id,
+            gateway_id="gw-1",
+            status_code=400,
+            detail="the upstream said: words of a request",
+        ).offer_paused
+        assert watch.report(
+            grant_id=grant.grant_id,
+            gateway_id="gw-1",
+            status_code=502,
+            detail="provider_account:out_of_credit",
+        ).offer_paused
+        # While the offer is paused a report is stored and not counted.
+        assert watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=503
+        ).offer_paused
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("auction_overload.report ")
+    ]
+    start = (
+        f"auction_overload.report offer_id={offer.offer_id} provider={offer.provider} "
+        f"grant_id={grant.grant_id} "
+    )
+    assert lines == [
+        start + "status_code=503 counted=True provider_account=False offer_paused=False",
+        start + "status_code=400 counted=False provider_account=False offer_paused=False",
+        start + "status_code=502 counted=True provider_account=True offer_paused=True",
+        start + "status_code=503 counted=False provider_account=False offer_paused=True",
+    ]
+    # The gateway's free-text detail is stored, never logged, nor is the gateway.
+    assert not any("words of a request" in r.getMessage() for r in caplog.records)
+    assert not any("gw-1" in line for line in lines)
 
 
 def test_pg_pause_records_sorted_distinct_status_codes_and_last_status(

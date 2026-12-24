@@ -1939,7 +1939,8 @@ class AuctionBook:
         pause commits (``alerts.report_offer_turned_off``). It calls an error
         pause a cooldown only when, inside this transaction, the offer has a
         dated pause for its current live period (``cooldown.has_timed_pause``,
-        written by the overload watch's ``only_if``).
+        written by the overload watch's ``only_if``), and names the HTTP
+        statuses that pause row records (``cooldown.pause_cause``).
         """
         _require_identifier(offer_id, "offer_id")
         _require_free_text(paused_for, "paused_for")
@@ -2003,7 +2004,12 @@ class AuctionBook:
             timed_cooldown = paused_for == OFFER_PAUSED_FOR_ERRORS and cooldown.has_timed_pause(
                 conn, offer_id
             )
-        report_offer_turned_off(offer, paused, timed_cooldown=timed_cooldown)
+            cause = (
+                cooldown.pause_cause(conn, offer_id)
+                if paused_for == OFFER_PAUSED_FOR_ERRORS
+                else None
+            )
+        report_offer_turned_off(offer, paused, timed_cooldown=timed_cooldown, cause=cause)
         return paused
 
     def suspend_offer(self, offer_id: str) -> Offer:

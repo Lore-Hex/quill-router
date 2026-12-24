@@ -159,6 +159,72 @@ def test_live_offer_turned_off_sends_one_error_naming_offer_and_cause(
     }
 
 
+_CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out_of_credit")
+
+
+@pytest.mark.parametrize(
+    ("after", "timed_cooldown", "cause", "message", "tags", "logged"),
+    [
+        (
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            True,
+            alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
+            "Pool 15-minute cooldown: acme-gpu acme/model-1 (professional-open) "
+            "is paused after an upstream error (HTTP 502) and comes back on by itself",
+            {
+                "pool_http_statuses": "502",
+                "pool_last_http_status": "502",
+                "pool_provider_out_of_credit": "no",
+            },
+            "http_statuses=502 last_http_status=502 out_of_credit=no ",
+        ),
+        (
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            False,
+            alerts.PauseCause(status_codes=(429, 502), last_status_code=429, account_reports=1),
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused "
+            "by Pool after an upstream error (HTTP 429, 502; provider account out of credit)",
+            {
+                "pool_http_statuses": "429,502",
+                "pool_last_http_status": "429",
+                "pool_provider_out_of_credit": "yes",
+            },
+            "http_statuses=429,502 last_http_status=429 out_of_credit=yes ",
+        ),
+        (
+            # A cause given for any other stop is not named.
+            _offer(OfferStatus.WITHDRAWN),
+            False,
+            alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is withdrawn",
+            {},
+            "http_statuses=- last_http_status=- out_of_credit=- ",
+        ),
+    ],
+)
+def test_an_error_pause_names_what_the_gateways_reported(
+    captured: list[_Captured],
+    caplog: pytest.LogCaptureFixture,
+    after: Offer,
+    timed_cooldown: bool,
+    cause: alerts.PauseCause,
+    message: str,
+    tags: dict[str, str],
+    logged: str,
+) -> None:
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        sent = alerts.report_offer_turned_off(
+            _offer(OfferStatus.LIVE), after, timed_cooldown=timed_cooldown, cause=cause
+        )
+
+    assert sent is True
+    [event] = captured
+    assert event.message == message
+    assert {k: v for k, v in event.tags.items() if k in _CAUSE_TAGS} == tags
+    [record] = [r for r in caplog.records if r.name == alerts.log.name]
+    assert logged in record.getMessage()
+
+
 def test_each_turn_off_gets_its_own_issue(captured: list[_Captured]) -> None:
     live = _offer(OfferStatus.LIVE)
     first = _offer(OfferStatus.PAUSED)
@@ -406,14 +472,20 @@ def test_pg_the_error_is_sent_only_once_the_change_is_visible_to_others(
     seen_by_others: list[OfferStatus] = []
     original = book_module.report_offer_turned_off
 
-    def reading_report(before: Offer, after: Offer, *, timed_cooldown: bool = False) -> bool:
+    def reading_report(
+        before: Offer,
+        after: Offer,
+        *,
+        timed_cooldown: bool = False,
+        cause: alerts.PauseCause | None = None,
+    ) -> bool:
         with env.open_raw_connection(autocommit=True) as other:
             row = other.execute(
                 "SELECT status FROM auction_offers WHERE offer_id = %s", [after.offer_id]
             ).fetchone()
         assert row is not None
         seen_by_others.append(OfferStatus(row[0]))
-        return original(before, after, timed_cooldown=timed_cooldown)
+        return original(before, after, timed_cooldown=timed_cooldown, cause=cause)
 
     monkeypatch.setattr(book_module, "report_offer_turned_off", reading_report)
 
