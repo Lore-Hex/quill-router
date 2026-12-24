@@ -4,6 +4,7 @@ import datetime as dt
 import gzip
 import json
 import re
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -913,6 +914,27 @@ def test_evidence_repair_is_idempotent_and_never_invents_conversions():
     assert m.build_journeys(rows, [], NOW)[0]['customer_domain_verified'] is True
     ambiguous = [event()]
     assert recover(ambiguous, history + [{**history[0], 'account_fingerprint': 'd'*64}]) == 0
+
+
+def test_evidence_repair_saves_the_facts_that_the_worker_saves(monkeypatch):
+    from scripts.axiom_growth import repair_evidence as repair
+
+    row = event(workspace_fingerprint='b'*64)
+    history = [{'event_id': 'h', 'anonymous_fingerprint': row['anonymous_fingerprint'], 'account_fingerprint': 'c'*64}]
+    stored = {**state(), 'events': [row], 'daily': [usage()]}
+    assert stored == runtime.checkpoint_facts(stored)
+    saved = {}
+    monkeypatch.setattr(sys, 'argv', ['repair_evidence', '--apply'])
+    monkeypatch.setattr(repair, 'api', lambda *_: [])
+    monkeypatch.setattr(repair, 'query', lambda *_: None)
+    monkeypatch.setattr(m, 'rows', lambda _: history)
+    monkeypatch.setattr(repair, 'load', lambda name: (
+        {'until': '2025-01-01T00:00:00Z'} if name == 'lock.json.gz' else copy.deepcopy(stored), '1', 3))
+    monkeypatch.setattr(repair, 'save', lambda name, body, *_, **__: saved.update({name: copy.deepcopy(body)}))
+    repair.main()
+    after = saved['state.json.gz']
+    assert after['events'][0]['account_fingerprint'] == 'c'*64
+    assert after['daily'] == stored['daily'] == saved['backups/evidence-repair-1.json.gz']['daily']
 
 
 def test_auto_refill_does_not_fabricate_checkout_started():

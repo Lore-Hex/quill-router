@@ -229,7 +229,8 @@ An image from before this change cannot read a checkpoint above 40 MB: after one
 is committed, roll forward. The seed inventory and the writer trial of
 `ops/growth-source-replay` pin images of their own, which the deploy workflow
 leaves alone: give both an image with this change before they read a checkpoint,
-and the trial its 4 GiB, since it holds the seed and the rows that it rebuilds.
+and apply the trial's 8 GiB, since it holds the seed and the rows that it
+rebuilds.
 
 This is room, not a cure. At the growth of the week before, the limits on events
 and on JSON are both reached around January 5, 2027. The partitioned writer must
