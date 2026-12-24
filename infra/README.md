@@ -237,12 +237,19 @@ terraform -chdir=infra validate
 ## After an apply
 
 A metric-absence condition watches only a series it has seen since its policy
-was created or last changed. `google_monitoring_alert_policy.dns_reconciler_stalled`
-(`dns_reconciler_alerts.tf`) is one: if the DNS reconciler job is already
-stalled when an apply creates or edits it, it stays silent until the job writes
+was created or last changed. Two policies have one:
+
+- `google_monitoring_alert_policy.dns_reconciler_stalled`
+  (`dns_reconciler_alerts.tf`), on the metric `dns_reconciler_pass_completed`;
+- `google_monitoring_alert_policy.growth_export_stopped`
+  (`growth_export_alerts.tf`), on the metric `growth_checkpoint_committed`.
+
+If the DNS reconciler job, or the growth export, is already stalled when an
+apply creates or edits its policy, the policy stays silent until the job writes
 its first completion line. After any apply that creates or changes that policy
 or its metric, confirm the metric has a point newer than the apply, and do not
-count on the stall alert until it does. In Metrics Explorer, look at
+count on the stall alert until it does. The commands are the DNS reconciler's;
+for the export put its metric's name in. In Metrics Explorer, look at
 `logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,
 with `APPLY_TIME` set to the apply's finish in UTC (for example
 `2026-01-01T00:00:00Z`):
