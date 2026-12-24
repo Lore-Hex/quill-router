@@ -1258,11 +1258,13 @@ bound when it settles.
   orders/cancel, and `not_found` on every other route (orders/register and
   the grants routes). On orders/status and orders/cancel, 404
   `order_not_found` is answered when, and only when, the route has read the
-  book and it holds no order with that id for the caller's workspace; every
-  other failure keeps its own answer and is never `order_not_found` (a
-  deleted or unknown key is 404 `invalid_api_key`, and the switch being off
-  or the book being unreadable is 503 `pool_unavailable`). An order that
-  belongs to another workspace, and a grant that another gateway holds or
+  book and it holds no such order of the caller's: for orders/status none
+  with that id for the key's workspace, for orders/cancel none with that id
+  that this very key placed. Every other failure keeps its own answer and is
+  never `order_not_found` (a deleted or unknown key is 404
+  `invalid_api_key`, and the switch being off or the book being unreadable is
+  503 `pool_unavailable`). An order that is not the caller's in this sense,
+  and a grant that another gateway holds or
   that nobody has claimed, answer exactly like one that does not exist
   (grants/renew is the one exception, below).
 - Money is whole microdollars. A price is microdollars per billion weighted
@@ -1411,13 +1413,17 @@ round job to run.
 
 Request: `order_id`, `api_key_lookup_hash`. Response: `order_id`, `status`.
 
-The key only says which workspace is asking: a key that does not exist (or
-was deleted) is 404 `invalid_api_key`, and a key that was disabled, expired
-or narrowed after the order was placed can still cancel it. The route
-answers 404 `order_not_found` when, and only when, it has read the book and
-it holds no order with that id for the caller's workspace (whether no such
-order exists or it belongs to another workspace, with the same wording apart
-from the order id). Every other failure keeps its own answer and is never
+An order is canceled only for the API key that placed it, and the gateway
+always names the key of the batch's owner. A key that does not exist (or was
+deleted) is 404 `invalid_api_key`, and a key that was disabled, expired or
+narrowed after it placed the order can still cancel it. The route answers
+404 `order_not_found` when, and only when, it has read the book and it holds
+no order with that id that this key placed (whether no such order exists, it
+belongs to another workspace, or another key of the same workspace placed
+it, with the same wording apart from the order id). Nothing changes then. The
+gateway relies on this when it ends the order of a sealed batch whose sealing
+key is lost: it can no longer verify who owned that batch. Every other failure
+keeps its own answer and is never
 `order_not_found`: a deleted or unknown key is 404 `invalid_api_key`, the
 switch off or the book or key store unreadable is 503 `pool_unavailable`,
 and a rule or conflict refusal of the book keeps 422 `pool_rule_refused` or
@@ -1430,10 +1436,11 @@ job returns the money.
 
 ### orders/status
 
-Request: `order_id`, `api_key_lookup_hash`, with the same key and error
-rules as orders/cancel: the route answers 404 `order_not_found` when, and
-only when, it has read the book and it holds no order with that id for the
-caller's workspace (no such order or another workspace's order, with the
+Request: `order_id`, `api_key_lookup_hash`, with the same error rules as
+orders/cancel, but here the key only says which workspace is asking, and
+every key of the workspace will do: the route answers 404 `order_not_found`
+when, and only when, it has read the book and it holds no order with that id
+for that workspace (no such order or another workspace's order, with the
 same wording apart from the order id), and every other failure keeps its own
 answer and is never `order_not_found` (a deleted or unknown key: 404
 `invalid_api_key`; the switch off or the book or key store unreadable: 503

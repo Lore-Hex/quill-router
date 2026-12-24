@@ -473,7 +473,11 @@ def register(router: APIRouter) -> None:
         with _map_auction_errors():
             key = _ordinary_buyer(body.api_key_lookup_hash)
             desk = _auction_desk(settings)
-            order = desk.cancel_order(order_id=body.order_id, owner=key.workspace_id)
+            order = desk.cancel_order(
+                order_id=body.order_id,
+                owner=key.workspace_id,
+                api_key_hash=key.hash,
+            )
         return {
             "data": {
                 "order_id": order.order_id,

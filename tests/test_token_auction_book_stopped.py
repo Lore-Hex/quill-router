@@ -1526,7 +1526,7 @@ def test_desk_claim_grants_freshness_callback_and_other_methods_go_on_without_th
         cached_tokens=0,
     )
     assert settled.grant.status is GrantStatus.SETTLED
-    canceled = desk.cancel_order(order_id="ord-claim", owner="ws-buyer")
+    canceled = desk.cancel_order(order_id="ord-claim", owner="ws-buyer", api_key_hash="")
     assert canceled.state.status is OrderStatus.CANCELED
     assert trace.count("require_verified") == 2
     assert not [step for step in trace if step.startswith("ledger:")]

@@ -56,7 +56,11 @@ class IndexUnavailable(AuctionError):
 
 
 class OrderNotFound(NotFoundError):
-    """Raised after reading the book when an order is absent or owned by another workspace."""
+    """Raised after reading the book when it holds no such order of the caller's.
+
+    To read an order's status, the caller is a workspace. To cancel an order,
+    it is the API key that placed it.
+    """
 
 
 class OrderOutcomeUnknown(Exception):
@@ -574,9 +578,15 @@ class GatewayDesk:
 
         return RegisteredOrder(order=order, created=created)
 
-    def cancel_order(self, *, order_id: str, owner: str) -> Order:
-        """Cancel an owned order idempotently and apply its release at once."""
+    def cancel_order(self, *, order_id: str, owner: str, api_key_hash: str) -> Order:
+        """Cancel an order of this API key idempotently and apply its release at once.
+
+        An order that another key placed, one of the same workspace included,
+        is answered like one that does not exist, and nothing changes.
+        """
         order = self._require_owned_order(order_id, owner)
+        if order.api_key_hash != api_key_hash:
+            raise OrderNotFound(f"order {order_id!r} does not exist")
         if _order_is_ended(order):
             return order
         try:
