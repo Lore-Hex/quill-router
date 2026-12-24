@@ -1750,7 +1750,7 @@ def read_journal(
         known_node = node_by_inv_id.get(d_inv_id)
         if known_node is not None and known_node != d_node:
             raise Refused(
-                f"settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+                f"a difference line on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
             )
         node_by_inv_id[d_inv_id] = d_node
 
@@ -1975,7 +1975,7 @@ def read_journal(
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
         base_differs = _settle_differs_baseline(
-            proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal settle-total"
+            proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal comparison-total"
         )
         if require_compare_close:
             last_at_ms = max(slines[-1].at_ms, pass_by_proc[proc][-1].at_ms)
@@ -1992,7 +1992,7 @@ def read_journal(
                 proc,
                 slines,
                 end_ms=end_ms,
-                label="journal settle-total",
+                label="journal comparison-total",
                 closing=closing or require_compare_close,
                 replaced_in_tail=replaced,
             )
@@ -2130,7 +2130,7 @@ def read_compare(
         known_node = known_node_by_inv_id.get(d_inv_id)
         if known_node is not None and known_node != d_node:
             raise Refused(
-                f"compare settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+                f"a --compare difference line on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
             )
         known_node_by_inv_id[d_inv_id] = d_node
 
