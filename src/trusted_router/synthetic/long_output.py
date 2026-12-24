@@ -30,6 +30,7 @@ ROUTES = (
     ("fireworks", "deepseek/deepseek-v4-1-flash-1017-ultrafast"),
     ("fireworks", "deepseek/deepseek-v4.1-flash-1214-ultrafast"),
     ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"),
+    ("fireworks", "z-ai/glm-5.3-flash-ultrafast"),
     ("lithosai", "deepseek/deepseek-v4.1-flash-1214-ultra"),
     ("lithosai", "deepseek/deepseek-v4.1-flash-1214-ultra-chat"),
     ("lithosai", "moonshotai/kimi-k3.1-pro-ultra"),
@@ -42,6 +43,10 @@ ROUTES = (
     ("wafer", "qwen/qwen3.8-27b"),
     ("wandb", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
 )
+
+# Only Kimi accepted this alternate configuration in the December 24 runs.
+# It is a separate experiment, never a retry of a capped request.
+REASONING_OFF_ROUTE = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
 
 
 def sustained_speed(sample: dict[str, Any]) -> float | None:
@@ -66,7 +71,7 @@ def published_results() -> list[dict[str, Any]]:
 
     data = Path(__file__).parents[1] / "data"
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json"):
+    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json", "ultrafast-2026-12-24.json"):
         for sample in json.loads((data / snapshot).read_text(encoding="utf-8")):
             route = sample["provider"], sample["model"]
             if route not in ROUTES:
@@ -79,7 +84,8 @@ def published_results() -> list[dict[str, Any]]:
     rows = []
     for (slug, model), samples in grouped.items():
         speeds = [s["speed"] for s in samples if "speed" in s]
-        streams = [s["stream_speed"] for s in samples if "stream_speed" in s]
+        qualified = [s for s in samples if "stream_speed" in s]
+        streams = [s["stream_speed"] for s in qualified]
         canonical = canonical_public_model_id(model, MODELS)
         listed = canonical in MODELS and is_publicly_listed(MODELS[canonical])
         rows.append({
@@ -88,6 +94,7 @@ def published_results() -> list[dict[str, Any]]:
             "samples": samples, "count": len(speeds), "best": max(speeds, default=None),
             "median": median(speeds) if len(speeds) >= 2 else None,
             "stream_count": len(streams),
+            "reasoning_off": bool(qualified) and all(s.get("reasoning_effort") == "none" for s in qualified),
             "stream_median": median(streams) if len(streams) >= 2 else None,
             "stream_min": min(streams, default=None), "stream_max": max(streams, default=None),
         })
@@ -163,7 +170,8 @@ class LongOutputSample(ProviderBenchmarkSample):
 
 
 async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: str,
-                  edition: int, region: str, encoder: ReferenceEncoder) -> LongOutputSample:
+                  edition: int, region: str, encoder: ReferenceEncoder,
+                  disable_reasoning: bool = False) -> LongOutputSample:
     """Supply tiktoken.get_encoding("o200k_base") from the offline benchmark runner."""
     if encoder.name != "o200k_base":
         raise ValueError("The long-output benchmark requires o200k_base")
@@ -171,7 +179,12 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         id="long-" + uuid.uuid4().hex, model=model, provider=provider, provider_name=provider,
         status="error", usage_type=UsageType.CREDITS, streamed=True, source=SOURCE, region=region,
     )
-    if (provider, model) not in ROUTES or not projected_cost(provider, model):
+    route = provider, model
+    if (
+        route not in ROUTES
+        or (disable_reasoning and route != REASONING_OFF_ROUTE)
+        or not projected_cost(provider, model)
+    ):
         sample.error_type = "ineligible"
         return sample
     body = {
@@ -180,6 +193,8 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         "stream": True, "stream_options": {"include_usage": True}, "max_tokens": CAP,
         "metadata": {"trustedrouter_synthetic": "true", "trustedrouter_probe": "long_output"},
     }
+    if disable_reasoning:
+        body["reasoning_effort"] = "none"
     headers = {"Authorization": "Bearer " + key, "X-OpenRouter-Metadata": "enabled"}
     started = time.perf_counter()
 

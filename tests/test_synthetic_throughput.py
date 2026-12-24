@@ -65,6 +65,19 @@ def test_top_200_throughput_routes_are_deterministic_and_provider_complete() -> 
     assert all(model in pool[provider] for provider, model in first)
 
 
+def test_fireworks_ultrafast_anchors_cover_both_schedules(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = [
+        "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+        "moonshotai/kimi-k3.1-pro-ultrafast",
+        "z-ai/glm-5.3-flash-ultrafast",
+    ]
+    routes = {("fireworks", model) for model in models}
+    assert routes <= set(THROUGHPUT_ANCHOR_ROUTES)
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: {"fireworks": models})
+    assert routes <= set(throughput_candidates(limit=200))
+    assert routes <= set(throughput_module.throughput_hot_candidates())
+
+
 def test_throughput_route_anchors_pin_hosts_and_skip_missing_routes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
