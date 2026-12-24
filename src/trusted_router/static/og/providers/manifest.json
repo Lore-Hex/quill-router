@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 16,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 14,
+    "route_count": 16,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 6,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
