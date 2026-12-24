@@ -808,7 +808,11 @@ locals {
   #   The nodes, one at a time with the other serving, then the load generator
   #   ("Taking a pinned release"). The way back is a9ddb48ee, in the same order;
   #   a counted day of a comparison begins again after either.
-  fastpath_release        = "867e922096ef83281fe4473e1e0e91b4fad0bed6"
+  # ca3bb5398 (#3897): pass conflicting output limits to the router for
+  # rejection before admission. Includes #3895's Messages capability bit.
+  # No flag or traffic weights change; drain and verify one node at a time.
+  # The way back is 867e92209, one node at a time in either order.
+  fastpath_release        = "ca3bb5398da6fa77787db78181d6a58e568e6fb5"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -826,6 +830,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ca3bb5398da6fa77787db78181d6a58e568e6fb5" = {
+      fastpath   = "f4c45b03696d441e84a332805317fdb075627fb25be4b48604967f67c07cfb86"
+      sha256sums = "9f342c938a0075c78e931bd000d3146689ca81f961bb0f8ee746d788afd011dc"
+    }
     "867e922096ef83281fe4473e1e0e91b4fad0bed6" = {
       fastpath   = "566cfed7854070bef2bc1d6a9d053afc98546f18dae28f5a530e4b97c5e4b3df"
       sha256sums = "da21fde838e2ef9ed10773b9f253d051acf9cd46801b8a451fe8a6fddb2b4e4b"
