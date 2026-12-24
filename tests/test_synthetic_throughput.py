@@ -74,6 +74,7 @@ def test_fireworks_ultrafast_anchors_cover_both_schedules(monkeypatch: pytest.Mo
     routes = {("fireworks", model) for model in models}
     assert routes <= set(THROUGHPUT_ANCHOR_ROUTES)
     monkeypatch.setattr(throughput_module, "_text_routes", lambda: {"fireworks": models})
+    monkeypatch.setattr(throughput_module, "rotation_candidates", lambda **_: {"fireworks": models})
     assert routes <= set(throughput_candidates(limit=200))
     assert routes <= set(throughput_module.throughput_hot_candidates())
 
