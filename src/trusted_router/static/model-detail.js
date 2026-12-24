@@ -19,7 +19,9 @@
   const others = document.querySelectorAll(".md-code .md-cta, .md-closing, .site-footer");
   if (!bar || !hero || !("IntersectionObserver" in window)) return;
   if (document.documentElement.classList.contains("signed-in")) return;
-  const blocking = new Set([hero]);
+  // Everything counts as on screen until its observer reports, so the bar never
+  // flashes on a page that loads part-way down.
+  const blocking = new Set([hero, ...others]);
   const render = () => {
     const show = blocking.size === 0;
     bar.hidden = !show;

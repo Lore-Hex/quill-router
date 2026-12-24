@@ -594,7 +594,7 @@ print(response.choices[0].message.content)
       {# One provider's own prices: the hero's lowest input and lowest output can
          come from two providers. #}
       {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}
-      {% if best and page.token_priced %}<span>From {{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-unit"> per 1M tokens</span></span>
+      {% if best and page.token_priced %}<span><span class="md-bar-wide">From </span>{{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-wide"> per 1M tokens</span><span class="md-bar-narrow"> / 1M</span></span>
       {% elif page.price_label %}<span>{{ page.price_label }}</span>{% endif %}
     </p>
     {{ signup_button("model_bar", "md-cta-small") }}

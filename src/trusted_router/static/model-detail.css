@@ -1282,6 +1282,11 @@ html.signed-in .md-bar {
   white-space: nowrap;
 }
 
+/* Phones say "/ 1M" to keep the price on one line. */
+.md-bar-narrow {
+  display: none;
+}
+
 /* Keyboard focus and in-page links stay clear of the bar. */
 html.md-bar-open {
   scroll-padding-bottom: 96px;
@@ -1308,8 +1313,12 @@ html.md-bar-open {
     font-size: 16px;
   }
 
-  .md-bar-unit {
+  .md-bar-wide {
     display: none;
+  }
+
+  .md-bar-narrow {
+    display: inline;
   }
 
   /* Leaves the price room to stay on one line. */
