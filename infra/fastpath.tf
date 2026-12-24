@@ -785,7 +785,30 @@ locals {
   #   No flag, policy member, permission, startup attribute or table is new.
   #   The nodes, one at a time with the other serving, then the load generator
   #   ("Taking a pinned release"). The way back is 91fa09273, in the same order.
-  fastpath_release        = "a9ddb48eef855199ac11ab3f0e4e0a7c838d58b5"
+  # 867e92209 (#3860, #3880 and #3884, and main's other changes under fastpath/
+  #   since a9ddb48ee, which are comments and test vectors only): what the
+  #   edge needs before step 10's counted day, so that step 11 can follow it,
+  #   and before step 13's route. What it adds on a node:
+  #   - unswitched: when the edge's record of a settle is not the lease's, the
+  #     edge writes `fastpath.settle_differs`, which pages, before it counts
+  #     the difference and before it looks for the other record, and says in a
+  #     line after it (`fastpath.settle_record_members`) which members differ.
+  #     Before, that one line came last, so a node that stopped in between
+  #     counted a difference that no line told of;
+  #   - unswitched: the heartbeats' comparison writes its totals with the
+  #     process id that the passes' totals have. Nothing sends a heartbeat to
+  #     the edge until a heartbeat route is applied;
+  #   - for a settle that the edge answers, the lease is told that the edge
+  #     sent it (origin `edge`). It answers none until the routers name whose
+  #     (TR_FASTPATH_EDGE_SETTLE_WORKSPACES or _PERCENT, step 11);
+  #   - for a heartbeat of a workspace that the signed edge policy says the
+  #     edge answers, it asks the owner itself and answers the gateway. No
+  #     router publishes that (step 14), and no heartbeat reaches the edge.
+  #   No flag, policy member, permission, startup attribute or table is new.
+  #   The nodes, one at a time with the other serving, then the load generator
+  #   ("Taking a pinned release"). The way back is a9ddb48ee, in the same order;
+  #   a counted day of a comparison begins again after either.
+  fastpath_release        = "867e922096ef83281fe4473e1e0e91b4fad0bed6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -803,6 +826,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "867e922096ef83281fe4473e1e0e91b4fad0bed6" = {
+      fastpath   = "566cfed7854070bef2bc1d6a9d053afc98546f18dae28f5a530e4b97c5e4b3df"
+      sha256sums = "da21fde838e2ef9ed10773b9f253d051acf9cd46801b8a451fe8a6fddb2b4e4b"
+    }
     "a9ddb48eef855199ac11ab3f0e4e0a7c838d58b5" = {
       fastpath   = "f845ea61a44b1aa48a6631cc60ee3e4d104a066f81a18a2fae1c082994cd8ef5"
       sha256sums = "55a8a7ec8817d649436e0b8afaca5d25aaada2bd98f46fb7baae8c4d6f0df7bf"
