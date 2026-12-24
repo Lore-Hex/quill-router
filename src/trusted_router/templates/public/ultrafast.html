@@ -5,7 +5,7 @@
 <details class="ultra-row">
   <summary>
     <span class="ultra-id">
-      <img src="{{ provider_logo_url(row.provider) }}" width="26" height="26" alt="" loading="lazy">
+      <img src="{{ provider_logo_url(row.provider) }}" width="26" height="26" alt="{{ row.name }} logo" aria-hidden="true" loading="lazy">
       <span>{{ row.display_name }}<small>{{ row.name }}{% if row.privacy %} <span data-tier="{{ row.privacy }}"{% if row.privacy == 'Open' %} title="No additional privacy requirement"{% endif %}>{{ row.privacy }}</span>{% endif %}{% if row.reasoning_off %} &middot; Reasoning off requested{% endif %}</small></span>
     </span>
     {% if row.stream_median is not none %}

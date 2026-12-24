@@ -185,6 +185,9 @@ def test_benchmark_is_indexable_without_javascript(client):
     ranked = soup.select(".ultra-results > .ultra-row")
     unranked = soup.select(".ultra-unranked > .ultra-row")
     assert len(ranked) == 13 and len(unranked) == 7
+    for row in ranked + unranked:
+        provider_name = row.select_one(".ultra-id small").contents[0].strip()
+        assert row.select_one(".ultra-id img")["alt"] == f"{provider_name} logo"
     assert len(soup.select(".ultra-run")) == 104
     assert "Finished" not in soup.select_one(".ultra-results").get_text()
     assert all(int(r.select_one("summary strong").contents[-1].replace(",", "")) > 0 for r in ranked)
