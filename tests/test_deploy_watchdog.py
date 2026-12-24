@@ -1618,6 +1618,8 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "edge-unparseable-group",
     "edge-describe-error",
     "edge-describe-timeout",
+    "edge-describe-null",
+    "edge-describe-list",
     "zero-total-weight",
     "negative-weight",
     "null-weight",
@@ -1720,6 +1722,11 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
             if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
                 raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
             return base_run(args, **kwargs)
+    elif bad_case in ("edge-describe-null", "edge-describe-list"):
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                return subprocess.CompletedProcess(args, 0, "null" if bad_case == "edge-describe-null" else "[]", "")
+            return base_run(args, **kwargs)
     elif bad_case.startswith("edge-"):
         run = base_run
     else:
@@ -1753,12 +1760,13 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     assert watchdog.control_plane_region(unversioned_settle, routes, {"europe-west4"}) is None
 
 
-def test_a_split_whose_first_backend_is_unreadable_asks_for_no_other(monkeypatch) -> None:
+@pytest.mark.parametrize("groups", [[], [NEG.format("us-central1"), NEG.format("europe-west4")]], ids=["none", "two regions"])
+def test_a_split_whose_first_backend_is_not_of_one_region_asks_for_no_other(monkeypatch, groups: list[str]) -> None:
     """A gcloud that does not start for the second would send every route to
     Terraform's, and count a failed settle against a region."""
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
-    base_run = _gcloud(_split_url_map(50, 50), {"trusted-router-control-terminal-c1-backend": []})
+    base_run = _gcloud(_split_url_map(50, 50), {"trusted-router-control-terminal-c1-backend": groups})
 
     def run(args, **kwargs):
         if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
@@ -1766,7 +1774,19 @@ def test_a_split_whose_first_backend_is_unreadable_asks_for_no_other(monkeypatch
         return base_run(args, **kwargs)
 
     routes = watchdog.load_routes(run)
-    assert (routes.terminal, routes.unversioned_settle) == (watchdog.UNREADABLE, watchdog.UNREADABLE)
+    assert routes.unversioned_settle == watchdog.UNREADABLE
+    # Of two regions, a plain backend serves each monitor from its own: not Terraform's one.
+    assert routes.terminal == watchdog.UNREADABLE
+
+
+def test_a_backend_that_has_no_weight_does_not_matter_to_the_split(monkeypatch) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    routes = watchdog.load_routes(_gcloud(_split_url_map(0, 100), {
+        "trusted-router-control-terminal-c1-backend": [],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a")],
+    }))
+    assert (routes.terminal, routes.unversioned_settle) == (watchdog.UNREADABLE, "us-central1")
 
 
 def test_a_split_that_is_not_whole_has_no_backend_looked_up(monkeypatch) -> None:

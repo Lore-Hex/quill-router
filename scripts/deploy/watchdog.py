@@ -195,7 +195,10 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                      capture_output=True, text=True, timeout=60, check=False)
         if result.returncode != 0:
             raise RuntimeError(f"gcloud compute {args[0]} describe failed: {result.stderr.strip()[:200]}")
-        return json.loads(result.stdout)
+        described = json.loads(result.stdout)
+        if not isinstance(described, dict):
+            raise ValueError(f"gcloud compute {args[0]} describe gave no object")
+        return described
 
     backend_cache: dict[str, set[str] | None] = {}
 
