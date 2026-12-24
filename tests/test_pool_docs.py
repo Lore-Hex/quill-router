@@ -731,6 +731,9 @@ ENCRYPTED_ORDERS = [
     "None of this costs anything. To try again, encrypt the requests again as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
+    "Give a large order time. It can be matched in several rounds, and its requests run a few at a "
+    "time. An error from a provider can also stop new Pool work there for 15 minutes. Choose a "
+    "finish_within that leaves room for this.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
     "the order is final are described below.",
     "Who sees what. The provider that runs a request sees that request and its answer. It is always "
