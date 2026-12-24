@@ -270,10 +270,11 @@ curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 ```
 
 A `timeSeries` entry in the answer means the policy is armed. An empty answer,
-or a 404 for a metric made in the last ten minutes, means wait a few minutes and
-look again; still nothing means the job is not finishing passes, which is
-itself the incident the policy exists for. The fleet audit writes one line an
-hour, so give that one more than an hour before you conclude anything.
+or a 404 for a new metric, means wait until two more lines were due, and ten
+minutes at least, and look again; still nothing means the job is not finishing
+passes, which is itself the incident the policy exists for. The DNS reconciler
+runs every two minutes, the growth export every five and the record comparer
+every ten; the fleet audit writes a line at least once an hour.
 
 ## Existing-resource imports (the 2026 adoption apply)
 

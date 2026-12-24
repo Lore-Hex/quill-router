@@ -68,6 +68,23 @@ def test_near_a_limit_is_85_percent_of_the_nearest(
     assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
 
 
+@pytest.mark.parametrize("limit", ["MAX_EVENTS", "MAX_DAILY", "MAX_STATE_BYTES", "MAX_COMPRESSED_BYTES"])
+def test_each_limit_counts_as_the_nearest(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], limit: str,
+) -> None:
+    state = {"events": [{}] * 9, "daily": [{}] * 9, "hashes": {}, "watermark": "2026-12-24T04:20:51Z"}
+    data, size = runtime.pack_checkpoint(state)
+    used = {"MAX_EVENTS": 9, "MAX_DAILY": 9, "MAX_STATE_BYTES": size, "MAX_COMPRESSED_BYTES": len(data)}
+    for name, value in used.items():
+        monkeypatch.setattr(runtime, name, value if name == limit else 100 * value)
+    worker = object.__new__(runtime.Sources)
+    worker._prepared = None
+    worker.compact_index = False
+    monkeypatch.setattr(worker, "write_wire", lambda *_: "2", raising=False)
+    worker.save("state.json.gz", state, "1")
+    assert json.loads(capsys.readouterr().out)["max_limit_pct"] == 100.0
+
+
 def test_stopped_is_an_hour_without_a_saved_state() -> None:
     metric = _resource("google_logging_metric", "growth_checkpoint_committed")
     assert re.search(r"^  filter\s+= local\.growth_export_committed_filter$", metric, re.M)
