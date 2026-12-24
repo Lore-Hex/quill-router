@@ -281,7 +281,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -366,6 +367,6 @@
       "max_output_tokens": 131072
     }
   ],
-  "generated_at": "2026-12-24T08:01:51Z",
+  "generated_at": "2026-12-24T08:46:11Z",
   "model_count": 12
 }
