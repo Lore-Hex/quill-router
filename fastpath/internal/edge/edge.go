@@ -401,6 +401,9 @@ func New(cfg Config) (*Edge, error) {
 		if err != nil {
 			return nil, err
 		}
+		// And across the heartbeats': the readers of a node's lines take two ids
+		// under one unit start for two processes.
+		heartbeats.process = process
 		e.heartbeats = heartbeats
 	}
 	upstream := *cfg.Upstream

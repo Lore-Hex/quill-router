@@ -89,6 +89,10 @@ func (f *fakeAdmitter) SettleByOwner(context.Context, frontdoor.SettleOf) (front
 	return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, ""
 }
 
+func (f *fakeAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
+}
+
 func (f *fakeAdmitter) Disposition(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
 	return frontdoor.DispositionAnswer{Status: frontdoor.Pending}
 }

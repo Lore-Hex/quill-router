@@ -57,6 +57,16 @@ _IDENTITY_COLUMNS: dict[str, str] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _plain_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests follow the book's money with made-up API key ids, which a
+    key hold would refuse as unknown keys. They run with key holds off
+    (TR_AUCTION_KEY_BUDGETS=false, the setting's way back). Key holds are
+    covered in tests/test_pool_key_budget_worker.py,
+    tests/conformance/test_pool_key_budgets.py and the routes tests."""
+    monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
+
+
 @pytest.fixture(scope="module")
 def pg_dsn() -> str:
     dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
@@ -500,7 +510,7 @@ def test_e2e_restore_stops_book_prevents_double_payment_and_recovers_after_clear
             )
 
         with pytest.raises(BookStopped) as cancel_err:
-            desk.cancel_order(order_id="ord-main", owner=buyer_id)
+            desk.cancel_order(order_id="ord-main", owner=buyer_id, api_key_hash="k-buyer")
         assert cancel_err.value.reason == "stopped"
 
         with pytest.raises(BookStopped) as claim_err:

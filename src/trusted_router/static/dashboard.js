@@ -133,7 +133,10 @@ function trackFunnelEvent(event) {
         /* measurement is best-effort and must never interrupt sign-in */
     });
 }
-const CLICKABLE = "a[href], button, summary, [role='button']";
+// Template markup names a control with data-track-element. A named container
+// that opens on click, such as a provider row, counts as a control too.
+const CLICKABLE = "a[href], button, summary, [role='button'], [data-track-element]";
+const CLICK_ELEMENTS = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"];
 // Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
 const MAX_TRACKED_CLICKS = 30;
 let trackedClicks = 0;
@@ -187,6 +190,13 @@ function clickDetails(element) {
         return { kind: "same_page" };
     return { kind: "link", destination_path: url.pathname };
 }
+// A name from the fixed list, never whatever text the attribute holds.
+function clickElement(element) {
+    if (element instanceof HTMLAnchorElement)
+        return undefined;
+    const name = element.closest("[data-track-element]")?.getAttribute("data-track-element");
+    return CLICK_ELEMENTS.find((known) => known === name);
+}
 function trackPageClick(target) {
     const element = target.closest(CLICKABLE);
     if (!element || trackedClicks >= MAX_TRACKED_CLICKS)
@@ -196,6 +206,9 @@ function trackPageClick(target) {
         return;
     trackedClicks += 1;
     const click = { section, ...clickDetails(element) };
+    const name = clickElement(element);
+    if (name)
+        click.element = name;
     void fetch("/analytics/events", {
         method: "POST",
         headers: { "content-type": "application/json" },

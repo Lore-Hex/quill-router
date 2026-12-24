@@ -100,10 +100,10 @@
   },
   "baseten": {
     "card_version": 2,
-    "model_count": 26,
+    "model_count": 21,
     "name": "Baseten",
     "privacy": "Zero retention",
-    "route_count": 51,
+    "route_count": 41,
     "route_mode": "Prepaid + BYOK",
     "slug": "baseten"
   },
@@ -127,10 +127,10 @@
   },
   "byteplus": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 16,
     "name": "BytePlus ModelArk",
     "privacy": "Policy documented",
-    "route_count": 15,
+    "route_count": 16,
     "route_mode": "Prepaid",
     "slug": "byteplus"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 16,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 14,
+    "route_count": 16,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 121,
+    "model_count": 123,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 223,
+    "route_count": 227,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -289,10 +289,10 @@
   },
   "engy": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 13,
     "name": "Engy",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "engy"
   },
@@ -364,7 +364,7 @@
     "model_count": 45,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 52,
+    "route_count": 53,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -559,10 +559,10 @@
   },
   "lyceum": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "Lyceum",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "lyceum"
   },
@@ -631,10 +631,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -649,10 +649,10 @@
   },
   "near-ai": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "NEAR AI",
     "privacy": "Verified",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "near-ai"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -748,10 +748,10 @@
   },
   "parasail": {
     "card_version": 2,
-    "model_count": 25,
+    "model_count": 26,
     "name": "Parasail",
     "privacy": "Zero retention",
-    "route_count": 50,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },
@@ -910,19 +910,19 @@
   },
   "sambanova": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "SambaNova",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "sambanova"
   },
   "scaledown": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "ScaleDown",
     "privacy": "Zero retention",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "scaledown"
   },
@@ -937,10 +937,10 @@
   },
   "siliconflow": {
     "card_version": 2,
-    "model_count": 54,
+    "model_count": 55,
     "name": "SiliconFlow",
     "privacy": "Policy documented",
-    "route_count": 106,
+    "route_count": 108,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
   },
@@ -955,10 +955,10 @@
   },
   "stepfun": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "StepFun",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "stepfun"
   },
@@ -1090,11 +1090,11 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "wandb"
   },

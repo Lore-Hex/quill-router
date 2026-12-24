@@ -720,6 +720,8 @@ _PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth")
 
 def _click_log_fields(click: dict[str, str]) -> dict[str, str]:
     fields = {"click_section": click["section"], "click_kind": click["kind"]}
+    if element := click.get("element"):
+        fields["click_element"] = element
     if path := click.get("destination_path"):
         prefix = next((p for p in _PRIVATE_DESTINATION_PREFIXES if path == p or path.startswith(p + "/")), None)
         fields["destination_path"] = prefix or path
@@ -1258,6 +1260,12 @@ def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
         # A claim reads a signup it cannot use as just made (_age_seconds).
         return float(RETENTION_MILESTONE_SECONDS)
     return (eligible - now).total_seconds()
+
+
+def request_visitor_fingerprint(request: Request) -> str | None:
+    """The anonymous_fingerprint this visitor's events carry, or None when we do not track them."""
+    context = getattr(request.state, "acquisition_attribution", None)
+    return None if context is None else _fingerprint(context.anonymous_id)
 
 
 def _fingerprint(value: str) -> str:

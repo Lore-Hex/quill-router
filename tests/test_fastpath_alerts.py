@@ -201,8 +201,8 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     assert "## Retirement overdue" in runbook
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # All eight alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 8
+    # All nine alert policies point at the runbook, and the service's comment names it.
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 9
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -263,14 +263,14 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: seven
+    # The on-call channel alone is the list every policy notifies: eight
     # policies always, the per-kind one but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 7
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 8
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
@@ -681,3 +681,112 @@ def test_the_auditor_summary_line_and_canary_filters_match_the_go_code() -> None
         "never induce",
     ):
         assert required.lower() in canary.lower(), required
+
+
+def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
+    """infra/fastpath_alerts.tf pages on any fastpath.settle_differs line
+    exactly as settle_compare.go and service.go write it, with a log-based
+    metric, rate limit, on-call channel, and runbook entry, and rejects
+    non-matching lines."""
+    from tests.test_logging_sampling import (
+        EXCLUSIONS,
+        _filter,
+        journal,
+        matches,
+        matches_either_way,
+    )
+
+    settle_compare = _read("fastpath", "internal", "edge", "settle_compare.go")
+    service = _read("fastpath", "internal", "service", "service.go")
+    assert 'fmt.Sprintf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",' in settle_compare
+    settles = re.search(r"settles = &edge\.SettleConfig\{\n(.*?)\n\t\t\}", service, re.S)
+    assert settles and "LogDiff: func(line string) { writeError(alertOutput, line) }," in settles.group(1)
+    assert 'fmt.Fprintln(w, "<3>"+line)' in service
+
+    tf = _tf(POLICIES)
+    found = re.search(r'fastpath_settle_differs_filter = join\(" AND ", \[\n(.*?)\n\s+\]\)', tf, re.S)
+    assert found
+    parts = [part.strip().rstrip(",") for part in found.group(1).splitlines()]
+    assert parts == [
+        '"logName=\\"projects/${local.gcp_project_id}/logs/fastpath_journal\\""',
+        '"labels.unit=\\"fastpath.service\\""',
+        '"jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\""',
+        '"severity>=ERROR"',
+    ]
+
+    # Evaluate the exact Terraform filter against Cloud Logging entries.
+    rendered_parts = [
+        p[1:-1].replace('\\"', '"').replace("${local.gcp_project_id}", "quill-cloud-proxy")
+        for p in parts
+    ]
+    alert_filter = " AND ".join(rendered_parts)
+
+    real_line = journal(
+        "fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=cost",
+        severity="ERROR",
+    )
+    assert matches(alert_filter, real_line)
+
+    # No logging exclusion may drop a real fastpath.settle_differs entry.
+    for excl in EXCLUSIONS:
+        assert not matches_either_way(_filter(excl), real_line), excl
+
+    # Longer event names, lower severities, other units, other logs, and apart lines do not match.
+    assert not matches(
+        alert_filter,
+        journal("fastpath.settle_differs_extra authorization_id=gwa-1 what=answer python=200 members=-", severity="ERROR"),
+    )
+    assert not matches(
+        alert_filter,
+        journal("fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=-", severity="WARNING"),
+    )
+    assert not matches(
+        alert_filter,
+        journal("fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=-", severity="INFO"),
+    )
+    assert not matches(
+        alert_filter,
+        journal(
+            "fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=-",
+            unit="other.service",
+            severity="ERROR",
+        ),
+    )
+    # Another line that was given the name in an id.
+    assert not matches(
+        alert_filter,
+        journal("fastpath.heartbeat_differs authorization_id=fastpath.settle_differs seq=1 what=answer", severity="ERROR"),
+    )
+    wrong_log = dict(real_line, logName="projects/quill-cloud-proxy/logs/other_log")
+    assert not matches(alert_filter, wrong_log)
+    assert not matches(
+        alert_filter,
+        journal("fastpath.settle_apart process=a1 end=undecided number=1 authorization_id=gwa-1", severity="ERROR"),
+    )
+
+    metric = _resource(tf, "google_logging_metric", "fastpath_settle_differs")
+    assert "filter      = local.fastpath_settle_differs_filter" in metric
+    assert 'metric_kind = "DELTA"' in metric and 'value_type  = "INT64"' in metric
+
+    policy = _resource(tf, "google_monitoring_alert_policy", "fastpath_settle_differs")
+    assert 'display_name = "TR Fast path: settle_differs"' in policy
+    assert 'severity     = "ERROR"' in policy
+    assert policy.count("condition_matched_log {") == 1
+    assert "filter = local.fastpath_settle_differs_filter" in policy
+    assert re.search(r'notification_rate_limit \{\n\s+period = "300s"\n\s+\}\n\s+auto_close = "1800s"', policy)
+    assert "notification_channels = local.fastpath_alert_channels" in policy
+    assert "docs/runbooks/fastpath-alerts.md" in policy
+
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    assert "**TR Fast path: settle_differs**" in runbook
+    assert "\n## Edge settle differences (`settle_differs`)\n" in runbook
+    (query,) = re.findall(r"gcloud logging read '([^']*settle_\(differs\|record_members\)[^']*)'", runbook)
+    for said, wanted in (
+        (journal("fastpath.settle_differs authorization_id=gwa-1 what=record", severity="ERROR"), True),
+        (journal("fastpath.settle_record_members authorization_id=gwa-1 members=unread", severity="ERROR"), True),
+        # Neither a line below an error nor one given the name in an id.
+        (journal("fastpath.settle_differs authorization_id=gwa-1 what=record", severity="INFO"), False),
+        (journal("fastpath.heartbeat_differs authorization_id=fastpath.settle_differs seq=1", severity="ERROR"), False),
+    ):
+        assert matches(query, said) is wanted, said
+    assert "logging.googleapis.com/user/fastpath_settle_differs" in runbook

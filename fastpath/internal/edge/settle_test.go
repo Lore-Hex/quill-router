@@ -48,6 +48,7 @@ import (
 
 const (
 	settleDiffPrefix     = "<3>fastpath.settle_differs "
+	settleMembersPrefix  = "<3>fastpath.settle_record_members "
 	competingConflict409 = `{"error":{"code":409,"message":"Settlement intent already exists with a different payload","source":"router","type":"conflict"}}`
 )
 
@@ -556,6 +557,10 @@ func (f *fakeSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) f
 
 func (f *fakeSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
+}
+
+func (f *fakeSettleAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
 }
 
 func (f *fakeSettleAdmitter) Enabled(string) bool { return true }
@@ -1386,10 +1391,12 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 			if ended[0]["end"] != "differs" || len(diffs) != 1 {
 				t.Fatalf("ended=%+v diffs=%v", ended, diffs)
 			}
-			f := logFields(diffs[0])
+			f, members := logFields(diffs[0]), h.linesWith(settleMembersPrefix)
 			want := "activity.shard,generation.payload.provider_name,generation.payload.tags"
-			if f["what"] != "record" || f["python"] != "200" || f["members"] != want {
-				t.Fatalf("staged record diff: %+v, want %q", f, want)
+			if f["what"] != "record" || f["python"] != "200" || f["members"] != "-" ||
+				len(members) != 1 || logFields(members[0])["members"] != want ||
+				logFields(members[0])["authorization_id"] != f["authorization_id"] {
+				t.Fatalf("staged record diff: %+v, members %v, want %q", f, members, want)
 			}
 			if strings.Contains(h.logs.all(), "secret_tag") || strings.Contains(h.logs.all(), "SECRET PROVIDER") {
 				t.Fatalf("leaked tag or provider value: %s", h.logs.all())
@@ -1402,7 +1409,7 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 			h2.admitter.dispFn = h.admitter.dispFn
 			h2.post(t, base.Body, nil)
 			h2.waitInflight()
-			diffs2 := h2.linesWith(settleDiffPrefix)
+			diffs2 := h2.linesWith(settleMembersPrefix)
 			if len(diffs2) != 1 || logFields(diffs2[0])["members"] != want || h2.records.recordCalls.Load() != 1 {
 				t.Fatalf("lease record fallback: diffs=%v calls=%d", diffs2, h2.records.recordCalls.Load())
 			}
@@ -1412,7 +1419,7 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 			h3.admitter.dispFn = h.admitter.dispFn
 			h3.post(t, base.Body, nil)
 			h3.waitInflight()
-			diffs3 := h3.linesWith(settleDiffPrefix)
+			diffs3 := h3.linesWith(settleMembersPrefix)
 			if len(diffs3) != 1 || logFields(diffs3[0])["members"] != "unread" || h3.records.stagedCalls.Load() != 0 {
 				t.Fatalf("bad envelope diff: diffs=%v stagedCalls=%d", diffs3, h3.records.stagedCalls.Load())
 			}
@@ -2462,6 +2469,36 @@ func TestSettleLateRecordLookup(t *testing.T) {
 		return h, []byte(otherFull), otherSum[:]
 	}
 
+	t.Run("the line is written before the end is counted", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			row, _, ourFull, _ := withSealedEnvelope(t, base, "lease-order-1")
+			otherSum := sha256.Sum256([]byte(strings.Replace(string(ourFull), `"shard":16`, `"shard":9`, 1)))
+			var h *settleHarness
+			var counted []int64 // how many differences were counted as each one's line was written
+			h = newSettleHarness(t, base, func(cfg *Config) {
+				cfg.Settles.LogDiff = func(line string) {
+					if strings.HasPrefix(line, "fastpath.settle_differs ") {
+						h.edge.settles.mu.Lock()
+						counted = append(counted, h.edge.settles.totals["differs"])
+						h.edge.settles.mu.Unlock()
+					}
+				}
+			}, nil, nil)
+			h.rows.by[row.AuthorizationID] = row
+			h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+				return frontdoor.DispositionAnswer{
+					Status: frontdoor.Settled, Outcome: "settled",
+					Cost: base.Expect.Ask.Charge, CostKnown: true, Digest: otherSum[:],
+				}
+			}
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			if h.edge.settles.totals["differs"] != 1 || !slices.Equal(counted, []int64{0}) {
+				t.Fatalf("%d differences, %v counted when their lines were written; want 1 and [0]", h.edge.settles.totals["differs"], counted)
+			}
+		})
+	})
+
 	t.Run("found on flush 2 in ReadStaged", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			h, otherFull, otherSum := makeDiffHarness(t, "lease-late-1")
@@ -2475,24 +2512,41 @@ func TestSettleLateRecordLookup(t *testing.T) {
 				cancelRun()
 				<-runDone
 			}()
+			// The difference has its line before anything is looked up, so a
+			// node that stops during the lookups has written it.
+			early := -1
+			h.records.stagedHook = func(context.Context, string, []byte) (store.StagedRecord, bool, error) {
+				early = len(h.linesWith(settleDiffPrefix))
+				return store.StagedRecord{}, false, nil
+			}
 			h.post(t, base.Body, nil)
 			h.waitInflight()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
-				t.Fatal("logged differs before record arrived")
+			if early != 1 {
+				t.Fatalf("%d difference lines at the first lookup, want 1", early)
+			}
+			h.records.mu.Lock()
+			h.records.stagedHook = nil
+			h.records.mu.Unlock()
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
+				t.Fatal("logged the members before record arrived")
 			}
 			// Flush 1 (attempt 2): still missing.
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
 				t.Fatal("logged differs on flush 1 while still missing")
 			}
 			// Record arrives before flush 2 (attempt 3).
 			h.records.putStaged("lease-late-1", otherSum, otherFull)
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
 				t.Fatalf("flush 2 diffs=%v", diffs)
+			}
+			lines := h.linesWith(settleDiffPrefix)
+			if len(lines) != 1 || logFields(lines[0])["what"] != "record" || logFields(lines[0])["members"] != "-" {
+				t.Fatalf("difference lines=%v, want the one of the start", lines)
 			}
 			cancelRun()
 			<-runDone
@@ -2516,13 +2570,13 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			h.waitInflight()
 			time.Sleep(2 * time.Minute)
 			synctest.Wait()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
 				t.Fatal("logged differs too early")
 			}
 			h.records.putRecord("lease-late-2", otherSum, otherFull)
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
 				t.Fatalf("flush 3 diffs=%v", diffs)
 			}
@@ -2549,13 +2603,13 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			// Attempt 1 immediate + flushes 1, 2, 3 = 4 attempts: still pending.
 			time.Sleep(3 * time.Minute)
 			synctest.Wait()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
-				t.Fatalf("gave up before 5 tries: %v", h.linesWith(settleDiffPrefix))
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
+				t.Fatalf("gave up before 5 tries: %v", h.linesWith(settleMembersPrefix))
 			}
 			// Flush 4 = attempt 5: gives up.
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("attempt 5 diffs=%v", diffs)
 			}
@@ -2603,7 +2657,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			// Its five tries are spent, so the stop's final lookups make none more.
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("diffs=%v, want one members=unread", diffs)
 			}
@@ -2650,7 +2704,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			// It said nothing, so the stop's final lookups make it again, and then give up.
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("diffs=%v, want one members=unread", diffs)
 			}
@@ -2695,7 +2749,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			// Five tries are spent, so shutdown makes no sixth lookup.
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("diffs=%v, want one members=unread", diffs)
 			}
@@ -2740,7 +2794,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			// Five tries are spent, so shutdown makes no sixth lookup.
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("diffs=%v, want one members=unread", diffs)
 			}
@@ -2785,7 +2839,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			// Interrupted by stop, so shutdown retries once more and then gives up.
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("diffs=%v, want one members=unread", diffs)
 			}
@@ -2803,13 +2857,13 @@ func TestSettleLateRecordLookup(t *testing.T) {
 				h.post(t, base.Body, nil)
 			}
 			h.waitInflight()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
-				t.Fatalf("first 16 should stay pending, got %v", h.linesWith(settleDiffPrefix))
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
+				t.Fatalf("first 16 should stay pending, got %v", h.linesWith(settleMembersPrefix))
 			}
 			// 17th cannot wait and logs members=unread at once.
 			h.post(t, base.Body, nil)
 			h.waitInflight()
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("17th settle diffs=%v", diffs)
 			}
@@ -2831,13 +2885,13 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}()
 			h.post(t, base.Body, nil)
 			h.waitInflight()
-			if len(h.linesWith(settleDiffPrefix)) != 0 {
+			if len(h.linesWith(settleMembersPrefix)) != 0 {
 				t.Fatal("logged differs before shutdown")
 			}
 			cancelRun()
 			<-runDone
 			h.edge.WaitSettles(context.Background())
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
 				t.Fatalf("shutdown diffs=%v", diffs)
 			}
@@ -2873,7 +2927,7 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			h.records.putStaged("lease-late-panic", otherSum, otherFull)
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			diffs := h.linesWith(settleDiffPrefix)
+			diffs := h.linesWith(settleMembersPrefix)
 			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
 				t.Fatalf("diffs after panic=%v", diffs)
 			}
@@ -2974,9 +3028,11 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 			{"unreachable", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "UNREACHABLE", "asked.unreachable"},
 			{"budget", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "budget", "asked.budget"},
 			{"failed", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "", "asked.failed"},
+			{"failed same charge", frontdoor.TerminalAnswer{Status: frontdoor.Failed, Kind: record.Settle, Charge: base.Expect.Ask.Charge, Digest: goodDigest}, "", "asked.failed"},
 			{"invalid", frontdoor.TerminalAnswer{Status: frontdoor.Invalid}, "", "asked.invalid"},
 			{"recorded", frontdoor.TerminalAnswer{Status: frontdoor.Recorded}, "", "asked.recorded"},
 			{"won refund", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Refund, Charge: 0, Digest: goodDigest}, "", "asked.won"},
+			{"won refund same charge", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Refund, Charge: base.Expect.Ask.Charge, Digest: goodDigest}, "", "asked.won"},
 			{"won wrong charge", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge + 1, Digest: goodDigest}, "", "asked.won"},
 			{"won missing digest", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge}, "", "asked.won"},
 			{"won wrong digest", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge, Digest: badDigest}, "", "asked.won"},
@@ -3384,7 +3440,7 @@ func TestSettleStopOrderPeriodicRetryAndNoTotalsAfterLast(t *testing.T) {
 
 		h.post(t, base.Body, nil)
 		h.waitInflight()
-		if len(h.linesWith(settleDiffPrefix)) != 0 {
+		if len(h.linesWith(settleMembersPrefix)) != 0 {
 			t.Fatalf("logged diff before periodic retry")
 		}
 
@@ -3416,7 +3472,7 @@ func TestSettleStopOrderPeriodicRetryAndNoTotalsAfterLast(t *testing.T) {
 		if got := h.linesWith(settlesTotalPrefix); len(got) != 1 || logFields(got[0])["last"] != "0" {
 			t.Fatalf("totals before WaitSettles=%v, want one last=0 line", got)
 		}
-		if got := h.linesWith(settleDiffPrefix); len(got) != 0 {
+		if got := h.linesWith(settleMembersPrefix); len(got) != 0 {
 			t.Fatalf("canceled periodic tick logged diff early: %v", got)
 		}
 
@@ -3427,7 +3483,7 @@ func TestSettleStopOrderPeriodicRetryAndNoTotalsAfterLast(t *testing.T) {
 		h.records.putStaged("lease-stop-order", otherSum[:], []byte(otherFull))
 		h.edge.WaitSettles(context.Background())
 
-		diffs := h.linesWith(settleDiffPrefix)
+		diffs := h.linesWith(settleMembersPrefix)
 		if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
 			t.Fatalf("final drain diffs=%v", diffs)
 		}
@@ -3622,8 +3678,8 @@ func TestWaitSettlesBoundsFinalPendingDiffDrain(t *testing.T) {
 			h.post(t, base.Body, nil)
 		}
 		h.waitInflight()
-		if len(h.linesWith(settleDiffPrefix)) != 0 {
-			t.Fatalf("expected 16 pending diffs, got early logs: %v", h.linesWith(settleDiffPrefix))
+		if len(h.linesWith(settleMembersPrefix)) != 0 {
+			t.Fatalf("expected 16 pending diffs, got early logs: %v", h.linesWith(settleMembersPrefix))
 		}
 
 		// During the final drain, the first lookup resolves quickly and every
@@ -3652,7 +3708,7 @@ func TestWaitSettlesBoundsFinalPendingDiffDrain(t *testing.T) {
 		if elapsed != 3*time.Second {
 			t.Fatalf("final drain took %v, want 3s bound", elapsed)
 		}
-		diffs := h.linesWith(settleDiffPrefix)
+		diffs := h.linesWith(settleMembersPrefix)
 		if len(diffs) != maxPendingRecordDiffs {
 			t.Fatalf("got %d diff lines, want %d", len(diffs), maxPendingRecordDiffs)
 		}
@@ -5197,7 +5253,7 @@ func TestSettleMinuteLineWrittenBeforePendingLookupsReturn(t *testing.T) {
 		h.post(t, base.Body, nil)
 		h.post(t, base.Body, nil)
 		h.waitInflight()
-		if len(h.linesWith(settleDiffPrefix)) != 0 {
+		if len(h.linesWith(settleMembersPrefix)) != 0 {
 			t.Fatalf("logged diff before periodic retry")
 		}
 
@@ -5238,13 +5294,13 @@ func TestSettleMinuteLineWrittenBeforePendingLookupsReturn(t *testing.T) {
 			logFields(totals[0])["totals"] != `{"arrived":2,"differs":2}` {
 			t.Fatalf("minute totals before lookups returned=%v, want one last=0 line", totals)
 		}
-		if diffs := h.linesWith(settleDiffPrefix); len(diffs) != 0 {
+		if diffs := h.linesWith(settleMembersPrefix); len(diffs) != 0 {
 			t.Fatalf("diffs logged before lookups returned: %v", diffs)
 		}
 
 		unblock()
 		synctest.Wait()
-		if diffs := h.linesWith(settleDiffPrefix); len(diffs) != 2 {
+		if diffs := h.linesWith(settleMembersPrefix); len(diffs) != 2 {
 			t.Fatalf("diffs after lookups returned=%v, want 2", diffs)
 		}
 
@@ -5256,6 +5312,110 @@ func TestSettleMinuteLineWrittenBeforePendingLookupsReturn(t *testing.T) {
 			t.Fatalf("totals after WaitSettles=%v, want [last=0, last=1]", totals)
 		}
 	})
+}
+
+// TestSettleAnswerSetsEdgeOrigin checks that settles.answer marks its
+// SettleByOwner call with origin "edge" without changing asyncsettle.Compose,
+// while passed-through settles never call SettleByOwner and reach Python
+// untouched.
+func TestSettleAnswerSetsEdgeOrigin(t *testing.T) {
+	var heldID, normalID string
+	for i := 0; heldID == "" || normalID == ""; i++ {
+		id := fmt.Sprintf("gwa-edge-origin-%d", i)
+		if marks.HeldBack(id, marks.StepAnswers) {
+			if heldID == "" {
+				heldID = id
+			}
+		} else if normalID == "" {
+			normalID = id
+		}
+	}
+	now := int64(1791979200)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalCase := mintSettleRequest(t, pub, priv, normalID, "ws-vec-1", now)
+	heldCase := mintSettleRequest(t, pub, priv, heldID, "ws-vec-1", now)
+
+	// asyncsettle.Compose itself keeps origin "async_v1".
+	parsed, readWhy := asyncsettle.Read([]byte(normalCase.Body), normalCase.Rules.toAsyncRules(), normalCase.Now)
+	if readWhy != asyncsettle.ReasonNone || parsed == nil {
+		t.Fatalf("asyncsettle.Read failed: %v", readWhy)
+	}
+	composed, composeWhy := asyncsettle.Compose(parsed, normalCase.Row.toSettleRow(t), normalCase.ProviderName)
+	if composeWhy != asyncsettle.ReasonNone || composed == nil {
+		t.Fatalf("asyncsettle.Compose failed: %v", composeWhy)
+	}
+	if composed.Settle.Origin != "async_v1" {
+		t.Fatalf("Compose Origin = %q, want async_v1", composed.Settle.Origin)
+	}
+
+	for _, mode := range []string{"workspaces", "percent"} {
+		t.Run(mode, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				polMut := func(p *routingsnapshot.EdgePolicy) {
+					ws := []string{"ws-vec-1"}
+					p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+				}
+				if mode == "percent" {
+					polMut = func(p *routingsnapshot.EdgePolicy) {
+						pct := int64(100)
+						p.FastpathEdgeSettles.AnswerPercent = &pct
+					}
+				}
+				h := newSettleHarness(t, normalCase, nil, polMut, nil)
+				h.rows.by[heldCase.Row.AuthorizationID] = heldCase.Row.toSettleRow(t)
+				normalDigest, _ := hex.DecodeString(normalCase.Expect.Ask.FullSHA256)
+				heldDigest, _ := hex.DecodeString(heldCase.Expect.Ask.FullSHA256)
+				h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+					return frontdoor.TerminalAnswer{
+						Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: normalDigest,
+					}, ""
+				}
+				h.admitter.dispFn = func(_ context.Context, _ frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+					return frontdoor.DispositionAnswer{
+						Status: frontdoor.Settled, Outcome: "settled", Cost: 200, CostKnown: true, Digest: heldDigest,
+					}
+				}
+				h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(heldCase.Expect.Ask.Won))
+				})
+
+				// Answered settle sends origin "edge" to SettleByOwner and never hits Python.
+				resp, body := h.post(t, normalCase.Body, nil)
+				h.waitInflight()
+				if resp.StatusCode != http.StatusOK || string(body) != normalCase.Expect.Ask.Won {
+					t.Fatalf("answered response: %d %q", resp.StatusCode, body)
+				}
+				if len(h.pyRequests()) != 0 {
+					t.Fatalf("answered request reached python: %d", len(h.pyRequests()))
+				}
+				h.admitter.mu.Lock()
+				calls := slices.Clone(h.admitter.settled)
+				h.admitter.mu.Unlock()
+				if len(calls) != 1 || calls[0].Origin != "edge" {
+					t.Fatalf("SettleByOwner calls = %+v, want one call with Origin=edge", calls)
+				}
+
+				// Held-back settle passes through to Python without calling SettleByOwner.
+				resp, body = h.post(t, heldCase.Body, nil)
+				h.waitInflight()
+				if resp.StatusCode != http.StatusOK || string(body) != heldCase.Expect.Ask.Won {
+					t.Fatalf("held-back response: %d %q", resp.StatusCode, body)
+				}
+				pyReqs := h.pyRequests()
+				if len(pyReqs) != 1 || string(pyReqs[0].body) != heldCase.Body {
+					t.Fatalf("held-back python forward: count=%d", len(pyReqs))
+				}
+				if sCalls, _ := h.admitter.counts(); sCalls != 1 {
+					t.Fatalf("held-back called SettleByOwner: total=%d, want 1", sCalls)
+				}
+			})
+		})
+	}
 }
 
 // TestSettleTryPostReturnsErrorThroughChannel verifies that a transport or

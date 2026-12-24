@@ -31,7 +31,7 @@ MINUTE = 60_000
 HOUR = 60 * MINUTE
 START, DAY = 1_798_000_000_000, 86_400_000
 END = START + DAY
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
+METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 
 
 def _line(
@@ -85,6 +85,11 @@ def _diff(
     stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
         return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
+    if of == "edge_heartbeat":
+        return (
+            f"{prefix}{stamp}fastpath.heartbeat_differs authorization_id={who} seq={seq} what=seq edge_status=200 "
+            "edge_reason=accepted python_status=200 python_reason=accepted trace=-\n"
+        )
     return (
         f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
@@ -146,7 +151,7 @@ def _day(
     return comparison_day.day(lines, of, START, END, records, explained, earlier)[0]
 
 
-@pytest.mark.parametrize("of", ["heartbeat", "settle"])
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
 def test_a_whole_day(of: str) -> None:
     lines = [
         *_served("a1", of, had=70),
@@ -154,7 +159,7 @@ def test_a_whole_day(of: str) -> None:
         _line(START + MINUTE, "b2", of=of, same=5), _line(START + 2 * MINUTE, "b2", last=1, of=of, same=9),
         _line(START - MINUTE, "c3", last=1, of=of, same=400),
         # Another comparison's lines are nothing to this one.
-        _line(START + MINUTE, "d4", of="settle" if of == "heartbeat" else "heartbeat", differs=3),
+        *(_line(START + MINUTE, f"d{n}", of=other, differs=3) for n, other in enumerate(METRIC) if other != of),
     ]
     assert _day(lines, of) == {
         # 1200 and 9, of which the first of a1's, its last and the first five of b2's
@@ -330,6 +335,13 @@ def test_differs_line_formats_match_edge_and_router() -> None:
     router_source = (SCRIPT.parents[2] / "src" / "trusted_router" / "services" / "fastpath_heartbeat.py").read_text(encoding="utf-8")
     assert comparison_day.DIFF_LINE["settle"] + " authorization_id=" in edge_source
     assert comparison_day.DIFF_LINE["heartbeat"] + " authorization_id=" in router_source
+    heartbeats = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    assert comparison_day.DIFF_LINE["edge_heartbeat"] + " authorization_id=" in (
+        heartbeats / "heartbeat_compare.go"
+    ).read_text(encoding="utf-8")
+    assert f"metric={comparison_day.METRIC['edge_heartbeat']} " in (
+        heartbeats / "heartbeat.go"
+    ).read_text(encoding="utf-8")
 
 
 def test_served_option_is_required_and_validated(tmp_path: Path) -> None:
@@ -625,7 +637,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
     assert post_found["counts"] and post_found["wrong"] == {} and post_apart == []
 
 
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
 def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     base = _served("a1", of, got=1002)
     lines = [
@@ -644,11 +656,11 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     two_lines = [*one_in_totals, _diff("gwa-2", of, instance="inst-a1")]
     assert _day(two_lines, of)["wrong"] == {"differs": 2}
 
-    # A post-day differs line (timestamped after END) counts for nothing.
+    # One more than ten minutes after the day counts for nothing.
     post = [
         *base,
-        _line(END + 5 * MINUTE, "a1", of=of, same=1002, differs=1),
-        _diff("gwa-post", of, instance="inst-a1", at=END + 5 * MINUTE),
+        _line(END + 12 * MINUTE, "a1", of=of, same=1002, differs=1),
+        _diff("gwa-post", of, instance="inst-a1", at=END + 11 * MINUTE),
     ]
     assert _day(post, of, served=_served_for(base, of))["counts"]
 
@@ -672,22 +684,21 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert found4["whole"] and not found4["counts"]
     assert found4["wrong"] == {"differs": 1}
 
-    # Finding 11 / C2: a differs 5 minutes before midnight, already counted in
-    # the last pre-midnight totals, whose individual line remains in the 10-min
-    # pre-day padding, must NOT spoil the next day.
+    # Finding 11 / C2: a differs more than ten minutes before the day, already
+    # counted in the last totals before it, must NOT spoil the day.
     pre_day_totals = _served("a1", of, got=1200, differs=1)
     pre_day_totals[0] = _line(START - MINUTE, "a1", of=of, same=0, differs=1)
     pre_day_totals[1] = _line(START + MINUTE, "a1", of=of, same=1, differs=1)
     finding11 = [
         *pre_day_totals,
-        _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 5 * MINUTE),
+        _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 11 * MINUTE),
     ]
     found11 = _day(finding11, of, served=_served_for(pre_day_totals, of))
     assert found11["whole"] and found11["counts"] and found11["wrong"] == {}
 
     # A pre-day differs on another instance with no totals lines also counts for nothing.
     found11_other = _day(
-        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE)],
+        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 11 * MINUTE)],
         of,
         served=_served_for(base, of),
     )
@@ -753,8 +764,8 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
 
 @pytest.mark.parametrize("of", ["settle", "heartbeat"])
 def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> None:
-    """Finding 5 / C8: every in-day test is start <= t < end with millisecond
-    flooring, so an event 500 us after midnight belongs only to the next day."""
+    """Finding 5 / C8: every in-day test but that of a difference is start <= t < end,
+    with millisecond flooring. A difference near midnight is of both days."""
     next_start, next_end = END, END + DAY
     # Two consecutive clean days for one process.
     day1_lines = _served("a1", of, got=1002)
@@ -765,7 +776,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
         _line(next_end + MINUTE, "a1", of=of, same=2003),
     ]
     # Exact Finding 5 reproducer: 500 microseconds after midnight (END + 0.5 ms),
-    # floored to END. Must NOT spoil Day 1, and MUST spoil Day 2.
+    # floored to END. It spoils both days.
     end_plus_500us = (
         dt.datetime.fromtimestamp(END / 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%S") + ".000500Z"
     )
@@ -773,17 +784,19 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     diff_name = comparison_day.DIFF_LINE[of]
     diff_after_midnight = f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us\n"
     d1, _ = comparison_day.day([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
-    assert d1["whole"] and d1["counts"] and d1["wrong"] == {}
+    assert d1["whole"] and not d1["counts"] and d1["wrong"] == {"differs": 1}
     d2_served = {"inst-a1": [next_start + 5 * MINUTE]}
     d2, _ = comparison_day.day([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
     assert d2["whole"] and not d2["counts"] and d2["wrong"] == {"differs": 1}
 
-    # A difference 1 ms before midnight belongs to Day 1 and NOT Day 2.
+    # So does one 1 ms before midnight, and without one both days count.
     diff_before_midnight = _diff("gwa-end-minus-1", of, instance="inst-a1", at=END - 1)
     d1_hit, _ = comparison_day.day([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1_hit["whole"] and not d1_hit["counts"] and d1_hit["wrong"] == {"differs": 1}
-    d2_clean, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
-    assert d2_clean["whole"] and d2_clean["counts"] and d2_clean["wrong"] == {}
+    d2_hit, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
+    assert d2_hit["whole"] and not d2_hit["counts"] and d2_hit["wrong"] == {"differs": 1}
+    assert comparison_day.day(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
+    assert comparison_day.day(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
 
     # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
     d1_served_end, _ = comparison_day.day(
@@ -808,6 +821,53 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     d1_at_end, _ = comparison_day.day(at_end_totals, of, START, END, _served_for(at_end_totals, of))
     assert d1_at_end["compared"] == 999 and not d1_at_end["whole"] and not d1_at_end["counts"]
     assert d1_at_end["wrong"] == {"differs": 1}
+
+
+@pytest.mark.parametrize("of", sorted(METRIC))
+def test_a_difference_within_ten_minutes_of_the_day_counts_against_it(of: str) -> None:
+    """A process ended by force says nothing of what it had in flight, so whose day a
+    difference so near is of cannot be told, whatever else is known of its instance."""
+    whole = _served("a1", of, got=1200)
+    near = (START - comparison_day.SILENT, START - 1, END + 1, END + comparison_day.SILENT - 1)
+    # A clean report, then an explained stop, with and without a sampled request after it;
+    # one in the day whose request came before it; and a process that never reported, its
+    # instance's next one having done so since.
+    stopped = [_line(END - 90_000, "b2", of=of, same=30), _line(END - 30_000, "b2", of=of, same=40)]
+    opening = [_line(START - 30_000, "b2", of=of, same=5)]
+    replaced = [_line(END + 90_000, "c3", of=of, instance="inst-b2", same=0)]
+    for lines, times in (
+        (stopped, [END - 30_000, END - 100]),
+        (stopped, [END - 30_000]),
+        (opening, [START + 500]),
+        (replaced, [END - 100]),
+    ):
+        served = {**_served_for(whole, of), "inst-b2": times}
+        clean = _day([*whole, *lines], of, explained=("b2",), served=served)
+        assert clean["counts"], (lines, times)
+        for at in near:
+            found = _day([*whole, *lines, _diff("gwa-near", of, instance="inst-b2", at=at)], of, explained=("b2",), served=served)
+            assert found["wrong"] == {"differs": 1} and not found["counts"], (lines, times, at)
+        for at in (START - comparison_day.SILENT - 1, END + comparison_day.SILENT):
+            far = [*whole, *lines, _diff("gwa-far", of, instance="inst-b2", at=at)]
+            assert _day(far, of, explained=("b2",), served=served)["counts"], (lines, times, at)
+
+
+@pytest.mark.parametrize("members", ["-", "charge,shard"])
+def test_a_record_that_differs_is_counted_by_its_first_line_alone(members: str) -> None:
+    """The newer release says the members in a second line and the older in the first. A node
+    that stopped after it has neither its totals nor the second line to tell of it."""
+    lines = _served(of="settle")
+    diff = _diff("gwa-record", what="record", members=members)
+    assert _day(lines, "settle")["counts"]
+    found = _day([*lines, diff], "settle")
+    assert found["wrong"] == {"differs": 1} and not found["counts"]
+
+
+@pytest.mark.parametrize("name", ["settle_apart", "settle_differs"])
+def test_a_line_given_an_events_name_in_an_id_is_not_that_event(name: str) -> None:
+    lines = _served(of="settle")
+    said = f"inst-a1 {_iso(START + MINUTE)} fastpath.settle_record_members authorization_id=fastpath.{name} members=unread\n"
+    assert _day([*lines, said], "settle") == _day(lines, "settle")
 
 
 def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
@@ -949,6 +1009,39 @@ def test_settle_passed_no_rules_is_wrong() -> None:
     assert _day(before_only, "settle")["counts"]
 
 
+@pytest.mark.parametrize("end, wrong", [
+    ("passed.no_rules", True), ("gap.body", True), ("failed.busy", True), ("failed.panic", True),
+    # Of an edge that answers, as it does from step 14 on.
+    ("answered.accepted", True), ("asked.stale", True), ("unwritten", True), ("same.would_pass", True),
+    ("passed.not_marked", False), ("owner_refused", False), ("owner_retry", False), ("retry", False),
+    ("row_changed", False), ("unanswered", False),
+])
+def test_an_edge_heartbeats_ends_need_no_line_and_the_wrong_ones_are_told_of(end: str, wrong: bool) -> None:
+    lines = [line.replace('"the_end"', f'"{end}"') for line in _served(of="edge_heartbeat", the_end=1)]
+    found = _day(lines, "edge_heartbeat")
+    assert found["whole"] and found["ends"] == {"same": 1200, end: 1}
+    assert found["wrong"] == ({end: 1} if wrong else {}) and found["counts"] is not wrong
+
+
+def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> None:
+    """A new end is wrong or right by someone's choice, not by being unknown to the reader."""
+    edge = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    source = "".join((edge / one).read_text(encoding="utf-8") for one in ("heartbeat.go", "heartbeat_compare.go"))
+    ends = set(re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', source))
+    ends |= set(re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', source))
+    assert ends - {"passed.body", "passed.content_type"} == {
+        "same", "differs", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
+        "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "passed.no_snapshot",
+        "passed.not_marked", "passed.row_canceled", "passed.row_unread", "passed.row_unreadable",
+        "same.would_pass", "unwritten",
+    }
+    # Those that answering a heartbeat gives back, by what is before a dot.
+    given = re.findall(r'return [^\n]*, (?:true|false), seenVerdict, "([^".]*)', source)
+    assert set(given) == {"answered", "asked", "passed", "failed"}
+    # And those that it puts together from a reason ("owner." is a part of a line, and no end).
+    assert set(re.findall(r'"([a-z_]+)[.](?:[a-z_]+)?" ?[+]', source)) == {"answered", "asked", "passed", "owner"}
+
+
 def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     lines = _served(got=1502)
     assert _day(lines)["least"] == 1000 and _day(lines)["counts"]
@@ -1019,7 +1112,7 @@ RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1047,7 +1140,7 @@ DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 20
 def _settle_weight_section() -> str:
     text = RUNBOOK.read_text(encoding="utf-8")
     start = text.index("## Raising the settle route weight\n")
-    end = text.index("\n## Turning the edge policy and the decide shadow on\n", start)
+    end = text.index("\n## Raising the heartbeat route weight\n", start)
     return text[start:end]
 
 
@@ -1056,6 +1149,62 @@ def _counted_day_blocks() -> list[str]:
     section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
     day = section[section.index("The comparison's counted day is a day at `100`") :]
     return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
+
+
+@pytest.mark.parametrize(
+    ("written", "refused"),
+    [
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2"), ("20", "comparison", "b2")], []),
+        # As a release from before the passes' totals writes them, and one from before #3884.
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "comparison", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "c3"), ("20", "passes", "b2"), ("20", "comparison", "b2")], ["19"]),
+        # An id that is none, or that has more after it than an id has, and one that is not there.
+        ([("19", "passes", "a1X"), ("19", "comparison", "a1Y")], []),
+        ([("19", "passes", ""), ("19", "comparison", "")], []),
+        ([], None),
+    ],
+)
+def test_step_13_begins_with_both_totals_of_one_process_on_each_node(
+    written: list[tuple[str, str, str]], refused: list[str] | None
+) -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## Raising the heartbeat route weight") :]
+    block = section[section.index("  awk '!match($0, / process=") :]
+    words = shlex.split(block[: block.index(") || exit 1")])
+    said = {
+        "passes": "fastpath edge heartbeat pass total: ",
+        "comparison": "fastpath edge heartbeats total: metric=edge_heartbeats ",
+    }
+    lines = [
+        f"tr-fastpath-{node}\t2026/12/24 09:30:41 {said[kind]}process={process} last=0\n"
+        for node, kind, process in written
+    ]
+    done = subprocess.run(words, input="".join(lines * 2), capture_output=True, text=True, check=False)  # noqa: S603
+    named = [process for _, _, process in written]
+    unread = any(not re.fullmatch("[0-9a-f]+", process) for process in named)
+    assert done.returncode == (0 if refused == [] and not unread else 1), done
+    told = done.stdout.splitlines()
+    if unread:
+        assert told and all(line.endswith("a line names no process") for line in told)
+        return
+    assert len(told) == len({node for node, _, _ in written})
+    assert sorted(line.split()[0].removeprefix("tr-fastpath-") for line in told if "not both" in line) == (refused or [])
+
+
+def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:
+    """A settle that the books kept out is in no comparison, so the day alone does not show it."""
+    text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
+    only_once = text[text.index("Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES`") : text.index("### 6. The way back")]
+    assert "only once: - it has exited 0 for the day." in only_once
+    assert (
+        '`tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back" reads it, '
+        "has no entry but those whose cause is mended and written down."
+    ) in only_once
+    stopping = text[text.index("### Stopping, and going back") :]
+    read = "SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100"
+    assert re.search(r" 7\. .*?read `tr_lease_quarantine` whole, a page at a time by its key", stopping)
+    assert read in stopping
 
 
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
@@ -1075,43 +1224,25 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     """What a filter leaves out cannot be seen in what it returns, so each command of the
     counted day is held as it is, and what it names is what the tool and the balancer have."""
     blocks = _counted_day_blocks()
-    assert blocks[:4] == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
-    # R5 + R7 + R8 + R9 + R10: reconciliation steps follow DAY_LINES
-    # (pending snapshot, pending primary-key wait + quarantine, pack+row origin check, edge wires).
-    assert len(blocks) == 8
-    pending_snap_block, pending_wait_block, reconcile_block, wires_block = blocks[4], blocks[5], blocks[6], blocks[7]
-    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in pending_snap_block
-    assert "work_done_at IS NULL" in pending_snap_block
-    assert "ORDER BY workspace_id, lease_id, commit_version" in pending_snap_block
-    assert "pending_packs.json" in pending_snap_block
-    assert "--priority=low" in pending_snap_block
-    assert "pending_packs.json" in pending_wait_block
-    assert "FROM tr_lease_winners WHERE" in pending_wait_block
-    assert "tr_lease_quarantine" in pending_wait_block
-    assert "--priority=low" in pending_wait_block
-    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in reconcile_block
-    assert "work_done_at <= TIMESTAMP '{T}'" in reconcile_block
-    assert "work_done_at < TIMESTAMP '{DAY_END}'" not in reconcile_block
-    assert "work_done_at <= TIMESTAMP '{DAY_END}'" not in reconcile_block
-    assert "late_band" in reconcile_block and "early_band" in reconcile_block
-    assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
-    assert "settle_origins" in reconcile_block
-    assert "--priority=low" in reconcile_block
-    assert 'jsonPayload.MESSAGE:"fastpath edge settles: arrived="' in wires_block
-    assert "(set -o pipefail;" in wires_block
-
-    for name in (
-        f"metric={comparison_day.METRIC['settle']}",
-        comparison_day.APART_LINE["settle"],
-        comparison_day.DIFF_LINE["settle"],
-    ):
-        assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
+    assert blocks == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
+    assert f'jsonPayload.MESSAGE:"metric={comparison_day.METRIC["settle"]}"' in NODES_LINES
+    apart_line = comparison_day.APART_LINE["settle"].replace(".", "[.]")
+    # The node's logger puts the time before an apart line, and nothing before a difference.
+    (apart_filter,) = re.findall(r'jsonPayload[.]MESSAGE=~"([^"]*settle_apart )"', NODES_LINES)
+    assert apart_filter == f"(^| ){apart_line} "
+    said = "fastpath.settle_apart process=a1 end=failed.busy number=1 authorization_id=gwa-1"
+    assert re.search(apart_filter, said) and re.search(apart_filter, f"2026/12/23 23:59:59 {said}")
+    assert not re.search(apart_filter, "fastpath.settle_record_members authorization_id=fastpath.settle_apart members=unread")
+    # A difference pages, so its line is told from one that has the name in an id.
+    differs = re.escape(comparison_day.DIFF_LINE["settle"]).replace("\\.", "[.]")
+    assert f'jsonPayload.MESSAGE=~"^{differs} "' in NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
     # The nodes' lines from ten minutes before the day to ten minutes after it; the
     # balancer's of the day itself; and the day is the one the tool is given.
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
+    assert ten == dt.timedelta(milliseconds=comparison_day.SILENT)  # the first and the last that the tool counts
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
     assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
@@ -1187,20 +1318,11 @@ def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: 
     assert made.stderr.endswith("no node was read\n")
 
 
-def _instant_ns(raw: str) -> int:
-    """A UTC timestamp with up to nine digits of a second, in nanoseconds."""
-    m = re.fullmatch(r"([0-9-]+T[0-9:]+)(?:[.]([0-9]{1,9}))?Z", raw)
-    assert m, raw
-    base = dt.datetime.fromisoformat(m.group(1) + "+00:00")
-    return int(base.timestamp()) * 10**9 + int((m.group(2) or "").ljust(9, "0"))
-
-
 def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
     """Findings 7-13 / R1-R13: verify post-apply backends, truncation and
     split-window recombination, weight-zero latency gate, no per-IP fallback,
-    pipefail and file-checked reads on every block, paginated pending-pack wait,
-    unbounded reconciliation with duplicate-winner detection, paginated
-    Monitoring reads, and valid rollback references."""
+    pipefail and file-checked reads on every block, paginated Monitoring reads,
+    and valid rollback references."""
     import os
     import shutil
     import textwrap
@@ -1223,40 +1345,128 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
-    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
-    # At 1 and 5 alone: latency and traffic read once over the step's pooled
-    # hours, each backend apart; an empty pool passes nothing; the step fails
-    # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
-    assert ("its `arrived` in its last such line before the end of the last hour read (the line's `at_ms` less "
-            "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
-            "at or after the step was applied") in flat_step5
-    assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
-            "apply (zero for a process with no line before it) to its first line at least five minutes after the "
-            "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
-    assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
-            "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
-            "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
-            "baselines included.") in flat_step5
-    assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
-    assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
-    assert "A totals object with no `arrived` counts zero" in flat_step5
-    assert ("Read the gates of each hour of the step once that hour has ended, the hours counted from the apply, "
-            "whatever the count is by then") in flat_step5
-    assert "and no sooner than 44 s after its end" in flat_step5
-    assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
-    assert "the step holds and the two are read again with its next hour added" in flat_step5
-    assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
-    assert "At `1` and `5` the edge's log keeps few quick settles" in flat_step5
-    assert "pool each backend's entries of all of the step's hours, each backend apart" in flat_step5
-    assert "The pool of every hour held at `50`, which `100` compares with, is read the same way." in flat_step5
-    assert "Neither gate passes on an empty pool" in flat_step5
-    assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
-            in flat_step5)
-    assert "At `50` and `100` both gates are read each hour." in flat_step5
-    assert "compare with the pool of every hour held at `50`" in flat_step5
-    assert "latency gate is not read at weight `0`" in flat_step5
-    assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
+    assert "only `hard`, configured weight, node health, and alerts are read" in flat_step5
+    assert "scripts/fastpath/settle_weight_gate.py" in flat_step5
+    assert "defaultSettleBeforeTerminal" in flat_step5
+    assert "Smaller differences are not what the gates are for." in flat_step5
+    assert "Money is held by the comparison (`differs` 0) and the hard gate." in flat_step5
+    assert "so no gate estimates a rate from samples." in flat_step5
+    for alert_name in (
+        "any policy whose name begins `TR Fast path`",
+        "`TR Gateway: settle unavailable surge`",
+        "`TR Gateway: billing path 5xx`",
+        "`TR Gateway: settle 503 not marked retryable`",
+    ):
+        assert flat_step5.count(alert_name) >= 2, alert_name
+    assert "none is open or opened during the span" in flat_step5
+    assert "no incident is open or opened during the span" in flat_step5
+    assert "the step's pool (`--scope pool --applied A0,A1 --end E`, from the apply through the latest completed hour's end `E`, once `E` is past `A1 + 5 minutes`)" in flat_step5
+    assert "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing. A closing pool read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for a person to decide. Any pool read whose wide span goes past `72` hours after the step's start first judges the pool at that `72`-hour hold point, exiting `1` if missed or `5` if undecided there and judging the whole span only if it was met there." in flat_step5
+    assert "No rate gate or hourly statistical gate remains." in flat_step5
+    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
+    assert (
+        "That prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the "
+        "commit that pinned it) on every `--start` pool read so the script verifies the "
+        "restart, and at weights `5`, `50`, and `100` (closing reads included) also pass "
+        "`--handoff` from `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at "
+        "weights `0` and `1`, since weight `0` sends the edge no settles) so the restart line "
+        "is verified to fall at or after `B1 + 5 minutes` when the weight was surely held."
+    ) in flat_step5
+    assert (
+        "Otherwise, each positive weight's pool is read by its own apply times (`--applied A0,A1`, "
+        "not an hour boundary), with overages from `A0` to `E` (or to `B1 + 5 minutes` on a closing "
+        "read) and minimum count and proportional allowances from `A1 + 5 minutes` to `E` (or to "
+        "`B0` on a closing read), so the five-minute propagation margin after an apply counts in "
+        "both pools' overages and in neither pool's count, and a first positive weight after weight "
+        "`0` is covered from its own apply. When raising from a positive weight (`1`, `5`, or `50`), "
+        "read the step before it once more as a closing pool read (`--scope pool --closing "
+        "--next-applied B0,B1`, with `--weight` set to the step it closes and `--configured-weight` "
+        "at the next weight now held), where its `added` must still be met (its `count` already is), "
+        "a miss is a failed read of the step it closes with the same way back from the weight now "
+        "held as any missed pool read (section 6), and an undecided closing read exits `5` at once "
+        "for a person to decide; passing that closing read's end (`B1 + 5 minutes`) as "
+        "`--previous-end` and its `next_weight` and `next_applied` (`next_weight,B0,B1`) as `--handoff` chains the next step's "
+        "pool while hourly `hard` and `comparison` reads continue without a gap across the handoff."
+    ) in flat_step5
+    assert "first hour boundary at least five minutes after its apply completed" not in flat_step5
+    assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
+            "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
+            "closing line (its first line at or after `E + 5 minutes` or its `last=1` line in `--compare` and in "
+            "`--journal` on a closing read without `--compare`, or its latest line in `--journal` otherwise).") in flat_step5
+    assert (
+        "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`"
+    ) in flat_step5
+    assert (
+        "Every restart within a pool, planned or not, starts the step again (on a `--scope pool` read, "
+        "closing reads included, any process of a node in `--nodes` whose `started_ms` or systemd start "
+        "line is within the read's span, at or after the read's start `S` and before the read's end (`B1 + 5 minutes` on "
+        "a closing read, `E` otherwise), refuses the read with exit `2`, while a process started at or "
+        "after the read's end, in the read's tail, does not refuse it; the coverage rules are "
+        "unchanged, so an old process that stopped before the end still leaves a gap that refuses the "
+        "read). When a restart within a closing read's span refuses it, take the way back (step 6) and "
+        "ramp again from weight `1`, since without that closing read's handoff no later weight can be "
+        "read. A process that stopped within the step without a `last=1` line leaves differences that "
+        "cannot be read: once why it stopped is known, the step starts again at the first hour "
+        "boundary at least five minutes after the systemd start line that replaced the stopped "
+        "process, the same rule as the timing release's, so the stopped process's lines fall before "
+        "the read's five-minute lookback, its hours, count and baselines included. A closing read that "
+        "can never complete, because a process ended in the closing tail without a `last=1` line before "
+        "writing the comparison close at or after `E + 5 minutes`, is recovered as a restart within its "
+        "span is: once why it stopped is known, take the way back (step 6) and ramp again from weight "
+        "`1`. When a restart "
+        "falls before the bound a `--start` pool requires (`R1 + 5 minutes` at weight `1`; the "
+        "handoff's `B1 + 5 minutes` at weights `5`, `50`, and `100`), restart that node once more by "
+        "\"Taking a pinned release\"'s leave and restart (the other node serving, the balancer saying "
+        "`HEALTHY` of it before and after) at or after the bound, then read the fresh `--start` pool "
+        "at the first hour boundary at least five minutes after that start, as for any prescribed "
+        "restart. When a node is replaced or added under a new name during a step, once the old "
+        "node has drained and is removed, restart a serving node once more by \"Taking a pinned "
+        "release\"'s leave and restart (the other node serving, the balancer saying `HEALTHY` of "
+        "it before and after) only once the retired node has written its last line, then read the "
+        "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
+        "with `--nodes` naming only the nodes that serve, as for any prescribed restart. That "
+        "prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly read "
+        "likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex release "
+        "the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned "
+        "it) on every `--start` pool read so the script verifies the restart, and at weights `5`, `50`, "
+        "and `100` (closing reads included) also pass `--handoff` from "
+        "`$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and `1`, since "
+        "weight `0` sends the edge no settles) so the restart line is verified to fall at or after "
+        "`B1 + 5 minutes` when the weight was surely held."
+    ) in flat_step5
+    assert (
+        "One account on one machine runs the rollout from the repository root (`cd` to the "
+        "repository root and invoke `scripts/fastpath/settle_weight_gate.py` by its repository "
+        "path), while `$HOME/.tr-settle-weight` holds only state"
+    ) in flat_step5
+    assert "from `$HOME/.tr-settle-weight`" not in flat_step5
+    edge_on = full_doc[full_doc.index("## Turning the edge on") : full_doc.index("## Raising the edge route weight")]
+    flat_edge_on = " ".join(edge_on.split())
+    assert (
+        "When a node is replaced or added under a new name during a settle-weight step "
+        "(\"Raising the settle route weight\", step 5), once the old node has drained and is "
+        "removed, restart a serving node once more by \"Taking a pinned release\"'s leave and "
+        "restart (the other node serving, the balancer saying `HEALTHY` of it before and after) "
+        "only once the retired node has written its last line, then read the fresh `--start` "
+        "pool at the first hour boundary at least five minutes after that start, with `--nodes` "
+        "naming only the nodes that serve, as for any prescribed restart."
+    ) in flat_edge_on
+    assert "read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it" in flat_step5
+    assert "roll or replacement made by hand" not in flat_step5
+    assert "no sooner than five minutes after the hour's end" in flat_step5
+    assert (
+        "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
+        "before fetching load balancer logs for any read; each load balancer file records `fetched` "
+        "when its fetch began, and the script refuses any file without `fetched` or fetched earlier "
+        "than five minutes after the earlier of the file's end and the read's end."
+    ) in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -1276,94 +1486,64 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
             assert "(set -o pipefail;" in shell_part, block
 
-    # R2 + R13 + K2: hourly query checks truncation against 100,000, fails when
-    # truncated, and the split-window block uses a fresh mktemp -d directory
-    # per backend and hour and combines underlying quick-success latencies from
-    # that directory's windows only (not per-window medians).
-    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
-    split_block = next(b for b in step5_blocks if "window-*.json" in b)
-    assert "truncated: ($rows >= 100000)" in hourly_block
-    assert "not from the windows' individual medians" in flat_step5
+    # R2 + R13 + K2: the hourly LB read writes distinct files per hour and backend
+    # with a 30s overlap, and the script summarizes each backend's entries cleanly.
+    from scripts.fastpath import settle_weight_gate
+
+    weight_block = next(b for b in step5_blocks if "url-maps describe trusted-router-control-map" in b)
+    hourly_block = next(
+        b for b in step5_blocks if 'mv "$work/edge_out.json" "$HOME/.tr-settle-weight/edge_lb_${tag}.json"' in b
+    )
+    assert 'mv "$work/other_out.json" "$HOME/.tr-settle-weight/other_lb_${tag}.json"' in hourly_block
+    assert all("EDGE_LB_OUT" not in b and "OTHER_LB_OUT" not in b for b in step5_blocks)
+    assert "EDGE_LB_OUT" not in step5 and "OTHER_LB_OUT" not in step5
+    journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json" in b)
+    assert (
+        '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
+        'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
+        'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
+        ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
+    ) in journal_block
+    restart_block = next(
+        b for b in step5_blocks if '$HOME/.tr-settle-weight/restart_journal.json' in b and "logging read" in b
+    )
+    assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
+    compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
-    jq_dir = tmp_path / "hourly_ok"
-    jq_dir.mkdir()
-    jq_bin = jq_dir / "bin"
-    jq_bin.mkdir()
-    (jq_bin / "gcloud").write_text(
-        "#!/usr/bin/env bash\n"
-        'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
-        encoding="utf-8",
-    )
-    (jq_bin / "gcloud").chmod(0o755)
-    ok_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert ok_hour.returncode == 0, ok_hour.stderr
-    parsed_hour = json.loads(ok_hour.stdout)
-    assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
-
-    trunc_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_hour.returncode != 0
-
-    # K2 + R13: run two backends in the SAME working directory where the first
-    # needs 3 windows (with heavy slow outliers in window-3) and the second
-    # needs 2 windows whose per-window medians are 20 ms and 500 ms (avg 260 ms)
-    # while its combined quick-success latencies [10, 20, 30, 500] ms have
-    # median 30 ms and slow fraction 2/42. The second's figures must come from
-    # its own two windows only.
-    split_dir = tmp_path / "split_windows"
-    split_dir.mkdir()
-    split_tmp = tmp_path / "split_tmp"
-    split_tmp.mkdir()
-    split_bin = split_dir / "bin"
-    split_bin.mkdir()
     real_mktemp = shutil.which("mktemp")
     assert real_mktemp, "mktemp is required"
-    split_mktemp_log = tmp_path / "split_mktemp.log"
-    (split_bin / "mktemp").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
-        'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
-        'printf \'%s\\n\' "$d"\n',
-        encoding="utf-8",
-    )
-    (split_bin / "mktemp").chmod(0o755)
-    split_fixtures = {
-        ("tr-fastpath-edge-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:20:00Z"): [
+
+    lb_dir = tmp_path / "hourly_lb_reads"
+    lb_dir.mkdir()
+    lb_bin = lb_dir / "bin"
+    lb_bin.mkdir()
+    lb_fixtures = {
+        ("tr-fastpath-edge-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
-        ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:20:00Z", "2026-12-22T10:40:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:40:00Z", "2026-12-22T11:00:00Z"): [
+        ("tr-fastpath-edge-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             *({"httpRequest": {"status": 200, "latency": "0.900s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(5)),
             *({"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(10)),
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:30:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.030s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:30:00Z", "2026-12-22T11:00:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.200s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
     }
-    split_data_path = tmp_path / "split_fixtures.json"
-    split_data_path.write_text(
-        json.dumps({"|".join(k): v for k, v in split_fixtures.items()}),
+    lb_data_path = tmp_path / "lb_fixtures.json"
+    lb_data_path.write_text(
+        json.dumps({"|".join(k): v for k, v in lb_fixtures.items()}),
         encoding="utf-8",
     )
-    (split_bin / "gcloud").write_text(
+    (lb_bin / "gcloud").write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, re, sys\n"
         "query = sys.argv[3]\n"
@@ -1371,576 +1551,81 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
         "start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
         "end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
-        "fixtures = json.loads(open(os.environ['SPLIT_FIXTURES'], encoding='utf-8').read())\n"
+        "fixtures = json.loads(open(os.environ['LB_FIXTURES'], encoding='utf-8').read())\n"
         "print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n",
         encoding="utf-8",
     )
-    (split_bin / "gcloud").chmod(0o755)
-    split_base_env = {
+    (lb_bin / "gcloud").chmod(0o755)
+    lb_base_env = {
         **os.environ,
-        "PATH": f"{split_bin}:{os.environ['PATH']}",
-        "TMPDIR": str(split_tmp),
-        "MKTEMP_LOG": str(split_mktemp_log),
-        "SPLIT_FIXTURES": str(split_data_path),
+        "HOME": str(lb_dir),
+        "PATH": f"{lb_bin}:{os.environ['PATH']}",
+        "LB_FIXTURES": str(lb_data_path),
     }
 
-    b1_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "tr-fastpath-edge-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:20:00Z 2026-12-22T10:20:00Z,2026-12-22T10:40:00Z 2026-12-22T10:40:00Z,2026-12-22T11:00:00Z",
-        },
+    hour_bounds = [
+        ("2026-12-22T10:00:00Z", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"),
+        ("2026-12-22T11:00:00Z", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"),
+    ]
+    for hour_val, _, _ in hour_bounds:
+        h_res = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_block],
+            cwd=lb_dir,
+            env={**lb_base_env, "HOUR": hour_val},
+            capture_output=True, text=True, check=False,
+        )
+        assert h_res.returncode == 0, h_res.stdout + h_res.stderr
+    bad_hour_marker = lb_dir / "bad_hour_gcloud_called"
+    bad_lb_bin = lb_dir / "bad_bin"
+    bad_lb_bin.mkdir()
+    (bad_lb_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        f'touch "{bad_hour_marker}"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (bad_lb_bin / "gcloud").chmod(0o755)
+    frac_res = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block],
+        cwd=lb_dir,
+        env={**lb_base_env, "PATH": f"{bad_lb_bin}:{os.environ['PATH']}", "HOUR": "2026-12-22T11:00:00.000Z"},
         capture_output=True, text=True, check=False,
     )
-    assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
-    b1_out = json.loads(b1_res.stdout)
-    assert b1_out["rows"] == 17
-    assert b1_out["quick_median_ms"] == 900
+    assert frac_res.returncode == 2 and frac_res.stdout == "" and not bad_hour_marker.exists()
+    lb_state_dir = lb_dir / ".tr-settle-weight"
+    edge_entries = []
+    other_entries = []
+    for hour_val, exp_start, exp_end in hour_bounds:
+        tag = hour_val.replace(":", "")
+        exp_start_ns = settle_weight_gate.parse_utc_ns(exp_start)
+        exp_end_ns = settle_weight_gate.parse_utc_ns(exp_end)
+        for prefix in ("edge_lb", "other_lb"):
+            rec = json.loads((lb_state_dir / f"{prefix}_{tag}.json").read_text(encoding="utf-8"))
+            assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", rec.get("fetched", ""))
+        edge_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_state_dir / f"edge_lb_{tag}.json",
+                expected_backend=settle_weight_gate.EDGE_BACKEND,
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+        other_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_state_dir / f"other_lb_{tag}.json",
+                expected_backend=settle_weight_gate.OTHER_BACKEND,
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+    b1_out = settle_weight_gate.summarize_lb(edge_entries).to_dict()
     assert b1_out["slow"] == 10
-    assert b1_out["all"] == 80
-
-    b2_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
-    comb_out = json.loads(b2_res.stdout)
-    assert comb_out["rows"] == 6
-    assert comb_out["quick_median_ms"] == 30
+    assert "all" not in b1_out and "rows" not in b1_out and "quick_by_status" not in b1_out
+    comb_out = settle_weight_gate.summarize_lb(other_entries).to_dict()
     assert comb_out["slow"] == 2
-    assert comb_out["all"] == 42
-    assert [p.name for p in split_dir.iterdir()] == ["bin"]
-    assert list(split_tmp.iterdir()) == []
-    split_dirs_made = split_mktemp_log.read_text(encoding="utf-8").splitlines()
-    assert len(split_dirs_made) == 2 and len(set(split_dirs_made)) == 2
-    assert all(not Path(d).exists() for d in split_dirs_made)
-    assert "mktemp -d" in split_block
+    assert "all" not in comb_out and "rows" not in comb_out and "quick_by_status" not in comb_out
 
-    # Any individual window reaching the limit fails closed.
-    trunc_split = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block.replace(">= 100000", ">= 3")],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_split.returncode != 0
-
-    # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
-    # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
-    # still captured and waited on until work_done_at is set.
-    assert "does not record when it was won" in flat_step5
-    assert "among those pending after the day's end" in flat_step5
     counted_blocks = [textwrap.dedent(b) for b in _counted_day_blocks()]
-    pending_snap_block = counted_blocks[4]
-    pending_wait_block = counted_blocks[5]
-    reconcile_block = counted_blocks[6]
-    wires_block = counted_blocks[7]
-
-    pend_dir = tmp_path / "pending_wait"
-    pend_dir.mkdir()
-    pend_bin = pend_dir / "bin"
-    pend_bin.mkdir()
-    # 1,050 pending packs; the last one is ws-0001049, hidden past 1,000 rows.
-    all_pending = [[f"ws-{i:07d}", "lease-made-up", i + 1] for i in range(1050)]
-    pend_state = pend_dir / "state.json"
-    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1049, "quarantine": []}), encoding="utf-8")
-    (pend_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, re, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "state = json.loads(open(os.environ['PEND_STATE'], encoding='utf-8').read())\n"
-        "if 'CURRENT_TIMESTAMP()' in sql:\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': [{'name': 'now'}]}}, "
-        "'rows': [[state.get('now', '2026-12-24T01:00:00Z')]]}))\n"
-        "elif 'tr_lease_quarantine' in sql:\n"
-        "    rows = state['quarantine']\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'authorization_id'}, {'name': 'reason'}, {'name': 'quarantined_at'}"
-        "]}}, 'rows': rows}) if rows else '{}')\n"
-        "elif 'tr_lease_winners_by_work' in sql:\n"
-        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
-        "    m = re.search(r\"workspace_id > '([^']+)'\", sql)\n"
-        "    items = state['pending']\n"
-        "    if m:\n"
-        "        after_ws = m.group(1)\n"
-        "        after_lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
-        "        after_ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
-        "        items = [k for k in items if (k[0], k[1], k[2]) > (after_ws, after_lease, after_ver)]\n"
-        "    page = items[:limit]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}"
-        "]}}, 'rows': [[ws, l, str(v)] for ws, l, v in page]}))\n"
-        "else:\n"
-        "    asked = {(m.group(1), m.group(2), int(m.group(3))) for m in re.finditer("
-        "r\"workspace_id = '([^']+)' AND lease_id = '([^']+)' AND commit_version = (\\d+)\", sql)}\n"
-        "    done_set = {tuple(k) for k in state['pending'][:state['done_count']]}\n"
-        "    rows = [[ws, l, str(v), '2026-12-24T00:00:05Z' if (ws, l, v) in done_set else None] "
-        "for ws, l, v in sorted(asked)]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}"
-        "]}}, 'rows': rows}))\n",
-        encoding="utf-8",
-    )
-    (pend_bin / "gcloud").chmod(0o755)
-    pend_env = {**os.environ, "PATH": f"{pend_bin}:{os.environ['PATH']}", "PEND_STATE": str(pend_state)}
-
-    snap_run = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_snap_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert snap_run.returncode == 0, snap_run.stdout + snap_run.stderr
-    assert json.loads(snap_run.stdout)["pending_snapshot"] == 1050
-    saved_keys = json.loads((pend_dir / "pending_packs.json").read_text(encoding="utf-8"))
-    assert len(saved_keys) == 1050 and saved_keys[-1] == ["ws-0001049", "lease-made-up", 1050]
-
-    wait_not_done = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert wait_not_done.returncode == 1
-    wait_out = json.loads(wait_not_done.stdout)
-    assert wait_out["checked"] == 1050 and wait_out["still_pending"] == 1
-    assert wait_out["pending_sample"] == [["ws-0001049", "lease-made-up", 1050]]
-    assert wait_out["wait_ended_at"] is None
-
-    # Once the 1,050th pack has work_done_at set and quarantine is empty, wait
-    # exits 0 and prints wait_ended_at in the same UTC format as DAY_START.
-    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": []}), encoding="utf-8")
-    wait_done = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert wait_done.returncode == 0, wait_done.stdout + wait_done.stderr
-    wait_done_out = json.loads(wait_done.stdout)
-    assert wait_done_out["still_pending"] == 0
-    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", str(wait_done_out["wait_ended_at"]))
-    # T is two minutes past the later of the database's time and the last
-    # work_done_at the wait read (00:00:05), whichever of the two is later.
-    assert wait_done_out["wait_ended_at"] == "2026-12-24T01:02:00Z"
-    for now, want in (("2026-12-23T23:00:00Z", "2026-12-24T00:02:05Z"),
-                      ("2026-12-24T00:00:05.000000001Z", "2026-12-24T00:02:06Z")):
-        pend_state.write_text(
-            json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [], "now": now}), encoding="utf-8")
-        clocked = subprocess.run(  # noqa: S603
-            [bash, "-c", pending_wait_block],
-            cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-        )
-        assert clocked.returncode == 0, clocked.stdout + clocked.stderr
-        assert json.loads(clocked.stdout)["wait_ended_at"] == want, (now, clocked.stdout)
-    # A database time that cannot be read ends the wait with nothing written down.
-    pend_state.write_text(
-        json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [], "now": "not-a-time"}),
-        encoding="utf-8")
-    unclocked = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert unclocked.returncode == 1
-    assert "wait_ended_at" not in unclocked.stdout
-
-    # Any quarantined settle still holds step 11 (exits 1).
-    pend_state.write_text(
-        json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [["gwa-q-1", "row_missing", "2026-12-23T12:00:00Z"]]}),
-        encoding="utf-8",
-    )
-    wait_quar = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    wait_quar_out = json.loads(wait_quar.stdout)
-    assert wait_quar.returncode == 1 and wait_quar_out["quarantined"] == 1
-    assert wait_quar_out["wait_ended_at"] is None
-
-    # R5 + R8 + R9 + K3 + K4: runbook text states T bounds the read, why every
-    # winner of the day finished before T, how acked splits day counts and
-    # late_band/early_band, and the band inequality.
-    assert "DAY_START <= acked < DAY_END" in flat_step5
-    assert "day_count - late_band <= edge_count <= day_count + early_band" in flat_step5
-    assert "bounds the read" in flat_step5
-    assert "finished before `T`" in flat_step5
-
-    # Execute the runbook's reconciliation block against stub gcloud for a clean
-    # day with: in-day winners, a 23:59:59 winner finishing at 00:00:01 (in-day
-    # and in late_band), an early-band winner acked 30 s before DAY_START, ten
-    # genuine next-day winners read before T (integrity-checked, excluded from
-    # day counts), a refund winner without acked, bad origins, missing acked,
-    # and duplicate winners.
-    rec_dir = tmp_path / "reconcile"
-    rec_dir.mkdir()
-    (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
-    rec_bin = rec_dir / "bin"
-    rec_bin.mkdir()
-    (rec_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "with open(os.environ['REC_SQL_LOG'], 'a', encoding='utf-8') as log:\n"
-        "    log.write(sql + '\\n')\n"
-        "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
-        "if 'tr_lease_winners' in sql:\n"
-        "    print(json.dumps(data['packs']))\n"
-        "else:\n"
-        "    print(json.dumps(data['auths']))\n",
-        encoding="utf-8",
-    )
-    (rec_bin / "gcloud").chmod(0o755)
-    early_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-early-band", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-22T23:59:30Z"}},
-        ],
-    })
-    clean_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-refund-1", "kind": "refund", "work": {}},
-        ],
-    })
-    late_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T23:59:59Z"}},
-        ],
-    })
-    next_day_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": f"gwa-next-day-{n}", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:01:00Z"}}
-            for n in range(1, 11)
-        ],
-    })
-    clean_data = {
-        "packs": {
-            "metadata": {"rowType": {"fields": [
-                {"name": "workspace_id"}, {"name": "lease_id"}, {"name": "commit_version"},
-                {"name": "work_done_at"}, {"name": "pack_json"},
-            ]}},
-            "rows": [
-                ["ws-made-up", "lease-1", "1", "2026-12-23T00:00:02Z", early_band_pack],
-                ["ws-made-up", "lease-1", "2", "2026-12-23T01:00:00Z", clean_pack],
-                # R8 + K3: settle acked at 23:59:59 whose work finished at 00:00:01.
-                ["ws-made-up", "lease-1", "3", "2026-12-24T00:00:01Z", late_band_pack],
-                # K3: ten genuine next-day winners read before T.
-                ["ws-made-up", "lease-1", "4", "2026-12-24T00:02:00Z", next_day_pack],
-            ],
-        },
-        "auths": {
-            "metadata": {"rowType": {"fields": [
-                {"name": "authorization_id"}, {"name": "lease_mark"}, {"name": "settled"},
-                {"name": "finalization_outcome"}, {"name": "settle_origins"},
-            ]}},
-            "rows": [
-                ["gwa-early-band", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-2", "settle", True, "settled", ["older"]],
-                ["gwa-unmarked-1", None, True, "settled", None],
-                ["gwa-after-midnight", "settle", True, "settled", ["async_v1"]],
-                *(
-                    [f"gwa-next-day-{n}", "settle", True, "settled", ["async_v1"]]
-                    for n in range(1, 11)
-                ),
-                ["gwa-apart-1", "settle", True, "settled", ["sync"]],
-            ],
-        },
-    }
-    rec_data = rec_dir / "data.json"
-    rec_sql_log = rec_dir / "sql.log"
-    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
-    rec_env = {
-        **os.environ,
-        "PATH": f"{rec_bin}:{os.environ['PATH']}",
-        "REC_DATA": str(rec_data),
-        "REC_SQL_LOG": str(rec_sql_log),
-    }
-    ok_rec = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert ok_rec.returncode == 0, ok_rec.stdout + ok_rec.stderr
-    rec_out = json.loads(ok_rec.stdout)
-    # K3: ten next-day winners read before T and the early-band winner do NOT
-    # enter marked_winners_by_origin; the 23:59:59 settle IS in late_band, and
-    # the 23:59:30 pre-day settle IS in early_band.
-    assert rec_out["marked_winners_by_origin"] == {"async_v1": 2, "older": 1}
-    assert rec_out["late_band"] == {"async_v1": 1}
-    assert rec_out["early_band"] == {"async_v1": 1}
-    assert rec_out["unmarked_winners"] == 1
-    assert rec_out["unmarked_late_band"] == 0
-    assert rec_out["unmarked_early_band"] == 0
-    assert rec_out["out_of_day_winners"] == 11
-    assert rec_out["problem_count"] == 0
-    # K4: verify SQL query bounds work_done_at by [DAY_START - 120s, T], not DAY_END.
-    pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
-    assert "work_done_at >= TIMESTAMP '2026-12-22T23:58:00Z'" in pack_sql
-    assert "work_done_at <= TIMESTAMP '2026-12-24T00:15:00Z'" in pack_sql
-    assert "work_done_at < TIMESTAMP '2026-12-24T00:00:00Z'" not in pack_sql
-
-    # K3 integrity preservation: a fault on a next-day winner read before T is
-    # still caught even though next-day winners do not enter day counts.
-    bad_next_day = json.loads(json.dumps(clean_data))
-    bad_next_day["auths"]["rows"][5][4] = ["edge"]
-    rec_data.write_text(json.dumps(bad_next_day), encoding="utf-8")
-    bad_next_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert bad_next_res.returncode == 1
-    assert json.loads(bad_next_res.stdout)["problem_count"] == 2
-
-    # K3: a settle winner with no acked (or unreadable acked) is a problem.
-    for bad_acked in ("MISSING", None, "not-a-timestamp", "0001-01-01T00:00:00Z"):
-        missing_acked = json.loads(json.dumps(clean_data))
-        work_obj: dict[str, object] = {"origin": "async_v1"}
-        if bad_acked != "MISSING":
-            work_obj["acked"] = bad_acked
-        missing_acked["packs"]["rows"][2][4] = json.dumps({
-            "v": 1,
-            "winners": [{"a": "gwa-after-midnight", "kind": "settle", "work": work_obj}],
-        })
-        rec_data.write_text(json.dumps(missing_acked), encoding="utf-8")
-        miss_res = subprocess.run(  # noqa: S603
-            [bash, "-c", reconcile_block],
-            cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-        )
-        assert miss_res.returncode == 1, bad_acked
-        miss_out = json.loads(miss_res.stdout)
-        assert miss_out["problem_count"] == 1, (bad_acked, miss_out)
-        assert any("acked" in p for p in miss_out["problems"]), (bad_acked, miss_out)
-
-    # A refund winner whose pack says "edge" is a fault too: the rule is for every winner.
-    edge_refund = json.loads(json.dumps(clean_data))
-    for pack_row in edge_refund["packs"]["rows"]:
-        pack = json.loads(pack_row[4])
-        for winner in pack["winners"]:
-            if winner["a"] == "gwa-refund-1":
-                winner["work"]["origin"] = "edge"
-        pack_row[4] = json.dumps(pack)
-    rec_data.write_text(json.dumps(edge_refund), encoding="utf-8")
-    refund_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert refund_res.returncode == 1, refund_res.stdout + refund_res.stderr
-    assert any("gwa-refund-1" in p and "edge" in p for p in json.loads(refund_res.stdout)["problems"])
-
-    # An unmarked winner whose pack says "edge" is a fault, whatever its row's mark.
-    edge_unmarked = json.loads(json.dumps(clean_data))
-    for pack_row in edge_unmarked["packs"]["rows"]:
-        pack = json.loads(pack_row[4])
-        for winner in pack["winners"]:
-            if winner["a"] == "gwa-unmarked-1":
-                winner["work"]["origin"] = "edge"
-        pack_row[4] = json.dumps(pack)
-    rec_data.write_text(json.dumps(edge_unmarked), encoding="utf-8")
-    edge_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert edge_res.returncode == 1, edge_res.stdout + edge_res.stderr
-    edge_out = json.loads(edge_res.stdout)
-    assert any("gwa-unmarked-1" in p and "edge" in p for p in edge_out["problems"]), edge_out
-
-    # A DAY_START with a fraction of a second keeps it in the read's start.
-    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
-    rec_sql_log.write_text("", encoding="utf-8")
-    frac_block = reconcile_block.replace(
-        "DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z",
-        "DAY_START=2026-12-23T00:00:00.123456789Z DAY_END=2026-12-24T00:00:00.123456789Z",
-    )
-    assert frac_block != reconcile_block
-    subprocess.run(  # noqa: S603
-        [bash, "-c", frac_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    frac_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
-    read_start = re.search(r"work_done_at >= TIMESTAMP '([^']+)'", frac_sql)
-    assert read_start, frac_sql
-    assert _instant_ns(read_start.group(1)) == _instant_ns("2026-12-23T00:00:00.123456789Z") - 120 * 10**9
-
-    # A marked winner with missing settle_origins or unexpected "edge" origin fails.
-    bad_data = json.loads(json.dumps(clean_data))
-    bad_data["auths"]["rows"][1][4] = ["edge"]
-    rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
-    bad_rec = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert bad_rec.returncode == 1
-    assert json.loads(bad_rec.stdout)["problem_count"] == 2  # unexpected edge + origin != pack
-
-    # R9 / Finding 9: two packs reporting "older" then "async_v1" for the same
-    # authorization must fail (never overwrite the first winner), and two packs
-    # with the SAME origin must also fail as a duplicate winner.
-    dup_conflict = json.loads(json.dumps(clean_data))
-    dup_conflict["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-    ]
-    rec_data.write_text(json.dumps(dup_conflict), encoding="utf-8")
-    dup_conflict_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert dup_conflict_res.returncode == 1
-    dup_conflict_out = json.loads(dup_conflict_res.stdout)
-    assert dup_conflict_out["problem_count"] == 2
-    assert any("duplicate winner" in p for p in dup_conflict_out["problems"])
-    assert any("row origin 'async_v1' != pack origin 'older'" in p for p in dup_conflict_out["problems"])
-
-    dup_same = json.loads(json.dumps(clean_data))
-    dup_same["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-    ]
-    rec_data.write_text(json.dumps(dup_same), encoding="utf-8")
-    dup_same_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert dup_same_res.returncode == 1
-    dup_same_out = json.loads(dup_same_res.stdout)
-    assert dup_same_out["problem_count"] == 1
-    assert any("duplicate winner" in p for p in dup_same_out["problems"])
-
-    # K4: moving-database paging test. Seed 450 rows in [DAY_START, T] (440
-    # in-day + 10 next-day up to T, including a row right at T) and add 200 new
-    # rows after T between every two page reads; the loop must terminate in 3
-    # pages with all 450 rows up to T and none after T.
-    k4_dir = tmp_path / "k4_moving_db"
-    k4_dir.mkdir()
-    k4_bin = k4_dir / "bin"
-    k4_bin.mkdir()
-    base_ts = dt.datetime(2026, 12, 23, 1, 0, 0, tzinfo=dt.UTC)
-    t_str = "2026-12-24T00:15:00Z"
-    initial_rows: list[list[object]] = []
-    k4_auths: dict[str, list[object]] = {}
-    for idx in range(440):
-        done_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        acked_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        aid = f"gwa-k4-day-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append([f"ws-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    for idx in range(10):
-        done_ts = t_str if idx == 9 else f"2026-12-24T00:14:{idx:02d}Z"
-        aid = f"gwa-k4-pre-t-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:05:00Z"}}]})
-        initial_rows.append([f"ws-t-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    # An early-band settle whose work was done before DAY_START is read and
-    # counted in its band; a pack done before the read's start is not read.
-    for aid, done_ts, acked_ts in (
-        ("gwa-k4-early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
-        ("gwa-k4-before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
-        ("gwa-k4-just-after-t", "2026-12-24T00:15:00.000000001Z", "2026-12-24T00:10:00Z"),
-    ):
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    k4_state_path = k4_dir / "state.json"
-    k4_state_path.write_text(
-        json.dumps({"rows": initial_rows, "auths": k4_auths, "page_calls": 0, "added_after_t": 0, "seen_auth_ids": []}),
-        encoding="utf-8",
-    )
-    (k4_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import datetime as dt, json, os, re, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "state_path = os.environ['K4_STATE']\n"
-        "state = json.loads(open(state_path, encoding='utf-8').read())\n"
-        "if 'tr_lease_winners' in sql:\n"
-        "    state['page_calls'] += 1\n"
-        "    if state['page_calls'] > 10:\n"
-        "        raise SystemExit('unbounded pagination did not terminate')\n"
-        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
-        "    m_ge = re.search(r\"work_done_at >= TIMESTAMP '([^']+)'\", sql)\n"
-        "    m_le = re.search(r\"work_done_at <= TIMESTAMP '([^']+)'\", sql)\n"
-        "    m_gt = re.search(r\"work_done_at > TIMESTAMP '([^']+)' OR workspace_id > '([^']+)'\", sql)\n"
-        "    def ts(s):\n"
-        "        m = re.fullmatch(r'([0-9-]+T[0-9:]+)(?:[.]([0-9]{1,9}))?Z', s)\n"
-        "        base = dt.datetime.fromisoformat(m.group(1) + '+00:00')\n"
-        "        return int(base.timestamp()) * 10**9 + int((m.group(2) or '').ljust(9, '0'))\n"
-        "    rows = list(state['rows'])\n"
-        "    rows.sort(key=lambda r: (ts(r[3]), r[0], r[1], int(r[2])))\n"
-        "    if m_ge:\n"
-        "        rows = [r for r in rows if ts(r[3]) >= ts(m_ge.group(1))]\n"
-        "    if m_le:\n"
-        "        rows = [r for r in rows if ts(r[3]) <= ts(m_le.group(1))]\n"
-        "    if m_gt:\n"
-        "        at = m_gt.group(1)\n"
-        "        ws = m_gt.group(2)\n"
-        "        lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
-        "        ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
-        "        rows = [r for r in rows if (ts(r[3]), r[0], r[1], int(r[2])) > (ts(at), ws, lease, ver)]\n"
-        "    page = rows[:limit]\n"
-        "    # Add 200 new packs after T between successive page reads.\n"
-        "    base_after = dt.datetime(2026, 12, 24, 0, 15, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=state['added_after_t'])\n"
-        "    for j in range(200):\n"
-        "        n = state['added_after_t'] + j\n"
-        "        ts = (base_after + dt.timedelta(seconds=j)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
-        "        aid = f'gwa-after-t-{n:05d}'\n"
-        "        pack = json.dumps({'v': 1, 'winners': [{'a': aid, 'kind': 'settle', 'work': {'origin': 'async_v1', 'acked': ts}}]})\n"
-        "        state['rows'].append([f'ws-post-{n:05d}', 'lease-post', n + 1, ts, pack])\n"
-        "        state['auths'][aid] = [aid, 'settle', True, 'settled', ['async_v1']]\n"
-        "    state['added_after_t'] += 200\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}, {'name': 'pack_json'}"
-        "]}}, 'rows': [[r[0], r[1], str(r[2]), r[3], r[4]] for r in page]}))\n"
-        "else:\n"
-        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1])\n"
-        "    state['seen_auth_ids'].extend(asked)\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
-        "    rows = [state['auths'][aid] for aid in asked if aid in state['auths']]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'authorization_id'}, {'name': 'lease_mark'}, {'name': 'settled'}, {'name': 'finalization_outcome'}, {'name': 'settle_origins'}"
-        "]}}, 'rows': rows}))\n",
-        encoding="utf-8",
-    )
-    (k4_bin / "gcloud").chmod(0o755)
-    k4_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=k4_dir,
-        env={**os.environ, "PATH": f"{k4_bin}:{os.environ['PATH']}", "K4_STATE": str(k4_state_path)},
-        capture_output=True, text=True, check=False,
-    )
-    assert k4_res.returncode == 0, k4_res.stdout + k4_res.stderr
-    k4_out = json.loads(k4_res.stdout)
-    k4_final_state = json.loads(k4_state_path.read_text(encoding="utf-8"))
-    assert k4_final_state["page_calls"] == 3
-    assert k4_out["marked_winners_by_origin"] == {"async_v1": 440}
-    assert k4_out["out_of_day_winners"] == 11
-    assert k4_out["early_band"] == {"async_v1": 1}
-    assert k4_out["problem_count"] == 0
-    assert len(k4_final_state["seen_auth_ids"]) == 451
-    assert "gwa-k4-early-band" in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-before-read" not in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-just-after-t" not in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-pre-t-0009" in k4_final_state["seen_auth_ids"]
-    assert not any(aid.startswith("gwa-after-t-") for aid in k4_final_state["seen_auth_ids"])
 
     # R11 / Finding 11 + K5 + K6: Monitoring reads follow nextPageToken across
     # pages, keep the access token only inside a private temp dir (umask 077,
@@ -1987,14 +1672,14 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "is_page2 = 'pageToken=tok-page-2' in args\n"
         "if 'instance_count' in args:\n"
         "    if not is_page2:\n"
-        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'executionErrors': [], 'unreachable': [], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
         "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
         "else:\n"
         "    if not is_page2:\n"
         "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
-        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}], 'executionErrors': []}))\n",
         encoding="utf-8",
     )
     (mon_bin / "curl").chmod(0o755)
@@ -2054,6 +1739,93 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "import json, sys\n"
                 "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
                 "    print('[]')\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_page1",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n",
+            ),
+            (
+                "execution_errors_full_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-east4', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1'}}]}]}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [{'code': 4, 'message': 'partial'}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': []}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [], 'unreachable': ['projects/x'], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [], 'unreachable': ['projects/x']}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_not_a_list",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'unreachable': False}))\n",
+            ),
+            (
+                "execution_errors_not_a_list_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': {}}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_null",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'executionErrors': None}))\n",
+            ),
+            (
+                "next_page_token_false",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': False}))\n",
+            ),
+            (
+                "next_page_token_number_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'nextPageToken': 5}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "time_series_false_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': False}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1200'}}]}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n"
                 "    sys.exit(0)\n"
                 "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
             ),
@@ -2131,7 +1903,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         res = subprocess.run(  # noqa: S603
             [bash, "-c", block],
             cwd=sub,
-            env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"},
+            env={**os.environ, "HOME": str(sub), "PATH": f"{sbin}:{os.environ['PATH']}"},
             capture_output=True, text=True, check=False,
         )
         assert res.returncode != 0, (name, res.stdout, res.stderr)
@@ -2161,6 +1933,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ),
     )
     _run_failing_read(
+        "configured_weight",
+        weight_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'{}\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
         "hourly_gate",
         hourly_block,
         gcloud_body=(
@@ -2170,39 +1951,31 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ),
     )
     _run_failing_read(
-        "split_window_gate",
-        split_block,
+        "journal_gate",
+        journal_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
-            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
+            'printf \'[]\\n\'\n'
             "exit 1\n"
         ),
     )
     _run_failing_read(
-        "wires_log",
-        wires_block,
+        "restart_journal_gate",
+        restart_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
-            'printf \'fastpath edge settles: arrived=10 wires={"async_v1":10}\\n\'\n'
+            'printf \'[]\\n\'\n'
             "exit 1\n"
         ),
     )
     _run_failing_read(
-        "pending_snapshot",
-        pending_snap_block,
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"}]}},"rows":[["ws-made-up","lease-1","1"]]}\\n\'\nexit 1\n',
-    )
-    assert not (tmp_path / "fail_pending_snapshot" / "pending_packs.json").exists()
-    _run_failing_read(
-        "pending_wait",
-        pending_wait_block,
-        prep={"pending_packs.json": json.dumps([["ws-made-up", "lease-1", 1]])},
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"},{"name":"work_done_at"}]}},"rows":[["ws-made-up","lease-1","1","2026-12-24T00:00:05Z"]]}\\n\'\nexit 1\n',
-    )
-    _run_failing_read(
-        "reconcile",
-        reconcile_block,
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{}\\n\'\nexit 1\n',
+        "compare_journal_gate",
+        compare_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
     )
     _run_failing_read(
         "rollback_describe",
@@ -2264,7 +2037,110 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
 
     # R6 / Finding 16: rollback references only existing sections, documents
-    # revision instance counting, and names existing route tests.
+    # revision instance counting, names existing route tests, writes
+    # $HOME/.tr-settle-weight/way_back.txt, removes ramp.txt and handoff.txt,
+    # and unsets RAMP once weight 0 is confirmed.
+    assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in flat_step5
+    assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in flat_step5
+    assert "evidence from before a way back must not count toward a later ramp" in flat_step5
+    assert "before this record existed" in flat_step5
+    assert not re.search(r"\bPOOL_END\b", step5)
+    for removed_override in (
+        "WAY_BACK_OUT",
+        "RAMP_OUT",
+        "HANDOFF_OUT",
+        "LAST_HOUR_END_OUT",
+        "LAST_POOL_END_OUT",
+        "RESTART_JOURNAL_OUT",
+        "CONFIGURED_WEIGHT_OUT",
+    ):
+        assert removed_override not in step5 and removed_override not in step6, removed_override
+    assert "S - 5 minutes < T < S" in flat_step5
+    assert "starts on nodes not in `--nodes` are ignored" not in flat_step5
+    ramp_block = next(
+        b for b in step5_blocks if "$HOME/.tr-settle-weight/ramp.txt" in b and "--scope pool" not in b
+    )
+    pool_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b]
+    hour_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope hour" in b]
+    assert len(pool_blocks) == 2 and len(hour_blocks) == 1
+    for blk in [*pool_blocks, *hour_blocks]:
+        assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in blk, blk
+        assert "--journal-start" not in blk, blk
+    for blk in pool_blocks:
+        assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in blk, blk
+    non_closing_pool = next(b for b in pool_blocks if "--closing" not in b)
+    assert "$HOME/.tr-settle-weight/last_hour_end.txt" in non_closing_pool
+    assert not re.search(r"\bPOOL_END\b", non_closing_pool)
+    cleanup_block = next(
+        b for b in step6_blocks
+        if "$HOME/.tr-settle-weight/ramp.txt" in b and "$HOME/.tr-settle-weight/handoff.txt" in b
+    )
+    assert "$HOME/.tr-settle-weight/way_back.txt" in cleanup_block and "unset RAMP" in cleanup_block
+    assert "$HOME/.tr-settle-weight/configured_weight.txt" in cleanup_block
+    assert "$HOME/.tr-settle-weight/last_hour_end.txt" in cleanup_block
+    assert "$HOME/.tr-settle-weight/last_pool_end.txt" in cleanup_block
+    ramp_home = tmp_path / "ramp_lifecycle_home"
+    ramp_home.mkdir()
+    ramp_state = ramp_home / ".tr-settle-weight"
+    ramp_dir = tmp_path / "ramp_lifecycle_cwd1"
+    ramp_dir.mkdir()
+    ramp_dir2 = tmp_path / "ramp_lifecycle_cwd2"
+    ramp_dir2.mkdir()
+    ramp_env = {**os.environ, "HOME": str(ramp_home)}
+    res_ramp_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_write.returncode == 0, res_ramp_write.stdout + res_ramp_write.stderr
+    assert (ramp_state / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
+    (ramp_state / "handoff.txt").write_text("5,2026-12-22T10:20:00Z,2026-12-22T10:20:30Z\n", encoding="utf-8")
+    (ramp_state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (ramp_state / "last_hour_end.txt").write_text("2026-12-22T11:00:00Z\n", encoding="utf-8")
+    (ramp_state / "last_pool_end.txt").write_text("2026-12-22T10:25:30Z\n", encoding="utf-8")
+    res_ramp_cleanup = subprocess.run(  # noqa: S603
+        [bash, "-c", 'export RAMP="2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"\n' + cleanup_block + '\nprintf "%s\\n" "${RAMP-UNSET}"\n'],
+        cwd=ramp_dir2,
+        env=ramp_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_cleanup.returncode == 0, res_ramp_cleanup.stdout + res_ramp_cleanup.stderr
+    assert res_ramp_cleanup.stdout.strip() == "UNSET"
+    assert not (ramp_state / "ramp.txt").exists()
+    assert not (ramp_state / "handoff.txt").exists()
+    assert not (ramp_state / "configured_weight.txt").exists()
+    assert not (ramp_state / "last_hour_end.txt").exists()
+    assert not (ramp_state / "last_pool_end.txt").exists()
+    wb_ts = (ramp_state / "way_back.txt").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", wb_ts), wb_ts
+    res_stale_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": f"{wb_ts},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_stale_write.returncode != 0 and not (ramp_state / "ramp.txt").exists()
+    wb_next_s = (
+        dt.datetime.fromisoformat(wb_ts.replace("Z", "+00:00")) + dt.timedelta(seconds=1)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res_fresh_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": f"{wb_next_s},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fresh_write.returncode == 0, res_fresh_write.stdout + res_fresh_write.stderr
+    assert (ramp_state / "ramp.txt").read_text(encoding="utf-8").strip() == f"{wb_next_s},2099-01-01T00:00:00Z"
+
     assert "Marking settles" not in step6
     assert "Stopping, and going back" not in step6
     headings = {m.group(1).strip() for m in re.finditer(r"^#{2,4}\s+(.+)$", full_doc, flags=re.M)}
@@ -2274,6 +2150,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "1. The old-writer wait",
     ):
         assert ref in step6 and ref in headings, ref
+    assert "Taking a pinned release" in flat_step5 and "Taking a pinned release" in headings
     assert "run.googleapis.com/container/instance_count" in step6
     assert "nextPageToken" in step6
     assert "(set -o pipefail;" in step6
@@ -2951,3 +2828,85 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
             ])
         assert exc.value.code == 2
         assert "not an RFC 3339 time" in capsys.readouterr().err
+
+
+def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before step 12's second marks, one heartbeat_marked fails a comparison day
+    with 1,000 compared same outcomes. In step 12's --size reading,
+    heartbeat_marked is allowed and is not reported in wrong."""
+    # Pre-step-12 day: 1,000 compared same outcomes plus 1 heartbeat_marked fails.
+    pre_step12 = _served("a1", "heartbeat", got=1002, heartbeat_marked=1)
+    found = _day(pre_step12, "heartbeat")
+    assert found["whole"] is True
+    assert found["compared"] == 1000
+    assert found["ends"]["heartbeat_marked"] == 1
+    assert found["wrong"] == {"heartbeat_marked": 1}
+    assert found["counts"] is False
+
+    # CLI exits 1 for the pre-step-12 day.
+    log_path = tmp_path / "hb_pre.log"
+    served_path = _write_served(tmp_path / "hb_pre.served", _served_for(pre_step12, "heartbeat"))
+    log_path.write_text("".join(pre_step12), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path), str(log_path),
+    ]) == 1
+    cli_pre = json.loads(capsys.readouterr().out)
+    assert cli_pre["whole"] is True and cli_pre["counts"] is False
+    assert cli_pre["wrong"] == {"heartbeat_marked": 1}
+
+    # Pre-day heartbeat_marked that does not increase during [START, END) is not wrong.
+    before_only = _served("a1", "heartbeat", got=1002, heartbeat_marked=2)
+    before_only[0] = _line(START - MINUTE, "a1", of="heartbeat", same=0, heartbeat_marked=2)
+    before_only[1] = _line(START + MINUTE, "a1", of="heartbeat", same=1, heartbeat_marked=2)
+    found_before = _day(before_only, "heartbeat")
+    assert found_before["whole"] is True and found_before["wrong"] == {} and found_before["counts"] is True
+
+    # Boundary heartbeat_marked reflected on the post-END closing line still fails.
+    boundary_marked = _served("a1", "heartbeat", got=1002)
+    boundary_marked[-1] = _line(END + MINUTE, "a1", of="heartbeat", same=1002, heartbeat_marked=1)
+    found_boundary = _day(boundary_marked, "heartbeat")
+    assert found_boundary["whole"] is True and found_boundary["counts"] is False
+    assert found_boundary["wrong"] == {"heartbeat_marked": 1}
+
+    # Step 12's --size reading over a full 24-hour day: heartbeat_marked is not wrong
+    # and a size meeting the served and held-back minimums passes cleanly.
+    hour = _hour_at_or_after(START + comparison_day.HELD_BACK_CLOCK_SKEW_MS)
+    size_lines = _hb_size_lines(
+        start=START, end=END, served_delta=1000, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    size_served = _served_for(size_lines, "heartbeat")
+    found_size, _ = comparison_day.day(size_lines, "heartbeat", START, END, size_served, size=True)
+    assert found_size["whole"] is True
+    assert found_size["wrong"] == {}
+    assert found_size["served"] == 1000
+    assert found_size["held_back_compared"] == 10
+    assert found_size["counts"] is True
+
+    size_log = tmp_path / "hb_size.log"
+    size_served_path = _write_served(tmp_path / "hb_size.served", size_served)
+    size_log.write_text("".join(size_lines), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(END),
+        "--served", str(size_served_path), str(size_log),
+    ]) == 0
+    cli_size = json.loads(capsys.readouterr().out)
+    assert cli_size["whole"] is True and cli_size["wrong"] == {} and cli_size["counts"] is True
+
+    # Even with only 1 heartbeat_marked and 1,000 same, --size does not mark
+    # heartbeat_marked as wrong (counts is False only because served < 1,000).
+    one_marked_size = _hb_size_lines(
+        start=START, end=END, served_delta=1, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    found_one_size, _ = comparison_day.day(
+        one_marked_size, "heartbeat", START, END, _served_for(one_marked_size, "heartbeat"), size=True,
+    )
+    assert found_one_size["whole"] is True
+    assert found_one_size["wrong"] == {}
+    assert found_one_size["served"] == 1
+    assert found_one_size["counts"] is False

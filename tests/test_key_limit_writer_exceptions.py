@@ -147,6 +147,94 @@ def test_the_key_reserve_writes_no_limit(count: int, rows: list[tuple[Any, ...]]
         assert transaction.mutations == []
 
 
+# --- Pool orders booked to the key (pool_budget) ----------------------------
+
+
+_POOL_LOCKED_CELLS = frozenset(
+    {"usage", "day_start", "day_usage", "week_start", "week_usage", "month_start", "month_usage"}
+)
+
+
+def test_the_pool_key_lock_assigns_each_cell_it_locks_to_itself() -> None:
+    """Spanner locks cells: the lock covers every cell the Pool hold and
+    settle read and rewrite (``SpannerStore._write_pool_counters_tx``), so
+    neither has to upgrade a shared lock. Each is written back unchanged."""
+    import re
+
+    from trusted_router.storage_gcp_counter_dml import lock_key_row_statement
+
+    sql, params, _types = lock_key_row_statement(_ParamTypes(), "kh", 3)
+    assert sql.startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET ")
+    assert written_columns(sql) == _POOL_LOCKED_CELLS
+    assignments = sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0].split(",")
+    assert len(assignments) == len(_POOL_LOCKED_CELLS)
+    for assignment in assignments:
+        assert re.fullmatch(r"\s*(\w+) = \1\s*", assignment), assignment
+    assert params == {"kh": "kh", "shard": 3}
+
+
+def test_the_pool_key_lock_covers_what_the_pool_write_rewrites() -> None:
+    """The cells the Pool write-back assigns, apart from ``updated_at``
+    (written, never read), are exactly the cells the lock covers."""
+    import inspect
+
+    from trusted_router.storage_gcp import SpannerStore
+
+    source = inspect.getsource(SpannerStore._write_pool_counters_tx)
+    sql = source.split('"UPDATE tr_key_limit SET ', 1)[1].split("WHERE", 1)[0]
+    cells = {part.split("=", 1)[0].strip().strip('"') for part in sql.replace('"\n', "").split(",")}
+    cells = {cell for cell in cells if cell}
+    assert cells - {"updated_at"} == _POOL_LOCKED_CELLS
+
+
+class _BatchCapture(_Capture):
+    """A capture whose batch DML reports success, as Spanner's status does."""
+
+    def batch_update(self, statements: list[Any], *args: Any, **kwargs: Any) -> tuple[Any, list[int]]:
+        _status, counts = super().batch_update(statements)
+        return SimpleNamespace(code=0, message="", details=()), counts
+
+
+class _ShardRows(_BatchCapture):
+    """A capture that answers each shard's read with that shard's own row
+    and records the shard each statement names."""
+
+    def __init__(self, rows: dict[int, tuple[Any, ...]]) -> None:
+        super().__init__()
+        self.by_shard = rows
+        self.locked: list[tuple[str, int]] = []
+        self.read: list[int] = []
+
+    def batch_update(self, statements: list[Any], *args: Any, **kwargs: Any) -> tuple[Any, list[int]]:
+        self.locked += [(sql, params["shard"]) for sql, params, _types in statements]
+        return super().batch_update(statements)
+
+    def execute_sql(self, sql: str, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        self.statements.append(sql)
+        shard = kwargs["params"]["shard"]
+        self.read.append(shard)
+        return [self.by_shard[shard]] if shard in self.by_shard else []
+
+
+def test_the_pool_key_counter_read_locks_and_reads_only() -> None:
+    from trusted_router.storage_gcp import SpannerStore
+
+    def row(shard: int, cap: int) -> tuple[Any, ...]:
+        return (shard, cap, 0, 0, 0, True, None, 0, None, 0, None, 0)
+
+    transaction = _ShardRows({0: row(0, 10), 2: row(2, 30)})
+    store = SimpleNamespace(_param_types=_ParamTypes())
+    counters = SpannerStore._pool_counters_tx(store, transaction, "kh", [0, 1, 2])  # type: ignore[arg-type]
+    # Each shard locked once, exclusively, in shard order, before any read;
+    # each read once; a missing row is simply absent.
+    assert [shard for _sql, shard in transaction.locked] == [0, 1, 2]
+    assert all(sql.startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} ") for sql, _shard in transaction.locked)
+    assert transaction.read == [0, 1, 2]
+    assert [(counter.shard, counter.cap) for counter in counters] == [(0, 10), (2, 30)]
+    assert [written_columns(sql) for sql in transaction.statements] == [set(_POOL_LOCKED_CELLS)] * 3 + [set()] * 3
+    assert transaction.mutations == []
+
+
 # --- storage_gcp_strict_budget -----------------------------------------------
 
 

@@ -108,6 +108,9 @@ _EXEMPT_BOOK_METHODS: frozenset[str] = frozenset(
         "get_offer",
         "get_round",
         "get_grant",
+        # Read only: whether the exchange database has the key-hold trigger.
+        # Placement asks again, after _require_running, in its transaction.
+        "key_holds_ready",
         "list_order_grants",
         "list_order_outbox",
         "ready_orders",
@@ -1526,7 +1529,7 @@ def test_desk_claim_grants_freshness_callback_and_other_methods_go_on_without_th
         cached_tokens=0,
     )
     assert settled.grant.status is GrantStatus.SETTLED
-    canceled = desk.cancel_order(order_id="ord-claim", owner="ws-buyer")
+    canceled = desk.cancel_order(order_id="ord-claim", owner="ws-buyer", api_key_hash="")
     assert canceled.state.status is OrderStatus.CANCELED
     assert trace.count("require_verified") == 2
     assert not [step for step in trace if step.startswith("ledger:")]

@@ -7,14 +7,15 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 )
 
-// Admitter takes an authorize to its shard's owner, settles and refunds a hold
-// it made, and asks a hold's disposition: the node's own front door
-// (frontdoor.FrontDoor), in the edge's process, which the decide path and
-// settle path call directly. Enabled is the front door's copy of the switch,
-// which the decide pipeline reads as a decision gate (PassWorkspaceNotEnabled)
-// before it would admit.
+// Admitter takes an authorize to its shard's owner, sends heartbeats, settles
+// and refunds a hold it made, and asks a hold's disposition: the node's own
+// front door (frontdoor.FrontDoor), in the edge's process, which the decide,
+// settle, and heartbeat paths call directly. Enabled is the front door's copy
+// of the switch, which the decide pipeline reads as a decision gate
+// (PassWorkspaceNotEnabled) before it would admit.
 type Admitter interface {
 	Authorize(ctx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized
+	Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
 	Refund(ctx context.Context, r frontdoor.RefundOf) frontdoor.TerminalAnswer
 	SettleByOwner(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string)
 	Disposition(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer

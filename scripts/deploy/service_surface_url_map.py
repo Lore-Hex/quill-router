@@ -202,8 +202,9 @@ _PATTERNS: dict[Surface, tuple[str, ...]] = {
 # a recovery read, and pathRules only support a trailing /*, which would also
 # capture the by-gateway-request-id lookup.
 SETTLE_PATH = "/internal/gateway/settle"
+HEARTBEAT_PATH = "/internal/gateway/heartbeat"
 PLAIN_TERMINAL_PATH_PATTERNS = (
-    "/internal/gateway/heartbeat",
+    HEARTBEAT_PATH,
     "/internal/gateway/refund",
     "/v1/internal/gateway/settle",
     "/v1/internal/gateway/heartbeat",
@@ -213,6 +214,11 @@ TERMINAL_PATH_PATTERNS = (SETTLE_PATH, *PLAIN_TERMINAL_PATH_PATTERNS)
 TERMINAL_BACKEND_NAME = "trusted-router-control-terminal-c1-backend"
 EDGE_BACKEND_NAME = "tr-fastpath-edge-backend"
 SETTLE_ROUTE_TIMEOUT_SECONDS = 24
+HEARTBEAT_ROUTE_TIMEOUT_SECONDS = 24
+SPLIT_TERMINAL_TIMEOUTS = {
+    SETTLE_PATH: SETTLE_ROUTE_TIMEOUT_SECONDS,
+    HEARTBEAT_PATH: HEARTBEAT_ROUTE_TIMEOUT_SECONDS,
+}
 
 
 TERMINAL_CONFIG = Path(__file__).resolve().parents[2] / "infra/control_terminal_backend.tf"
@@ -268,8 +274,11 @@ def edge_backend_link(control_backend: str) -> str:
     return control_backend.rsplit("/", 1)[0] + "/" + EDGE_BACKEND_NAME if "/" in control_backend else EDGE_BACKEND_NAME
 
 
-def _is_valid_settle_split_rule(rule: dict[str, Any], terminal_link: str, edge_link: str) -> bool:
-    if set(rule) != {"paths", "routeAction"} or rule.get("paths") != [SETTLE_PATH]:
+def _is_valid_terminal_split_rule(
+    rule: dict[str, Any], path: str, terminal_link: str, edge_link: str,
+) -> bool:
+    expected_timeout = SPLIT_TERMINAL_TIMEOUTS.get(path)
+    if expected_timeout is None or set(rule) != {"paths", "routeAction"} or rule.get("paths") != [path]:
         return False
     action = rule.get("routeAction")
     if not isinstance(action, dict) or set(action) != {"timeout", "weightedBackendServices"}:
@@ -279,8 +288,8 @@ def _is_valid_settle_split_rule(rule: dict[str, Any], terminal_link: str, edge_l
         return False
     seconds = timeout["seconds"]
     if not (
-        (type(seconds) is int and seconds == SETTLE_ROUTE_TIMEOUT_SECONDS)
-        or (type(seconds) is str and seconds == str(SETTLE_ROUTE_TIMEOUT_SECONDS))
+        (type(seconds) is int and seconds == expected_timeout)
+        or (type(seconds) is str and seconds == str(expected_timeout))
     ):
         return False
     if "nanos" in timeout and not (type(timeout["nanos"]) is int and timeout["nanos"] == 0):
@@ -303,7 +312,7 @@ def _is_valid_settle_split_rule(rule: dict[str, Any], terminal_link: str, edge_l
 
 
 def billing_override_rules(existing: dict[str, Any]) -> list[dict[str, Any]]:
-    """Recognize our terminal rules (six-path plain or split pair) and authorize."""
+    """Recognize our terminal rules (plain or with settle/heartbeat splits) and authorize."""
     found = []
     seen: set[str] = set()
     for matcher in existing.get("pathMatchers", []):
@@ -315,6 +324,8 @@ def billing_override_rules(existing: dict[str, Any]) -> list[dict[str, Any]]:
         control = controls[0] if len(controls) == 1 else existing.get("defaultService", "")
         expected_link = terminal_backend_link(control)
         expected_edge = edge_backend_link(control)
+        split_paths: set[str] = set()
+        plain_paths: set[str] | None = None
         for rule in rules:
             raw_paths = rule.get("paths", [])
             paths = set(raw_paths) if isinstance(raw_paths, list) else set()
@@ -331,9 +342,16 @@ def billing_override_rules(existing: dict[str, Any]) -> list[dict[str, Any]]:
             if paths == {"/internal/gateway/authorize"} and not terminal_target:
                 kind = "authorize"
                 valid = bool(rule.get("routeAction"))
-            elif paths == {SETTLE_PATH} and "routeAction" in rule:
-                kind = "settle_split"
-                valid = _is_valid_settle_split_rule(rule, expected_link, expected_edge)
+            elif (
+                len(paths) == 1
+                and next(iter(paths)) in SPLIT_TERMINAL_TIMEOUTS
+                and "routeAction" in rule
+            ):
+                split_path = next(iter(paths))
+                kind = f"split:{split_path}"
+                valid = _is_valid_terminal_split_rule(rule, split_path, expected_link, expected_edge)
+                if valid:
+                    split_paths.add(split_path)
             elif paths & set(TERMINAL_PATH_PATTERNS) or terminal_target or edge_target:
                 is_plain = (
                     set(rule) == {"paths", "service"}
@@ -341,22 +359,23 @@ def billing_override_rules(existing: dict[str, Any]) -> list[dict[str, Any]]:
                     and isinstance(raw_paths, list)
                     and len(raw_paths) == len(paths)
                 )
-                if is_plain and paths == set(TERMINAL_PATH_PATTERNS):
-                    kind, valid = "terminals_all", True
-                elif is_plain and paths == set(PLAIN_TERMINAL_PATH_PATTERNS):
-                    kind, valid = "terminals_split", True
-                else:
-                    kind, valid = "terminals", False
+                kind = "terminals_plain"
+                valid = is_plain and bool(paths) and paths <= set(TERMINAL_PATH_PATTERNS)
+                if valid:
+                    plain_paths = paths
             else:
                 continue
             if not valid or kind in seen:
                 raise ValueError("ambiguous billing override; refusing to discard live routing")
             seen.add(kind)
             found.append(rule)
-        if "terminals_all" in seen and ("terminals_split" in seen or "settle_split" in seen):
-            raise ValueError("ambiguous billing override; refusing to discard live routing")
-        if ("terminals_split" in seen) != ("settle_split" in seen):
-            raise ValueError("ambiguous billing override; refusing to discard live routing")
+        if split_paths or plain_paths is not None:
+            if (
+                plain_paths is None
+                or not plain_paths.isdisjoint(split_paths)
+                or (plain_paths | split_paths) != set(TERMINAL_PATH_PATTERNS)
+            ):
+                raise ValueError("ambiguous billing override; refusing to discard live routing")
     return found
 
 
@@ -536,7 +555,10 @@ def rewrite_url_map(
             {"paths": list(GATEWAY_PATH_PATTERNS), "service": gateway_backend}
         )
     # Terraform owns the font bucket. Preserve its rule only after installation;
-    # a control-plane rollout must not create it or silently erase it.
+    # a control-plane rollout must not create it or silently erase it. Emit it
+    # after plain terminals and authorize (and before weighted terminal splits)
+    # to match Terraform's rule order in infra/control_lb_url_map.tf.
+    webfont_rules: list[dict[str, Any]] = []
     for matcher in existing.get("pathMatchers", []):
         if matcher.get("name") != _MATCHER_NAME:
             continue
@@ -549,10 +571,11 @@ def rewrite_url_map(
             if (set(rule) != {"paths", "service"} or set(paths) != expected
                     or not rule["service"].endswith("/global/backendBuckets/licensed-webfonts")):
                 raise ValueError("unexpected licensed font route; refusing to replace it")
-            path_matchers[-1]["pathRules"].append(copy.deepcopy(rule))
+            webfont_rules.append(copy.deepcopy(rule))
     # When enabled, exact paths beat internal/* and gateway/* cutovers.
-    # Keep the live settle split verbatim once applied; never invent a split
-    # from the six-path plain rule. When disabled, emit no terminal rule at all.
+    # Keep any live settle or heartbeat split verbatim once applied; never
+    # invent a split from the plain rule. When disabled, emit no terminal rule
+    # at all.
     enabled = terminal_route_enabled()
     terminal_backend = terminal_backend_link(control_backend)
     edge_backend = edge_backend_link(control_backend)
@@ -561,27 +584,31 @@ def rewrite_url_map(
         (rule for rule in overrides if rule.get("paths") == ["/internal/gateway/authorize"]),
         None,
     )
-    live_settle_split = next(
-        (rule for rule in overrides if rule.get("paths") == [SETTLE_PATH] and "routeAction" in rule),
-        None,
-    )
+    live_splits = [
+        rule for rule in overrides
+        if len(rule.get("paths", [])) == 1
+        and rule["paths"][0] in SPLIT_TERMINAL_TIMEOUTS
+        and "routeAction" in rule
+    ]
+    splits_by_path = {rule["paths"][0]: rule for rule in live_splits}
+    split_paths = set(splits_by_path)
     if enabled:
-        if live_settle_split is not None:
-            if not _is_valid_settle_split_rule(live_settle_split, terminal_backend, edge_backend):
+        for split_path, split_rule in splits_by_path.items():
+            if not _is_valid_terminal_split_rule(
+                split_rule, split_path, terminal_backend, edge_backend,
+            ):
                 raise ValueError("ambiguous billing override; refusing to discard live routing")
-            path_matchers[-1]["pathRules"].append({
-                "paths": list(PLAIN_TERMINAL_PATH_PATTERNS),
-                "service": terminal_backend,
-            })
-        else:
-            path_matchers[-1]["pathRules"].append({
-                "paths": list(TERMINAL_PATH_PATTERNS),
-                "service": terminal_backend,
-            })
+        path_matchers[-1]["pathRules"].append({
+            "paths": [path for path in TERMINAL_PATH_PATTERNS if path not in split_paths],
+            "service": terminal_backend,
+        })
     if live_authorize is not None:
         path_matchers[-1]["pathRules"].append(copy.deepcopy(live_authorize))
-    if enabled and live_settle_split is not None:
-        path_matchers[-1]["pathRules"].append(copy.deepcopy(live_settle_split))
+    path_matchers[-1]["pathRules"].extend(webfont_rules)
+    if enabled:
+        for split_path in (SETTLE_PATH, HEARTBEAT_PATH):
+            if split_path in splits_by_path:
+                path_matchers[-1]["pathRules"].append(copy.deepcopy(splits_by_path[split_path]))
     host_rules.append(
         {
             "hosts": first_party_hosts(tuple(domain_set)),
@@ -602,8 +629,8 @@ def rewrite_url_map(
         host = str(test.get("host") or "")
         if _is_first_party_host(host, managed_hosts):
             path = str(test.get("path") or "/")
-            if enabled and path == SETTLE_PATH and live_settle_split is not None:
-                # The weighted settle rule and its live test assertions stay unchanged.
+            if enabled and path in split_paths:
+                # Weighted terminal rules and their live test assertions stay unchanged.
                 continue
             if enabled and path in TERMINAL_PATH_PATTERNS:
                 test["service"] = terminal_backend

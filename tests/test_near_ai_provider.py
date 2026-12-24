@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
+from scripts.pricing import refresh
 from scripts.pricing.providers import near_ai
 from scripts.pricing.refresh import PROVIDER_SLUGS
 from tests import catalog_vehicles
@@ -29,12 +30,16 @@ from trusted_router.catalog_data import (
 )
 from trusted_router.catalog_ingest import _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
 from trusted_router.catalog_privacy import (
+    endpoint_confidential_compute,
+    endpoint_e2ee,
     endpoint_meets_privacy_requirement,
+    endpoint_privacy_tier,
     endpoint_stores_content,
     endpoint_zero_data_retention,
 )
 from trusted_router.config import Settings
 from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
 from trusted_router.routing import chat_route_endpoint_candidates
 from trusted_router.routing_candidates import e2e_candidate_models
 
@@ -125,6 +130,15 @@ def test_near_ai_fetch_intersects_catalog_direct_registry_and_release_policy(
     assert near_ai._DISCOVERED_MANIFEST_ROWS[third_party]["routable"] is False
 
 
+def _gateway_offer() -> tuple[dict[str, Any], dict[str, Any]]:
+    row = _catalog_row(near_ai.GATEWAY_MODEL, prompt="0.00000008", completion="0.0000005", cached="0.000000012")
+    row["is_ready"] = True
+    return row, {
+        "providerType": "vllm", "ownedBy": "nearai",
+        "attestationSupported": True, "verifiable": True, "isReady": True,
+    }
+
+
 @pytest.mark.parametrize(
     "change",
     ["none", "direct-gone", "not-ready", "third-party", "no-attestation", "no-verification",
@@ -134,12 +148,7 @@ def test_near_gateway_requires_hosted_identity_and_all_prices(
     monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
     model = near_ai.GATEWAY_MODEL
-    row = _catalog_row(model, prompt="0.00000008", completion="0.0000005", cached="0.000000012")
-    row["is_ready"] = True
-    meta: dict[str, Any] = {
-        "providerType": "vllm", "ownedBy": "nearai",
-        "attestationSupported": True, "verifiable": True, "isReady": True,
-    }
+    row, meta = _gateway_offer()
     if change == "not-ready":
         meta["isReady"] = False
     elif change == "third-party":
@@ -184,6 +193,143 @@ def test_near_gateway_requires_hosted_identity_and_all_prices(
     assert price.tiers[0].prompt_cached_micro_per_m == 12_000
     assert near_ai._DISCOVERED_MANIFEST_ROWS[model]["upstream_id"] == model
     assert not provider_model_operator_held("near-ai", model)
+
+
+@pytest.mark.parametrize("change", ["none", "mixed", "old-id", "duplicate", "successor", "price", "owner", "unready"])
+def test_near_sage2_system_one_contract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str,
+) -> None:
+    model = "levanto/sage2"
+    row: dict[str, Any] = {
+        "id": model, "owned_by": "levanto", "context_length": 32768, "is_ready": True,
+        "input_modalities": ["text"], "output_modalities": ["decisions"],
+        "pricing": {"prompt": "0.0000001", "completion": "0.000001", "request": "0", "image": "0"},
+    }
+    detail: dict[str, Any] = {
+        "modelId": model, "metadata": {
+            "providerType": "external", "ownedBy": "levanto", "contextLength": 32768,
+            "isReady": True, "attestationSupported": False,
+        },
+        "inputCostPerToken": {"amount": 100, "scale": 9, "currency": "USD"},
+        "outputCostPerToken": {"amount": 1000, "scale": 9, "currency": "USD"},
+    }
+    if change == "old-id":
+        row["id"] = "levanto/sage-2"
+    elif change == "successor":
+        row["successor_model_id"] = "levanto/sage3"
+    elif change == "price":
+        detail["inputCostPerToken"]["amount"] += 1
+    elif change == "owner":
+        detail["metadata"]["ownedBy"] = "other"
+    elif change == "unready":
+        row["is_ready"] = False
+
+    rows = [row, row] if change == "duplicate" else [row]
+    gateway, meta = _gateway_offer()
+    if change == "mixed":
+        rows.append(gateway)
+
+    def get(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == near_ai.CATALOG_URL:
+            assert request.headers["authorization"] == "Bearer test-key"
+            return httpx.Response(200, json={"data": rows})
+        assert "authorization" not in request.headers
+        if str(request.url) == near_ai.GATEWAY_DETAIL_URL and change == "mixed":
+            return httpx.Response(200, json={"modelId": near_ai.GATEWAY_MODEL, "metadata": meta})
+        assert str(request.url) == near_ai.SAGE_DETAIL_URL
+        return httpx.Response(200, json=detail)
+
+    path = tmp_path / near_ai.MANIFEST_PATH.name
+    baseline = []
+    if change == "mixed":
+        # Start before discovery even when the checked-in snapshot already lists Sage.
+        baseline = [m for m in json.loads(near_ai.MANIFEST_PATH.read_text())["models"] if m["id"] != model]
+        _assert_near_manifest(baseline)
+    path.write_text(json.dumps({"provider": "near-ai", "models": baseline}))
+    monkeypatch.setattr(near_ai, "MANIFEST_PATH", path)
+    monkeypatch.setattr(near_ai, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setenv("NEAR_API_KEY", "test-key")
+    monkeypatch.setattr(near_ai.httpx, "HTTPTransport", lambda **_: httpx.MockTransport(get))
+    if change not in {"none", "mixed"}:
+        with pytest.raises(RuntimeError, match="empty pricing dict|missing expected models"):
+            near_ai.fetch()
+        assert not near_ai._DISCOVERED_MANIFEST_ROWS
+        return
+    result = near_ai.fetch()
+    assert set(result.prices) == {m["id"] for m in rows}
+    near_ai.write_provider_manifest(result)
+    models = json.loads(path.read_text())["models"]
+    manifest, = [m for m in models if m["id"] == model]
+    assert all(m["routable"] is False for m in models if m["id"] not in result.prices)
+    assert decision_manifest_price_is_valid(manifest)
+    assert not decision_manifest_price_is_valid(dict(manifest, confidential_compute=True))
+    assert not decision_manifest_price_is_valid(dict(manifest, provider_output_price_per_m=0))
+    assert not decision_manifest_price_is_valid(dict(manifest, output_token_price_per_m=1))
+    assert manifest["routable"] is bool(provider_contracts.NEAR_SAGE2_REGIONS)
+    assert provider_model_operator_held("near-ai", model, model) is not manifest["routable"]
+    assert provider_model_operator_held("near-ai", model, "levanto/sage-2")
+    _, endpoints = build_manifest_rows(monkeypatch, tmp_path, "near-ai", [manifest])
+    endpoint_id = "levanto/sage2@near-ai/prepaid"
+    assert set(endpoints) == {endpoint_id}
+    endpoint = endpoints[endpoint_id]
+    assert endpoint_privacy_tier(endpoint) == catalog_data.PRIVACY_TIER_STANDARD
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 105_500
+    assert endpoint.completion_price_microdollars_per_million_tokens == 0
+
+    if change != "mixed":
+        return
+    _assert_near_manifest(models)
+    # A later refresh without a Sage offer must hold the row and strip its prices.
+    rows.remove(row)
+    missing = near_ai.fetch()
+    _, failures = refresh._write_provider_manifests({"near_ai": missing})
+    assert not failures
+    withdrawn = json.loads(path.read_text())["models"]
+    _assert_near_manifest(withdrawn)
+    assert {m["id"] for m in withdrawn if m.get("routable", True)} == {near_ai.GATEWAY_MODEL}
+    held, = [m for m in withdrawn if m["id"] == model]
+    assert held["routable"] is False
+    assert "input_token_price_per_m" not in held
+    assert "output_token_price_per_m" not in held
+    confirm = near_ai.confirmed_manifest_quarantines
+    assert confirm(missing, models, withdrawn) == {model}
+    assert not confirm(replace(missing, source="stale_fallback"), models, withdrawn)
+    assert not confirm(missing, models, [])
+    assert not confirm(missing, models, [dict(held, upstream_id="other")])
+    assert not confirm(missing, models, [dict(held, routable=True)])
+    assert not confirm(missing, models, [dict(held, routable_reason="other")])
+    rows.append(row)
+    _, failures = refresh._write_provider_manifests({"near_ai": near_ai.fetch()})
+    assert not failures
+    restored, = [m for m in json.loads(path.read_text())["models"] if m["id"] == model]
+    assert restored["routable"] is True and "routable_reason" not in restored
+    assert decision_manifest_price_is_valid(restored)
+    manual = json.loads(path.read_text())
+    next(m for m in manual["models"] if m["id"] == model).update(
+        routable=False, routable_reason="review-pending",
+    )
+    path.write_text(json.dumps(manual))
+    rows.remove(row)
+    near_ai.write_provider_manifest(near_ai.fetch())
+    rows.append(row)
+    near_ai.write_provider_manifest(near_ai.fetch())
+    held, = [m for m in json.loads(path.read_text())["models"] if m["id"] == model]
+    assert held["routable"] is False and held["routable_reason"] == "review-pending"
+
+
+def test_near_external_decisions_never_inherit_private_chat_guarantees() -> None:
+    model = provider_contracts.NEAR_SAGE2
+    endpoint = catalog_data.ModelEndpoint(
+        id=f"{model}@near-ai/prepaid", provider="near-ai", usage_type="Credits",
+        model_id=model, upstream_id=model,
+    )
+    assert endpoint_privacy_tier(endpoint) == catalog_data.PRIVACY_TIER_STANDARD
+    assert endpoint_stores_content(endpoint)
+    assert endpoint_zero_data_retention(endpoint) is False
+    assert endpoint_confidential_compute(endpoint) is False
+    assert endpoint_e2ee(endpoint) is False
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION)
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
 def test_near_ai_fetch_fails_closed_on_direct_domain_drift(
@@ -312,6 +458,26 @@ def test_near_ai_parser_rejects_bad_money_and_untrusted_endpoint_shapes() -> Non
     )
 
 
+def _assert_near_manifest(rows: list[dict[str, Any]]) -> None:
+    # Only the reviewed chat workloads are attested. External Sage discovery
+    # is optional and must never expand that set or inherit its guarantees.
+    by_id = {row["id"]: row for row in rows}
+    assert len(by_id) == len(rows)
+    sage = by_id.pop(provider_contracts.NEAR_SAGE2, None)
+    assert {key: row["upstream_id"] for key, row in by_id.items()} == {
+        canonical: native for native, (canonical, _) in near_ai._REVIEWED_MODELS.items()
+    }
+    if sage is not None:
+        assert sage["upstream_id"] == provider_contracts.NEAR_SAGE2
+        assert sage["model_type"] == "decision" and sage["endpoints"] == ["decide"]
+        assert sage["confidential_compute"] is False
+        priced = "input_token_price_per_m" in sage or "output_token_price_per_m" in sage
+        if priced:
+            assert decision_manifest_price_is_valid(sage)
+        if not priced or not provider_contracts.NEAR_SAGE2_REGIONS:
+            assert sage["routable"] is False
+
+
 def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest() -> None:
     provider = PROVIDERS["near-ai"]
     assert provider.supports_prepaid is True
@@ -329,10 +495,7 @@ def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest()
     assert "section 7.2" in provider.provider_policy
 
     raw = json.loads(near_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
-    manifest_ids = {row["id"] for row in raw["models"]}
-    assert manifest_ids == {
-        canonical for canonical, _domain in near_ai._REVIEWED_MODELS.values()
-    }
+    _assert_near_manifest(raw["models"])
     # The catalog serves exactly the manifest's routable, unretired rows that no
     # operator hold keeps dark, which may be none: whether NEAR AI still lists one
     # is a provider_health check.
@@ -385,6 +548,9 @@ def test_near_ai_glm_53_flash_routes_only_from_gcp_gateways(
     ] == frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     assert provider_contracts.provider_model_available_from_gateway_region(
         "near-ai", "z-ai/glm-5.3-flash", gateway_region,
+    ) is available
+    assert provider_contracts.provider_model_available_from_gateway_region(
+        "near-ai", "levanto/sage2", gateway_region,
     ) is available
 
 

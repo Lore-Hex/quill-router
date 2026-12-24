@@ -21,6 +21,7 @@ from trusted_router.catalog_ingest import _supplemental_provider_models_and_endp
 from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import EXPIRING_PROVIDER_MANIFEST_SLUGS
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
@@ -338,7 +339,12 @@ def test_live_manifest_preserves_cache_billing_and_scopes_attestation() -> None:
     # Each routable row of the committed manifest, and nothing else, becomes
     # one Credits route; a row the refresh tombstoned is simply not expected.
     manifest = json.loads(confidential_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
-    rows = {row["id"]: row for row in manifest["models"] if row.get("routable") is not False}
+    # A row past its scheduled retirement (1017 from 2026-12-25) builds no route.
+    rows = {
+        row["id"]: row for row in manifest["models"]
+        if row.get("routable") is not False
+        and not provider_model_retired(confidential_ai.SLUG, row["id"], row["upstream_id"])
+    }
     _models, endpoints = _supplemental_provider_models_and_endpoints()
     matches = [e for e in endpoints.values() if e.provider == confidential_ai.SLUG]
     assert sorted(endpoint.model_id for endpoint in matches) == sorted(rows)

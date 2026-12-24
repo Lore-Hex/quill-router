@@ -113,3 +113,13 @@ def test_runtime_mutation_fails_closed():
     assert config.async_settle_admission_enabled
     config.async_settle_protection = False
     assert not config.async_settle_admission_enabled
+
+
+def test_pool_key_holds_are_on_unless_switched_off(monkeypatch) -> None:
+    """Pool holds an order against its API key's spend limits by default;
+    TR_AUCTION_KEY_BUDGETS=false is the way back (keys with limits are then
+    refused as capped, as before)."""
+    monkeypatch.delenv("TR_AUCTION_KEY_BUDGETS", raising=False)
+    assert Settings(_env_file=None).auction_key_budgets is True
+    monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
+    assert Settings(_env_file=None).auction_key_budgets is False

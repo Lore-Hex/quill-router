@@ -15,9 +15,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,12 +34,22 @@ import (
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -1061,6 +1073,9 @@ type serviceSettleAdmitter struct {
 func (a *serviceSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
 	return frontdoor.Authorized{Status: frontdoor.Busy}
 }
+func (a *serviceSettleAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
+}
 func (a *serviceSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }
@@ -1604,8 +1619,9 @@ func TestServiceStopsEdgeMinuteWorkerBeforeWaitSettles(t *testing.T) {
 			// Send one settle whose digest differs; initial lookup misses so it queues.
 			r.postSettle(t, fx.body)
 			synctest.Wait()
-			if got := r.alerts.lines(); len(got) != 0 {
-				t.Fatalf("unexpected early diff lines: %v", got)
+			wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=-"
+			if got := r.alerts.lines(); len(got) != 1 || got[0] != wantDiff {
+				t.Fatalf("lines before the lookup's end: %v, want [%q]", got, wantDiff)
 			}
 
 			// Block the periodic retry's lookup (ignoring ctx until released) so
@@ -1652,10 +1668,10 @@ func TestServiceStopsEdgeMinuteWorkerBeforeWaitSettles(t *testing.T) {
 				t.Fatalf("service stop error: %v", stopErr)
 			}
 
-			wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=unread"
+			wantMembers := "<3>fastpath.settle_record_members authorization_id=" + fx.authID + " members=unread"
 			alerts := r.alerts.lines()
-			if len(alerts) != 1 || alerts[0] != wantDiff {
-				t.Fatalf("alerts=%v, want [%q]", alerts, wantDiff)
+			if len(alerts) != 2 || alerts[0] != wantDiff || alerts[1] != wantMembers {
+				t.Fatalf("alerts=%v, want [%q %q]", alerts, wantDiff, wantMembers)
 			}
 			totals := r.logs.with(totalPrefix)
 			if len(totals) == 0 || !strings.Contains(totals[len(totals)-1], " last=1 ") {
@@ -1782,8 +1798,15 @@ func TestServiceFinalSettleDrainFitsInsideFailStop(t *testing.T) {
 			r.postSettle(t, fx.body)
 		}
 		synctest.Wait()
-		if got := r.alerts.lines(); len(got) != 0 {
-			t.Fatalf("unexpected early diff lines: %d", len(got))
+		early := r.alerts.lines()
+		if len(early) != 16 {
+			t.Fatalf("%d difference lines before the stop, want 16", len(early))
+		}
+		wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=-"
+		for i, line := range early {
+			if line != wantDiff {
+				t.Fatalf("early[%d]=%q, want %q", i, line, wantDiff)
+			}
 		}
 
 		// Every lookup during shutdown stalls until its context expires.
@@ -1833,14 +1856,14 @@ func TestServiceFinalSettleDrainFitsInsideFailStop(t *testing.T) {
 		if elapsed < wantMin || elapsed > wantMin+time.Second || elapsed >= FailStop {
 			t.Fatalf("stop took %v, want in [%v, %v] (under FailStop %v)", elapsed, wantMin, wantMin+time.Second, FailStop)
 		}
-		alerts := r.alerts.lines()
+		alerts := r.alerts.lines()[len(early):]
 		if len(alerts) != 16 {
-			t.Fatalf("got %d unread diff lines, want 16: %v", len(alerts), alerts)
+			t.Fatalf("got %d unread record lines, want 16: %v", len(alerts), alerts)
 		}
-		wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=unread"
+		wantMembers := "<3>fastpath.settle_record_members authorization_id=" + fx.authID + " members=unread"
 		for i, line := range alerts {
-			if line != wantDiff {
-				t.Fatalf("alert[%d]=%q, want %q", i, line, wantDiff)
+			if line != wantMembers {
+				t.Fatalf("alert[%d]=%q, want %q", i, line, wantMembers)
 			}
 		}
 		totals := r.logs.with(totalPrefix)
@@ -4157,4 +4180,723 @@ func TestStartLinesStoppedAsTheirLimitRunsOutFailNothing(t *testing.T) {
 			t.Fatalf("a process stopped as its start lines' limit ran out failed: %v", err)
 		}
 	})
+}
+
+type immediateWaiter struct{}
+
+func (immediateWaiter) Wait(context.Context) (string, error) { return "msg-1", nil }
+
+type recordingOwnerPublisher struct {
+	mu      sync.Mutex
+	records map[string][][]byte
+}
+
+func (p *recordingOwnerPublisher) Publish(lease string, data []byte) owner.Waiter {
+	p.mu.Lock()
+	if p.records == nil {
+		p.records = map[string][][]byte{}
+	}
+	p.records[lease] = append(p.records[lease], slices.Clone(data))
+	p.mu.Unlock()
+	return immediateWaiter{}
+}
+
+func (*recordingOwnerPublisher) Resume(string) {}
+
+type stagingRecordLog struct {
+	s      *store.Store
+	ref    store.LeaseRef
+	mu     sync.Mutex
+	staged map[string][]string
+}
+
+func (l *stagingRecordLog) Publish(authorization, kind, origin string, data []byte) frontdoor.Waiter {
+	if kind == settlelog.FullRecord {
+		sum := sha256.Sum256(data)
+		errs, err := l.s.StageRecords(context.Background(), []store.StagedRecord{{
+			Ref:             l.ref,
+			AuthorizationID: authorization,
+			Digest:          sum[:],
+			Origin:          origin,
+			Body:            slices.Clone(data),
+			MessageID:       "msg-" + authorization + "-" + origin,
+			PublishTime:     time.Now().UTC(),
+		}})
+		if err != nil || len(errs) != 1 || errs[0] != nil {
+			panic(fmt.Sprintf("StageRecords failed: err=%v errs=%v", err, errs))
+		}
+		l.mu.Lock()
+		if l.staged == nil {
+			l.staged = map[string][]string{}
+		}
+		l.staged[authorization] = append(l.staged[authorization], origin)
+		l.mu.Unlock()
+	}
+	return immediateWaiter{}
+}
+
+type noopAuditorRecordLog struct{}
+
+func (noopAuditorRecordLog) Publish(string, string, []byte) auditor.Waiter { return immediateWaiter{} }
+
+type staticMembers struct{ view ring.View }
+
+func (m staticMembers) View() (ring.View, time.Time) { return m.view, time.Now().UTC() }
+
+// TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor verifies end to end on
+// the Spanner emulator that a settle answered by the edge carries origin "edge"
+// through the owner's settle-log record, the auditor's stored winner pack, and
+// tr_gateway_authorization.settle_origins, while a settle the edge passes
+// through (here via step 11's held-back hundredth) keeps Python's "async_v1".
+func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	endsWithinAMinute(t)
+	ctx := context.Background()
+
+	cfg := Defaults()
+	cfg.Store.RequiredTier = 3
+	cfg.Store.Window = 5 * time.Minute
+	cfg.Key = key
+	s, err := store.New(shared, cfg.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetInsertDeadline(10 * time.Minute)
+
+	ws := workspace(t, 100_000)
+	keyHash := storetest.UniqueID("kh-origin")
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_key_limit", map[string]any{
+			"key_hash": keyHash, "shard": int64(0), "usage": int64(0), "byok_usage": int64(0),
+			"reserved": int64(0), "include_byok": true, "day_usage": int64(0),
+			"week_usage": int64(0), "month_usage": int64(0),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeAddr := storetest.UniqueID("node") + ":8080"
+	epoch, _, err := s.Join(ctx, nodeAddr, []string{ring.OwnerRole, "frontdoor", "edge"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseID := store.NewLeaseID()
+	ref := store.LeaseRef{Workspace: ws, LeaseID: leaseID}
+	granted, err := s.Grant(ctx, store.GrantRequest{
+		Workspace: ws, LeaseID: leaseID, Region: "us-central1",
+		Owner: store.Owner{Node: nodeAddr, Epoch: epoch}, Amount: 10_000, KeyStatusVersion: 1,
+	})
+	if err != nil || granted.Refused != "" {
+		t.Fatalf("Grant: %+v %v", granted, err)
+	}
+
+	pub := &recordingOwnerPublisher{}
+	ownerCfg := cfg.agreed().Owner
+	ownerCfg.Epoch = epoch
+	ownerCfg.RecordOrigin = true
+	ownerCfg.AnswerWait = 10 * time.Minute // a hang guard: the flusher ends the wait
+	ownerCfg.NewAuthorization = func(lease string) (string, error) { return store.NewAuthorizationID(lease) }
+	ownerCfg.Clock = func() time.Time { return time.Now().UTC() }
+	ownerCfg.Enabled = func(string) bool { return true }
+	ownerCfg.TopUps = owner.TopUps{}
+	o, err := owner.New(ownerCfg, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(o.Stop)
+	lease, err := o.Take(leaseID, ws, 10_000, granted.Expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	local, err := frontdoor.NewLocal(o, nodeAddr, "us-central1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recLog := &stagingRecordLog{s: s, ref: ref}
+	fdCfg := cfg.agreed().FrontDoor
+	fdCfg.Enabled = func(string) bool { return true }
+	fdCfg.Owners = frontdoor.Direct{nodeAddr: local}
+	fdCfg.Store = s
+	fdCfg.Records = recLog
+	fdCfg.Members = staticMembers{view: ring.View{Members: []store.Member{{Address: nodeAddr, State: store.Serving, Live: true, Roles: []string{ring.OwnerRole}}}}}
+	fdCfg.Key = key
+	fdCfg.Shards = func(string) int64 { return 1 }
+	fdCfg.SendOrigin = true
+	fdCfg.AnswerDigest = true
+	// None of these is what this tests, so none ends before a slow emulator.
+	fdCfg.OwnerWait = 10 * time.Minute
+	fdCfg.PublishWait = 10 * time.Minute
+	fdCfg.PublishMax = 10 * time.Minute
+	fdCfg.AnswerWithin = time.Hour
+	fdCfg.RevokeAfter = 0
+	door, err := frontdoor.New(fdCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pick one normal authorization id (answered by the edge) and one held-back
+	// authorization id (passed through to Python).
+	prefix := storetest.UniqueID("gwa-orig")
+	var edgeAuthID, passAuthID string
+	for i := 0; edgeAuthID == "" || passAuthID == ""; i++ {
+		cand := fmt.Sprintf("%s-%d", prefix, i)
+		if marks.HeldBack(cand, marks.StepAnswers) {
+			if passAuthID == "" {
+				passAuthID = cand
+			}
+		} else if edgeAuthID == "" {
+			edgeAuthID = cand
+		}
+	}
+
+	// Mint Ed25519 keys for ticket verification and for edge policy / snapshot.
+	ticketPub, ticketPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polPub, polPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64url := base64.RawURLEncoding.EncodeToString
+	const (
+		ticketKid = "ticket-origin-k1"
+		polKid    = "policy-origin-k1"
+		endpoint  = "fixture-lab/model-v1@fixture-provider/prepaid"
+		modelID   = "fixture-lab/model-v1"
+		provider  = "fixture-provider"
+		provName  = "Fixture Provider"
+		fp        = "eaa930b9631b096516edf29b3777c02238dd0be8a718ec02241d00ee0c541353"
+	)
+	now := time.Now().UTC().Truncate(time.Second)
+	nowUnix := now.Unix()
+	const (
+		rowPricing = `{"candidates":[{"endpoint_id":"fixture-lab/model-v1@fixture-provider/prepaid","price_history_version":1,"rates":{"cache_creation_micro_per_million":1250000,"cached_input_micro_per_million":1000000,"input_micro_per_million":1000000,"output_micro_per_million":2000000},"request_fee_micro":0,"rounding":"half_up_per_million","tiers":[]}],"kind":"endpoint","v":1}`
+		snapJSON   = `{"candidates":[{"endpoint_id":"fixture-lab/model-v1@fixture-provider/prepaid","model_id":"fixture-lab/model-v1","output_convention":"includes_reasoning","price_history_version":1,"prompt_convention":"includes_cache","provider":"fixture-provider","rates":{"cache_creation_micro_per_million":1250000,"cached_input_micro_per_million":500000,"input_micro_per_million":1000000,"output_micro_per_million":2000000},"request_fee_micro":0,"rounding":"half_up_per_million","tiers":[],"usage_type":"Credits"}],"charge_cap":null,"kind":"credits_endpoint","minimum_charge":"one_micro_if_positive","tier_basis":"total_prompt","tier_boundary":"inclusive","tier_fallback":"last_tier","v":1}`
+	)
+	snapObj, err := billingv1.ParseSnapshot([]byte(snapJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapHash, err := billingv1.CanonicalHash(snapObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admitAndSeed := func(authID string) (leaseAuth string, body []byte) {
+		t.Helper()
+		resID := "res-" + authID
+		nonce := "nonce-" + authID
+		idemKey := "idem-" + authID
+		scope := gwauth.ScopeOf(ws, keyHash, idemKey)
+		admission := marks.Admission(authID, resID, scope, fp, 1000)
+		adm, err := lease.Admit(owner.Admission{Estimate: 1000, Stream: true, Boot: []byte("boot-vec-1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := frontdoor.Seal(key, frontdoor.Envelope{
+			Auth: adm.Auth, Workspace: ws, Lease: leaseID, Owner: nodeAddr,
+			Estimate: 1000, Stream: true, EndOfLife: adm.EndOfLife, Admission: admission,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		created := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+		payloadMap := map[string]any{
+			"additional_cost_reservation_microdollars": 0,
+			"app_id":                           "",
+			"app_markup_basis_points":          0,
+			"app_owner_user_id":                "",
+			"candidate_endpoint_ids":           []string{endpoint},
+			"candidate_model_ids":              []string{modelID},
+			"created_at":                       "2026-10-14T12:00:00Z",
+			"credit_reservation_id":            resID,
+			"custom_model_markup_basis_points": 0,
+			"custom_model_owner_user_id":       "",
+			"endpoint_id":                      endpoint,
+			"estimated_microdollars":           1000,
+			"fastpath_end_of_life":             gwauth.EndOfLifeText(adm.EndOfLife),
+			"fastpath_envelope":                sealed,
+			"heartbeat_seq":                    0,
+			"id":                               authID,
+			"idempotency_fingerprint":          fp,
+			"idempotency_key":                  idemKey,
+			"invocation_nonce":                 nonce,
+			"key_hash":                         keyHash,
+			"lease_mark":                       marks.Settles,
+			"model_id":                         modelID,
+			"native_batch_eligible":            false,
+			"pricing_snapshot":                 rowPricing,
+			"provider":                         provider,
+			"receipt_fee_basis_points":         0,
+			"settled":                          false,
+			"settlement":                       "local",
+			"stage_d_boot_kid":                 "boot-vec-1",
+			"stage_d_max_output_tokens":        30,
+			"stage_d_prompt_tokens":            40,
+			"stage_d_reason":                   gwauth.StageDOK,
+			"usage_type":                       "Credits",
+			"workspace_id":                     ws,
+		}
+		rawPayload, err := json.Marshal(payloadMap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := pyjson.Decode(rawPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonPayload, err := pyjson.Canonical(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pricing := rowPricing
+		zeroSeq := int64(0)
+		authRow := gwauth.AuthorizationRow{
+			AuthorizationID: authID, WorkspaceID: ws, KeyHash: keyHash, ReservationID: resID,
+			ModelID: modelID, Provider: provider, UsageType: "Credits", EstimatedMicrodollars: 1000,
+			CreatedAt: created, Payload: string(canonPayload), IdempotencyFingerprint: fp,
+			StageDBootKid: "boot-vec-1", InvocationNonce: &nonce, PricingSnapshot: &pricing,
+			HeartbeatSeq: &zeroSeq, LeaseID: leaseID, LeaseMark: marks.Settles,
+		}
+		resRow := gwauth.ReservationRow{
+			ReservationID: resID, WorkspaceID: ws, KeyHash: keyHash, HoldUsageType: "Credits",
+			AuthorizationID: authID, IdempotencyScope: scope, IdempotencyFingerprint: fp,
+			ExpiresAt: now.Add(2 * time.Hour),
+		}
+		if out, code := s.InsertLeasedAuthorization(ctx, authRow, resRow); out != store.Inserted && out != store.Landed {
+			t.Fatalf("InsertLeasedAuthorization(%s): outcome=%s code=%s", authID, out, code)
+		}
+
+		genID := gwauth.GenerationID(authID)
+		claims := struct {
+			AsyncEligible    bool   `json:"async_eligible"`
+			Aud              string `json:"aud"`
+			AuthorizationID  string `json:"authorization_id"`
+			BillingAuthority string `json:"billing_authority"`
+			Epoch            int64  `json:"epoch"`
+			Exp              int64  `json:"exp"`
+			GenerationID     string `json:"generation_id"`
+			Iat              int64  `json:"iat"`
+			InvocationNonce  string `json:"invocation_nonce"`
+			Iss              string `json:"iss"`
+			JournalRegion    string `json:"journal_region"`
+			KeyID            string `json:"key_id"`
+			ReservationID    string `json:"reservation_id"`
+			RouteType        string `json:"route_type"`
+			SettleOrigin     string `json:"settle_origin"`
+			SnapshotHash     string `json:"snapshot_hash"`
+			SnapshotVersion  int64  `json:"snapshot_version"`
+			Streamed         bool   `json:"streamed"`
+			WorkspaceID      string `json:"workspace_id"`
+		}{
+			AsyncEligible: true, Aud: "router-settlement", AuthorizationID: authID,
+			BillingAuthority: "local", Epoch: 1, Exp: nowUnix + 240, GenerationID: genID,
+			Iat: nowUnix - 60, InvocationNonce: nonce, Iss: "router-fixture",
+			JournalRegion: "us-central1", KeyID: keyHash, ReservationID: resID,
+			RouteType: "chat.completions", SettleOrigin: "typed", SnapshotHash: snapHash,
+			SnapshotVersion: 1, Streamed: true, WorkspaceID: ws,
+		}
+		hdrB64 := b64url([]byte(`{"alg":"EdDSA","kid":"` + ticketKid + `","typ":"tr-async-settle-v1"}`))
+		payB64 := b64url(routingsnapshot.CanonicalJSON(claims))
+		sig := ed25519.Sign(ticketPriv, []byte(hdrB64+"."+payB64))
+		ticket := hdrB64 + "." + payB64 + "." + b64url(sig)
+		reqBody, err := json.Marshal(map[string]any{
+			"billing_snapshot":  json.RawMessage(snapJSON),
+			"settlement_ticket": ticket,
+			"raw_usage": map[string]any{
+				"cache_creation_tokens": 0, "cache_read_tokens": 0,
+				"input_tokens": 100, "output_tokens": 50, "reasoning_tokens": 0,
+			},
+			"observed": map[string]any{
+				"app_markup": 0, "authority": "local", "custom_markup": 0, "custom_model": false,
+				"fusion": false, "image_cost": false, "liberty": false, "native_batch": false,
+				"partner": false, "polyphemus": false, "private_tier_basis": false, "receipt_fee": 0,
+				"request_fee": 0, "route_type": "chat.completions", "search_cost": false, "service_tier": nil,
+				"streamed": true, "tool_cost": false, "typed": true, "usage_type": "Credits",
+				"user_model": false, "video_cost": false,
+			},
+			"terminal": map[string]any{
+				"authorization_id": authID, "billing_authority": "local", "charge_micro": 200, "epoch": 1,
+				"generation_id": genID, "invocation_nonce": nonce, "journal_region": "us-central1",
+				"key_id": keyHash, "route_type": "chat.completions", "selected_endpoint": endpoint,
+				"snapshot_hash": snapHash, "snapshot_version": 1, "streamed": true, "terminal_kind": "settle",
+				"usage": map[string]any{
+					"cache_creation_tokens": 0, "cache_read_tokens": 0, "output_tokens": 50,
+					"reasoning_tokens": 0, "total_prompt_tokens": 100, "uncached_input_tokens": 100,
+				},
+				"v": 1, "workspace_id": ws,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return adm.Auth, reqBody
+	}
+
+	edgeLeaseAuth, edgeBody := admitAndSeed(edgeAuthID)
+	passLeaseAuth, passBody := admitAndSeed(passAuthID)
+
+	// Sign the edge policy (answering ws) and routing snapshot, reusing
+	// loadServiceSettleFixture's snapshot body so all v3 snapshot fields match.
+	fx := loadServiceSettleFixture(t)
+	answerWS := []string{ws}
+	decideTrue := true
+	pol := routingsnapshot.EdgePolicy{
+		V: 1, Kind: routingsnapshot.PolicyKind, Plane: routingsnapshot.Plane{Cloud: "gcp", Region: "us-central1"},
+		IssuedAt: nowUnix - 5, RefreshAt: nowUnix - 5 + routingsnapshot.PolicyRefreshSeconds,
+		NotAfter:             nowUnix - 5 + routingsnapshot.PolicyLifetimeSeconds,
+		AcceptedImageDigests: []string{}, StageD: routingsnapshot.StageDSetting{PilotWorkspaces: []string{}},
+		FastpathPilotWorkspaces: []string{}, FastpathPilotRegions: []string{"us-central1"},
+		GatewayAuthorizeMaxInFlightPerKey: 10, AsyncSettleShadowWorkspaces: []string{},
+		ConfiguredRegions: []string{"us-central1"}, PrimaryRegion: "us-central1", InternalModels: []string{},
+		AsyncSettle: &routingsnapshot.AsyncSettle{AdmissionEnabled: true, TicketAuthority: true, TypedRecords: true},
+		FastpathEdgeSettles: &routingsnapshot.EdgeSettles{
+			DecideRoute: &decideTrue, Epoch: 1, JournalRegion: "us-central1",
+			Keys: []routingsnapshot.EdgeSettleKey{{
+				Aud: "router-settlement", Iss: "router-fixture", Kid: ticketKid,
+				PublicKey: b64url(ticketPub),
+			}},
+			AnswerWorkspaces: &answerWS,
+		},
+	}
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTree, err := pyjson.Decode(polRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polBody, err := pyjson.Canonical(polTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSum := sha256.Sum256(polBody)
+	polClaims, err := json.Marshal(routingsnapshot.PolicyClaims{
+		Aud: edge.SnapshotAudience, Iss: edge.SnapshotIssuer, IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter,
+		Plane: pol.Plane, SHA256: hex.EncodeToString(polSum[:]), Size: int64(len(polBody)), V: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSigning := b64url([]byte(fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, polKid, routingsnapshot.PolicyTyp))) +
+		"." + b64url(polClaims)
+	polManifest := polSigning + "." + b64url(ed25519.Sign(polPriv, []byte(polSigning)))
+	polPubJSON := []byte(fmt.Sprintf(`{"body":%q,"kind":"tr-edge-policy-publication","manifest":%q,"v":1}`,
+		base64.StdEncoding.EncodeToString(polBody), polManifest))
+
+	var fxSnapPub struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(fx.snapshotPub, &fxSnapPub); err != nil {
+		t.Fatal(err)
+	}
+	fxSnapBytes, err := base64.StdEncoding.DecodeString(fxSnapPub.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapObjV3 routingsnapshot.Snapshot
+	if err := json.Unmarshal(fxSnapBytes, &snapObjV3); err != nil {
+		t.Fatal(err)
+	}
+	snapObjV3.CompiledAt = nowUnix - 60
+	snapObjV3.NotAfter = nowUnix - 60 + 3600
+	snapObjV3.Endpoints[0].Epochs[0].StartsAt = snapObjV3.CompiledAt
+	snapRaw, err := json.Marshal(snapObjV3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapTree, err := pyjson.Decode(snapRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBody, err := pyjson.Dumps(snapTree, pyjson.Options{SortKeys: false, EnsureASCII: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSum := sha256.Sum256(snapBody)
+	snapClaims, err := json.Marshal(routingsnapshot.Claims{
+		Aud: edge.SnapshotAudience, CompiledAt: snapObjV3.CompiledAt, Iss: edge.SnapshotIssuer,
+		NotAfter: snapObjV3.NotAfter, Plane: snapObjV3.Plane, SHA256: hex.EncodeToString(snapSum[:]),
+		Size: int64(len(snapBody)), SourceRevision: "test-rev", V: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSigning := b64url([]byte(fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, polKid, routingsnapshot.Typ))) +
+		"." + b64url(snapClaims)
+	snapManifest := snapSigning + "." + b64url(ed25519.Sign(polPriv, []byte(snapSigning)))
+	snapPubJSON, err := json.Marshal(map[string]any{
+		"v": 1, "kind": "tr-routing-snapshot-publication", "manifest": snapManifest,
+		"body": base64.StdEncoding.EncodeToString(snapBody), "refresh_at": snapObjV3.CompiledAt + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rules := asyncsettle.Rules{
+		Keys: []asyncsettle.Key{{
+			Kid: ticketKid, PublicKey: b64url(ticketPub),
+			Issuer: "router-fixture", Audience: "router-settlement",
+		}},
+		JournalRegion: "us-central1", Epoch: 1, Decide: true,
+	}
+	var pyHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/fastpath/edge-policy":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(polPubJSON)
+		case "/internal/fastpath/routing-snapshot":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(snapPubJSON)
+		case "/internal/gateway/settle":
+			pyHits.Add(1)
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			parsed, why := asyncsettle.Read(raw, rules, nowUnix)
+			if why != asyncsettle.ReasonNone || parsed == nil {
+				http.Error(w, string(why), http.StatusBadRequest)
+				return
+			}
+			if parsed.AuthorizationID != passAuthID {
+				t.Errorf("upstream Python received %s, expected only held-back %s", parsed.AuthorizationID, passAuthID)
+			}
+			row, found, err := s.ReadSettleRow(r.Context(), parsed.AuthorizationID)
+			if err != nil || !found {
+				http.Error(w, "row not found", http.StatusInternalServerError)
+				return
+			}
+			ask, why := asyncsettle.Compose(parsed, row, provName)
+			if why != asyncsettle.ReasonNone || ask == nil {
+				http.Error(w, string(why), http.StatusInternalServerError)
+				return
+			}
+			// Python's async-v1 handler settles with Origin "async_v1" (Compose's origin).
+			ans := door.Settle(r.Context(), ask.Settle)
+			if ans.Status != frontdoor.Won {
+				http.Error(w, string(ans.Status), http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(ask.Won)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	upURL, _ := url.Parse(upstream.URL)
+	polURL, _ := url.Parse(upstream.URL + "/internal/fastpath/edge-policy")
+	snapURL, _ := url.Parse(upstream.URL + "/internal/fastpath/routing-snapshot")
+
+	var polOnce, snapOnce sync.Once
+	polReady := make(chan struct{})
+	snapReady := make(chan struct{})
+	// Each loop is held where it says that it installed, until both have and
+	// are told to end: neither asks again, so none is cut short as it reads.
+	ended := make(chan struct{})
+	holder := &edge.LateAdmitter{}
+	holder.Bind(door)
+	e, err := edge.New(edge.Config{
+		Token: "token-1", Upstream: upURL, Boots: storeBoots{s},
+		Clock:    func() time.Time { return now },
+		Admitter: holder,
+		Snapshot: edge.SnapshotConfig{URL: snapURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1", Timeout: 10 * time.Minute},
+		Policy:   edge.PolicyConfig{URL: polURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1", Timeout: 10 * time.Minute},
+		// An hour: how long the emulator takes to read a row is not what this tests.
+		Settles: &edge.SettleConfig{Rows: s, Records: s, ReadWithin: time.Hour},
+		// A dial with no time of its own: the test's guard ends one that hangs.
+		Transport: edge.NewTransport((&net.Dialer{}).DialContext),
+		Logf: func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			if strings.Contains(line, "outcome=refused") || strings.Contains(line, "outcome=failed") {
+				t.Errorf("unexpected edge poll error: %s", line)
+				polOnce.Do(func() { close(polReady) })
+				snapOnce.Do(func() { close(snapReady) })
+			}
+			if strings.Contains(line, "fastpath edge policy: poll status=200 outcome=installed") {
+				polOnce.Do(func() { close(polReady) })
+				<-ended
+			}
+			if strings.Contains(line, "fastpath edge snapshot: poll status=200 outcome=installed") {
+				snapOnce.Do(func() { close(snapReady) })
+				<-ended
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		e.Run(runCtx)
+	}()
+	edgeSrv := httptest.NewServer(e)
+	t.Cleanup(func() {
+		edgeSrv.Close()
+		cancelRun()
+		<-runDone
+		e.WaitSettles(context.Background())
+	})
+	<-polReady
+	<-snapReady
+	cancelRun()
+	close(ended)
+	<-runDone
+
+	postSettle := func(body []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, edgeSrv.URL+"/internal/gateway/settle", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(edge.TokenHeader, "token-1")
+		req.Header.Set("X-TR-Settlement-Mode", "async-v1")
+		resp, err := edgeSrv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("edge settle status=%d body=%s", resp.StatusCode, raw)
+		}
+	}
+	postSettle(edgeBody)
+	postSettle(passBody)
+	e.WaitSettles(ctx)
+	if pyHits.Load() != 1 {
+		t.Fatalf("upstream python hits = %d, want 1 (held-back settle only)", pyHits.Load())
+	}
+
+	// The full record's own message has the origin too.
+	recLog.mu.Lock()
+	staged := maps.Clone(recLog.staged)
+	recLog.mu.Unlock()
+	if want := map[string][]string{edgeLeaseAuth: {"edge"}, passLeaseAuth: {"async_v1"}}; !maps.EqualFunc(staged, want, slices.Equal) {
+		t.Fatalf("full records published with origins %v, want %v", staged, want)
+	}
+
+	// 1. Check the owner's settle-log records as owner/origin_test.go reads them.
+	pub.mu.Lock()
+	rawRecords := slices.Clone(pub.records[leaseID])
+	pub.mu.Unlock()
+	loaded, err := s.Load(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	al, err := auditor.Load(ref, loaded, cfg.Store.Skew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotOwnerOrigins := map[string]string{}
+	for _, raw := range rawRecords {
+		r, err := record.Decode(raw)
+		if err != nil {
+			t.Fatalf("record.Decode(%s): %v", raw, err)
+		}
+		if r.Kind == record.Settle {
+			gotOwnerOrigins[r.Auth] = r.Origin
+			if !strings.Contains(string(raw), `"origin":"`+r.Origin+`"`) {
+				t.Fatalf("owner record JSON missing origin %q: %s", r.Origin, raw)
+			}
+		}
+		if out, err := al.Apply(r, now); err != nil || out != auditor.Applied {
+			t.Fatalf("auditor Apply(%s): out=%v err=%v", r.Kind, out, err)
+		}
+	}
+	wantOwnerOrigins := map[string]string{edgeLeaseAuth: "edge", passLeaseAuth: "async_v1"}
+	if len(gotOwnerOrigins) != len(wantOwnerOrigins) ||
+		gotOwnerOrigins[edgeLeaseAuth] != "edge" || gotOwnerOrigins[passLeaseAuth] != "async_v1" {
+		t.Fatalf("owner record origins = %v, want %v", gotOwnerOrigins, wantOwnerOrigins)
+	}
+
+	// Commit the auditor's pack to Spanner and run pending settle writes.
+	results, _, err := s.Commit(ctx, []store.CommitRequest{al.Request()})
+	if err != nil || len(results) != 1 || results[0].Refused != "" {
+		t.Fatalf("auditor Commit: results=%+v err=%v", results, err)
+	}
+
+	// 2. Check the stored winner pack as auditor/origin_test.go and faults_test.go read it.
+	packs, _, err := s.LoadWinners(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPackOrigins := map[string]string{}
+	for _, p := range packs {
+		for _, w := range p.Winners {
+			_, _, origin, err := store.SettleWork(w.Work)
+			if err != nil {
+				t.Fatalf("SettleWork(%s): %v", w.AuthorizationID, err)
+			}
+			gotPackOrigins[w.AuthorizationID] = origin.Origin
+		}
+	}
+	if len(gotPackOrigins) != 2 || gotPackOrigins[edgeLeaseAuth] != "edge" || gotPackOrigins[passLeaseAuth] != "async_v1" {
+		t.Fatalf("pack origins = %v, want %v", gotPackOrigins, wantOwnerOrigins)
+	}
+
+	// 3. Do the pack's pending work and check tr_gateway_authorization.settle_origins.
+	pending, err := auditor.NewPending(auditor.PendingConfig{
+		Store: s, Records: noopAuditorRecordLog{}, Every: time.Hour, Limit: 100, Wait: 10 * time.Minute,
+		Alert: func(subject, what string) { t.Errorf("unexpected pending alert: %s %s", subject, what) },
+		Settles: &auditor.SettleRowsConfig{
+			Store: s,
+			Open:  cfg.openHold,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range packs {
+		// As the sweep does, ask again after a store call that ran out of its time.
+		done, err := pending.Do(ctx, ref, p)
+		for errors.Is(err, context.DeadlineExceeded) || spanner.ErrCode(err) == codes.DeadlineExceeded {
+			done, err = pending.Do(ctx, ref, p)
+		}
+		if err != nil || !done {
+			t.Fatalf("Do: done=%v err=%v", done, err)
+		}
+	}
+
+	readOrigins := func(authID string) []string {
+		t.Helper()
+		row, err := shared.Single().ReadRow(ctx, "tr_gateway_authorization", spanner.Key{authID},
+			[]string{"settled", "finalization_outcome", "settle_origins"})
+		if err != nil {
+			t.Fatalf("ReadRow(%s): %v", authID, err)
+		}
+		var settled bool
+		var outcome string
+		var origins []spanner.NullString
+		if err := row.Columns(&settled, &outcome, &origins); err != nil {
+			t.Fatalf("Columns(%s): %v", authID, err)
+		}
+		if !settled || outcome != "settled" {
+			t.Fatalf("%s not settled: settled=%v outcome=%q", authID, settled, outcome)
+		}
+		var out []string
+		for _, o := range origins {
+			if o.Valid {
+				out = append(out, o.StringVal)
+			}
+		}
+		return out
+	}
+	if got := readOrigins(edgeAuthID); !slices.Equal(got, []string{"edge"}) {
+		t.Fatalf("edge-answered settle_origins = %v, want [edge]", got)
+	}
+	if got := readOrigins(passAuthID); !slices.Equal(got, []string{"async_v1"}) {
+		t.Fatalf("passed-through settle_origins = %v, want [async_v1]", got)
+	}
 }

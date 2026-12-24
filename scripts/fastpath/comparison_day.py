@@ -29,6 +29,10 @@ Each request that differs also has a line of its own:
 
     <instance> ... fastpath.heartbeat_rules_differ authorization_id=<id> ...
     <instance> ... fastpath.settle_differs authorization_id=<id> ...
+    <instance> ... fastpath.heartbeat_differs authorization_id=<id> ...
+
+The edge's comparison of heartbeats (--of edge_heartbeat) writes no numbered
+apart lines: those counted apart are on its totals line alone.
 
 What the operator must bring:
 
@@ -85,14 +89,19 @@ What is checked:
   --apart). A difference counts against the day whether it ended strictly inside
   the window or between the lines on either side of a boundary (section 8.1):
   per instance, the day's differs is the untimestamped differs lines plus the
-  larger of its differs lines timestamped within [start, end) and the sum over
-  its active processes of close.totals["differs"] - had["differs"]. Totals also
+  larger of its differs lines timestamped from ten minutes before the day until
+  ten minutes after it, as the logs are read (a process ended by force says nothing of what it had in
+  flight, so one so near is of both days) and the sum over its active processes
+  of close.totals["differs"] - had["differs"]. Totals also
   check for lost differs lines both strictly within [start, end) and across the
   closing span [had, close]. Explaining a stop never clears any of these.
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
   vocabulary; an unknown word is a fault and discards the line.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason>, and for --of settle, passed.no_rules.
+  failed.<reason>, for --of settle and --of edge_heartbeat passed.no_rules, for
+  --of edge_heartbeat any gap or gap.<reason>, and for --of heartbeat
+  without --size heartbeat_marked (second marks may not exist before step 12's
+  sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - For --of heartbeat --size (with optional --end, defaulting to 24 hours after
@@ -155,32 +164,46 @@ HEARTBEAT_TOTAL_WORDS = frozenset({
     "answered",
 })
 HEARTBEAT_HELD_BACK_KEY = re.compile(r"^(same|differs)@([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})$")
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
+METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
+# A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
-DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
-WRONG_WORDS = {
-    "heartbeat": frozenset({"differs", "answered"}),
-    "settle": frozenset({"differs", "passed.no_rules", "answered"}),
+DIFF_LINE = {
+    "heartbeat": "fastpath.heartbeat_rules_differ",
+    "settle": "fastpath.settle_differs",
+    "edge_heartbeat": "fastpath.heartbeat_differs",
 }
-WRONG_PREFIXES = frozenset({"failed", "asked"})
+WRONG_WORDS = {
+    "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
+    "settle": frozenset({"differs", "passed.no_rules", "answered"}),
+    # The last two are of an edge that answers, as "answered.<reason>" is.
+    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "same.would_pass", "unwritten"}),
+}
+WRONG_PREFIXES = {
+    "heartbeat": frozenset({"failed", "asked"}),
+    # A settle's gap has a line of its own to look it up by; a heartbeat's has none.
+    "settle": frozenset({"failed", "asked"}),
+    "edge_heartbeat": frozenset({"failed", "asked", "gap", "answered"}),
+}
 # The words that have a line each. Of a word with a reason after a dot, what is before it.
 APART = {
     "heartbeat": ("no_verdict", "decided", "other_sequence", "not_asked"),
     "settle": ("undecided", "unanswered", "lost", "expired", "no_verdict", "gap", "failed"),
+    "edge_heartbeat": (),
 }
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
     r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
 ONE_APART = re.compile(
-    r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
+    r"(?<!\S)(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
-    r"\b(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
+    r"(?<!\S)(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
-APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
-DIFF_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in DIFF_LINE.items()}
+# A word of its own: another line can be given the name in an id.
+APART_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in APART_LINE.items()}
+DIFF_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
 _EMPTY_COUNTS: Mapping[str, int] = types.MappingProxyType({})
@@ -373,7 +396,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
     faults: set[str] = set()
     want_metric = METRIC[of]
-    want_apart = APART_LINE[of]
+    want_apart = APART_LINE.get(of)
     want_diff = DIFF_LINE[of]
 
     for raw in lines:
@@ -434,7 +457,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
                 else:
                     apart[process, word][num] = authorization
-        elif APART_TAG[of].search(text):
+        elif want_apart and APART_TAG[of].search(text):
             m_any = ONE_APART.search(text)
             if m_any and m_any.group(1) == want_apart:
                 _, process, word, num_str, authorization = m_any.groups()
@@ -828,15 +851,18 @@ def day(
         diff_entries = diffs.get(inst, set())
         untimestamped = [text for ts, text in diff_entries if ts is None]
         in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts < end]
+        # A process ended by force may have written one just past an end of the
+        # day, of a request within it, and no totals of it: so near, all count.
+        near = sum(ts is not None and start - SILENT <= ts < end + SILENT for ts, _ in diff_entries)
         if not inst:
-            if untimestamped or in_day_diffs:
-                ends["differs"] += len(untimestamped) + len(in_day_diffs)
+            if untimestamped or near:
+                ends["differs"] += len(untimestamped) + near
             continue
         reported_span = totals_differs_by_instance.get(inst, 0)
         reported_within = within_differs_by_instance.get(inst, 0)
-        if (untimestamped or in_day_diffs) and inst not in lines_by_instance:
+        if (untimestamped or near) and inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        diff_total = len(untimestamped) + max(len(in_day_diffs), reported_span)
+        diff_total = len(untimestamped) + max(near, reported_span)
         if diff_total:
             ends["differs"] += diff_total
         if reported_within > len(in_day_diffs):
@@ -881,10 +907,11 @@ def day(
     if len(forced) > FORCED:
         faults.append(f"{len(forced)} processes were ended by force, more than {FORCED}")
     unexplained = {who: at for who, at in forced.items() if who not in explained_set}
+    wrong_words = WRONG_WORDS[of] - frozenset(HEARTBEAT_SERVED) if size else WRONG_WORDS[of]
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
+        if word in wrong_words or word.split(".")[0] in WRONG_PREFIXES[of]
     }
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)

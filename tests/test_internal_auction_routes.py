@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import json
 import logging
@@ -60,6 +61,7 @@ from trusted_router.token_auction.book import (
     AuctionBook,
     ConflictError,
     Grant,
+    KeyHoldUnavailable,
     NotFoundError,
     Order,
     OutboxKind,
@@ -265,10 +267,11 @@ def _sample_order(
     order_id: str = "ord-fake",
     owner: str = "ws-buyer",
     status: OrderStatus = OrderStatus.NEW,
+    api_key_hash: str = "key-hash",
 ) -> Order:
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    if status is OrderStatus.CANCELED:
-        state = OrderState(status=OrderStatus.CANCELED, quantity=2, open=0, granted=0, done=0)
+    if status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+        state = OrderState(status=status, quantity=2, open=0, granted=0, done=0)
     else:
         state = OrderState(status=status, quantity=2, open=2, granted=0, done=0)
     return Order(
@@ -276,7 +279,7 @@ def _sample_order(
         grade="advanced",
         owner=owner,
         batch_id="batch-fake",
-        api_key_hash="key-hash",
+        api_key_hash=api_key_hash,
         state=state,
         limit_price=50_000_000,
         limit_bps=10_000,
@@ -1025,6 +1028,11 @@ def test_register_key_refusals_allow_list_and_precedence_order(
     allowed_calls: list[dict[str, Any]] = []
 
     class _RecordingDesk:
+        def key_holds_ready(self) -> bool:
+            # The exchange database lacks the release trigger (before the
+            # schema job runs): keys with limits are refused as capped.
+            return False
+
         def register_order(self, **kwargs: Any) -> RegisteredOrder:
             allowed_calls.append(kwargs)
             return RegisteredOrder(
@@ -1247,7 +1255,7 @@ def test_register_key_refusals_allow_list_and_precedence_order(
     assert in_resp.status_code == 200, in_resp.text
 
 
-def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_workspace(
+def test_cancel_is_for_the_key_of_the_order_and_status_for_its_workspace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _make_settings(
@@ -1275,9 +1283,16 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
         user_id="u-other", email="other@example.com", ws_name="ws-other"
     )
 
+    _, key_same_workspace = STORE.create_api_key(
+        workspace_id=ws_owner,
+        name="k-same",
+        creator_user_id="u-own",
+    )
+    placed_by = [""]
+
     class _OwnershipDesk:
-        def cancel_order(self, *, order_id: str, owner: str) -> Order:
-            if owner != ws_owner:
+        def cancel_order(self, *, order_id: str, owner: str, api_key_hash: str) -> Order:
+            if (owner, api_key_hash) != (ws_owner, placed_by[0]):
                 raise OrderNotFound(f"order {order_id!r} does not exist")
             return _sample_order(order_id=order_id, owner=owner, status=OrderStatus.CANCELED)
 
@@ -1293,7 +1308,10 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
         "/internal/gateway/auction/orders/cancel",
         "/internal/gateway/auction/orders/status",
     ):
+        # The key that placed the order is taken also when it could not place
+        # one any more.
         for key in (key_disabled, key_expired, key_narrow):
+            placed_by[0] = key.hash
             resp = client.post(
                 route,
                 headers=_headers(),
@@ -1301,6 +1319,16 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
             )
             assert resp.status_code == 200, (route, resp.text)
             assert resp.json()["data"]["order_id"] == "ord-owned"
+
+        same_workspace_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-owned", "api_key_lookup_hash": key_same_workspace.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            _assert_typed_error(same_workspace_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND)
+        else:
+            assert same_workspace_resp.status_code == 200, same_workspace_resp.text
 
         other_resp = client.post(
             route,
@@ -2382,8 +2410,12 @@ def test_immediate_ledger_apply_failure_does_not_change_cancel_or_settle_answer(
         user_id="u-apply-fail", email="apply-fail@example.com", ws_name="ws-apply-fail"
     )
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    active_order = _sample_order(order_id="ord-af", owner=ws_id, status=OrderStatus.NEW)
-    canceled_order = _sample_order(order_id="ord-af", owner=ws_id, status=OrderStatus.CANCELED)
+    active_order = _sample_order(
+        order_id="ord-af", owner=ws_id, status=OrderStatus.NEW, api_key_hash=api_key.hash
+    )
+    canceled_order = _sample_order(
+        order_id="ord-af", owner=ws_id, status=OrderStatus.CANCELED, api_key_hash=api_key.hash
+    )
     claimed_grant = Grant(
         grant_id="grant-af",
         clear_id=1,
@@ -2616,6 +2648,9 @@ def test_order_status_and_cancel_order_not_found_contract_through_app(
     ws_a, key_a = _seed_workspace_and_key(
         user_id="u-onf-a", email="onf-a@example.com", ws_name="ws-onf-a"
     )
+    _, key_a_other = STORE.create_api_key(
+        workspace_id=ws_a, name="k-onf-a-other", creator_user_id="u-onf-a"
+    )
     _, key_b = _seed_workspace_and_key(
         user_id="u-onf-b", email="onf-b@example.com", ws_name="ws-onf-b"
     )
@@ -2788,6 +2823,20 @@ def test_order_status_and_cancel_order_not_found_contract_through_app(
         assert missing_err["message"].replace("ord-onf-absent", "<ID>") == other_err[
             "message"
         ].replace("ord-onf-owned", "<ID>")
+        assert stored["ord-onf-owned"].state.status is OrderStatus.NEW
+
+        # Another key of the same workspace reads the order's status. To a
+        # cancellation it is answered like the key of another workspace.
+        same_ws_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-onf-owned", "api_key_lookup_hash": key_a_other.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            assert _assert_typed_error(same_ws_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND) == other_err
+        else:
+            assert same_ws_resp.status_code == 200, same_ws_resp.text
+            assert same_ws_resp.json()["data"]["status"] == "new"
         assert stored["ord-onf-owned"].state.status is OrderStatus.NEW
 
         # Never order_not_found: unknown lookup hash (absent and existing order) -> 404 invalid_api_key.
@@ -5575,11 +5624,14 @@ def test_pg_order_status_and_cancel_order_not_found_contract(
         )
     )
 
-    _, key_a = _seed_workspace_and_key(
+    ws_a, key_a = _seed_workspace_and_key(
         user_id="u-pg-onf-a",
         email="pg-onf-a@example.com",
         ws_name="ws-pg-onf-a",
         credits=20_000_000,
+    )
+    _, key_a_other = STORE.create_api_key(
+        workspace_id=ws_a, name="k-pg-onf-a-other", creator_user_id="u-pg-onf-a"
     )
     _, key_b = _seed_workspace_and_key(
         user_id="u-pg-onf-b",
@@ -5635,6 +5687,18 @@ def test_pg_order_status_and_cancel_order_not_found_contract(
         assert missing_err["message"].replace("ord-pg-onf-absent", "<ID>") == other_err[
             "message"
         ].replace("ord-pg-onf-owned", "<ID>")
+        assert service.book.get_order("ord-pg-onf-owned") == order_before
+
+        same_ws_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-pg-onf-owned", "api_key_lookup_hash": key_a_other.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            assert _assert_typed_error(same_ws_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND) == other_err
+        else:
+            assert same_ws_resp.status_code == 200, same_ws_resp.text
+            assert same_ws_resp.json()["data"]["status"] == "new"
         assert service.book.get_order("ord-pg-onf-owned") == order_before
 
         for oid in ("ord-pg-onf-absent", "ord-pg-onf-owned"):
@@ -6474,3 +6538,155 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
         for rec in caplog.records
     )
     assert all(sentinel_detail not in rec.getMessage() for rec in caplog.records)
+
+
+def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With key budgets on, a key with limits may order. When the order's
+    hold was refused and the key's limits explain it, the buyer gets the
+    key-limit answer; otherwise the rejected order goes back as it is."""
+
+    class _Desk:
+        status = OrderStatus.NEW
+        ready = True
+        unavailable = False
+        key_limits: list[bool] = []
+
+        def key_holds_ready(self) -> bool:
+            return self.ready
+
+        def register_order(self, **kwargs: Any) -> RegisteredOrder:
+            self.key_limits.append(kwargs["key_limits"])
+            if self.unavailable:
+                raise KeyHoldUnavailable("this order cannot be held against its key's limits")
+            return RegisteredOrder(
+                order=_sample_order(
+                    order_id=kwargs["order_id"], owner=kwargs["owner"], status=self.status
+                ),
+                created=True,
+            )
+
+    desk = _Desk()
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
+    settings = _make_settings(
+        auction_enabled=True,
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+        auction_key_budgets=True,
+    )
+    client = TestClient(create_app(settings, init_observability=False))
+
+    def post(lookup_hash: str, order_id: str) -> Any:
+        return client.post(
+            "/internal/gateway/auction/orders/register",
+            headers=_headers(),
+            json={
+                "order_id": order_id,
+                "batch_id": f"batch-{order_id}",
+                "api_key_lookup_hash": lookup_hash,
+                "grade": "advanced",
+                "limit_bps": 10_000,
+                "lifetime_seconds": 3600,
+                "on_deadline": "spot",
+                "requests": [[1000, 200]],
+            },
+        )
+
+    _, life = _seed_workspace_and_key(
+        user_id="u-kb1", email="kb1@example.com", ws_name="ws-kb1", limit_microdollars=500_000
+    )
+    assert post(life.lookup_hash, "ord-kb-fits").json()["data"]["status"] == "new"
+
+    # The sample order's hold is $0.10. Rejected, with the room to explain it:
+    desk.status = OrderStatus.REJECTED
+    resp = post(life.lookup_hash, "ord-kb-room")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+    STORE.api_keys.add_usage(life.hash, 450_000, is_byok=False)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-life"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
+    assert "$0.10" in err["message"] and "$0.05" in err["message"]
+    assert "Nothing was charged" in err["message"]
+    STORE.api_keys.add_usage(life.hash, 49_999, is_byok=False)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-cent"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
+    assert "$0.000001" in err["message"]
+
+    _, daily = _seed_workspace_and_key(
+        user_id="u-kb2", email="kb2@example.com", ws_name="ws-kb2", limit_daily_microdollars=60_000
+    )
+    resp = post(daily.lookup_hash, "ord-kb-daily")
+    err = _assert_typed_error(resp, 429, ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)
+    assert "daily" in err["message"] and "$0.06" in err["message"]
+    assert int(resp.headers["retry-after"]) > 0
+
+    # The explanation reads the key's limits as they are now: a limit
+    # removed after registration read the key explains nothing.
+    removed = STORE.get_key_by_hash(life.hash)
+    assert removed is not None
+    real_get = InMemoryStore.get_key_by_hash
+
+    def limit_removed(self: Any, key_hash: str) -> Any:
+        found = real_get(self, key_hash)
+        return dataclasses.replace(found, limit_microdollars=None) if found is not None else None
+
+    monkeypatch.setattr(InMemoryStore, "get_key_by_hash", limit_removed)
+    resp = post(life.lookup_hash, "ord-kb-removed")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+    monkeypatch.undo()
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
+
+    # Alert-only windows and keys without limits never explain a refusal.
+    _, alert = _seed_workspace_and_key(
+        user_id="u-kb3",
+        email="kb3@example.com",
+        ws_name="ws-kb3",
+        limit_daily_microdollars=1,
+        budget_alert_only=True,
+    )
+    _, free = _seed_workspace_and_key(user_id="u-kb4", email="kb4@example.com", ws_name="ws-kb4")
+    for key, order_id in ((alert, "ord-kb-alert"), (free, "ord-kb-free")):
+        resp = post(key.lookup_hash, order_id)
+        assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # The explanation is only that: a usage read that fails leaves the
+    # rejected order as the answer.
+    def unreadable(_self: Any, _key_hash: str, **_kw: Any) -> Any:
+        raise RuntimeError("configured tr_key_limit usage shard set is incomplete")
+
+    monkeypatch.setattr(InMemoryStore, "typed_key_usage", unreadable)
+    resp = post(life.lookup_hash, "ord-kb-unread")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # Until the exchange database has the guard key holds need, a key with
+    # limits is refused as with the setting off; a key without limits orders.
+    desk.ready = False
+    desk.status = OrderStatus.NEW
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-unready"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert post(free.lookup_hash, "ord-kb-unready-free").json()["data"]["status"] == "new"
+
+    # The book is told which orders must be held against their key's limits,
+    # and refuses one it cannot hold so (the trigger changed after the
+    # readiness check): the same answer as the setting off.
+    assert desk.key_limits[0] is True and desk.key_limits[-1] is False
+    desk.ready = True
+    desk.unavailable = True
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-race"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+
+    # A key with limits on several counter shards is not held
+    # (pool_budget.holdable), window limits alone included, and the buyer is
+    # told so before any order; a key without limits on several orders.
+    desk.unavailable = False
+    placed = len(desk.key_limits)
+    from trusted_router.routes.internal import auction as route_mod
+
+    real_lookup = route_mod._lookup_buyer_key
+
+    def split(lookup_hash: str) -> Any:
+        return dataclasses.replace(real_lookup(lookup_hash), usage_shard_count=2)
+
+    monkeypatch.setattr(route_mod, "_lookup_buyer_key", split)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-split"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert "several counters" in err["message"]
+    _assert_typed_error(post(daily.lookup_hash, "ord-kb-split-daily"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert len(desk.key_limits) == placed
+    assert post(free.lookup_hash, "ord-kb-split-free").json()["data"]["status"] == "new"

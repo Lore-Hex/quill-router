@@ -23,21 +23,26 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+from trusted_router import pool_budget
 from trusted_router.auth import SettingsDep, is_api_key_expired
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
+from trusted_router.money import format_money_display, format_money_precise
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
 from trusted_router.scopes import batch_marked, batch_only
+from trusted_router.spend_windows import spend_window_headers, spend_window_limit_error_message
 from trusted_router.storage import STORE
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
 from trusted_router.token_auction import is_open_grade
 from trusted_router.token_auction.access import workspace_allowed
+from trusted_router.token_auction.lifecycle import OrderStatus
 from trusted_router.types import ErrorType
 
 if TYPE_CHECKING:
+    from trusted_router.token_auction.book import Order
     from trusted_router.token_auction.gateway_desk import ClaimedGrant, GatewayDesk
     from trusted_router.token_auction.overload import Announce, OverloadWatch
     from trusted_router.token_auction.service import AuctionService
@@ -169,6 +174,13 @@ def _ordinary_buyer(lookup_hash: str) -> ApiKey:
     return key
 
 
+_POOL_KEY_CAPPED_MESSAGE = "API keys with a spend limit cannot place Pool orders"
+_POOL_KEY_SHARDED_MESSAGE = (
+    "This API key's usage is tracked across several counters, "
+    "which Pool orders cannot use with spend limits yet"
+)
+
+
 def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
     key = _lookup_buyer_key(lookup_hash)
     if not workspace_allowed(settings, key.workspace_id):
@@ -188,12 +200,13 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
             "Registered app API keys cannot place Pool orders",
             ErrorType.FORBIDDEN,
         )
-    if has_spend_limit(key):
-        raise api_error(
-            403,
-            "API keys with a spend limit cannot place Pool orders",
-            ERROR_TYPE_POOL_KEY_CAPPED,
-        )
+    if has_spend_limit(key) and not (
+        settings.auction_key_budgets and _auction_desk(settings).key_holds_ready()
+    ):
+        raise api_error(403, _POOL_KEY_CAPPED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED)
+    if has_spend_limit(key) and not pool_budget.holdable(key):
+        # The hold would refuse it (pool_budget.holdable); say why here.
+        raise api_error(403, _POOL_KEY_SHARDED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED)
     workspace = STORE.get_workspace(key.workspace_id)
     if workspace is None or workspace.id != key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)
@@ -219,6 +232,7 @@ def _map_auction_errors() -> Iterator[None]:
     from trusted_router.token_auction.book import (
         BookStopped,
         ConflictError,
+        KeyHoldUnavailable,
         NotFoundError,
         RuleError,
     )
@@ -258,6 +272,11 @@ def _map_auction_errors() -> Iterator[None]:
         ) from exc
     except OrderNotFound as exc:
         raise api_error(404, str(exc), ERROR_TYPE_ORDER_NOT_FOUND) from exc
+    except KeyHoldUnavailable as exc:
+        # The book could not hold the order against the key's limits after
+        # the readiness check passed (the trigger changed in between): as
+        # with the setting off. Nothing was placed.
+        raise api_error(403, _POOL_KEY_CAPPED_MESSAGE, ERROR_TYPE_POOL_KEY_CAPPED) from exc
     except NotFoundError as exc:
         raise api_error(404, str(exc), ErrorType.NOT_FOUND) from exc
     except ConflictError as exc:
@@ -424,6 +443,66 @@ def _claimed_grant_payload(item: ClaimedGrant) -> dict[str, Any]:
     return payload
 
 
+def _key_limit_refusal(settings: Settings, key: ApiKey, order: Order) -> HTTPException | None:
+    """The key-limit answer for an order whose hold the key's limits refused.
+
+    Registration applies the hold at once, and the hold decides: a refused
+    hold leaves the order rejected with nothing moved, and every call for
+    the order (a replay included) finds it so. When the key's limits explain
+    the refusal now, the buyer gets the answer the ordinary request path
+    gives instead of a short balance; otherwise the rejected order goes back
+    as it is. 402 is not passed through by the gateway, so the lifetime limit
+    answers 403. The key's limits are read again, beside its usage: they may
+    have changed since the key was read for registration.
+    """
+    if not settings.auction_key_budgets or order.state.status is not OrderStatus.REJECTED:
+        return None
+    hold = order.hold_microdollars
+    try:
+        current = STORE.get_key_by_hash(key.hash)
+        if current is None or not pool_budget.enforces_limit(current):
+            return None
+        key = current
+        usage = STORE.typed_key_usage(key.hash)
+        refusal = pool_budget.room_refusal(key, usage, hold, pool_budget.clock())
+    except NotImplementedError:
+        return None  # Postgres does not read typed counters yet
+    except Exception as exc:
+        # Only an explanation: the order is rejected and nothing moved, and
+        # the rejected order is still the answer.
+        logger.warning(
+            "auction.key_refusal_unexplained order_id=%s error_class=%s",
+            order.order_id, type(exc).__name__,
+        )
+        return None
+    if refusal is None:
+        return None
+    window, room, decision = refusal
+    need, left = _money(hold), _money(room)
+    if decision is None:
+        return api_error(
+            403,
+            f"API key spend limit exceeded: this Pool order can cost up to {need} "
+            f"and the key has {left} of its limit left. Nothing was charged.",
+            ErrorType.KEY_LIMIT_EXCEEDED,
+        )
+    return api_error(
+        429,
+        f"{spend_window_limit_error_message(decision)}: this Pool order can cost "
+        f"up to {need} and the key has {left} of its {window} limit left. "
+        "Nothing was charged.",
+        ErrorType.KEY_WINDOW_LIMIT_EXCEEDED,
+        headers=spend_window_headers(decision, retry_after=True),
+    )
+
+
+def _money(microdollars: int) -> str:
+    """Whole cents as "$0.10"; a sub-cent amount keeps its digits."""
+    if microdollars % 10_000 == 0:
+        return format_money_display(microdollars)
+    return format_money_precise(microdollars)
+
+
 def register(router: APIRouter) -> None:
     @router.post(
         "/internal/gateway/auction/orders/register",
@@ -448,8 +527,12 @@ def register(router: APIRouter) -> None:
                 on_deadline=body.on_deadline,
                 requests=request_pairs,
                 instant=body.instant,
+                key_limits=has_spend_limit(key),
             )
         order = result.order
+        refusal = _key_limit_refusal(settings, key, order)
+        if refusal is not None:
+            raise refusal
         return {
             "data": {
                 "order_id": order.order_id,
@@ -473,7 +556,11 @@ def register(router: APIRouter) -> None:
         with _map_auction_errors():
             key = _ordinary_buyer(body.api_key_lookup_hash)
             desk = _auction_desk(settings)
-            order = desk.cancel_order(order_id=body.order_id, owner=key.workspace_id)
+            order = desk.cancel_order(
+                order_id=body.order_id,
+                owner=key.workspace_id,
+                api_key_hash=key.hash,
+            )
         return {
             "data": {
                 "order_id": order.order_id,

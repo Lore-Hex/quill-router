@@ -13,8 +13,10 @@ Heavy logic lives elsewhere:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -115,7 +117,11 @@ from trusted_router.routes.token_exchange_not_found import (
 from trusted_router.routes.verification_status import register_verification_status_routes
 from trusted_router.routes.wallet_oauth import register_wallet_oauth_routes
 from trusted_router.routes.workspaces import register_workspace_routes
-from trusted_router.sentry_config import init_sentry
+from trusted_router.sentry_config import (
+    SENSITIVE_STRING_FRAGMENTS,
+    SENSITIVE_STRING_PREFIXES,
+    init_sentry,
+)
 from trusted_router.stage_d_policy import StageDPolicyResolver, StorePolicyWatermark
 from trusted_router.storage import (
     STORE,
@@ -157,7 +163,7 @@ _ACQUISITION_CLOUD_FIELDS = (
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
-    "click_section", "click_kind", "destination_path",
+    "click_section", "click_kind", "click_element", "destination_path",
     "reward_placement",
     "observation_id",
     "site_domain",
@@ -182,7 +188,116 @@ _ACQUISITION_CLOUD_FIELDS = (
     "exchange_market",
     "exchange_visitor_fingerprint",
     "amount_microdollars",
+    # First touch: where an account's visitor first came from, kept apart from the last
+    # touch above so a sign-up spike can be traced to the site that started it. Only
+    # normalised labels are logged (see _first_touch_log_value); the campaign text and
+    # landing path stay in the stored attribution record, not in Cloud Logging.
+    "first_utm_source",
+    "first_utm_medium",
+    "first_referrer_domain",
+    "first_touch_basis",
+    "signup_provider",
 )
+_FIRST_TOUCH_LOG_FIELDS = frozenset({
+    "first_utm_source", "first_utm_medium", "first_referrer_domain", "first_touch_basis", "signup_provider",
+})
+_FIRST_TOUCH_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# Identifiers a campaign label or host name never needs: a run of five digits (phone
+# and account numbers), sixteen hex characters (opaque tokens), or a UUID.
+_FIRST_TOUCH_IDENTIFIER_RE = re.compile(
+    r"[0-9]{5}|[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+# Credential words, as scripts/axiom_growth/model.SECRET_RE, after removing our own
+# public "token exchange" names (nytokenexchange.com, londontoken.exchange, ...).
+_FIRST_TOUCH_CREDENTIAL_RE = re.compile(
+    r"passw|secret|bearer|token|authoriz|credential|sk[-_]|xaat-|xapt-|xox[a-z]-"
+)
+_PUBLIC_TOKEN_PHRASES_RE = re.compile(r"token[-.]?exchange")
+# The exclusions of scripts/axiom_growth/model.domain (which exports these fields), plus
+# the reserved home network (RFC 8375 home.arpa, and reverse-DNS .arpa) and common
+# private LAN suffixes.
+_NONPUBLIC_HOST_SUFFIXES = (
+    ".local", ".internal", ".localhost", ".invalid", ".test",
+    ".arpa", ".lan", ".home", ".corp", ".intranet", ".localdomain", ".private",
+)
+_SECRET_MARKERS = tuple(
+    marker.lower() for marker in (*SENSITIVE_STRING_PREFIXES, *SENSITIVE_STRING_FRAGMENTS)
+)
+_FIRST_TOUCH_FIXED_VALUES = {
+    "first_touch_basis": frozenset({"stored_cookie", "missing_pre_auth_touch"}),
+}
+
+
+def _identifier_free(text: str) -> bool:
+    # Seven digits in all catch a grouped phone number such as 415-555-0137.
+    return (
+        any(c.isalpha() for c in text)
+        and not _FIRST_TOUCH_IDENTIFIER_RE.search(text)
+        and sum(c.isdigit() for c in text) < 7
+    )
+
+
+def _credential_free(text: str) -> bool:
+    public = _PUBLIC_TOKEN_PHRASES_RE.sub("", text)
+    return not _FIRST_TOUCH_CREDENTIAL_RE.search(public) and not any(
+        marker in text for marker in _SECRET_MARKERS
+    )
+
+
+def _referrer_host(host: str) -> str:
+    """A well-formed public host name (gemini.google.com stays apart from
+    www.google.com). A real IP address becomes "ip-address". A single-label
+    (intranet) host, a host with an identifier-like part, or anything that is
+    not a host name becomes "other"."""
+    host = host.strip().lower()
+    host = host[:-1] if host.endswith(".") else host
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        pass
+    else:
+        return "ip-address"
+    # acquisition._external_referer_host cuts hosts at 128 characters, so a host that
+    # long may have lost the suffix that marks it private.
+    if len(host) >= 127 or host.endswith(_NONPUBLIC_HOST_SUFFIXES):
+        return "other"
+    labels = host.split(".")
+    if not 2 <= len(labels) <= 6 or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return "other"
+    if (
+        not _credential_free(host)
+        or sum(c.isdigit() for c in host) >= 7
+        or not all(_identifier_free(label) for label in labels)
+    ):
+        return "other"
+    return host
+
+
+def _first_touch_log_value(field: str, value: object, *, referrer: object = None) -> object:
+    """Allowlist, not redaction: a first touch can be months older than the last touch
+    that used to replace it in the log, so only plain labels and host names are written."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return "other"
+    if field in _FIRST_TOUCH_FIXED_VALUES:
+        return value if value in _FIRST_TOUCH_FIXED_VALUES[field] else "other"
+    # With no utm_source, acquisition._touch_from_request uses the referring host as
+    # the source, so such a source gets exactly the referrer's host checks.
+    label = value.strip().lower()
+    # A host-shaped label (the referrer, a source copied from it when there was no
+    # utm_source, or any value with a dot) gets every host check, IPs included.
+    same_as_referrer = (
+        field == "first_utm_source"
+        and isinstance(referrer, str)
+        and label.removesuffix(".") == referrer.strip().lower().removesuffix(".")
+    )
+    if field == "first_referrer_domain" or same_as_referrer or "." in label or ":" in label:
+        return _referrer_host(value)
+    if _FIRST_TOUCH_LABEL_RE.fullmatch(label) and _identifier_free(label) and _credential_free(label):
+        return label
+    return "other"
 
 
 class _ApplicationConsoleFormatter(logging.Formatter):
@@ -208,6 +323,10 @@ class _ApplicationConsoleFormatter(logging.Formatter):
                     and all(character in "0123456789abcdef" for character in value)
                 ):
                     continue
+                if field in _FIRST_TOUCH_LOG_FIELDS:
+                    value = _first_touch_log_value(
+                        field, value, referrer=getattr(record, "first_referrer_domain", None)
+                    )
                 if value is not None:
                     payload[field] = value
             return json.dumps(payload, separators=(",", ":"), sort_keys=True)

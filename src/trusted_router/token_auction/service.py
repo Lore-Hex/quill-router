@@ -23,6 +23,12 @@ the guarantee ends.
    for example) is the driver's text and is not sanitized. It can contain
    the driver's and the server's error text for an established connection. It
    does not contain a password, a token or a connection string.
+5. The budget-alert check run after a hold booked to a key
+   (``_budget_alerts``) is the control plane's own, the one an ordinary
+   request's settle runs (``services.budget_alerts``). What it logs about its
+   own failures (a mail that could not be sent, a follow-up it could not
+   write) it logs as it does there, traceback included. Only a failure that
+   escapes it is logged by the ledger, with its type name and a code location.
 """
 
 from __future__ import annotations
@@ -137,8 +143,14 @@ class _UnavailableCreditStore:
         *,
         kind: str,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         _ = (workspace_id, amount_microdollars, event_id, kind, remember_refusal)
+        raise _UnavailableDrainError(self.error_type)
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
         raise _UnavailableDrainError(self.error_type)
 
     def credit_workspace_once(
@@ -521,6 +533,49 @@ def _gcp_iam_token_provider(
             return token
 
     return _get_token
+
+
+def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
+    """Email a key's alert-only budget crossings once a Pool order is booked
+    to it, as a settle does for an ordinary request.
+
+    The hook only submits the check to the bounded post-commit runner
+    (``post_commit.POST_COMMIT``, as an ordinary settle's alert check runs
+    after its response) and never waits for it, so a slow mail server does
+    not hold up the hold's answer or the ledger drain behind it. The check
+    may run before or after the hold answers. It reads the key's current
+    windows when it runs: the whole hold counts until the order's key
+    release is applied, and after that only what the order spent, so a hold
+    that crossed a threshold but spent less may or may not be told of, and
+    a check delayed into a new period reads that period. Like the ordinary
+    check it is best effort: the runner drops it when full or shutting down,
+    and the key's next booking in the same window checks again. A window is
+    marked before its email is sent (budget_alerts), so later checks skip
+    it even if that email failed; two checks running at the same moment may
+    both send."""
+
+    def pool_budget_alert_check(workspace_id: str, key_hash: str) -> None:
+        try:
+            from trusted_router.services.budget_alerts import maybe_send_budget_alerts
+
+            maybe_send_budget_alerts(api_key_hash=key_hash, workspace_id=workspace_id, settings=settings)
+        except NotImplementedError:
+            # Postgres does not read typed counters yet, so it sends no
+            # budget alerts for ordinary requests either.
+            logger.debug("auction.budget_alerts_unsupported workspace_id=%s", workspace_id)
+        except Exception as exc:
+            # Fixed text only: mail and storage errors carry their own text.
+            logger.error(
+                "auction.budget_alert_check_failed workspace_id=%s error_class=%s",
+                workspace_id, type(exc).__name__,
+            )
+
+    def submit(workspace_id: str, key_hash: str) -> None:
+        from trusted_router import post_commit
+
+        post_commit.POST_COMMIT.submit(pool_budget_alert_check, workspace_id, key_hash)
+
+    return submit
 
 
 def _offerable_triples() -> frozenset[tuple[str, str, str]]:
@@ -1488,13 +1543,17 @@ def build_auction_service(
             ca_cert_path=ca_cert_path,
         )
         # Looked up on each call, so tests can swap _offerable_triples.
-        book = AuctionBook(book_pool, offerable_now=lambda: _offerable_triples())
+        book = AuctionBook(
+            book_pool,
+            offerable_now=lambda: _offerable_triples(),
+            key_budgets=settings.auction_key_budgets,
+        )
         worker: AuctionDrainWorker = (
             _UnavailableDrainWorker(store.error_type)
             if isinstance(store, _UnavailableCreditStore)
             else AuctionLedgerWorker(
                 book,
-                StoreAuctionLedger(store),
+                StoreAuctionLedger(store, on_key_booked=_budget_alerts(settings)),
                 on_charge=BuyerUsageRecorder(book, GrantUsageLog(book_pool), store),
             )
         )
