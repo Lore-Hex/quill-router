@@ -2267,8 +2267,16 @@ def _settle_size(
     ]
 
 
+def _passes(began: int, first: int, until: int) -> Any:
+    """A process's lines of its passes, one each minute."""
+    return comparison_day.Passes(began, list(range(first, until, MINUTE)))
+
+
+A1_PASSES = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END)
+
+
 def _read_settle_size(
-    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, int] | None = None
+    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     served = _served_for(lines, "settle")
     found, _ = comparison_day.day(
@@ -2369,7 +2377,8 @@ def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, l
 @pytest.mark.parametrize(
     "word",
     ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
-     "differs.record", "same.record", "answered.late", "decided"],
+     "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked", "failed.other",
+     "passed.other"],
 )
 def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> None:
     """A heartbeat's words have an hour: one here would be compared and never wrong."""
@@ -2379,27 +2388,53 @@ def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> No
     assert any(f"invalid settle word {word!r} in totals" in fault for fault in found["first_of_them"])
 
 
-@pytest.mark.parametrize("word", ["answered", "asked.refused", "arrived"])
-def test_a_settle_that_the_edge_held_back_it_neither_asked_about_nor_answered(word: str) -> None:
+@pytest.mark.parametrize(
+    "word", ["answered", "asked.refused", "arrived", "passed.ticket_expired", "gap.body", "passed.no_rules", "failed.busy"],
+)
+def test_a_settle_that_the_edge_held_back_it_had_read_and_neither_asked_about_nor_answered(word: str) -> None:
     lines = _settle_size(end_held={"same": 13, word: 1}, **({} if word in ("answered", "arrived") else {word: 1}))
     found = _read_settle_size(lines)
     assert not found["whole"] and not found["counts"]
     assert any(f"invalid settle word {word!r} in held_back" in fault for fault in found["first_of_them"])
 
 
-def test_every_end_that_the_edge_writes_of_a_settle_is_one_that_a_size_reads() -> None:
-    """The words of settle.go and settle_compare.go, a reason after a dot or not."""
-    edge = Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "edge"
-    source = "".join((edge / name).read_text(encoding="utf-8") for name in ("settle.go", "settle_compare.go"))
-    ended = re.findall(r'\.finish\((?:"-"|[\w.]+), "([a-z_.]+)"( ?\+)?', source)
-    answer = source.split("\nfunc (s *settles) answer(", 1)[1].split("\n}\n", 1)[0]
-    ended += re.findall(r'return (?:nil|ask\.Won), "([a-z_.]+)"( ?\+)?', answer)
-    words = {word + ("why" if more else "") for word, more in ended}
-    assert {"same", "answered", "asked.why", "passed.why", "failed.why", "gap.why", "failed.busy"} <= words
-    for word in words:
-        assert comparison_day.SETTLE_WORD.fullmatch(word), word
-        kept = comparison_day.SETTLE_HELD_BACK_WORD.fullmatch(word) is not None
-        assert kept is not (word == "answered" or word.startswith("asked.")), word
+def test_a_size_reads_every_end_that_the_edge_writes_of_a_settle_and_no_other() -> None:
+    """By the Go code: what ends a settle, and the reasons of each."""
+    internal = Path(__file__).resolve().parents[1] / "fastpath" / "internal"
+    edge = "".join((internal / "edge" / name).read_text(encoding="utf-8") for name in ("settle.go", "settle_compare.go"))
+
+    def body(name: str) -> str:
+        return edge.split(f"\nfunc (s *settles) {name}(", 1)[1].split("\n}\n", 1)[0]
+
+    said = dict(re.findall(
+        r'^\t(Reason\w+)\s+Reason = "(\w+)"', (internal / "asyncsettle" / "reason.go").read_text(encoding="utf-8"), re.M))
+    why = {
+        name: {said[reason] for reason in re.findall(
+            r"return (?:nil, |openRow\{\}, )?(Reason\w+)$",
+            (internal / "asyncsettle" / name).read_text(encoding="utf-8"), re.M) if reason in said}
+        for name in ("price.go", "record.go")
+    }
+    assert why["price.go"] | why["record.go"] == set(said.values()) and "ticket_expired" in why["price.go"]
+    prepare = body("prepare")
+    passed = set(re.findall(r'return nil, "(\w+)", ""', prepare))
+    failed = set(re.findall(r'return nil, "", "(\w+)"', prepare))
+    assert passed and failed
+    assert why["price.go"] == comparison_day.SETTLE_READ_REASONS
+    assert why["record.go"] | passed == comparison_day.SETTLE_COMPOSE_REASONS
+
+    ended = re.findall(r'\.finish\((?:"-"|[\w.]+), "([a-z_.]+)"( ?\+)?', edge)
+    ended += re.findall(r'return (?:nil|ask\.Won), "([a-z_.]+)"( ?\+)?', body("answer"))
+    heads = {word for word, more in ended if more}
+    assert heads == {"passed.", "gap.", "failed.", "asked."}
+    reasons = comparison_day.SETTLE_READ_REASONS | comparison_day.SETTLE_COMPOSE_REASONS
+    words = {word for word, more in ended if not more} | {"arrived"}
+    words |= {f"failed.{one}" for one in failed} | {f"{end}.{one}" for end in ("passed", "gap") for one in reasons}
+    # compare ends one that is not marked before it looks for Python's answer.
+    assert comparison_day.SETTLE_WORDS == words - {"gap.not_marked"}
+    # What ends a settle with no id ("-"), or an answer, is of none held back.
+    unread = {word for word, _ in re.findall(r'\.finish\("-", "([a-z_.]+)"()', edge)} - {"unanswered", "failed.panic"}
+    of_read = {f"{end}.{one}" for end in ("passed", "gap") for one in comparison_day.SETTLE_READ_REASONS}
+    assert comparison_day.SETTLE_HELD_BACK_WORDS == comparison_day.SETTLE_WORDS - unread - of_read - {"arrived", "answered"}
 
 
 @pytest.mark.parametrize(
@@ -2420,26 +2455,75 @@ def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
 ) -> None:
     """Of what it did before them, the balancer's sample may have nothing."""
     lines = _settle_size()
+    last = began + MINUTE if first is None else first + 2 * MINUTE
     if first is not None:
         lines += [_line(first, "b2", of="settle", held_back={}, answered=5),
-                  _line(first + 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
-    found = _read_settle_size(lines, passes={"a1": START - HOUR, "b2": began})
+                  _line(last, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, max(began, START - 10 * MINUTE), last)}
+    found = _read_settle_size(lines, passes=passes)
     assert found["whole"] is whole and found["counts"] is whole, found
     if not whole:
-        assert any("process b2 passed settles and has no totals by" in fault for fault in found["first_of_them"])
+        assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"])
     assert _read_settle_size(lines)["whole"]
 
 
+def test_what_a_process_writes_after_a_size_is_not_of_it() -> None:
+    passes = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 30 * MINUTE)
+    found = _read_settle_size(_settle_size(), passes={"a1": passes})
+    assert found["whole"] and found["counts"], found
+
+
+@pytest.mark.parametrize(("passed_until", "whole"), [(6, True), (16, True), (17, False), (60, False)])
+def test_a_process_that_goes_on_passing_settles_goes_on_with_its_totals(passed_until: int, whole: bool) -> None:
+    """Its totals stop five minutes into the size. How it ended is explained,
+    and not what it answered until then."""
+    lines = [*_settle_size(), _line(START + 5 * MINUTE, "b2", of="settle", held_back={}, answered=5)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + 4 * MINUTE, START + 4 * MINUTE, START + passed_until * MINUTE)}
+    found = _read_settle_size(lines, explained=("b2",), passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in f for f in found["first_of_them"]) is not whole
+
+
 @pytest.mark.parametrize(
-    "text", ["", "\n", "fastpath edge settle pass total: pro\n", "fastpath edge settle pass total: process=cc started_ms=1\n",
-             "fastpath edge heartbeat pass total: process=cc started_ms=1 last=0 at_ms=1 totals={}\n"],
+    ("passes", "said"),
+    [
+        ({"a1": A1_PASSES}, "process b2 has no passes within ten minutes"),
+        # All but its first twenty minutes, which its start tells of.
+        ({"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + 20 * MINUTE, START + 30 * MINUTE)},
+         "process b2 has no totals within ten minutes"),
+        ({"a1": _passes(START - HOUR, START - 10 * MINUTE, START + HOUR)}, "process a1 has no passes within ten minutes"),
+    ],
+    ids=["none of a process", "none of its start", "none after an hour"],
 )
-def test_passes_that_name_no_process_are_no_evidence(text: str) -> None:
+def test_an_export_of_passes_that_lacks_some_leaves_a_size_unread(
+    passes: dict[str, Any], said: str
+) -> None:
+    lines = [*_settle_size(),
+             _line(START + 20 * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 30 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    found = _read_settle_size(lines, passes=passes)
+    assert not found["whole"] and not found["counts"]
+    assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+def _pass_line(process: str = "a1", began: int = 17, at: int = 18, totals: str = '{"passes":3,"added":{"1":3}}') -> str:
+    return (f"2026/12/26 14:00:00 fastpath edge settle pass total: "
+            f"process={process} started_ms={began} last=0 at_ms={at} totals={totals}\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line(totals=""),
+     _pass_line(totals='{"passes":3,"added":{"1":3}'), _pass_line().split("totals=")[0],
+     _pass_line().replace(" settle ", " heartbeat ")],
+    ids=["nothing", "no line", "a name", "another start", "no totals", "cut totals", "cut before totals", "heartbeats"],
+)
+def test_passes_that_are_not_whole_are_no_evidence(text: str) -> None:
     """A line that was cut off may be the only one of its process."""
-    good = "2026/12/26 14:00:00 fastpath edge settle pass total: process=a1 started_ms=17 last=0 at_ms=18 totals={}\n"
-    assert comparison_day.read_passes([good, "\n"]) == {"a1": 17}
+    good = [_pass_line(), "\n", _pass_line(at=19), _pass_line("b2", 20, 21)]
+    assert comparison_day.read_passes(good) == {"a1": (17, [18, 19]), "b2": (20, [21])}
     with pytest.raises(ValueError, match="passes"):
-        comparison_day.read_passes([text] if not text.strip() else [good, text])
+        comparison_day.read_passes([text] if not text.strip() else [*good, text])
 
 
 def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2448,10 +2532,7 @@ def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys:
     log.write_text("".join(lines), encoding="utf-8")
     served = _write_served(tmp_path / "served.txt", _served_for(lines, "settle"))
     passes = tmp_path / "passes.log"
-    passes.write_text(
-        f"fastpath edge settle pass total: process=a1 started_ms={START - HOUR} last=0 at_ms={START} totals={{}}\n",
-        encoding="utf-8",
-    )
+    passes.write_text("".join(_pass_line("a1", START - HOUR, at) for at in A1_PASSES.at), encoding="utf-8")
     words = ["--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END),
              "--served", str(served)]
     assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 0

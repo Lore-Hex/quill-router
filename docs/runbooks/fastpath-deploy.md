@@ -3151,8 +3151,7 @@ Whose settles those are is `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
 `TR_FASTPATH_EDGE_SETTLES`.
 
 A settle that the edge asks about and gets no win for (`asked.<reason>`) goes
-on to Python, which asks the lease again and answers, as it does every settle
-that the edge passes. One settle in a hundred of those that the edge would
+on to Python, which answers it, as it does every settle that the edge passes. One settle in a hundred of those that the edge would
 answer is Python's at every size, and is compared as in step 10; so is every
 settle of a workspace that the edge does not answer yet.
 
@@ -3220,15 +3219,15 @@ any of these is so:
 
 1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
    settle route weight", step 5, with this day's times, and hold each to its
-   limit as there. Take what each process passed too. One that ended before its
-   first totals is in none of those, but wrote its passes' first line before it
-   served anything:
+   limit as there. Take what each process passed too, over the times of
+   `settles.log`. One that ended before its first totals is in none of those, but
+   wrote its passes' first line before it served anything:
 
    ```bash
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
      AND labels."unit"="fastpath.service"
      AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:00:00Z"' \
+     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:10:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
    test "$(wc -l < passes.log)" -lt 1000000 || exit 1
    ```
@@ -3246,8 +3245,8 @@ any of these is so:
    failed or hit `passed.no_rules`; the edge answered a thousand or more
    (`served`); and ten or more of the hundredth were compared
    (`held_back_compared`). A process whose totals stop without `last=1` is
-   explained as in step 10. One that passed settles and has no totals within ten
-   minutes of its start fails the day, one from just before S too.
+   explained as in step 10. One whose passes and totals do not go on together
+   fails the day, whatever is known of how it ended.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
