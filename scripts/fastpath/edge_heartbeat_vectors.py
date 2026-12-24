@@ -2099,9 +2099,17 @@ def _run_stream_case(
                     separators=(",", ":"),
                 ).encode("utf-8")
                 expected_hash = fh.heartbeat_digest(canonical_body).hex()
+                expected_hash_b64 = base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
                 req_id = f"hb-{auth.id}-s{int(parsed_req.seq)}"
                 assert 1 <= len(req_id) <= 64 and all(c.isalnum() or c in "-_" for c in req_id), (name, step_name, req_id)
-                step_deadline = DEADLINE_ABOVE_HALF_MS if int(parsed_req.seq) % 2 == 0 else DEADLINE
+                if owner.held_seq == int(parsed_req.seq) and owner.held_hash == expected_hash_b64:
+                    # Give replays a distinct candidate deadline so tests verify
+                    # that the owner returns the original expiry.
+                    step_deadline = (
+                        DEADLINE if owner.held_deadline == DEADLINE_ABOVE_HALF_MS else DEADLINE_ABOVE_HALF_MS
+                    )
+                else:
+                    step_deadline = DEADLINE_ABOVE_HALF_MS if int(parsed_req.seq) % 2 == 0 else DEADLINE
                 owner.next_deadline = step_deadline
                 calls_before = len(owner.calls)
                 resp = app_client.post(

@@ -501,11 +501,12 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	// held_back.same toward the rollout reference threshold.
 	heldBackWouldPass := false
 	if job.req.heldBack {
+		checkNow := h.clock()
 		if (job.hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found) ||
 			!job.policy.freshAt(now) ||
 			(!verdict.Accepted && job.preRowFromCache && verdict.NeedsOpenRow) ||
 			job.edge == nil || row == nil ||
-			!job.edge.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
+			!job.edge.mayAnswerHeartbeat(checkNow, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
 			heldBackWouldPass = true
 		}
 	}

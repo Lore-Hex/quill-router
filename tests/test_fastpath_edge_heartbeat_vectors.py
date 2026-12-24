@@ -988,6 +988,9 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                     first_step, first_req = parsed_steps[i]
                     retry_step, retry_req = parsed_steps[i + 1]
                     assert first_step["request_body"] == retry_step["request_body"], (name, first_step["name"], retry_step["name"])
+                    assert first_step["owner_deadline"] != retry_step["owner_deadline"], (
+                        name, first_step["name"], retry_step["name"], first_step["owner_deadline"],
+                    )
                     assert first_step["expect"] == retry_step["expect"], (name, first_step["name"], retry_step["name"])
                     exp = first_step["expect"]
                     assert exp["accepted"] is True, (name, first_step["name"])
@@ -1029,8 +1032,12 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     owner_reasons: set[str] = set()
     saw_stream_above_half_ms = False
     saw_distinct_stream_deadlines = False
+    saw_replay_distinct_deadline = False
     for sc in stream_cases:
         accepted_deadlines_ms: set[int] = set()
+        held_seq: int | None = None
+        held_hash = ""
+        held_deadline = ""
         for step in sc["steps"]:
             exp = step["expect"]
             assert isinstance(exp["response_body"], str) and exp["response_body"], (sc["name"], step["name"])
@@ -1041,11 +1048,21 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
             assert isinstance(step["owner_deadline"], str) and step["owner_deadline"], (sc["name"], step["name"])
             if exp["accepted"]:
                 parsed_dl = dt.datetime.fromisoformat(step["owner_deadline"][:26] + "+00:00")
-                floored_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
-                assert exp["expires_at_ms"] == floored_ms, (sc["name"], step["name"], step["owner_deadline"], exp["expires_at_ms"])
+                cand_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+                if held_seq == exp["seq"] and held_hash == exp["canonical_hash"]:
+                    orig_dl = dt.datetime.fromisoformat(held_deadline[:26] + "+00:00")
+                    orig_ms = int((orig_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+                    assert cand_ms != orig_ms, (sc["name"], step["name"], step["owner_deadline"], held_deadline)
+                    assert exp["expires_at_ms"] == orig_ms, (sc["name"], step["name"], held_deadline, exp["expires_at_ms"])
+                    saw_replay_distinct_deadline = True
+                else:
+                    held_seq = exp["seq"]
+                    held_hash = exp["canonical_hash"]
+                    held_deadline = step["owner_deadline"]
+                    assert exp["expires_at_ms"] == cand_ms, (sc["name"], step["name"], step["owner_deadline"], exp["expires_at_ms"])
+                    if parsed_dl.microsecond % 1000 > 500:
+                        saw_stream_above_half_ms = True
                 accepted_deadlines_ms.add(exp["expires_at_ms"])
-                if parsed_dl.microsecond % 1000 > 500:
-                    saw_stream_above_half_ms = True
             if exp["accepted"] or exp["refusal_by"] == "owner":
                 assert isinstance(exp.get("owner_ask"), dict), (sc["name"], step["name"])
             if exp["refusal_by"] == "owner":
@@ -1055,6 +1072,7 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     assert owner_reasons == fastpath_frontdoor.HOLD_RULES, owner_reasons
     assert saw_stream_above_half_ms, "stream_cases must include an accepted deadline above the half millisecond"
     assert saw_distinct_stream_deadlines, "stream_cases must include at least one stream with distinct accepted deadline milliseconds"
+    assert saw_replay_distinct_deadline, "stream_cases must include a replay with a distinct candidate deadline"
 
 
 def test_vector_generator_uses_no_real_wait_or_worker_thread(
@@ -1114,6 +1132,13 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     retry_sc["steps"].pop(3)
     with pytest.raises(AssertionError):
         _assert_stream_coverage(missing_retry)
+
+    # A replay that reuses its original candidate deadline must fail coverage.
+    same_replay_deadline = copy.deepcopy(data["stream_cases"])
+    same_sc = next(sc for sc in same_replay_deadline if sc["name"] == "stream_openai_retried_each_heartbeat")
+    same_sc["steps"][1]["owner_deadline"] = same_sc["steps"][0]["owner_deadline"]
+    with pytest.raises(AssertionError):
+        _assert_stream_coverage(same_replay_deadline)
 
     # A step labeled clamped whose running_micro does not exceed cap_micro must fail.
     bad_clamp = copy.deepcopy(data)

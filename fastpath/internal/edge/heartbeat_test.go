@@ -4949,6 +4949,7 @@ func TestHeartbeatAnsweringStreamVectors(t *testing.T) {
 		t.Fatal("expected stream_cases in edge_heartbeats_v1.json")
 	}
 	sawAboveHalfMS := false
+	sawReplayDistinctDeadline := false
 	for _, sc := range vf.StreamCases {
 		t.Run(sc.Name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
@@ -5048,7 +5049,16 @@ func TestHeartbeatAnsweringStreamVectors(t *testing.T) {
 					if err != nil {
 						t.Fatalf("step %d (%s): parse owner_deadline %q: %v", i, step.Name, step.OwnerDeadline, err)
 					}
-					if step.Expect.Accepted && stepDeadline.Nanosecond()%1_000_000 > 500_000 {
+					isReplay := step.Expect.Accepted && lastSeq > 0 &&
+						step.Expect.Seq == lastSeq && step.Expect.CanonicalHash == hex.EncodeToString(lastHash)
+					var origExpiryMS int64
+					if isReplay {
+						origExpiryMS = lastDeadline.UnixMilli()
+						if stepDeadline.UnixMilli() == origExpiryMS {
+							t.Fatalf("step %d (%s): replay candidate deadline %s matches original %s",
+								i, step.Name, step.OwnerDeadline, lastDeadline.Format(time.RFC3339Nano))
+						}
+					} else if step.Expect.Accepted && stepDeadline.Nanosecond()%1_000_000 > 500_000 {
 						sawAboveHalfMS = true
 					}
 					wantStep := step
@@ -5066,6 +5076,19 @@ func TestHeartbeatAnsweringStreamVectors(t *testing.T) {
 					rec := h.send(heartbeatPath, step.RequestBody, hdrs)
 					ev := h.waitEnd()
 					hbAssertAnsweredReply(t, rec, step.Expect, vf.OmittedResponseHeaders)
+					if isReplay {
+						var gotReply struct {
+							ExpiresAtMS int64 `json:"expires_at_ms"`
+						}
+						if err := json.Unmarshal(rec.Body.Bytes(), &gotReply); err != nil {
+							t.Fatalf("step %d (%s): unmarshal replay reply: %v", i, step.Name, err)
+						}
+						if gotReply.ExpiresAtMS != origExpiryMS || gotReply.ExpiresAtMS == stepDeadline.UnixMilli() {
+							t.Fatalf("step %d (%s): replay expires_at_ms = %d, want original %d (candidate %d)",
+								i, step.Name, gotReply.ExpiresAtMS, origExpiryMS, stepDeadline.UnixMilli())
+						}
+						sawReplayDistinctDeadline = true
+					}
 					if step.Expect.OwnerAsk != nil {
 						if h.upstreamCount() != upstreamCalls {
 							t.Fatalf("step %d (%s): reached Python %d times, want %d", i, step.Name, h.upstreamCount(), upstreamCalls)
@@ -5109,6 +5132,9 @@ func TestHeartbeatAnsweringStreamVectors(t *testing.T) {
 	}
 	if !sawAboveHalfMS {
 		t.Fatal("expected at least one accepted stream step with a fractional deadline above the half millisecond")
+	}
+	if !sawReplayDistinctDeadline {
+		t.Fatal("expected at least one replay stream step with a candidate deadline distinct from its original")
 	}
 }
 
@@ -7046,6 +7072,128 @@ func TestHeartbeatAnsweringSelectionPercentAndHeldBack(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("held_back_clock_refreshed_after_pricing", func(t *testing.T) {
+		heldAuth := findAuthID("gwa-hb-clockrefresh", true)
+		heldRow, heldBody := makeRowAndBody(t, heldAuth, "ws-made-up")
+		heldBadStarted := hbRewriteRequestField(t, heldBody, "started_at_ms", int64(253402300800000))
+		ws := []string{"ws-made-up"}
+		pastPolicy := time.Duration(routingsnapshot.PolicyLifetimeSeconds+10) * time.Second
+
+		for _, tc := range []struct {
+			name           string
+			body           string
+			refreshAtCheck bool
+			respStatus     int
+			respBy         string
+			respBody       string
+			wantEnd        string
+			wantHeldJSON   string
+		}{
+			{
+				name:         "accept_policy_expires_during_pricing",
+				body:         heldBody,
+				respStatus:   http.StatusOK,
+				respBody:     pyBody,
+				wantEnd:      "same.would_pass",
+				wantHeldJSON: `held_back={"same.would_pass":1}`,
+			},
+			{
+				name:         "local_refusal_policy_expires_during_pricing",
+				body:         heldBadStarted,
+				respStatus:   http.StatusBadRequest,
+				respBy:       "python",
+				respBody:     pythonRefusalBody(http.StatusBadRequest, edgeheartbeat.ReasonBadStartedAt),
+				wantEnd:      "same.would_pass",
+				wantHeldJSON: `held_back={"same.would_pass":1}`,
+			},
+			{
+				name:           "accept_policy_refreshed_during_pricing_stays_same",
+				body:           heldBody,
+				refreshAtCheck: true,
+				respStatus:     http.StatusOK,
+				respBody:       pyBody,
+				wantEnd:        "same",
+				wantHeldJSON:   `held_back={"same":1}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					adm := &hbFakeAdmitter{
+						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+							return hbAcceptedAnswer(deadline, hb)
+						},
+					}
+					h := newHeartbeatHarness(t, hbOpts{
+						answerWorkspaces: ws,
+						admitter:         adm,
+					})
+					h.rows.by[heldAuth] = heldRow
+
+					var afterBoot atomic.Bool
+					var postBootReads atomic.Int32
+					var refreshOnce sync.Once
+					baseNow := h.clock()
+					expiredAt := baseNow.Add(pastPolicy)
+					h.boots.hook = func(_ context.Context, kid string) (Boot, bool, error) {
+						afterBoot.Store(true)
+						b, ok := h.boots.by[kid]
+						return b, ok, nil
+					}
+					h.edge.heartbeats.clock = func() time.Time {
+						if !afterBoot.Load() {
+							return baseNow
+						}
+						// First call after boot is the pre-pricing snapshot check;
+						// the second is the held-back eligibility recheck.
+						if postBootReads.Add(1) == 1 {
+							return baseNow
+						}
+						if tc.refreshAtCheck {
+							refreshOnce.Do(func() {
+								h.advance(pastPolicy)
+								p, c, _ := buildSignedPolicy(t, h.snapPrv, h.snapKid, expiredAt.Unix()-5, true, true,
+									&routingsnapshot.EdgeHeartbeats{AnswerWorkspaces: &ws})
+								h.edge.policy.current.Store(&heldPolicy{policy: p, claims: c})
+							})
+						}
+						return expiredAt
+					}
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+						w.Header().Set("Content-Type", "application/json")
+						if tc.respBy != "" {
+							w.Header().Set(heartbeatRefusalByHeader, tc.respBy)
+						}
+						w.WriteHeader(tc.respStatus)
+						_, _ = w.Write([]byte(tc.respBody))
+					})
+
+					h.sendSigned(tc.body, reqIDHdr)
+					ev := h.waitEnd()
+					h.waitInflight()
+					if ev.end != tc.wantEnd {
+						t.Fatalf("%s: got %+v, want %s", tc.name, ev, tc.wantEnd)
+					}
+					if adm.count() != 0 {
+						t.Fatalf("held-back request asked owner %d times", adm.count())
+					}
+					h.edge.heartbeats.flush(false)
+					h.logs.mu.Lock()
+					gotLogLines := append([]string(nil), h.logs.lines...)
+					h.logs.mu.Unlock()
+					var totalLine string
+					for _, l := range gotLogLines {
+						if strings.HasPrefix(l, heartbeatsTotalPrefix) {
+							totalLine = l
+						}
+					}
+					if !strings.Contains(totalLine, tc.wantHeldJSON) {
+						t.Fatalf("%s: totals line = %q, want %s", tc.name, totalLine, tc.wantHeldJSON)
+					}
+				})
+			})
+		}
+	})
 }
 
 // TestHeartbeatAnsweringTallyAndLogs verifies that the heartbeat period line
@@ -8123,6 +8271,234 @@ func TestHeartbeatAnsweringPolicyFreshnessRechecks(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("post_forward_cache_eviction_on_early_answering_exits", func(t *testing.T) {
+		seq2Body := hbRewriteRequestField(t, vec.RequestBody, "seq", int64(2))
+		seq3Body := hbRewriteRequestField(t, vec.RequestBody, "seq", int64(3))
+		ws := []string{row.WorkspaceID}
+
+		type earlyOutcome struct {
+			name          string
+			status        int
+			refusalBy     string
+			respBody      string
+			wantCacheLeft int
+		}
+		outcomes := []earlyOutcome{
+			{
+				name:          "already_terminal_forgets_reloaded_row",
+				status:        http.StatusConflict,
+				refusalBy:     "python",
+				respBody:      pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal),
+				wantCacheLeft: 0,
+			},
+			{
+				name:          "python_accept_keeps_reloaded_row",
+				status:        http.StatusOK,
+				respBody:      pyBody,
+				wantCacheLeft: 1,
+			},
+		}
+
+		for _, out := range outcomes {
+			t.Run("policy_expired_during_upload_"+out.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					adm := &hbFakeAdmitter{
+						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+							return hbAcceptedAnswer(deadline, hb)
+						},
+					}
+					h := newHeartbeatHarness(t, hbOpts{
+						answerWorkspaces: ws,
+						admitter:         adm,
+					})
+					h.rows.by[row.AuthorizationID] = row
+
+					// Seed cache on seq 1 while policy is fresh.
+					h.sendSigned(vec.RequestBody)
+					if ev1 := h.waitEnd(); ev1.end != "answered.accepted" || h.edge.heartbeats.cache.len() != 1 {
+						t.Fatalf("seq 1 seed: ev=%+v cache=%d", ev1, h.edge.heartbeats.cache.len())
+					}
+
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, body []byte) {
+						if !bytes.Equal(body, []byte(seq2Body)) {
+							t.Errorf("forwarded body mismatch: got %q, want %q", body, seq2Body)
+						}
+						if h.edge.heartbeats.cache.len() != 0 {
+							t.Errorf("cache len before concurrent reload = %d, want 0", h.edge.heartbeats.cache.len())
+						}
+						// Install a refreshed policy and reload the open row concurrently.
+						p, c, _ := buildSignedPolicy(t, h.snapPrv, h.snapKid, h.clock().Unix()-5, true, true,
+							&routingsnapshot.EdgeHeartbeats{AnswerWorkspaces: &ws})
+						h.edge.policy.current.Store(&heldPolicy{policy: p, claims: c})
+						rec3 := h.sendSigned(seq3Body)
+						if ev3 := h.waitEnd(); ev3.end != "answered.accepted" || rec3.Code != http.StatusOK {
+							t.Errorf("concurrent reload seq 3: ev=%+v code=%d", ev3, rec3.Code)
+						}
+						if h.edge.heartbeats.cache.len() != 1 {
+							t.Errorf("cache len after concurrent reload = %d, want 1", h.edge.heartbeats.cache.len())
+						}
+						w.Header().Set("Content-Type", "application/json")
+						if out.refusalBy != "" {
+							w.Header().Set(heartbeatRefusalByHeader, out.refusalBy)
+						}
+						w.WriteHeader(out.status)
+						_, _ = w.Write([]byte(out.respBody))
+					})
+
+					pr, pw := io.Pipe()
+					req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, pr)
+					req.Header.Set(TokenHeader, hbTestToken)
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(seq2Body)))
+					rec := httptest.NewRecorder()
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						h.edge.ServeHTTP(rec, req)
+					}()
+					mid := len(seq2Body) / 2
+					if _, err := pw.Write([]byte(seq2Body[:mid])); err != nil {
+						t.Fatal(err)
+					}
+					h.advance(pastPolicy)
+					if _, err := pw.Write([]byte(seq2Body[mid:])); err != nil {
+						t.Fatal(err)
+					}
+					if err := pw.Close(); err != nil {
+						t.Fatal(err)
+					}
+					<-done
+					ev2 := h.waitEnd()
+					if ev2.end != "passed.no_rules" || rec.Code != out.status {
+						t.Fatalf("upload expiry: ev=%+v code=%d, want passed.no_rules/%d", ev2, rec.Code, out.status)
+					}
+					if h.edge.heartbeats.cache.len() != out.wantCacheLeft {
+						t.Fatalf("cache len after upload expiry (%s) = %d, want %d",
+							out.name, h.edge.heartbeats.cache.len(), out.wantCacheLeft)
+					}
+				})
+			})
+
+			t.Run("policy_expired_during_row_lookup_"+out.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					adm := &hbFakeAdmitter{
+						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+							return hbAcceptedAnswer(deadline, hb)
+						},
+					}
+					h := newHeartbeatHarness(t, hbOpts{
+						answerWorkspaces: ws,
+						admitter:         adm,
+					})
+					h.rows.by[row.AuthorizationID] = row
+					var expiredOnce atomic.Bool
+					h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+						if expiredOnce.CompareAndSwap(false, true) {
+							h.advance(pastPolicy)
+						}
+						return row, true, nil
+					}
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, body []byte) {
+						if !bytes.Equal(body, []byte(vec.RequestBody)) {
+							t.Errorf("forwarded body mismatch: got %q, want %q", body, vec.RequestBody)
+						}
+						if h.edge.heartbeats.cache.len() != 0 {
+							t.Errorf("cache len before concurrent reload = %d, want 0", h.edge.heartbeats.cache.len())
+						}
+						p, c, _ := buildSignedPolicy(t, h.snapPrv, h.snapKid, h.clock().Unix()-5, true, true,
+							&routingsnapshot.EdgeHeartbeats{AnswerWorkspaces: &ws})
+						h.edge.policy.current.Store(&heldPolicy{policy: p, claims: c})
+						rec2 := h.sendSigned(seq2Body)
+						if ev2 := h.waitEnd(); ev2.end != "answered.accepted" || rec2.Code != http.StatusOK {
+							t.Errorf("concurrent reload seq 2: ev=%+v code=%d", ev2, rec2.Code)
+						}
+						if h.edge.heartbeats.cache.len() != 1 {
+							t.Errorf("cache len after concurrent reload = %d, want 1", h.edge.heartbeats.cache.len())
+						}
+						w.Header().Set("Content-Type", "application/json")
+						if out.refusalBy != "" {
+							w.Header().Set(heartbeatRefusalByHeader, out.refusalBy)
+						}
+						w.WriteHeader(out.status)
+						_, _ = w.Write([]byte(out.respBody))
+					})
+
+					rec := h.sendSigned(vec.RequestBody)
+					ev := h.waitEnd()
+					if ev.end != "passed.no_rules" || rec.Code != out.status {
+						t.Fatalf("row lookup expiry: ev=%+v code=%d, want passed.no_rules/%d", ev, rec.Code, out.status)
+					}
+					if h.edge.heartbeats.cache.len() != out.wantCacheLeft {
+						t.Fatalf("cache len after row lookup expiry (%s) = %d, want %d",
+							out.name, h.edge.heartbeats.cache.len(), out.wantCacheLeft)
+					}
+				})
+			})
+
+			t.Run("cached_row_upgrade_unreadable_"+out.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					adm := &hbFakeAdmitter{
+						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+							return hbAcceptedAnswer(deadline, hb)
+						},
+					}
+					h := newHeartbeatHarness(t, hbOpts{
+						answerWorkspaces: ws,
+						admitter:         adm,
+					})
+					h.rows.by[row.AuthorizationID] = row
+
+					// Seed the cache with a non-answer parsed row whose stored raw row
+					// cannot be upgraded by ParseRowForAnswer.
+					nonAnswerRow, st := edgeheartbeat.ParseRow(row)
+					if st != edgeheartbeat.RowOK || nonAnswerRow == nil || nonAnswerRow.Admission != "" {
+						t.Fatalf("ParseRow: st=%v row=%+v", st, nonAnswerRow)
+					}
+					corruptRaw := row
+					corruptRaw.Payload = spanner.NullString{StringVal: "{not json", Valid: true}
+					_, _, _, fl, _, _ := h.edge.heartbeats.cache.lookupOrJoin(row.AuthorizationID, h.clock(), time.Second)
+					defer fl.cancel()
+					h.edge.heartbeats.cache.finishFlight(row.AuthorizationID, fl, nonAnswerRow, corruptRaw, h.clock())
+					if h.edge.heartbeats.cache.len() != 1 {
+						t.Fatalf("seed cache len = %d, want 1", h.edge.heartbeats.cache.len())
+					}
+
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, body []byte) {
+						if !bytes.Equal(body, []byte(vec.RequestBody)) {
+							t.Errorf("forwarded body mismatch: got %q, want %q", body, vec.RequestBody)
+						}
+						if h.edge.heartbeats.cache.len() != 0 {
+							t.Errorf("cache len before concurrent reload = %d, want 0", h.edge.heartbeats.cache.len())
+						}
+						rec2 := h.sendSigned(seq2Body)
+						if ev2 := h.waitEnd(); ev2.end != "answered.accepted" || rec2.Code != http.StatusOK {
+							t.Errorf("concurrent reload seq 2: ev=%+v code=%d", ev2, rec2.Code)
+						}
+						if h.edge.heartbeats.cache.len() != 1 {
+							t.Errorf("cache len after concurrent reload = %d, want 1", h.edge.heartbeats.cache.len())
+						}
+						w.Header().Set("Content-Type", "application/json")
+						if out.refusalBy != "" {
+							w.Header().Set(heartbeatRefusalByHeader, out.refusalBy)
+						}
+						w.WriteHeader(out.status)
+						_, _ = w.Write([]byte(out.respBody))
+					})
+
+					rec := h.sendSigned(vec.RequestBody)
+					ev := h.waitEnd()
+					if ev.end != "passed.row_unreadable" || rec.Code != out.status {
+						t.Fatalf("upgrade unreadable: ev=%+v code=%d, want passed.row_unreadable/%d", ev, rec.Code, out.status)
+					}
+					if h.edge.heartbeats.cache.len() != out.wantCacheLeft {
+						t.Fatalf("cache len after upgrade unreadable (%s) = %d, want %d",
+							out.name, h.edge.heartbeats.cache.len(), out.wantCacheLeft)
+					}
+				})
+			})
+		}
+	})
 }
 
 // TestHeartbeatAnsweringMissingBootPassesAndForgetsCache verifies Must 5: a
@@ -8964,4 +9340,67 @@ func TestHeartbeatAnsweringUploadDeadline(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("recorder_fallback_timeout_eof_after_signed_prefix_returns_408", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			adm := &hbFakeAdmitter{
+				fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return hbAcceptedAnswer(deadline, hb)
+				},
+			}
+			h := newHeartbeatHarness(t, hbOpts{
+				answerWorkspaces: []string{row.WorkspaceID},
+				admitter:         adm,
+				atOnce:           1,
+			})
+			h.rows.by[row.AuthorizationID] = row
+			body := &hbEOFAfterCloseBody{
+				data:   []byte(vec.RequestBody),
+				closed: make(chan struct{}),
+			}
+			defer body.Close()
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, body)
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Request-Id", reqID408)
+			req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+
+			ev := h.waitEnd()
+			h.waitInflight()
+			hbAssertAnsweredReply(t, rec, want408, vf.OmittedResponseHeaders)
+			if ev.end != "failed.body" || adm.count() != 0 || h.upstreamCount() != 0 {
+				t.Fatalf("fallback EOF timeout: ev=%+v owner=%d upstream=%d", ev, adm.count(), h.upstreamCount())
+			}
+			slot := h.edge.heartbeats.acquireSlot()
+			if slot == nil {
+				t.Fatal("slot remained held after fallback EOF timeout")
+			}
+			slot.release()
+		})
+	})
+}
+
+type hbEOFAfterCloseBody struct {
+	data   []byte
+	pos    int
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *hbEOFAfterCloseBody) Read(p []byte) (int, error) {
+	if b.pos < len(b.data) {
+		n := copy(p, b.data[b.pos:])
+		b.pos += n
+		return n, nil
+	}
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *hbEOFAfterCloseBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
 }

@@ -1036,8 +1036,14 @@ func readHeartbeatBody(w http.ResponseWriter, r *http.Request, limit int64, time
 	wasExpired := expired
 	mu.Unlock()
 	timer.Stop()
+	if wasExpired {
+		if err == nil {
+			err = os.ErrDeadlineExceeded
+		}
+		return nil, true, err
+	}
 	if err != nil {
-		return nil, wasExpired, err
+		return nil, false, err
 	}
 	return body, false, nil
 }
@@ -1053,6 +1059,34 @@ func (e *Edge) forwardHeartbeatBody(w http.ResponseWriter, r *http.Request, ctx 
 		out.ContentLength = int64(len(body))
 	}
 	e.forward(w, out, pass)
+}
+
+// passObservedHeartbeat drops any cached row for authID before forwarding body
+// to Python and observes Python's reply so a row reloaded concurrently is also
+// evicted on a terminal, missing, retryable, or failed outcome.
+func (e *Edge) passObservedHeartbeat(
+	w http.ResponseWriter,
+	r *http.Request,
+	body []byte,
+	pass *passTrace,
+	req *heartbeatReq,
+	authID string,
+	seq int64,
+	verdict Verdict,
+	end string,
+) bool {
+	h := e.heartbeats
+	h.cache.forget(authID)
+	defer req.finish(authID, seq, end, "")
+	obsJob := &heartbeatJob{answer: make(chan heartbeatAnswer, 1)}
+	defer func() {
+		obsJob.deliver(heartbeatAnswer{missing: true})
+		h.forgetRowFromAnswer(<-obsJob.answer, authID)
+	}()
+	ctx := context.WithValue(r.Context(), verdictKey{}, verdict)
+	ctx = context.WithValue(ctx, heartbeatJobKey{}, obsJob)
+	e.forwardHeartbeatBody(w, r, ctx, body, pass)
+	return true
 }
 
 func (e *Edge) compareBufferedHeartbeat(
@@ -1163,7 +1197,7 @@ func (e *Edge) handleHeartbeatAnswer(
 		return true
 	}
 	body, timedOut, err := readHeartbeatBody(w, r, maxHeartbeatBody, heartbeatBodyReadTimeout)
-	if err != nil {
+	if timedOut || err != nil {
 		(*slot).release()
 		*slot = nil
 		if timedOut {
@@ -1239,20 +1273,12 @@ func (e *Edge) handleHeartbeatAnswer(
 		seq = parsed.Seq.Int64()
 	}
 	if !hp.freshAt(at) || pol.AsyncSettle == nil {
-		h.cache.forget(authID)
-		defer req.finish(authID, seq, "passed.no_rules", "")
-		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
-		e.forwardHeartbeatBody(w, r, ctx, body, pass)
-		return true
+		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "passed.no_rules")
 	}
 
 	row, rawRow, found, rowStatus, fromCache, readErr := h.loadRow(r.Context(), authID, pol.AnswersHeartbeats)
 	if !hp.freshAt(e.cfg.Clock()) {
-		h.cache.forget(authID)
-		defer req.finish(authID, seq, "passed.no_rules", "")
-		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
-		e.forwardHeartbeatBody(w, r, ctx, body, pass)
-		return true
+		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "passed.no_rules")
 	}
 	if found && rowStatus == edgeheartbeat.RowOK && row.Settled {
 		h.cache.forget(authID)
@@ -1262,11 +1288,7 @@ func (e *Edge) handleHeartbeatAnswer(
 		if row.Admission == "" {
 			upgraded, st := edgeheartbeat.ParseRowForAnswer(rawRow)
 			if st != edgeheartbeat.RowOK || upgraded == nil {
-				h.cache.forget(authID)
-				defer req.finish(authID, seq, "passed.row_unreadable", "")
-				ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
-				e.forwardHeartbeatBody(w, r, ctx, body, pass)
-				return true
+				return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "passed.row_unreadable")
 			}
 			h.cache.upgrade(authID, row, upgraded)
 			row = upgraded
@@ -1288,17 +1310,7 @@ func (e *Edge) handleHeartbeatAnswer(
 			req.finish(authID, seq, end, "")
 			return true
 		}
-		h.cache.forget(authID)
-		defer req.finish(authID, seq, end, "")
-		obsJob := &heartbeatJob{answer: make(chan heartbeatAnswer, 1)}
-		defer func() {
-			obsJob.deliver(heartbeatAnswer{missing: true})
-			h.forgetRowFromAnswer(<-obsJob.answer, authID)
-		}()
-		ctx := context.WithValue(r.Context(), verdictKey{}, seenVerdict)
-		ctx = context.WithValue(ctx, heartbeatJobKey{}, obsJob)
-		e.forwardHeartbeatBody(w, r, ctx, body, pass)
-		return true
+		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, seenVerdict, end)
 	}
 	if eligible {
 		req.heldBack = true

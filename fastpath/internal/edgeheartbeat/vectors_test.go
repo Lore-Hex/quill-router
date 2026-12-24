@@ -693,6 +693,7 @@ func TestStreamVectors(t *testing.T) {
 		t.Fatalf("expected at least 5 stream cases, got %d", len(f.StreamCases))
 	}
 	sawAboveHalfMS := false
+	sawReplayDistinctDeadline := false
 	for _, sc := range f.StreamCases {
 		t.Run(sc.Name, func(t *testing.T) {
 			row, st := ParseRowForAnswer(sc.Row.toSettleRow(t))
@@ -711,6 +712,11 @@ func TestStreamVectors(t *testing.T) {
 					return ep.Provider, ep.ModelID, ok
 				},
 			}
+			var (
+				heldSeq      int64
+				heldHash     string
+				heldDeadline time.Time
+			)
 			for _, step := range sc.Steps {
 				t.Run(step.Name, func(t *testing.T) {
 					req, err := ParseRequest([]byte(step.RequestBody))
@@ -750,14 +756,27 @@ func TestStreamVectors(t *testing.T) {
 						}
 						assertOwnerAskMatchesVector(t, hb, step.Expect.OwnerAsk)
 						if step.Expect.Accepted {
-							ownerDeadline, err := time.Parse(time.RFC3339Nano, step.OwnerDeadline)
+							candDeadline, err := time.Parse(time.RFC3339Nano, step.OwnerDeadline)
 							if err != nil {
 								t.Fatalf("parse owner_deadline %q: %v", step.OwnerDeadline, err)
 							}
-							if ownerDeadline.Nanosecond()%1_000_000 > 500_000 {
-								sawAboveHalfMS = true
+							effectiveDeadline := candDeadline
+							if heldSeq == step.Expect.Seq && heldHash == step.Expect.CanonicalHash {
+								if candDeadline.UnixMilli() == heldDeadline.UnixMilli() {
+									t.Fatalf("replay candidate deadline %s matches original %s",
+										step.OwnerDeadline, heldDeadline.Format(time.RFC3339Nano))
+								}
+								effectiveDeadline = heldDeadline
+								sawReplayDistinctDeadline = true
+							} else {
+								heldSeq = step.Expect.Seq
+								heldHash = step.Expect.CanonicalHash
+								heldDeadline = candDeadline
+								if candDeadline.Nanosecond()%1_000_000 > 500_000 {
+									sawAboveHalfMS = true
+								}
 							}
-							rep, err := AcceptReply(got.Seq, ownerDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
+							rep, err := AcceptReply(got.Seq, effectiveDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
 							if err != nil {
 								t.Fatalf("AcceptReply: %v", err)
 							}
@@ -782,6 +801,9 @@ func TestStreamVectors(t *testing.T) {
 	}
 	if !sawAboveHalfMS {
 		t.Fatal("expected at least one accepted stream step with a deadline above the half millisecond")
+	}
+	if !sawReplayDistinctDeadline {
+		t.Fatal("expected at least one replay stream step with a candidate deadline distinct from its original")
 	}
 }
 
