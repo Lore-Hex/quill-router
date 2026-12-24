@@ -222,10 +222,10 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
             total_weight = 0
             split_regions: set[str] = set()
             for entry in weighted:
-                if not isinstance(entry, dict):
-                    return UNREADABLE
-                link = entry.get("backendService")
                 # The API leaves a weight of 0 out of what it answers.
+                if not isinstance(entry, dict) or set(entry) | {"weight"} != {"backendService", "weight"}:
+                    return UNREADABLE
+                link = entry["backendService"]
                 weight = entry.get("weight", 0)
                 if not isinstance(link, str) or not link or type(weight) is not int or weight < 0:
                     return UNREADABLE
@@ -236,7 +236,7 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                 if regions is None or len(regions) != 1:
                     return UNREADABLE
                 split_regions.update(regions)
-            if total_weight <= 0 or len(split_regions) != 1:
+            if total_weight != 100 or len(split_regions) != 1:
                 return UNREADABLE
             return next(iter(split_regions))
         return UNREADABLE

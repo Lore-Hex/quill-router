@@ -1559,6 +1559,8 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
     for path in ("/v1/internal/gateway/settle", "/internal/gateway/settle"):
         check = _cp("down", "europe-west4", "gateway_settle", target_url=f"https://trustedrouter.com{path}")
         assert watchdog.control_plane_region(check, routes, {"europe-west4"}) == "us-central1"
+        checks = [_cp("up", "europe-west4", "gateway_authorize"), check]
+        assert watchdog.control_plane_per_region(checks, ["us-central1"], routes) == {"us-central1": "down"}
 
 
 def _replace_changed(text: str, old: str, new: str) -> str:
@@ -1616,6 +1618,12 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "zero-total-weight",
     "negative-weight",
     "null-weight",
+    "bool-weight",
+    "sum-under-100",
+    "sum-over-100",
+    "left-out-beside-50",
+    "extra-weight-key",
+    "zero-weight-without-backend",
     "missing-weighted-services",
     "only-v1-rule",
 ])
@@ -1627,6 +1635,7 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
     url_map = _split_url_map(50, 50)
+    weighted = url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]
     backends = {
         "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
         "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
@@ -1644,8 +1653,19 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     elif bad_case == "negative-weight":
         url_map = _split_url_map(101, -1)
     elif bad_case == "null-weight":
-        weighted = url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]
-        weighted[0]["weight"] = None
+        weighted[:] = [{**weighted[0], "weight": None}, {**weighted[1], "weight": 100}]
+    elif bad_case == "bool-weight":
+        weighted[:] = [{**weighted[0], "weight": 99}, {**weighted[1], "weight": True}]
+    elif bad_case == "sum-under-100":
+        weighted[0]["weight"] = 49
+    elif bad_case == "sum-over-100":
+        weighted[0]["weight"] = 51
+    elif bad_case == "left-out-beside-50":
+        del weighted[0]["weight"]
+    elif bad_case == "extra-weight-key":
+        weighted[:] = [{"backendService": weighted[0]["backendService"], "headerAction": {}}, {**weighted[1], "weight": 100}]
+    elif bad_case == "zero-weight-without-backend":
+        weighted[:] = [{"weight": 0}, {**weighted[1], "weight": 100}]
     elif bad_case == "missing-weighted-services":
         url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
     elif bad_case == "only-v1-rule":

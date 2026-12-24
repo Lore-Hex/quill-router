@@ -1010,6 +1010,10 @@ def test_configured_weight_replaces_measured_traffic_share(
         "no_weight": _url_map_json(0, 0),
         "one_left_out_of_50": _url_map_json(50, 0),
         "null_weight": _url_map_json(100, None, zero_left_out=False),
+        "bool_weight": _url_map_json(True, 99),  # type: ignore[arg-type]
+        "sum_over_100": _url_map_json(50, 51),
+        "extra_key": _url_map_json(100),
+        "no_backend": _url_map_json(100),
         "bad_timeout": _url_map_json(50, timeout_seconds="8"),
         "wrong_backend": {
             "hostRules": [{"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"}],
@@ -1034,6 +1038,10 @@ def test_configured_weight_replaces_measured_traffic_share(
     }
     [null_rule] = bad_maps["null_weight"]["pathMatchers"][0]["pathRules"]
     null_rule["routeAction"]["weightedBackendServices"][0]["weight"] = None
+    [extra_rule] = bad_maps["extra_key"]["pathMatchers"][0]["pathRules"]
+    extra_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    [no_backend_rule] = bad_maps["no_backend"]["pathMatchers"][0]["pathRules"]
+    no_backend_rule["routeAction"]["weightedBackendServices"][0] = {"weight": 0}
     for label, obj in bad_maps.items():
         sub = tmp_path / f"um_bad_{label}"
         sub.mkdir()

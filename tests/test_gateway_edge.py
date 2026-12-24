@@ -161,7 +161,7 @@ def test_other_edge_cutovers_preserve_gateway(tmp_path, edge):
     authorize = {
         "paths": ["/internal/gateway/authorize"],
         "routeAction": {"timeout": {"seconds": 24}, "weightedBackendServices": [
-            {"backendService": f"{BASE}/global/backendServices/trusted-router-control-backend", "weight": 0},
+            {"backendService": f"{BASE}/global/backendServices/trusted-router-control-backend"},
             {"backendService": f"{BASE}/global/backendServices/tr-fastpath-edge-backend", "weight": 100},
         ]},
     }
@@ -648,8 +648,9 @@ def test_split_settle_rule_through_all_python_callers(tmp_path, monkeypatch, cal
         "routeAction": {
             "timeout": {"seconds": 24},
             "weightedBackendServices": [
-                {"backendService": terminal_link, "weight": 100 - edge_weight},
-                {"backendService": edge_link, "weight": edge_weight},
+                # As the live map is read, a weight of 0 is left out.
+                {"backendService": link, **({"weight": weight} if weight else {})}
+                for link, weight in ((terminal_link, 100 - edge_weight), (edge_link, edge_weight))
             ],
         },
     }
