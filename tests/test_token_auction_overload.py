@@ -2682,14 +2682,100 @@ def test_pg_every_report_is_logged_with_its_status_and_whether_it_counted(
         f"grant_id={grant.grant_id} "
     )
     assert lines == [
-        start + "status_code=503 counted=True provider_account=False offer_paused=False",
-        start + "status_code=400 counted=False provider_account=False offer_paused=False",
-        start + "status_code=502 counted=True provider_account=True offer_paused=True",
-        start + "status_code=503 counted=False provider_account=False offer_paused=True",
+        start + "status_code=503 counted=True provider_account=False offer_status=live "
+        "threshold_reached=False",
+        start + "status_code=400 counted=False provider_account=False offer_status=live "
+        "threshold_reached=False",
+        start + "status_code=502 counted=True provider_account=True offer_status=live "
+        "threshold_reached=True",
+        start + "status_code=503 counted=False provider_account=False offer_status=paused "
+        "threshold_reached=False",
     ]
     # The gateway's free-text detail is stored, never logged, nor is the gateway.
     assert not any("words of a request" in r.getMessage() for r in caplog.records)
     assert not any("gw-1" in line for line in lines)
+
+
+def test_pg_the_report_is_logged_even_when_pausing_then_fails(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+
+    def broken_pause(*_a: Any, **_k: Any) -> Offer:
+        raise RuntimeError("book unavailable")
+
+    monkeypatch.setattr(env.book, "pause_offer", broken_pause)
+    with (
+        caplog.at_level(logging.INFO, logger="trusted_router.token_auction.overload"),
+        pytest.raises(RuntimeError, match="book unavailable"),
+    ):
+        watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502)
+
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("auction_overload.report ")
+    ] == [
+        f"auction_overload.report offer_id={offer.offer_id} provider={offer.provider} "
+        f"grant_id={grant.grant_id} status_code=502 counted=True provider_account=False "
+        "offer_status=live threshold_reached=True"
+    ]
+
+
+@pytest.mark.parametrize("broken", ["unparsable row", "failing read"])
+def test_pg_an_unreadable_cause_never_stops_the_pause(
+    env: _OverloadEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    broken: str,
+) -> None:
+    from trusted_router.token_auction import alerts, cooldown
+
+    messages: list[str] = []
+
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
+        messages.append(
+            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
+        )
+        return True
+
+    monkeypatch.setattr(alerts, "_send", capture)
+    if broken == "unparsable row":
+        # No check constrains status_codes, so a row the reader cannot parse is possible.
+        monkeypatch.setattr(
+            OverloadWatch,
+            "_count_window_reports",
+            lambda self, conn, offer_id, resume_event_id: (1, ("5o2",), 502, 0),
+        )
+    else:
+        # An error inside the database: only the savepoint is rolled back.
+        monkeypatch.setattr(
+            cooldown,
+            "PAUSE_CAUSE_SQL",
+            "SELECT no_such_column FROM auction_overload_pauses WHERE offer_id = %s",
+        )
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+
+    with caplog.at_level(logging.WARNING, logger=cooldown.log.name):
+        assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
+
+    current = env.book.get_offer(offer.offer_id)
+    assert current is not None and current.status is OfferStatus.PAUSED
+    assert len(_fetch_pauses(env.pool, offer.offer_id)) == 1
+    # The alert still goes out, without the cause it could not read.
+    assert messages == [
+        f"Pool offer turned off: {offer.provider} {offer.model} ({offer.grade}) "
+        "is paused by Pool after an upstream error"
+    ]
+    assert [
+        r.getMessage().split(" error_type=")[0]
+        for r in caplog.records
+        if r.name == cooldown.log.name
+    ] == [f"auction_cooldown.pause_cause_unreadable offer_id={offer.offer_id}"]
 
 
 def test_pg_pause_records_sorted_distinct_status_codes_and_last_status(

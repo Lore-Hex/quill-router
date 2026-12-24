@@ -296,7 +296,8 @@ class OverloadWatch:
                            SELECT COALESCE(max(event_id), 0)
                            FROM auction_events
                            WHERE kind = 'offer_resumed' AND offer_id = %s
-                       )
+                       ),
+                       provider
                 FROM auction_offers
                 WHERE offer_id = %s
                 """,
@@ -306,6 +307,7 @@ class OverloadWatch:
                 raise NotFoundError(f"offer {offer_id!r} does not exist")
             offer_status = OfferStatus(offer_row[0])
             resume_event_id = int(offer_row[1])
+            offer_provider = str(offer_row[2])
             counted = counts_when_live and offer_status is OfferStatus.LIVE
 
             conn.execute(
@@ -332,6 +334,25 @@ class OverloadWatch:
                 report_count, _, _, _ = self._count_window_reports(conn, offer_id, resume_event_id)
                 if report_count >= (1 if timed else self._threshold):
                     should_pause = True
+
+        # One line per stored report, written as soon as it is committed, so
+        # why an offer paused (or did not) is in the logs and not only in the
+        # exchange database; the pause itself is logged as pool.offer_turned_off.
+        # The gateway's detail is free text: only whether it named the
+        # provider's account is logged, and the gateway is not named.
+        logger.info(
+            "auction_overload.report offer_id=%s provider=%s grant_id=%s "
+            "status_code=%d counted=%s provider_account=%s offer_status=%s "
+            "threshold_reached=%s",
+            offer_id,
+            offer_provider,
+            grant_id,
+            status_code,
+            counted,
+            provider_account,
+            offer_status.value,
+            should_pause,
+        )
 
         if should_pause:
             def guard(conn: psycopg.Connection[Any], locked_offer: Offer) -> bool:
@@ -425,21 +446,6 @@ class OverloadWatch:
         if timed and offer and not offer_paused:
             with self._pool.connection() as conn:
                 offer_paused = offer.provider in cooldown.held_providers(conn)
-        # One line per report, so why an offer paused (or did not) is in the
-        # logs and not only in the exchange database. The gateway's detail is
-        # free text; only whether it named the provider's account is logged,
-        # and the gateway is not named.
-        logger.info(
-            "auction_overload.report offer_id=%s provider=%s grant_id=%s "
-            "status_code=%d counted=%s provider_account=%s offer_paused=%s",
-            offer_id,
-            offer.provider if offer is not None else "-",
-            grant_id,
-            status_code,
-            counted,
-            provider_account,
-            offer_paused,
-        )
         return OverloadOutcome(offer_id=offer_id, offer_paused=offer_paused)
 
     def pending_announcements(self) -> int:

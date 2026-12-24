@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from trusted_router.token_auction.alerts import PauseCause
 
 if TYPE_CHECKING:
     import psycopg
+
+log = logging.getLogger(__name__)
 
 
 def ready(conn: psycopg.Connection[Any]) -> bool:
@@ -28,21 +31,36 @@ def held_providers(conn: psycopg.Connection[Any]) -> list[str]:
     return [r[0] for r in rows]
 
 
+PAUSE_CAUSE_SQL = """SELECT p.status_codes, p.last_status_code, p.account_reports
+   FROM auction_overload_pauses p WHERE p.offer_id = %s AND p.resume_event_id = (
+       SELECT COALESCE(max(event_id), 0) FROM auction_events
+       WHERE kind = 'offer_resumed' AND offer_id = p.offer_id)"""
+
+
 def pause_cause(conn: psycopg.Connection[Any], offer_id: str) -> PauseCause | None:
     """What the gateways reported for the offer's error pause in its current live
-    period (the row the overload watch writes in the pausing transaction), or None."""
-    row = conn.execute(
-        """SELECT p.status_codes, p.last_status_code, p.account_reports
-           FROM auction_overload_pauses p WHERE p.offer_id = %s AND p.resume_event_id = (
-               SELECT COALESCE(max(event_id), 0) FROM auction_events
-               WHERE kind = 'offer_resumed' AND offer_id = p.offer_id)""", [offer_id],
-    ).fetchone()
-    if row is None:
+    period (the row the overload watch writes in the pausing transaction), or None.
+
+    Only the alert uses it, so it never raises: it reads in a savepoint, and a
+    read that fails or a row it cannot parse gives None, leaving the pause that
+    is being committed as it is.
+    """
+    try:
+        with conn.transaction():
+            row = conn.execute(PAUSE_CAUSE_SQL, [offer_id]).fetchone()
+        if row is None:
+            return None
+        codes = tuple(int(part) for part in str(row[0]).split(",") if part.strip())
+        return PauseCause(
+            status_codes=codes, last_status_code=int(row[1]), account_reports=int(row[2])
+        )
+    except Exception as exc:  # noqa: BLE001 - the alert's detail must never stop a pause
+        log.warning(
+            "auction_cooldown.pause_cause_unreadable offer_id=%s error_type=%s",
+            offer_id,
+            type(exc).__name__,
+        )
         return None
-    codes = tuple(int(part) for part in str(row[0]).split(",") if part.strip())
-    return PauseCause(
-        status_codes=codes, last_status_code=int(row[1]), account_reports=int(row[2])
-    )
 
 
 def has_timed_pause(conn: psycopg.Connection[Any], offer_id: str) -> bool:
