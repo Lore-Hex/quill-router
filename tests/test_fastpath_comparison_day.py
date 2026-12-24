@@ -2467,6 +2467,49 @@ def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
     assert _read_settle_size(lines)["whole"]
 
 
+@pytest.mark.parametrize(("first", "whole"), [(START, True), (START + 1, False), (START + 11 * MINUTE, False)])
+def test_a_process_from_before_a_size_has_written_by_its_start(first: int, whole: bool) -> None:
+    """Both files begin ten minutes before the size: without their beginning,
+    neither tells of the other's."""
+    lines = [*_settle_size(), _line(first, "b2", of="settle", held_back={}, answered=5),
+             _line(first + 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START - HOUR, first, first + 2 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    said = {fault for fault in found["first_of_them"] if fault.startswith("process b2 has no ")}
+    assert said == (set() if whole else {
+        f"process b2 has no {what} within ten minutes of {START - 10 * MINUTE}" for what in ("passes", "totals")})
+
+
+def test_the_first_passes_of_a_process_are_due_by_themselves() -> None:
+    """Its totals began in time, and its passes nine minutes after them."""
+    lines = [*_settle_size(), _line(START + 10 * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 20 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + 19 * MINUTE, START + 21 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["first_of_them"] == [f"process b2 has no passes within ten minutes of {START + MINUTE}"]
+    assert not found["whole"] and not found["counts"]
+
+
+@pytest.mark.parametrize(("first", "whole"), [(9, True), (8, False)])
+def test_a_process_has_no_totals_from_before_it_started(first: int, whole: bool) -> None:
+    lines = [*_settle_size(), _line(START + first * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 12 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + 9 * MINUTE, START + 9 * MINUTE, START + 12 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("before it started" in fault for fault in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize("word", ["gap.not_marked", "gap.other", "failed.other", "failed.pamic", "same"])
+def test_a_size_takes_no_numbered_line_of_an_end_that_the_edge_has_not(word: str) -> None:
+    """One past the last totals is of a process that was ended by force, and
+    would say so of itself alone."""
+    found = _read_settle_size([*_settle_size(), _apart(1, word, "gwa-x", of="settle")])
+    assert not found["whole"] and not found["counts"]
+    assert any(f"unknown settle apart end {word!r}" in fault for fault in found["first_of_them"]), found
+
+
 def test_what_a_process_writes_after_a_size_is_not_of_it() -> None:
     passes = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 30 * MINUTE)
     found = _read_settle_size(_settle_size(), passes={"a1": passes})
@@ -2513,10 +2556,10 @@ def _pass_line(process: str = "a1", began: int = 17, at: int = 18, totals: str =
 
 @pytest.mark.parametrize(
     "text",
-    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line(totals=""),
+    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line("c3", 19), _pass_line(totals=""),
      _pass_line(totals='{"passes":3,"added":{"1":3}'), _pass_line().split("totals=")[0],
      _pass_line().replace(" settle ", " heartbeat ")],
-    ids=["nothing", "no line", "a name", "another start", "no totals", "cut totals", "cut before totals", "heartbeats"],
+    ids=["nothing", "no line", "a name", "another start", "before its start", "no totals", "cut totals", "cut before totals", "heartbeats"],
 )
 def test_passes_that_are_not_whole_are_no_evidence(text: str) -> None:
     """A line that was cut off may be the only one of its process."""

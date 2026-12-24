@@ -279,10 +279,10 @@ def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: p
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     [text] = re.findall(r"^To stop, set (`TR_FASTPATH_SETTLE_MARK_WORKSPACES`.*?), in `scripts/deploy/fastpath_lists\.sh`",
                         runbook, re.M | re.S)
-    lists, percents = text.split('`""`, and')
-    stopped = {name: "" for name in re.findall(r"`(TR_\w+)`", lists)}
-    stopped |= {name: "0" for name in re.findall(r"`(TR_\w+)`", percents)}
-    assert set(stopped) == {f"TR_FASTPATH_{of}_MARK_{what}" for of in ("SETTLE", "HEARTBEAT") for what in ("WORKSPACES", "PERCENT")}
+    stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
+               for name in re.findall(r"`(TR_\w+)`", names)}
+    assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")
+                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))}
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)

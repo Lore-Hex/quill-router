@@ -3280,7 +3280,8 @@ auditor writes it, and a retry of it gets the same win from Python. That is all
 that is done in a hurry. The route goes back to weight `0` only for a fault
 that passing a settle on would have too, and a node goes back to an older
 release only after this stop, by "The way back" of "Raising the settle route
-weight", which has what must hold before it.
+weight" and, while `TR_FASTPATH_EDGE_HEARTBEATS` is on, step 5 of "Raising the
+heartbeat route weight", which have what must hold before it.
 
 ## Turning the fleet audit on
 

@@ -234,6 +234,7 @@ TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
     r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
+SETTLE_APART_WORDS = frozenset(word for word in SETTLE_WORDS if word.split(".")[0] in APART["settle"])
 ONE_APART = re.compile(
     r"(?<!\S)(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
@@ -414,6 +415,8 @@ def read_passes(lines: Iterable[str]) -> dict[str, Passes]:
         if said is None or not whole:
             raise ValueError(f"passes line {number}: not a whole line of a process's settle passes")
         process, began, at = said.group(1), int(said.group(2)), int(said.group(3))
+        if at < began:
+            raise ValueError(f"passes line {number}: process {process} wrote it before it started")
         if read.setdefault(process, Passes(began, [])).began != began:
             raise ValueError(f"passes line {number}: process {process} started at two times")
         read[process].at.append(at)
@@ -427,12 +430,15 @@ def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Li
     its passes. It writes both each minute, from its start to its end."""
     found = []
     for process in sorted(passes.keys() | totals.keys()):
-        began, passed = passes.get(process, Passes(start - SILENT - 1, []))
+        began, passed = passes.get(process, Passes(0, []))
         written = {"passes": sorted(passed), "totals": sorted(line.at for line in totals.get(process, ()))}
+        if written["totals"] and written["totals"][0] < began:
+            found.append(f"process {process} has totals at {written['totals'][0]}, before it started")
         for of, other in (("passes", "totals"), ("totals", "passes")):
             due = [at for at in written[of] if start - SILENT <= at < end]
-            if start - SILENT <= began < end:
-                due.append(began)
+            # The files begin ten minutes before the size, and so may a process have.
+            if began < end:
+                due.append(max(began, start - SILENT))
             for at in sorted(due):
                 near = bisect.bisect_left(written[other], at - SILENT)
                 if near == len(written[other]) or written[other][near] > at + SILENT:
@@ -488,6 +494,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     want_metric = METRIC[of]
     want_apart = APART_LINE.get(of)
     want_diff = DIFF_LINE[of]
+    apart_words = APART["heartbeat"] if of == "heartbeat" else SETTLE_APART_WORDS if of == "settle" and size else ()
 
     for raw in lines:
         text = raw.rstrip("\r\n")
@@ -537,8 +544,8 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
             _, process, word, num_str, authorization = m_apart.groups()
             proc_instances[process].add(instance)
             num = int(num_str)
-            if of == "heartbeat" and word not in APART["heartbeat"]:
-                faults.add(f"process {process} has unknown heartbeat apart end {word!r}")
+            if apart_words and word not in apart_words:
+                faults.add(f"process {process} has unknown {of} apart end {word!r}")
             elif num <= 0:
                 faults.add(f"process {process} has invalid {word} number {num}")
             else:
@@ -553,8 +560,8 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                 _, process, word, num_str, authorization = m_any.groups()
                 faults.add(f"line of {want_apart} for process {process} {word} number {num_str} has no instance")
                 num = int(num_str)
-                if of == "heartbeat" and word not in APART["heartbeat"]:
-                    faults.add(f"process {process} has unknown heartbeat apart end {word!r}")
+                if apart_words and word not in apart_words:
+                    faults.add(f"process {process} has unknown {of} apart end {word!r}")
                 elif num > 0:
                     existing = apart[process, word].get(num)
                     if existing is not None and existing != authorization:
