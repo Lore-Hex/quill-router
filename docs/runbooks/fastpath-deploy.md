@@ -1151,7 +1151,8 @@ the configured weight from `$HOME/.tr-settle-weight/configured_weight.txt`
 written above, passing `--previous-end` from
 `$HOME/.tr-settle-weight/last_hour_end.txt` (omit `prev_end` and
 `--previous-end` only on the first hour of the first step, on the first hour
-after a way back, and on the first hour after a prescribed restart, and omit
+after a way back, and on the first hour after a prescribed restart, which also
+takes `--restart-journal "$HOME/.tr-settle-weight/restart_journal.json"`; omit
 `--compare` at weight `0`) and
 `--way-back "$HOME/.tr-settle-weight/way_back.txt"`, and recording
 the hour's end to `$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`.
@@ -1432,7 +1433,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   any prescribed restart. That prescribed restart starts
   both continuity chains afresh: read the fresh pool (`--start` at that hour
   boundary) without `--previous-end`, and read its first hourly read likewise
-  without `--previous-end`. Pass `--restart-journal
+  without `--previous-end` and with the pool's `--restart-journal`. Pass
+  `--restart-journal
   "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
   40-hex release the roll took, read from `fastpath_release` in
   `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool
@@ -1603,7 +1605,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   five-minute lookback. That prescribed restart starts both continuity chains
   afresh: read the fresh pool (`--start` at that hour boundary) without
   `--previous-end`, and read its first hourly read likewise without
-  `--previous-end`. Pass `--restart-journal
+  `--previous-end` and with the pool's `--restart-journal`. Pass
+  `--restart-journal
   "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
   40-hex release the roll took, read from `fastpath_release` in
   `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool

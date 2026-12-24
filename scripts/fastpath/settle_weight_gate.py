@@ -10,6 +10,9 @@
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
         --journal FILE... [--compare FILE...]
 
+The first hour after a restart takes --restart-journal too, with no --release:
+it then knows of the same replaced processes as the pool that starts with it.
+
 Each journal, restart-journal, or compare FILE is one `gcloud logging read
 --format=json` output.
 Each backend's load balancer evidence is one JSON object file per hour on the
@@ -242,6 +245,7 @@ class SystemdStart:
     ts_raw: str
     text: str
     invocation_id: str
+    qualifies: bool = False
 
 
 @dataclass(frozen=True)
@@ -1464,14 +1468,15 @@ def read_restart_journal(
     *,
     start_ms: int,
     nodes: Sequence[str],
-    release: str,
+    release: str | None,
     min_restart_ms: int | None = None,
     ramp_min_restart_ms: int | None = None,
 ) -> dict[str, SystemdStart]:
     """Require at least one systemd start line for --nodes naming release in
     (S - 65m, S - 5m], at or after ramp_min_restart_ms when given, and at or
     after min_restart_ms when given. Return each listed node's systemd starts in
-    that window keyed by INVOCATION_ID.
+    that window keyed by INVOCATION_ID, each saying if it met all of that.
+    Without release (an hour read) no start is required.
 
     Entries on nodes not in --nodes strictly before S - 5m are skipped; any
     entry on an unlisted node at or after S - 5m is refused. Entries on listed
@@ -1481,7 +1486,7 @@ def read_restart_journal(
     INVOCATION_ID) is refused.
     """
     allowed_nodes = set(nodes)
-    expected_release_msg = _systemd_start_message(release)
+    expected_release_msg = _systemd_start_message(release) if release is not None else None
     start_ns = start_ms * 1_000_000
     window_start_ns = start_ns - SIXTY_FIVE_MINUTES_NS
     window_end_ns = start_ns - FIVE_MINUTES_NS
@@ -1492,7 +1497,6 @@ def read_restart_journal(
     in_window_any = 0
     in_window = 0
     in_ramp = 0
-    qualifying = 0
 
     for idx, _insert_id, ts_ns, ts_raw, node, text, payload in _parse_journal_envelope(
         entries,
@@ -1512,21 +1516,22 @@ def read_restart_journal(
 
         if window_start_ns < ts_ns <= window_end_ns:
             in_window_any += 1
+            qualifies = False
+            if text == expected_release_msg:
+                in_window += 1
+                if ramp_min_restart_ns is None or ts_ns >= ramp_min_restart_ns:
+                    in_ramp += 1
+                    qualifies = min_restart_ns is None or ts_ns >= min_restart_ns
             starts_by_id[inv_id] = SystemdStart(
                 node=node,
                 ts_ns=ts_ns,
                 ts_raw=ts_raw,
                 text=text,
                 invocation_id=inv_id,
+                qualifies=qualifies,
             )
-            if text == expected_release_msg:
-                in_window += 1
-                if ramp_min_restart_ns is None or ts_ns >= ramp_min_restart_ns:
-                    in_ramp += 1
-                    if min_restart_ns is None or ts_ns >= min_restart_ns:
-                        qualifying += 1
 
-    if qualifying == 0:
+    if release is not None and not any(s.qualifies for s in starts_by_id.values()):
         w_lo = format_utc_ms(start_ms - SIXTY_FIVE_MINUTES_MS)
         w_hi = format_utc_ms(start_ms - FIVE_MINUTES_MS)
         if in_window > 0:
@@ -1870,6 +1875,16 @@ def read_journal(
         raise Refused(
             f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
         )
+
+    # A start that qualifies the pool must have made a process that served in it:
+    # one that failed before it served anything vouches for no other.
+    if release is not None and restart_systemd_starts is not None:
+        serving_ids = {pass_by_proc[proc][0].invocation_id for proc in active_pass_procs}
+        if not any(s.qualifies and inv_id in serving_ids for inv_id, s in restart_systemd_starts.items()):
+            raise Refused(
+                f"no process that served in the read was made by a --restart-journal start that names "
+                f"--release {release!r} and meets every bound"
+            )
 
     # Every process a node ran around the span, as (start, stop, stopped
     # cleanly): stop is its last=1 line's at_ms, or at least E for one still
@@ -2505,8 +2520,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--handoff is only valid for --scope pool")
             if args.ramp is not None:
                 raise Refused("--ramp is only valid for --scope pool")
-            if args.restart_journal is not None:
-                raise Refused("--restart-journal is only valid with --start on --scope pool")
             if args.release is not None:
                 raise Refused("--release is only valid with --start on --scope pool")
             if args.way_back is None:
@@ -2589,7 +2602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if args.applied is not None:
                 if args.restart_journal is not None:
-                    raise Refused("--restart-journal is only valid with --start on --scope pool")
+                    raise Refused("--restart-journal is not valid with --applied")
                 if args.release is not None:
                     raise Refused("--release is only valid with --start on --scope pool")
                 a0_ms, a1_ms, a0_raw, a1_raw = parse_applied_window(args.applied, "--applied")
@@ -2761,7 +2774,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         restart_systemd_starts: dict[str, SystemdStart] | None = None
         if args.restart_journal is not None:
-            assert args.release is not None
             restart_systemd_starts = read_restart_journal(
                 read_log_files([args.restart_journal]),
                 start_ms=wide_start_ms,

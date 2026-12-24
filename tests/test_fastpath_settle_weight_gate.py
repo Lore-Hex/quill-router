@@ -549,6 +549,16 @@ def _steady_compare(
     ]
 
 
+def _leading_invocation_id(journal_path: Path, node: str) -> str:
+    """The invocation id of the first process whose passes the journal has on node."""
+    for entry in json.loads(journal_path.read_text(encoding="utf-8")):
+        if entry["labels"].get("compute.googleapis.com/resource_name") == node:
+            found = entry["jsonPayload"].get("_SYSTEMD_INVOCATION_ID")
+            if isinstance(found, str) and "settle pass total: " in entry["jsonPayload"]["MESSAGE"]:
+                return found
+    return _next_invocation_id()
+
+
 def _run_gate(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -742,7 +752,16 @@ def _run_gate(
             first_node = nodes.split(",")[0] or NODES[0]
             rj_path = tmp_path / "restart_journal.json"
             rj_path.write_text(
-                json.dumps([_systemd_start_entry(first_node, wide_start_val - 10 * MINUTE, release=rj_release)]),
+                json.dumps(
+                    [
+                        _systemd_start_entry(
+                            first_node,
+                            wide_start_val - 10 * MINUTE,
+                            release=rj_release,
+                            invocation_id=_leading_invocation_id(journal_path, first_node),
+                        )
+                    ]
+                ),
                 encoding="utf-8",
             )
             argv.extend(["--restart-journal", str(rj_path)])
@@ -1275,7 +1294,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     j_path = tmp_path / "j_f3.json"
     j_path.write_text(json.dumps(_steady_journal(500, 500)), encoding="utf-8")
     rj_path = tmp_path / "rj_f3.json"
-    rj_path.write_text(json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]), encoding="utf-8")
+    rj_path.write_text(json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")]), encoding="utf-8")
 
     empty_direct = tmp_path / "empty_direct.json"
     empty_direct.write_text(json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8")
@@ -2860,8 +2879,8 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "five minutes after the last systemd start that came with the release, so the old binary's start lines "
         "fall before the read's five-minute lookback. That prescribed restart starts both continuity chains "
         "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end`, and read its "
-        "first hourly read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` "
+        "first hourly read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass "
+        "`--restart-journal \"$HOME/.tr-settle-weight/restart_journal.json\"` "
         "and `--release COMMIT` (the 40-hex release the roll "
         "took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it) on every "
         "`--start` pool read so the script verifies the restart, and at weights `5`, `50`, and `100` (closing "
@@ -2890,7 +2909,7 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
     new_start = new_sys + 1_000
     p2_10 = _steady_journal(50, 50, start_ms=START_MS, end_ms=END_MS)[8:]
     j_at_10 = [
-        _systemd_start_entry(NODES[0], old_sys),
+        _systemd_start_entry(NODES[0], old_sys, process="p1"),
         _systemd_start_entry(NODES[0], new_sys, process="new1"),
         _start_pass_entry(NODES[0], "new1", new_start),
         _pass_entry(NODES[0], "new1", new_start, START_MS - 30_000, added={"le_5ms": 0}),
@@ -2942,7 +2961,16 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         _settle_entry(NODES[0], "new2", END_MS + 30_000, totals={"arrived": 100, "same": 100}),
     ] + p2_10
     c_ex, o_ex, err_ex = _run_gate(
-        tmp_path, capsys, weight=1, scope="pool", start=START_ISO, end=END_ISO, edge_lb=[], other_lb=[], journal=j_exact
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        restart_journal=[_systemd_start_entry(NODES[0], exact_sys, process="new2")],
+        edge_lb=[],
+        other_lb=[],
+        journal=j_exact,
     )
     assert c_ex == 0 and o_ex is not None, err_ex
 
@@ -3824,7 +3852,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     cmp_h1 = _steady_compare(start_ms=START_MS, end_ms=END_MS)
     j_pool = _steady_journal(500, 500, start_ms=START_MS, end_ms=end_2h_ms)
     cmp_pool = _steady_compare(start_ms=START_MS, end_ms=end_2h_ms)
-    rj_pool = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
+    rj_pool = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")]
 
     fixtures: dict[str, Any] = {
         "url_map": _url_map_json(50),
@@ -5055,8 +5083,8 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
         "with `--nodes` naming only the nodes that serve, as for any prescribed restart. That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first "
-        "hourly read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "hourly read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass "
+        "`--restart-journal \"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit "
         "that pinned it) on every `--start` pool read so the script verifies the restart, and at "
         "weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from "
@@ -5170,6 +5198,7 @@ def test_unclean_stop_restart_rule_clears_lookback(
         scope="pool",
         start=START_ISO,
         end=END_ISO,
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE, process="new")],
         edge_lb=[],
         other_lb=[],
         journal=slice_journal(boundary_journal, START_MS, END_MS) + p2_h1,
@@ -6200,8 +6229,8 @@ def test_prescribed_restart_resets_both_continuity_chains(
     reset_sentence = (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
-        "read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass "
+        "`--restart-journal \"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit "
         "that pinned it) on every `--start` pool read so the script verifies the restart, and at "
         "weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from "
@@ -9019,16 +9048,16 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     # Exact (S - 65m, S - 5m] boundaries for S = 10:00:00Z.
     clean_j = _steady_journal(500, 500)
     boundary_cases: tuple[tuple[str, list[dict[str, Any]], int], ...] = (
-        ("at_s_minus_5m", [_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE)], 0),
+        ("at_s_minus_5m", [_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE, process="p1")], 0),
         ("at_s_minus_5m_plus_1ms", [_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE + 1)], 2),
         ("at_s_minus_65m", [_systemd_start_entry(NODES[0], START_MS - 65 * MINUTE)], 2),
-        ("at_s_minus_65m_plus_1ms", [_systemd_start_entry(NODES[0], START_MS - 65 * MINUTE + 1)], 0),
+        ("at_s_minus_65m_plus_1ms", [_systemd_start_entry(NODES[0], START_MS - 65 * MINUTE + 1, process="p1")], 0),
         (
             "outside_entries_ignored_when_valid_present",
             [
                 _systemd_start_entry(NODES[0], START_MS - 65 * MINUTE),
-                _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE),
-                _systemd_start_entry(NODES[1], START_MS - 5 * MINUTE + 1),
+                _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1"),
+                _systemd_start_entry(NODES[1], START_MS - 5 * MINUTE + 1, process="p2"),
             ],
             0,
         ),
@@ -9037,7 +9066,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
             "other_node_before_s_minus_5m_ignored_when_listed_node_present",
             [
                 _systemd_start_entry("tr-fastpath-99", START_MS - 15 * MINUTE),
-                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE),
+                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE, process="p2"),
             ],
             0,
         ),
@@ -9045,7 +9074,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
             "other_node_outside_window_ignored",
             [
                 _systemd_start_entry("tr-fastpath-99", START_MS - 70 * MINUTE),
-                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE),
+                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE, process="p2"),
             ],
             0,
         ),
@@ -9053,7 +9082,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
             "other_node_at_s_minus_5m_refused",
             [
                 _systemd_start_entry("tr-fastpath-99", START_MS - 5 * MINUTE),
-                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE),
+                _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE, process="p2"),
             ],
             2,
         ),
@@ -9171,7 +9200,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     assert rc_full == 2 and out_full is None and "100000" in err_full
 
     # --restart-journal is refused with --applied (pool and closing) and on --scope hour.
-    valid_rj = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
+    valid_rj = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")]
     a_spec = "2026-12-22T10:20:00Z,2026-12-22T10:20:30Z"
     a0_ms = gate.parse_utc_ms("2026-12-22T10:20:00Z")
     a1_p_ms = gate.parse_utc_ms("2026-12-22T10:20:30Z") + 5 * MINUTE
@@ -9216,8 +9245,9 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
         other_lb=[],
         journal=clean_j,
         restart_journal=valid_rj,
+        release=TEST_RELEASE,
     )
-    assert rc_hr == 2 and out_hr is None and "--restart-journal" in err_hr
+    assert rc_hr == 2 and out_hr is None and "--release" in err_hr
 
     # Runbook restart journal read command writes a file the script accepts,
     # and step 5 names --restart-journal on --start pool commands and checks.
@@ -9247,7 +9277,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     sbin.mkdir()
     fixture_path = work / "rj_fixture.json"
     fixture_path.write_text(
-        json.dumps([_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE)]),
+        json.dumps([_systemd_start_entry(NODES[0], START_MS - 5 * MINUTE, process="p1")]),
         encoding="utf-8",
     )
     (sbin / "gcloud").write_text(
@@ -9706,7 +9736,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         end=hour3_iso,
         handoff=w5_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=j_r19,
@@ -9729,7 +9759,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         end=END_ISO,
         handoff=bound_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_w5_j,
@@ -9745,7 +9775,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         end=END_ISO,
         handoff=bound_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_w5_j,
@@ -9764,8 +9794,8 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         end=END_ISO,
         handoff=bound_handoff,
         restart_journal=[
-            _systemd_start_entry(NODES[0], b1_plus_5m - 1),
-            _systemd_start_entry(NODES[1], b1_plus_5m),
+            _systemd_start_entry(NODES[0], b1_plus_5m - 1, process="p1"),
+            _systemd_start_entry(NODES[1], b1_plus_5m, process="p2"),
         ],
         edge_lb=[],
         other_lb=[],
@@ -9785,7 +9815,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
             start=START_ISO,
             end=END_ISO,
             handoff=None,
-            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
             edge_lb=[],
             other_lb=[],
             journal=j_w,
@@ -9801,7 +9831,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
             start=START_ISO,
             end=END_ISO,
             handoff=f"{other_w},2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
-            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
             edge_lb=[],
             other_lb=[],
             journal=j_w,
@@ -9818,7 +9848,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
             end=END_ISO,
             previous_end=START_ISO,
             handoff=f"{weight},2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
-            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
             edge_lb=[],
             other_lb=[],
             journal=j_w,
@@ -9835,7 +9865,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         end=END_ISO,
         handoff="1,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_w1_j,
@@ -9850,7 +9880,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         end=END_ISO,
         handoff=None,
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_w1_j,
@@ -9882,7 +9912,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         next_applied=next_spec,
         handoff=w5_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=close_w5_j,
@@ -9900,7 +9930,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         next_applied=next_spec,
         handoff=bound_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=close_w5_j,
@@ -9917,7 +9947,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
         start=START_ISO,
         next_applied=next_spec,
         handoff=bound_handoff,
-        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1)],
+        restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m - 1, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=close_w5_j,
@@ -9939,7 +9969,7 @@ def test_start_pool_handoff_binds_restart_to_held_weight(
             scope="pool",
             start=START_ISO,
             next_applied=next_spec,
-            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m)],
+            restart_journal=[_systemd_start_entry(NODES[0], b1_plus_5m, process="p1")],
             edge_lb=[],
             other_lb=[],
             journal=close_w5_j,
@@ -10001,7 +10031,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
         scope="pool",
         start=START_ISO,
         end=END_ISO,
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, message=exact_release_msg)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, message=exact_release_msg, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_j,
@@ -10056,7 +10086,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
             end=END_ISO,
             restart_journal=[
                 non_match_rj,
-                _systemd_start_entry(NODES[0], START_MS - 8 * MINUTE, message=exact_release_msg),
+                _systemd_start_entry(NODES[0], START_MS - 8 * MINUTE, message=exact_release_msg, process="p1"),
             ],
             edge_lb=[],
             other_lb=[],
@@ -10282,7 +10312,7 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
         _pass_entry(NODES[0], "p1_old", started, t_stop_mid, added={"le_5ms": 200}, last=1),
         _settle_entry(NODES[0], "p1_old", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
         _settle_entry(NODES[0], "p1_old", t_stop_mid, totals={"arrived": 200, "same": 200}, last=1),
-        _systemd_start_entry(NODES[0], t_start_new),
+        _systemd_start_entry(NODES[0], t_start_new, process="p1"),
         _start_pass_entry(NODES[0], "p1_new", t_start_new),
         _pass_entry(NODES[0], "p1_new", t_start_new, b0_ms - 30_000, added={"le_5ms": 150}),
         _pass_entry(NODES[0], "p1_new", t_start_new, b1_p_ms + 30_000, added={"le_5ms": 150}),
@@ -10467,7 +10497,7 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
         start=START_ISO,
         next_applied=b_spec,
         handoff="5,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=start_close_no_5m,
@@ -10494,7 +10524,7 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
         start=START_ISO,
         next_applied=b_spec,
         handoff="5,2026-12-22T09:44:30Z,2026-12-22T09:45:00Z",
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=start_close_ok,
@@ -10690,7 +10720,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         hi_ns = (w_end + tail_min * MINUTE) * 1_000_000
         return [e for e in entries if lo_ns <= gate.parse_utc_ns(e["timestamp"]) <= hi_ns]
 
-    c1_old_restart = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)]
+    c1_old_restart = [_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")]
     rc_c1_pool, out_c1_pool, err_c1_pool = _run_gate(
         tmp_path,
         capsys,
@@ -10788,7 +10818,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         _settle_entry(NODES[1], "p2", hour3_ms + 30_000, totals={"arrived": 350, "same": 350}),
         _settle_entry(NODES[1], "p2", c1_next_b1_p + 5 * MINUTE + 30_000, totals={"arrived": 350, "same": 350}),
     ]
-    c2_rj = [_systemd_start_entry(NODES[0], c2_restart_ms)]
+    c2_rj = [_systemd_start_entry(NODES[0], c2_restart_ms, process="p1")]
 
     rc_c2_pool, out_c2_pool, err_c2_pool = _run_gate(
         tmp_path,
@@ -10985,7 +11015,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
     ho_ramp = "2026-12-22T09:44:00Z,2026-12-22T09:44:30Z"
     ho_at_r1_tail = "2026-12-22T09:44:30Z,2026-12-22T09:45:00Z"
     ho_before_r1_tail = "2026-12-22T09:44:29.999Z,2026-12-22T09:45:00Z"
-    ho_rj = [_systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:50:00Z"))]
+    ho_rj = [_systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:50:00Z"), process="p1")]
     clean_start_j = _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)
 
     for w in (5, 50, 100):
@@ -11131,7 +11161,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         end=END_ISO,
         ramp=rj_ramp,
         handoff=None,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=w1_start_j,
@@ -11147,7 +11177,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         end=END_ISO,
         ramp=rj_ramp,
         handoff=None,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=w1_start_j,
@@ -11166,8 +11196,8 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         ramp=rj_ramp,
         handoff=None,
         restart_journal=[
-            _systemd_start_entry(NODES[0], r1_plus_5m - 1),
-            _systemd_start_entry(NODES[1], r1_plus_5m),
+            _systemd_start_entry(NODES[0], r1_plus_5m - 1, process="p1"),
+            _systemd_start_entry(NODES[1], r1_plus_5m, process="p2"),
         ],
         edge_lb=[],
         other_lb=[],
@@ -11205,7 +11235,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         next_applied=b_spec,
         ramp=rj_ramp,
         handoff=None,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=w1_start_close_j,
@@ -11223,7 +11253,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         next_applied=b_spec,
         ramp=rj_ramp,
         handoff=None,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=w1_start_close_j,
@@ -11241,7 +11271,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         end=END_ISO,
         handoff="5,2026-12-22T09:45:00Z,2026-12-22T09:45:00Z",
         ramp=rj_ramp,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_start_j,
@@ -11257,7 +11287,7 @@ def test_ramp_binds_pool_evidence_and_runbook_lifecycle(
         end=END_ISO,
         handoff="5,2026-12-22T09:45:00Z,2026-12-22T09:45:00Z",
         ramp=rj_ramp,
-        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1)],
+        restart_journal=[_systemd_start_entry(NODES[0], r1_plus_5m - 1, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=clean_start_j,
@@ -11667,7 +11697,7 @@ def test_start_pool_refuses_systemd_start_within_five_minutes_before_start(
     b_spec = "2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
     b0_ms = gate.parse_utc_ms("2026-12-22T11:20:00Z")
     b1_p_ms = gate.parse_utc_ms("2026-12-22T11:20:30Z") + 5 * MINUTE
-    rj_0954 = [_systemd_start_entry(NODES[0], s_10_ms - 6 * MINUTE)]
+    rj_0954 = [_systemd_start_entry(NODES[0], s_10_ms - 6 * MINUTE, process="p1")]
 
     def make_restarted_journal(
         sys_at_ms: int,
@@ -11775,7 +11805,7 @@ def test_start_pool_refuses_systemd_start_within_five_minutes_before_start(
         scope="pool",
         start=HOUR2_ISO,
         end=HOUR2_END_ISO,
-        restart_journal=[_systemd_start_entry(NODES[0], t_0957)],
+        restart_journal=[_systemd_start_entry(NODES[0], t_0957, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
@@ -12361,7 +12391,7 @@ def test_way_back_flag_required_on_positive_pools_and_refuses_old_ramp(
         50, 50, start_ms=r0_ms, end_ms=b1_p_ms, narrow_start_ms=r1_p_ms, narrow_end_ms=b0_ms, compare_close=True
     )
     st_j = _steady_journal(500, 500, start_ms=HOUR2_END_MS, end_ms=hour3_ms)
-    st_rj = [_systemd_start_entry(NODES[0], HOUR2_END_MS - 10 * MINUTE)]
+    st_rj = [_systemd_start_entry(NODES[0], HOUR2_END_MS - 10 * MINUTE, process="p1")]
     missing_wb = tmp_path / "absent_way_back.txt"
 
     # Missing --way-back is refused (exit 2) at every positive weight, on both
@@ -12737,7 +12767,7 @@ def test_start_pool_leading_process_requires_restart_journal_match(
     # process started at 09:57:05 with its own systemd line lost from --journal.
     # Ordinary and closing --start 10:00 pool reads must both refuse naming
     # node, process, and started_ms.
-    rj_0952 = [_systemd_start_entry(NODES[0], t_0952)]
+    rj_0952 = [_systemd_start_entry(NODES[0], t_0952, process="p1")]
     j_lead_0957 = make_leading_journal(t_0957_05)
     for w in (0, 1, 50):
         rc_r, out_r, err_r = _run_gate(
@@ -12783,7 +12813,7 @@ def test_start_pool_leading_process_requires_restart_journal_match(
         scope="pool",
         start=HOUR2_ISO,
         end=HOUR2_END_ISO,
-        restart_journal=[_systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:57:00Z"))],
+        restart_journal=[_systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:57:00Z"), process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
@@ -12833,7 +12863,7 @@ def test_start_pool_leading_process_requires_restart_journal_match(
         scope="pool",
         start=s_10_iso,
         end=e_11_iso,
-        restart_journal=[_systemd_start_entry(NODES[0], s_minus_5m)],
+        restart_journal=[_systemd_start_entry(NODES[0], s_minus_5m, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=j_lead_0957,
@@ -12884,7 +12914,7 @@ def test_start_pool_leading_process_requires_restart_journal_match(
     # carrying new_lead's id, is ignored by read_restart_journal and cannot
     # excuse the leading process at 09:57:05Z.
     rj_with_late = [
-        _systemd_start_entry(NODES[0], t_0952),
+        _systemd_start_entry(NODES[0], t_0952, process="p1"),
         _systemd_start_entry(NODES[0], gate.parse_utc_ms("2026-12-22T09:57:00Z"), process="new_lead"),
     ]
     rc_late_rj, out_late_rj, err_late_rj = _run_gate(
@@ -13274,7 +13304,7 @@ def test_pool_read_refuses_restart_at_or_after_start_and_hour_keeps_gap(
         previous_end=None,
         handoff=None,
         ramp=ramp_spec,
-        restart_journal=[_systemd_start_entry(NODES[0], st_restart - 1_000)],
+        restart_journal=[_systemd_start_entry(NODES[0], st_restart - 1_000, process="p1")],
         edge_lb=[],
         other_lb=[],
         journal=_steady_journal(500, 500, start_ms=END_MS, end_ms=HOUR2_END_MS),
@@ -13302,7 +13332,7 @@ def test_unlisted_node_systemd_start_refused_in_journal(
 
     t_0957 = START_MS - 3 * MINUTE
     t_1015 = START_MS + 15 * MINUTE
-    rj_0954 = [_systemd_start_entry(NODES[0], START_MS - 6 * MINUTE)]
+    rj_0954 = [_systemd_start_entry(NODES[0], START_MS - 6 * MINUTE, process="p1")]
     clean_j = _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)
 
     for unlisted_at in (t_0957, t_1015):
@@ -13705,7 +13735,7 @@ def test_pre_bound_restart_recovered_by_second_restart_at_or_after_bound(
     assert rc_ap == 2 and out_ap is None and "p_1122" in err_ap
 
     # With only the 11:22 restart, --start 12:00 is refused (before 11:25:30).
-    rj_1122_only = [_systemd_start_entry(NODES[0], t_1122)]
+    rj_1122_only = [_systemd_start_entry(NODES[0], t_1122, process="p_1122")]
     j_1122 = make_pool_journal_with_proc("p_1122", t_1122 + 1_000)
     rc_before, out_before, err_before = _run_gate(
         tmp_path,
@@ -13728,8 +13758,8 @@ def test_pre_bound_restart_recovered_by_second_restart_at_or_after_bound(
     # (alongside the 11:22 line) and the 11:40 process is in --journal, --start
     # 12:00 is accepted.
     rj_with_1140 = [
-        _systemd_start_entry(NODES[0], t_1122),
-        _systemd_start_entry(NODES[0], t_1140),
+        _systemd_start_entry(NODES[0], t_1122, process="p_1122"),
+        _systemd_start_entry(NODES[0], t_1140, process="p_1140"),
     ]
     j_1140 = make_pool_journal_with_proc("p_1140", t_1140 + 1_000)
     rc_after, out_after, err_after = _run_gate(
@@ -14459,7 +14489,7 @@ def test_restart_journal_refuses_unlisted_node(
     close_j = _steady_journal(
         500, 500, start_ms=START_MS, end_ms=b1_p_ms, narrow_start_ms=START_MS, narrow_end_ms=b0_ms, compare_close=True
     )
-    listed_start = _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE)
+    listed_start = _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, process="p1")
     unlisted_ignored = (
         ("in_window_with_listed", [_systemd_start_entry("tr-fastpath-99", START_MS - 15 * MINUTE), listed_start]),
         ("outside_early_with_listed", [_systemd_start_entry("tr-fastpath-99", START_MS - 70 * MINUTE), listed_start]),
@@ -15157,7 +15187,7 @@ def test_node_replaced_under_new_name_runbook_sentence_and_recovery(
         _settle_entry(node19, "p19", t_0957, totals={"arrived": 100, "same": 100}, last=1),
     ]
     j_10 = n19_drain + steady_pair(START_MS, END_MS, "p20_old", p20_start)
-    rj_0950 = [_systemd_start_entry(node21, t_0950)]
+    rj_0950 = [_systemd_start_entry(node21, t_0950, process="p21")]
 
     # 10:00 pool without node 19 refuses node 19's final totals as unlisted.
     rc_unlisted, out_unlisted, err_unlisted = _run_gate(
@@ -15219,7 +15249,7 @@ def test_node_replaced_under_new_name_runbook_sentence_and_recovery(
         start=HOUR2_ISO,
         end=HOUR2_END_ISO,
         nodes=f"{node20},{node21}",
-        restart_journal=[_systemd_start_entry(node20, t_1010)],
+        restart_journal=[_systemd_start_entry(node20, t_1010, process="p20_new")],
         edge_lb=[],
         other_lb=[],
         journal=j_11_after,
@@ -15606,6 +15636,27 @@ def test_journal_and_restart_journal_lookback_catch_early_intervening_activity(
             )
             assert rc_rec == 0 and out_rec is not None, (mode_lbl, rep_lbl, err_rec)
 
+            # The pool's first hour reads the same journal. Given the pool's
+            # --restart-journal it knows of the same replacement; without it, a
+            # replacement whose systemd start is only there cannot be known.
+            for hour_rj in ([_systemd_start_entry(NODES[0], t_0954_59, release=TEST_RELEASE, process="p_recovered")], None):
+                rc_h1, out_h1, err_h1 = _run_gate(
+                    tmp_path,
+                    capsys,
+                    weight=0,
+                    scope="hour",
+                    start=START_ISO,
+                    end=END_ISO,
+                    restart_journal=hour_rj,
+                    edge_lb=[],
+                    other_lb=[],
+                    journal=make_pre_replaced_journal(old_entries, rep_started_ms=rep_started_ms),
+                )
+                if hour_rj is None and rep_lbl == "sys_before_5m":
+                    assert rc_h1 == 2 and out_h1 is None, (mode_lbl, rep_lbl)
+                else:
+                    assert rc_h1 == 0 and out_h1 is not None, (mode_lbl, rep_lbl, err_h1)
+
     # Also accepted with --compare when p_old's pre-lookback settles line
     # appears in --compare (with last=1 or last=0) as well as --journal.
     for cmp_last in (1, 0):
@@ -15687,6 +15738,66 @@ def test_journal_and_restart_journal_lookback_catch_early_intervening_activity(
     assert "--restart-journal-start" not in step5
 
 
+def test_pool_needs_a_serving_process_made_by_a_qualifying_start(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A start of the pinned release that failed before serving vouches for no
+    other process: the pool wants a start that meets every bound and made a
+    process that served in it, on ordinary and closing reads alike."""
+    b_spec = "2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
+    b0_ms = gate.parse_utc_ms("2026-12-22T11:20:00Z")
+    b1_p_ms = gate.parse_utc_ms("2026-12-22T11:20:30Z") + 5 * MINUTE
+    # p1 and p2 started at S - 10 minutes, before the read, so neither needs a
+    # systemd line of its own.
+    failed = _systemd_start_entry(NODES[0], START_MS - 7 * MINUTE)
+    served = _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE, process="p2")
+    ramp_end_at_8 = f"{_ms_to_iso(START_MS - 14 * MINUTE)},{_ms_to_iso(START_MS - 13 * MINUTE)}"
+
+    def read(restart_journal: list[dict[str, Any]], *, ramp: str | None = "AUTO", closing: bool = False) -> Any:
+        if closing:
+            return _run_gate(
+                tmp_path,
+                capsys,
+                weight=1,
+                configured_weight=5,
+                closing=True,
+                scope="pool",
+                start=START_ISO,
+                next_applied=b_spec,
+                handoff=None,
+                restart_journal=restart_journal,
+                edge_lb=[],
+                other_lb=[],
+                journal=_steady_journal(500, 500, end_ms=b1_p_ms, narrow_end_ms=b0_ms, compare_close=True),
+            )
+        return _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            ramp=ramp,
+            restart_journal=restart_journal,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(500, 500),
+        )
+
+    for closing in (False, True):
+        for restart_journal, want in (([failed], 2), ([served], 0), ([failed, served], 0)):
+            rc, out, err = read(restart_journal, closing=closing)
+            if want == 0:
+                assert out is not None and rc != 2, (closing, err)
+            else:
+                assert rc == 2 and out is None and "no process that served" in err, (closing, err)
+
+    # The start that made p2 is before the ramp's bound (09:52), the one that
+    # meets it (09:53) served nothing: neither will do for the other.
+    rc, out, err = read([failed, served], ramp=ramp_end_at_8)
+    assert rc == 2 and out is None and "no process that served" in err, err
+
+
 def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -15714,7 +15825,7 @@ def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(
         end=END_ISO,
         ramp=None,
         way_back=wb_1210,
-        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=OLD_RELEASE)],
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=OLD_RELEASE, process="p1")],
         release=OLD_RELEASE,
         edge_lb=[],
         other_lb=[],
@@ -15913,7 +16024,7 @@ def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(
     (state / "last_hour_end.txt").write_text(f"{END_ISO}\n", encoding="utf-8")
     (state / "journal.json").write_text(json.dumps(_steady_journal(0, 0)), encoding="utf-8")
     (state / "restart_journal.json").write_text(
-        json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=TEST_RELEASE)]),
+        json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=TEST_RELEASE, process="p1")]),
         encoding="utf-8",
     )
     res_w0_ref = subprocess.run(  # noqa: S603
@@ -15937,7 +16048,7 @@ def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(
         json.dumps(_steady_journal(0, 0, start_ms=h13_ms, end_ms=h14_ms)), encoding="utf-8"
     )
     (state / "restart_journal.json").write_text(
-        json.dumps([_systemd_start_entry(NODES[0], h13_ms - 10 * MINUTE, release=TEST_RELEASE)]),
+        json.dumps([_systemd_start_entry(NODES[0], h13_ms - 10 * MINUTE, release=TEST_RELEASE, process="p1")]),
         encoding="utf-8",
     )
     res_w0_ok = subprocess.run(  # noqa: S603
