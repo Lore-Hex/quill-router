@@ -1140,8 +1140,8 @@ synchronous holds, through `settle_atomic`.
   A statement that matches no row is that lease's failed commit, whatever the
   others did: the member re-reads that lease and acknowledges none of its
   records.
-- Winners are stored packed, one row per lease per commit, interleaved in
-  the lease's row and deleted only with it. A row-deletion policy removes
+- Winners are stored packed, one row per lease per commit that has any,
+  interleaved in the lease's row and deleted only with it. A row-deletion policy removes
   the row, and its packs with it, 7 days after the lease has closed with no
   pack's work pending. Spanner's policies delete on a timestamp column, so
   the row's is set when both have happened, and a lease with a pack whose

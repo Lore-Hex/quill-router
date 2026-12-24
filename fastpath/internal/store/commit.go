@@ -502,8 +502,8 @@ func (r CommitRequest) validate() error {
 // lease it commits, it advances the version by one, stores the progress,
 // books and returns the money in log order against the row as read in the
 // transaction (applyMoney), so a raise an owner or a front door made since
-// the member loaded the lease is kept, and stores the holds and one pack of
-// the winners, each of whose holds goes with it. S, once stored, does not
+// the member loaded the lease is kept, and stores the holds and, if it has
+// winners, one pack of them, each of whose holds goes with it. S, once stored, does not
 // change; a winner from the drain log needs it stored by an earlier commit,
 // since the drain log is applied only once S is durable. Then, for each
 // workspace,
@@ -636,9 +636,13 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 					[]string{"workspace_id", "lease_id", "chunk_seq", "holds"},
 					[]any{r.Ref.Workspace, r.Ref.LeaseID, c.Seq, c.Holds}))
 			}
-			mutations = append(mutations, spanner.Insert("tr_lease_winners",
-				[]string{"workspace_id", "lease_id", "commit_version", "pack", "winner_count"},
-				[]any{r.Ref.Workspace, r.Ref.LeaseID, out[i].NewVersion, bodies[i], int64(len(r.Winners))}))
+			// Most commits move a lease's progress alone. A pack of no winner
+			// would have no work, and a transaction more to say so.
+			if len(r.Winners) > 0 {
+				mutations = append(mutations, spanner.Insert("tr_lease_winners",
+					[]string{"workspace_id", "lease_id", "commit_version", "pack", "winner_count"},
+					[]any{r.Ref.Workspace, r.Ref.LeaseID, out[i].NewVersion, bodies[i], int64(len(r.Winners))}))
+			}
 		}
 		workspaces := make([]string, 0, len(shards))
 		for w := range shards {
