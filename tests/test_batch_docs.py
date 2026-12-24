@@ -114,8 +114,12 @@ def test_batch_docs_publish_drop_in_contract(client: TestClient) -> None:
     assert '<link rel="canonical" href="https://trustedrouter.com/docs/batch">' in response.text
     assert "This model is only available through the Batch API." in response.text
     assert "Does TrustedRouter support the OpenRouter Batch API?" in response.text
-    assert "POST /api/beta/batches" in response.text
-    assert "GET /api/beta/batches/{id}" in response.text
+    contract = _section(_page(client), "Drop-in contract for unsealed batches")
+    assert [_words(title) for title in contract.select("h3")] == [
+        "POST /api/beta/batches",
+        "GET /api/beta/batches/{id}",
+        "Response or error per item",
+    ]
     endpoints = _section(_page(client), "Four supported batch endpoints.")
     assert [_words(entry) for entry in endpoints.select("li")] == [
         "/v1/chat/completions",
@@ -239,10 +243,13 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
     client: TestClient,
 ) -> None:
     soup = _page(client)
-    assert (
-        "When native execution is enabled for an unsealed batch on an eligible direct route, "
-        "TrustedRouter uses that provider's Batch API and applies its published discount."
-    ) in _words(_section(soup, "Submit many requests. Poll one batch."))
+    opening = _section(soup, "Submit many requests. Poll one batch.")
+    assert _words(opening.find_all("p")[1]) == (
+        "Outside Pool, batch items use the same attested authorization, routing, fallback, and "
+        "integer billing as ordinary inference. When native execution is enabled for an unsealed "
+        "batch on an eligible direct route, TrustedRouter uses that provider's Batch API and applies "
+        "its published discount."
+    )
 
     offer = _section(soup, "Use the provider's real Batch API.")
     eyebrow = offer.find(class_="eyebrow")
@@ -255,15 +262,15 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
     ) in _words(offer)
 
     assert _text(_card_titled(soup, "No silent privacy downgrade"))[1:] == [
-        "Native provider Batch APIs retain prompt and output content. TrustedRouter therefore keeps "
-        "sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and Broadcast-enabled "
-        "jobs on the ordinary enclave-managed path, and Pool orders in Pool."
+        "Native provider Batch APIs retain prompt and output content. Outside Pool, TrustedRouter "
+        "therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and "
+        "Broadcast-enabled jobs on the ordinary enclave-managed path. Pool orders stay in Pool."
     ]
     assert _text(_card_titled(soup, "Native discount eligibility"))[1:] == [
         "Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% "
-        "discount when native execution is enabled. A sealed batch never does. Managed fallback "
-        "and providers without a verified native discount use normal route pricing. Read returned "
-        "usage instead of assuming every item was discounted."
+        "discount when native execution is enabled. A sealed batch never does. Outside Pool, managed "
+        "fallback and providers without a verified native discount use normal route pricing. Read "
+        "returned usage instead of assuming every item was discounted."
     ]
 
 
@@ -492,11 +499,12 @@ SEALED_CARDS = {
         "but the loss cannot be confirmed, the unfinished batch stays unavailable until storage "
         "deletes it. To replace a lost batch, seal the requests again and submit a new batch.",
         "Charges are given back on request, as credit to the workspace that paid them. An encrypted "
-        "Pool order has its own cases and its own time limit. For other sealed batches there are "
-        "two cases: every charge for a batch given up with its key, and the charge for an item "
-        "whose answer is an error although it was charged, as can happen with batch_item_not_run. "
-        "What comes back is what the batch took from the workspace's credits. For an item that ran "
-        "on your own provider key, that is TrustedRouter's fee, if there was one.",
+        "Pool order has its own cases, its own time limit, and its own way to ask.",
+        "The rules and steps below are for sealed batches without a pool block. There are two cases: "
+        "every charge for a batch given up with its key, and the charge for an item whose answer is "
+        "an error although it was charged, as can happen with batch_item_not_run. What comes back is "
+        "what the batch took from the workspace's credits. For an item that ran on your own provider "
+        "key, that is TrustedRouter's fee, if there was one.",
         "The workspace's owner asks support, signed in, under Billing and credits. Name the "
         "workspace, and settle everything about one batch in one request. Ask soon: the records of "
         "an item's charge can be deleted from 30 days after it was charged. Never send the job "

@@ -2870,7 +2870,7 @@ _POOL_DOCS_PAGE = PublicPage(
     title="Pool: Batch Inference at Auction Prices",
     description=(
         "Send a batch with a capability grade, highest price and deadline. "
-        "Pool runs it when the minute auction meets your limit, or at once "
+        "Pool can run it when the minute auction meets your limit, or at once "
         "with Pool Instant."
     ),
 )

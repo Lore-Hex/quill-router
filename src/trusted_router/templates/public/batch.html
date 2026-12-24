@@ -8,7 +8,7 @@
     <span class="eyebrow">OpenRouter-compatible Batch API</span>
     <h2>Submit many requests. Poll one batch.</h2>
     <p>TrustedRouter implements the OpenRouter inline Batch API shape at <code>/api/beta/batches</code>. Existing integrations can switch the hostname and API key without uploading a JSONL file. A batch sent this way is unsealed: your client sends it over TLS, and the attested gateway encrypts prompts and outputs before storing them. To seal each request on your own machine, see <a href="#sealed-batches">Sealed batches</a>.</p>
-    <p>Batch items use the same attested authorization, routing, fallback, and integer billing as ordinary inference. When native execution is enabled for an unsealed batch on an eligible direct route, TrustedRouter uses that provider's Batch API and applies its published discount.</p>
+    <p>Outside Pool, batch items use the same attested authorization, routing, fallback, and integer billing as ordinary inference. When native execution is enabled for an unsealed batch on an eligible direct route, TrustedRouter uses that provider's Batch API and applies its published discount.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Create and poll, unsealed</span><span>Python</span></div>
@@ -103,7 +103,7 @@ print(batch["results"])</code></pre>
   <div class="marketing-card">
     <span class="card-label">Guardrails</span>
     <h3>No silent privacy downgrade</h3>
-    <p>Native provider Batch APIs retain prompt and output content. TrustedRouter therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and Broadcast-enabled jobs on the ordinary enclave-managed path, and Pool orders in Pool.</p>
+    <p>Native provider Batch APIs retain prompt and output content. Outside Pool, TrustedRouter therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and Broadcast-enabled jobs on the ordinary enclave-managed path. Pool orders stay in Pool.</p>
   </div>
 </section>
 
@@ -243,7 +243,8 @@ with TrustedRouter(api_key=key) as client:
       <span class="card-label">Key loss</span>
       <h3>When a sealing key is lost</h3>
       <p>Only running gateways hold private sealing keys. A key is lost when every gateway holding it stops and no hand-off to another gateway can complete, or when its holders can no longer report that they hold it. The gateway treats a key as lost no sooner than two hours after the last report, and it may give up a batch later than that. If it gives up your unfinished batch, a read answers <code>410 sealing_key_lost</code> while the loss record is stored and there is no signed final summary. You get no answers, even for items that finished. If a signed final summary is written later, the batch can be read as usual. If the key is gone but the loss cannot be confirmed, the unfinished batch stays unavailable until storage deletes it. To replace a lost batch, seal the requests again and submit a new batch.</p>
-      <p>Charges are given back on request, as credit to the workspace that paid them. An {{ encrypted_pool_order }} has its own cases and its own time limit. For other sealed batches there are two cases: every charge for a batch given up with its key, and the charge for an item whose answer is an error although it was charged, as can happen with <code>batch_item_not_run</code>. What comes back is what the batch took from the workspace's credits. For an item that ran on your own provider key, that is TrustedRouter's fee, if there was one.</p>
+      <p>Charges are given back on request, as credit to the workspace that paid them. An {{ encrypted_pool_order }} has its own cases, its own time limit, and its own way to ask.</p>
+      <p>The rules and steps below are for sealed batches without a <code>pool</code> block. There are two cases: every charge for a batch given up with its key, and the charge for an item whose answer is an error although it was charged, as can happen with <code>batch_item_not_run</code>. What comes back is what the batch took from the workspace's credits. For an item that ran on your own provider key, that is TrustedRouter's fee, if there was one.</p>
       <p>The workspace's owner asks <a href="/support">support</a>, signed in, under Billing and credits. Name the workspace, and settle everything about one batch in one request. Ask soon: the records of an item's charge can be deleted from 30 days after it was charged. Never send the job file, a key, or any content.</p>
       <ul class="check-list">
         <li>For a batch given up with its key, read it again an hour or more after the first <code>410 sealing_key_lost</code>, and within 28 days after you created it. If the answer is the same, send the batch id and the number of its requests. If you do not know the number, or it is too late for the second read, ask anyway</li>
@@ -259,7 +260,7 @@ with TrustedRouter(api_key=key) as client:
   <div class="marketing-grid two">
     <div class="marketing-card">
       <h3>Native discount eligibility</h3>
-      <p>Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% discount when native execution is enabled. A sealed batch never does. Managed fallback and providers without a verified native discount use normal route pricing. Read returned usage instead of assuming every item was discounted.</p>
+      <p>Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% discount when native execution is enabled. A sealed batch never does. Outside Pool, managed fallback and providers without a verified native discount use normal route pricing. Read returned usage instead of assuming every item was discounted.</p>
     </div>
     <div class="marketing-card">
       <h3>Current beta limits</h3>
