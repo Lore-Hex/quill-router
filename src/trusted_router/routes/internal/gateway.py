@@ -5197,8 +5197,14 @@ def _settle_gateway_authorization(
             "cache_read_input_tokens": cache_read,
             "cache_creation_input_tokens": cache_creation,
         })
+        # Activity and outbox replay use the sanitized dict captured before pricing.
+        settle_body["cache_read_input_tokens"] = cache_read
+        settle_body["cache_creation_input_tokens"] = cache_creation
+        settle_body.pop("cached_input_tokens", None)
+        settle_body.pop("cached_tokens", None)
     cache_creation_1h = body.cache_creation_1h_count
     if (body.cache_creation_1h_input_tokens or 0) > cache_creation:
+        settle_body["cache_creation_1h_input_tokens"] = cache_creation
         logger.warning("gateway.settle cache_creation_1h_input_tokens clamped to cache creation total")
     if user_model_pair is not None:
         uncached_input = total_input

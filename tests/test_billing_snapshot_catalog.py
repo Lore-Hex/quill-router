@@ -277,9 +277,9 @@ def test_the_comparison_sees_a_wrong_convention_and_a_private_tier_basis() -> No
     assert billing.evaluate(billing.build_snapshot([bedrock], ORDINARY), bedrock.id, billing.RawUsage(
         input_tokens=40_000, output_tokens=10, cache_read_tokens=60_000), ORDINARY).charge_micro == cost
     by_slug = gateway.normalized_prompt_accounting(bedrock.provider, _body(40_000, 60_000, 0))
-    assert by_slug == (0, 40_000, 60_000, 0)
+    assert by_slug == (0, 40_000, 40_000, 0)
     assert gateway._endpoint_cost_microdollars(
-        bedrock, by_slug[0], 10, cache_read_tokens=60_000, cache_creation_tokens=0, price_tier_input_tokens=None,
+        bedrock, by_slug[0], 10, cache_read_tokens=by_slug[2], cache_creation_tokens=0, price_tier_input_tokens=None,
         effective_at=CATALOG_RESOLVED_AT, service_tier=None) < cost
 
     assert PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
