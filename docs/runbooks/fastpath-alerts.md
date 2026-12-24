@@ -1249,6 +1249,12 @@ takes more.
    write is conditional on the version its member read.
 3. Before restarting anything that hangs, take a goroutine dump (below):
    a restart erases what the hang was waiting on.
+4. If the region's auditors, or its Pub/Sub, may have been down for near the
+   31 days that the `auditor` subscription keeps a message, start none before
+   the fast path's owner has looked at the region's open and draining leases. A
+   lease whose last records expired closes without their charges, and no alert
+   says so (`docs/design/fast-admission-and-batched-settlement.md` section 4.8,
+   Retention).
 
 ### The auditor's commit watchdog
 
