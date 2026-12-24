@@ -13501,8 +13501,11 @@ def test_closing_read_tail_restart_accepted_and_in_span_restart_refused(
         *,
         new_proc: str,
         include_tail_settle: bool = True,
+        sys_at_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         old_start = a0_ms - 10 * MINUTE
+        if sys_at_ms is None:
+            sys_at_ms = max(stop_at_ms, restart_at_ms - 1_000)
         entries: list[dict[str, Any]] = [
             _pass_entry(NODES[0], "p1", old_start, a0_ms - 30_000, added={"le_5ms": 50}),
             _pass_entry(NODES[0], "p1", old_start, a1_p_ms + 30_000, added={"le_5ms": 50}),
@@ -13515,7 +13518,7 @@ def test_closing_read_tail_restart_accepted_and_in_span_restart_refused(
         entries.extend([
             _pass_entry(NODES[0], "p1", old_start, stop_at_ms, added={"le_5ms": 100}, last=1),
             _settle_entry(NODES[0], "p1", stop_at_ms, totals={"arrived": 100, "same": 100}, last=1),
-            _systemd_start_entry(NODES[0], max(stop_at_ms, restart_at_ms - 1_000), process=new_proc),
+            _systemd_start_entry(NODES[0], sys_at_ms, process=new_proc),
             _start_pass_entry(NODES[0], new_proc, restart_at_ms),
         ])
         if restart_at_ms < b1_p_ms:
@@ -13645,7 +13648,7 @@ def test_closing_read_tail_restart_accepted_and_in_span_restart_refused(
         ramp=a_spec,
         edge_lb=[],
         other_lb=[],
-        journal=make_closing_journal_with_restart(b1_p_ms - 1, b1_p_ms, new_proc="p_after_gap"),
+        journal=make_closing_journal_with_restart(b1_p_ms - 1, b1_p_ms, new_proc="p_after_gap", sys_at_ms=b1_p_ms),
     )
     assert rc_gap == 2 and out_gap is None, err_gap
     assert "coverage gap" in err_gap and str(b1_p_ms - 1) in err_gap and str(b1_p_ms) in err_gap
@@ -15796,6 +15799,48 @@ def test_pool_needs_a_serving_process_made_by_a_qualifying_start(
     # meets it (09:53) served nothing: neither will do for the other.
     rc, out, err = read([failed, served], ramp=ramp_end_at_8)
     assert rc == 2 and out is None and "no process that served" in err, err
+
+
+@pytest.mark.parametrize(("sys_at_ms", "want"), [
+    (START_MS - 1, "between --start minus 5 minutes and --start"),
+    (START_MS, "within pool span"),
+    (START_MS + 100, "within pool span"),
+    (END_MS - 1, "within pool span"),
+])
+def test_a_pool_is_held_to_systemds_start_of_a_process_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], sys_at_ms: int, want: str,
+) -> None:
+    """Another node's start qualifies the pool; this one's process matches its
+    systemd start by invocation id, and says that it began before the pool."""
+    qualifies = _systemd_start_entry(NODES[1], START_MS - 10 * MINUTE, process="p2")
+    start = _systemd_start_entry(NODES[0], sys_at_ms, process="new_p")
+    started_ms = START_MS - 100
+    steady = [
+        e for e in _steady_journal(500, 500) if e["labels"]["compute.googleapis.com/resource_name"] == NODES[1]
+    ]
+    old = [
+        _pass_entry(NODES[0], "old_p", START_MS - 9 * MINUTE, started_ms, added={"le_5ms": 10}, last=1),
+        _settle_entry(NODES[0], "old_p", started_ms, totals={"arrived": 10, "same": 10}, last=1),
+    ]
+    new = [
+        _start_pass_entry(NODES[0], "new_p", started_ms),
+        _pass_entry(NODES[0], "new_p", started_ms, END_MS - 30_000, added={"le_5ms": 500}),
+        _pass_entry(NODES[0], "new_p", started_ms, END_MS + 30_000, added={"le_5ms": 500}),
+        _settle_entry(NODES[0], "new_p", END_MS + 30_000, totals={"arrived": 500, "same": 500}),
+    ]
+    rc, out, err = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        restart_journal=[qualifies],
+        edge_lb=[],
+        other_lb=[],
+        journal=[*steady, *old, start, *new],
+    )
+    assert rc == 2 and out is None and NODES[0] in err and want in err, err
 
 
 def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(

@@ -1400,9 +1400,9 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   later), and any file at 100,000 entries is refused. Every restart within a
   pool, planned or not, starts the step again (on a `--scope pool` read,
   closing reads included, any process of a node in `--nodes` whose `started_ms`
-  is within the read's span, at or after the read's start `S` and before the
-  read's end (`B1 + 5 minutes` on a closing read, `E` otherwise), refuses the
-  read with exit `2`, while a process started at or after the read's end, in
+  or systemd start line is within the read's span, at or after the read's start
+  `S` and before the read's end (`B1 + 5 minutes` on a closing read, `E`
+  otherwise), refuses the read with exit `2`, while a process started at or after the read's end, in
   the read's tail, does not refuse it; the coverage rules are unchanged, so an
   old process that stopped before the end still leaves a gap that refuses the
   read). When a restart within a closing read's span refuses it, take the way
@@ -1493,8 +1493,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   and `SYSLOG_IDENTIFIER` `systemd`), with at least one naming `--release`
   (`Started fastpath.service - TrustedRouter fast admission node (COMMIT).`) in
   `(S - 65 minutes, S - 5 minutes]`; entries outside that interval are ignored
-  for qualification, and `--restart-journal` is refused without `--start` or on
-  `--scope hour`. On any `--start S` pool read (closing reads included),
+  for qualification, and `--restart-journal` is refused without `--start`,
+  but for the first `--scope hour` read after a prescribed restart. On any `--start S` pool read (closing reads included),
   `--journal` must also hold no systemd `Started fastpath.service` line for a
   node in `--nodes` at a time `T` with `S - 5 minutes < T < S` (a start at
   exactly `S - 5 minutes` is allowed). On any read, a node not in `--nodes`
@@ -1557,8 +1557,8 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   checked. A process without its start line or without a clean stop (`last=1`)
   that is not still running fails the read; on `--scope pool`
   (closing reads included), any process of a node in `--nodes` whose
-  `started_ms` is within the read's span, at or after the read's start `S`
-  (`A0` on an apply pool, `--start` on a restarted pool) and before the read's
+  `started_ms` or systemd start line is within the read's span, at or after the
+  read's start `S` (`A0` on an apply pool, `--start` on a restarted pool) and before the read's
   end (`B1 + 5 minutes` on a closing read, `E` otherwise), refuses the read
   (exit `2`), while a process started at or after the read's end, in the read's
   tail, does not refuse it (the coverage rules are unchanged: an old process

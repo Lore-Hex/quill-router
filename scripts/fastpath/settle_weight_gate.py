@@ -1858,6 +1858,14 @@ def read_journal(
                     f"{format_utc_ms(s_start)!r} (started_ms={s_start}), "
                     f"within pool span [{format_utc_ms(start_ms)!r}, {format_utc_ms(end_ms)!r})"
                 )
+        # By systemd's own time too: it is not the process's, and the two may be
+        # on either side of the span's start or end.
+        for start in sorted(journal_starts_by_id.values(), key=lambda s: (s.node, s.ts_ns)):
+            if start_ns <= start.ts_ns < end_ns:
+                raise Refused(
+                    f"node {start.node} has a fastpath.service systemd start at {start.ts_raw!r}, "
+                    f"within pool span [{format_utc_ms(start_ms)!r}, {format_utc_ms(end_ms)!r})"
+                )
 
     active_pass_procs: set[str] = set()
     active_settle_procs: set[str] = set()

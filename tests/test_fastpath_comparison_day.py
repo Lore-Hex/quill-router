@@ -1246,7 +1246,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert (
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
-        "read likewise without `--previous-end`. Pass `--restart-journal "
+        "read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
         "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the "
         "commit that pinned it) on every `--start` pool read so the script verifies the "
@@ -1281,8 +1281,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     ) in flat_step5
     assert (
         "Every restart within a pool, planned or not, starts the step again (on a `--scope pool` read, "
-        "closing reads included, any process of a node in `--nodes` whose `started_ms` is within the "
-        "read's span, at or after the read's start `S` and before the read's end (`B1 + 5 minutes` on "
+        "closing reads included, any process of a node in `--nodes` whose `started_ms` or systemd start "
+        "line is within the read's span, at or after the read's start `S` and before the read's end (`B1 + 5 minutes` on "
         "a closing read, `E` otherwise), refuses the read with exit `2`, while a process started at or "
         "after the read's end, in the read's tail, does not refuse it; the coverage rules are "
         "unchanged, so an old process that stopped before the end still leaves a gap that refuses the "
@@ -1310,7 +1310,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "with `--nodes` naming only the nodes that serve, as for any prescribed restart. That "
         "prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly read "
-        "likewise without `--previous-end`. Pass `--restart-journal "
+        "likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
         "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex release "
         "the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned "
         "it) on every `--start` pool read so the script verifies the restart, and at weights `5`, `50`, "
