@@ -388,7 +388,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'manage-reservation',
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
     '', 'pricing', 'models', 'providers', 'leaderboard', 'blog', 'docs', 'trust', 'status',
-    'choose', 'marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
+    'choose', 'marketplace', 'providers/marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
     'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens',
     'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
