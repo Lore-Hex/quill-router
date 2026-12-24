@@ -984,12 +984,19 @@ def test_configured_weight_replaces_measured_traffic_share(
     weight_block = next(b for b in blocks if "url-maps describe trusted-router-control-map" in b)
     assert "--global --project=quill-cloud-proxy --format=json" in weight_block
 
-    for ok_w, left_out in ((0, True), (0, False), (1, True), (5, True), (50, True), (100, True), (100, False)):
-        sub = tmp_path / f"um_ok_{ok_w}_{left_out}"
+    for ok_w, left_out, edge_first in (
+        (0, True, False), (0, False, False), (1, True, False), (5, True, False), (50, True, False),
+        (100, True, False), (100, False, False), (0, True, True), (5, True, True), (100, True, True),
+    ):
+        sub = tmp_path / f"um_ok_{ok_w}_{left_out}_{edge_first}"
         sub.mkdir()
         sbin = sub / "bin"
         sbin.mkdir()
-        payload = json.dumps(_url_map_json(ok_w, zero_left_out=left_out))
+        url_map = _url_map_json(ok_w, zero_left_out=left_out)
+        if edge_first:
+            [ok_rule] = url_map["pathMatchers"][0]["pathRules"]
+            ok_rule["routeAction"]["weightedBackendServices"].reverse()
+        payload = json.dumps(url_map)
         (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
         (sbin / "gcloud").chmod(0o755)
         (sbin / "python3").symlink_to(sys.executable)
@@ -1012,6 +1019,8 @@ def test_configured_weight_replaces_measured_traffic_share(
         "null_weight": _url_map_json(100, None, zero_left_out=False),
         "bool_weight": _url_map_json(True, 99),  # type: ignore[arg-type]
         "float_weight": _url_map_json(50.0, 50),  # type: ignore[arg-type]
+        "false_weight": _url_map_json(100, False, zero_left_out=False),
+        "float_zero_weight": _url_map_json(100, 0.0, zero_left_out=False),  # type: ignore[arg-type]
         "below_0": _url_map_json(-1, 101),
         "over_100": _url_map_json(101, -1),
         "sum_over_100": _url_map_json(50, 51),

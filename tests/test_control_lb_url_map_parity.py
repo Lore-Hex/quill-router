@@ -629,6 +629,8 @@ def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests
         "negative-weight",
         "bool-weight",
         "float-weight",
+        "false-weight",
+        "float-zero-weight",
         "no-weights",
         "null-weight",
         "weight-without-backend",
@@ -696,6 +698,9 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
     elif bad_case == "float-weight":
         settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
         settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case in ("false-weight", "float-zero-weight"):
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 100
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = False if bad_case == "false-weight" else 0.0
     elif bad_case == "no-weights":
         del settle_rule["routeAction"]["weightedBackendServices"][0]["weight"]
     elif bad_case == "null-weight":
@@ -974,6 +979,8 @@ def test_rollout_with_terminal_switch_off_discards_split_settle_and_heartbeat(
         "negative-weight",
         "bool-weight",
         "float-weight",
+        "false-weight",
+        "float-zero-weight",
         "no-weights",
         "null-weight",
         "weight-without-backend",
@@ -1026,6 +1033,9 @@ def test_renderer_refuses_unknown_or_malformed_heartbeat_split(
     elif bad_case == "float-weight":
         hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
         hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case in ("false-weight", "float-zero-weight"):
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 100
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = False if bad_case == "false-weight" else 0.0
     elif bad_case == "no-weights":
         del hb_rule["routeAction"]["weightedBackendServices"][0]["weight"]
     elif bad_case == "null-weight":

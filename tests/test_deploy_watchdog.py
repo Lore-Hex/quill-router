@@ -1565,6 +1565,22 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
         assert watchdog.control_plane_per_region(checks, ["us-central1"], routes) == {"us-central1": "down"}
 
 
+def test_a_split_all_on_the_edge_is_served_where_the_edge_is(monkeypatch, capsys) -> None:
+    """The region is read from the edge's own groups, and one that infra/ does
+    not name leaves unversioned settle inconclusive."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    run = _gcloud(_split_url_map(0, 100), {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("europe-west4-a"), ZONE_IG.format("europe-west4-b")],
+    })
+    live = watchdog.live_routes(run)
+    assert (live.terminal, live.unversioned_settle) == ("us-central1", "europe-west4")
+    routes = watchdog.load_routes(run)
+    assert (routes.terminal, routes.unversioned_settle) == ("us-central1", watchdog.UNREADABLE)
+    assert "serves unversioned settle from europe-west4 but infra/ says us-central1" in capsys.readouterr().out
+
+
 def _replace_changed(text: str, old: str, new: str) -> str:
     assert old in text, old
     updated = text.replace(old, new)
@@ -1625,6 +1641,10 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "null-weight",
     "bool-weight",
     "float-weight",
+    "false-weight",
+    "float-zero-weight",
+    "null-entry",
+    "null-backend",
     "sum-under-100",
     "sum-over-100",
     "left-out-beside-50",
@@ -1676,6 +1696,14 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         weighted[:] = [{**weighted[0], "weight": 99}, {**weighted[1], "weight": True}]
     elif bad_case == "float-weight":
         weighted[0]["weight"] = 50.0
+    elif bad_case == "false-weight":
+        weighted[:] = [{**weighted[0], "weight": False}, {**weighted[1], "weight": 100}]
+    elif bad_case == "float-zero-weight":
+        weighted[:] = [{**weighted[0], "weight": 0.0}, {**weighted[1], "weight": 100}]
+    elif bad_case == "null-entry":
+        weighted[:] = [None, {**weighted[1], "weight": 100}]
+    elif bad_case == "null-backend":
+        weighted[:] = [{"backendService": None}, {**weighted[1], "weight": 100}]
     elif bad_case == "sum-under-100":
         weighted[0]["weight"] = 49
     elif bad_case == "sum-over-100":
