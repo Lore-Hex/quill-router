@@ -218,3 +218,214 @@ def test_unrecoverable_creative_is_explicit_and_cannot_win_experiment() -> None:
     row.engaged_visitors = 200
     row.activated_users = 20
     assert funnel.experiment_state(row) == "attribution_incomplete"
+
+
+def _signup_cloud_record(**fields: object) -> dict[str, object]:
+    record = logging.makeLogRecord({
+        "name": "trusted_router.acquisition", "msg": "acquisition.signup_completed",
+        "levelno": logging.INFO, "levelname": "INFO", "event": "acquisition.signup_completed",
+        **fields,
+    })
+    return json.loads(_ApplicationConsoleFormatter().format(record))
+
+
+def test_signup_cloud_log_keeps_first_touch_apart_from_last_touch(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    assert client.get(
+        "/openrouter-alternative?utm_source=Reddit&utm_medium=social"
+        "&utm_campaign=someone.private@example.com",
+        headers={"referer": "https://www.reddit.com/r/LocalLLaMA/comments/private-thread-canary/"},
+    ).status_code == 200
+    assert client.get("/?utm_source=newsletter&utm_medium=email&utm_campaign=later").status_code == 200
+    assert client.post("/v1/signup", json={"email": "first-touch@example.com"}).status_code == 201
+
+    records = [
+        json.loads(_ApplicationConsoleFormatter().format(r))
+        for r in caplog.records
+        if r.getMessage() in {"acquisition.signup_completed", "acquisition.api_key_created"}
+    ]
+    assert len(records) == 2
+    for cloud_record in records:
+        assert cloud_record["first_referrer_domain"] == "www.reddit.com"
+        assert cloud_record["first_utm_source"] == "reddit"
+        assert cloud_record["first_utm_medium"] == "social"
+        assert cloud_record["first_touch_basis"] == "stored_cookie"
+        assert cloud_record["signup_provider"] == "email"
+        assert (cloud_record["utm_source"], cloud_record["utm_campaign"]) == ("newsletter", "later")
+        # The first campaign text and landing path are not logged at all, and neither
+        # is the referring URL's path, the account's email, or its domain.
+        assert "first_utm_campaign" not in cloud_record
+        assert "first_landing_path" not in cloud_record
+        serialized = json.dumps(cloud_record)
+        for private in ("private-thread-canary", "someone.private", "first-touch@example.com"):
+            assert private not in serialized
+        assert "customer_domain" not in cloud_record
+
+
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [
+        ("first_utm_source", "Reddit", "reddit"),
+        ("first_utm_source", "hn", "hn"),
+        ("first_utm_source", "nyc", "nyc"),
+        ("first_utm_medium", "paid_search", "paid_search"),
+        ("first_utm_source", "token-exchange", "token-exchange"),
+        ("first_utm_source", "someone.private@example.com", "other"),
+        ("first_utm_source", "someone.private%40example.com", "other"),
+        ("first_utm_medium", "redirect?token=private-canary", "other"),
+        ("first_utm_medium", "--password private-canary", "other"),
+        ("first_utm_medium", "password-private-canary", "other"),
+        ("first_utm_source", "Bearer private-canary", "other"),
+        ("first_utm_source", "sk-tr-v1-private-canary", "other"),
+        ("first_utm_source", "x" * 41, "other"),
+        ("first_referrer_domain", "news.ycombinator.com", "news.ycombinator.com"),
+        ("first_referrer_domain", "gemini.google.com", "gemini.google.com"),
+        ("first_referrer_domain", "WWW.Google.com.hk.", "www.google.com.hk"),
+        ("first_referrer_domain", "203.0.113.7", "ip-address"),
+        ("first_referrer_domain", "someone.private@example.com", "other"),
+        ("first_referrer_domain", "localhost", "other"),
+        ("first_touch_basis", "stored_cookie", "stored_cookie"),
+        ("first_touch_basis", "someone.private@example.com", "other"),
+        ("first_utm_source", "203.0.113.7", "ip-address"),
+        ("first_utm_source", "2001:db8::7", "ip-address"),
+        ("first_utm_source", "www.reddit.com", "www.reddit.com"),
+        ("first_utm_source", "4155550137", "other"),
+        ("first_utm_medium", "0123456789abcdef0123456789abcdef", "other"),
+        ("first_utm_source", "user-8675309", "other"),
+        ("first_referrer_domain", "sk-tr-v1-private-canary.example.com", "other"),
+        ("first_referrer_domain", "4155550137.example.com", "other"),
+        ("first_referrer_domain", "0123456789abcdef0123.example.com", "other"),
+        ("first_referrer_domain", "t.co", "t.co"),
+        ("first_referrer_domain", "chatgpt.com", "chatgpt.com"),
+        ("first_referrer_domain", "old.reddit.com", "old.reddit.com"),
+        ("first_referrer_domain", "2001:db8::7", "ip-address"),
+        ("first_utm_source", "gho_privatecanary", "other"),
+        ("first_utm_source", "ghs_privatecanary", "other"),
+        ("first_utm_medium", "GOCSPX-privatecanary", "other"),
+        ("first_referrer_domain", "ghu_privatecanary.example.com", "other"),
+        ("first_referrer_domain", "newsletter:dec", "other"),
+        ("first_referrer_domain", "blog.2026", "other"),
+        ("first_referrer_domain", "[2001:db8::7]", "ip-address"),
+        ("first_utm_source", "newsletter:dec", "other"),
+        ("first_utm_source", "sk_" + "live_syntheticcanaryexample", "other"),  # split so secret scanners skip the fake key
+        ("first_utm_source", "xaat-analyticalcanary", "other"),
+        ("first_utm_source", "xapt-analyticalcanary", "other"),
+        ("first_utm_source", "a6cc2fc4-70db-4b07-a1b1-74abf6e98b3f", "other"),
+        ("first_referrer_domain", "a6cc2fc4-70db-4b07-a1b1-74abf6e98b3f.example.com", "other"),
+        ("first_referrer_domain", "payroll.internal", "other"),
+        ("first_referrer_domain", "devbox.local", "other"),
+        ("first_referrer_domain", "wiki.localhost", "other"),
+        ("first_referrer_domain", "mail.example.com..", "other"),
+        ("first_referrer_domain", "203.0.113.7..", "other"),
+        ("first_referrer_domain", "news.ycombinator.com.", "news.ycombinator.com"),
+        ("first_utm_source", "Payroll.Internal", "other"),
+        ("first_utm_source", "office-203.0.113.7", "other"),
+        ("first_utm_medium", "203.0.113.7-email", "other"),
+        ("first_utm_source", "access_token-canary", "other"),
+        ("first_utm_source", "authorization-canary", "other"),
+        ("first_utm_source", "credentials-canary", "other"),
+        ("first_referrer_domain", "token-canary.example.com", "other"),
+        ("first_utm_source", "adsk_live_canary", "other"),
+        ("first_referrer_domain", "adsk-canary.example.com", "other"),
+        ("first_utm_source", "sms-415-555-0137", "other"),
+        ("first_utm_medium", "call_415_555_0137", "other"),
+        ("first_referrer_domain", "sms-415-555.0137x.example.com", "other"),
+        ("first_referrer_domain", "call-415-555-0137.example.com", "other"),
+        ("first_utm_source", "q4-2026", "q4-2026"),
+        ("first_referrer_domain", "alice-nas.home.arpa", "other"),
+        ("first_utm_source", "alice-nas.home.arpa", "other"),
+        ("first_referrer_domain", "printer.lan", "other"),
+        ("first_referrer_domain", "wiki.corp", "other"),
+        ("signup_provider", "metamask", "metamask"),
+        ("signup_provider", "github", "github"),
+    ],
+)
+def test_first_touch_fields_are_allowlisted_labels(field: str, raw: str, expected: str) -> None:
+    cloud_record = _signup_cloud_record(**{field: raw})
+    assert cloud_record[field] == expected
+    assert "private" not in json.dumps(cloud_record)
+
+
+def test_first_touch_free_text_and_paths_never_reach_cloud_log() -> None:
+    cloud_record = _signup_cloud_record(
+        first_utm_campaign="campaign-private-canary",
+        first_landing_path="/keys/key_private-canary",
+        signup_path="/invite/private-canary",
+        customer_domain="private-canary.example",
+    )
+    assert "private" not in json.dumps(cloud_record)
+
+
+def test_every_token_exchange_domain_and_market_survives() -> None:
+    from trusted_router.acquisition import EXCHANGE_MARKET_SLUGS
+    from trusted_router.exchange_analytics import EXCHANGE_DOMAINS
+
+    for domain in sorted(EXCHANGE_DOMAINS):
+        for market in sorted(EXCHANGE_MARKET_SLUGS):
+            cloud_record = _signup_cloud_record(first_referrer_domain=domain, first_utm_source=market)
+            assert cloud_record["first_referrer_domain"] == domain
+            assert cloud_record["first_utm_source"] == market
+
+
+@pytest.mark.parametrize(
+    ("referrer", "expected"),
+    [("teamwiki", "other"), ("203.0.113.7", "ip-address"), ("news.ycombinator.com", "news.ycombinator.com")],
+)
+def test_source_copied_from_referrer_gets_host_checks(referrer: str, expected: str) -> None:
+    # With no utm_source the referring host becomes the source, so both fields agree.
+    cloud_record = _signup_cloud_record(
+        first_referrer_domain=referrer, first_utm_source=referrer, first_utm_medium="referral",
+    )
+    assert cloud_record["first_referrer_domain"] == expected
+    assert cloud_record["first_utm_source"] == expected
+
+
+def test_source_matching_referrer_in_other_case_gets_host_checks() -> None:
+    cloud_record = _signup_cloud_record(first_referrer_domain="teamwiki", first_utm_source="TeamWiki")
+    assert cloud_record["first_referrer_domain"] == cloud_record["first_utm_source"] == "other"
+
+
+def test_source_matching_referrer_with_trailing_dot_gets_host_checks() -> None:
+    cloud_record = _signup_cloud_record(first_referrer_domain="teamwiki.", first_utm_source="TeamWiki")
+    assert cloud_record["first_referrer_domain"] == cloud_record["first_utm_source"] == "other"
+
+
+def test_referrer_match_only_affects_source() -> None:
+    cloud_record = _signup_cloud_record(
+        first_referrer_domain="email", first_utm_source="newsletter", first_utm_medium="email",
+        signup_provider="email",
+    )
+    assert cloud_record["first_referrer_domain"] == "other"
+    assert (cloud_record["first_utm_medium"], cloud_record["signup_provider"]) == ("email", "email")
+
+
+def test_explicit_single_word_source_is_kept() -> None:
+    cloud_record = _signup_cloud_record(first_referrer_domain="www.google.com", first_utm_source="newsletter")
+    assert cloud_record["first_utm_source"] == "newsletter"
+
+
+def test_truncated_referrer_host_is_not_logged(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    # The capture step keeps 128 characters, which here cuts ".home.arpa" to ".home.a".
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    host = "x" * 60 + "." + "y" * 60 + ".home.arpa"
+    assert client.get("/", headers={"referer": f"https://{host}/"}).status_code == 200
+    assert client.get("/?utm_source=newsletter&utm_medium=email").status_code == 200
+    assert client.post("/v1/signup", json={"email": "long-host@example.com"}).status_code == 201
+    [record] = [r for r in caplog.records if r.getMessage() == "acquisition.signup_completed"]
+    cloud_record = json.loads(_ApplicationConsoleFormatter().format(record))
+    assert cloud_record["first_referrer_domain"] == cloud_record["first_utm_source"] == "other"
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("x" * 62 + "." + "y" * 59 + ".com", "kept"),  # 126 characters
+        ("x" * 62 + "." + "y" * 60 + ".com", "other"),  # 127 characters
+        ("x" * 62 + "." + "y" * 60 + ".com.", "other"),  # 127 after the trailing dot
+    ],
+)
+def test_referrer_host_length_boundary(host: str, expected: str) -> None:
+    cloud_record = _signup_cloud_record(first_referrer_domain=host)
+    assert cloud_record["first_referrer_domain"] == (host.rstrip(".") if expected == "kept" else "other")
