@@ -979,8 +979,8 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "makes after the batch has ended is released without a charge. If you do not know whether "
         "that create was accepted, call create(job_file=...) once more with the original file "
         "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
-        "If this create is refused, open the job with open(job_file) and call refresh(): the first "
-        "one may still have been accepted. The job file stays with you.",
+        "If this create is refused, open the job with client.batches.open(job_file) and call its "
+        "refresh(): the first one may still have been accepted. The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
     assert [_words(entry) for entry in money.select("li")][:3] == [
