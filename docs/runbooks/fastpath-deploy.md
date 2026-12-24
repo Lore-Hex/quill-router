@@ -2421,63 +2421,6 @@ up to the read before the first mark, with its gates and the test that held them
 #3754 until their removal, and a hand-over in either direction starts from a
 copy of them read again against the releases of its time.
 
-## Closing the internal port to everyone else
-
-The nodes' internal port (8080) takes authorizes, settles and refunds, and asks
-for no credential. `infra/fastpath_door_firewall.tf` says who can connect to it:
-the Cloud Run services with the network tag `tr-fastpath-client`, the nodes, and
-the load generator. The rule that refuses the rest is off until
-`local.fastpath_door_closed` is `true`.
-
-1. **Every router that can serve has the tag.** The deploy scripts give it from
-   the release that this section came with. A router without it could not reach a
-   node once the port is closed, and neither could one that a rollback brings
-   back, or one that still finishes its requests. So in each region the serving
-   revision has it, and so has the one that served before it, and that one has
-   been replaced for longer than the longest drain (the deploy's "supervised
-   overlapping drains"). The settle worker's serving revision has it too:
-
-   ```bash
-   for at in trusted-router:us-central1 trusted-router:us-east4 trusted-router:europe-west4 trusted-router:southamerica-east1 trusted-router-settle-drain:us-central1; do
-     echo "$at"
-     gcloud run revisions list --project=quill-cloud-proxy --service="${at%%:*}" --region="${at##*:}" --sort-by='~metadata.creationTimestamp' --limit=4 --format='csv[no-heading](metadata.name,metadata.creationTimestamp,metadata.annotations."run.googleapis.com/network-interfaces")'
-   done
-   ```
-2. **Nobody else connects.** The network's flow logs name each caller. Over the
-   last two days this prints nothing, or only records that name no caller and
-   whose address the same logs give to one of the two services at that hour:
-
-   ```bash
-   gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows" AND jsonPayload.connection.dest_port=8080 AND jsonPayload.reporter="DEST" AND jsonPayload.dest_instance.vm_name=~"^tr-fastpath-" AND NOT jsonPayload.src_serverless_details.cloud_run_service_details.service_name=~"^trusted-router(-settle-drain)?$" AND NOT jsonPayload.src_instance.vm_name=~"^tr-fastpath-"' --project=quill-cloud-proxy --freshness=2d --limit=200 --format='json(jsonPayload.connection.src_ip,jsonPayload.src_serverless_details,jsonPayload.src_instance,jsonPayload.start_time)'
-   ```
-3. **Close it**: `local.fastpath_door_closed = true`, reviewed and merged. The
-   apply changes one rule. A connection that is open stays open; the rule meets
-   new ones.
-4. **See both sides at once.** Two runs of a job that asks a node for its ping,
-   without the tag and with it. The first must fail and the second succeed. `NODE`
-   is a serving node's internal address:
-
-   ```bash
-   for tags in --clear-network-tags --network-tags=tr-fastpath-client; do
-     gcloud run jobs deploy tr-fastpath-door-check --project=quill-cloud-proxy --region=us-central1 --image=gcr.io/google.com/cloudsdktool/google-cloud-cli:slim --network=default --subnet=default --vpc-egress=private-ranges-only "$tags" --max-retries=0 --task-timeout=60s --command=curl --args=-sSf,-m,20,"http://$NODE:8080/owner/ping"
-     gcloud run jobs execute tr-fastpath-door-check --project=quill-cloud-proxy --region=us-central1 --wait && echo "$tags: answered" || echo "$tags: did not answer"
-   done
-   gcloud run jobs delete tr-fastpath-door-check --project=quill-cloud-proxy --region=us-central1 --quiet
-   ```
-
-   For the hour after it, the routers' front door errors and the settles that
-   are retried stay where they were, since their open connections end one by one.
-
-**The way back**, at once, and then the local set to `false`, since the next apply
-would close it again:
-
-```bash
-gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
-```
-
-A new caller is given the tag, or its account a place in the second rule, before
-it is deployed.
-
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
