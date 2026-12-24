@@ -2142,20 +2142,24 @@ One person at a time works on the claims of an order. Every claim takes these st
    so does a read near the hard end.
 
    The ledger deletes a hold after 400 days, and it does not say for which items an
-   amount went back. So keep the record for a year after the create time, and until the
-   last claim is settled if that is later.
+   amount went back. Only the records of the claims do. So keep all of them for an order
+   until a year after its hold, the last day on which a claim can count as in time, and
+   until its last claim is settled if that is later.
 2. Find the items that are left. Go through every claim of this order in the record,
-   paid and waiting, and take out what they cover. Write down the items that are left,
-   the amount and the number of the grant together. The grants of an order are numbered
-   from 1: take the lowest number that no grant has yet, as the command lists them, and
-   no other claim.
+   paid and waiting, and take out what they cover. Each grant that the command lists
+   belongs to one of these claims. When one has no claim in the record, this claim waits
+   until it is known what that grant was for. Write down the items that are left, the
+   amount and the number of the grant together. The grants of an order are numbered from
+   1: take the lowest number that no grant has yet, as the command lists them, and no
+   other claim.
 3. Make the dry run when the claims with lower numbers are paid or withdrawn. It has
    exactly the options that will be applied, but no `--apply`. `--after` is the number of
    grants before this one, so one less than its number, and is left out for the first.
    After any change, make the dry run again.
 4. Run `status` again right before each `--apply`, a repeat too, and read the new line of
-   this book. The claim waits when it has a `stopped_at`, a `ledger_mark` above its
-   `book_mark`, a mark that is missing, or `rounds_paused` for a reason that nobody
+   this book. The claim waits when that job failed, whatever it printed, and when the line
+   has a `stopped_at`, a `ledger_mark` above its `book_mark`, `null` for `book_mark`,
+   `ledger_mark` or `rounds_paused`, or rounds that are paused for a reason that nobody
    knows. "After a restore", below, says why.
 5. Run the same command with `--apply`, and keep what it printed with the record.
 
@@ -2221,8 +2225,8 @@ After a refusal, or an `--apply` that was cut off:
   `--recorded-hold <USD>@<time>`, with the time as the record has it, as in
   `2026-12-24T10:15:00Z`. The command takes it only when the ledger has none and that
   time is at least 400 days ago. A marker of the hold stays in the ledger, and the
-  command checks the three ids and the time with it. It does not have the amount, which
-  only the record shows.
+  command checks the three ids and the time with it. The amount is taken from the record
+  as it is.
 
 What is said above of a deleted workspace, of the lifetime top-up and of what the
 workspace owes holds for these grants too.

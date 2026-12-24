@@ -398,8 +398,8 @@ claim waits. Only an order that was charged its whole hold never gets one: when 
 has seen in the book that it is final and was charged that, --nothing-was-released says
 so. The ledger keeps a hold for 400 days. For a claim that came in time and is settled
 after them, --recorded-hold USD@TIME is the hold as the claim's record has it. The
-ledger's marker of that hold, which stays, has to name this workspace and that time. It
-does not know the amount.
+ledger's marker of that hold, which stays, has to name this workspace and that time. The
+amount is taken from the record as it is.
 
 One command makes one grant. An order's grants are numbered from 1, as a managed job's
 are. --after N says how many it had before, 0 without it, and the command is refused
