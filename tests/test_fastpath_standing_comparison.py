@@ -35,7 +35,8 @@ def _minute(what: str, ends: dict[str, int]) -> str:
 
 def test_each_heartbeat_difference_pages() -> None:
     compare = _read("fastpath", "internal", "edge", "heartbeat_compare.go")
-    assert len(re.findall(r'"fastpath\.heartbeat_differs authorization_id=%s seq=%d what=%s ', compare)) == 2
+    forms = re.findall(r'"(fastpath\.heartbeat_differs [^"]*)"', compare)
+    assert len(forms) == compare.count("fastpath.heartbeat_differs") == 2
     service = _read("fastpath", "internal", "service", "service.go")
     config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
     assert config and "LogDiff: func(line string) { writeError(alertOutput, line) }," in config[1]
@@ -43,10 +44,15 @@ def test_each_heartbeat_difference_pages() -> None:
     tf = _tf(POLICIES)
     parts = _joined(tf, "fastpath_heartbeat_differs_filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
-    query, said = " AND ".join(parts), "fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=seq edge_status=200"
-    line = journal(said, severity="ERROR")
-    assert matches(query, line)
-    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+    query = " AND ".join(parts)
+    kinds = re.findall(r'^\s+hbDiff\w+\s*=\s*"(\w+)"$', compare, re.M)
+    assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
+    for form in forms:
+        for what in kinds:
+            said = re.sub(r"%[ds]", "0", form.replace("what=%s", f"what={what}").replace("authorization_id=%s", "authorization_id=gwa-1"))
+            line = journal(said, severity="ERROR")
+            assert matches(query, line), said
+            assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
     for other in (journal(said), journal(said, unit="other.service", severity="ERROR"),
                   journal(said.replace("differs", "differs_more", 1), severity="ERROR"),
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
