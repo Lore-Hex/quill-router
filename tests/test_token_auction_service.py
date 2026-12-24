@@ -106,7 +106,7 @@ from trusted_router.token_auction.service import (
 from trusted_router.typed_balance import live_credit_summary
 
 # Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
-pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model", "pool_pause_emails_on")
 
 
 def _production_control_kwargs(**overrides: object) -> dict[str, object]:
@@ -5061,6 +5061,48 @@ def test_tick_cli_happy_path_never_prints_or_logs_dsn_or_iam_token(
         combined = captured.out + captured.err + caplog.text
         for secret in (dsn, dsn_pw, iam_tok):
             assert secret not in combined
+
+@pytest.mark.parametrize("all_failed", [False, True])
+def test_tick_cli_sends_no_pause_email_by_default(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, all_failed: bool
+) -> None:
+    """Nothing is sent, counted or logged about pause emails, and the exit
+    status and the heartbeat are what they are with the emails on."""
+    monkeypatch.delenv("TR_AUCTION_PAUSE_EMAILS")
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    failure = "OperationalError" if all_failed else None
+    service = _FakeCliService(
+        report=_sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR if all_failed else RoundOutcome.CLEARED,),
+            sweep_error=failure,
+            ledger_error=failure,
+        )
+    )
+    heartbeats: list[str] = []
+
+    def _must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the email step ran")
+
+    with caplog.at_level(logging.INFO):
+        exit_code = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=InMemoryStore(),
+            service_factory=lambda _s, *, store: service,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_must_not_run,
+            pending_pauses=_must_not_run,
+            sender_available=_must_not_run,
+        )
+
+    assert (exit_code, heartbeats) == ((1, []) if all_failed else (0, ["job:auction-tick"]))
+    assert not any("announce" in record.getMessage() for record in caplog.records)
+
 
 def test_tick_cli_runs_announce_step_after_success_partial_and_total_failure(
     caplog: pytest.LogCaptureFixture,

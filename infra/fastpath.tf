@@ -1416,7 +1416,8 @@ resource "google_storage_bucket_iam_member" "fastpath_releases_reader" {
 
 # A node in each of two zones, on the default network's us-central1 subnet
 # behind the project's NAT (tr-nat), no external address; the network's
-# default-allow-internal rule lets the fleet reach port 8080. A node is
+# default-allow-internal rule lets the fleet reach port 8080, and
+# fastpath_door_firewall.tf says who else. A node is
 # replaced, never restarted in place, once it holds leases
 # (docs/runbooks/fastpath-deploy.md); at P0 it holds none. Nothing counts
 # the nodes: front doors find owners and peers in the membership table,

@@ -159,6 +159,143 @@ def test_live_offer_turned_off_sends_one_error_naming_offer_and_cause(
     }
 
 
+_OFFER_TAGS = (
+    "pool_offer_id", "pool_provider", "pool_grade", "pool_offer_status", "pool_paused_for",
+)
+_CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_account_rejected")
+
+
+@pytest.mark.parametrize(
+    ("after", "timed_cooldown", "cause", "message", "tags", "logged"),
+    [
+        (
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            True,
+            alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
+            "Pool 15-minute cooldown: acme-gpu acme/model-1 (professional-open) "
+            "is paused after an upstream error (HTTP 502) and comes back on by itself",
+            {
+                "pool_http_statuses": "502",
+                "pool_last_http_status": "502",
+                "pool_provider_account_rejected": "no",
+            },
+            "http_statuses=502 last_http_status=502 account_rejected=no",
+        ),
+        (
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            False,
+            alerts.PauseCause(status_codes=(429, 502), last_status_code=429, account_reports=1),
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused "
+            "by Pool after an upstream error (HTTP 429, 502; provider account rejected)",
+            {
+                "pool_http_statuses": "429,502",
+                "pool_last_http_status": "429",
+                "pool_provider_account_rejected": "yes",
+            },
+            "http_statuses=429,502 last_http_status=429 account_rejected=yes",
+        ),
+        (
+            # A cause given for any other stop is not named.
+            _offer(OfferStatus.WITHDRAWN),
+            False,
+            alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is withdrawn",
+            {},
+            "http_statuses=- last_http_status=- account_rejected=-",
+        ),
+        (
+            # A pause row that lists no statuses names the newest one everywhere.
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            True,
+            alerts.PauseCause(status_codes=(), last_status_code=503, account_reports=0),
+            "Pool 15-minute cooldown: acme-gpu acme/model-1 (professional-open) "
+            "is paused after an upstream error (HTTP 503) and comes back on by itself",
+            {
+                "pool_http_statuses": "503",
+                "pool_last_http_status": "503",
+                "pool_provider_account_rejected": "no",
+            },
+            "http_statuses=503 last_http_status=503 account_rejected=no",
+        ),
+    ],
+)
+@pytest.mark.parametrize("sentry_takes", [True, False])
+def test_an_error_pause_names_what_the_gateways_reported(
+    captured: list[_Captured],
+    caplog: pytest.LogCaptureFixture,
+    after: Offer,
+    timed_cooldown: bool,
+    cause: alerts.PauseCause,
+    message: str,
+    tags: dict[str, str],
+    logged: str,
+    sentry_takes: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No transport, whatever client an earlier test left bound: a refused
+    # error is then logged at INFO.
+    monkeypatch.setattr(sentry_sdk, "get_client", NonRecordingClient)
+    if not sentry_takes:
+        capture = sentry_sdk.capture_message
+        monkeypatch.setattr(
+            sentry_sdk, "capture_message", lambda *a, **k: capture(*a, **k) and None
+        )
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        sent = alerts.report_offer_turned_off(
+            _offer(OfferStatus.LIVE), after, timed_cooldown=timed_cooldown, cause=cause
+        )
+
+    assert sent is sentry_takes
+    [event] = captured
+    assert event.message == message
+    assert {k: v for k, v in event.tags.items() if k in _CAUSE_TAGS} == tags
+    # Nothing else a gateway reported reaches Sentry's tags.
+    assert not set(event.tags) - {*_CAUSE_TAGS, *_OFFER_TAGS}
+    offer = (
+        f"offer_id=offer_abc provider=acme-gpu model=acme/model-1 grade=professional-open "
+        f"status={after.status.value} paused_for={after.paused_for or chr(34) * 2} {logged}"
+    )
+    [record] = [r for r in caplog.records if r.name == alerts.log.name]
+    assert (record.levelno, record.getMessage()) == (
+        (logging.INFO, f"pool.offer_turned_off {offer} sentry_event=event-id")
+        if sentry_takes
+        else (logging.INFO, f"pool.offer_turned_off not sent to Sentry {offer}")
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "logged"),
+    [
+        ("off-1", "off-1"),
+        ("acme/model-70b:free", "acme/model-70b:free"),
+        ("", '""'),
+        ("acme gpu", '"acme gpu"'),
+        ("a=b", '"a=b"'),
+        ('say "hi"', '"say \\"hi\\""'),
+        ("line\nforged=1", '"line\\nforged=1"'),
+        ("caf\u00e9", '"caf\\u00e9"'),
+    ],
+)
+def test_log_field_keeps_caller_text_to_one_token(value: str, logged: str) -> None:
+    assert alerts.log_field(value) == logged
+
+
+def test_offer_fields_with_spaces_or_newlines_stay_on_one_line(
+    captured: list[_Captured], caplog: pytest.LogCaptureFixture
+) -> None:
+    after = _offer(
+        OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS, offer_id="off 1\nforged=1", provider="acme gpu"
+    )
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), after)
+
+    [record] = [r for r in caplog.records if r.name == alerts.log.name]
+    assert "\n" not in record.getMessage()
+    assert record.getMessage().startswith(
+        'pool.offer_turned_off offer_id="off 1\\nforged=1" provider="acme gpu" model='
+    )
+
+
 def test_each_turn_off_gets_its_own_issue(captured: list[_Captured]) -> None:
     live = _offer(OfferStatus.LIVE)
     first = _offer(OfferStatus.PAUSED)
@@ -406,14 +543,20 @@ def test_pg_the_error_is_sent_only_once_the_change_is_visible_to_others(
     seen_by_others: list[OfferStatus] = []
     original = book_module.report_offer_turned_off
 
-    def reading_report(before: Offer, after: Offer, *, timed_cooldown: bool = False) -> bool:
+    def reading_report(
+        before: Offer,
+        after: Offer,
+        *,
+        timed_cooldown: bool = False,
+        cause: alerts.PauseCause | None = None,
+    ) -> bool:
         with env.open_raw_connection(autocommit=True) as other:
             row = other.execute(
                 "SELECT status FROM auction_offers WHERE offer_id = %s", [after.offer_id]
             ).fetchone()
         assert row is not None
         seen_by_others.append(OfferStatus(row[0]))
-        return original(before, after, timed_cooldown=timed_cooldown)
+        return original(before, after, timed_cooldown=timed_cooldown, cause=cause)
 
     monkeypatch.setattr(book_module, "report_offer_turned_off", reading_report)
 
