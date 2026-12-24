@@ -3154,27 +3154,33 @@ settle of a workspace that the edge does not answer yet.
 
 **Before the first size**, all of these hold:
 
-1. The three conditions at the end of "Raising the settle route weight", step 5
-   ("Go on to step 11 ..."), and the route is still at weight `100`.
-2. Step 8's last size is closed off, and its day has counted ("Marking
-   settles").
-3. The corpus, the calendar and the faults have passed on the releases that run
+1. The corpus, the calendar and the faults have passed on the releases that run
    (section 8.1 of the design), and each shape signature that production
-   counted in the last seven days has its case. A signature or a heartbeat
-   verdict that has none blocks the size until it has one.
+   counted, in the seven days before or in thirty once that many exist, has its
+   case. A signature or a heartbeat verdict that has none blocks the size until
+   it has one.
+2. Step 8's last size, every workspace, is closed off, and its day has counted
+   ("Marking settles").
+3. The three conditions at the end of "Raising the settle route weight", step 5
+   ("Go on to step 11 ..."), of a counted day of step 10 that began after 1 had
+   passed and after 2's size had begun, on the releases that still run. A day
+   that counted while a tenth was marked, or on an earlier release, is not the
+   one. The route is still at weight `100`.
 4. No router is read-only: such a router publishes a policy that names nobody,
    and the edge would answer in turns with whichever policy came last.
 
    ```bash
+   (set -o pipefail
    for region in us-central1 us-east4 europe-west4 southamerica-east1; do
      rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
-       --format=json | python3 scripts/deploy/resolve_active_revision.py) || { echo "$region: not read"; continue; }
-     echo "$region $rev $(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])')"
-   done
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
+     echo "$region $rev $said"
+   done) || exit 1
    ```
 
-   Each of the four regions prints `[None, 'true', None, None]`. After a size's
+   It exits 0, and each of the four regions prints `[None, 'true', None, None]`. After a size's
    deploy, the last is the size's percent, as `'10'`.
 
 **Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
@@ -3223,22 +3229,25 @@ any of these is so:
    (`held_back_compared`). A process whose totals stop without `last=1` is
    explained as in step 10. One that ended before its first totals is not in
    that file at all, but wrote its passes' start line before it served
-   anything, so this prints nothing and exits 0:
+   anything. So this, whose read begins ten minutes before S as that of
+   `settles.log` does, prints nothing and exits 0:
 
    ```bash
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
      AND labels."unit"="fastpath.service"
      AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T14:00:00Z" AND timestamp<"2026-12-27T14:00:00Z"' \
+     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:00:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
-   awk '!match($0, / process=[0-9a-f]+/) { next }
+   test "$(wc -l < passes.log)" -lt 1000000 || exit 1
+   awk 'FILENAME == ARGV[1] && !/metric=edge_settles / { next }
+     !match($0, / process=[0-9a-f]+ /) { print "a line names no process"; bad = 1; next }
      { id = substr($0, RSTART, RLENGTH) }
-     FILENAME == ARGV[1] { if (/metric=edge_settles /) told[id]; next }
+     FILENAME == ARGV[1] { told[id]; next }
      { seen = 1; if (!(id in told) && !(id in said)) { said[id]; print "no totals of" id; bad = 1 } }
      END { exit bad || !seen }' settles.log passes.log
    ```
 
-   A process that it names fails the day.
+   A process that it names fails the day, one from just before S too.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
@@ -3247,14 +3256,20 @@ any of these is so:
    of "Closing off a day, or a size", with this S and E and `--day-end` in the
    third. That holds what the edge's settles booked to what they were charged,
    and to section 4.6's bound: 99 of a hundred records written in 30 seconds.
+5. `tr_lease_quarantine`, read whole again as before the first size, has no
+   entry but those whose cause is mended and written down.
 
-**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, or back to the size
-before, and deploy every region. Python answers again two minutes after the last
-of them. Nothing else moves: what the edge answered is won in the lease, its
-auditor writes it, and a retry of it gets the same win from Python. That is all
-that is done in a hurry. The route goes back to weight `0` only for a fault
-that passing a settle on would have too ("The way back", above), and a node goes
-back to a release from before this step's only after a stop.
+**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
+region. A stop is never the size before: the workspaces of that one would still
+be answered by the edge. Python answers every settle again once every node has
+installed a policy from after the last region's deploy, as for S, or, for a node
+that does not say so, two minutes after that deploy, when the policy that it
+holds has expired. Nothing else moves: what the edge answered is won in the
+lease, its auditor writes it, and a retry of it gets the same win from Python.
+That is all that is done in a hurry. The route goes back to weight `0` only for
+a fault that passing a settle on would have too, and a node goes back to an
+older release only after this stop, by "The way back" of "Raising the settle
+route weight", which has what must hold before it.
 
 ## Turning the fleet audit on
 

@@ -1082,9 +1082,9 @@ def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixt
     assert too_many.value.code == 2
 
 
-def test_a_settles_held_back_is_in_its_totals_line_and_no_part_of_a_day() -> None:
-    held = {"arrived": 1, "same": 1}
-    lines = _served("a1", "settle", had=1, held_back=held)
+def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
+    held = {"arrived": 10, "same": 9, "failed.busy": 1}
+    lines = _served("a1", "settle", held_back=held)
     found = _day(lines, "settle")
     assert found["whole"] and found["counts"]
     assert found["wrong"] == {} and found["ends"] == {"same": 1200}
@@ -2234,20 +2234,22 @@ def _settle_size(
     answered: int = 1000,
     held: int = 10,
     *,
+    others: int = 200,
     first_open: int = 0,
     end_held: Mapping[str, int] | None = None,
     **more: int,
 ) -> list[str]:
     """An edge that answered 50 settles before a size and `answered` in it, and
-    compared 3 of the hundredth before it and `held` in it. Its last line is a
-    minute after the size's end."""
+    compared 23 before it, 3 of them of the hundredth, and in it `held` of the
+    hundredth and `others` of workspaces that it does not answer yet. Its last
+    line is a minute after the size's end."""
     def line(at: int, open_: int, held_back: Mapping[str, int], **ends: int) -> str:
         return _line(at, of="settle", open_=open_, held_back=dict(held_back), **ends)
 
-    had = {"arrived": 3, "same": 3}
-    got = {"arrived": 3 + held, "same": 3 + held}
-    before = {"answered": 50, "same": 3}
-    after = {"answered": 50 + answered, "same": 3 + held, **more}
+    had = {"same": 3}
+    got = {"same": 3 + held}
+    before = {"answered": 50, "same": 23}
+    after = {"answered": 50 + answered, "same": 23 + held + others, **more}
     return [
         line(START - MINUTE, 0, had, **before),
         line(START + MINUTE, first_open, had, **before),
@@ -2300,8 +2302,9 @@ def test_only_an_answer_and_a_question_are_right_at_a_size_and_wrong_on_a_day(wo
 @pytest.mark.parametrize(
     ("end_held", "said"),
     [
-        ({"arrived": 14, "same": 14}, "impossible held_back"),
-        ({"arrived": 12, "same": 12}, "counts less held_back"),
+        ({"same": 234}, "impossible held_back"),
+        ({"same": 14}, "exceeds totals increment"),
+        ({"same": 12}, "counts less held_back"),
         ({}, "counts less held_back"),
     ],
 )
@@ -2310,6 +2313,26 @@ def test_a_settles_held_back_that_cannot_be_leaves_its_size_unread(end_held: dic
     found = _read_settle_size(_settle_size(end_held=end_held))
     assert not found["whole"] and not found["counts"]
     assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+def test_a_hundredth_that_no_comparison_was_made_of_counts_for_nothing() -> None:
+    """Ten more of it with no more compared, all told, are not ten compared."""
+    lines = _settle_size(others=-10)
+    found = _read_settle_size(lines)
+    assert not found["whole"] and not found["counts"]
+    assert any("exceeds totals increment" in fault for fault in found["first_of_them"])
+
+
+def test_a_line_of_a_size_without_its_held_back_is_no_line_with_none() -> None:
+    """The edge writes the member on every line, empty or not. Taken for none, a
+    line cut off before it would make what was held back before the size new."""
+    lines = _settle_size(held=0, others=10)
+    whole = _read_settle_size(lines)
+    assert whole["whole"] and whole["held_back_compared"] == 0
+    lines[1] = lines[1].split(" held_back=")[0] + "\n"
+    found = _read_settle_size(lines)
+    assert not found["whole"] and not found["counts"]
+    assert any("has no held_back" in fault for fault in found["first_of_them"])
 
 
 def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

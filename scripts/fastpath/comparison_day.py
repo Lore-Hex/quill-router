@@ -10,9 +10,10 @@ once a minute, and with last=1 once its last request has ended:
 
 The edge's totals line and Python's heartbeat_rules totals line may carry a
 second member after totals={...}, written " held_back={...}". For --of settle
-it has the ends, by the same words, of the settles that the edge would have
-answered but for step 11's hundredth, and no word more often than the totals; it
-is used by --size. For --of heartbeat it is validated strictly (valid JSON
+it is read with --size alone, which needs it on every line: it has the ends, by
+the same words, of the settles that the edge would have answered but for step
+11's hundredth, and none rises between two lines by more than its word does in
+the totals. For --of heartbeat it is validated strictly (valid JSON
 with no duplicate keys, whole numbers of zero or more, keys of the form
 <same|differs>@YYYY-MM-DDTHH naming a valid UTC admission hour, at most 28
 distinct hours, never exceeding totals for any word cumulatively or in any
@@ -396,7 +397,7 @@ def _parse_counts(
     return cleaned
 
 
-def read(lines: Iterable[str], of: str) -> Parsed:
+def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
     each instance's differs lines, and any line-level faults."""
     said_raw: dict[str, set[tuple[str, int, bool, str, str]]] = defaultdict(set)
@@ -520,7 +521,10 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 )
                 continue
             cleaned_held: dict[str, int] = {}
-            if of == "settle" and raw_held_back:
+            if of == "settle" and size:
+                if not raw_held_back:
+                    faults.add(f"process {process} has no held_back at {at}")
+                    continue
                 by_word = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
                 if by_word is None:
                     continue
@@ -686,8 +690,16 @@ def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str 
     for one, after in zip(lines, lines[1:], strict=False):
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
-        if of == "settle" and any(after.held_back.get(word, 0) < n for word, n in one.held_back.items()):
-            found.append(f"process {process} counts less held_back at {after.at} than at {one.at}")
+        if of == "settle":
+            for word in sorted(one.held_back.keys() | after.held_back.keys()):
+                more = after.held_back.get(word, 0) - one.held_back.get(word, 0)
+                if more < 0:
+                    found.append(f"process {process} counts less held_back at {after.at} than at {one.at}")
+                elif more > after.totals.get(word, 0) - one.totals.get(word, 0):
+                    found.append(
+                        f"process {process} held_back increment for {word} at {after.at} "
+                        f"exceeds totals increment since {one.at}"
+                    )
         if of == "heartbeat":
             after_hours = {key.partition("@")[2] for key in after.held_back}
             min_after = min(after_hours) if after_hours else None
@@ -759,7 +771,7 @@ def day(
 
     ends: Counter[str] = Counter()
     held_back_ends: Counter[str] = Counter()
-    parsed = read(lines, of)
+    parsed = read(lines, of, size=size)
     totals, instances, numbered, diffs = parsed.totals, parsed.instances, parsed.apart, parsed.diffs
     faults: list[str] = list(parsed.faults)
     apart: set[str] = set()
