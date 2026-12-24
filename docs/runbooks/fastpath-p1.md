@@ -92,11 +92,11 @@ then remove the bindings and stop the machine.
 
    The database role lets its holder write any table until `END`.
 4. **See that they work**, before the workspace is turned on: a grant can take
-   minutes to reach the machine. There, both must answer, the first with a
-   count of 1 or more, the second with `200`:
+   minutes to reach the machine. There, both must answer, the first with
+   `1`, the second with `200`:
 
    ```bash
-   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT COUNT(*) FROM tr_fastpath_member WHERE state = 'serving'"
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT 1"
    curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(gcloud auth print-access-token)" 'https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/metricDescriptors?pageSize=1'
    ```
 

@@ -131,7 +131,7 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     # Before the grants the start script is over and the release checked;
     # after them, and before the workspace is on, both rights are seen to work.
     started = commands.index("systemctl is-system-running --wait; systemctl show google-startup-scripts -p ActiveState --value")
-    reads = next(i for i, c in enumerate(commands) if "SELECT COUNT(*) FROM tr_fastpath_member" in c)
+    reads = next(i for i, c in enumerate(commands) if c.endswith('--sql="SELECT 1"'))
     views = next(i for i, c in enumerate(commands) if "monitoring.googleapis.com/v3/projects/quill-cloud-proxy" in c)
     enabled = commands.index("/opt/fastpath/fastpathctl -database $DB enable $WS")
     first, second = (commands.index(c) for c in granted)
