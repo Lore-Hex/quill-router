@@ -44,6 +44,18 @@ def test_uncensored_guide_lists_the_whole_family_once_near_the_top(client: TestC
     assert page.select_one('a[href="#seo-evidence-heading"]') is not None
 
 
+def test_only_the_uncensored_guides_have_a_signup_button_in_the_header(client: TestClient) -> None:
+    for path in (PATH, '/abliterated-deepseek'):
+        header = BeautifulSoup(client.get(path).text, 'html.parser').select_one('.page-header')
+        assert header is not None
+        buttons = header.select('button')
+        assert [button.get_text(strip=True) for button in buttons] == ['Start building'], path
+        assert buttons[0]['data-action'] == 'open-signin' and buttons[0]['data-signin-mode'] == 'signup'
+        assert buttons[0]['data-track-element'] == 'hero'
+    other = BeautifulSoup(client.get('/deepseek-api-privacy').text, 'html.parser').select_one('.page-header')
+    assert other is not None and not other.select('button')
+
+
 def test_deepseek_guide_carries_the_sdk_examples(client: TestClient) -> None:
     page = BeautifulSoup(client.get('/abliterated-deepseek').text, 'html.parser')
     assert page.select_one('#sdk-examples #javascript pre code') is not None

@@ -76,8 +76,9 @@
     {# Inner pages: a short header as tall as its text. Brand-kit icon by page
        family, the page sentence (phones show the shorter one when the page has
        it; the full sentence stays in the page), the free-tokens line, then the
-       top two rows of the Band. No buttons: the header Sign up is the page's
-       one sign-up action. page_headers.py holds the icons and short lines. #}
+       top two rows of the Band. No buttons by default: the header Sign up is
+       the page's one sign-up action. The two uncensored-model guides fill
+       hero_signup with one, as a test. page_headers.py holds the icons and short lines. #}
     {% set header_url = canonical_url|default(site_url, true) %}
     {% set short_line %}{% block header_short scoped %}{{ page_header_short_line(header_url) or "" }}{% endblock %}{% endset %}
     {% set short_line = short_line|trim %}
@@ -92,6 +93,7 @@
         {% else %}
         <p class="lead">{{ description }}</p>
         {% endif %}
+        {% block hero_signup %}{% endblock %}
         {# Legal, careers and error pages empty this block: no offer line there. #}
         {% block hero_free_note %}{% if not guide_page %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}{% endblock %}
       </div>
