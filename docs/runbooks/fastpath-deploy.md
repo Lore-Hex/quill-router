@@ -1133,11 +1133,27 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    `T` (step 1). The read starts two minutes before `DAY_START` so that it has
    every settle of the early band below: a winner's work is done after its
    settle was acked, and the second minute is for clocks that differ.
-   Integrity checks run over every winner read up to `T`,
+   The lease and the row use different authorization ids
+   (`docs/design/fast-admission-terminals.md`, section 3): a pack winner's `a`
+   is the lease's authorization id, not the row's authorization id that keys
+   `tr_gateway_authorization`. For every settle winner read up to `T`, read
+   its lease record from `tr_lease_record` at primary key
+   `(authorization_id, 'generation')` in bounded batches of 500 at low
+   priority, check that the record belongs to the pack's workspace and lease
+   and matches its settled outcome, charge, and record digest, and take the
+   row's authorization id from the record body (a version 1 full record must
+   name one row authorization id across `authorization_id`,
+   `authorization.authorization_id`, and `authorization.payload.id` with
+   `workspace_id` and `authorization.payload.fastpath_envelope` matching the
+   winner; a short settle record must name `authorization_id` and
+   `workspace_id`). Integrity checks run over every winner read up to `T`,
    including winners from just before or after the day: any second winner for
    the same authorization in any pack (whatever the two origins are), any
-   settle winner with no readable `work.acked`, any missing row, any wrong
-   mark or unsettled marked row, any `edge` origin, any row origin not
+   settle winner with no readable `work.acked`, `work.digest`, or `charge`,
+   any missing lease record, any lease record bound to another lease or naming
+   no or another authorization, any missing authorization row or row whose
+   workspace, lease, or `fastpath_envelope` does not match the winner, any
+   wrong mark or unsettled marked row, any `edge` origin, any row origin not
    matching the pack origin, and any unmarked row carrying `settle_origins`
    are faults. Counts use only the day's settles, decided by each settle
    winner's `acked` time (`work.acked` in the pack: when Pub/Sub acknowledged
@@ -1148,16 +1164,21 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    day ends, and settles acked within 60 seconds before `DAY_START`
    (`DAY_START - 60s <= acked < DAY_START`) may be compared within it; both
    bands are printed apart by origin (`late_band`, `early_band`) and for
-   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). Then read
-   every settle winner's row and every authorization in `apart.txt` by primary
-   key from `tr_gateway_authorization` in bounded batches of 500:
+   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). `apart.txt`
+   holds the row's authorization id from the edge's `fastpath.settle_apart`
+   lines (`docs/design/fast-admission-terminals.md`, section 8.1), so those
+   ids are read directly from `tr_gateway_authorization` without going through
+   `tr_lease_record`. Read every settle winner's row and every row
+   authorization id in `apart.txt` by primary key from
+   `tr_gateway_authorization` in bounded batches of 500 at low priority:
 
    ```bash
    DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z T=2026-12-24T00:15:00Z python3 - <<'PY' || exit 1
-   import datetime as dt, json, os, re, subprocess
-   from collections import Counter
+   import base64, datetime as dt, hashlib, json, os, re, subprocess
+   from collections import Counter, defaultdict
 
    ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
    TS_RE = re.compile(
        r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
    )
@@ -1180,6 +1201,69 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            return None
        delta = base - EPOCH
        return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   def parse_nonneg_int(raw: object) -> int | None:
+       if type(raw) is int:
+           return raw if raw >= 0 else None
+       if isinstance(raw, str) and INT_RE.fullmatch(raw):
+           return int(raw)
+       return None
+
+   def decode_b64(raw: object) -> bytes | None:
+       if not isinstance(raw, str) or not raw:
+           return None
+       try:
+           decoded = base64.b64decode(raw.encode("ascii"), validate=True)
+       except (ValueError, UnicodeEncodeError):
+           return None
+       if base64.b64encode(decoded).decode("ascii") != raw:
+           return None
+       return decoded
+
+   def parse_json_object(raw: str) -> dict[str, object] | None:
+       duplicate = False
+
+       def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+           nonlocal duplicate
+           out: dict[str, object] = {}
+           for k, v in items:
+               if k in out:
+                   duplicate = True
+               out[k] = v
+           return out
+
+       try:
+           obj = json.loads(raw, object_pairs_hook=pairs)
+       except ValueError:
+           return None
+       if duplicate or not isinstance(obj, dict):
+           return None
+       return obj
+
+   def parse_envelope_binding(raw: object) -> tuple[str, str, str] | None:
+       if not isinstance(raw, str):
+           return None
+       parts = raw.split(".")
+       if len(parts) != 3 or parts[0] != "v1":
+           return None
+       if not parts[1] or not parts[2] or "=" in parts[1] or "=" in parts[2]:
+           return None
+       try:
+           body_bytes = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+           if base64.urlsafe_b64encode(body_bytes).rstrip(b"=").decode("ascii") != parts[1]:
+               return None
+           sig_bytes = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+           if len(sig_bytes) != 32 or base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii") != parts[2]:
+               return None
+           obj = parse_json_object(body_bytes.decode("utf-8"))
+       except (ValueError, UnicodeDecodeError):
+           return None
+       if obj is None:
+           return None
+       a, w, l = obj.get("a"), obj.get("w"), obj.get("l")
+       if not all(isinstance(v, str) and v for v in (a, w, l)):
+           return None
+       return str(a), str(w), str(l)
 
    DAY_START = os.environ["DAY_START"]
    DAY_END = os.environ["DAY_END"]
@@ -1220,7 +1304,8 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
 
    seen_winners: dict[str, tuple[str, str]] = {}
-   winners: dict[str, tuple[str, int | None]] = {}
+   # Keyed by the lease's authorization id (Winner.AuthorizationID).
+   winners: dict[str, tuple[str, str, str, int | None, bytes | None, int | None]] = {}
    problems: list[str] = []
    cursor: tuple[str, str, str, int] | None = None
    while True:
@@ -1247,30 +1332,43 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            f"LIMIT {PAGE}"
        )
        for row in rows:
+           ws = str(row["workspace_id"])
+           lease = str(row["lease_id"])
+           if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
+               raise SystemExit(f"invalid pack lease key: {(ws, lease)!r}")
            pack = json.loads(str(row["pack_json"]))
            for w in pack["winners"]:
-               aid = str(w["a"])
-               if not ID_RE.fullmatch(aid):
-                   raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
+               lease_aid = str(w["a"])
+               if not ID_RE.fullmatch(lease_aid):
+                   raise SystemExit(f"invalid authorization_id in pack: {lease_aid!r}")
                kind = str(w.get("kind") or "")
                work = w.get("work") if isinstance(w.get("work"), dict) else {}
                origin = str(work.get("origin") or "")
-               if aid in seen_winners:
-                   first_kind, first_origin = seen_winners[aid]
+               if lease_aid in seen_winners:
+                   first_kind, first_origin = seen_winners[lease_aid]
                    problems.append(
-                       f"{aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
+                       f"{lease_aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
                        f"second {kind} origin {origin!r})"
                    )
                    continue
-               seen_winners[aid] = (kind, origin)
+               seen_winners[lease_aid] = (kind, origin)
                if origin == "edge":
-                   problems.append(f"{aid}: unexpected edge origin in its pack during step 10 ({kind})")
+                   problems.append(f"{lease_aid}: unexpected edge origin in its pack during step 10 ({kind})")
                if kind == "settle":
                    acked_raw = work.get("acked")
                    acked_ns = parse_ts_ns(acked_raw)
                    if acked_ns is None:
-                       problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
-                   winners[aid] = (origin, acked_ns)
+                       problems.append(f"{lease_aid}: settle winner missing or unreadable acked ({acked_raw!r})")
+                   digest_raw = work.get("digest")
+                   pack_digest = decode_b64(digest_raw)
+                   if pack_digest is None or len(pack_digest) != 32:
+                       problems.append(f"{lease_aid}: settle winner missing or unreadable digest ({digest_raw!r})")
+                       pack_digest = None
+                   charge_raw = w.get("charge")
+                   charge = parse_nonneg_int(charge_raw) if type(charge_raw) is int else None
+                   if charge is None:
+                       problems.append(f"{lease_aid}: settle winner missing or invalid charge ({charge_raw!r})")
+                   winners[lease_aid] = (ws, lease, origin, acked_ns, pack_digest, charge)
        if len(rows) < PAGE:
            break
        last = rows[-1]
@@ -1282,6 +1380,112 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
        cursor = (at_val, ws_val, lease_val, ver_val)
 
+   lease_ids = sorted(winners)
+   lease_records: dict[str, dict[str, object]] = {}
+   for i in range(0, len(lease_ids), CHUNK):
+       batch = ", ".join(f"'{aid}'" for aid in lease_ids[i : i + CHUNK])
+       for row in run_sql(
+           "SELECT authorization_id, workspace_id, lease_id, outcome, cost, winner_digest, body "
+           "FROM tr_lease_record "
+           f"WHERE authorization_id IN ({batch}) AND kind = 'generation'"
+       ):
+           lease_records[str(row["authorization_id"])] = row
+
+   winner_row_ids: dict[str, str] = {}
+   row_claims: dict[str, list[str]] = defaultdict(list)
+   for lease_aid, (ws, lease, _origin, _acked_ns, pack_digest, charge) in sorted(winners.items()):
+       rec = lease_records.get(lease_aid)
+       if rec is None:
+           problems.append(f"{lease_aid}: missing lease record")
+           continue
+       if rec.get("workspace_id") != ws or rec.get("lease_id") != lease:
+           problems.append(
+               f"{lease_aid}: lease record bound to ({rec.get('workspace_id')!r}, {rec.get('lease_id')!r}), "
+               f"expected ({ws!r}, {lease!r})"
+           )
+           continue
+       if rec.get("outcome") != "settled":
+           problems.append(f"{lease_aid}: lease record outcome {rec.get('outcome')!r} != 'settled'")
+           continue
+       rec_cost = parse_nonneg_int(rec.get("cost"))
+       if charge is not None and rec_cost != charge:
+           problems.append(f"{lease_aid}: lease record cost {rec.get('cost')!r} != pack charge {charge!r}")
+           continue
+       raw_body = decode_b64(rec.get("body"))
+       if raw_body is None:
+           problems.append(f"{lease_aid}: unreadable lease record body")
+           continue
+       if pack_digest is not None:
+           rec_digest = decode_b64(rec.get("winner_digest"))
+           if rec_digest != pack_digest:
+               problems.append(f"{lease_aid}: lease record winner_digest does not match pack digest")
+               continue
+           if hashlib.sha256(raw_body).digest() != pack_digest:
+               problems.append(f"{lease_aid}: lease record body digest does not match pack digest")
+               continue
+       try:
+           body = parse_json_object(raw_body.decode("utf-8"))
+       except UnicodeDecodeError:
+           body = None
+       if body is None:
+           problems.append(f"{lease_aid}: lease record body is not a JSON object")
+           continue
+       if "v" in body:
+           if type(body.get("v")) is not int or body.get("v") != 1:
+               problems.append(f"{lease_aid}: unsupported lease record version ({body.get('v')!r})")
+               continue
+           if body.get("kind") != "settle":
+               problems.append(f"{lease_aid}: lease record kind {body.get('kind')!r} != 'settle'")
+               continue
+           if body.get("workspace_id") != ws:
+               problems.append(
+                   f"{lease_aid}: lease record workspace_id {body.get('workspace_id')!r} != {ws!r}"
+               )
+               continue
+           top_aid = body.get("authorization_id")
+           auth_obj = body.get("authorization")
+           nested_aid = auth_obj.get("authorization_id") if isinstance(auth_obj, dict) else None
+           payload_raw = auth_obj.get("payload") if isinstance(auth_obj, dict) else None
+           payload_obj = parse_json_object(payload_raw) if isinstance(payload_raw, str) else None
+           payload_aid = payload_obj.get("id") if payload_obj is not None else None
+           stated = (top_aid, nested_aid, payload_aid)
+           if not all(isinstance(v, str) and ID_RE.fullmatch(v) for v in stated):
+               problems.append(f"{lease_aid}: lease record names no valid row authorization_id")
+               continue
+           if len(set(stated)) != 1:
+               problems.append(f"{lease_aid}: lease record names conflicting row authorizations {stated!r}")
+               continue
+           if payload_obj is None or payload_obj.get("workspace_id") != ws:
+               problems.append(f"{lease_aid}: lease record authorization payload bound to another workspace")
+               continue
+           rec_env = parse_envelope_binding(payload_obj.get("fastpath_envelope"))
+           if rec_env != (lease_aid, ws, lease):
+               problems.append(
+                   f"{lease_aid}: lease record envelope bound to {rec_env!r}, expected {(lease_aid, ws, lease)!r}"
+               )
+               continue
+           row_aid = str(top_aid)
+       elif body.get("kind") == "settle":
+           if body.get("workspace_id") != ws:
+               problems.append(
+                   f"{lease_aid}: lease record workspace_id {body.get('workspace_id')!r} != {ws!r}"
+               )
+               continue
+           top_aid = body.get("authorization_id")
+           if not isinstance(top_aid, str) or not ID_RE.fullmatch(top_aid):
+               problems.append(f"{lease_aid}: lease record names no valid row authorization_id")
+               continue
+           row_aid = top_aid
+       else:
+           problems.append(f"{lease_aid}: lease record names no authorization")
+           continue
+       winner_row_ids[lease_aid] = row_aid
+       row_claims[row_aid].append(lease_aid)
+
+   for row_aid, claimants in sorted(row_claims.items()):
+       if len(claimants) > 1:
+           problems.append(f"{row_aid}: claimed by multiple settle winners {claimants!r}")
+
    apart_ids: list[str] = []
    if os.path.exists("apart.txt"):
        for line in open("apart.txt", encoding="utf-8"):
@@ -1291,12 +1495,14 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                    raise SystemExit(f"invalid authorization_id in apart.txt: {aid!r}")
                apart_ids.append(aid)
 
-   all_ids = sorted(set(winners) | set(apart_ids))
+   all_ids = sorted(set(winner_row_ids.values()) | set(apart_ids))
    auth_rows: dict[str, dict[str, object]] = {}
    for i in range(0, len(all_ids), CHUNK):
        batch = ", ".join(f"'{aid}'" for aid in all_ids[i : i + CHUNK])
        for row in run_sql(
-           "SELECT authorization_id, lease_mark, settled, finalization_outcome, settle_origins "
+           "SELECT authorization_id, workspace_id, lease_id, lease_mark, settled, "
+           "finalization_outcome, settle_origins, "
+           "JSON_VALUE(payload, '$.fastpath_envelope') AS fastpath_envelope "
            f"FROM tr_gateway_authorization WHERE authorization_id IN ({batch})"
        ):
            auth_rows[str(row["authorization_id"])] = row
@@ -1308,23 +1514,43 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    unmarked_late_band = 0
    unmarked_early_band = 0
    out_of_day_winners = 0
-   for aid, (pack_origin, acked_ns) in sorted(winners.items()):
-       row = auth_rows.get(aid)
+   for lease_aid, row_aid in sorted(winner_row_ids.items()):
+       ws, lease, pack_origin, acked_ns, _pack_digest, _charge = winners[lease_aid]
+       row = auth_rows.get(row_aid)
        if row is None:
-           problems.append(f"{aid}: missing authorization row")
+           problems.append(f"{lease_aid} ({row_aid}): missing authorization row")
+           continue
+       if row.get("workspace_id") != ws or row.get("lease_id") != lease:
+           problems.append(
+               f"{lease_aid} ({row_aid}): authorization row bound to "
+               f"({row.get('workspace_id')!r}, {row.get('lease_id')!r}), expected ({ws!r}, {lease!r})"
+           )
+           continue
+       row_env = parse_envelope_binding(row.get("fastpath_envelope"))
+       if row_env != (lease_aid, ws, lease):
+           problems.append(
+               f"{lease_aid} ({row_aid}): authorization row envelope bound to {row_env!r}, "
+               f"expected {(lease_aid, ws, lease)!r}"
+           )
            continue
        mark = row.get("lease_mark")
        origins = row.get("settle_origins") or []
+       if mark not in (None, "settle"):
+           problems.append(f"{lease_aid} ({row_aid}): unexpected lease_mark {mark!r} during step 10")
+           continue
        if mark == "settle":
            if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
-               problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
+               problems.append(
+                   f"{lease_aid} ({row_aid}): marked winner not settled "
+                   f"({row.get('settled')}, {row.get('finalization_outcome')})"
+               )
            if not isinstance(origins, list) or not origins:
-               problems.append(f"{aid}: marked winner missing settle_origins")
+               problems.append(f"{lease_aid} ({row_aid}): marked winner missing settle_origins")
                continue
            if "edge" in origins:
-               problems.append(f"{aid}: unexpected edge origin during step 10 ({origins})")
+               problems.append(f"{lease_aid} ({row_aid}): unexpected edge origin during step 10 ({origins})")
            if not pack_origin or origins[0] != pack_origin:
-               problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
+               problems.append(f"{lease_aid} ({row_aid}): row origin {origins[0]!r} != pack origin {pack_origin!r}")
            if acked_ns is not None:
                origin_key = str(origins[0])
                if day_start_ns <= acked_ns < day_end_ns:
@@ -1337,7 +1563,7 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                        early_band[origin_key] += 1
        else:
            if origins:
-               problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
+               problems.append(f"{lease_aid} ({row_aid}): unmarked row carries settle_origins {origins}")
            if acked_ns is not None:
                if day_start_ns <= acked_ns < day_end_ns:
                    unmarked_winners += 1
@@ -3462,7 +3688,8 @@ unchanged until close-off finishes).
    It exits 0 only when every heartbeat that arrived in its day has its end in
    the closed heartbeat vocabulary and none ended `failed` or `differs`
    (including boundary differences reflected across `[S, E)`'s closing lines,
-   or `answered` or `asked`), `hb_served.txt` has at least one in-window
+   or `answered`, `asked`, or `heartbeat_marked`, because second marks do not
+   exist before step 12's sizes), `hb_served.txt` has at least one in-window
    request and every serving instance reported every ten minutes, at most five
    processes were ended by force and each is explained, every `apart` line is
    numbered without gaps, and at least 1,000 heartbeats (and half the mean of
@@ -3478,7 +3705,8 @@ unchanged until close-off finishes).
    ```
 
    It enforces every completeness, vocabulary, held-back increment, clock-skew,
-   and zero-error check above over `[S, E)`, and exits 0 only when at least
+   and zero-error check above over `[S, E)` (allowing `heartbeat_marked`), and
+   exits 0 only when at least
    1,000 second-marked heartbeats received an owner verdict (`heartbeat_marked`,
    excluding Python pure-check refusals, `decided`, `deadline_passed`,
    `invalid`, refusals without an expected hold rule, and owner-unavailable
@@ -3633,7 +3861,8 @@ with one that does not is not a day that counts:
   `record_compare_late`, or the settle follow-ups' two alerts has fired
   (`fastpath-alerts.md`).
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
-  `comparison_day.py --of heartbeat` reports zero `differs` and zero `failed`.
+  `comparison_day.py --of heartbeat --size` reports zero `differs` and zero
+  `failed`.
 - Section 4.6 latency checks hold over the day or size (step 4 above): delayed
   work is closed off through `R`, every covering window from `floor_10m(S)`
   through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and

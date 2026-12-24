@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -1094,6 +1098,8 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     assert "work_done_at < TIMESTAMP '{DAY_END}'" not in reconcile_block
     assert "work_done_at <= TIMESTAMP '{DAY_END}'" not in reconcile_block
     assert "late_band" in reconcile_block and "early_band" in reconcile_block
+    assert "FROM tr_lease_record" in reconcile_block
+    assert "AND kind = 'generation'" in reconcile_block
     assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
     assert "settle_origins" in reconcile_block
     assert "--priority=low" in reconcile_block
@@ -1203,7 +1209,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     Monitoring reads, and valid rollback references."""
     import os
     import shutil
-    import textwrap
 
     bash = shutil.which("bash") or "/bin/bash"
     full_doc = RUNBOOK.read_text(encoding="utf-8")
@@ -1572,58 +1577,72 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "finished before `T`" in flat_step5
 
     # Execute the runbook's reconciliation block against stub gcloud for a clean
-    # day with: in-day winners, a 23:59:59 winner finishing at 00:00:01 (in-day
-    # and in late_band), an early-band winner acked 30 s before DAY_START, ten
-    # genuine next-day winners read before T (integrity-checked, excluded from
-    # day counts), a refund winner without acked, bad origins, missing acked,
-    # and duplicate winners.
+    # day with: in-day winners whose owner and gateway ids differ, a 23:59:59
+    # winner finishing at 00:00:01 (in-day and in late_band), an early-band
+    # winner acked 30 s before DAY_START, ten genuine next-day winners read
+    # before T (integrity-checked, excluded from day counts), a refund winner
+    # without acked, bad origins, missing acked, and duplicate winners.
     rec_dir = tmp_path / "reconcile"
     rec_dir.mkdir()
-    (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
+    (rec_dir / "apart.txt").write_text("gwa-row-apart-1\n", encoding="utf-8")
     rec_bin = rec_dir / "bin"
     rec_bin.mkdir()
     (rec_bin / "gcloud").write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import json, os, re, sys\n"
         "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
         "with open(os.environ['REC_SQL_LOG'], 'a', encoding='utf-8') as log:\n"
         "    log.write(sql + '\\n')\n"
         "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
         "if 'tr_lease_winners' in sql:\n"
         "    print(json.dumps(data['packs']))\n"
+        "elif 'tr_lease_record' in sql:\n"
+        "    asked = set(re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1].split(')', 1)[0]))\n"
+        "    rows = [r for r in data['records']['rows'] if r[0] in asked]\n"
+        "    print(json.dumps({'metadata': data['records']['metadata'], 'rows': rows}))\n"
         "else:\n"
-        "    print(json.dumps(data['auths']))\n",
+        "    asked = set(re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1].split(')', 1)[0]))\n"
+        "    rows = [r for r in data['auths']['rows'] if r[0] in asked]\n"
+        "    print(json.dumps({'metadata': data['auths']['metadata'], 'rows': rows}))\n",
         encoding="utf-8",
     )
     (rec_bin / "gcloud").chmod(0o755)
-    early_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-early-band", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-22T23:59:30Z"}},
-        ],
-    })
+
+    w_early, r_early, a_early = _reconcile_settle_fixture(
+        "ws-made-up", "lease-1", "lease-auth-early-band", "gwa-row-early-band",
+        origin="async_v1", acked="2026-12-22T23:59:30Z",
+    )
+    w_m1, r_m1, a_m1 = _reconcile_settle_fixture(
+        "ws-made-up", "lease-1", "lease-auth-marked-1", "gwa-row-marked-1",
+        origin="async_v1", acked="2026-12-23T00:59:59Z",
+    )
+    w_m2, r_m2, a_m2 = _reconcile_settle_fixture(
+        "ws-made-up", "lease-1", "lease-auth-marked-2", "gwa-row-marked-2",
+        origin="older", acked="2026-12-23T00:59:59Z",
+    )
+    w_unm, r_unm, a_unm = _reconcile_settle_fixture(
+        "ws-made-up", "lease-1", "lease-auth-unmarked-1", "gwa-row-unmarked-1",
+        origin="async_v1", acked="2026-12-23T00:59:59Z", mark=None,
+    )
+    w_late, r_late, a_late = _reconcile_settle_fixture(
+        "ws-made-up", "lease-1", "lease-auth-after-midnight", "gwa-row-after-midnight",
+        origin="async_v1", acked="2026-12-23T23:59:59Z",
+    )
+    next_fixtures = [
+        _reconcile_settle_fixture(
+            "ws-made-up", "lease-1", f"lease-auth-next-day-{n}", f"gwa-row-next-day-{n}",
+            origin="async_v1", acked="2026-12-24T00:01:00Z",
+        )
+        for n in range(1, 11)
+    ]
+    early_band_pack = json.dumps({"v": 1, "winners": [w_early]})
     clean_pack = json.dumps({
         "v": 1,
-        "winners": [
-            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-refund-1", "kind": "refund", "work": {}},
-        ],
+        "winners": [w_m1, w_m2, w_unm, {"a": "lease-auth-refund-1", "kind": "refund", "charge": 0, "work": {}}],
     })
-    late_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T23:59:59Z"}},
-        ],
-    })
-    next_day_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": f"gwa-next-day-{n}", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:01:00Z"}}
-            for n in range(1, 11)
-        ],
-    })
+    late_band_pack = json.dumps({"v": 1, "winners": [w_late]})
+    next_day_pack = json.dumps({"v": 1, "winners": [w for w, _, _ in next_fixtures]})
+    apart_env = _fake_envelope("lease-auth-apart-1", "ws-made-up", "lease-1")
     clean_data = {
         "packs": {
             "metadata": {"rowType": {"fields": [
@@ -1639,22 +1658,23 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 ["ws-made-up", "lease-1", "4", "2026-12-24T00:02:00Z", next_day_pack],
             ],
         },
+        "records": {
+            "metadata": {"rowType": {"fields": [
+                {"name": "authorization_id"}, {"name": "workspace_id"}, {"name": "lease_id"},
+                {"name": "outcome"}, {"name": "cost"}, {"name": "winner_digest"}, {"name": "body"},
+            ]}},
+            "rows": [r_early, r_m1, r_m2, r_unm, r_late, *(r for _, r, _ in next_fixtures)],
+        },
         "auths": {
             "metadata": {"rowType": {"fields": [
-                {"name": "authorization_id"}, {"name": "lease_mark"}, {"name": "settled"},
-                {"name": "finalization_outcome"}, {"name": "settle_origins"},
+                {"name": "authorization_id"}, {"name": "workspace_id"}, {"name": "lease_id"},
+                {"name": "lease_mark"}, {"name": "settled"}, {"name": "finalization_outcome"},
+                {"name": "settle_origins"}, {"name": "fastpath_envelope"},
             ]}},
             "rows": [
-                ["gwa-early-band", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-2", "settle", True, "settled", ["older"]],
-                ["gwa-unmarked-1", None, True, "settled", None],
-                ["gwa-after-midnight", "settle", True, "settled", ["async_v1"]],
-                *(
-                    [f"gwa-next-day-{n}", "settle", True, "settled", ["async_v1"]]
-                    for n in range(1, 11)
-                ),
-                ["gwa-apart-1", "settle", True, "settled", ["sync"]],
+                a_early, a_m1, a_m2, a_unm, a_late,
+                *(a for _, _, a in next_fixtures),
+                ["gwa-row-apart-1", "ws-made-up", "lease-1", "settle", True, "settled", ["sync"], apart_env],
             ],
         },
     }
@@ -1683,6 +1703,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert rec_out["unmarked_late_band"] == 0
     assert rec_out["unmarked_early_band"] == 0
     assert rec_out["out_of_day_winners"] == 11
+    assert rec_out["apart_rows"] == {"settle:settled:sync": 1}
     assert rec_out["problem_count"] == 0
     # K4: verify SQL query bounds work_done_at by [DAY_START - 120s, T], not DAY_END.
     pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
@@ -1693,7 +1714,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # K3 integrity preservation: a fault on a next-day winner read before T is
     # still caught even though next-day winners do not enter day counts.
     bad_next_day = json.loads(json.dumps(clean_data))
-    bad_next_day["auths"]["rows"][5][4] = ["edge"]
+    bad_next_day["auths"]["rows"][5][6] = ["edge"]
     rec_data.write_text(json.dumps(bad_next_day), encoding="utf-8")
     bad_next_res = subprocess.run(  # noqa: S603
         [bash, "-c", reconcile_block],
@@ -1705,12 +1726,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # K3: a settle winner with no acked (or unreadable acked) is a problem.
     for bad_acked in ("MISSING", None, "not-a-timestamp", "0001-01-01T00:00:00Z"):
         missing_acked = json.loads(json.dumps(clean_data))
-        work_obj: dict[str, object] = {"origin": "async_v1"}
+        work_obj: dict[str, object] = {"v": 1, "est": 110, "digest": w_late["work"]["digest"], "origin": "async_v1"}
         if bad_acked != "MISSING":
             work_obj["acked"] = bad_acked
         missing_acked["packs"]["rows"][2][4] = json.dumps({
             "v": 1,
-            "winners": [{"a": "gwa-after-midnight", "kind": "settle", "work": work_obj}],
+            "winners": [{"a": "lease-auth-after-midnight", "kind": "settle", "charge": 100, "work": work_obj}],
         })
         rec_data.write_text(json.dumps(missing_acked), encoding="utf-8")
         miss_res = subprocess.run(  # noqa: S603
@@ -1727,7 +1748,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     for pack_row in edge_refund["packs"]["rows"]:
         pack = json.loads(pack_row[4])
         for winner in pack["winners"]:
-            if winner["a"] == "gwa-refund-1":
+            if winner["a"] == "lease-auth-refund-1":
                 winner["work"]["origin"] = "edge"
         pack_row[4] = json.dumps(pack)
     rec_data.write_text(json.dumps(edge_refund), encoding="utf-8")
@@ -1736,14 +1757,14 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
     )
     assert refund_res.returncode == 1, refund_res.stdout + refund_res.stderr
-    assert any("gwa-refund-1" in p and "edge" in p for p in json.loads(refund_res.stdout)["problems"])
+    assert any("lease-auth-refund-1" in p and "edge" in p for p in json.loads(refund_res.stdout)["problems"])
 
     # An unmarked winner whose pack says "edge" is a fault, whatever its row's mark.
     edge_unmarked = json.loads(json.dumps(clean_data))
     for pack_row in edge_unmarked["packs"]["rows"]:
         pack = json.loads(pack_row[4])
         for winner in pack["winners"]:
-            if winner["a"] == "gwa-unmarked-1":
+            if winner["a"] == "lease-auth-unmarked-1":
                 winner["work"]["origin"] = "edge"
         pack_row[4] = json.dumps(pack)
     rec_data.write_text(json.dumps(edge_unmarked), encoding="utf-8")
@@ -1753,7 +1774,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
     assert edge_res.returncode == 1, edge_res.stdout + edge_res.stderr
     edge_out = json.loads(edge_res.stdout)
-    assert any("gwa-unmarked-1" in p and "edge" in p for p in edge_out["problems"]), edge_out
+    assert any("lease-auth-unmarked-1" in p and "edge" in p for p in edge_out["problems"]), edge_out
 
     # A DAY_START with a fraction of a second keeps it in the read's start.
     rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
@@ -1774,7 +1795,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
     # A marked winner with missing settle_origins or unexpected "edge" origin fails.
     bad_data = json.loads(json.dumps(clean_data))
-    bad_data["auths"]["rows"][1][4] = ["edge"]
+    bad_data["auths"]["rows"][1][6] = ["edge"]
     rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
     bad_rec = subprocess.run(  # noqa: S603
         [bash, "-c", reconcile_block],
@@ -1786,14 +1807,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # R9 / Finding 9: two packs reporting "older" then "async_v1" for the same
     # authorization must fail (never overwrite the first winner), and two packs
     # with the SAME origin must also fail as a duplicate winner.
+    w_m1_older = json.loads(json.dumps(w_m1))
+    w_m1_older["work"]["origin"] = "older"
     dup_conflict = json.loads(json.dumps(clean_data))
     dup_conflict["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
+        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({"v": 1, "winners": [w_m1_older]})],
+        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({"v": 1, "winners": [w_m1]})],
     ]
     rec_data.write_text(json.dumps(dup_conflict), encoding="utf-8")
     dup_conflict_res = subprocess.run(  # noqa: S603
@@ -1808,12 +1827,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
     dup_same = json.loads(json.dumps(clean_data))
     dup_same["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
+        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({"v": 1, "winners": [w_m1]})],
+        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({"v": 1, "winners": [w_m1]})],
     ]
     rec_data.write_text(json.dumps(dup_same), encoding="utf-8")
     dup_same_res = subprocess.run(  # noqa: S603
@@ -1836,38 +1851,57 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     base_ts = dt.datetime(2026, 12, 23, 1, 0, 0, tzinfo=dt.UTC)
     t_str = "2026-12-24T00:15:00Z"
     initial_rows: list[list[object]] = []
+    k4_records: dict[str, list[object]] = {}
     k4_auths: dict[str, list[object]] = {}
     for idx in range(440):
         done_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
         acked_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        aid = f"gwa-k4-day-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append([f"ws-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+        ws = f"ws-{idx:04d}"
+        lease_aid = f"lease-auth-k4-day-{idx:04d}"
+        row_aid = f"gwa-k4-day-{idx:04d}"
+        w_item, r_item, a_item = _reconcile_settle_fixture(
+            ws, "lease-k4", lease_aid, row_aid, origin="async_v1", acked=acked_ts,
+        )
+        initial_rows.append([ws, "lease-k4", idx + 1, done_ts, json.dumps({"v": 1, "winners": [w_item]})])
+        k4_records[lease_aid] = r_item
+        k4_auths[row_aid] = a_item
     for idx in range(10):
         done_ts = t_str if idx == 9 else f"2026-12-24T00:14:{idx:02d}Z"
-        aid = f"gwa-k4-pre-t-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:05:00Z"}}]})
-        initial_rows.append([f"ws-t-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+        ws = f"ws-t-{idx:04d}"
+        lease_aid = f"lease-auth-k4-pre-t-{idx:04d}"
+        row_aid = f"gwa-k4-pre-t-{idx:04d}"
+        w_item, r_item, a_item = _reconcile_settle_fixture(
+            ws, "lease-k4", lease_aid, row_aid, origin="async_v1", acked="2026-12-24T00:05:00Z",
+        )
+        initial_rows.append([ws, "lease-k4", idx + 1, done_ts, json.dumps({"v": 1, "winners": [w_item]})])
+        k4_records[lease_aid] = r_item
+        k4_auths[row_aid] = a_item
     # An early-band settle whose work was done before DAY_START is read and
     # counted in its band; a pack done before the read's start is not read.
-    for aid, done_ts, acked_ts in (
-        ("gwa-k4-early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
-        ("gwa-k4-before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
-        ("gwa-k4-just-after-t", "2026-12-24T00:15:00.000000001Z", "2026-12-24T00:10:00Z"),
+    for suffix, done_ts, acked_ts in (
+        ("early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
+        ("before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
+        ("just-after-t", "2026-12-24T00:15:00.000000001Z", "2026-12-24T00:10:00Z"),
     ):
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+        lease_aid = f"lease-auth-k4-{suffix}"
+        row_aid = f"gwa-k4-{suffix}"
+        w_item, r_item, a_item = _reconcile_settle_fixture(
+            "ws-k4-edge", "lease-k4", lease_aid, row_aid, origin="async_v1", acked=acked_ts,
+        )
+        initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, json.dumps({"v": 1, "winners": [w_item]})])
+        k4_records[lease_aid] = r_item
+        k4_auths[row_aid] = a_item
     k4_state_path = k4_dir / "state.json"
     k4_state_path.write_text(
-        json.dumps({"rows": initial_rows, "auths": k4_auths, "page_calls": 0, "added_after_t": 0, "seen_auth_ids": []}),
+        json.dumps({
+            "rows": initial_rows, "records": k4_records, "auths": k4_auths,
+            "page_calls": 0, "added_after_t": 0, "seen_record_ids": [], "seen_auth_ids": [],
+        }),
         encoding="utf-8",
     )
     (k4_bin / "gcloud").write_text(
         "#!/usr/bin/env python3\n"
-        "import datetime as dt, json, os, re, sys\n"
+        "import base64, datetime as dt, hashlib, json, os, re, sys\n"
         "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
         "state_path = os.environ['K4_STATE']\n"
         "state = json.loads(open(state_path, encoding='utf-8').read())\n"
@@ -1898,25 +1932,43 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "    page = rows[:limit]\n"
         "    # Add 200 new packs after T between successive page reads.\n"
         "    base_after = dt.datetime(2026, 12, 24, 0, 15, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=state['added_after_t'])\n"
+        "    sig = base64.urlsafe_b64encode(bytes(32)).rstrip(b'=').decode('ascii')\n"
         "    for j in range(200):\n"
         "        n = state['added_after_t'] + j\n"
-        "        ts = (base_after + dt.timedelta(seconds=j)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
-        "        aid = f'gwa-after-t-{n:05d}'\n"
-        "        pack = json.dumps({'v': 1, 'winners': [{'a': aid, 'kind': 'settle', 'work': {'origin': 'async_v1', 'acked': ts}}]})\n"
-        "        state['rows'].append([f'ws-post-{n:05d}', 'lease-post', n + 1, ts, pack])\n"
-        "        state['auths'][aid] = [aid, 'settle', True, 'settled', ['async_v1']]\n"
+        "        ts_s = (base_after + dt.timedelta(seconds=j)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "        ws_post = f'ws-post-{n:05d}'\n"
+        "        lease_aid = f'lease-auth-after-t-{n:05d}'\n"
+        "        row_aid = f'gwa-after-t-{n:05d}'\n"
+        "        env_body = base64.urlsafe_b64encode(json.dumps({'a': lease_aid, 'w': ws_post, 'l': 'lease-post'}).encode()).rstrip(b'=').decode('ascii')\n"
+        "        env = f'v1.{env_body}.{sig}'\n"
+        "        payload_str = json.dumps({'id': row_aid, 'workspace_id': ws_post, 'fastpath_envelope': env})\n"
+        "        rec_body = json.dumps({'v': 1, 'kind': 'settle', 'authorization_id': row_aid, 'workspace_id': ws_post, 'authorization': {'authorization_id': row_aid, 'payload': payload_str}}).encode()\n"
+        "        digest_b64 = base64.b64encode(hashlib.sha256(rec_body).digest()).decode('ascii')\n"
+        "        body_b64 = base64.b64encode(rec_body).decode('ascii')\n"
+        "        pack = json.dumps({'v': 1, 'winners': [{'a': lease_aid, 'kind': 'settle', 'charge': 100, 'work': {'v': 1, 'est': 110, 'digest': digest_b64, 'origin': 'async_v1', 'acked': ts_s}}]})\n"
+        "        state['rows'].append([ws_post, 'lease-post', n + 1, ts_s, pack])\n"
+        "        state['records'][lease_aid] = [lease_aid, ws_post, 'lease-post', 'settled', '100', digest_b64, body_b64]\n"
+        "        state['auths'][row_aid] = [row_aid, ws_post, 'lease-post', 'settle', True, 'settled', ['async_v1'], env]\n"
         "    state['added_after_t'] += 200\n"
         "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
         "    print(json.dumps({'metadata': {'rowType': {'fields': ["
         "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}, {'name': 'pack_json'}"
         "]}}, 'rows': [[r[0], r[1], str(r[2]), r[3], r[4]] for r in page]}))\n"
+        "elif 'tr_lease_record' in sql:\n"
+        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1].split(')', 1)[0])\n"
+        "    state['seen_record_ids'].extend(asked)\n"
+        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    rows = [state['records'][aid] for aid in asked if aid in state['records']]\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'authorization_id'}, {'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'outcome'}, {'name': 'cost'}, {'name': 'winner_digest'}, {'name': 'body'}"
+        "]}}, 'rows': rows}))\n"
         "else:\n"
-        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1])\n"
+        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1].split(')', 1)[0])\n"
         "    state['seen_auth_ids'].extend(asked)\n"
         "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
         "    rows = [state['auths'][aid] for aid in asked if aid in state['auths']]\n"
         "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'authorization_id'}, {'name': 'lease_mark'}, {'name': 'settled'}, {'name': 'finalization_outcome'}, {'name': 'settle_origins'}"
+        "{'name': 'authorization_id'}, {'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'lease_mark'}, {'name': 'settled'}, {'name': 'finalization_outcome'}, {'name': 'settle_origins'}, {'name': 'fastpath_envelope'}"
         "]}}, 'rows': rows}))\n",
         encoding="utf-8",
     )
@@ -1935,7 +1987,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert k4_out["out_of_day_winners"] == 11
     assert k4_out["early_band"] == {"async_v1": 1}
     assert k4_out["problem_count"] == 0
+    assert len(k4_final_state["seen_record_ids"]) == 451
     assert len(k4_final_state["seen_auth_ids"]) == 451
+    assert "lease-auth-k4-early-band" in k4_final_state["seen_record_ids"]
     assert "gwa-k4-early-band" in k4_final_state["seen_auth_ids"]
     assert "gwa-k4-before-read" not in k4_final_state["seen_auth_ids"]
     assert "gwa-k4-just-after-t" not in k4_final_state["seen_auth_ids"]
@@ -2951,3 +3005,618 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
             ])
         assert exc.value.code == 2
         assert "not an RFC 3339 time" in capsys.readouterr().err
+
+
+def _fake_envelope(lease_aid: str, ws: str, lease: str) -> str:
+    """Build a syntactically valid v1 sealed envelope carrying (a, w, l)."""
+    body = json.dumps(
+        {
+            "a": lease_aid,
+            "w": ws,
+            "l": lease,
+            "o": "10.0.0.1:9000",
+            "e": 110,
+            "eol": "2026-12-23T02:00:00Z",
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    body_b64 = base64.urlsafe_b64encode(body).rstrip(b"=").decode("ascii")
+    sig_b64 = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode("ascii")
+    return f"v1.{body_b64}.{sig_b64}"
+
+
+def _reconcile_settle_fixture(
+    ws: str,
+    lease: str,
+    lease_aid: str,
+    row_aid: str,
+    *,
+    origin: str = "async_v1",
+    acked: str = "2026-12-23T01:00:00Z",
+    mark: str | None = "settle",
+    charge: int = 100,
+    short: bool = False,
+    record_body_override: bytes | None = None,
+    record_ws: str | None = None,
+    record_lease: str | None = None,
+    record_outcome: str = "settled",
+    record_cost: int | None = None,
+    row_ws: str | None = None,
+    row_lease: str | None = None,
+    row_envelope: str | None = None,
+) -> tuple[dict[str, Any], list[Any], list[Any]]:
+    """Build one matching (pack winner, tr_lease_record row, tr_gateway_authorization row)
+    whose owner-minted lease id and gateway row id differ."""
+    env = _fake_envelope(lease_aid, ws, lease)
+    if record_body_override is not None:
+        raw_body = record_body_override
+    elif short:
+        raw_body = json.dumps(
+            {
+                "boot": base64.b64encode(b"boot-1").decode("ascii"),
+                "kind": "settle",
+                "authorization_id": row_aid,
+                "workspace_id": ws,
+                "generation_id": "gen-short",
+                "model": "openai/gpt-4o-mini",
+                "charge": charge,
+                "estimate": charge + 10,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    else:
+        auth_payload = json.dumps(
+            {
+                "id": row_aid,
+                "workspace_id": ws,
+                "fastpath_envelope": env,
+            },
+            separators=(",", ":"),
+        )
+        raw_body = json.dumps(
+            {
+                "v": 1,
+                "boot": base64.b64encode(b"boot-1").decode("ascii"),
+                "kind": "settle",
+                "authorization_id": row_aid,
+                "workspace_id": ws,
+                "charge": charge,
+                "estimate": charge + 10,
+                "authorization": {
+                    "authorization_id": row_aid,
+                    "payload": auth_payload,
+                    "finalization_outcome": "settled",
+                    "finalized_cost_microdollars": charge,
+                    "gateway_request_id": None,
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    digest_b64 = base64.b64encode(hashlib.sha256(raw_body).digest()).decode("ascii")
+    body_b64 = base64.b64encode(raw_body).decode("ascii")
+    winner = {
+        "a": lease_aid,
+        "kind": "settle",
+        "charge": charge,
+        "work": {
+            "v": 1,
+            "est": charge + 10,
+            "digest": digest_b64,
+            "origin": origin,
+            "acked": acked,
+        },
+    }
+    record_row = [
+        lease_aid,
+        ws if record_ws is None else record_ws,
+        lease if record_lease is None else record_lease,
+        record_outcome,
+        str(charge if record_cost is None else record_cost),
+        digest_b64,
+        body_b64,
+    ]
+    auth_row = [
+        row_aid,
+        ws if row_ws is None else row_ws,
+        lease if row_lease is None else row_lease,
+        mark,
+        True,
+        "settled",
+        [origin] if mark == "settle" else None,
+        env if row_envelope is None else row_envelope,
+    ]
+    return winner, record_row, auth_row
+
+
+def _exec_reconcile_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    packs: list[list[Any]],
+    records: list[list[Any]],
+    auths: list[list[Any]],
+    apart_ids: Sequence[str] = (),
+) -> tuple[int, dict[str, Any], list[str]]:
+    """Extract the step 2 marked-winner reconciliation Python block from
+    docs/runbooks/fastpath-deploy.md and run it against a fake gcloud Spanner
+    response handler, returning (exit_code, parsed_json, executed_sqls)."""
+    block = textwrap.dedent(_counted_day_blocks()[6])
+    py_source = block.split("<<'PY'", 1)[1].split("\n", 1)[1].rsplit("\nPY", 1)[0]
+    sqls: list[str] = []
+
+    pack_fields = [
+        {"name": "workspace_id"}, {"name": "lease_id"}, {"name": "commit_version"},
+        {"name": "work_done_at"}, {"name": "pack_json"},
+    ]
+    record_fields = [
+        {"name": "authorization_id"}, {"name": "workspace_id"}, {"name": "lease_id"},
+        {"name": "outcome"}, {"name": "cost"}, {"name": "winner_digest"}, {"name": "body"},
+    ]
+    auth_fields = [
+        {"name": "authorization_id"}, {"name": "workspace_id"}, {"name": "lease_id"},
+        {"name": "lease_mark"}, {"name": "settled"}, {"name": "finalization_outcome"},
+        {"name": "settle_origins"}, {"name": "fastpath_envelope"},
+    ]
+    records_by_id = {row[0]: row for row in records}
+    auths_by_id = {row[0]: row for row in auths}
+
+    def fake_subprocess_run(
+        cmd: Sequence[str], **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        assert cmd[:4] == ["gcloud", "spanner", "databases", "execute-sql"]
+        assert "--priority=low" in cmd
+        assert "--format=json" in cmd
+        sql = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--sql="))
+        sqls.append(sql)
+        if "tr_lease_winners" in sql:
+            limit = int(re.search(r"LIMIT (\d+)", sql).group(1))  # type: ignore[union-attr]
+            m_gt = re.search(r"work_done_at > TIMESTAMP '([^']+)' OR workspace_id > '([^']+)'", sql)
+            ordered = sorted(packs, key=lambda r: (r[3], r[0], r[1], int(r[2])))
+            if m_gt:
+                at, ws = m_gt.group(1), m_gt.group(2)
+                lease = re.search(r"lease_id > '([^']+)'", sql).group(1)  # type: ignore[union-attr]
+                ver = int(re.search(r"commit_version > (\d+)", sql).group(1))  # type: ignore[union-attr]
+                ordered = [r for r in ordered if (r[3], r[0], r[1], int(r[2])) > (at, ws, lease, ver)]
+            payload = {"metadata": {"rowType": {"fields": pack_fields}}, "rows": ordered[:limit]}
+        elif "tr_lease_record" in sql:
+            assert "kind = 'generation'" in sql
+            in_clause = sql.split("IN (", 1)[1].split(")", 1)[0]
+            asked = re.findall(r"'([^']+)'", in_clause)
+            assert len(asked) <= 500
+            rows = [records_by_id[aid] for aid in asked if aid in records_by_id]
+            payload = {"metadata": {"rowType": {"fields": record_fields}}, "rows": rows}
+        elif "tr_gateway_authorization" in sql:
+            in_clause = sql.split("IN (", 1)[1].split(")", 1)[0]
+            asked = re.findall(r"'([^']+)'", in_clause)
+            assert len(asked) <= 500
+            rows = [auths_by_id[aid] for aid in asked if aid in auths_by_id]
+            payload = {"metadata": {"rowType": {"fields": auth_fields}}, "rows": rows}
+        else:
+            raise AssertionError(f"unexpected SQL: {sql}")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    work_dir = tmp_path / "run"
+    work_dir.mkdir(exist_ok=True)
+    apart_path = work_dir / "apart.txt"
+    if apart_ids:
+        apart_path.write_text("".join(f"{aid}\n" for aid in apart_ids), encoding="utf-8")
+    elif apart_path.exists():
+        apart_path.unlink()
+
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("DAY_START", "2026-12-23T00:00:00Z")
+    monkeypatch.setenv("DAY_END", "2026-12-24T00:00:00Z")
+    monkeypatch.setenv("T", "2026-12-24T00:15:00Z")
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+
+    stdout = io.StringIO()
+    exit_code = 0
+    with contextlib.redirect_stdout(stdout):
+        try:
+            exec(compile(py_source, "fastpath-deploy.md:step2", "exec"), {"__name__": "__main__"})  # noqa: S102
+        except SystemExit as exc:
+            assert isinstance(exc.code, int), exc.code
+            exit_code = exc.code
+    return exit_code, json.loads(stdout.getvalue()), sqls
+
+
+def test_reconcile_block_clean_pass_with_distinct_owner_and_gateway_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Winners whose owner-minted lease id and gateway row id differ pass cleanly
+    when their tr_lease_record and tr_gateway_authorization rows bind to the pack,
+    including both full and short records and multi-batch lookups."""
+    w1, r1, a1 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "gwa-leaseA000000000000000000000001", "gwa-00000000000000000000000000000001",
+        origin="async_v1", acked="2026-12-23T01:00:00Z", mark="settle",
+    )
+    w2, r2, a2 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "gwa-leaseA000000000000000000000002", "gwa-00000000000000000000000000000002",
+        origin="older", acked="2026-12-23T02:00:00Z", mark="settle",
+    )
+    w3, r3, a3 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "gwa-leaseA000000000000000000000003", "gwa-00000000000000000000000000000003",
+        origin="sync", acked="2026-12-23T03:00:00Z", mark=None, short=True,
+    )
+    pack_json = json.dumps({
+        "v": 1,
+        "winners": [w1, w2, w3, {"a": "gwa-leaseA-refund-1", "kind": "refund", "charge": 0, "work": {}}],
+    })
+    code, out, sqls = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T03:01:00Z", pack_json]],
+        records=[r1, r2, r3],
+        auths=[a1, a2, a3],
+    )
+    assert code == 0, out
+    assert out["problem_count"] == 0
+    assert out["marked_winners_by_origin"] == {"async_v1": 1, "older": 1}
+    assert out["unmarked_winners"] == 1
+    record_sqls = [s for s in sqls if "tr_lease_record" in s]
+    auth_sqls = [s for s in sqls if "tr_gateway_authorization" in s]
+    assert len(record_sqls) == 1 and len(auth_sqls) == 1
+    assert "gwa-leaseA000000000000000000000001" in record_sqls[0]
+    assert "gwa-leaseA-refund-1" not in record_sqls[0]
+    assert "gwa-00000000000000000000000000000001" in auth_sqls[0]
+    assert "gwa-leaseA000000000000000000000001" not in auth_sqls[0]
+
+    # Over 500 settle winners batch both tr_lease_record and tr_gateway_authorization reads.
+    many_winners: list[dict[str, Any]] = []
+    many_records: list[list[Any]] = []
+    many_auths: list[list[Any]] = []
+    for idx in range(501):
+        w_i, r_i, a_i = _reconcile_settle_fixture(
+            "ws-batch", "lease-batch", f"lease-auth-b-{idx:04d}", f"gwa-row-b-{idx:04d}",
+            origin="async_v1", acked="2026-12-23T04:00:00Z",
+        )
+        many_winners.append(w_i)
+        many_records.append(r_i)
+        many_auths.append(a_i)
+    b_code, b_out, b_sqls = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-batch", "lease-batch", "1", "2026-12-23T04:01:00Z", json.dumps({"v": 1, "winners": many_winners})]],
+        records=many_records,
+        auths=many_auths,
+    )
+    assert b_code == 0, b_out
+    assert b_out["marked_winners_by_origin"] == {"async_v1": 501}
+    assert sum("tr_lease_record" in s for s in b_sqls) == 2
+    assert sum("tr_gateway_authorization" in s for s in b_sqls) == 2
+
+
+def test_reconcile_block_reports_missing_lease_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settle winner with no tr_lease_record row fails and reports a missing lease record."""
+    w1, _r1, a1 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-missing-rec", "gwa-row-present",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    code, out, sqls = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w1]})]],
+        records=[],
+        auths=[a1],
+    )
+    assert code == 1
+    assert out["problem_count"] == 1
+    assert any("missing lease record" in p and "lease-auth-missing-rec" in p for p in out["problems"]), out
+    assert any("tr_lease_record" in s for s in sqls)
+
+
+def test_reconcile_block_reports_lease_record_bound_to_another_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tr_lease_record row bound to another lease or workspace, or disagreeing on
+    outcome, cost, or digest, is reported as a problem."""
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        ("other lease", {"record_lease": "lease-other"}, "lease record bound to"),
+        ("other workspace", {"record_ws": "ws-other"}, "lease record bound to"),
+        ("wrong outcome", {"record_outcome": "refunded"}, "lease record outcome"),
+        ("wrong cost", {"record_cost": 999}, "lease record cost"),
+    ]
+    for label, overrides, needle in cases:
+        w1, r1, a1 = _reconcile_settle_fixture(
+            "ws-1", "lease-a", "lease-auth-bound", "gwa-row-bound",
+            origin="async_v1", acked="2026-12-23T01:00:00Z", **overrides,
+        )
+        code, out, _ = _exec_reconcile_block(
+            tmp_path, monkeypatch,
+            packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w1]})]],
+            records=[r1],
+            auths=[a1],
+        )
+        assert code == 1, label
+        assert out["problem_count"] == 1, (label, out)
+        assert out["marked_winners_by_origin"] == {}, (label, out)
+        assert any(needle in p for p in out["problems"]), (label, out)
+
+    # Tampered body digest fails even when workspace, lease, and outcome match.
+    w_ok, r_tampered, a_ok = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-digest", "gwa-row-digest",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    r_tampered[6] = base64.b64encode(b'{"v":1}').decode("ascii")
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_ok]})]],
+        records=[r_tampered],
+        auths=[a_ok],
+    )
+    assert code == 1 and out["problem_count"] == 1
+    assert any("body digest" in p for p in out["problems"]), out
+
+
+def test_reconcile_block_reports_record_naming_no_or_another_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lease record that names no authorization, names conflicting row ids, or
+    names another authorization whose row envelope belongs to a different winner
+    is reported as a problem."""
+    # 1. Load generator record naming no authorization.
+    loadgen_body = json.dumps(
+        {"boot": base64.b64encode(b"boot-1").decode("ascii"), "charge": 100, "request": "req-1"},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    w_no_auth, r_no_auth, _ = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-no-name", "gwa-unused",
+        record_body_override=loadgen_body,
+    )
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_no_auth]})]],
+        records=[r_no_auth],
+        auths=[],
+    )
+    assert code == 1 and out["problem_count"] == 1
+    assert any("names no authorization" in p for p in out["problems"]), out
+
+    # 2. Version 1 full record with conflicting authorization ids across its three fields.
+    env_conflict = _fake_envelope("lease-auth-conflict", "ws-1", "lease-a")
+    conflict_body = json.dumps(
+        {
+            "v": 1,
+            "kind": "settle",
+            "authorization_id": "gwa-row-one",
+            "workspace_id": "ws-1",
+            "authorization": {
+                "authorization_id": "gwa-row-two",
+                "payload": json.dumps({"id": "gwa-row-one", "workspace_id": "ws-1", "fastpath_envelope": env_conflict}),
+            },
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    w_conf, r_conf, a_conf = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-conflict", "gwa-row-one",
+        record_body_override=conflict_body,
+    )
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_conf]})]],
+        records=[r_conf],
+        auths=[a_conf],
+    )
+    assert code == 1 and out["problem_count"] == 1
+    assert any("conflicting row authorizations" in p for p in out["problems"]), out
+
+    # 3. Record naming another real settled marked row on the SAME lease whose
+    # row fastpath_envelope was sealed for a different winner (both v1 and short).
+    other_env = _fake_envelope("lease-auth-other-winner", "ws-1", "lease-a")
+    for short_mode in (False, True):
+        w_other, r_other, a_other = _reconcile_settle_fixture(
+            "ws-1", "lease-a", "lease-auth-hijack", "gwa-row-other",
+            origin="async_v1", acked="2026-12-23T01:00:00Z",
+            short=short_mode, row_envelope=other_env,
+        )
+        code, out, _ = _exec_reconcile_block(
+            tmp_path, monkeypatch,
+            packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_other]})]],
+            records=[r_other],
+            auths=[a_other],
+        )
+        assert code == 1, short_mode
+        assert out["problem_count"] == 1, (short_mode, out)
+        assert out["marked_winners_by_origin"] == {}, (short_mode, out)
+        assert any("envelope bound to" in p for p in out["problems"]), (short_mode, out)
+
+    # 4. Full record whose own payload envelope was sealed for another winner.
+    w_rec_env, r_rec_env, a_rec_env = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-wrong-rec-env", "gwa-row-other",
+        record_body_override=json.dumps(
+            {
+                "v": 1,
+                "kind": "settle",
+                "authorization_id": "gwa-row-other",
+                "workspace_id": "ws-1",
+                "authorization": {
+                    "authorization_id": "gwa-row-other",
+                    "payload": json.dumps({
+                        "id": "gwa-row-other",
+                        "workspace_id": "ws-1",
+                        "fastpath_envelope": other_env,
+                    }),
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8"),
+        row_envelope=other_env,
+    )
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_rec_env]})]],
+        records=[r_rec_env],
+        auths=[a_rec_env],
+    )
+    assert code == 1 and out["problem_count"] == 1
+    assert any("lease record envelope bound to" in p for p in out["problems"]), out
+
+    # 5. Row bound to another lease or workspace in tr_gateway_authorization.
+    for row_ws, row_lease in ((None, "lease-other"), ("ws-other", None)):
+        w_row, r_row, a_row = _reconcile_settle_fixture(
+            "ws-1", "lease-a", "lease-auth-bad-row", "gwa-row-bad-lease",
+            row_ws=row_ws, row_lease=row_lease,
+        )
+        code, out, _ = _exec_reconcile_block(
+            tmp_path, monkeypatch,
+            packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_row]})]],
+            records=[r_row],
+            auths=[a_row],
+        )
+        assert code == 1 and out["problem_count"] == 1
+        assert any("authorization row bound to" in p for p in out["problems"]), ((row_ws, row_lease), out)
+
+    # 6. Two settle winners whose records claim the same row authorization id.
+    w_dup1, r_dup1, a_dup1 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-claim-1", "gwa-row-shared",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    w_dup2, r_dup2, _ = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-claim-2", "gwa-row-shared",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w_dup1, w_dup2]})]],
+        records=[r_dup1, r_dup2],
+        auths=[a_dup1],
+    )
+    assert code == 1 and out["problem_count"] == 2
+    assert any("claimed by multiple settle winners" in p for p in out["problems"]), out
+    assert any("authorization row envelope bound to" in p for p in out["problems"]), out
+
+
+def test_reconcile_block_reports_a_mark_that_step_10_does_not_have(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row marked other than for its settle is a problem, and is not counted
+    as an unmarked one: step 12's marks do not exist during step 10."""
+    w1, r1, a1 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-1", "gwa-row-1",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    assert a1[3] == "settle"
+    a1[3], a1[6] = "settle,hb", []
+    code, out, _ = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w1]})]],
+        records=[r1],
+        auths=[a1],
+    )
+    assert code == 1, out
+    assert any("unexpected lease_mark" in p and "gwa-row-1" in p for p in out["problems"]), out["problems"]
+    assert out["unmarked_winners"] == 0
+
+
+def test_reconcile_block_reads_apart_ids_directly_as_row_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """apart.txt holds the row authorization ids emitted by fastpath.settle_apart,
+    so the block reads them directly from tr_gateway_authorization without looking
+    them up in tr_lease_record."""
+    w1, r1, a1 = _reconcile_settle_fixture(
+        "ws-1", "lease-a", "lease-auth-winner-1", "gwa-row-winner-1",
+        origin="async_v1", acked="2026-12-23T01:00:00Z",
+    )
+    apart_row = [
+        "gwa-row-apart-only", "ws-1", "lease-a", "settle", True, "settled", ["sync"],
+        _fake_envelope("lease-auth-never-in-pack", "ws-1", "lease-a"),
+    ]
+    code, out, sqls = _exec_reconcile_block(
+        tmp_path, monkeypatch,
+        packs=[["ws-1", "lease-a", "1", "2026-12-23T01:01:00Z", json.dumps({"v": 1, "winners": [w1]})]],
+        records=[r1],
+        auths=[a1, apart_row],
+        apart_ids=("gwa-row-apart-only",),
+    )
+    assert code == 0, out
+    assert out["problem_count"] == 0
+    assert out["marked_winners_by_origin"] == {"async_v1": 1}
+    assert out["apart_rows"] == {"settle:settled:sync": 1}
+    record_sql = next(s for s in sqls if "tr_lease_record" in s)
+    auth_sql = next(s for s in sqls if "tr_gateway_authorization" in s)
+    assert "lease-auth-winner-1" in record_sql
+    assert "gwa-row-apart-only" not in record_sql
+    assert "gwa-row-winner-1" in auth_sql
+    assert "gwa-row-apart-only" in auth_sql
+
+
+def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before step 12's second marks, one heartbeat_marked fails a comparison day
+    with 1,000 compared same outcomes. In step 12's --size reading,
+    heartbeat_marked is allowed and is not reported in wrong."""
+    # Pre-step-12 day: 1,000 compared same outcomes plus 1 heartbeat_marked fails.
+    pre_step12 = _served("a1", "heartbeat", got=1002, heartbeat_marked=1)
+    found = _day(pre_step12, "heartbeat")
+    assert found["whole"] is True
+    assert found["compared"] == 1000
+    assert found["ends"]["heartbeat_marked"] == 1
+    assert found["wrong"] == {"heartbeat_marked": 1}
+    assert found["counts"] is False
+
+    # CLI exits 1 for the pre-step-12 day.
+    log_path = tmp_path / "hb_pre.log"
+    served_path = _write_served(tmp_path / "hb_pre.served", _served_for(pre_step12, "heartbeat"))
+    log_path.write_text("".join(pre_step12), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path), str(log_path),
+    ]) == 1
+    cli_pre = json.loads(capsys.readouterr().out)
+    assert cli_pre["whole"] is True and cli_pre["counts"] is False
+    assert cli_pre["wrong"] == {"heartbeat_marked": 1}
+
+    # Pre-day heartbeat_marked that does not increase during [START, END) is not wrong.
+    before_only = _served("a1", "heartbeat", got=1002, heartbeat_marked=2)
+    before_only[0] = _line(START - MINUTE, "a1", of="heartbeat", same=0, heartbeat_marked=2)
+    before_only[1] = _line(START + MINUTE, "a1", of="heartbeat", same=1, heartbeat_marked=2)
+    found_before = _day(before_only, "heartbeat")
+    assert found_before["whole"] is True and found_before["wrong"] == {} and found_before["counts"] is True
+
+    # Boundary heartbeat_marked reflected on the post-END closing line still fails.
+    boundary_marked = _served("a1", "heartbeat", got=1002)
+    boundary_marked[-1] = _line(END + MINUTE, "a1", of="heartbeat", same=1002, heartbeat_marked=1)
+    found_boundary = _day(boundary_marked, "heartbeat")
+    assert found_boundary["whole"] is True and found_boundary["counts"] is False
+    assert found_boundary["wrong"] == {"heartbeat_marked": 1}
+
+    # Step 12's --size reading over a full 24-hour day: heartbeat_marked is not wrong
+    # and a size meeting the served and held-back minimums passes cleanly.
+    hour = _hour_at_or_after(START + comparison_day.HELD_BACK_CLOCK_SKEW_MS)
+    size_lines = _hb_size_lines(
+        start=START, end=END, served_delta=1000, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    size_served = _served_for(size_lines, "heartbeat")
+    found_size, _ = comparison_day.day(size_lines, "heartbeat", START, END, size_served, size=True)
+    assert found_size["whole"] is True
+    assert found_size["wrong"] == {}
+    assert found_size["served"] == 1000
+    assert found_size["held_back_compared"] == 10
+    assert found_size["counts"] is True
+
+    size_log = tmp_path / "hb_size.log"
+    size_served_path = _write_served(tmp_path / "hb_size.served", size_served)
+    size_log.write_text("".join(size_lines), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(END),
+        "--served", str(size_served_path), str(size_log),
+    ]) == 0
+    cli_size = json.loads(capsys.readouterr().out)
+    assert cli_size["whole"] is True and cli_size["wrong"] == {} and cli_size["counts"] is True
+
+    # Even with only 1 heartbeat_marked and 1,000 same, --size does not mark
+    # heartbeat_marked as wrong (counts is False only because served < 1,000).
+    one_marked_size = _hb_size_lines(
+        start=START, end=END, served_delta=1, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    found_one_size, _ = comparison_day.day(
+        one_marked_size, "heartbeat", START, END, _served_for(one_marked_size, "heartbeat"), size=True,
+    )
+    assert found_one_size["whole"] is True
+    assert found_one_size["wrong"] == {}
+    assert found_one_size["served"] == 1
+    assert found_one_size["counts"] is False
