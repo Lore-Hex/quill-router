@@ -26,7 +26,9 @@ def _committed_terms() -> dict[str, str]:
     assert block is not None
     terms = [re.fullmatch(r'\s*"([\w.]+)=\\"([^"\\]+)\\"",', line) for line in block[1].splitlines()]
     assert all(terms), block[1]
-    return {term[1]: term[2] for term in terms if term is not None}
+    fields = {term[1]: term[2] for term in terms if term is not None}
+    assert len(fields) == len(terms), "a field twice matches nothing"
+    return fields
 
 
 def _saved(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, events: int) -> list[dict]:

@@ -7,14 +7,14 @@
 #
 #   {"event": "growth.checkpoint_committed", "max_limit_pct": 76.9, ...}
 #
-# STOPPED. No such line for an hour, twelve scheduled runs. The mail comes 60 to
-# 70 minutes after the last line: the counter writes zeros for two minutes after
-# one, and the condition reads it in steps of five. It covers every way to stop: a run that fails, one that is killed, a run that finds the lease
-# taken (it exits 0 and saves nothing, so the job's own count of successes does
-# not tell), and no run at all. A metric-absence condition watches only a
-# series it has seen since the policy was created or last changed: after an
-# apply that does either, look for a point newer than the apply
-# (infra/README.md, "After an apply").
+# STOPPED. No such line for an hour, twelve scheduled runs. The mail comes some
+# minutes later than that: the counter's zeros and the alert's own delay are on
+# top. It covers every way to stop: a run that fails, one that is killed, a run
+# that finds the lease taken (it exits 0 and saves nothing, so the job's own
+# count of successes does not tell), and no run at all. A metric-absence
+# condition watches only a series it has seen since the policy was created or
+# last changed: after an apply that does either, look for a point newer than
+# the apply (infra/README.md, "After an apply").
 #
 # NEAR A LIMIT. The state is at 85% or more of its nearest limit. At
 # December's growth of about 2% a day that is a week before the export stops.
