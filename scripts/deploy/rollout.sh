@@ -969,7 +969,8 @@ ENV_VARS=(
   # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
   # settings. Way back: empty the second-mark list and set the percent to 0
   # first, wait for every live second-marked stream to finish (up to 2 h 20
-  # min), then set this literal to false here and in the tests that hold it
+  # min), then set this literal and TR_FASTPATH_EDGE_HEARTBEATS below, which
+  # needs it, to false here and in the tests that hold them
   # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
   # together, and deploy every region before any node goes back below that
   # release. While nobody has been second-marked, the wait is none.
@@ -987,6 +988,19 @@ ENV_VARS=(
   # tests/test_fastpath_lists.py together, deployed in every region until no
   # older revision is left.
   "TR_FASTPATH_EDGE_SETTLES=true"
+  # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
+  # the signed edge policy, so the edge checks and prices a second-marked
+  # heartbeat beside Python and compares the two. It answers none:
+  # TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES and TR_FASTPATH_EDGE_HEARTBEAT_PERCENT
+  # stay unset until step 14, and it is sent none until the heartbeat route has
+  # a weight. Every node and the load generator run 867e92209 (#3884), whose
+  # policy reader knows the member and whose lines the gate reads; one from
+  # before 91fa09273 refuses the whole policy. Way back, before any node goes
+  # back past that one (docs/runbooks/fastpath-deploy.md, "Raising the heartbeat
+  # route weight", step 5): the route at weight 0 first, then false here and in
+  # tests/test_fastpath_lists.py together, deployed in every region until no
+  # older revision is left.
+  "TR_FASTPATH_EDGE_HEARTBEATS=true"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
