@@ -328,11 +328,13 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
 
 
-def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> None:
+def test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven() -> None:
     """docs/design/fast-admission-terminals.md section 4.3, step 6: the record
     topic, the stager's subscription and the records archive's subscription
-    keep 31 days (2,678,400 s), while the settle log's three stay at seven
-    days (604,800 s) with fastpath_archive kept as one for_each resource."""
+    keep 31 days (2,678,400 s). So do the settle log's two subscriptions
+    (docs/design/fast-admission-and-batched-settlement.md section 4.8,
+    Retention), while its topic stays at seven (604,800 s). fastpath_archive
+    is one for_each resource."""
     fastpath = _tf(FASTPATH)
     assert sorted(re.findall(r'^resource "google_pubsub_topic" "(\w+)"', fastpath, re.M)) == [
         "fastpath_records",
