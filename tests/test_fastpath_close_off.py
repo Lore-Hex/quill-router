@@ -1611,9 +1611,11 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         read = "\n".join(as_the_shell_reads(block))
         found = re.findall(r"^(?:&& )?python3 scripts/fastpath/close_off\.py ((?:[^\n]*\\\n)*[^\n]*)", read, re.MULTILINE)
         commands += found
-        # With each command, the files that its block's own read writes, and what the block sets for the shell.
+        # With each command, the files that its block's own read writes, and what the block sets or requires.
         made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
-        asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
+        sets = dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))
+        required = set(re.findall(r'^: "\$\{([A-Z]+):\?[^}]+\}"$', read, re.MULTILINE))
+        asked += [(command, made, sets, required) for command in found]
     assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 10
     assert sorted(command.split()[0] for command in commands) == [
         "age", "heartbeat-apart", "heartbeat-apart", "held-back",
@@ -1642,13 +1644,16 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     apart_written = set(re.findall(rf"--apart ({A_FILE})", runbook))
     assert apart_written == {"apart.txt"}, apart_written
     all_written = written | apart_written
-    assert [command for command, _, _ in asked] == commands
-    for command, made, sets in asked:
+    assert [command for command, _, _, _ in asked] == commands
+    sample_env = {"S": "2026-12-24T10:00:00Z", "E": "2026-12-24T16:00:00Z"}
+    for command, made, sets, required in asked:
         assert command.isascii(), command
         as_written = shlex.split(command.replace("\\\n", " "))
-        # A word that the shell fills in is one that the command's own block sets, whole.
-        words = [sets[word[1:]] if word.startswith("$") else word for word in as_written]
-        assert not any("$" in word for word in words) and (words != as_written) == bool(sets), as_written
+        # A word that the shell fills in is one that the command's own block sets
+        # or explicitly requires from the operator's environment.
+        bound = {**{name: sample_env[name] for name in required}, **sets}
+        words = [bound[word[1:]] if word.startswith("$") else word for word in as_written]
+        assert not any("$" in word for word in words) and (words != as_written) == bool(bound), as_written
         files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
         if words[0] in {"heartbeat-apart", "settle-apart"}:
             assert files and all(words[i - 1] in {"--comparison", "--apart", "--auths", "--winners"} for i in files), words
@@ -1664,6 +1669,11 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         said = capsys.readouterr()
         assert (code, said.err) == ends[words[0]], (words, code, said.err)
         assert code == 2 or json.loads(said.out)["faults"], words
+        if words[0] == "settle-apart":
+            assert required == {"S", "E"} and not sets
+            raw_argv = [str(empty) if i in file_indices else word for i, word in enumerate(as_written)]
+            assert close_off.main(raw_argv) == 2
+            assert "invalid --start timestamp" in capsys.readouterr().err
         if words[0] == "age":
             # An answer that is one, so that the end is read too: as the block sets it, it is a time,
             # and as the word stands before the shell fills it in, it is none.
