@@ -531,7 +531,9 @@ def _run_gate(
     edge_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
     other_lb: list[dict[str, Any]] | dict[str, list[dict[str, Any]]] | None = None,
     journal: list[dict[str, Any]] | None = None,
+    journal_start: str | None = "AUTO",
     restart_journal: list[dict[str, Any]] | None | str | Path = "AUTO",
+    restart_journal_start: str | None = "AUTO",
     release: str | None = "AUTO",
     compare: list[dict[str, Any]] | None | str = "AUTO",
     extra_args: list[str] | None = None,
@@ -687,10 +689,18 @@ def _run_gate(
         argv.extend(["--ramp", ramp])
     has_extra_way_back = any(a == "--way-back" or a.startswith("--way-back=") for a in (extra_args or ()))
     if way_back == "AUTO":
-        if (scope == "hour" or (scope == "pool" and weight > 0)) and not has_extra_way_back:
+        if not has_extra_way_back:
             argv.extend(["--way-back", str(tmp_path / "way_back.txt")])
     elif way_back is not None:
         argv.extend(["--way-back", str(way_back)])
+    has_extra_journal_start = any(
+        a == "--journal-start" or a.startswith("--journal-start=") for a in (extra_args or ())
+    )
+    if journal_start == "AUTO":
+        if not has_extra_journal_start:
+            argv.extend(["--journal-start", _ms_to_iso(wide_start_val - gate.JOURNAL_LOOKBACK_MS)])
+    elif journal_start is not None:
+        argv.extend(["--journal-start", journal_start])
     has_extra_release = any(a == "--release" or a.startswith("--release=") for a in (extra_args or ()))
     rj_release = TEST_RELEASE
     if release == "AUTO":
@@ -699,6 +709,9 @@ def _run_gate(
     elif release is not None:
         argv.extend(["--release", release])
         rj_release = release
+    has_extra_rj_start = any(
+        a == "--restart-journal-start" or a.startswith("--restart-journal-start=") for a in (extra_args or ())
+    )
     if restart_journal == "AUTO":
         if scope == "pool" and start_arg is not None and applied is None:
             first_node = nodes.split(",")[0] or NODES[0]
@@ -708,12 +721,20 @@ def _run_gate(
                 encoding="utf-8",
             )
             argv.extend(["--restart-journal", str(rj_path)])
+            if restart_journal_start == "AUTO" and not has_extra_rj_start:
+                argv.extend(["--restart-journal-start", _ms_to_iso(wide_start_val - gate.RESTART_JOURNAL_LOOKBACK_MS)])
     elif isinstance(restart_journal, (str, Path)):
         argv.extend(["--restart-journal", str(restart_journal)])
+        if restart_journal_start == "AUTO" and not has_extra_rj_start:
+            argv.extend(["--restart-journal-start", _ms_to_iso(wide_start_val - gate.RESTART_JOURNAL_LOOKBACK_MS)])
     elif restart_journal is not None:
         rj_path = tmp_path / "restart_journal.json"
         rj_path.write_text(json.dumps(restart_journal), encoding="utf-8")
         argv.extend(["--restart-journal", str(rj_path)])
+        if restart_journal_start == "AUTO" and not has_extra_rj_start:
+            argv.extend(["--restart-journal-start", _ms_to_iso(wide_start_val - gate.RESTART_JOURNAL_LOOKBACK_MS)])
+    if restart_journal_start not in ("AUTO", None):
+        argv.extend(["--restart-journal-start", restart_journal_start])
     if compare == "AUTO":
         if weight > 0 and scope == "hour":
             cmp_path = tmp_path / "compare.json"
@@ -1248,6 +1269,8 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
     w100_handoff = "100,2026-12-22T09:30:00Z,2026-12-22T09:35:00Z"
     w100_ramp = "2026-12-22T09:00:00Z,2026-12-22T09:00:30Z"
     wb_path = str(tmp_path / "way_back.txt")
+    j_start_10 = "2026-12-22T09:51:00Z"
+    rj_start_10 = "2026-12-22T08:51:00Z"
     code_dup = gate.main([
         "--weight", "100", "--configured-weight", "100",
         "--start", START_ISO, "--end", END_ISO, "--scope", "pool",
@@ -1255,8 +1278,10 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_direct}",
         "--other-lb", f"{START_ISO}={empty_direct}",
+        "--journal-start", j_start_10,
         "--journal", str(j_path),
         "--restart-journal", str(rj_path),
+        "--restart-journal-start", rj_start_10,
         "--release", TEST_RELEASE,
     ])
     cap_dup = capsys.readouterr()
@@ -1270,8 +1295,10 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_edge}",
+        "--journal-start", j_start_10,
         "--journal", str(j_path),
         "--restart-journal", str(rj_path),
+        "--restart-journal-start", rj_start_10,
         "--release", TEST_RELEASE,
     ])
     cap_swap = capsys.readouterr()
@@ -1285,8 +1312,10 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={empty_edge}",
         "--other-lb", f"{START_ISO}={empty_direct}",
+        "--journal-start", j_start_10,
         "--journal", str(j_path),
         "--restart-journal", str(rj_path),
+        "--restart-journal-start", rj_start_10,
         "--release", TEST_RELEASE,
     ])
     cap_ok = capsys.readouterr()
@@ -1333,6 +1362,7 @@ def test_lb_recorded_backend_validation_empty_and_nonempty(
             "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={bad_p}",
             "--other-lb", f"{START_ISO}={empty_direct}",
+            "--journal-start", j_start_10,
             "--journal", str(j_path),
         ])
         cap_b = capsys.readouterr()
@@ -1486,7 +1516,6 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     script_block = next(b for b in blocks if "scripts/fastpath/settle_weight_gate.py" in b)
-    run_cmd = script_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
 
     work = tmp_path / "cont_runbook"
     work.mkdir()
@@ -1507,12 +1536,12 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
     base_env = {**os.environ, "HOME": str(work), "PATH": f"{sbin}:{os.environ['PATH']}"}
 
     # Missing last_hour_end.txt fails closed.
-    res_miss = subprocess.run([bash, "-c", run_cmd], cwd=work, env=base_env, capture_output=True, text=True, check=False)  # noqa: S603
+    res_miss = subprocess.run([bash, "-c", script_block], cwd=ROOT, env=base_env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_miss.returncode != 0 and res_miss.stdout == "" and not (state / "last_hour_end.txt").exists()
 
     # Matching last_hour_end.txt exits 0 and advances to 11:00.
     (state / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
-    res_ok = subprocess.run([bash, "-c", run_cmd], cwd=work, env=base_env, capture_output=True, text=True, check=False)  # noqa: S603
+    res_ok = subprocess.run([bash, "-c", script_block], cwd=ROOT, env=base_env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert (state / "last_hour_end.txt").read_text(encoding="utf-8").strip() == END_ISO
 
@@ -1530,8 +1559,8 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         json.dumps(_steady_compare(start_ms=gap_s_ms, end_ms=gap_e_ms)), encoding="utf-8"
     )
     res_gap = subprocess.run(  # noqa: S603
-        [bash, "-c", run_cmd],
-        cwd=work,
+        [bash, "-c", script_block],
+        cwd=ROOT,
         env={**base_env, "HOUR": gap_start},
         capture_output=True,
         text=True,
@@ -1559,8 +1588,8 @@ def test_hour_continuity_previous_end_and_handoff_coverage(
         encoding="utf-8",
     )
     res_stop = subprocess.run(  # noqa: S603
-        [bash, "-c", run_cmd],
-        cwd=work,
+        [bash, "-c", script_block],
+        cwd=ROOT,
         env={**base_env, "HOUR": HOUR2_ISO},
         capture_output=True,
         text=True,
@@ -1599,14 +1628,14 @@ def test_configured_weight_override_shared_by_reader_and_evaluator(tmp_path: Pat
     (state / "journal.json").write_text(json.dumps(_steady_journal(500, 500)), encoding="utf-8")
     (state / "compare_journal.json").write_text(json.dumps(_steady_compare()), encoding="utf-8")
     (state / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
+    (work / "scripts").symlink_to(ROOT / "scripts")
     # Stale cwd file matches --weight 50 while live URL map actually has weight 5.
     (work / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     live_map = json.dumps(_url_map_json(5))
     (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{live_map}'\n", encoding="utf-8")
     (sbin / "gcloud").chmod(0o755)
 
-    run_cmd = script_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-    composed = "\n".join([weight_block, run_cmd])
+    composed = "\n".join([weight_block, script_block])
     env = {
         **os.environ,
         "HOME": str(work),
@@ -1621,13 +1650,18 @@ def test_configured_weight_override_shared_by_reader_and_evaluator(tmp_path: Pat
     assert (work / "configured_weight.txt").read_text(encoding="utf-8").strip() == "50"
 
     # Conversely, when live URL map matches 50 and stale cwd file says 5, both
-    # use $HOME/.tr-settle-weight/configured_weight.txt and pass.
+    # use $HOME/.tr-settle-weight/configured_weight.txt and pass, from both the
+    # temp checkout and the repository root directly.
     (work / "configured_weight.txt").write_text("5\n", encoding="utf-8")
     live_map_50 = json.dumps(_url_map_json(50))
     (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{live_map_50}'\n", encoding="utf-8")
     res_ok = subprocess.run([bash, "-c", composed], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
     assert json.loads(res_ok.stdout)["configured_weight"] == 50
+    (state / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
+    res_ok_root = subprocess.run([bash, "-c", composed], cwd=ROOT, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert res_ok_root.returncode == 0, res_ok_root.stdout + res_ok_root.stderr
+    assert json.loads(res_ok_root.stdout)["configured_weight"] == 50
     assert "$HOME/.tr-settle-weight/configured_weight.txt" in weight_block
     assert "$HOME/.tr-settle-weight/configured_weight.txt" in script_block
     assert "CONFIGURED_WEIGHT_OUT" not in weight_block
@@ -1891,6 +1925,7 @@ def test_lb_recorded_query_interval_validation_and_runbook_ignores_lb_end(
             "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={bad_p}",
             "--other-lb", f"{START_ISO}={good_other}",
+            "--journal-start", "2026-12-22T09:51:00Z",
             "--journal", str(j_path),
         ])
         cap = capsys.readouterr()
@@ -2771,7 +2806,9 @@ def test_lb_hour_grid_coverage_and_span_length_validation(
             "--start", START_ISO, "--end", END_ISO, "--scope", "hour",
             "--way-back", str(tmp_path / "way_back.txt"),
             "--nodes", ",".join(NODES), "--edge-lb", *bad_edge_args,
-            "--other-lb", f"{START_ISO}={empty_other}", "--journal", str(j_path),
+            "--other-lb", f"{START_ISO}={empty_other}",
+            "--journal-start", "2026-12-22T09:51:00Z",
+            "--journal", str(j_path),
         ])
         cap = capsys.readouterr()
         assert code_ba == 2 and cap.out == "", bad_edge_args
@@ -2788,7 +2825,9 @@ def test_lb_hour_grid_coverage_and_span_length_validation(
         "--start", START_ISO, "--end", END_ISO, "--scope", "hour",
         "--way-back", str(tmp_path / "way_back.txt"),
         "--nodes", ",".join(NODES), "--edge-lb", f"{START_ISO}={full_path}",
-        "--other-lb", f"{START_ISO}={empty_other}", "--journal", str(j_path),
+        "--other-lb", f"{START_ISO}={empty_other}",
+        "--journal-start", "2026-12-22T09:51:00Z",
+        "--journal", str(j_path),
     ])
     cap_full = capsys.readouterr()
     assert code_full == 2 and cap_full.out == "" and "100000" in cap_full.err
@@ -2811,7 +2850,8 @@ def test_held_weight_timing_release_restart_wording_and_behavior(
         "fall before the read's five-minute lookback. That prescribed restart starts both continuity chains "
         "afresh: read the fresh pool (`--start` at that hour boundary) without `--previous-end`, and read its "
         "first hourly read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex release the roll "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"`, `--restart-journal-start \"$RESTART_START\"`, "
+        "and `--release COMMIT` (the 40-hex release the roll "
         "took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it) on every "
         "`--start` pool read so the script verifies the restart, and at weights `5`, `50`, and `100` (closing "
         "reads included) also pass `--handoff` from `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused "
@@ -3071,6 +3111,7 @@ def test_comparison_gate_closing_lines_differs_and_truncation(
         "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={edge_p}",
         "--other-lb", f"{START_ISO}={other_p}",
+        "--journal-start", "2026-12-22T09:51:00Z",
         "--journal", str(j_p),
         "--compare", str(full_cmp),
     ])
@@ -3287,7 +3328,9 @@ def test_cli_and_input_identity_refusals(tmp_path: Path, capsys: pytest.CaptureF
             "--start", START_ISO, "--end", END_ISO, "--scope", "hour",
             "--way-back", str(tmp_path / "way_back.txt"),
             "--nodes", ",".join(NODES), "--edge-lb", f"{START_ISO}={bad}",
-            "--other-lb", f"{START_ISO}={empty}", "--journal", str(journal),
+            "--other-lb", f"{START_ISO}={empty}",
+            "--journal-start", "2026-12-22T09:51:00Z",
+            "--journal", str(journal),
         ])
         cap = capsys.readouterr()
         assert code == 2 and cap.out == "", (idx, body, cap.out, cap.err)
@@ -3313,7 +3356,7 @@ def test_cli_and_input_identity_refusals(tmp_path: Path, capsys: pytest.CaptureF
 
     base_j = _steady_journal(0, 0)
     j_before = list(base_j)
-    j_before[0] = {**j_before[0], "timestamp": "2026-12-22T09:54:59.999999999Z"}
+    j_before[0] = {**j_before[0], "timestamp": "2026-12-22T09:50:59.999999999Z"}
     j_after = list(base_j)
     j_after[3] = {**j_after[3], "timestamp": "2026-12-22T11:03:00.000000001Z"}
     j_no_ts = list(base_j)
@@ -3334,7 +3377,7 @@ def test_cli_and_input_identity_refusals(tmp_path: Path, capsys: pytest.CaptureF
         _settle_entry("tr-fastpath-99", "p99", END_MS + 30_000, totals={"arrived": 2, "same": 2}),
     ]
     for label, bad_j in (
-        ("journal_before_s_minus_5m", j_before),
+        ("journal_before_journal_start", j_before),
         ("journal_after_e_plus_3m", j_after),
         ("journal_missing_ts", j_no_ts),
         ("journal_missing_insert_id", j_no_id),
@@ -3777,11 +3820,11 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "tr-fastpath-edge-backend|2026-12-22T10:59:30Z|2026-12-22T12:00:00Z": edge_h2,
         "trusted-router-control-terminal-c1-backend|2026-12-22T09:59:30Z|2026-12-22T11:00:00Z": other_h1,
         "trusted-router-control-terminal-c1-backend|2026-12-22T10:59:30Z|2026-12-22T12:00:00Z": other_h2,
-        "journal|2026-12-22T09:55:00Z|2026-12-22T11:03:00Z": j_h1,
+        "journal|2026-12-22T09:51:00Z|2026-12-22T11:03:00Z": j_h1,
         "compare|2026-12-22T09:55:00Z|2026-12-22T11:07:00Z": cmp_h1,
-        "journal|2026-12-22T09:55:00Z|2026-12-22T12:03:00Z": j_pool,
+        "journal|2026-12-22T09:51:00Z|2026-12-22T12:03:00Z": j_pool,
         "compare|2026-12-22T09:55:00Z|2026-12-22T12:07:00Z": cmp_pool,
-        "restart|2026-12-22T08:55:00Z|2026-12-22T09:55:00Z": rj_pool,
+        "restart|2026-12-22T08:51:00Z|2026-12-22T09:55:00Z": rj_pool,
     }
     fixtures_path = tmp_path / "fixtures.json"
     fixtures_path.write_text(json.dumps(fixtures), encoding="utf-8")
@@ -3836,7 +3879,6 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
 
     # 1. Single-hour runbook blocks compose in one shared shell session without colliding.
     (state / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
-    run_cmd = script_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
     composed = "\n".join([
         "set -e",
         "OUT=other_lb.json",
@@ -3844,9 +3886,9 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         hourly_lb_block,
         journal_block,
         compare_block,
-        run_cmd,
+        script_block,
     ])
-    sres = subprocess.run([bash, "-c", composed], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    sres = subprocess.run([bash, "-c", composed], cwd=ROOT, env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert sres.returncode == 0, sres.stdout + sres.stderr
     assert not (work / "ignored_e2e_edge.json").exists()
     assert not (work / "ignored_e2e_other.json").exists()
@@ -3863,7 +3905,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     # 2. Read hour 2 (with empty other_lb) and run 2-hour --scope pool.
     h2_res = subprocess.run(  # noqa: S603
         [bash, "-c", hourly_lb_block],
-        cwd=work,
+        cwd=ROOT,
         env={**env, "HOUR": HOUR2_ISO},
         capture_output=True,
         text=True,
@@ -3881,8 +3923,13 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
 
     jp_res = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
-        env={**env, "J_START": "2026-12-22T09:55:00Z", "J_END": "2026-12-22T12:03:00Z", "JOURNAL_OUT": "journal_pool.json"},
+        cwd=ROOT,
+        env={
+            **env,
+            "J_START": "2026-12-22T09:51:00Z",
+            "J_END": "2026-12-22T12:03:00Z",
+            "JOURNAL_OUT": str(work / "journal_pool.json"),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -3890,8 +3937,13 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     assert jp_res.returncode == 0, jp_res.stderr
     cp_res = subprocess.run(  # noqa: S603
         [bash, "-c", compare_block],
-        cwd=work,
-        env={**env, "CMP_START": "2026-12-22T09:55:00Z", "CMP_END": "2026-12-22T12:07:00Z", "COMPARE_OUT": "compare_pool.json"},
+        cwd=ROOT,
+        env={
+            **env,
+            "CMP_START": "2026-12-22T09:55:00Z",
+            "CMP_END": "2026-12-22T12:07:00Z",
+            "COMPARE_OUT": str(work / "compare_pool.json"),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -3899,7 +3951,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     assert cp_res.returncode == 0, cp_res.stderr
     rj_res = subprocess.run(  # noqa: S603
         [bash, "-c", restart_block],
-        cwd=work,
+        cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -3911,7 +3963,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     pool_res = subprocess.run(  # noqa: S603
         [
             sys.executable,
-            str(SCRIPT),
+            "scripts/fastpath/settle_weight_gate.py",
             "--weight",
             "50",
             "--configured-weight",
@@ -3934,16 +3986,20 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
             *edge_args,
             "--other-lb",
             *other_args,
+            "--journal-start",
+            "2026-12-22T09:51:00Z",
             "--journal",
             str(work / "journal_pool.json"),
             "--restart-journal",
             str(state / "restart_journal.json"),
+            "--restart-journal-start",
+            "2026-12-22T08:51:00Z",
             "--release",
             TEST_RELEASE,
             "--compare",
             str(work / "compare_pool.json"),
         ],
-        cwd=work,
+        cwd=ROOT,
         capture_output=True,
         text=True,
         check=False,
@@ -5056,11 +5112,19 @@ def test_unclean_stop_restart_rule_clears_lookback(
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat = " ".join(step5.split())
+    rj_window_min = gate.RESTART_JOURNAL_WINDOW_MS // 60_000
+    rj_lookback_min = gate.RESTART_JOURNAL_LOOKBACK_MS // 60_000
+    rj_five_min = gate.FIVE_MINUTES_MS // 60_000
     assert (
         "once why it stopped is known, the step starts again at the first hour boundary at "
         "least five minutes after the systemd start line that replaced the stopped process, "
         "the same rule as the timing release's, so the stopped process's lines fall before "
-        "the read's five-minute lookback, its hours, count and baselines included. When a restart "
+        "the read's five-minute lookback, its hours, count and baselines included. A closing "
+        "read that can never complete, because a process ended in the closing tail without a "
+        "`last=1` line before writing the comparison close at or after `E + 5 minutes`, is "
+        "recovered as an in-span restart is: once why it stopped is known, restart the step "
+        "from a fresh `--start` pool at the first hour boundary at least five minutes after "
+        "the last start, by the same procedure. When a restart "
         "falls before the bound a `--start` pool requires (`R1 + 5 minutes` at weight `1`; the "
         "handoff's `B1 + 5 minutes` at weights `5`, `50`, and `100`), restart that node once more by "
         "\"Taking a pinned release\"'s leave and restart (the other node serving, the balancer saying "
@@ -5069,12 +5133,17 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "restart. When a node is replaced or added under a new name during a step, once the old "
         "node has drained and is removed, restart a serving node once more by \"Taking a pinned "
         "release\"'s leave and restart (the other node serving, the balancer saying `HEALTHY` of "
-        "it before and after), then read the fresh `--start` pool at the first hour boundary at "
-        "least five minutes after that start, with `--nodes` naming only the nodes that serve, as "
-        "for any prescribed restart. That prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "it before and after) only once every systemd start of the retiring node is older than "
+        f"the {rj_window_min}-minute window `[S - {rj_lookback_min} minutes, S - {rj_five_min} minutes]` "
+        f"that the next `--start` pool's `--restart-journal` reads (older than {rj_lookback_min} "
+        "minutes before that pool's `--start` `S`, which holds once the retiring node's last start "
+        f"is more than {rj_window_min} minutes old), then read the fresh `--start` pool at the first "
+        "hour boundary at least five minutes after that start, with `--nodes` naming only the nodes "
+        "that serve, as for any prescribed restart. That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first "
         "hourly read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"`, `--restart-journal-start "
+        "\"$RESTART_START\"`, and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit "
         "that pinned it) on every `--start` pool read so the script verifies the restart, and at "
         "weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from "
@@ -5607,8 +5676,8 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
     assert out_margin["gates"]["added"]["over_250ms_max"] == 1
     assert out_margin["gates"]["added"]["state"] == "not_met"
 
-    # Journal lookback starts at A0 - 5 minutes (earliest time read): entry at
-    # A0 - 5m is accepted, and 1 ns earlier is refused.
+    # Journal lookback starts at A0 - 9 minutes (earliest time read): entry at
+    # A0 - 9m is accepted, and 1 ns earlier is refused.
     base_j = _steady_journal(
         250,
         250,
@@ -5619,7 +5688,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
         compare_close=True,
     )
     at_lookback = list(base_j)
-    at_lookback[0] = {**at_lookback[0], "timestamp": "2026-12-22T10:15:00Z"}
+    at_lookback[0] = {**at_lookback[0], "timestamp": "2026-12-22T10:11:00Z"}
     rc_lb_ok, _, err_lb_ok = _run_gate(
         tmp_path,
         capsys,
@@ -5638,7 +5707,7 @@ def test_apply_bounded_pools_reviewer_cases_and_fast_pass_allowances(
     assert rc_lb_ok == 0, err_lb_ok
 
     before_lookback = list(base_j)
-    before_lookback[0] = {**before_lookback[0], "timestamp": "2026-12-22T10:14:59.999999999Z"}
+    before_lookback[0] = {**before_lookback[0], "timestamp": "2026-12-22T10:10:59.999999999Z"}
     rc_lb_bad, out_lb_bad, _ = _run_gate(
         tmp_path,
         capsys,
@@ -6219,7 +6288,8 @@ def test_prescribed_restart_resets_both_continuity_chains(
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
         "read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"`, `--restart-journal-start "
+        "\"$RESTART_START\"`, and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit "
         "that pinned it) on every `--start` pool read so the script verifies the restart, and at "
         "weights `5`, `50`, and `100` (closing reads included) also pass `--handoff` from "
@@ -7885,9 +7955,6 @@ def test_handoff_flag_and_runbook_commands(
     assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in closing_block
     assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in pool_block
 
-    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-
     work = tmp_path / "runbook_handoff"
     work.mkdir()
     state = work / ".tr-settle-weight"
@@ -7906,11 +7973,16 @@ def test_handoff_flag_and_runbook_commands(
     (state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (state / "last_hour_end.txt").write_text("2026-12-22T13:00:00Z\n", encoding="utf-8")
     (state / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
-    (work / "journal_w5.json").write_text(json.dumps(w5_close_j), encoding="utf-8")
-    (work / "journal_w5_1000.json").write_text(json.dumps(w5_1000_j), encoding="utf-8")
-    (work / "journal_w50_rev.json").write_text(json.dumps(w50_rev_j), encoding="utf-8")
-    (work / "journal_w50_clean.json").write_text(json.dumps(clean_w50_j), encoding="utf-8")
-    (work / "journal_w5_miss.json").write_text(
+    j_w5_path = work / "journal_w5.json"
+    j_w5_1000_path = work / "journal_w5_1000.json"
+    j_w50_rev_path = work / "journal_w50_rev.json"
+    j_w50_clean_path = work / "journal_w50_clean.json"
+    j_w5_miss_path = work / "journal_w5_miss.json"
+    j_w5_path.write_text(json.dumps(w5_close_j), encoding="utf-8")
+    j_w5_1000_path.write_text(json.dumps(w5_1000_j), encoding="utf-8")
+    j_w50_rev_path.write_text(json.dumps(w50_rev_j), encoding="utf-8")
+    j_w50_clean_path.write_text(json.dumps(clean_w50_j), encoding="utf-8")
+    j_w5_miss_path.write_text(
         json.dumps(
             _steady_journal(
                 250,
@@ -7929,9 +8001,9 @@ def test_handoff_flag_and_runbook_commands(
 
     # Missing handoff.txt fails closed on both closing and pool blocks.
     res_no_ho = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w5_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -7939,9 +8011,9 @@ def test_handoff_flag_and_runbook_commands(
     assert res_no_ho.returncode != 0 and res_no_ho.stdout == ""
 
     res_pool_no_ho = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w50_clean_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -7953,9 +8025,9 @@ def test_handoff_flag_and_runbook_commands(
     (state / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (state / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
     res_close_miss = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w5_miss.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w5_miss_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -7968,14 +8040,14 @@ def test_handoff_flag_and_runbook_commands(
     # Round 16 via runbook pool block: before weight 5 closes, stale weight 5
     # files (5,A0,A1) and APPLIED=A0,A1 cannot qualify weight 50.
     res_pool_stale = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
+        [bash, "-c", pool_block],
+        cwd=ROOT,
         env={
             **base_env,
             "WEIGHT": "50",
             "APPLIED": a_spec,
             "HOURS": "2026-12-22T10:00:00Z 2026-12-22T11:00:00Z 2026-12-22T12:00:00Z",
-            "JOURNAL_OUT": "journal_w5_1000.json",
+            "JOURNAL_OUT": str(j_w5_1000_path),
         },
         capture_output=True,
         text=True,
@@ -7987,9 +8059,9 @@ def test_handoff_flag_and_runbook_commands(
     # Passing weight 5 closing read exits 0 and writes last_pool_end.txt and
     # handoff.txt (next_weight,B0,B1) from the closing report.
     res_close_ok = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w5_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8006,12 +8078,12 @@ def test_handoff_flag_and_runbook_commands(
     for wrong_w in ("5", "100"):
         (state / "configured_weight.txt").write_text(f"{wrong_w}\n", encoding="utf-8")
         res_pool_ww = subprocess.run(  # noqa: S603
-            [bash, "-c", pool_cmd],
-            cwd=work,
+            [bash, "-c", pool_block],
+            cwd=ROOT,
             env={
                 **base_env,
                 "WEIGHT": wrong_w,
-                "JOURNAL_OUT": "journal_w50_clean.json",
+                "JOURNAL_OUT": str(j_w50_clean_path),
             },
             capture_output=True,
             text=True,
@@ -8023,12 +8095,12 @@ def test_handoff_flag_and_runbook_commands(
 
     # Weight 50 pool block with the reviewer's mistaken APPLIED is refused (exit 2).
     res_pool_wrong = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
+        [bash, "-c", pool_block],
+        cwd=ROOT,
         env={
             **base_env,
             "APPLIED": wrong_b_spec,
-            "JOURNAL_OUT": "journal_w50_rev.json",
+            "JOURNAL_OUT": str(j_w50_rev_path),
         },
         capture_output=True,
         text=True,
@@ -8040,9 +8112,9 @@ def test_handoff_flag_and_runbook_commands(
     # Weight 50 pool block with the right APPLIED catches both >1s passes (exit 3)
     # and exits 0 on the clean journal.
     res_pool_rev = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w50_rev.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w50_rev_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8053,9 +8125,9 @@ def test_handoff_flag_and_runbook_commands(
     assert rev_out["totals"]["over_1s"] == 2
 
     res_pool_clean = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w50_clean_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8072,17 +8144,17 @@ def test_handoff_flag_and_runbook_commands(
     (state / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
     ignored_override_env = {
         **base_env,
-        "LAST_POOL_END_OUT": "custom_end.txt",
-        "HANDOFF_OUT": "custom_handoff.txt",
-        "RAMP_OUT": "custom_ramp.txt",
-        "LAST_HOUR_END_OUT": "custom_hour_end.txt",
-        "CONFIGURED_WEIGHT_OUT": "custom_cw.txt",
-        "WAY_BACK_OUT": "custom_way_back.txt",
+        "LAST_POOL_END_OUT": str(work / "custom_end.txt"),
+        "HANDOFF_OUT": str(work / "custom_handoff.txt"),
+        "RAMP_OUT": str(work / "custom_ramp.txt"),
+        "LAST_HOUR_END_OUT": str(work / "custom_hour_end.txt"),
+        "CONFIGURED_WEIGHT_OUT": str(work / "custom_cw.txt"),
+        "WAY_BACK_OUT": str(work / "custom_way_back.txt"),
     }
     res_c_close = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**ignored_override_env, "JOURNAL_OUT": "journal_w5.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**ignored_override_env, "JOURNAL_OUT": str(j_w5_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8093,9 +8165,9 @@ def test_handoff_flag_and_runbook_commands(
     assert not (work / "custom_end.txt").exists()
     assert not (work / "custom_handoff.txt").exists()
     res_c_pool = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**ignored_override_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**ignored_override_env, "JOURNAL_OUT": str(j_w50_clean_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8118,16 +8190,16 @@ def test_handoff_flag_and_runbook_commands(
     (state / "ramp.txt").unlink()
     (state / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (state / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
-    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+    for block_cmd, j_path_item in ((closing_block, j_w5_path), (pool_block, j_w50_clean_path)):
         res_no_ramp = subprocess.run(  # noqa: S603
             [bash, "-c", block_cmd],
-            cwd=work,
-            env={**base_env, "JOURNAL_OUT": j_name},
+            cwd=ROOT,
+            env={**base_env, "JOURNAL_OUT": str(j_path_item)},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res_no_ramp.returncode != 0 and res_no_ramp.stdout == "", j_name
+        assert res_no_ramp.returncode != 0 and res_no_ramp.stdout == "", j_path_item
     assert (state / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
     assert (state / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff_w5
 
@@ -8137,7 +8209,7 @@ def test_handoff_flag_and_runbook_commands(
     unset_env = {k: v for k, v in base_env.items() if k != "RAMP"}
     res_unset_ramp = subprocess.run(  # noqa: S603
         [bash, "-c", ramp_block],
-        cwd=work,
+        cwd=ROOT,
         env=unset_env,
         capture_output=True,
         text=True,
@@ -8147,7 +8219,7 @@ def test_handoff_flag_and_runbook_commands(
     for bad_ramp_val in ("", "2026-12-22T09:20:30Z,2026-12-22T09:20:00Z"):
         res_bad_ramp = subprocess.run(  # noqa: S603
             [bash, "-c", ramp_block],
-            cwd=work,
+            cwd=ROOT,
             env={**base_env, "RAMP": bad_ramp_val},
             capture_output=True,
             text=True,
@@ -8159,30 +8231,30 @@ def test_handoff_flag_and_runbook_commands(
     # exit 2 without touching last_pool_end.txt or handoff.txt.
     res_later_ramp = subprocess.run(  # noqa: S603
         [bash, "-c", ramp_block],
-        cwd=work,
+        cwd=ROOT,
         env={**base_env, "RAMP": "2026-12-22T12:00:00Z,2026-12-22T12:00:30Z"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert res_later_ramp.returncode == 0, res_later_ramp.stdout + res_later_ramp.stderr
-    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+    for block_cmd, j_path_item in ((closing_block, j_w5_path), (pool_block, j_w50_clean_path)):
         res_predate = subprocess.run(  # noqa: S603
             [bash, "-c", block_cmd],
-            cwd=work,
-            env={**base_env, "JOURNAL_OUT": j_name},
+            cwd=ROOT,
+            env={**base_env, "JOURNAL_OUT": str(j_path_item)},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res_predate.returncode == 2 and res_predate.stdout == "", (j_name, res_predate.stderr)
-        assert "--ramp" in res_predate.stderr, (j_name, res_predate.stderr)
+        assert res_predate.returncode == 2 and res_predate.stdout == "", (j_path_item, res_predate.stderr)
+        assert "--ramp" in res_predate.stderr, (j_path_item, res_predate.stderr)
     assert (state / "last_pool_end.txt").read_text(encoding="utf-8").strip() == a1_p_iso
     assert (state / "handoff.txt").read_text(encoding="utf-8").strip() == a_handoff_w5
 
     res_write_ramp = subprocess.run(  # noqa: S603
         [bash, "-c", ramp_block],
-        cwd=work,
+        cwd=ROOT,
         env={**base_env, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
         capture_output=True,
         text=True,
@@ -8192,9 +8264,9 @@ def test_handoff_flag_and_runbook_commands(
     assert (state / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
 
     res_ramp_close = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w5.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w5_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8203,9 +8275,9 @@ def test_handoff_flag_and_runbook_commands(
     assert json.loads(res_ramp_close.stdout)["ramp"] == ["2026-12-22T09:20:00Z", "2026-12-22T09:20:30Z"]
 
     res_ramp_pool = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**base_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**base_env, "JOURNAL_OUT": str(j_w50_clean_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8218,7 +8290,7 @@ def test_handoff_flag_and_runbook_commands(
     # pool, closing, and stale ramp-record blocks fail closed.
     res_clean = subprocess.run(  # noqa: S603
         [bash, "-c", cleanup_block],
-        cwd=work,
+        cwd=ROOT,
         env=base_env,
         capture_output=True,
         text=True,
@@ -8235,7 +8307,7 @@ def test_handoff_flag_and_runbook_commands(
     # Running cleanup again when already absent still exits 0 and refreshes way_back.txt.
     res_clean_again = subprocess.run(  # noqa: S603
         [bash, "-c", cleanup_block],
-        cwd=work,
+        cwd=ROOT,
         env=base_env,
         capture_output=True,
         text=True,
@@ -8246,22 +8318,22 @@ def test_handoff_flag_and_runbook_commands(
     assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", wb_written)
     gate.parse_utc_ms(wb_written)
 
-    for block_cmd, j_name in ((closing_cmd, "journal_w5.json"), (pool_cmd, "journal_w50_clean.json")):
+    for block_cmd, j_path_item in ((closing_block, j_w5_path), (pool_block, j_w50_clean_path)):
         res_after_way_back = subprocess.run(  # noqa: S603
             [bash, "-c", block_cmd],
-            cwd=work,
-            env={**base_env, "JOURNAL_OUT": j_name},
+            cwd=ROOT,
+            env={**base_env, "JOURNAL_OUT": str(j_path_item)},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res_after_way_back.returncode != 0 and res_after_way_back.stdout == "", j_name
+        assert res_after_way_back.returncode != 0 and res_after_way_back.stdout == "", j_path_item
 
     # Re-running the ramp record with the old RAMP after way_back.txt exists
     # refuses and writes nothing, even when old override env vars are set.
     res_stale_ramp = subprocess.run(  # noqa: S603
         [bash, "-c", ramp_block],
-        cwd=work,
+        cwd=ROOT,
         env={**ignored_override_env, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
         capture_output=True,
         text=True,
@@ -8281,9 +8353,9 @@ def test_handoff_flag_and_runbook_commands(
     (state / "last_pool_end.txt").write_text(f"{b1_p_iso}\n", encoding="utf-8")
     (state / "handoff.txt").write_text(f"{b_handoff_w50}\n", encoding="utf-8")
     res_old_pool = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**ignored_override_env, "JOURNAL_OUT": "journal_w50_clean.json"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**ignored_override_env, "JOURNAL_OUT": str(j_w50_clean_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8294,9 +8366,9 @@ def test_handoff_flag_and_runbook_commands(
     (state / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
     (state / "handoff.txt").write_text(f"{a_handoff_w5}\n", encoding="utf-8")
     res_old_close = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
-        env={**ignored_override_env, "JOURNAL_OUT": "journal_w5.json"},
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env={**ignored_override_env, "JOURNAL_OUT": str(j_w5_path)},
         capture_output=True,
         text=True,
         check=False,
@@ -8309,7 +8381,7 @@ def test_handoff_flag_and_runbook_commands(
     # inside $HOME/.tr-settle-weight.
     res_custom_clean = subprocess.run(  # noqa: S603
         [bash, "-c", cleanup_block],
-        cwd=work,
+        cwd=ROOT,
         env=ignored_override_env,
         capture_output=True,
         text=True,
@@ -8433,8 +8505,7 @@ def test_step_5_uses_one_lb_file_name_and_never_names_overrides(tmp_path: Path) 
         ),
         encoding="utf-8",
     )
-    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-    res_pool = subprocess.run([bash, "-c", pool_cmd], cwd=work, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    res_pool = subprocess.run([bash, "-c", pool_block], cwd=ROOT, env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_pool.returncode == 4, res_pool.stdout + res_pool.stderr
     pool_out = json.loads(res_pool.stdout)
     assert pool_out["gates"]["hard"]["state"] == "stop"
@@ -8510,6 +8581,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
             "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(close_j_path),
         ])
         cap = capsys.readouterr()
@@ -8581,6 +8653,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
             "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(close_j_path),
         ])
         cap_b = capsys.readouterr()
@@ -8640,6 +8713,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}", f"{HOUR2_ISO}={e11}",
             "--other-lb", f"{START_ISO}={o10}", f"{HOUR2_ISO}={o11}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(j_p),
         ])
         cap_p = capsys.readouterr()
@@ -8675,6 +8749,7 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
             "--scope", "hour", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}",
             "--other-lb", f"{START_ISO}={o10}",
+            "--journal-start", "2026-12-22T09:51:00Z",
             "--journal", str(hr_j),
         ])
         cap_h = capsys.readouterr()
@@ -8717,10 +8792,9 @@ def test_lb_fetched_time_required_and_checked_against_read_end(
         json.dumps(_wrap_lb(HOUR2_ISO, [], backend=gate.OTHER_BACKEND, fetched="2026-12-22T11:25:00Z")),
         encoding="utf-8",
     )
-    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
     res_rb_r17 = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work_close,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env={**os.environ, "HOME": str(work_close), "PATH": f"{sbin_c}:{os.environ['PATH']}"},
         capture_output=True,
         text=True,
@@ -8812,6 +8886,7 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
         "--scope", "hour", "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={edge_file}",
         "--other-lb", f"{START_ISO}={other_file}",
+        "--journal-start", "2026-12-22T09:51:00Z",
         "--journal", str(j_file),
     ])
     cap_ok = capsys.readouterr()
@@ -8841,6 +8916,7 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
                 "--scope", "hour", "--nodes", ",".join(NODES),
                 "--edge-lb", e_arg,
                 "--other-lb", o_arg,
+                "--journal-start", "2026-12-22T09:51:00Z",
                 "--journal", str(j_file),
             ])
             cap_b = capsys.readouterr()
@@ -8872,6 +8948,7 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
         "--scope", "pool", "--nodes", ",".join(NODES),
         "--edge-lb", f"{START_ISO}={edge_file}",
         "--other-lb", f"{START_ISO}={other_file}",
+        "--journal-start", "2026-12-22T10:11:00Z",
         "--journal", str(pool_j),
     ])
     cap_pok = capsys.readouterr()
@@ -8886,6 +8963,7 @@ def test_canonical_hour_format_enforced_by_script_and_runbook_fetch(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{bad_hour}={edge_file}",
             "--other-lb", f"{START_ISO}={other_file}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(pool_j),
         ])
         cap_pb = capsys.readouterr()
@@ -9236,7 +9314,8 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     assert "$HOME/.tr-settle-weight/restart_journal.json" in step5
     assert (
         "A `--scope pool` read given `--start S` at any weight (closing reads included) "
-        "refuses `--previous-end` and must pass `--restart-journal FILE` and `--release COMMIT`"
+        "refuses `--previous-end` and must pass `--restart-journal FILE`, "
+        "`--restart-journal-start TIME`"
     ) in flat
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     restart_block = next(
@@ -9264,7 +9343,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
         "assert 'logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"' in query, query\n"
         "assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
         "assert 'jsonPayload.MESSAGE:\"Started fastpath.service\"' in query, query\n"
-        "assert 'timestamp>\"2026-12-22T08:55:00Z\"' in query, query\n"
+        "assert 'timestamp>=\"2026-12-22T08:51:00Z\"' in query, query\n"
         "assert 'timestamp<=\"2026-12-22T09:55:00Z\"' in query, query\n"
         "assert '--project=quill-cloud-proxy' in sys.argv, sys.argv\n"
         "assert '--limit=100000' in sys.argv, sys.argv\n"
@@ -9373,6 +9452,7 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={files['e10']}", f"{HOUR2_ISO}={files['e11']}",
             "--other-lb", f"{START_ISO}={files['o10']}", f"{HOUR2_ISO}={files['o11']}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(close_j_path),
         ])
         cap = capsys.readouterr()
@@ -9439,6 +9519,7 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
             "--scope", "hour", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}",
             "--other-lb", f"{START_ISO}={o10}",
+            "--journal-start", "2026-12-22T09:51:00Z",
             "--journal", str(hr_j),
         ])
         cap_h = capsys.readouterr()
@@ -9472,6 +9553,7 @@ def test_lb_fetched_in_future_is_refused_against_injected_clock(
             "--scope", "pool", "--nodes", ",".join(NODES),
             "--edge-lb", f"{START_ISO}={e10}",
             "--other-lb", f"{START_ISO}={o10}",
+            "--journal-start", "2026-12-22T10:11:00Z",
             "--journal", str(pool_j),
         ])
         cap_p = capsys.readouterr()
@@ -9576,7 +9658,6 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
     closing_block = next(b for b in blocks if "--closing --next-applied" in b)
-    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
     assert (
         '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
@@ -9635,13 +9716,13 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         **os.environ,
         "HOME": str(work),
         "PATH": f"{sbin}:{os.environ['PATH']}",
-        "J_START": "2026-12-22T10:15:00Z",
+        "J_START": "2026-12-22T10:11:00Z",
         "J_END": "2026-12-22T11:32:30Z",
     }
 
     res_j_diff = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
+        cwd=ROOT,
         env={**base_env, "ALL_JOURNAL": str(all_with_diff)},
         capture_output=True,
         text=True,
@@ -9649,8 +9730,8 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
     )
     assert res_j_diff.returncode == 0, res_j_diff.stderr
     res_cl_diff = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env=base_env,
         capture_output=True,
         text=True,
@@ -9663,7 +9744,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
 
     res_j_ok = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
+        cwd=ROOT,
         env={**base_env, "ALL_JOURNAL": str(all_clean)},
         capture_output=True,
         text=True,
@@ -9671,8 +9752,8 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
     )
     assert res_j_ok.returncode == 0, res_j_ok.stderr
     res_cl_ok = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env=base_env,
         capture_output=True,
         text=True,
@@ -10517,7 +10598,7 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     flat = " ".join(step5.split())
     for required in (
         "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`",
-        "J_START=2026-12-22T10:15:00Z` and `J_END=2026-12-22T11:32:30Z`",
+        "J_START=2026-12-22T10:11:00Z` and `J_END=2026-12-22T11:32:30Z`",
         "its first line at or after `E + 5 minutes` or its `last=1` line in `--compare` and in `--journal` on a closing read without `--compare`, or its latest line in `--journal` otherwise",
         "A process with neither closing line in `--compare`, or in `--journal` on a closing read without `--compare`, fails the read (read again later)",
     ):
@@ -10526,7 +10607,6 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
     closing_block = next(b for b in blocks if "--closing --next-applied" in b)
-    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
 
     work = tmp_path / "rb_close_7m"
     work.mkdir()
@@ -10569,16 +10649,16 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     # Reading only to E + 3m (11:28:30Z) misses the closing settles line -> refused (exit 2).
     res_short_j = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
-        env={**rb_env, "J_START": "2026-12-22T10:15:00Z", "J_END": "2026-12-22T11:28:30Z"},
+        cwd=ROOT,
+        env={**rb_env, "J_START": "2026-12-22T10:11:00Z", "J_END": "2026-12-22T11:28:30Z"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert res_short_j.returncode == 0, res_short_j.stderr
     res_short_cl = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env=rb_env,
         capture_output=True,
         text=True,
@@ -10590,16 +10670,16 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     # Reading through E + 7m (11:32:30Z) catches the delayed differs at E + 4m -> stop (exit 4).
     res_full_j = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
-        env={**rb_env, "J_START": "2026-12-22T10:15:00Z", "J_END": "2026-12-22T11:32:30Z"},
+        cwd=ROOT,
+        env={**rb_env, "J_START": "2026-12-22T10:11:00Z", "J_END": "2026-12-22T11:32:30Z"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert res_full_j.returncode == 0, res_full_j.stderr
     res_full_cl = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env=rb_env,
         capture_output=True,
         text=True,
@@ -10615,11 +10695,11 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     all_clean_7m.write_text(json.dumps(clean_close_j), encoding="utf-8")
     res_ok_j = subprocess.run(  # noqa: S603
         [bash, "-c", journal_block],
-        cwd=work,
+        cwd=ROOT,
         env={
             **rb_env,
             "ALL_JOURNAL": str(all_clean_7m),
-            "J_START": "2026-12-22T10:15:00Z",
+            "J_START": "2026-12-22T10:11:00Z",
             "J_END": "2026-12-22T11:32:30Z",
         },
         capture_output=True,
@@ -10628,8 +10708,8 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
     )
     assert res_ok_j.returncode == 0, res_ok_j.stderr
     res_ok_cl = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd],
-        cwd=work,
+        [bash, "-c", closing_block],
+        cwd=ROOT,
         env=rb_env,
         capture_output=True,
         text=True,
@@ -12225,9 +12305,6 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
     assert "$HOME/.tr-settle-weight/last_hour_end.txt" in pool_block
     assert not re.search(r"\bPOOL_END\b", pool_block)
 
-    hour_cmd = hour_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-
     work = tmp_path / "rb_pool_end"
     work.mkdir()
     state = work / ".tr-settle-weight"
@@ -12276,8 +12353,8 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
 
     # Missing last_hour_end.txt fails closed even when POOL_END is set in env.
     res_missing = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
+        [bash, "-c", pool_block],
+        cwd=ROOT,
         env={**base_env, "POOL_END": hour3_iso},
         capture_output=True,
         text=True,
@@ -12288,8 +12365,8 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
     # Non-hour value in last_hour_end.txt is refused (exit 2).
     (state / "last_hour_end.txt").write_text("2026-12-22T12:40:00Z\n", encoding="utf-8")
     res_mid = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
+        [bash, "-c", pool_block],
+        cwd=ROOT,
         env=base_env,
         capture_output=True,
         text=True,
@@ -12302,13 +12379,13 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
     # command reads it directly (ignoring any POOL_END or LAST_HOUR_END_OUT env var).
     (state / "last_hour_end.txt").write_text(f"{HOUR2_END_ISO}\n", encoding="utf-8")
     res_hr = subprocess.run(  # noqa: S603
-        [bash, "-c", hour_cmd],
-        cwd=work,
+        [bash, "-c", hour_block],
+        cwd=ROOT,
         env={
             **base_env,
             "HOUR": HOUR2_END_ISO,
-            "JOURNAL_OUT": "journal_h12.json",
-            "COMPARE_OUT": "compare_h12.json",
+            "JOURNAL_OUT": str(work / "journal_h12.json"),
+            "COMPARE_OUT": str(work / "compare_h12.json"),
         },
         capture_output=True,
         text=True,
@@ -12318,8 +12395,8 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
     assert (state / "last_hour_end.txt").read_text(encoding="utf-8").strip() == hour3_iso
 
     res_pool_ok = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
+        [bash, "-c", pool_block],
+        cwd=ROOT,
         env={**base_env, "POOL_END": "2026-12-22T11:40:00Z"},
         capture_output=True,
         text=True,
@@ -12333,9 +12410,9 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
     (work / "custom_hr_end.txt").write_text(f"{hour3_iso}\n", encoding="utf-8")
     (state / "last_hour_end.txt").unlink()
     res_custom_hr = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd],
-        cwd=work,
-        env={**base_env, "LAST_HOUR_END_OUT": "custom_hr_end.txt"},
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env={**base_env, "LAST_HOUR_END_OUT": str(work / "custom_hr_end.txt")},
         capture_output=True,
         text=True,
         check=False,
@@ -12346,10 +12423,10 @@ def test_non_closing_pool_end_must_be_hour_boundary_and_runbook_reads_last_hour_
 def test_way_back_flag_required_on_positive_pools_and_refuses_old_ramp(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Every positive-weight pool read (closing reads included) requires
-    --way-back PATH, refuses it on --scope hour and at weight 0, treats a
-    missing file as no way back, refuses unreadable or malformed files, and
-    refuses any ramp whose R0 is not after W0 naming both times."""
+    """Every pool read (weight 0 and closing reads included) and every hourly
+    read requires --way-back PATH, treats a missing file as no way back,
+    refuses unreadable or malformed files, and refuses any ramp whose R0 is not
+    after W0 naming both times."""
     r0_iso = "2026-12-22T10:20:00Z"
     r1_iso = "2026-12-22T10:20:30Z"
     r_spec = f"{r0_iso},{r1_iso}"
@@ -12427,8 +12504,9 @@ def test_way_back_flag_required_on_positive_pools_and_refuses_old_ramp(
     )
     assert rc_miss_cl == 2 and out_miss_cl is None and "requires --way-back" in err_miss_cl
 
-    # Missing --way-back is refused on --scope hour at every weight, while
-    # --way-back is still refused at weight 0 on --scope pool.
+    # Missing --way-back is refused on --scope hour at every weight and at
+    # weight 0 on --scope pool; passing a missing way-back file succeeds at
+    # weight 0 on --scope pool.
     for w in (0, 1, 5, 50, 100):
         rc_hr, out_hr, err_hr = _run_gate(
             tmp_path,
@@ -12444,6 +12522,21 @@ def test_way_back_flag_required_on_positive_pools_and_refuses_old_ramp(
         )
         assert rc_hr == 2 and out_hr is None and "requires --way-back" in err_hr, (w, err_hr)
 
+    rc_w0_miss, out_w0_miss, err_w0_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=None,
+        way_back=None,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0),
+    )
+    assert rc_w0_miss == 2 and out_w0_miss is None and "requires --way-back" in err_w0_miss
+
     rc_w0_wb, out_w0_wb, err_w0_wb = _run_gate(
         tmp_path,
         capsys,
@@ -12457,7 +12550,7 @@ def test_way_back_flag_required_on_positive_pools_and_refuses_old_ramp(
         other_lb=[],
         journal=_steady_journal(0, 0),
     )
-    assert rc_w0_wb == 2 and out_w0_wb is None and "--way-back" in err_w0_wb
+    assert rc_w0_wb == 0 and out_w0_wb is not None, err_w0_wb
 
     # Empty --way-back path is refused.
     rc_empty_arg, out_empty_arg, err_empty_arg = _run_gate(
@@ -14148,7 +14241,11 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     step6 = doc[doc.index("### 6. The way back") : doc.index("## Turning the edge policy")]
     flat5 = " ".join(step5.split())
-    assert "One account on one machine runs the rollout, from `$HOME/.tr-settle-weight`" in flat5
+    assert (
+        "One account on one machine runs the rollout from the repository root "
+        "(`cd` to the repository root and invoke `scripts/fastpath/settle_weight_gate.py` "
+        "by its repository path), while `$HOME/.tr-settle-weight` holds only state"
+    ) in flat5
 
     for removed_override in (
         "RAMP_OUT",
@@ -14181,9 +14278,6 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
         b for b in step6_blocks
         if "$HOME/.tr-settle-weight/ramp.txt" in b and "$HOME/.tr-settle-weight/handoff.txt" in b
     )
-
-    closing_cmd = closing_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-    pool_cmd = pool_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
 
     sbin = tmp_path / "shared_bin"
     sbin.mkdir()
@@ -14235,6 +14329,7 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
     checkout_b = tmp_path / "checkout_b"
     checkout_a.mkdir()
     checkout_b.mkdir()
+    (checkout_a / "scripts").symlink_to(ROOT / "scripts")
     op_env = {**os.environ, "HOME": str(op_home), "PATH": f"{sbin}:{os.environ['PATH']}"}
 
     old_ramp = "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
@@ -14258,7 +14353,7 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
     )
     assert res_r1.returncode == 0, res_r1.stderr
     assert (state_dir / "ramp.txt").read_text(encoding="utf-8").strip() == old_ramp
-    assert list(checkout_a.iterdir()) == []
+    assert {p.name for p in checkout_a.iterdir()} == {"scripts"}
 
     res_w1 = subprocess.run([bash, "-c", weight_block], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_w1.returncode == 0, res_w1.stderr
@@ -14285,9 +14380,10 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
 
     # Pool read succeeds from checkout_a before way back.
     res_pool_before = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
+        [bash, "-c", pool_block], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
     )
     assert res_pool_before.returncode == 0, res_pool_before.stdout + res_pool_before.stderr
+    assert {p.name for p in checkout_a.iterdir()} == {"scripts"}
 
     # 2. Take the way back from checkout_b (another working directory).
     res_wb_b = subprocess.run(  # noqa: S603
@@ -14319,7 +14415,7 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
     assert wb_ts in res_ramp_refused.stderr
 
     res_pool_missing = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
+        [bash, "-c", pool_block], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
     )
     assert res_pool_missing.returncode != 0 and res_pool_missing.stdout == ""
 
@@ -14330,7 +14426,7 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
     (state_dir / "last_pool_end.txt").write_text(f"{b1_p_iso}\n", encoding="utf-8")
     (state_dir / "handoff.txt").write_text(f"50,{b_spec}\n", encoding="utf-8")
     res_pool_refused = subprocess.run(  # noqa: S603
-        [bash, "-c", pool_cmd], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
+        [bash, "-c", pool_block], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
     )
     assert res_pool_refused.returncode == 2 and res_pool_refused.stdout == ""
     assert "2026-12-22T09:20:00Z" in res_pool_refused.stderr and wb_ts in res_pool_refused.stderr
@@ -14354,7 +14450,7 @@ def test_runbook_state_lives_in_home_and_way_back_from_other_cwd_blocks_earlier_
         encoding="utf-8",
     )
     res_close_refused = subprocess.run(  # noqa: S603
-        [bash, "-c", closing_cmd], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
+        [bash, "-c", closing_block], cwd=checkout_a, env=op_env, capture_output=True, text=True, check=False
     )
     assert res_close_refused.returncode == 2 and res_close_refused.stdout == ""
     assert "2026-12-22T09:20:00Z" in res_close_refused.stderr and wb_ts in res_close_refused.stderr
@@ -14986,14 +15082,14 @@ def test_way_back_blocks_pre_way_back_hours_and_removes_checkpoint_files(
             json.dumps(_steady_journal(0, 0, start_ms=h_ms, end_ms=next_ms)), encoding="utf-8"
         )
 
-    hour_cmd_w0 = (
-        hour_block.replace("scripts/fastpath/settle_weight_gate.py", str(SCRIPT))
-        .replace('    --compare "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}" || exit $?', "    || exit $?")
+    hour_cmd_w0 = hour_block.replace(
+        '    --compare "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}" || exit $?',
+        "    || exit $?",
     )
     # With last_hour_end.txt removed by step 6, the chained hourly block fails closed.
     res_no_ckpt = subprocess.run(  # noqa: S603
         [bash, "-c", hour_cmd_w0],
-        cwd=work,
+        cwd=ROOT,
         env={**env, "WEIGHT": "0", "HOUR": h11_iso, "JOURNAL_OUT": str(work / "journal_2026-12-22T110000Z.json")},
         capture_output=True,
         text=True,
@@ -15007,7 +15103,7 @@ def test_way_back_blocks_pre_way_back_hours_and_removes_checkpoint_files(
     (state / "last_hour_end.txt").write_text(f"{h11_iso}\n", encoding="utf-8")
     res_11_ref = subprocess.run(  # noqa: S603
         [bash, "-c", hour_cmd_w0],
-        cwd=work,
+        cwd=ROOT,
         env={**env, "WEIGHT": "0", "HOUR": h11_iso, "JOURNAL_OUT": str(work / "journal_2026-12-22T110000Z.json")},
         capture_output=True,
         text=True,
@@ -15024,7 +15120,7 @@ def test_way_back_blocks_pre_way_back_hours_and_removes_checkpoint_files(
     )
     res_11_first_ref = subprocess.run(  # noqa: S603
         [bash, "-c", first_hour_cmd_w0],
-        cwd=work,
+        cwd=ROOT,
         env={**env, "WEIGHT": "0", "HOUR": h11_iso, "JOURNAL_OUT": str(work / "journal_2026-12-22T110000Z.json")},
         capture_output=True,
         text=True,
@@ -15036,7 +15132,7 @@ def test_way_back_blocks_pre_way_back_hours_and_removes_checkpoint_files(
 
     res_13_ok = subprocess.run(  # noqa: S603
         [bash, "-c", first_hour_cmd_w0],
-        cwd=work,
+        cwd=ROOT,
         env={**env, "WEIGHT": "0", "HOUR": h13_iso, "JOURNAL_OUT": str(work / "journal_2026-12-22T130000Z.json")},
         capture_output=True,
         text=True,
@@ -15064,22 +15160,33 @@ def test_node_replaced_under_new_name_runbook_sentence_and_recovery(
     edge_on = doc[doc.index("## Turning the edge on") : doc.index("## Raising the edge route weight")]
     flat_edge_on = " ".join(edge_on.split())
 
+    rj_window_min = gate.RESTART_JOURNAL_WINDOW_MS // MINUTE
+    rj_lookback_min = gate.RESTART_JOURNAL_LOOKBACK_MS // MINUTE
+    five_min = gate.FIVE_MINUTES_MS // MINUTE
     step5_sentence = (
         "When a node is replaced or added under a new name during a step, once the old node has "
         "drained and is removed, restart a serving node once more by \"Taking a pinned release\"'s "
         "leave and restart (the other node serving, the balancer saying `HEALTHY` of it before "
-        "and after), then read the fresh `--start` pool at the first hour boundary at least five "
-        "minutes after that start, with `--nodes` naming only the nodes that serve, as for any "
-        "prescribed restart."
+        "and after) only once every systemd start of the retiring node is older than the "
+        f"{rj_window_min}-minute window `[S - {rj_lookback_min} minutes, S - {five_min} minutes]` "
+        "that the next `--start` pool's `--restart-journal` reads (older than "
+        f"{rj_lookback_min} minutes before that pool's `--start` `S`, which holds once the "
+        f"retiring node's last start is more than {rj_window_min} minutes old), then read the "
+        "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
+        "with `--nodes` naming only the nodes that serve, as for any prescribed restart."
     )
     edge_on_sentence = (
         "When a node is replaced or added under a new name during a settle-weight step "
         "(\"Raising the settle route weight\", step 5), once the old node has drained and is "
         "removed, restart a serving node once more by \"Taking a pinned release\"'s leave and "
-        "restart (the other node serving, the balancer saying `HEALTHY` of it before and after), "
-        "then read the fresh `--start` pool at the first hour boundary at least five minutes "
-        "after that start, with `--nodes` naming only the nodes that serve, as for any "
-        "prescribed restart."
+        "restart (the other node serving, the balancer saying `HEALTHY` of it before and after) "
+        "only once every systemd start of the retiring node is older than the "
+        f"{rj_window_min}-minute window `[S - {rj_lookback_min} minutes, S - {five_min} minutes]` "
+        "that the next `--start` pool's `--restart-journal` reads (older than "
+        f"{rj_lookback_min} minutes before that pool's `--start` `S`, which holds once the "
+        f"retiring node's last start is more than {rj_window_min} minutes old), then read the "
+        "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
+        "with `--nodes` naming only the nodes that serve, as for any prescribed restart."
     )
     assert step5_sentence in flat5
     assert edge_on_sentence in flat_edge_on
@@ -15160,6 +15267,7 @@ def test_node_replaced_under_new_name_runbook_sentence_and_recovery(
         end=HOUR2_END_ISO,
         nodes=f"{node20},{node21}",
         restart_journal=rj_0950,
+        restart_journal_start="2026-12-22T09:50:00Z",
         edge_lb=[],
         other_lb=[],
         journal=j_11_before,
@@ -15188,3 +15296,1123 @@ def test_node_replaced_under_new_name_runbook_sentence_and_recovery(
     assert out_rec["gates"]["added"]["state"] == "met"
 
 
+def test_runbook_gate_commands_run_from_repo_root_with_home_state_only(
+    tmp_path: Path,
+) -> None:
+    """Step 5 runs every gate command as written from the repository root while
+    $HOME/.tr-settle-weight holds only state named by full path."""
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat5 = " ".join(step5.split())
+    assert (
+        "One account on one machine runs the rollout from the repository root "
+        "(`cd` to the repository root and invoke `scripts/fastpath/settle_weight_gate.py` "
+        "by its repository path), while `$HOME/.tr-settle-weight` holds only state"
+    ) in flat5
+    assert "runs the rollout, from `$HOME/.tr-settle-weight`" not in flat5
+
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    hour_block = next(b for b in blocks if "settle_weight_gate.py" in b and "--scope hour" in b)
+    closing_block = next(b for b in blocks if "settle_weight_gate.py" in b and "--closing --next-applied" in b)
+    pool_block = next(b for b in blocks if "settle_weight_gate.py" in b and "--handoff" in b and "--closing" not in b)
+    for blk in (hour_block, closing_block, pool_block):
+        assert "python3 scripts/fastpath/settle_weight_gate.py" in blk
+        assert "$HOME/.tr-settle-weight/" in blk
+
+    work = tmp_path / "home_root"
+    work.mkdir()
+    state = work / ".tr-settle-weight"
+    state.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    env = {**os.environ, "HOME": str(work), "PATH": f"{sbin}:{os.environ['PATH']}"}
+
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE
+    b1_p_iso = gate.format_utc_ms(b1_p_ms)
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+
+    for h_iso in (START_ISO, HOUR2_ISO, HOUR2_END_ISO):
+        tag = h_iso.replace(":", "")
+        (state / f"edge_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+        )
+        (state / f"other_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+        )
+    (state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (state / "ramp.txt").write_text("2026-12-22T09:20:00Z,2026-12-22T09:20:30Z\n", encoding="utf-8")
+    (state / "last_hour_end.txt").write_text(f"{HOUR2_END_ISO}\n", encoding="utf-8")
+    (state / "journal.json").write_text(
+        json.dumps(_steady_journal(500, 500, start_ms=HOUR2_END_MS, end_ms=hour3_ms)),
+        encoding="utf-8",
+    )
+    (state / "compare_journal.json").write_text(
+        json.dumps(_steady_compare(start_ms=HOUR2_END_MS, end_ms=hour3_ms)),
+        encoding="utf-8",
+    )
+
+    # Running the hourly command from $HOME/.tr-settle-weight fails because
+    # scripts/fastpath/settle_weight_gate.py is a repository-root path.
+    res_bad_cwd = subprocess.run(  # noqa: S603
+        [bash, "-c", hour_block],
+        cwd=state,
+        env={**env, "HOUR": HOUR2_END_ISO},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_cwd.returncode != 0 and res_bad_cwd.stdout == ""
+    assert "scripts/fastpath/settle_weight_gate.py" in res_bad_cwd.stderr
+
+    # Running all three gate commands verbatim from the repository root passes.
+    res_hr = subprocess.run(  # noqa: S603
+        [bash, "-c", hour_block],
+        cwd=ROOT,
+        env={**env, "HOUR": HOUR2_END_ISO},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_hr.returncode == 0, res_hr.stdout + res_hr.stderr
+    assert json.loads(res_hr.stdout)["end"] == hour3_iso
+    assert (state / "last_hour_end.txt").read_text(encoding="utf-8").strip() == hour3_iso
+
+    (state / "last_pool_end.txt").write_text(f"{a1_p_iso}\n", encoding="utf-8")
+    (state / "handoff.txt").write_text(f"5,{a_spec}\n", encoding="utf-8")
+    (state / "journal.json").write_text(
+        json.dumps(
+            _steady_journal(
+                250,
+                250,
+                start_ms=a0_ms,
+                end_ms=b1_p_ms,
+                narrow_start_ms=a1_p_ms,
+                narrow_end_ms=b0_ms,
+                compare_close=True,
+            )
+        ),
+        encoding="utf-8",
+    )
+    res_cl = subprocess.run(  # noqa: S603
+        [bash, "-c", closing_block],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cl.returncode == 0, res_cl.stdout + res_cl.stderr
+    assert (state / "last_pool_end.txt").read_text(encoding="utf-8").strip() == b1_p_iso
+    assert (state / "handoff.txt").read_text(encoding="utf-8").strip() == f"50,{b_spec}"
+
+    (state / "journal.json").write_text(
+        json.dumps(
+            _steady_journal(
+                500,
+                500,
+                start_ms=b0_ms,
+                end_ms=hour3_ms,
+                narrow_start_ms=b1_p_ms,
+                narrow_end_ms=hour3_ms,
+            )
+        ),
+        encoding="utf-8",
+    )
+    res_pl = subprocess.run(  # noqa: S603
+        [bash, "-c", pool_block],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pl.returncode == 0, res_pl.stdout + res_pl.stderr
+    assert json.loads(res_pl.stdout)["end"] == hour3_iso
+    assert {p.name for p in work.iterdir()} == {".tr-settle-weight", "bin"}
+
+
+def test_journal_and_restart_journal_lookback_catch_early_intervening_activity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every --journal and --restart-journal read begins SYSTEMD_START_WINDOW_MS
+    before its lookback floor so intervening process totals between a candidate
+    systemd start and started_ms are in the read. The gate refuses a late read
+    start or any line before the read start as malformed."""
+    assert gate.JOURNAL_LOOKBACK_MS == gate.FIVE_MINUTES_MS + gate.SYSTEMD_START_WINDOW_MS
+    assert gate.RESTART_JOURNAL_LOOKBACK_MS == gate.SIXTY_FIVE_MINUTES_MS + gate.SYSTEMD_START_WINDOW_MS
+
+    t_0954 = gate.parse_utc_ms("2026-12-22T09:54:00Z")
+    t_0954_05 = gate.parse_utc_ms("2026-12-22T09:54:05Z")
+    t_0954_58 = gate.parse_utc_ms("2026-12-22T09:54:58Z")
+    t_0955_03 = gate.parse_utc_ms("2026-12-22T09:55:03Z")
+    t_0955_08 = gate.parse_utc_ms("2026-12-22T09:55:08Z")
+    b_spec = "2026-12-22T11:20:00Z,2026-12-22T11:20:30Z"
+    b0_ms = gate.parse_utc_ms("2026-12-22T11:20:00Z")
+    b1_p_ms = gate.parse_utc_ms("2026-12-22T11:20:30Z") + 5 * MINUTE
+
+    def make_finding2_journal(
+        *,
+        include_sys_0954: bool,
+        end_ms: int = END_MS,
+        narrow_end_ms: int | None = None,
+        compare_close: bool = False,
+    ) -> list[dict[str, Any]]:
+        n_end = end_ms if narrow_end_ms is None else narrow_end_ms
+        p2 = [
+            e
+            for e in _steady_journal(
+                0,
+                0,
+                start_ms=START_MS,
+                end_ms=end_ms,
+                narrow_start_ms=START_MS,
+                narrow_end_ms=n_end,
+                compare_close=compare_close,
+            )
+            if e["labels"]["compute.googleapis.com/resource_name"] == NODES[1]
+        ]
+        n0: list[dict[str, Any]] = []
+        if include_sys_0954:
+            n0.append(_systemd_start_entry(NODES[0], t_0954, release=TEST_RELEASE))
+        # First process ran at 09:54, had 90 earlier clean passes, and wrote
+        # both final totals at 09:54:58. The 09:55:03 systemd start is missing.
+        # Second process starts at 09:55:08 and logs 110 passes with two at 150 ms.
+        n0.extend([
+            _pass_entry(NODES[0], "p_first", t_0954_05, t_0954_58, added={"le_5ms": 90}, last=1),
+            _settle_entry(NODES[0], "p_first", t_0954_58, totals={"arrived": 90, "same": 90}, last=1),
+            _start_pass_entry(NODES[0], "p_second", t_0955_08),
+            _pass_entry(NODES[0], "p_second", t_0955_08, START_MS - 5_000, added={"le_5ms": 90}),
+            _pass_entry(NODES[0], "p_second", t_0955_08, START_MS + 30_000, added={"le_5ms": 90}),
+            _pass_entry(NODES[0], "p_second", t_0955_08, n_end - 30_000, added={"le_5ms": 198, "le_250ms": 2}),
+            _pass_entry(NODES[0], "p_second", t_0955_08, end_ms + 30_000, added={"le_5ms": 198, "le_250ms": 2}),
+            _settle_entry(NODES[0], "p_second", START_MS - 5_000, totals={"arrived": 90, "same": 90}),
+            _settle_entry(NODES[0], "p_second", end_ms + 30_000, totals={"arrived": 200, "same": 200}),
+        ])
+        if compare_close:
+            n0.append(
+                _settle_entry(
+                    NODES[0], "p_second", end_ms + 5 * MINUTE + 30_000, totals={"arrived": 200, "same": 200}
+                )
+            )
+        return n0 + p2
+
+    # Exact finding 2 case: both ordinary and closing --start 10:00 pools are
+    # refused whether 09:54 is present in both journals or only in --restart-journal.
+    rj_0954 = [_systemd_start_entry(NODES[0], t_0954, release=TEST_RELEASE)]
+    for include_sys in (True, False):
+        rc_ord, out_ord, err_ord = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            release=TEST_RELEASE,
+            restart_journal=rj_0954,
+            edge_lb=[],
+            other_lb=[],
+            journal=make_finding2_journal(include_sys_0954=include_sys),
+        )
+        assert rc_ord == 2 and out_ord is None, (include_sys, err_ord)
+        assert NODES[0] in err_ord and "p_second" in err_ord and "p_first" in err_ord, (include_sys, err_ord)
+
+        rc_cl, out_cl, err_cl = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            configured_weight=5,
+            closing=True,
+            scope="pool",
+            start=START_ISO,
+            next_applied=b_spec,
+            handoff=None,
+            release=TEST_RELEASE,
+            restart_journal=rj_0954,
+            edge_lb=[],
+            other_lb=[],
+            journal=make_finding2_journal(
+                include_sys_0954=include_sys, end_ms=b1_p_ms, narrow_end_ms=b0_ms, compare_close=True
+            ),
+        )
+        assert rc_cl == 2 and out_cl is None, (include_sys, err_cl)
+        assert NODES[0] in err_cl and "p_second" in err_cl and "p_first" in err_cl, (include_sys, err_cl)
+
+    # On --scope hour (no --restart-journal), Matcher 1 also sees p_first's
+    # 09:54:58 lines inside the S - 9m read and refuses p_second when its
+    # 09:55:03 systemd start is missing.
+    rc_hr_f2, out_hr_f2, err_hr_f2 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="hour",
+        start=START_ISO,
+        end=END_ISO,
+        edge_lb=[],
+        other_lb=[],
+        journal=make_finding2_journal(include_sys_0954=False),
+    )
+    assert rc_hr_f2 == 2 and out_hr_f2 is None, err_hr_f2
+    assert NODES[0] in err_hr_f2 and "p_second" in err_hr_f2 and "p_first" in err_hr_f2
+
+    # Moving to the prescribed --start 11:00 pool with the 09:55:03 start in
+    # --restart-journal does not let the 90 earlier passes conceal two 150 ms
+    # passes among 110 subsequent passes.
+    p2_h11 = [
+        e
+        for e in _steady_journal(0, 0, start_ms=END_MS, end_ms=HOUR2_END_MS)
+        if e["labels"]["compute.googleapis.com/resource_name"] == NODES[1]
+    ]
+    j_h11_miss = [
+        _pass_entry(NODES[0], "p_second", t_0955_08, END_MS - 30_000, added={"le_5ms": 90}),
+        _pass_entry(NODES[0], "p_second", t_0955_08, END_MS + 30_000, added={"le_5ms": 90}),
+        _pass_entry(NODES[0], "p_second", t_0955_08, HOUR2_END_MS - 30_000, added={"le_5ms": 198, "le_250ms": 2}),
+        _pass_entry(NODES[0], "p_second", t_0955_08, HOUR2_END_MS + 30_000, added={"le_5ms": 198, "le_250ms": 2}),
+        _settle_entry(NODES[0], "p_second", END_MS - 30_000, totals={"arrived": 90, "same": 90}),
+        _settle_entry(NODES[0], "p_second", HOUR2_END_MS + 30_000, totals={"arrived": 200, "same": 200}),
+        *p2_h11,
+    ]
+    rj_h11 = [
+        _systemd_start_entry(NODES[0], t_0954, release=TEST_RELEASE),
+        _systemd_start_entry(NODES[0], t_0955_03, release=TEST_RELEASE),
+    ]
+    rc_11_miss, out_11_miss, err_11_miss = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        release=TEST_RELEASE,
+        restart_journal=rj_h11,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_h11_miss,
+    )
+    assert rc_11_miss == 1 and out_11_miss is not None, err_11_miss
+    assert out_11_miss["gates"]["added"]["state"] == "missed"
+    assert out_11_miss["totals"]["narrow_passes"] == 110
+    assert out_11_miss["totals"]["narrow_over_100ms"] == 2
+
+    # --journal-start validation: missing, malformed, 1 ms too late, and entry
+    # 1 ns before --journal-start are all refused; exact S - 9m and earlier
+    # starts are accepted.
+    clean_j = _steady_journal(500, 500)
+    for bad_js, expect_err in (
+        (None, "--journal-start"),
+        ("not-a-time", "UTC ISO time"),
+        ("2026-12-22T09:51:00.001Z", "--journal-start"),
+        ("2026-12-22T09:55:00Z", "--journal-start"),
+    ):
+        rc_bjs, out_bjs, err_bjs = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            journal_start=bad_js,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(0, 0),
+        )
+        assert rc_bjs == 2 and out_bjs is None and expect_err in err_bjs, (bad_js, err_bjs)
+
+    for ok_js in ("2026-12-22T09:51:00Z", "2026-12-22T09:50:00Z"):
+        rc_ojs, out_ojs, err_ojs = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="hour",
+            start=START_ISO,
+            end=END_ISO,
+            journal_start=ok_js,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(0, 0),
+        )
+        assert rc_ojs == 0 and out_ojs is not None, (ok_js, err_ojs)
+
+    j_before_custom_js = list(_steady_journal(0, 0))
+    j_before_custom_js[0] = {**j_before_custom_js[0], "timestamp": "2026-12-22T09:49:59.999999999Z"}
+    rc_pre_js, out_pre_js, err_pre_js = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="hour",
+        start=START_ISO,
+        end=END_ISO,
+        journal_start="2026-12-22T09:50:00Z",
+        edge_lb=[],
+        other_lb=[],
+        journal=j_before_custom_js,
+    )
+    assert rc_pre_js == 2 and out_pre_js is None and "outside allowed span" in err_pre_js
+
+    # --restart-journal-start validation: missing, malformed, 1 ms too late,
+    # disallowed outside --scope pool --start, and entry 1 ns before
+    # --restart-journal-start are all refused; exact S - 69m and earlier pass.
+    for bad_rjs, expect_err in (
+        (None, "--restart-journal-start"),
+        ("not-a-time", "UTC ISO time"),
+        ("2026-12-22T08:51:00.001Z", "--restart-journal-start"),
+        ("2026-12-22T08:55:00Z", "--restart-journal-start"),
+    ):
+        rc_brjs, out_brjs, err_brjs = _run_gate(
+            tmp_path,
+            capsys,
+            weight=1,
+            scope="pool",
+            start=START_ISO,
+            end=END_ISO,
+            restart_journal_start=bad_rjs,
+            edge_lb=[],
+            other_lb=[],
+            journal=clean_j,
+        )
+        assert rc_brjs == 2 and out_brjs is None and expect_err in err_brjs, (bad_rjs, err_brjs)
+
+    rc_rjs_hr, out_rjs_hr, err_rjs_hr = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="hour",
+        start=START_ISO,
+        end=END_ISO,
+        restart_journal_start="2026-12-22T08:51:00Z",
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0),
+    )
+    assert rc_rjs_hr == 2 and out_rjs_hr is None and "--restart-journal-start" in err_rjs_hr
+
+    rj_before_start = [
+        _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=TEST_RELEASE),
+        {
+            **_systemd_start_entry(NODES[0], START_MS - 70 * MINUTE, release=TEST_RELEASE),
+            "timestamp": "2026-12-22T08:50:59.999999999Z",
+        },
+    ]
+    rc_pre_rj, out_pre_rj, err_pre_rj = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        restart_journal=rj_before_start,
+        restart_journal_start="2026-12-22T08:51:00Z",
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+    )
+    assert rc_pre_rj == 2 and out_pre_rj is None and "--restart-journal-start" in err_pre_rj
+
+    rj_at_start = [
+        _systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=TEST_RELEASE),
+        _systemd_start_entry(NODES[0], START_MS - 69 * MINUTE, release=TEST_RELEASE),
+    ]
+    rc_at_rj, out_at_rj, err_at_rj = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        restart_journal=rj_at_start,
+        restart_journal_start="2026-12-22T08:51:00Z",
+        edge_lb=[],
+        other_lb=[],
+        journal=clean_j,
+    )
+    assert rc_at_rj == 0 and out_at_rj is not None, err_at_rj
+
+    # An unclean death before S - 5m (at 09:53) replaced before S - 5m (at
+    # 09:53:05 / 09:53:10) still recovers cleanly at 10:00 even though the
+    # earlier lines are inside the S - 9m journal read.
+    t_0952_30 = gate.parse_utc_ms("2026-12-22T09:52:30Z")
+    t_0953_05 = gate.parse_utc_ms("2026-12-22T09:53:05Z")
+    t_0953_10 = gate.parse_utc_ms("2026-12-22T09:53:10Z")
+    p2_rec = [
+        e
+        for e in _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS)
+        if e["labels"]["compute.googleapis.com/resource_name"] == NODES[1]
+    ]
+    j_pre_crash_rec = [
+        _pass_entry(NODES[0], "p_crashed", START_MS - 30 * MINUTE, t_0952_30, added={"le_5ms": 40}),
+        _settle_entry(NODES[0], "p_crashed", t_0952_30, totals={"arrived": 40, "same": 40}),
+        _systemd_start_entry(NODES[0], t_0953_05, release=TEST_RELEASE),
+        _start_pass_entry(NODES[0], "p_recovered", t_0953_10),
+        _pass_entry(NODES[0], "p_recovered", t_0953_10, START_MS - 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p_recovered", t_0953_10, START_MS + 30_000, added={"le_5ms": 50}),
+        _pass_entry(NODES[0], "p_recovered", t_0953_10, END_MS - 30_000, added={"le_5ms": 550}),
+        _pass_entry(NODES[0], "p_recovered", t_0953_10, END_MS + 30_000, added={"le_5ms": 550}),
+        _settle_entry(NODES[0], "p_recovered", START_MS - 30_000, totals={"arrived": 50, "same": 50}),
+        _settle_entry(NODES[0], "p_recovered", END_MS + 30_000, totals={"arrived": 550, "same": 550}),
+        *p2_rec,
+    ]
+    rc_rec_ok, out_rec_ok, err_rec_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        release=TEST_RELEASE,
+        restart_journal=[_systemd_start_entry(NODES[0], t_0953_05, release=TEST_RELEASE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=j_pre_crash_rec,
+    )
+    assert rc_rec_ok == 0 and out_rec_ok is not None, err_rec_ok
+
+    # Runbook queries use the earlier starts and refuse a late J_START.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    journal_block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
+    restart_block = next(b for b in blocks if "$HOME/.tr-settle-weight/restart_journal.json" in b and "logging read" in b)
+    hour_block = next(b for b in blocks if "settle_weight_gate.py" in b and "--scope hour" in b)
+    assert 'timestamp>=\\"${J_START:-2026-12-22T09:51:00Z}\\"' in journal_block
+    assert 'timestamp>=\\"${RESTART_START:-2026-12-22T08:51:00Z}\\"' in restart_block
+
+    work = tmp_path / "rb_late_js"
+    work.mkdir()
+    state = work / ".tr-settle-weight"
+    state.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    tag = START_ISO.replace(":", "")
+    (state / f"edge_lb_{tag}.json").write_text(
+        json.dumps(_wrap_lb(START_ISO, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+    )
+    (state / f"other_lb_{tag}.json").write_text(
+        json.dumps(_wrap_lb(START_ISO, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+    )
+    (state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (state / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
+    (state / "journal.json").write_text(json.dumps(_steady_journal(500, 500)), encoding="utf-8")
+    (state / "compare_journal.json").write_text(json.dumps(_steady_compare()), encoding="utf-8")
+
+    res_late_js = subprocess.run(  # noqa: S603
+        [bash, "-c", hour_block],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "HOME": str(work),
+            "PATH": f"{sbin}:{os.environ['PATH']}",
+            "HOUR": START_ISO,
+            "J_START": "2026-12-22T09:55:00Z",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_late_js.returncode == 2 and res_late_js.stdout == ""
+    assert "--journal-start" in res_late_js.stderr and "2026-12-22T09:51:00Z" in res_late_js.stderr
+
+
+def test_weight_zero_pool_enforces_way_back_and_runbook_passes_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every pool read, weight 0 included, requires --way-back PATH and refuses
+    a --start or A0 before W0. After a 12:10 way back, a weight-0 10:00..11:00
+    pool with earlier restart evidence is refused."""
+    h12_iso = "2026-12-22T12:00:00Z"
+    h13_iso = "2026-12-22T13:00:00Z"
+    h14_iso = "2026-12-22T14:00:00Z"
+    h12_ms = gate.parse_utc_ms(h12_iso)
+    h13_ms = gate.parse_utc_ms(h13_iso)
+    h14_ms = gate.parse_utc_ms(h14_iso)
+    wb_1210_iso = "2026-12-22T12:10:00Z"
+    wb_1210 = tmp_path / "wb_1210.txt"
+    wb_1210.write_text(f"{wb_1210_iso}\n", encoding="utf-8")
+
+    # Exact finding 3 case: after a 12:10 way back, weight-0 --start 10:00 --end 11:00
+    # with the earlier release's 09:50 restart evidence is refused (exit 2).
+    rc_old, out_old, err_old = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=None,
+        way_back=wb_1210,
+        restart_journal=[_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=OLD_RELEASE)],
+        release=OLD_RELEASE,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0, start_ms=START_MS, end_ms=END_MS),
+    )
+    assert rc_old == 2 and out_old is None
+    assert START_ISO in err_old and wb_1210_iso in err_old
+
+    # Straddling 12:00..13:00 is refused; post-way-back 13:00..14:00 exits 0.
+    rc_strad, out_strad, err_strad = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=h12_iso,
+        end=h13_iso,
+        ramp=None,
+        way_back=wb_1210,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0, start_ms=h12_ms, end_ms=h13_ms),
+    )
+    assert rc_strad == 2 and out_strad is None and h12_iso in err_strad and wb_1210_iso in err_strad
+
+    rc_after, out_after, err_after = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=h13_iso,
+        end=h14_iso,
+        ramp=None,
+        way_back=wb_1210,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0, start_ms=h13_ms, end_ms=h14_ms),
+    )
+    assert rc_after == 0 and out_after is not None, err_after
+
+    # Exact 1 ms boundary at weight 0: --start == W0 accepts, 1 ms before refuses.
+    wb_1200 = tmp_path / "wb_1200.txt"
+    wb_1200.write_text(f"{h12_iso}\n", encoding="utf-8")
+    wb_1200_1ms = tmp_path / "wb_1200_1ms.txt"
+    wb_1200_1ms.write_text("2026-12-22T12:00:00.001Z\n", encoding="utf-8")
+    rc_eq, out_eq, err_eq = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=h12_iso,
+        end=h13_iso,
+        ramp=None,
+        way_back=wb_1200,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0, start_ms=h12_ms, end_ms=h13_ms),
+    )
+    assert rc_eq == 0 and out_eq is not None, err_eq
+
+    rc_1ms, out_1ms, err_1ms = _run_gate(
+        tmp_path,
+        capsys,
+        weight=0,
+        scope="pool",
+        start=h12_iso,
+        end=h13_iso,
+        ramp=None,
+        way_back=wb_1200_1ms,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(0, 0, start_ms=h12_ms, end_ms=h13_ms),
+    )
+    assert rc_1ms == 2 and out_1ms is None and h12_iso in err_1ms and "2026-12-22T12:00:00.001Z" in err_1ms
+
+    # Missing, empty, malformed, or unreadable --way-back on weight-0 pool is refused.
+    bad_wb = tmp_path / "bad_w0_wb.txt"
+    bad_wb.write_text("not-a-timestamp\n", encoding="utf-8")
+    for bad_arg in (None, "", bad_wb):
+        rc_b, out_b, err_b = _run_gate(
+            tmp_path,
+            capsys,
+            weight=0,
+            scope="pool",
+            start=h13_iso,
+            end=h14_iso,
+            ramp=None,
+            way_back=bad_arg,
+            edge_lb=[],
+            other_lb=[],
+            journal=_steady_journal(0, 0, start_ms=h13_ms, end_ms=h14_ms),
+        )
+        assert rc_b == 2 and out_b is None and "--way-back" in err_b, (bad_arg, err_b)
+
+    # Positive-weight pool also refuses --start < W0 and --applied A0 < W0 even
+    # when --ramp R0 is after W0.
+    ramp_after = "2026-12-22T12:20:00Z,2026-12-22T12:20:30Z"
+    rc_pos_st, out_pos_st, err_pos_st = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=START_ISO,
+        end=END_ISO,
+        ramp=ramp_after,
+        way_back=wb_1210,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS),
+    )
+    assert rc_pos_st == 2 and out_pos_st is None and START_ISO in err_pos_st and wb_1210_iso in err_pos_st
+
+    rc_pos_ap, out_pos_ap, err_pos_ap = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        scope="pool",
+        applied="2026-12-22T12:05:00Z,2026-12-22T12:05:30Z",
+        end=h13_iso,
+        handoff="5,2026-12-22T12:05:00Z,2026-12-22T12:05:30Z",
+        previous_end="2026-12-22T12:10:30Z",
+        ramp=ramp_after,
+        way_back=wb_1210,
+        edge_lb=[],
+        other_lb=[],
+        journal=_steady_journal(
+            500,
+            500,
+            start_ms=gate.parse_utc_ms("2026-12-22T12:05:00Z"),
+            end_ms=h13_ms,
+            narrow_start_ms=gate.parse_utc_ms("2026-12-22T12:10:30Z"),
+            narrow_end_ms=h13_ms,
+        ),
+    )
+    assert rc_pos_ap == 2 and out_pos_ap is None
+    assert "2026-12-22T12:05:00Z" in err_pos_ap and wb_1210_iso in err_pos_ap
+
+    # Runbook documents and passes --way-back on weight-zero pool reads; run the
+    # adapted weight-0 pool command from the repository root.
+    bash = shutil.which("bash") or "/bin/bash"
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat5 = " ".join(step5.split())
+    assert (
+        'always passes `--way-back "$HOME/.tr-settle-weight/way_back.txt"` at every weight, '
+        'weight `0` included'
+    ) in flat5
+    assert (
+        'omit `ramp.txt` and `--ramp` on a weight-zero pool read while keeping '
+        '`--way-back "$HOME/.tr-settle-weight/way_back.txt"`'
+    ) in flat5
+
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    pool_block = next(b for b in blocks if "settle_weight_gate.py" in b and "--handoff" in b and "--closing" not in b)
+    assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in pool_block
+
+    # Follow the runbook's instructions for a weight-zero restarted pool read:
+    # omit ramp.txt/--ramp/prev_end/handoff, substitute --start/--restart-journal/
+    # --restart-journal-start/--release, and keep --way-back verbatim.
+    w0_pool_cmd = (
+        pool_block.replace('  applied="${APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}"\n', "")
+        .replace(
+            '  j_start="${J_START:-$(python3 -c \'import datetime as d, sys; a0 = sys.argv[1].split(",", 1)[0]; t = d.datetime.fromisoformat(a0.replace("Z", "+00:00")) - d.timedelta(minutes=9); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")\' "$applied")}" || exit 1\n',
+            '  j_start="${J_START:?}"\n',
+        )
+        .replace('  prev_end="$(cat "$HOME/.tr-settle-weight/last_pool_end.txt")" || exit 1\n', "")
+        .replace('  handoff="$(cat "$HOME/.tr-settle-weight/handoff.txt")" || exit 1\n', "")
+        .replace('  test -f "$HOME/.tr-settle-weight/ramp.txt" && test -r "$HOME/.tr-settle-weight/ramp.txt" || exit 1\n', "")
+        .replace(
+            '    --applied "$applied" \\\n',
+            '    --start "$POOL_START" \\\n'
+            '    --restart-journal "$HOME/.tr-settle-weight/restart_journal.json" \\\n'
+            '    --restart-journal-start "$RESTART_START" \\\n'
+            f'    --release "{TEST_RELEASE}" \\\n',
+        )
+        .replace('    --previous-end "$prev_end" \\\n', "")
+        .replace('    --handoff "$handoff" \\\n', "")
+        .replace('    --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \\\n', "")
+    )
+    assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in w0_pool_cmd
+
+    work = tmp_path / "rb_w0_pool"
+    work.mkdir()
+    state = work / ".tr-settle-weight"
+    state.mkdir()
+    sbin = work / "bin"
+    sbin.mkdir()
+    (sbin / "python3").symlink_to(sys.executable)
+    (state / "configured_weight.txt").write_text("0\n", encoding="utf-8")
+    (state / "way_back.txt").write_text(f"{wb_1210_iso}\n", encoding="utf-8")
+    for h_iso in (START_ISO, h13_iso):
+        tag = h_iso.replace(":", "")
+        (state / f"edge_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.EDGE_BACKEND)), encoding="utf-8"
+        )
+        (state / f"other_lb_{tag}.json").write_text(
+            json.dumps(_wrap_lb(h_iso, [], backend=gate.OTHER_BACKEND)), encoding="utf-8"
+        )
+    env = {**os.environ, "HOME": str(work), "PATH": f"{sbin}:{os.environ['PATH']}", "WEIGHT": "0"}
+
+    # Pre-way-back 10:00..11:00 pool is refused.
+    (state / "last_hour_end.txt").write_text(f"{END_ISO}\n", encoding="utf-8")
+    (state / "journal.json").write_text(json.dumps(_steady_journal(0, 0)), encoding="utf-8")
+    (state / "restart_journal.json").write_text(
+        json.dumps([_systemd_start_entry(NODES[0], START_MS - 10 * MINUTE, release=TEST_RELEASE)]),
+        encoding="utf-8",
+    )
+    res_w0_ref = subprocess.run(  # noqa: S603
+        [bash, "-c", w0_pool_cmd],
+        cwd=ROOT,
+        env={
+            **env,
+            "HOURS": START_ISO,
+            "POOL_START": START_ISO,
+            "J_START": "2026-12-22T09:51:00Z",
+            "RESTART_START": "2026-12-22T08:51:00Z",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_w0_ref.returncode == 2 and res_w0_ref.stdout == ""
+    assert START_ISO in res_w0_ref.stderr and wb_1210_iso in res_w0_ref.stderr
+
+    # Post-way-back 13:00..14:00 pool passes.
+    (state / "last_hour_end.txt").write_text(f"{h14_iso}\n", encoding="utf-8")
+    (state / "journal.json").write_text(
+        json.dumps(_steady_journal(0, 0, start_ms=h13_ms, end_ms=h14_ms)), encoding="utf-8"
+    )
+    (state / "restart_journal.json").write_text(
+        json.dumps([_systemd_start_entry(NODES[0], h13_ms - 10 * MINUTE, release=TEST_RELEASE)]),
+        encoding="utf-8",
+    )
+    res_w0_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", w0_pool_cmd],
+        cwd=ROOT,
+        env={
+            **env,
+            "HOURS": h13_iso,
+            "POOL_START": h13_iso,
+            "J_START": "2026-12-22T12:51:00Z",
+            "RESTART_START": "2026-12-22T11:51:00Z",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_w0_ok.returncode == 0, res_w0_ok.stdout + res_w0_ok.stderr
+
+
+def test_node_replacement_waits_for_retiring_starts_to_age_out_of_restart_window(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When a node is replaced under a new name, restarting the serving node
+    only after every systemd start of the retiring node has aged out of the
+    restart-journal window (as defined by the code's constant) lets the fresh
+    --start pool pass."""
+    rj_window_min = gate.RESTART_JOURNAL_WINDOW_MS // MINUTE
+    rj_lookback_min = gate.RESTART_JOURNAL_LOOKBACK_MS // MINUTE
+    five_min = gate.FIVE_MINUTES_MS // MINUTE
+    assert rj_window_min == rj_lookback_min - five_min
+
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    edge_on = doc[doc.index("## Turning the edge on") : doc.index("## Raising the edge route weight")]
+    window_phrase = (
+        f"only once every systemd start of the retiring node is older than the "
+        f"{rj_window_min}-minute window `[S - {rj_lookback_min} minutes, S - {five_min} minutes]` "
+        "that the next `--start` pool's `--restart-journal` reads (older than "
+        f"{rj_lookback_min} minutes before that pool's `--start` `S`, which holds once the "
+        f"retiring node's last start is more than {rj_window_min} minutes old)"
+    )
+    assert window_phrase in " ".join(step5.split())
+    assert window_phrase in " ".join(edge_on.split())
+
+    # Exact finding 4 scenario: node 19 starts at 09:58, retires at 10:05, and
+    # serving node 20 restarts at 10:10.
+    node19 = "tr-fastpath-19"
+    node20 = "tr-fastpath-20"
+    node21 = "tr-fastpath-21"
+    t_0958 = gate.parse_utc_ms("2026-12-22T09:58:00Z")
+    t_1010 = gate.parse_utc_ms("2026-12-22T10:10:00Z")
+    t_1103 = gate.parse_utc_ms("2026-12-22T11:03:00Z")
+    hour3_iso = "2026-12-22T13:00:00Z"
+    hour3_ms = gate.parse_utc_ms(hour3_iso)
+
+    def pair_journal(s_ms: int, e_ms: int, p20_started: int) -> list[dict[str, Any]]:
+        p21_started = START_MS - 60 * MINUTE
+        return [
+            _pass_entry(node20, "p20", p20_started, s_ms - 30_000, added={"le_5ms": 100}),
+            _pass_entry(node20, "p20", p20_started, s_ms + 30_000, added={"le_5ms": 100}),
+            _pass_entry(node20, "p20", p20_started, e_ms - 30_000, added={"le_5ms": 600}),
+            _pass_entry(node20, "p20", p20_started, e_ms + 30_000, added={"le_5ms": 600}),
+            _settle_entry(node20, "p20", s_ms - 30_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(node20, "p20", e_ms + 30_000, totals={"arrived": 600, "same": 600}),
+            _pass_entry(node21, "p21", p21_started, s_ms - 30_000, added={"le_5ms": 100}),
+            _pass_entry(node21, "p21", p21_started, s_ms + 30_000, added={"le_5ms": 100}),
+            _pass_entry(node21, "p21", p21_started, e_ms - 30_000, added={"le_5ms": 600}),
+            _pass_entry(node21, "p21", p21_started, e_ms + 30_000, added={"le_5ms": 600}),
+            _settle_entry(node21, "p21", s_ms - 30_000, totals={"arrived": 100, "same": 100}),
+            _settle_entry(node21, "p21", e_ms + 30_000, totals={"arrived": 600, "same": 600}),
+        ]
+
+    # At 11:00, node 19's 09:58 start is inside [09:51, 10:55] and refuses the pool.
+    rc_11, out_11, err_11 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        nodes=f"{node20},{node21}",
+        restart_journal=[
+            _systemd_start_entry(node19, t_0958, release=TEST_RELEASE),
+            _systemd_start_entry(node20, t_1010, release=TEST_RELEASE),
+        ],
+        edge_lb=[],
+        other_lb=[],
+        journal=pair_journal(END_MS, HOUR2_END_MS, t_1010 + 5_000),
+    )
+    assert rc_11 == 2 and out_11 is None and node19 in err_11 and "--nodes" in err_11
+
+    # At 12:00, [10:51, 11:55] drops node 19's 09:58 start, but node 20's 10:10
+    # restart is also outside [10:51, 11:55] (restart journal is empty).
+    rc_12_early, out_12_early, err_12_early = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_END_ISO,
+        end=hour3_iso,
+        nodes=f"{node20},{node21}",
+        restart_journal=[],
+        edge_lb=[],
+        other_lb=[],
+        journal=pair_journal(HOUR2_END_MS, hour3_ms, t_1010 + 5_000),
+    )
+    assert rc_12_early == 2 and out_12_early is None
+    assert "restart journal has no Started fastpath.service entry" in err_12_early
+
+    # Tight boundary check: if node 19 started at 09:51 and node 20 restarted
+    # exactly 64 minutes later at 10:55, S = 11:00 still reads [09:51, 10:55]
+    # and refuses node 19's 09:51 start.
+    t_0951 = gate.parse_utc_ms("2026-12-22T09:51:00Z")
+    t_1055 = t_0951 + gate.RESTART_JOURNAL_WINDOW_MS
+    rc_exact_64, out_exact_64, err_exact_64 = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_ISO,
+        end=HOUR2_END_ISO,
+        nodes=f"{node20},{node21}",
+        restart_journal=[
+            _systemd_start_entry(node19, t_0951, release=TEST_RELEASE),
+            _systemd_start_entry(node20, t_1055, release=TEST_RELEASE),
+        ],
+        edge_lb=[],
+        other_lb=[],
+        journal=pair_journal(END_MS, HOUR2_END_MS, t_1055 - 10_000),
+    )
+    assert rc_exact_64 == 2 and out_exact_64 is None and node19 in err_exact_64
+
+    # Waiting until node 19's 09:58 start is more than 64 minutes old (node 20
+    # restarts at 11:03) places 09:58 strictly before 12:00's [10:51, 11:55]
+    # restart journal while 11:03 qualifies the fresh 12:00 pool.
+    rc_12_ok, out_12_ok, err_12_ok = _run_gate(
+        tmp_path,
+        capsys,
+        weight=1,
+        scope="pool",
+        start=HOUR2_END_ISO,
+        end=hour3_iso,
+        nodes=f"{node20},{node21}",
+        restart_journal=[_systemd_start_entry(node20, t_1103, release=TEST_RELEASE)],
+        edge_lb=[],
+        other_lb=[],
+        journal=pair_journal(HOUR2_END_MS, hour3_ms, t_1103 + 5_000),
+    )
+    assert rc_12_ok == 0 and out_12_ok is not None, err_12_ok
+
+
+def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When a process writes its pass close at 11:25:45 after a 11:25:30 closing
+    end and dies at 11:26 without last=1 before its 11:30:30 comparison close,
+    the closing read refuses naming the fresh --start pool recovery, matching
+    the runbook's recovery text."""
+    a0_iso = "2026-12-22T10:20:00Z"
+    a1_iso = "2026-12-22T10:20:30Z"
+    a_spec = f"{a0_iso},{a1_iso}"
+    a0_ms = gate.parse_utc_ms(a0_iso)
+    a1_p_ms = gate.parse_utc_ms(a1_iso) + 5 * MINUTE
+    a1_p_iso = gate.format_utc_ms(a1_p_ms)
+    a_handoff = f"5,{a_spec}"
+
+    b0_iso = "2026-12-22T11:20:00Z"
+    b1_iso = "2026-12-22T11:20:30Z"
+    b_spec = f"{b0_iso},{b1_iso}"
+    b0_ms = gate.parse_utc_ms(b0_iso)
+    b1_p_ms = gate.parse_utc_ms(b1_iso) + 5 * MINUTE  # 11:25:30Z
+    t_1125_45 = gate.parse_utc_ms("2026-12-22T11:25:45Z")
+    t_1126_00 = gate.parse_utc_ms("2026-12-22T11:26:00Z")
+    t_1126_05 = gate.parse_utc_ms("2026-12-22T11:26:05Z")
+    t_1126_10 = gate.parse_utc_ms("2026-12-22T11:26:10Z")
+    t_1131_00 = gate.parse_utc_ms("2026-12-22T11:31:00Z")
+    started = a0_ms - 30 * MINUTE
+
+    p2_close = [
+        e
+        for e in _steady_journal(
+            250,
+            250,
+            start_ms=a0_ms,
+            end_ms=b1_p_ms,
+            narrow_start_ms=a1_p_ms,
+            narrow_end_ms=b0_ms,
+            compare_close=True,
+        )
+        if e["labels"]["compute.googleapis.com/resource_name"] == NODES[1]
+    ]
+    p1_before_death = [
+        _pass_entry(NODES[0], "p1", started, a0_ms - 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, a1_p_ms + 30_000, added={"le_5ms": 100}),
+        _pass_entry(NODES[0], "p1", started, b0_ms - 30_000, added={"le_5ms": 350}),
+        _pass_entry(NODES[0], "p1", started, t_1125_45, added={"le_5ms": 350}),
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", t_1125_45, totals={"arrived": 350, "same": 350}),
+    ]
+    tail_replacement = [
+        _systemd_start_entry(NODES[0], t_1126_05, release=TEST_RELEASE),
+        _start_pass_entry(NODES[0], "p1_new", t_1126_10),
+        _pass_entry(NODES[0], "p1_new", t_1126_10, t_1131_00, added={"le_5ms": 50}),
+        _settle_entry(NODES[0], "p1_new", t_1131_00, totals={"arrived": 50, "same": 50}),
+    ]
+
+    # Case 1: p1 died at 11:26 without last=1 and was replaced in the closing
+    # tail (11:26:05 systemd start, 11:26:10 p1_new). Both --journal-only and
+    # --compare closing reads refuse naming permanent incompleteness and recovery.
+    j_replaced = p1_before_death + tail_replacement + p2_close
+    rc_rep, out_rep, err_rep = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_replaced,
+        compare=None,
+    )
+    assert rc_rep == 2 and out_rep is None
+    for phrase in (
+        "p1",
+        NODES[0],
+        "E + 5 minutes",
+        "last=1",
+        "closing read can never complete",
+        "recover as an in-span restart",
+        "fresh --start pool",
+        "first hour boundary at least five minutes after the last start",
+    ):
+        assert phrase in err_rep, (phrase, err_rep)
+
+    j_replaced_3m = [
+        e for e in j_replaced if gate.parse_utc_ms(e["timestamp"]) <= b1_p_ms + 3 * MINUTE
+    ]
+    cmp_replaced = [
+        _settle_entry(NODES[0], "p1", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[0], "p1", t_1125_45, totals={"arrived": 350, "same": 350}),
+        _settle_entry(NODES[0], "p1_new", t_1131_00, totals={"arrived": 50, "same": 50}),
+        _settle_entry(NODES[1], "p2", a0_ms - 30_000, totals={"arrived": 100, "same": 100}),
+        _settle_entry(NODES[1], "p2", t_1131_00, totals={"arrived": 350, "same": 350}),
+    ]
+    rc_cmp_rep, out_cmp_rep, err_cmp_rep = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_replaced_3m,
+        compare=cmp_replaced,
+    )
+    assert rc_cmp_rep == 2 and out_cmp_rep is None
+    assert NODES[0] in err_cmp_rep and "p1 ended in the closing tail" in err_cmp_rep
+    assert "closing read can never complete" in err_cmp_rep
+    assert "fresh --start pool" in err_cmp_rep
+
+    # Case 2: p1 died at 11:26 without last=1 and no replacement process has
+    # logged yet. Closing read still refuses naming the recovery.
+    j_unreplaced = p1_before_death + p2_close
+    rc_unrep, out_unrep, err_unrep = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_unreplaced,
+        compare=None,
+    )
+    assert rc_unrep == 2 and out_unrep is None
+    assert "closing read can never complete" in err_unrep
+    assert "fresh --start pool" in err_unrep
+
+    # Case 3 (control): a clean stop with last=1 at 11:26:00 before the tail
+    # restart completes the closing read with exit 0.
+    j_clean_stop = [
+        *p1_before_death,
+        _pass_entry(NODES[0], "p1", started, t_1126_00, added={"le_5ms": 350}, last=1),
+        _settle_entry(NODES[0], "p1", t_1126_00, totals={"arrived": 350, "same": 350}, last=1),
+        *tail_replacement,
+        *p2_close,
+    ]
+    rc_clean, out_clean, err_clean = _run_gate(
+        tmp_path,
+        capsys,
+        weight=5,
+        configured_weight=50,
+        closing=True,
+        scope="pool",
+        applied=a_spec,
+        next_applied=b_spec,
+        previous_end=a1_p_iso,
+        handoff=a_handoff,
+        edge_lb=[],
+        other_lb=[],
+        journal=j_clean_stop,
+        compare=None,
+    )
+    assert rc_clean == 0 and out_clean is not None, err_clean
+
+    # Case 4: the runbook's step 5 recovery text covers permanent closing-tail
+    # incompleteness and names restarting from a fresh --start pool.
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
+    flat5 = " ".join(step5.split())
+    assert (
+        "A closing read that can never complete, because a process ended in the closing tail "
+        "without a `last=1` line before writing the comparison close at or after `E + 5 minutes`, "
+        "is recovered as an in-span restart is: once why it stopped is known, restart the step "
+        "from a fresh `--start` pool at the first hour boundary at least five minutes after the "
+        "last start, by the same procedure."
+    ) in flat5
