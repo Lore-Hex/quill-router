@@ -3181,8 +3181,8 @@ settle of a workspace that the edge does not answer yet.
    done) || exit 1
    ```
 
-   It exits 0, and each of the four regions prints `[None, 'true', None, None]`. After a size's
-   deploy, the last is the size's percent, as `'10'`.
+   It exits 0, and each of the four regions prints `[None, 'true', None, None]`.
+   After a size's deploy, the last is the size's percent, as `'10'`.
 
 **Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
@@ -3257,8 +3257,9 @@ any of these is so:
    of "Closing off a day, or a size", with this S and E and `--day-end` in the
    third. That holds what the edge's settles booked to what they were charged,
    and to section 4.6's bound: 99 of a hundred records written in 30 seconds.
-5. `tr_lease_quarantine`, read whole again as before the first size, has no
-   entry but those whose cause is mended and written down.
+5. `tr_lease_quarantine` is read whole again, as 3 above had it read before the
+   first size, and has no entry but those whose cause is mended and written
+   down.
 
 **To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
 region. A stop is never the size before: the workspaces of that one would still

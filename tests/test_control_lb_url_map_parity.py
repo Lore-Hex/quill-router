@@ -995,7 +995,11 @@ def test_renderer_refuses_unknown_or_malformed_heartbeat_split(
     elif bad_case == "service-and-action":
         hb_rule["service"] = terminal_link
     elif bad_case == "v1-heartbeat-split":
-        hb_rule["paths"] = ["/v1/internal/gateway/heartbeat"]
+        # Swapped, so that the paths are as whole as they were.
+        versioned = "/v1/internal/gateway/heartbeat"
+        hb_rule["paths"] = [versioned]
+        plain_rule["paths"] = [module.HEARTBEAT_PATH if p == versioned else p for p in plain_rule["paths"]]
+        assert module.HEARTBEAT_PATH in plain_rule["paths"]
     elif bad_case == "plain-heartbeat-beside-plain-four":
         rules[-1] = {"paths": [module.HEARTBEAT_PATH], "service": terminal_link}
     elif bad_case == "duplicate-heartbeat-split":

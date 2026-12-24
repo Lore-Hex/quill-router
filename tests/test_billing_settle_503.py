@@ -2090,7 +2090,9 @@ def test_edge_5xx_pairing_covers_heartbeat_and_isolates_paths() -> None:
         timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
     )
     assert pairing.pair_edge_5xx([edge_hb_502], [cr_v1_hb_502]) == ([], [edge_hb_502], 0)
-    assert pairing.pair_edge_5xx([edge_v1_hb_502], [cr_v1_hb_502]) == ([], [edge_v1_hb_502], 0)
+    same_trace = {**edge_v1_hb_502, "trace": edge_hb_502["trace"]}
+    assert same_trace["trace"] == cr_v1_hb_502["trace"]
+    assert pairing.pair_edge_5xx([same_trace], [cr_v1_hb_502]) == ([], [same_trace], 0)
 
     # Balancer timeout 504 on either backend for heartbeat fails as balancer failure.
     for backend in ("tr-fastpath-edge-backend", "trusted-router-control-terminal-c1-backend"):
