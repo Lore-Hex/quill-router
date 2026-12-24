@@ -1794,3 +1794,30 @@ def test_weight_replacement_works_from_any_configured_step() -> None:
     assert _replace_settle_weight(at_fifty, 0) != at_fifty
     assert _replace_settle_weight(at_fifty, 101) != at_fifty
     assert _replace_settle_weight(at_fifty, -1) != at_fifty
+
+
+def test_a_weighted_heartbeat_route_changes_nothing_that_the_watchdog_reads() -> None:
+    """No monitor calls the heartbeat path, so the watchdog reads the settle rules alone,
+    and finds them beside a weighted heartbeat rule as it does without one."""
+    watchdog = _load_watchdog()
+    for source in (ROOT / "src" / "trusted_router" / "synthetic").rglob("*.py"):
+        assert "gateway/heartbeat" not in source.read_text(encoding="utf-8"), source
+    then = ROOT / "tests" / "fixtures" / "heartbeat_route"
+    assert '"/internal/gateway/heartbeat"' in (then / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    paths = {"url_map_path": then / "control_lb_url_map.tf", "edge_backend_path": then / "fastpath_edge_backend.tf"}
+    assert watchdog.terminal_route_region(**paths) == watchdog.terminal_route_region() == "us-central1"
+    assert watchdog.unversioned_settle_route_region(**paths) == watchdog.unversioned_settle_route_region() == "us-central1"
+    assert watchdog.terraform_lb_hosts(then / "control_lb_url_map.tf") == watchdog.terraform_lb_hosts()
+
+    now = _split_url_map(95, 5)
+    with_route = json.loads(json.dumps(now))
+    rules = with_route["pathMatchers"][0]["pathRules"]
+    split = json.loads(json.dumps(next(r for r in rules if "/internal/gateway/settle" in r["paths"])))
+    for rule in rules:
+        rule["paths"] = [path for path in rule["paths"] if path != "/internal/gateway/heartbeat"]
+    rules.append({**split, "paths": ["/internal/gateway/heartbeat"]})
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a")],
+    }
+    assert watchdog.live_routes(_gcloud(with_route, backends)) == watchdog.live_routes(_gcloud(now, backends))

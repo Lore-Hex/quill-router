@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 121,
+    "model_count": 123,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 223,
+    "route_count": 227,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -289,10 +289,10 @@
   },
   "engy": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 13,
     "name": "Engy",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "engy"
   },
@@ -343,10 +343,10 @@
   },
   "friendli": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "FriendliAI",
     "privacy": "Zero retention",
-    "route_count": 12,
+    "route_count": 10,
     "route_mode": "Prepaid + BYOK",
     "slug": "friendli"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -631,10 +631,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -649,10 +649,10 @@
   },
   "near-ai": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "NEAR AI",
     "privacy": "Verified",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "near-ai"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -865,10 +865,10 @@
   },
   "relace": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Relace",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "relace"
   },
@@ -910,19 +910,19 @@
   },
   "sambanova": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "SambaNova",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "sambanova"
   },
   "scaledown": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "ScaleDown",
     "privacy": "Zero retention",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "scaledown"
   },
@@ -955,10 +955,10 @@
   },
   "stepfun": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "StepFun",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "stepfun"
   },

@@ -138,27 +138,43 @@ def record_openai_stream_payload(state: ProviderStreamState, payload: dict[str, 
                 state.finish_reason = str(finish_reason)
     usage = payload.get("usage")
     if isinstance(usage, dict):
-        if usage.get("prompt_tokens") is not None:
-            state.input_tokens = int(usage["prompt_tokens"])
-        if usage.get("completion_tokens") is not None:
-            state.output_tokens = int(usage["completion_tokens"])
         # OpenAI exposes cache hits via `prompt_tokens_details.cached_tokens`.
         # We also accept the legacy top-level `cached_tokens` field that
         # some compatible servers send.
         details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict) and details.get("cached_tokens") is not None:
-            state.cached_input_tokens = int(details["cached_tokens"])
-        elif usage.get("cached_tokens") is not None:
-            state.cached_input_tokens = int(usage["cached_tokens"])
+        cached_raw = (
+            details.get("cached_tokens")
+            if isinstance(details, dict) and details.get("cached_tokens") is not None
+            else usage.get("cached_tokens")
+        )
         completion_details = usage.get("completion_tokens_details")
-        if (
-            isinstance(completion_details, dict)
+        reasoning_raw = (
+            completion_details.get("reasoning_tokens")
+            if isinstance(completion_details, dict)
             and completion_details.get("reasoning_tokens") is not None
-        ):
-            state.reasoning_tokens = int(completion_details["reasoning_tokens"])
-        elif usage.get("reasoning_tokens") is not None:
-            state.reasoning_tokens = int(usage["reasoning_tokens"])
-        state.usage_estimated = False
+            else usage.get("reasoning_tokens")
+        )
+        has_usage = (
+            usage.get("prompt_tokens") is not None
+            or usage.get("completion_tokens") is not None
+            or cached_raw is not None
+            or reasoning_raw is not None
+        )
+        if has_usage:
+            if usage.get("prompt_tokens") is not None:
+                state.input_tokens = max(int(usage["prompt_tokens"]), 0)
+                state.input_tokens_reported = True
+            elif not state.input_tokens_reported:
+                # Drop the prompt estimate when usage omits input tokens, matching gateway settle.
+                state.input_tokens = 0
+            if usage.get("completion_tokens") is not None:
+                state.output_tokens = max(int(usage["completion_tokens"]), 0)
+                state.output_tokens_reported = True
+            if cached_raw is not None:
+                state.cached_input_tokens = max(int(cached_raw), 0)
+            if reasoning_raw is not None:
+                state.reasoning_tokens = max(int(reasoning_raw), 0)
+            state.usage_estimated = False
 
 
 def _record_openai_tool_call_deltas(state: ProviderStreamState, value: Any) -> None:
@@ -214,6 +230,49 @@ def _merge_openai_function_delta(target: dict[Any, Any], delta: dict[Any, Any]) 
         target[normalized_key] = value
 
 
+def anthropic_cache_creation_1h_tokens(usage: dict[str, Any]) -> int | None:
+    """Read the 1-hour cache-write count from an Anthropic usage object."""
+    cache_creation = usage.get("cache_creation")
+    if (
+        isinstance(cache_creation, dict)
+        and cache_creation.get("ephemeral_1h_input_tokens") is not None
+    ):
+        return max(int(cache_creation["ephemeral_1h_input_tokens"]), 0)
+    if usage.get("cache_creation_1h_input_tokens") is not None:
+        return max(int(usage["cache_creation_1h_input_tokens"]), 0)
+    return None
+
+
+def _record_anthropic_usage(state: ProviderStreamState, usage: dict[str, Any]) -> None:
+    cache_creation_1h = anthropic_cache_creation_1h_tokens(usage)
+    has_usage = (
+        usage.get("input_tokens") is not None
+        or usage.get("output_tokens") is not None
+        or usage.get("cache_read_input_tokens") is not None
+        or usage.get("cache_creation_input_tokens") is not None
+        or cache_creation_1h is not None
+    )
+    if not has_usage:
+        return
+    if usage.get("input_tokens") is not None:
+        state.input_tokens = max(int(usage["input_tokens"]), 0)
+        state.input_tokens_reported = True
+    elif not state.input_tokens_reported:
+        # Drop the prompt estimate when usage omits input tokens, matching gateway settle.
+        state.input_tokens = 0
+    if usage.get("output_tokens") is not None:
+        state.output_tokens = max(int(usage["output_tokens"]), 0)
+        state.output_tokens_reported = True
+    if usage.get("cache_read_input_tokens") is not None:
+        state.cached_input_tokens = max(int(usage["cache_read_input_tokens"]), 0)
+    if usage.get("cache_creation_input_tokens") is not None:
+        state.cache_creation_input_tokens = max(int(usage["cache_creation_input_tokens"]), 0)
+    if cache_creation_1h is not None:
+        # Defer clamping to to_result() so a 1-hour subset arriving before the aggregate is preserved.
+        state.cache_creation_1h_input_tokens = cache_creation_1h
+    state.usage_estimated = False
+
+
 def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[str, Any]) -> str | None:
     payload_type = payload.get("type")
     if payload_type == "message_start":
@@ -223,17 +282,7 @@ def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[st
                 state.request_id = str(message["id"])
             usage = message.get("usage")
             if isinstance(usage, dict):
-                if usage.get("input_tokens") is not None:
-                    state.input_tokens = int(usage["input_tokens"])
-                if usage.get("output_tokens") is not None:
-                    state.output_tokens = int(usage["output_tokens"])
-                # Anthropic exposes prompt-cache hits via
-                # `cache_read_input_tokens`. Cache writes
-                # (`cache_creation_input_tokens`) bill at full + 25%
-                # uplift but we don't separately track that yet.
-                if usage.get("cache_read_input_tokens") is not None:
-                    state.cached_input_tokens = int(usage["cache_read_input_tokens"])
-                state.usage_estimated = False
+                _record_anthropic_usage(state, usage)
     elif payload_type == "content_block_delta":
         delta = payload.get("delta")
         if isinstance(delta, dict) and delta.get("type") == "text_delta":
@@ -247,11 +296,7 @@ def record_anthropic_stream_payload(state: ProviderStreamState, payload: dict[st
             state.finish_reason = str(delta["stop_reason"])
         usage = payload.get("usage")
         if isinstance(usage, dict):
-            if usage.get("input_tokens") is not None:
-                state.input_tokens = int(usage["input_tokens"])
-            if usage.get("output_tokens") is not None:
-                state.output_tokens = int(usage["output_tokens"])
-            state.usage_estimated = False
+            _record_anthropic_usage(state, usage)
     elif payload_type == "error":
         error = payload.get("error")
         if isinstance(error, dict):
@@ -280,26 +325,41 @@ def record_gemini_stream_payload(state: ProviderStreamState, payload: dict[str, 
                 state.finish_reason = gemini_finish_reason(str(finish_reason))
     usage = payload.get("usageMetadata")
     if isinstance(usage, dict):
-        if usage.get("promptTokenCount") is not None:
-            state.input_tokens = int(usage["promptTokenCount"])
         previous_reasoning_tokens = state.reasoning_tokens
         thoughts_tokens = (
-            int(usage["thoughtsTokenCount"])
+            max(int(usage["thoughtsTokenCount"]), 0)
             if usage.get("thoughtsTokenCount") is not None
             else None
         )
-        if thoughts_tokens is not None:
-            state.reasoning_tokens = thoughts_tokens
-        if usage.get("candidatesTokenCount") is not None:
-            state.output_tokens = int(usage["candidatesTokenCount"]) + (
-                thoughts_tokens if thoughts_tokens is not None else state.reasoning_tokens
-            )
-        elif thoughts_tokens is not None and state.output_tokens:
-            state.output_tokens += max(thoughts_tokens - previous_reasoning_tokens, 0)
-        # Gemini exposes cache hits via `cachedContentTokenCount`.
-        if usage.get("cachedContentTokenCount") is not None:
-            state.cached_input_tokens = int(usage["cachedContentTokenCount"])
-        state.usage_estimated = False
+        has_usage = (
+            usage.get("promptTokenCount") is not None
+            or usage.get("candidatesTokenCount") is not None
+            or thoughts_tokens is not None
+            or usage.get("cachedContentTokenCount") is not None
+        )
+        if has_usage:
+            if usage.get("promptTokenCount") is not None:
+                state.input_tokens = max(int(usage["promptTokenCount"]), 0)
+                state.input_tokens_reported = True
+            elif not state.input_tokens_reported:
+                state.input_tokens = 0
+            if thoughts_tokens is not None:
+                state.reasoning_tokens = thoughts_tokens
+            if usage.get("candidatesTokenCount") is not None:
+                state.output_tokens = max(int(usage["candidatesTokenCount"]), 0) + (
+                    thoughts_tokens if thoughts_tokens is not None else state.reasoning_tokens
+                )
+                state.output_tokens_reported = True
+            elif thoughts_tokens is not None and (
+                state.output_tokens_reported or state.output_tokens
+            ):
+                state.output_tokens = max(
+                    state.output_tokens + thoughts_tokens - previous_reasoning_tokens, 0
+                )
+            # Gemini exposes cache hits via `cachedContentTokenCount`.
+            if usage.get("cachedContentTokenCount") is not None:
+                state.cached_input_tokens = max(int(usage["cachedContentTokenCount"]), 0)
+            state.usage_estimated = False
     text = "".join(text_parts)
     if text:
         state.record_text(text)

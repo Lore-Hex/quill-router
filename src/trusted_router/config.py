@@ -760,9 +760,12 @@ class Settings(BaseSettings):
     auction_selling_providers: str = ""
     # Hold Pool orders against the placing API key's spend limits (lifetime
     # and daily/weekly/monthly) as well as the workspace balance, so keys
-    # with limits may place orders. Off until every running copy of the
-    # worker understands key holds (token_auction.book.key_hold_idempotency_key).
-    auction_key_budgets: bool = False
+    # with limits may place orders. Every running worker understands key
+    # holds (token_auction.book.key_hold_idempotency_key) whatever this says.
+    # Key holds also need the exchange database's release trigger (the schema
+    # job installs it); until it is there, keys with limits are still refused
+    # (403 pool_key_capped). TR_AUCTION_KEY_BUDGETS=false turns them off.
+    auction_key_budgets: bool = True
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -2738,8 +2741,9 @@ class Settings(BaseSettings):
 
     def fastpath_answers_settles_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's settles itself
-        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles."""
-        if not self.fastpath_edge_settles:
+        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles. None
+        are while the router is read-only (services/edge_policy_publisher)."""
+        if not self.fastpath_edge_settles or self.read_only:
             return False
         from trusted_router.services.fastpath_shares import answers_settles_of
 
@@ -2783,7 +2787,10 @@ class Settings(BaseSettings):
     def fastpath_answers_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's second-marked heartbeats
         itself (services/fastpath_shares), as the edge's
-        EdgePolicy.AnswersHeartbeats."""
+        EdgePolicy.AnswersHeartbeats, going by what is configured: the
+        publisher withholds the answers while the router is read-only, rate
+        limits are on, or the body limits are not the edge's
+        (services/edge_policy)."""
         if not self.fastpath_edge_heartbeats:
             return False
         from trusted_router.services.fastpath_shares import answers_heartbeats_of

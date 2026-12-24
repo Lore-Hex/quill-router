@@ -100,6 +100,9 @@ CREATED_AT = "2026-10-14T12:00:00Z"
 END_OF_LIFE = "2026-10-14T14:00:00Z"
 STARTED_AT_MS = 1791979200000
 DEADLINE = "2026-10-14T12:05:00.123456789Z"
+DEADLINE_ABOVE_HALF_MS = "2026-10-14T12:05:00.456789123Z"
+# Headers added per request by HTTP servers (not the ASGI app) that vary with wall clock.
+OMITTED_RESPONSE_HEADERS: tuple[str, ...] = ("date",)
 INTERNAL_TOKEN = "internal-token-made-up"  # noqa: S105 - synthetic test token
 DOOR_ADDR = "old-a.internal:8080"
 
@@ -301,6 +304,7 @@ def _settings(**overrides: Any) -> Settings:
         "environment": "test",
         "service_surface": "combined",
         "sentry_dsn": None,
+        "rate_limit_enabled": False,
         "internal_gateway_token": INTERNAL_TOKEN,
         "stage_d_eligibility_enabled": True,
         "stage_d_heartbeat_enabled": True,
@@ -745,6 +749,96 @@ def _build_hash_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _create_app(settings: Settings) -> Any:
+    if "trusted_router.main" in sys.modules:
+        return sys.modules["trusted_router.main"].create_app(
+            settings, configure_store_arg=False, init_observability=False,
+        )
+    clean_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("TR_")}
+    clean_env["TR_ENVIRONMENT"] = "test"
+    clean_env["TR_STORAGE_BACKEND"] = "memory"
+    with (
+        mock.patch.dict(os.environ, clean_env, clear=True),
+        mock.patch.object(tr_config, "_running_under_pytest", lambda: True),
+    ):
+        from trusted_router.main import create_app
+
+    return create_app(settings, configure_store_arg=False, init_observability=False)
+
+
+class _App:
+    """The real FastAPI app over httpx's ASGI transport with all HTTP middleware
+    enabled, driven by one event loop and no lifespan."""
+
+    _loop = asyncio.new_event_loop()
+
+    def __init__(self, settings: Settings) -> None:
+        app = _create_app(settings)
+        self._client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://testserver",
+        )
+
+    def post(self, path: str, *, content: bytes, headers: list[tuple[bytes, bytes]]) -> httpx.Response:
+        return self._loop.run_until_complete(
+            self._client.post(path, content=content, headers=headers),
+        )
+
+
+_APPS: dict[str, _App] = {}
+
+
+def _app_client(settings: Settings) -> _App:
+    key = settings.model_dump_json()
+    if key not in _APPS:
+        _APPS[key] = _App(settings)
+    return _APPS[key]
+
+
+def _capture_response_headers(resp: httpx.Response) -> tuple[str, dict[str, str]]:
+    """Capture every response header the app wrote through its middleware,
+    omitting only the per-request headers named in OMITTED_RESPONSE_HEADERS."""
+    headers: dict[str, str] = {}
+    for raw_name, raw_value in resp.headers.multi_items():
+        name = raw_name.lower()
+        if name in OMITTED_RESPONSE_HEADERS:
+            continue
+        assert name not in headers, f"duplicate response header {name}"
+        headers[name] = raw_value
+    assert headers.get("content-type") == "application/json", headers
+    assert int(headers["content-length"]) == len(resp.content), (headers, len(resp.content))
+    return resp.content.decode("utf-8"), dict(sorted(headers.items()))
+
+
+def _request_headers_bytes(boot_headers: list[str], request_id: str) -> list[tuple[bytes, bytes]]:
+    raw_headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"x-trustedrouter-internal-token", INTERNAL_TOKEN.encode("ascii")),
+        (b"x-request-id", request_id.encode("ascii")),
+    ]
+    for hdr in boot_headers:
+        raw_headers.append((b"x-tr-boot-auth", hdr.encode("latin-1")))
+    return raw_headers
+
+
+def _owner_ask_record(owner_req: dict[str, Any]) -> dict[str, Any]:
+    """Unpack the POST /v1/heartbeat fields Python sent to the front door."""
+    raw_basis = base64.b64decode(owner_req["Basis"]).decode("utf-8") if "Basis" in owner_req else ""
+    return {
+        "envelope": owner_req["Envelope"],
+        "row": dict(owner_req["Row"]),
+        "gateway_seq": int(owner_req["GatewaySeq"]),
+        "hash_hex": base64.b64decode(owner_req["Hash"]).hex(),
+        "usage": int(owner_req["Usage"]),
+        "running": int(owner_req["Running"]),
+        "echo_granted": bool(owner_req.get("EchoGranted", False)),
+        "basis": raw_basis,
+        "counts": {k: int(v) for k, v in owner_req["Counts"].items()},
+        "endpoint": owner_req["Endpoint"],
+        "tell": bool(owner_req.get("Tell", False)),
+    }
+
+
 def _run_handler_case(
     *,
     name: str,
@@ -754,6 +848,8 @@ def _run_handler_case(
     boot_mode: str = "valid",
     heartbeat_enabled: bool = True,
     typed_records: bool = True,
+    owner_deadline: str = DEADLINE,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     priv_good, boot_good = _boot_pair(BOOT_SEED, BOOT_KID, verified=True)
     priv_other, boot_other = _boot_pair(OTHER_BOOT_SEED, OTHER_BOOT_KID, verified=True)
@@ -802,21 +898,25 @@ def _run_handler_case(
         rows[auth.id] = tup
         row_json = _serialize_row(tup)
 
+    req_id = request_id if request_id is not None else ("hb-42" if name == "accept_under_cap_unclamped" else f"hb-{name}"[:64])
+    assert 1 <= len(req_id) <= 64 and all(c.isalnum() or c in "-_" for c in req_id), (name, req_id)
+
     fake_store = _FakeStore(rows, boots, typed_records=typed_records)
     settings = _settings(stage_d_heartbeat_enabled=heartbeat_enabled)
-    starlette_req = _starlette_request(wire_body, boot_headers)
+    app_client = _app_client(settings)
 
     owner_calls: list[dict[str, Any]] = []
 
     def door_handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         owner_calls.append(payload)
+        before = 0 if int(payload["GatewaySeq"]) == 1 else 1
         return httpx.Response(
             200,
             json={
                 "Status": "accepted",
-                "Deadline": DEADLINE,
-                "Hold": {"Before": 0, "Counts": payload.get("Counts", {}), "Endpoint": payload.get("Endpoint", "")},
+                "Deadline": owner_deadline,
+                "Hold": {"Before": before, "Counts": payload.get("Counts", {}), "Endpoint": payload.get("Endpoint", "")},
             },
         )
 
@@ -841,53 +941,65 @@ def _run_handler_case(
             mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
             mock.patch.object(gateway, "_fastpath_front_door", lambda _cfg: door_client),
         ):
-            try:
-                reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
-            except HTTPException as exc:
-                detail = exc.detail
-                assert isinstance(detail, dict) and "error" in detail, (name, exc.status_code, detail)
-                err = detail["error"]
-                headers = exc.headers or {}
-                refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
-                if exc.status_code == 503 and err.get("message") == "Stage D heartbeats are disabled":
-                    reason = "heartbeats_disabled"
-                elif exc.status_code == 400 and err.get("message") == "started_at_ms is invalid":
-                    reason = "bad_started_at"
-                elif exc.status_code == 400 and err.get("message") == "usage is too large":
-                    reason = "bad_usage"
-                else:
-                    reason = str(err.get("reason", ""))
-                assert reason != "", (name, exc.status_code, err)
-                assert not owner_calls, f"refused case {name} unexpectedly called owner"
-                expect: dict[str, Any] = {
-                    "accepted": False,
-                    "status": exc.status_code,
-                    "reason": reason,
-                    "refusal_by": refusal_by,
-                    "canonical_hash": expected_hash,
-                }
-            else:
-                assert reply["accepted"] is True
-                assert len(owner_calls) == 1, f"accepted case {name} expected 1 owner call, got {len(owner_calls)}"
-                owner_req = owner_calls[0]
-                running_micro = int(reply["running_micro"])
-                cap_micro = int(reply["cap_micro"])
-                clamped = min(running_micro, cap_micro)
-                assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
-                assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
-                expect = {
-                    "accepted": True,
-                    "status": 200,
-                    "reason": "",
-                    "refusal_by": "",
-                    "canonical_hash": expected_hash,
-                    "seq": int(reply["seq"]),
-                    "cap_micro": cap_micro,
-                    "running_micro": running_micro,
-                    "clamped_running": clamped,
-                }
+            resp = app_client.post(
+                "/internal/gateway/heartbeat",
+                content=wire_body,
+                headers=_request_headers_bytes(boot_headers, req_id),
+            )
     finally:
         door_client.close()
+
+    response_body, response_headers = _capture_response_headers(resp)
+    assert response_headers.get("x-trustedrouter-request-id") == req_id, (name, response_headers)
+    payload = json.loads(response_body)
+
+    if resp.status_code != 200:
+        assert isinstance(payload, dict) and "error" in payload, (name, resp.status_code, payload)
+        err = payload["error"]
+        refusal_by = response_headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER.lower(), "")
+        if resp.status_code == 503 and err.get("message") == "Stage D heartbeats are disabled":
+            reason = "heartbeats_disabled"
+        elif resp.status_code == 400 and err.get("message") == "started_at_ms is invalid":
+            reason = "bad_started_at"
+        elif resp.status_code == 400 and err.get("message") == "usage is too large":
+            reason = "bad_usage"
+        else:
+            reason = str(err.get("reason", ""))
+        assert reason != "", (name, resp.status_code, err)
+        assert not owner_calls, f"refused case {name} unexpectedly called owner"
+        expect: dict[str, Any] = {
+            "accepted": False,
+            "status": resp.status_code,
+            "reason": reason,
+            "refusal_by": refusal_by,
+            "canonical_hash": expected_hash,
+            "response_body": response_body,
+            "response_headers": response_headers,
+        }
+    else:
+        assert payload["accepted"] is True
+        assert len(owner_calls) == 1, f"accepted case {name} expected 1 owner call, got {len(owner_calls)}"
+        owner_req = owner_calls[0]
+        running_micro = int(payload["running_micro"])
+        cap_micro = int(payload["cap_micro"])
+        clamped = min(running_micro, cap_micro)
+        assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
+        assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+        expect = {
+            "accepted": True,
+            "status": 200,
+            "reason": "",
+            "refusal_by": "",
+            "canonical_hash": expected_hash,
+            "seq": int(payload["seq"]),
+            "expires_at_ms": int(payload["expires_at_ms"]),
+            "cap_micro": cap_micro,
+            "running_micro": running_micro,
+            "clamped_running": clamped,
+            "response_body": response_body,
+            "response_headers": response_headers,
+            "owner_ask": _owner_ask_record(owner_req),
+        }
 
     return {
         "name": name,
@@ -898,8 +1010,10 @@ def _run_handler_case(
         "typed_records": typed_records,
         "row_found": auth is not None,
         "row": row_json,
+        "request_headers": {"X-Request-Id": req_id},
         "request_body": wire_body.decode("utf-8"),
         "boot": boot_meta,
+        "owner_deadline": owner_deadline,
         "expect": expect,
     }
 
@@ -1388,6 +1502,15 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[TIERED_OPENAI_EP],
         auth=a,
         req_dict=_hb_body(a.id, usage={"input_tokens": 150, "output_tokens": 26}),
+    ))
+    # Owner deadline above the half-millisecond boundary must floor, not round.
+    a_floor = _auth("gwa-v-deadline-floor", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=100)
+    cases.append(_run_handler_case(
+        name="accept_deadline_above_half_millisecond",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a_floor,
+        req_dict=_hb_body(a_floor.id, usage={"input_tokens": 100, "output_tokens": 25}),
+        owner_deadline=DEADLINE_ABOVE_HALF_MS,
     ))
     return cases
 
@@ -1894,6 +2017,8 @@ class _StatefulOwner:
         self.held_hash: str = ""
         self.held_endpoint: str = ""
         self.held_counts: dict[str, int] | None = None
+        self.held_deadline: str = ""
+        self.next_deadline: str = DEADLINE
         self.calls: list[dict[str, Any]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -1913,7 +2038,7 @@ class _StatefulOwner:
                     200,
                     json={
                         "Status": "accepted",
-                        "Deadline": DEADLINE,
+                        "Deadline": self.held_deadline,
                         "Hold": {"Before": before, "Counts": self.held_counts or {}, "Endpoint": self.held_endpoint},
                     },
                 )
@@ -1926,11 +2051,12 @@ class _StatefulOwner:
         self.held_hash = req_hash
         self.held_endpoint = endpoint
         self.held_counts = counts
+        self.held_deadline = self.next_deadline
         return httpx.Response(
             200,
             json={
                 "Status": "accepted",
-                "Deadline": DEADLINE,
+                "Deadline": self.held_deadline,
                 "Hold": {"Before": before, "Counts": counts, "Endpoint": endpoint},
             },
         )
@@ -1947,6 +2073,7 @@ def _run_stream_case(
     tup = _db_row_tuple(auth)
     fake_store = _FakeStore({auth.id: tup}, {BOOT_KID: boot_good}, typed_records=True)
     settings = _settings(stage_d_heartbeat_enabled=True)
+    app_client = _app_client(settings)
     owner = _StatefulOwner()
     door_client = _SyncFrontDoorClient(
         lambda _b: (DOOR_ADDR,),
@@ -1972,29 +2099,48 @@ def _run_stream_case(
                     separators=(",", ":"),
                 ).encode("utf-8")
                 expected_hash = fh.heartbeat_digest(canonical_body).hex()
-                starlette_req = _starlette_request(wire_body, [_boot_header(priv_good, BOOT_KID, wire_body)])
+                expected_hash_b64 = base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                req_id = f"hb-{auth.id}-s{int(parsed_req.seq)}"
+                assert 1 <= len(req_id) <= 64 and all(c.isalnum() or c in "-_" for c in req_id), (name, step_name, req_id)
+                if owner.held_seq == int(parsed_req.seq) and owner.held_hash == expected_hash_b64:
+                    # Give replays a distinct candidate deadline so tests verify
+                    # that the owner returns the original expiry.
+                    step_deadline = (
+                        DEADLINE if owner.held_deadline == DEADLINE_ABOVE_HALF_MS else DEADLINE_ABOVE_HALF_MS
+                    )
+                else:
+                    step_deadline = DEADLINE_ABOVE_HALF_MS if int(parsed_req.seq) % 2 == 0 else DEADLINE
+                owner.next_deadline = step_deadline
                 calls_before = len(owner.calls)
-                try:
-                    reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
-                except HTTPException as exc:
-                    detail = exc.detail
-                    assert isinstance(detail, dict) and "error" in detail, (name, step_name, exc.status_code, detail)
-                    err = detail["error"]
-                    headers = exc.headers or {}
-                    refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
+                resp = app_client.post(
+                    "/internal/gateway/heartbeat",
+                    content=wire_body,
+                    headers=_request_headers_bytes([_boot_header(priv_good, BOOT_KID, wire_body)], req_id),
+                )
+                response_body, response_headers = _capture_response_headers(resp)
+                assert response_headers.get("x-trustedrouter-request-id") == req_id, (name, step_name, response_headers)
+                payload = json.loads(response_body)
+
+                if resp.status_code != 200:
+                    assert isinstance(payload, dict) and "error" in payload, (name, step_name, resp.status_code, payload)
+                    err = payload["error"]
+                    refusal_by = response_headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER.lower(), "")
                     reason = str(err.get("reason", ""))
-                    assert reason != "", (name, step_name, exc.status_code, err)
+                    assert reason != "", (name, step_name, resp.status_code, err)
                     expect: dict[str, Any] = {
                         "accepted": False,
-                        "status": exc.status_code,
+                        "status": resp.status_code,
                         "reason": reason,
                         "refusal_by": refusal_by,
                         "canonical_hash": expected_hash,
+                        "response_body": response_body,
+                        "response_headers": response_headers,
                     }
                     if refusal_by == "owner":
                         assert len(owner.calls) == calls_before + 1, (name, step_name)
                         owner_req = owner.calls[-1]
                         assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                        expect["owner_ask"] = _owner_ask_record(owner_req)
                         pure = evaluate_heartbeat_pure(
                             auth,
                             seq=int(parsed_req.seq),
@@ -2018,33 +2164,47 @@ def _run_stream_case(
                         }
                     else:
                         assert len(owner.calls) == calls_before, (name, step_name)
-                        pre_owner = dict(expect)
+                        pre_owner = {
+                            "accepted": False,
+                            "status": resp.status_code,
+                            "reason": reason,
+                            "refusal_by": refusal_by,
+                            "canonical_hash": expected_hash,
+                        }
                 else:
-                    assert reply["accepted"] is True
+                    assert payload["accepted"] is True
                     assert len(owner.calls) == calls_before + 1, (name, step_name)
                     owner_req = owner.calls[-1]
-                    running_micro = int(reply["running_micro"])
-                    cap_micro = int(reply["cap_micro"])
+                    running_micro = int(payload["running_micro"])
+                    cap_micro = int(payload["cap_micro"])
                     clamped = min(running_micro, cap_micro)
                     assert int(owner_req["Running"]) == clamped, (name, step_name)
                     assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
-                    expect = {
+                    pre_owner = {
                         "accepted": True,
                         "status": 200,
                         "reason": "",
                         "refusal_by": "",
                         "canonical_hash": expected_hash,
-                        "seq": int(reply["seq"]),
+                        "seq": int(payload["seq"]),
                         "cap_micro": cap_micro,
                         "running_micro": running_micro,
                         "clamped_running": clamped,
                     }
-                    pre_owner = dict(expect)
+                    expect = {
+                        **pre_owner,
+                        "expires_at_ms": int(payload["expires_at_ms"]),
+                        "response_body": response_body,
+                        "response_headers": response_headers,
+                        "owner_ask": _owner_ask_record(owner_req),
+                    }
 
                 steps.append({
                     "name": step_name,
+                    "request_headers": {"X-Request-Id": req_id},
                     "request_body": wire_body.decode("utf-8"),
                     "boot": {"state": "verified", "kid": BOOT_KID},
+                    "owner_deadline": step_deadline,
                     "expect": expect,
                     "pre_owner": pre_owner,
                 })
@@ -2281,12 +2441,103 @@ def _build_stream_cases() -> list[dict[str, Any]]:
             ("seq2_first_heartbeat_gap", _hb_body(a_gap.id, seq=2, elapsed_ms=250, usage={"input_tokens": 40, "output_tokens": 10})),
         ],
     ))
+
+    # Usage regression: seq 1 accepted, seq 2 lowers output tokens -> pre-owner accepts, owner refuses usage_regression.
+    a_reg = _auth("gwa-s-usage-regression", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_stream_case(
+        name="stream_usage_regression",
+        catalog_endpoints=all_eps,
+        auth=a_reg,
+        step_specs=[
+            ("seq1_initial", _hb_body(a_reg.id, seq=1, elapsed_ms=200, usage={"input_tokens": 40, "output_tokens": 20})),
+            ("seq2_usage_regression_owner_refusal", _hb_body(a_reg.id, seq=2, elapsed_ms=400, usage={"input_tokens": 40, "output_tokens": 10})),
+        ],
+    ))
     return cases
+
+
+def _build_body_read_timeout() -> dict[str, Any]:
+    """Drive Python's real HTTP middleware stack for a stalled upload 408 with
+    X-Request-Id, advancing the loop clock instead of waiting in real time."""
+    req_id = "hb-42"
+    app = _create_app(_settings())
+    timeout_seconds = float(Settings.model_fields["request_body_read_timeout_seconds"].default)
+
+    async def _drive() -> tuple[int, bytes, list[tuple[bytes, bytes]]]:
+        loop = asyncio.get_running_loop()
+        now = 100.0
+        calls = 0
+        status = 0
+        raw_headers: list[tuple[bytes, bytes]] = []
+        chunks: list[bytes] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal calls, now
+            calls += 1
+            if calls == 1:
+                now += timeout_seconds + 1.0
+                return {"type": "http.request", "body": b"{", "more_body": True}
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            nonlocal status, raw_headers
+            if message["type"] == "http.response.start":
+                status = int(message["status"])
+                raw_headers = list(message.get("headers") or ())
+            elif message["type"] == "http.response.body":
+                chunks.append(bytes(message.get("body") or b""))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/internal/gateway/heartbeat",
+            "raw_path": b"/internal/gateway/heartbeat",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"100"),
+                (b"x-trustedrouter-internal-token", INTERNAL_TOKEN.encode("ascii")),
+                (b"x-request-id", req_id.encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        }
+        with mock.patch.object(loop, "time", lambda: now):
+            await app(scope, receive, send)
+        return status, b"".join(chunks), raw_headers
+
+    status, raw_body, raw_headers = _App._loop.run_until_complete(_drive())
+    headers: dict[str, str] = {}
+    for raw_name, raw_value in raw_headers:
+        name = raw_name.decode("latin-1").lower()
+        if name in OMITTED_RESPONSE_HEADERS:
+            continue
+        assert name not in headers, f"duplicate response header {name}"
+        headers[name] = raw_value.decode("latin-1")
+    assert status == 408, (status, raw_body, headers)
+    assert headers.get("content-type") == "application/json", headers
+    assert int(headers["content-length"]) == len(raw_body), (headers, len(raw_body))
+    assert headers.get("connection") == "close", headers
+    assert headers.get("x-trustedrouter-request-id") == req_id, headers
+    return {
+        "request_headers": {"X-Request-Id": req_id},
+        "status": status,
+        "response_body": raw_body.decode("utf-8"),
+        "response_headers": dict(sorted(headers.items())),
+    }
 
 
 def render() -> str:
     payload = {
         "generator": GENERATOR,
+        "max_request_body_bytes": int(_settings().max_request_body_bytes),
+        "omitted_response_headers": list(OMITTED_RESPONSE_HEADERS),
+        "body_read_timeout": _build_body_read_timeout(),
         "hash_cases": _build_hash_cases(),
         "verdict_cases": _build_verdict_cases(),
         "pure_cases": _build_pure_cases(),

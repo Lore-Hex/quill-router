@@ -776,7 +776,8 @@ terminal's origin, and the auditor writes it on the authorization's row, in
 `settle_origins`: the winner's first, then every other origin the staged
 record had merged when the auditor read it (its `origins`). An origin merged
 after that is a retry's after the win: the stager counts it and the row
-does not keep it, since the gates need the winner's (§8). So the same
+does not keep it, since what is read of a row is its winner's: the settle
+writer checks it when it writes a settle again. So the same
 settle's bytes, from the same stored intent that keeps its provider's name, are
 the same from every path, and
 every winning settle keeps where it came from.
@@ -1598,9 +1599,11 @@ between them is never stale. Python's answer says whether a refusal was its
 own check or the owner's, in a header the gateway ignores, so the edge's
 verdict can be compared with Python's own. Which workspaces the edge answers
 heartbeats for is in the signed edge policy, as for settles: every node reads
-the field before the router publishes it. Both heartbeat paths get a route
-timeout of their own, set from Python's heartbeat deadline, as settles do
-(§5.1); the edge backend's default would cut a slow one. The edge's heartbeat
+the field before the router publishes it. The unversioned heartbeat path gets
+a route timeout of its own, set from Python's heartbeat deadline, as
+unversioned settles do (§5.1); the edge backend's default would cut a slow
+one, while `/v1/internal/gateway/heartbeat` stays on the plain terminal rule.
+The edge's heartbeat
 path ports the boot header check, the heartbeat switch Python reads, and the
 trace header Python passes on. A stream keeps its marks to the end, so no
 switch moves a live one. An owner that moves ends its streams no more often
@@ -1825,11 +1828,13 @@ difference:
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
 - Step 10 compares the answer, the charge and the full record for every marked
-  `async-v1` settle with a live ticket. Every other marked settle the lease
-  says won is accounted for by its winning origin, kept on its row (§4.3), and
-  by the edge's count of what it passed through and why. An unmarked row is
-  Python's to write, keeps no origin, and is counted apart, by why the edge
-  passed it through.
+  `async-v1` settle with a live ticket. Every other settle, of a marked row or
+  an unmarked one, is Python's to answer in step 10 and in step 11 alike. The
+  edge counts those it passes through: by its wire, and by why if it is of the
+  `async-v1` wire and has no boot header. They are not held against the
+  winners in the lease's books: a settle can also reach Python past the edge,
+  which says nothing of an answer that the edge would give. A marked row keeps
+  its winning origin (§4.3), and what was recorded is checked as in step 7.
 - Step 12's gate compares the owner's word on a heartbeat with the row's,
   for the rules the owner takes over in step 9 and no others (§5.2, item 2:
   sequence and replay, counts never falling, the endpoint, the first
@@ -2203,7 +2208,8 @@ day is twenty-four hours in a row, and it counts when:
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
   lines on either side of one counts against the day if it differs or failed,
-  and not towards its thousand. A process that started within the day is
+  and not towards its thousand; and a difference written within ten minutes of
+  either end counts against the day whatever the lines say. A process that started within the day is
   counted from nothing, whatever its first line has. Of a process whose totals
   stop without that last line, or that has none, it is not known how it ended
   (by force, or with its last line lost, or its writer never started), nor
@@ -2211,11 +2217,15 @@ day is twenty-four hours in a row, and it counts when:
   day counts with such a process only if the platform's log says what became
   of it and that is nothing that a request compared did, and with no more than
   five of them.
-  What differs, and what is counted apart, has a line of its own besides, with
-  the row's authorization id and the sequence of a heartbeat; one counted apart
-  gives its number among its process's of that word too, so that one lost is
-  seen. Steps 9, 10 and 13 each add this with their comparison; step 1's
-  counts are of kinds, and each is written once.
+  What differs, and in steps 9 and 10 what is counted apart, has a line of
+  its own besides, with the row's authorization id and the sequence of a
+  heartbeat; one counted apart gives its number among its process's of that
+  word too, so that one lost is seen. Step 13 writes a line of its own for
+  differences alone (`fastpath.heartbeat_differs`) and counts owner refusals,
+  retries, reconciled row races, and unanswered calls on its totals line
+  without per-heartbeat apart lines. Steps 9, 10 and 13 each add their totals
+  with their comparison; step 1's counts are of kinds, and each is written
+  once.
   The last ten minutes' are in before the day is called. The lease's books
   stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared

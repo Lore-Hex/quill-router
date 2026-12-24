@@ -719,12 +719,16 @@ ENCRYPTED_ORDERS = [
     "and not charged. Its answer is a signed error, batch_item_not_run. The results come at the "
     "end, all together. To try again, encrypt only the requests that you still need, as a new "
     "batch. What was charged already can be charged again.",
-    "The create does not check your credit. If the gateway records a refusal for too little credit, "
-    "the batch ends as failed, with the error pool_insufficient_balance for every request. A key "
-    "with a spend cap ends it the same way, with another code. If the gateway first records that "
-    "the time to place the order is over (one hour from the create, or finish_within if that is "
-    "shorter), the batch ends as expired, with batch_item_not_run for every request. Neither costs "
-    "anything. To try again, encrypt the requests again as a new batch.",
+    "The create does not check your credit or your key's spend limits. If the gateway records a "
+    "refusal for too little credit, the batch ends as failed, with the error "
+    "pool_insufficient_balance for every request. A hold above what is left of the key's total "
+    "limit ends it the same way, with key_limit_exceeded, and so does a key whose limits Pool cannot "
+    "hold orders against right now, with pool_key_capped. If the gateway first records that the "
+    "time to place the order is over (one hour from the create, or finish_within if that is "
+    "shorter), the batch ends as expired, with batch_item_not_run for every request. A hold above "
+    "what is left of a daily, weekly, or monthly limit usually ends it that way too, and then no "
+    "error names the limit. None of this costs anything. To try again, encrypt the requests again "
+    "as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
@@ -973,8 +977,13 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "the price of the round that ran them (for Pool Instant, at your max price, unless a minute "
         "auction filled the request first); what is left of the hold is released when the order is "
         "final.",
+        "If the API key has spend limits (total, daily, weekly or monthly), the hold counts against "
+        "them as well, in the day, week and month current when it is made. The key's usage shows "
+        "the whole hold until shortly after the order is final; then what is released comes off the "
+        "key again, in those same periods only: once a new day has started, the released part does "
+        "not make room in the new day's limit.",
         "An encrypted order is placed only after the batch was accepted, so Pool's refusals 402, "
-        "403, and 503, as listed below, do not come back from its create. A hold that the exchange "
+        "403, 429, and 503, as listed below, do not come back from its create. A hold that the exchange "
         "makes after the batch has ended is released without a charge. If you do not know whether "
         "that create was accepted, call create(job_file=...) once more with the original file "
         "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
@@ -982,13 +991,22 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "refresh(): the first one may still have been accepted. The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
-    assert [_words(entry) for entry in money.select("li")][:3] == [
+    assert [_words(entry) for entry in money.select("li")][:6] == [
         "HTTP 402: your credits do not cover the hold, so the batch is refused.",
-        "HTTP 403: API keys that carry a spend cap are refused for now.",
+        "HTTP 403 key_limit_exceeded: the hold would take the API key past its total spend limit. The "
+        "message says how much the order can cost and how much of the limit is left; nothing is "
+        "charged.",
+        "HTTP 429 key_window_limit_exceeded: the hold would take the key past its daily, weekly or "
+        "monthly limit. Retry-After says when that period ends; nothing is charged.",
+        "HTTP 403 pool_key_capped: Pool cannot hold orders against this key's spend limits right now, "
+        "for example because the key's usage is split across several counters. The message says why. "
+        "Use a key without limits, or try again later.",
+        "Rarely, when the key's usage cannot be read at that moment, a batch its limits refuse is "
+        "refused without the limit named. Nothing is charged.",
         "HTTP 503: Pool or its index is not available right now. Try again later, or send the batch "
         "without the pool block.",
     ]
-    assert money.find("ul").find_previous("p") is money.find_all("p")[1]
+    assert money.find("ul").find_previous("p") is money.find_all("p")[2]
 
 
 def test_batch_docs_link_to_encrypted_orders_while_their_page_is_up(

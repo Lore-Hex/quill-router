@@ -150,7 +150,8 @@
       "input_token_price_per_m": 76000,
       "output_token_price_per_m": 228000,
       "cached_input_token_price_per_m": 38000,
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "provider-canary-failed",
+      "missing_since": "2026-12-24"
     },
     {
       "display_name": "Qwen3 30B A3B",
@@ -200,7 +201,7 @@
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
       "cached_input_token_price_per_m": 47500,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "delisted-upstream",
       "missing_since": "2026-12-24"
     },
     {
@@ -251,7 +252,8 @@
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
       "cached_input_token_price_per_m": 47500,
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "provider-canary-failed",
+      "missing_since": "2026-12-24"
     },
     {
       "display_name": "Qwen3 8B",
@@ -486,7 +488,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -504,13 +506,11 @@
       },
       "input_token_price_per_m": 25000,
       "output_token_price_per_m": 70000,
-      "cached_input_token_price_per_m": 25000,
-      "missing_since": "2026-12-23",
-      "routable_reason": "delisted-upstream"
+      "cached_input_token_price_per_m": 25000
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-24T02:49:31Z",
+  "generated_at": "2026-12-24T11:24:16Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

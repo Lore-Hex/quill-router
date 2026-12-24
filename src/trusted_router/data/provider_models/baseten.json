@@ -2,7 +2,7 @@
   "_about": "Provider-native Baseten Model API routes, capabilities, context windows, and account-billable prices refreshed hourly from Baseten's authenticated /v1/models feed.",
   "provider": "baseten",
   "source": "https://inference.baseten.co/v1/models",
-  "generated_at": "2026-12-24T02:49:31Z",
+  "generated_at": "2026-12-24T11:24:16Z",
   "price_scale": "microdollars_per_million",
   "model_count": 38,
   "models": [
@@ -329,7 +329,9 @@
         "top_k"
       ],
       "max_output_tokens": 202800,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "z-ai/glm-5.2",
@@ -464,7 +466,9 @@
       "output_token_price_per_m": 6600000,
       "cached_input_token_price_per_m": 210000,
       "max_output_tokens": 262144,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K3",
@@ -626,12 +630,13 @@
         "temperature",
         "stop"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 130000,
       "output_token_price_per_m": 260000,
       "cached_input_token_price_per_m": 28000,
       "max_output_tokens": 384000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4 Pro 0813",
@@ -801,7 +806,9 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 7000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash Fast",
@@ -831,8 +838,9 @@
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 2400000,
       "cached_input_token_price_per_m": 14000,
-      "routable": true,
-      "missing_since": "2026-12-24"
+      "routable": false,
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Muse Spark Open",

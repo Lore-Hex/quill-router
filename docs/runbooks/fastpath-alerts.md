@@ -56,6 +56,14 @@ policy opens an incident at `WARNING` and notifies no one:
   members, or a window takes it too long to read. It is on while the pinned
   release compares by itself (`local.fastpath_record_compare` in
   `infra/fastpath.tf`). See [The record comparer](#the-record-comparer).
+- **TR Fast path: settle_differs**, when any fast path node writes a
+  `fastpath.settle_differs` line to `fastpath_journal` (`fastpath.service`,
+  `severity>=ERROR`, counted by log-based metric
+  `logging.googleapis.com/user/fastpath_settle_differs`): the edge's settle
+  comparison (step 10's, which goes on in step 11 for the reference hundredth
+  and for the workspaces that the edge does not answer yet) disagreed with
+  Python's answer, charge, winner, or full record. See
+  [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -72,6 +80,9 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --project=quill-cloud-proxy --freshness=2h --limit=50 \
   --format='table(timestamp,labels.fastpath_alert,labels."compute.googleapis.com/resource_name",jsonPayload.subject)'
 ```
+
+A policy that reads the node's own lines (the differences, the silences) has no
+such label: its section below has the command.
 
 Then, on a node (`gcloud compute ssh tr-fastpath-17 --zone=us-central1-a
 --project=quill-cloud-proxy --tunnel-through-iap`, with
@@ -509,6 +520,43 @@ again. The policy sees a silence only after
 a line it has counted: one that never began is for the pin's own check
 ([fastpath-deploy.md](fastpath-deploy.md), "Turning the record comparer on").
 
+## Edge settle differences (`settle_differs`)
+
+`infra/fastpath_alerts.tf` defines the log-based metric
+`logging.googleapis.com/user/fastpath_settle_differs` and the alerting policy
+**TR Fast path: settle_differs**, matching every `fastpath.settle_differs` line
+written by `fastpath.service` at `ERROR` or above (`fastpath/internal/edge/settle_compare.go`
+`logDiff`, emitted through `writeError` in `fastpath/internal/service/service.go`).
+Find the lines with:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND severity>=ERROR AND jsonPayload.MESSAGE=~"^fastpath[.]settle_(differs|record_members) "' \
+  --project=quill-cloud-proxy --freshness=2h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+Each `fastpath.settle_differs` line carries
+`authorization_id=<id> what=<kind> python=<status> members=<fields>`,
+where `what` is `answer`, `charge`, `refused`, `winner`, or `record`. For
+`record` the members follow in a line of their own,
+`fastpath.settle_record_members`, once the other record is read, within five
+minutes, with only `authorization_id` and `members`. `members=unread` there means
+that it was not read in that time or before the node was shut down, or that too
+many waited to be; a node that is killed first writes no such line. A release from
+before that line (a9ddb48ee is one) writes the difference only after it has
+looked for the other record, with the members in it.
+
+Any difference, in step 10 or in step 11, blocks the next size and restarts the
+hold (`docs/design/fast-admission-terminals.md` section 8.1). In step 11 that
+is one of the reference hundredth or one of a workspace that the edge does not
+answer yet, which is compared all the same.
+Read the named authorization row and its lease record by primary key at low
+priority; if step 11 is answering settles and the cause is not immediately
+cleared, stop edge settle answers first by clearing
+`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and setting
+`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "6. The way back"),
+then add the cause to the synthetic match corpus before restarting the hold.
+
 ## The control plane's lines
 
 Three policies page on lines the control plane writes for requests on the lease
@@ -835,6 +883,33 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' \
   --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
+`heartbeat_compare.go`), each node also logs three lines to
+`fastpath_journal` under `labels."unit"="fastpath.service"`:
+
+- `fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}`:
+  per-minute counts of heartbeats entering the edge comparison, their end
+  head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
+  `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
+  `clamped_running`, `answer_body`), and sub-reasons.
+- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={}`:
+  cumulative per-process totals written whole once a minute (also when quiet,
+  `totals={}`) and with `last=1` once its last heartbeat drains; read by
+  `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
+- `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
+  one ERROR line per heartbeat where the edge's pre-owner verdict differed
+  from Python's after row-change reconciliation. No per-heartbeat apart lines
+  are written: owner refusals (`owner_refused`, by
+  `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
+  reconciled row races (`row_changed`), and `unanswered` are counted on the
+  totals line alone.
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
