@@ -396,6 +396,7 @@ def test_a_router_names_every_row_once_it_answers_marked_settles(monkeypatch: py
 def _edge_settle_settings(**changes: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test",
+        "read_only": False,
         "async_settle_enabled": True,
         "async_settle_protection": True,
         "fastpath_full_record": True,
@@ -445,7 +446,7 @@ def test_edge_settle_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_WORKSPACES", f" {OTHER} ,{WORKSPACE},, ")
     monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_PERCENT", "10")
     loaded = Settings(
-        _env_file=None, environment="test",
+        _env_file=None, environment="test", read_only=False,
         async_settle_enabled=True, async_settle_protection=True,
         fastpath_full_record=True, fastpath_marked_settles=True,
         fastpath_pilot_enabled=True, fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",

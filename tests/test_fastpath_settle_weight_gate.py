@@ -3786,6 +3786,31 @@ def test_added_and_count_gate_boundaries(tmp_path: Path, capsys: pytest.CaptureF
         assert out_f is not None and out_f["gates"]["added"]["state"] == want, (passes, bucket, count)
 
 
+@pytest.mark.parametrize("where", ["journal", "compare"])
+def test_a_difference_is_read_by_its_own_line_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str,
+) -> None:
+    """The line of a record that differs is read as either release writes it, and the line
+    of its members, or one given a difference's name in an id, is not one."""
+
+    def read(message: str) -> tuple[int, dict[str, Any] | None, str]:
+        entry = _differs_entry(NODES[0], START_MS + 10 * MINUTE)
+        entry["jsonPayload"]["MESSAGE"] = message
+        lines = {"journal": _steady_journal(), "compare": _steady_compare()}
+        lines[where] = [*lines[where], entry]
+        return _run_gate(tmp_path, capsys, scope="hour", **lines)
+
+    for members in ("-", "charge,shard"):
+        code, report, _ = read(f"fastpath.settle_differs authorization_id=gwa-1 what=record python=200 members={members}")
+        assert code == 4 and report is not None and report["gates"]["comparison"]["state"] == "stop"
+    for other in (
+        "fastpath.settle_record_members authorization_id=fastpath.settle_differs members=unread",
+        "fastpath.heartbeat_differs authorization_id=fastpath.settle_differs seq=1",
+    ):
+        code, report, err = read(other)
+        assert (code, report) == (2, None) and "does not parse" in err, other
+
+
 def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> None:
     """Step 5's URL map weight read, hourly LB read (recording backend and query intervals),
     journal read (including systemd starts), comparison read, and script block run end-to-end

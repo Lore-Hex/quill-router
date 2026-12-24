@@ -34,6 +34,7 @@ import (
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
@@ -4706,6 +4707,8 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 		Policy:   edge.PolicyConfig{URL: polURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1", Timeout: 10 * time.Minute},
 		// An hour: how long the emulator takes to read a row is not what this tests.
 		Settles: &edge.SettleConfig{Rows: s, Records: s, ReadWithin: time.Hour},
+		// A dial with no time of its own: the test's guard ends one that hangs.
+		Transport: edge.NewTransport((&net.Dialer{}).DialContext),
 		Logf: func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
 			if strings.Contains(line, "outcome=refused") || strings.Contains(line, "outcome=failed") {
@@ -4849,7 +4852,7 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	for _, p := range packs {
 		// As the sweep does, ask again after a store call that ran out of its time.
 		done, err := pending.Do(ctx, ref, p)
-		for errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		for errors.Is(err, context.DeadlineExceeded) || spanner.ErrCode(err) == codes.DeadlineExceeded {
 			done, err = pending.Do(ctx, ref, p)
 		}
 		if err != nil || !done {

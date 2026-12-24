@@ -644,11 +644,11 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     two_lines = [*one_in_totals, _diff("gwa-2", of, instance="inst-a1")]
     assert _day(two_lines, of)["wrong"] == {"differs": 2}
 
-    # A post-day differs line (timestamped after END) counts for nothing.
+    # One more than ten minutes after the day counts for nothing.
     post = [
         *base,
-        _line(END + 5 * MINUTE, "a1", of=of, same=1002, differs=1),
-        _diff("gwa-post", of, instance="inst-a1", at=END + 5 * MINUTE),
+        _line(END + 12 * MINUTE, "a1", of=of, same=1002, differs=1),
+        _diff("gwa-post", of, instance="inst-a1", at=END + 11 * MINUTE),
     ]
     assert _day(post, of, served=_served_for(base, of))["counts"]
 
@@ -672,22 +672,21 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert found4["whole"] and not found4["counts"]
     assert found4["wrong"] == {"differs": 1}
 
-    # Finding 11 / C2: a differs 5 minutes before midnight, already counted in
-    # the last pre-midnight totals, whose individual line remains in the 10-min
-    # pre-day padding, must NOT spoil the next day.
+    # Finding 11 / C2: a differs more than ten minutes before the day, already
+    # counted in the last totals before it, must NOT spoil the day.
     pre_day_totals = _served("a1", of, got=1200, differs=1)
     pre_day_totals[0] = _line(START - MINUTE, "a1", of=of, same=0, differs=1)
     pre_day_totals[1] = _line(START + MINUTE, "a1", of=of, same=1, differs=1)
     finding11 = [
         *pre_day_totals,
-        _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 5 * MINUTE),
+        _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 11 * MINUTE),
     ]
     found11 = _day(finding11, of, served=_served_for(pre_day_totals, of))
     assert found11["whole"] and found11["counts"] and found11["wrong"] == {}
 
     # A pre-day differs on another instance with no totals lines also counts for nothing.
     found11_other = _day(
-        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE)],
+        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 11 * MINUTE)],
         of,
         served=_served_for(base, of),
     )
@@ -753,8 +752,8 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
 
 @pytest.mark.parametrize("of", ["settle", "heartbeat"])
 def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> None:
-    """Finding 5 / C8: every in-day test is start <= t < end with millisecond
-    flooring, so an event 500 us after midnight belongs only to the next day."""
+    """Finding 5 / C8: every in-day test but that of a difference is start <= t < end,
+    with millisecond flooring. A difference near midnight is of both days."""
     next_start, next_end = END, END + DAY
     # Two consecutive clean days for one process.
     day1_lines = _served("a1", of, got=1002)
@@ -765,7 +764,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
         _line(next_end + MINUTE, "a1", of=of, same=2003),
     ]
     # Exact Finding 5 reproducer: 500 microseconds after midnight (END + 0.5 ms),
-    # floored to END. Must NOT spoil Day 1, and MUST spoil Day 2.
+    # floored to END. It spoils both days.
     end_plus_500us = (
         dt.datetime.fromtimestamp(END / 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%S") + ".000500Z"
     )
@@ -773,17 +772,19 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     diff_name = comparison_day.DIFF_LINE[of]
     diff_after_midnight = f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us\n"
     d1, _ = comparison_day.day([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
-    assert d1["whole"] and d1["counts"] and d1["wrong"] == {}
+    assert d1["whole"] and not d1["counts"] and d1["wrong"] == {"differs": 1}
     d2_served = {"inst-a1": [next_start + 5 * MINUTE]}
     d2, _ = comparison_day.day([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
     assert d2["whole"] and not d2["counts"] and d2["wrong"] == {"differs": 1}
 
-    # A difference 1 ms before midnight belongs to Day 1 and NOT Day 2.
+    # So does one 1 ms before midnight, and without one both days count.
     diff_before_midnight = _diff("gwa-end-minus-1", of, instance="inst-a1", at=END - 1)
     d1_hit, _ = comparison_day.day([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1_hit["whole"] and not d1_hit["counts"] and d1_hit["wrong"] == {"differs": 1}
-    d2_clean, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
-    assert d2_clean["whole"] and d2_clean["counts"] and d2_clean["wrong"] == {}
+    d2_hit, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
+    assert d2_hit["whole"] and not d2_hit["counts"] and d2_hit["wrong"] == {"differs": 1}
+    assert comparison_day.day(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
+    assert comparison_day.day(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
 
     # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
     d1_served_end, _ = comparison_day.day(
@@ -811,32 +812,32 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
 
 
 @pytest.mark.parametrize("of", sorted(METRIC))
-def test_a_difference_after_midnight_of_a_stop_before_it_counts_against_the_day(of: str) -> None:
-    """A process ended by force has no line after the day, so what it had in
-    flight at midnight is only known by the line of its difference."""
-    lines = [
-        *_served("a1", of, got=1200),
-        _line(END - 90_000, "b2", of=of, same=30), _line(END - 30_000, "b2", of=of, same=40),
-    ]
-    served = {**_served_for(lines, of), "inst-b2": [END - 30_000, END - 100]}
-    assert _day(lines, of, explained=("b2",), served=served)["counts"]
-
-    late = _diff("gwa-late", of, instance="inst-b2", at=END + 1)
-    found = _day([*lines, late], of, explained=("b2",), served=served)
-    assert found["wrong"] == {"differs": 1} and not found["counts"]
-    # One on an instance whose process reported after the day is of the next day.
-    other = _diff("gwa-late", of, instance="inst-a1", at=END + 2 * MINUTE)
-    assert _day([*lines, other], of, explained=("b2",), served=served)["counts"]
-    # So is one that comes once another process of the instance speaks.
-    again = [
-        *lines, _line(END + MINUTE, "c3", of=of, instance="inst-b2", same=0),
-        _line(END + 3 * MINUTE, "c3", of=of, instance="inst-b2", same=1, differs=1),
-        _diff("gwa-late", of, instance="inst-b2", at=END + 2 * MINUTE),
-    ]
-    assert _day(again, of, explained=("b2",), served=served)["counts"]
-    # And one that comes later than any report of the stopped process could.
-    long_after = _diff("gwa-late", of, instance="inst-b2", at=END + 10 * MINUTE)
-    assert _day([*lines, long_after], of, explained=("b2",), served=served)["counts"]
+def test_a_difference_within_ten_minutes_of_the_day_counts_against_it(of: str) -> None:
+    """A process ended by force says nothing of what it had in flight, so whose day a
+    difference so near is of cannot be told, whatever else is known of its instance."""
+    whole = _served("a1", of, got=1200)
+    near = (START - comparison_day.SILENT, START - 1, END + 1, END + comparison_day.SILENT)
+    # A clean report, then an explained stop, with and without a sampled request after it;
+    # one in the day whose request came before it; and a process that never reported, its
+    # instance's next one having done so since.
+    stopped = [_line(END - 90_000, "b2", of=of, same=30), _line(END - 30_000, "b2", of=of, same=40)]
+    opening = [_line(START - 30_000, "b2", of=of, same=5)]
+    replaced = [_line(END + 90_000, "c3", of=of, instance="inst-b2", same=0)]
+    for lines, times in (
+        (stopped, [END - 30_000, END - 100]),
+        (stopped, [END - 30_000]),
+        (opening, [START + 500]),
+        (replaced, [END - 100]),
+    ):
+        served = {**_served_for(whole, of), "inst-b2": times}
+        clean = _day([*whole, *lines], of, explained=("b2",), served=served)
+        assert clean["counts"], (lines, times)
+        for at in near:
+            found = _day([*whole, *lines, _diff("gwa-near", of, instance="inst-b2", at=at)], of, explained=("b2",), served=served)
+            assert found["wrong"] == {"differs": 1} and not found["counts"], (lines, times, at)
+        for at in (START - comparison_day.SILENT - 1, END + comparison_day.SILENT + 1):
+            far = [*whole, *lines, _diff("gwa-far", of, instance="inst-b2", at=at)]
+            assert _day(far, of, explained=("b2",), served=served)["counts"], (lines, times, at)
 
 
 @pytest.mark.parametrize("name", ["settle_apart", "settle_differs"])
@@ -1055,7 +1056,7 @@ RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"^fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1129,7 +1130,12 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     assert blocks == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
     assert f'jsonPayload.MESSAGE:"metric={comparison_day.METRIC["settle"]}"' in NODES_LINES
     apart_line = comparison_day.APART_LINE["settle"].replace(".", "[.]")
-    assert f'jsonPayload.MESSAGE=~"^{apart_line} "' in NODES_LINES
+    # The node's logger puts the time before an apart line, and nothing before a difference.
+    (apart_filter,) = re.findall(r'jsonPayload[.]MESSAGE=~"([^"]*settle_apart )"', NODES_LINES)
+    assert apart_filter == f"(^| ){apart_line} "
+    said = "fastpath.settle_apart process=a1 end=failed.busy number=1 authorization_id=gwa-1"
+    assert re.search(apart_filter, said) and re.search(apart_filter, f"2026/12/23 23:59:59 {said}")
+    assert not re.search(apart_filter, "fastpath.settle_record_members authorization_id=fastpath.settle_apart members=unread")
     # A difference pages, so its line is told from one that has the name in an id.
     differs = re.escape(comparison_day.DIFF_LINE["settle"]).replace("\\.", "[.]")
     assert f'jsonPayload.MESSAGE=~"^{differs} "' in NODES_LINES

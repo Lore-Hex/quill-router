@@ -85,8 +85,10 @@ What is checked:
   --apart). A difference counts against the day whether it ended strictly inside
   the window or between the lines on either side of a boundary (section 8.1):
   per instance, the day's differs is the untimestamped differs lines plus the
-  larger of its differs lines timestamped within [start, end) and the sum over
-  its active processes of close.totals["differs"] - had["differs"]. Totals also
+  larger of its differs lines timestamped from ten minutes before the day to ten
+  minutes after it (a process ended by force says nothing of what it had in
+  flight, so one so near is of both days) and the sum over its active processes
+  of close.totals["differs"] - had["differs"]. Totals also
   check for lost differs lines both strictly within [start, end) and across the
   closing span [had, close]. Explaining a stop never clears any of these.
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
@@ -827,32 +829,22 @@ def day(
                 else:
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
-    # A process ended by force has no line after the day by which what it had in
-    # flight ended, so what differs after the day's end counts against it until
-    # another process of its instance speaks, or a report would have been late.
-    after_stop: dict[str, int] = {}
-    for inst in served_in_day:
-        stops = [at for _, at in forced_by_instance.get(inst, ())]
-        if not stops and not any(line.at >= start for line in lines_by_instance.get(inst, [])):
-            stops = [served_in_day[inst][-1]]
-        for at in stops:
-            later = [said[0].at for process, said in totals.items() if instances[process] == inst and said[0].at > at]
-            after_stop[inst] = max(after_stop.get(inst, 0), min([at + SILENT, *later]))
-
     for inst in sorted(set(diffs) | set(totals_differs_by_instance) | set(within_differs_by_instance)):
         diff_entries = diffs.get(inst, set())
         untimestamped = [text for ts, text in diff_entries if ts is None]
         in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts < end]
+        # A process ended by force may have written one just past an end of the
+        # day, of a request within it, and no totals of it: so near, all count.
+        near = sum(ts is not None and start - SILENT <= ts <= end + SILENT for ts, _ in diff_entries)
         if not inst:
-            if untimestamped or in_day_diffs:
-                ends["differs"] += len(untimestamped) + len(in_day_diffs)
+            if untimestamped or near:
+                ends["differs"] += len(untimestamped) + near
             continue
-        unclosed = sum(ts is not None and end <= ts <= after_stop.get(inst, 0) for ts, _ in diff_entries)
         reported_span = totals_differs_by_instance.get(inst, 0)
         reported_within = within_differs_by_instance.get(inst, 0)
-        if (untimestamped or in_day_diffs) and inst not in lines_by_instance:
+        if (untimestamped or near) and inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        diff_total = len(untimestamped) + max(len(in_day_diffs) + unclosed, reported_span)
+        diff_total = len(untimestamped) + max(near, reported_span)
         if diff_total:
             ends["differs"] += diff_total
         if reported_within > len(in_day_diffs):

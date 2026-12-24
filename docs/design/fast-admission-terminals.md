@@ -2203,7 +2203,8 @@ day is twenty-four hours in a row, and it counts when:
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
   lines on either side of one counts against the day if it differs or failed,
-  and not towards its thousand. A process that started within the day is
+  and not towards its thousand; and a difference written within ten minutes of
+  either end counts against the day whatever the lines say. A process that started within the day is
   counted from nothing, whatever its first line has. Of a process whose totals
   stop without that last line, or that has none, it is not known how it ended
   (by force, or with its last line lost, or its writer never started), nor
