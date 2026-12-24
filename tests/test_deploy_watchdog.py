@@ -1622,6 +1622,7 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "negative-weight",
     "null-weight",
     "bool-weight",
+    "float-weight",
     "sum-under-100",
     "sum-over-100",
     "left-out-beside-50",
@@ -1671,6 +1672,8 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         weighted[:] = [{**weighted[0], "weight": None}, {**weighted[1], "weight": 100}]
     elif bad_case == "bool-weight":
         weighted[:] = [{**weighted[0], "weight": 99}, {**weighted[1], "weight": True}]
+    elif bad_case == "float-weight":
+        weighted[0]["weight"] = 50.0
     elif bad_case == "sum-under-100":
         weighted[0]["weight"] = 49
     elif bad_case == "sum-over-100":
@@ -1748,6 +1751,64 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         target_url="https://trustedrouter.com/internal/gateway/settle",
     )
     assert watchdog.control_plane_region(unversioned_settle, routes, {"europe-west4"}) is None
+
+
+def test_a_split_whose_first_backend_is_unreadable_asks_for_no_other(monkeypatch) -> None:
+    """A gcloud that does not start for the second would send every route to
+    Terraform's, and count a failed settle against a region."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    base_run = _gcloud(_split_url_map(50, 50), {"trusted-router-control-terminal-c1-backend": []})
+
+    def run(args, **kwargs):
+        if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+            raise OSError("gcloud did not start")
+        return base_run(args, **kwargs)
+
+    routes = watchdog.load_routes(run)
+    assert (routes.terminal, routes.unversioned_settle) == (watchdog.UNREADABLE, watchdog.UNREADABLE)
+
+
+def test_a_split_that_is_not_whole_has_no_backend_looked_up(monkeypatch) -> None:
+    """With no versioned rule, nothing else has asked for one before."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 49)
+    url_map["pathMatchers"][0]["pathRules"].pop(1)
+    run = _gcloud(url_map, {})
+    assert watchdog.load_routes(run).unversioned_settle == watchdog.UNREADABLE
+    assert [call[2] for call in run.calls] == ["url-maps"]
+
+
+@pytest.mark.parametrize("project", ["quill-cloud-proxy", "another"])
+@pytest.mark.parametrize(
+    ("link", "good"),
+    [
+        ("projects/PROJECT/global/backendServices/NAME", True),
+        ("https://www.googleapis.com/compute/v1/projects/PROJECT/global/backendServices/NAME", True),
+        ("https://compute.googleapis.com/compute/v1/projects/PROJECT/global/backendServices/NAME", True),
+        ("https://compute.example/compute/v1/projects/PROJECT/global/backendServices/NAME", False),
+        ("projects/PROJECT/regions/us-central1/backendServices/NAME", False),
+        ("projects/PROJECT/global/backendServices/x/NAME", False),
+        ("projects/not-PROJECT/global/backendServices/NAME", False),
+        ("NAME", False),
+    ],
+)
+def test_a_split_names_its_backends_in_the_forms_of_the_api(monkeypatch, project: str, link: str, good: bool) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    monkeypatch.setenv("PROJECT_ID", project)
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 50)
+    for entry in url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]:
+        name = entry["backendService"].rsplit("/", 1)[-1]
+        entry["backendService"] = link.replace("PROJECT", project).replace("NAME", name)
+    run = _gcloud(url_map, {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a")],
+    })
+    routes = watchdog.load_routes(run)
+    assert routes.terminal == "us-central1"
+    assert routes.unversioned_settle == ("us-central1" if good else watchdog.UNREADABLE)
 
 
 def test_missing_live_v1_settle_rule_still_makes_versioned_settle_inconclusive(monkeypatch, capsys) -> None:

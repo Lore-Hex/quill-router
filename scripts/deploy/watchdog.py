@@ -235,10 +235,16 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
             wanted = {f"projects/{project}/global/backendServices/{name}" for name in SPLIT_BACKENDS}
             if set(weights) != wanted or len(weighted) != len(wanted) or sum(weights.values()) != 100:
                 return UNREADABLE
-            split_regions = [describe_regions(link) for link, weight in weights.items() if weight]
-            if any(regions is None or len(regions) != 1 or regions != split_regions[0] for regions in split_regions):
-                return UNREADABLE
-            return next(iter(split_regions[0] or ()))
+            found: set[str] = set()
+            for link, weight in weights.items():
+                if weight == 0:
+                    continue
+                # The first that is wrong is enough: the next is not asked for.
+                regions = describe_regions(link)
+                if regions is None or len(regions) != 1 or (found and regions != found):
+                    return UNREADABLE
+                found = regions
+            return next(iter(found))
         return UNREADABLE
 
     url_map = describe("url-maps", "describe", URL_MAP_NAME)

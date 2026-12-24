@@ -623,6 +623,7 @@ def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests
         "duplicate-backend",
         "a-backend-again",
         "zero-weight-of-another-project",
+        "zero-weight-of-another-project-beside-the-edge",
         "weights-under-100",
         "weights-over-100",
         "negative-weight",
@@ -676,6 +677,12 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         entry.pop("weight", None)
         entry["backendService"] = entry["backendService"].replace("/quill-cloud-proxy/", "/another/")
         assert "/another/" in entry["backendService"]
+    elif bad_case == "zero-weight-of-another-project-beside-the-edge":
+        terminal, edge = settle_rule["routeAction"]["weightedBackendServices"]
+        del terminal["weight"]
+        terminal["backendService"] = terminal["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        assert "/another/" in terminal["backendService"]
+        edge["weight"] = 100
     elif bad_case == "weights-under-100":
         settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
     elif bad_case == "weights-over-100":

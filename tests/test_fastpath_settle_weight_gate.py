@@ -1011,6 +1011,9 @@ def test_configured_weight_replaces_measured_traffic_share(
         "one_left_out_of_50": _url_map_json(50, 0),
         "null_weight": _url_map_json(100, None, zero_left_out=False),
         "bool_weight": _url_map_json(True, 99),  # type: ignore[arg-type]
+        "float_weight": _url_map_json(50.0, 50),  # type: ignore[arg-type]
+        "below_0": _url_map_json(-1, 101),
+        "over_100": _url_map_json(101, -1),
         "sum_over_100": _url_map_json(50, 51),
         "extra_key": _url_map_json(100),
         "extra_key_beside_weight": _url_map_json(50),
