@@ -89,6 +89,8 @@ from trusted_router.routing_snapshot_signing import (  # noqa: E402
 )
 from trusted_router.services.async_settle import Runtime  # noqa: E402
 from trusted_router.services.edge_policy_publisher import (  # noqa: E402
+    EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
+    EDGE_HEARTBEAT_MAX_BODY_BYTES,
     build_policy,
     edge_streams_on,
     settings_facts,
@@ -201,6 +203,10 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_edge_heartbeats=False,
         fastpath_edge_heartbeat_workspaces="",
         fastpath_edge_heartbeat_percent=0,
+        read_only=False,
+        rate_limit_enabled=False,
+        max_request_body_bytes=EDGE_HEARTBEAT_MAX_BODY_BYTES,
+        request_body_read_timeout_seconds=EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         fastpath_full_record=False,
         fastpath_marked_settles=False,
         fastpath_settle_followups=False,

@@ -1061,6 +1061,9 @@ type serviceSettleAdmitter struct {
 func (a *serviceSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
 	return frontdoor.Authorized{Status: frontdoor.Busy}
 }
+func (a *serviceSettleAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
+}
 func (a *serviceSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import datetime as dt
 import hashlib
 import importlib
 import inspect
 import json
+import re
 import textwrap
 import threading
 import time
@@ -19,8 +21,10 @@ import pytest
 
 import trusted_router.catalog as catalog
 from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.config import Settings
+from trusted_router.request_body_limit import RequestBodyLimitMiddleware
 from trusted_router.routes.internal import gateway
-from trusted_router.services import fastpath_frontdoor, shape_counts
+from trusted_router.services import edge_policy_publisher, fastpath_frontdoor, shape_counts
 from trusted_router.stage_d import (
     billing_pricing_snapshot,
     parse_pricing_snapshot,
@@ -153,6 +157,7 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
     "accept_actual_tokens_override_in_pricing",
     "accept_tiered_prompt_overrun_clamped",
     "refuse_tiered_prompt_overrun_exceeds_ceiling",
+    "accept_deadline_above_half_millisecond",
 })
 
 REQUIRED_PURE_CASES: frozenset[str] = frozenset({
@@ -236,6 +241,7 @@ STREAM_SCENARIOS: tuple[str, ...] = (
 REQUIRED_STREAM_CASES: frozenset[str] = frozenset({
     *(f"stream_{conv}_{scenario}" for conv in STREAM_CONVENTIONS for scenario in STREAM_SCENARIOS),
     "stream_first_heartbeat_gap_seq_2",
+    "stream_usage_regression",
 })
 
 
@@ -355,6 +361,18 @@ def test_edge_heartbeat_vectors_match_generator(vectors: Any) -> None:
 def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     data: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert data["generator"] == "scripts/fastpath/edge_heartbeat_vectors.py"
+    assert data["omitted_response_headers"] == ["date"]
+    assert data["max_request_body_bytes"] == Settings.model_fields["max_request_body_bytes"].default
+    timeout_vec = data["body_read_timeout"]
+    assert timeout_vec["status"] == 408
+    assert timeout_vec["request_headers"] == {"X-Request-Id": "hb-42"}
+    assert timeout_vec["response_body"] == (
+        '{"error":{"code":408,"message":"Request body timed out","type":"bad_request","source":"router"}}'
+    )
+    timeout_headers = timeout_vec["response_headers"]
+    assert timeout_headers["connection"] == "close"
+    assert timeout_headers["x-trustedrouter-request-id"] == "hb-42"
+    assert int(timeout_headers["content-length"]) == len(timeout_vec["response_body"].encode("utf-8"))
 
     hash_names = [c["name"] for c in data["hash_cases"]]
     verdict_names = [c["name"] for c in data["verdict_cases"]]
@@ -396,6 +414,37 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     clamped = verdict_by_name["accept_prompt_overrun_clamped_to_cap"]["expect"]
     assert clamped["running_micro"] > clamped["cap_micro"]
     assert clamped["clamped_running"] == clamped["cap_micro"]
+    required_middleware_headers = {
+        "content-length",
+        "content-type",
+        "referrer-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-trustedrouter-request-id",
+    }
+    assert required_middleware_headers <= set(timeout_headers), timeout_headers
+    saw_verdict_above_half_ms = False
+    for vc in data["verdict_cases"]:
+        exp = vc["expect"]
+        assert isinstance(exp["response_body"], str) and exp["response_body"], vc["name"]
+        headers = exp["response_headers"]
+        assert isinstance(headers, dict), vc["name"]
+        assert required_middleware_headers <= set(headers), (vc["name"], headers)
+        assert headers["x-trustedrouter-request-id"] == vc["request_headers"]["X-Request-Id"], vc["name"]
+        assert isinstance(vc["owner_deadline"], str) and vc["owner_deadline"], vc["name"]
+        if exp["accepted"]:
+            assert isinstance(exp["expires_at_ms"], int), vc["name"]
+            assert isinstance(exp.get("owner_ask"), dict), vc["name"]
+            parsed_dl = dt.datetime.fromisoformat(vc["owner_deadline"][:26] + "+00:00")
+            sub_ms_us = parsed_dl.microsecond % 1000
+            floored_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+            assert exp["expires_at_ms"] == floored_ms, (vc["name"], vc["owner_deadline"], exp["expires_at_ms"])
+            if sub_ms_us > 500:
+                saw_verdict_above_half_ms = True
+        else:
+            assert "owner_ask" not in exp, vc["name"]
+    assert saw_verdict_above_half_ms, "verdict_cases must include an accepted deadline above the half millisecond"
 
     # Every case or stream step whose label names a clamp, ceiling, budget, or
     # refusal boundary must match the actual computed values and refusal cause.
@@ -714,6 +763,8 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             assert exp["accepted"] is False and exp["reason"] == "endpoint_mismatch", (label, exp)
         if "stale" in leaf:
             assert exp["accepted"] is False and exp["reason"] == "stale_seq", (label, exp)
+        if "usage_regression" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "usage_regression", (label, exp)
         if "owner_refusal" in leaf:
             assert exp["accepted"] is False and exp["refusal_by"] == "owner", (label, exp)
         if "missing_prompt_limit" in leaf or "missing_output_limit" in leaf:
@@ -937,6 +988,9 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                     first_step, first_req = parsed_steps[i]
                     retry_step, retry_req = parsed_steps[i + 1]
                     assert first_step["request_body"] == retry_step["request_body"], (name, first_step["name"], retry_step["name"])
+                    assert first_step["owner_deadline"] != retry_step["owner_deadline"], (
+                        name, first_step["name"], retry_step["name"], first_step["owner_deadline"],
+                    )
                     assert first_step["expect"] == retry_step["expect"], (name, first_step["name"], retry_step["name"])
                     exp = first_step["expect"]
                     assert exp["accepted"] is True, (name, first_step["name"])
@@ -955,6 +1009,70 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     assert len(init_gap["steps"]) == 1
     assert init_gap["steps"][0]["expect"]["refusal_by"] == "owner"
     assert init_gap["steps"][0]["pre_owner"]["accepted"] is True
+
+    # Usage regression stream holds the third owner refusal rule (usage_regression).
+    usage_reg = by_name["stream_usage_regression"]
+    assert len(usage_reg["steps"]) == 2
+    assert usage_reg["steps"][0]["expect"]["accepted"] is True
+    assert usage_reg["steps"][1]["expect"]["refusal_by"] == "owner"
+    assert usage_reg["steps"][1]["expect"]["reason"] == "usage_regression"
+    assert usage_reg["steps"][1]["pre_owner"]["accepted"] is True
+
+    # Every verdict case and stream step carries Python's exact response bytes and headers,
+    # and every owner-asked case carries the unpacked POST /v1/heartbeat fields.
+    required_middleware_headers = {
+        "content-length",
+        "content-type",
+        "referrer-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-trustedrouter-request-id",
+    }
+    owner_reasons: set[str] = set()
+    saw_stream_above_half_ms = False
+    saw_distinct_stream_deadlines = False
+    saw_replay_distinct_deadline = False
+    for sc in stream_cases:
+        accepted_deadlines_ms: set[int] = set()
+        held_seq: int | None = None
+        held_hash = ""
+        held_deadline = ""
+        for step in sc["steps"]:
+            exp = step["expect"]
+            assert isinstance(exp["response_body"], str) and exp["response_body"], (sc["name"], step["name"])
+            headers = exp["response_headers"]
+            assert isinstance(headers, dict), (sc["name"], step["name"])
+            assert required_middleware_headers <= set(headers), (sc["name"], step["name"], headers)
+            assert headers["x-trustedrouter-request-id"] == step["request_headers"]["X-Request-Id"], (sc["name"], step["name"])
+            assert isinstance(step["owner_deadline"], str) and step["owner_deadline"], (sc["name"], step["name"])
+            if exp["accepted"]:
+                parsed_dl = dt.datetime.fromisoformat(step["owner_deadline"][:26] + "+00:00")
+                cand_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+                if held_seq == exp["seq"] and held_hash == exp["canonical_hash"]:
+                    orig_dl = dt.datetime.fromisoformat(held_deadline[:26] + "+00:00")
+                    orig_ms = int((orig_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+                    assert cand_ms != orig_ms, (sc["name"], step["name"], step["owner_deadline"], held_deadline)
+                    assert exp["expires_at_ms"] == orig_ms, (sc["name"], step["name"], held_deadline, exp["expires_at_ms"])
+                    saw_replay_distinct_deadline = True
+                else:
+                    held_seq = exp["seq"]
+                    held_hash = exp["canonical_hash"]
+                    held_deadline = step["owner_deadline"]
+                    assert exp["expires_at_ms"] == cand_ms, (sc["name"], step["name"], step["owner_deadline"], exp["expires_at_ms"])
+                    if parsed_dl.microsecond % 1000 > 500:
+                        saw_stream_above_half_ms = True
+                accepted_deadlines_ms.add(exp["expires_at_ms"])
+            if exp["accepted"] or exp["refusal_by"] == "owner":
+                assert isinstance(exp.get("owner_ask"), dict), (sc["name"], step["name"])
+            if exp["refusal_by"] == "owner":
+                owner_reasons.add(exp["reason"])
+        if len(accepted_deadlines_ms) >= 2:
+            saw_distinct_stream_deadlines = True
+    assert owner_reasons == fastpath_frontdoor.HOLD_RULES, owner_reasons
+    assert saw_stream_above_half_ms, "stream_cases must include an accepted deadline above the half millisecond"
+    assert saw_distinct_stream_deadlines, "stream_cases must include at least one stream with distinct accepted deadline milliseconds"
+    assert saw_replay_distinct_deadline, "stream_cases must include a replay with a distinct candidate deadline"
 
 
 def test_vector_generator_uses_no_real_wait_or_worker_thread(
@@ -1014,6 +1132,13 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     retry_sc["steps"].pop(3)
     with pytest.raises(AssertionError):
         _assert_stream_coverage(missing_retry)
+
+    # A replay that reuses its original candidate deadline must fail coverage.
+    same_replay_deadline = copy.deepcopy(data["stream_cases"])
+    same_sc = next(sc for sc in same_replay_deadline if sc["name"] == "stream_openai_retried_each_heartbeat")
+    same_sc["steps"][1]["owner_deadline"] = same_sc["steps"][0]["owner_deadline"]
+    with pytest.raises(AssertionError):
+        _assert_stream_coverage(same_replay_deadline)
 
     # A step labeled clamped whose running_micro does not exceed cap_micro must fail.
     bad_clamp = copy.deepcopy(data)
@@ -1245,3 +1370,76 @@ def test_vector_generator_ignores_real_monotonic_clock(vectors: Any, monkeypatch
     assert stream["steps"][0]["expect"]["status"] == 200
     assert len(seen_clocks) == 2
     assert all(c is not None and c is not time.monotonic for c in seen_clocks)
+
+
+def _eval_int_const(expr: str) -> int:
+    node = ast.parse(expr.strip(), mode="eval").body
+
+    def _walk(n: ast.AST) -> int:
+        if isinstance(n, ast.Constant) and type(n.value) is int:
+            return n.value
+        if isinstance(n, ast.BinOp):
+            left, right = _walk(n.left), _walk(n.right)
+            if isinstance(n.op, ast.LShift):
+                return left << right
+            if isinstance(n.op, ast.Mult):
+                return left * right
+            if isinstance(n.op, ast.Add):
+                return left + right
+        raise AssertionError(f"unsupported integer constant expression: {expr!r}")
+
+    return _walk(node)
+
+
+def _eval_go_duration_seconds(expr: str) -> float:
+    units = {
+        "Nanosecond": 1e-9,
+        "Microsecond": 1e-6,
+        "Millisecond": 1e-3,
+        "Second": 1.0,
+        "Minute": 60.0,
+        "Hour": 3600.0,
+    }
+    cleaned = expr.strip()
+    if cleaned in {f"time.{name}" for name in units}:
+        return units[cleaned.split(".", 1)[1]]
+    match = re.fullmatch(r"(.+?)\s*\*\s*time\.([A-Za-z]+)", cleaned)
+    assert match is not None and match.group(2) in units, f"unsupported Go duration expression: {expr!r}"
+    return float(_eval_int_const(match.group(1))) * units[match.group(2)]
+
+
+def test_go_heartbeat_body_limit_matches_python_default() -> None:
+    """Pin the Go edge and publisher heartbeat body limits to Python's default."""
+    py_limit = Settings.model_fields["max_request_body_bytes"].default
+    assert type(py_limit) is int
+    assert edge_policy_publisher.EDGE_HEARTBEAT_MAX_BODY_BYTES == py_limit
+
+    hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
+    match = re.search(r"^\s*maxHeartbeatBody\s*=\s*([^\n/]+)", hb_source, re.MULTILINE)
+    assert match is not None, "maxHeartbeatBody constant missing from fastpath/internal/edge/heartbeat.go"
+    go_limit = _eval_int_const(match.group(1))
+    assert go_limit == py_limit, (go_limit, py_limit)
+
+
+def test_go_heartbeat_body_read_timeout_matches_python_default() -> None:
+    """Pin the Go edge and publisher upload deadlines to Python's default."""
+    py_timeout = Settings.model_fields["request_body_read_timeout_seconds"].default
+    assert isinstance(py_timeout, (int, float))
+    mw_default = inspect.signature(RequestBodyLimitMiddleware.__init__).parameters["read_timeout_seconds"].default
+    assert mw_default == py_timeout
+    assert edge_policy_publisher.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS == py_timeout
+
+    hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
+    match = re.search(r"^\s*heartbeatBodyReadTimeout\s*=\s*([^\n/]+)", hb_source, re.MULTILINE)
+    assert match is not None, "heartbeatBodyReadTimeout constant missing from fastpath/internal/edge/heartbeat.go"
+    go_timeout = _eval_go_duration_seconds(match.group(1))
+    assert go_timeout == py_timeout, (go_timeout, py_timeout)
+
+
+def test_default_limit_checks_ignore_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exported TR_* overrides must not fail the default vector and constant checks."""
+    monkeypatch.setenv("TR_MAX_REQUEST_BODY_BYTES", "1048576")
+    monkeypatch.setenv("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "60")
+    test_edge_heartbeat_vectors_cover_all_rules_and_reasons()
+    test_go_heartbeat_body_limit_matches_python_default()
+    test_go_heartbeat_body_read_timeout_matches_python_default()
