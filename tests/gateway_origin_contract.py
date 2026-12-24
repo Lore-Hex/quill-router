@@ -11,7 +11,9 @@ PROVIDER_REGIONS = dict.fromkeys(
      "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
-CREDENTIAL_REGIONS = {(slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb")}
+CREDENTIAL_REGIONS = {
+    (slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines")
+}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),

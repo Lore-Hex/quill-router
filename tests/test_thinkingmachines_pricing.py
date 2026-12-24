@@ -623,11 +623,12 @@ def test_inkling_2_small_would_publish_with_an_open_weights_badge(
     } == {("thinkingmachines/Inkling-2-Small:peft:262144", 262_144)}
 
 
-def test_tinker_inkling_2_routes_are_held_out_of_routing_and_probes() -> None:
-    # QUILL-ROUTER-FD: Tinker rejects TR's key for Inkling 2 Small, so
-    # customer requests failed. Inkling 2 Mini starts under the same hold
-    # because TR's key has never been shown to serve it. Both stay out of
-    # routing until the access canary passes; the siblings keep serving.
+def test_tinker_inkling_2_routes_are_published_and_in_probe_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # 2026-12-24: both Inkling 2 rows returned HTTP 200 on the new Tinker key,
+    # so their access holds are lifted. First-gen Inkling retired on 2026-12-14
+    # and remains neither probed nor routed.
     from trusted_router.catalog import endpoints_for_model
     from trusted_router.synthetic.probes import rotation_candidates
 
@@ -635,41 +636,90 @@ def test_tinker_inkling_2_routes_are_held_out_of_routing_and_probes() -> None:
         row["id"]: row
         for row in json.loads(thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
     }
-    for model_id, reason in thinkingmachines.OPERATOR_HOLDS.items():
-        assert rows[model_id]["routable"] is False
-        assert rows[model_id]["routable_reason"] == reason == "provider-access-unavailable"
-        # The hold is on TR's Tinker access, not on the model: other
-        # providers' routes for it are admitted on their own merits.
-        assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(model_id))
-    assert thinkingmachines.OPERATOR_HOLDS.keys() == {
-        "thinkingmachines/inkling-2-mini",
-        "thinkingmachines/inkling-2-small",
-    }
+    assert thinkingmachines.OPERATOR_HOLDS == {}
 
-    probed = rotation_candidates().get("thinkingmachines", [])
-    assert "thinkingmachines/inkling-2-small" not in probed
-    assert "thinkingmachines/inkling-2-mini" not in probed
-    for sibling in ("thinkingmachines/inkling", "thinkingmachines/inkling-small"):
-        # No operator hold on a sibling. The refresh's own unserved-route hold
-        # is a different, self-lifting decision.
-        held_unserved = row_taken_down_by_refresh(rows[sibling])
-        assert "routable" not in rows[sibling] or held_unserved
-        if provider_lifecycle.provider_model_retired("thinkingmachines", sibling):
-            # First-gen Inkling retires on 2026-12-14; it is neither probed nor routed.
-            assert sibling not in probed
-            assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(sibling))
-            continue
-        if held_unserved:
-            # While that hold lasts the sibling is not probed and has no route
-            # on TrustedRouter's Tinker access.
-            assert sibling not in probed
+    expected_live = {
+        "thinkingmachines/inkling-2-mini": "thinkingmachines/Inkling-2-Mini:peft:262144",
+        "thinkingmachines/inkling-2-small": "thinkingmachines/Inkling-2-Small:peft:262144",
+        "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
+    }
+    initial_probed = rotation_candidates().get("thinkingmachines", [])
+    for model_id, upstream_id in expected_live.items():
+        row = rows[model_id]
+        held_by_refresh = row_taken_down_by_refresh(row)
+        assert "routable" not in row or held_by_refresh
+        assert row.get("routable_reason") != thinkingmachines.ACCESS_HOLD_REASON
+        if held_by_refresh:
+            assert model_id not in initial_probed
             assert not any(
                 e.provider == "thinkingmachines" and e.usage_type == "Credits"
-                for e in endpoints_for_model(sibling)
+                for e in endpoints_for_model(model_id)
             )
-            continue
-        assert sibling in probed
-        assert any(e.provider == "thinkingmachines" for e in endpoints_for_model(sibling))
+            serve_committed_route(
+                monkeypatch,
+                tmp_path / model_id.replace("/", "_"),
+                f"{model_id}@thinkingmachines/prepaid",
+            )
+        tinker = [e for e in endpoints_for_model(model_id) if e.provider == "thinkingmachines"]
+        assert {e.upstream_id for e in tinker} == {upstream_id}
+        assert {e.usage_type for e in tinker} == {"Credits", "BYOK"}
+        assert model_id in rotation_candidates().get("thinkingmachines", [])
+
+    retired = "thinkingmachines/inkling"
+    assert provider_lifecycle.provider_model_retired("thinkingmachines", retired)
+    assert retired not in rotation_candidates().get("thinkingmachines", [])
+    assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(retired))
+
+
+@pytest.mark.parametrize("model_id", [
+    "thinkingmachines/inkling-2-small",
+    "thinkingmachines/inkling-2-mini",
+    "thinkingmachines/inkling-small",
+    "z-ai/glm-5.3",
+])
+def test_thinkingmachines_prepaid_routes_are_gcp_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_id: str,
+) -> None:
+    # 2026-12-24: Thinking Machines' replacement key is in GCP Secret Manager
+    # only; the sealed AWS and Azure gateway bundles still hold the rejected key.
+    from trusted_router.authorize_candidates import available_from_gateway
+    from trusted_router.catalog_deployment import apply_gateway_admission_holds
+    from trusted_router.provider_contracts import credential_available_from_gateway_region
+    from trusted_router.routing_snapshot import _gateway_regions
+
+    gcp_regions = ("europe-west4", "us-central1", "us-east4", "us-west1")
+    other_regions = ("aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast")
+
+    prepaid_id = f"{model_id}@thinkingmachines/prepaid"
+    byok_id = f"{model_id}@thinkingmachines/byok"
+    serve_committed_route(monkeypatch, tmp_path / model_id.replace("/", "_"), prepaid_id)
+    prepaid = MODEL_ENDPOINTS[prepaid_id]
+    byok = MODEL_ENDPOINTS[byok_id]
+
+    assert _gateway_regions(prepaid).only == gcp_regions
+    assert _gateway_regions(prepaid).requires_explicit_origin
+    assert _gateway_regions(byok).only is None
+    assert not _gateway_regions(byok).requires_explicit_origin
+
+    for region in gcp_regions:
+        assert credential_available_from_gateway_region("thinkingmachines", "Credits", region)
+        assert available_from_gateway(prepaid, body_region=region, region="us-central1")
+        assert available_from_gateway(byok, body_region=region, region="us-central1")
+
+    for region in (*other_regions, "", None):
+        assert not credential_available_from_gateway_region("thinkingmachines", "Credits", region)
+        assert not available_from_gateway(prepaid, body_region=region, region="us-central1")
+        assert credential_available_from_gateway_region("thinkingmachines", "BYOK", region)
+        assert available_from_gateway(byok, body_region=region, region="us-central1")
+
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+    for region in (*gcp_regions, *other_regions):
+        monkeypatch.setenv("TR_SERVING_REGION", region)
+        endpoints = {prepaid.id: prepaid, byok.id: byok}
+        apply_gateway_admission_holds({}, endpoints)
+        assert (prepaid.id in endpoints) == (region in gcp_regions), region
+        assert byok.id in endpoints, region
 
 
 NEBIUS_INKLING_2_SMALL_ROW = {
@@ -721,15 +771,14 @@ DEEPINFRA_INKLING_2_SMALL_ROW = {
 }
 
 
-def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_liberty_4_1(
+def test_third_party_inkling_2_small_routes_serve_alongside_tinker_and_join_liberty_4_1(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     # Thinking Machines published Inkling 2 Small's weights on Hugging Face on
     # 2026-11-12 (Apache-2.0, ungated), and Nebius and Cloudflare Workers AI
-    # began serving it at 1M context. Their routes publish like any provider
-    # route: the Tinker access hold belongs to TR's Tinker key, not to the
-    # model. The same day Joseph gave it the open-weights badge and put it on
-    # a new Liberty 4.1 panel; every other Liberty id keeps its members.
+    # began serving it at 1M context. Their routes publish alongside Tinker's
+    # 256K route. The same day Joseph gave it the open-weights badge and put it
+    # on a new Liberty 4.1 panel; every other Liberty id keeps its members.
     from trusted_router.catalog import (
         endpoints_for_model,
         meta_candidate_models,
@@ -738,11 +787,14 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
 
     model = MODELS["thinkingmachines/inkling-2-small"]
     # Judge the pinned third-party routes, not whichever providers the live
-    # manifests list today: drop the live third-party routes for the model.
-    # The Tinker route stays, so its hold is still checked on live data.
+    # manifests list today: drop the live third-party routes for the model,
+    # keeping Tinker's committed route (reviving it only if taken down by refresh).
     for endpoint_id, endpoint in list(MODEL_ENDPOINTS.items()):
         if endpoint.model_id == model.id and endpoint.provider != "thinkingmachines":
             monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    serve_committed_route(
+        monkeypatch, tmp_path / "tinker", "thinkingmachines/inkling-2-small@thinkingmachines/prepaid"
+    )
     serve_manifest_rows(monkeypatch, tmp_path, "nebius", [NEBIUS_INKLING_2_SMALL_ROW])
     serve_manifest_rows(monkeypatch, tmp_path, "cloudflare-workers-ai", [CLOUDFLARE_INKLING_2_SMALL_ROW])
 
@@ -756,7 +808,7 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
 
     assert ("nebius", "thinkingmachines/Inkling-2-Small", 1_048_576) in routes
     assert ("cloudflare-workers-ai", "@cf/thinkingmachines/inkling-2-small", 1_048_576) in routes
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Small:peft:262144", 262_144) in routes
     assert model_open_weights(model)
     liberty = [model_id for model_id in MODELS if "liberty" in model_id.lower()]
     assert "trustedrouter/liberty-4.1" in liberty
@@ -782,7 +834,7 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
     routes = current_routes()
     assert ("deepinfra", "thinkingmachines/Inkling-2-Small", 1_048_576) in routes
     assert PROVIDERS["deepinfra"].provider_headquarters_country == "US"
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Small:peft:262144", 262_144) in routes
 
 
 # Tinker's paid 256K sampler row for Inkling 2 Mini (models.json, 2026-11-25):
@@ -861,18 +913,21 @@ def test_inkling_2_mini_would_publish_from_tinker_with_an_open_weights_badge(
     assert ":free" not in prepaid.upstream_id
 
 
-def test_third_party_inkling_2_mini_routes_serve_while_tinker_is_held_and_join_no_combo(
+def test_third_party_inkling_2_mini_routes_serve_alongside_tinker_and_join_no_combo(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     # DeepInfra and io.net list Inkling 2 Mini publicly with prices; their
-    # routes publish on their own merits while Tinker's stays held. Nothing
-    # puts it in a combo: no TrustedRouter meta model has it as a candidate.
+    # routes publish alongside Tinker's 256K route. Nothing puts it in a combo:
+    # no TrustedRouter meta model has it as a candidate.
     from trusted_router.catalog import META_MODEL_IDS, endpoints_for_model, meta_candidate_models
 
     model_id = "thinkingmachines/inkling-2-mini"
     for endpoint_id, endpoint in list(MODEL_ENDPOINTS.items()):
         if endpoint.model_id == model_id and endpoint.provider != "thinkingmachines":
             monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    serve_committed_route(
+        monkeypatch, tmp_path / "tinker", "thinkingmachines/inkling-2-mini@thinkingmachines/prepaid"
+    )
     serve_manifest_rows(monkeypatch, tmp_path, "deepinfra", [DEEPINFRA_INKLING_2_MINI_ROW])
     serve_manifest_rows(monkeypatch, tmp_path, "io-net", [IO_NET_INKLING_2_MINI_ROW])
     model = MODELS[model_id]
@@ -883,7 +938,7 @@ def test_third_party_inkling_2_mini_routes_serve_while_tinker_is_held_and_join_n
     }
     assert ("deepinfra", "thinkingmachines/Inkling-2-Mini", 1_048_576) in routes
     assert ("io-net", "thinkingmachines/inkling-2-mini", 262_144) in routes
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Mini:peft:262144", 262_144) in routes
     assert META_MODEL_IDS
     for meta_id in META_MODEL_IDS:
         assert model_id not in {candidate.id for candidate in meta_candidate_models(meta_id)}
