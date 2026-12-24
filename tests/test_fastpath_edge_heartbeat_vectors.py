@@ -22,8 +22,9 @@ import pytest
 import trusted_router.catalog as catalog
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
+from trusted_router.request_body_limit import RequestBodyLimitMiddleware
 from trusted_router.routes.internal import gateway
-from trusted_router.services import fastpath_frontdoor, shape_counts
+from trusted_router.services import edge_policy_publisher, fastpath_frontdoor, shape_counts
 from trusted_router.stage_d import (
     billing_pricing_snapshot,
     parse_pricing_snapshot,
@@ -1346,14 +1347,46 @@ def _eval_int_const(expr: str) -> int:
     return _walk(node)
 
 
+def _eval_go_duration_seconds(expr: str) -> float:
+    units = {
+        "Nanosecond": 1e-9,
+        "Microsecond": 1e-6,
+        "Millisecond": 1e-3,
+        "Second": 1.0,
+        "Minute": 60.0,
+        "Hour": 3600.0,
+    }
+    cleaned = expr.strip()
+    if cleaned in {f"time.{name}" for name in units}:
+        return units[cleaned.split(".", 1)[1]]
+    match = re.fullmatch(r"(.+?)\s*\*\s*time\.([A-Za-z]+)", cleaned)
+    assert match is not None and match.group(2) in units, f"unsupported Go duration expression: {expr!r}"
+    return float(_eval_int_const(match.group(1))) * units[match.group(2)]
+
+
 def test_go_heartbeat_body_limit_matches_python_default() -> None:
-    """Pin the Go edge heartbeat body limit to Python's default request body limit."""
+    """Pin the Go edge and publisher heartbeat body limits to Python's default."""
     py_limit = Settings(_env_file=None).max_request_body_bytes
     assert py_limit == Settings.model_fields["max_request_body_bytes"].default
+    assert edge_policy_publisher.EDGE_HEARTBEAT_MAX_BODY_BYTES == py_limit
 
     hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
     match = re.search(r"^\s*maxHeartbeatBody\s*=\s*([^\n/]+)", hb_source, re.MULTILINE)
     assert match is not None, "maxHeartbeatBody constant missing from fastpath/internal/edge/heartbeat.go"
     go_limit = _eval_int_const(match.group(1))
     assert go_limit == py_limit, (go_limit, py_limit)
-    assert "maxBody" not in hb_source, "heartbeat.go must use maxHeartbeatBody, not maxBody"
+
+
+def test_go_heartbeat_body_read_timeout_matches_python_default() -> None:
+    """Pin the Go edge and publisher upload deadlines to Python's default."""
+    py_timeout = Settings(_env_file=None).request_body_read_timeout_seconds
+    assert py_timeout == Settings.model_fields["request_body_read_timeout_seconds"].default
+    mw_default = inspect.signature(RequestBodyLimitMiddleware.__init__).parameters["read_timeout_seconds"].default
+    assert mw_default == py_timeout
+    assert edge_policy_publisher.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS == py_timeout
+
+    hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
+    match = re.search(r"^\s*heartbeatBodyReadTimeout\s*=\s*([^\n/]+)", hb_source, re.MULTILINE)
+    assert match is not None, "heartbeatBodyReadTimeout constant missing from fastpath/internal/edge/heartbeat.go"
+    go_timeout = _eval_go_duration_seconds(match.group(1))
+    assert go_timeout == py_timeout, (go_timeout, py_timeout)

@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,13 +31,17 @@ const (
 	defaultHeartbeatAtOnce     = 256
 	defaultHeartbeatReadWithin = time.Second
 	defaultHeartbeatCacheSize  = 8192
-	// maxHeartbeatBody matches Python's default Settings.max_request_body_bytes
-	// (4 MiB in src/trusted_router/config.py); larger bodies pass to Python for 413.
-	maxHeartbeatBody      = 4 << 20
-	maxHeartbeatResponse  = 64 << 10
-	maxHeartbeatReasons   = 64
-	heartbeatsTotalPrefix = "fastpath edge heartbeats total: metric=edge_heartbeats "
-	heartbeatAnswerWait   = 30 * time.Second
+	// maxHeartbeatBody and heartbeatBodyReadTimeout match Python's default
+	// Settings.max_request_body_bytes (4 MiB) and
+	// Settings.request_body_read_timeout_seconds (30 s) in
+	// src/trusted_router/config.py. Larger bodies pass to Python for 413, and
+	// slower uploads return 408.
+	maxHeartbeatBody         = 4 << 20
+	heartbeatBodyReadTimeout = 30 * time.Second
+	maxHeartbeatResponse     = 64 << 10
+	maxHeartbeatReasons      = 64
+	heartbeatsTotalPrefix    = "fastpath edge heartbeats total: metric=edge_heartbeats "
+	heartbeatAnswerWait      = 30 * time.Second
 
 	// maxHeartbeatLineQueued bounds the async diff-line journal queue, matching
 	// maxSettleApartQueued so a slow journal never blocks heartbeat comparisons.
@@ -231,6 +238,16 @@ func (c *heartbeatRowCache) leaveFlight(id string, f *heartbeatFlight) {
 	c.mu.Unlock()
 	if cancelNow {
 		f.cancel()
+	}
+}
+
+// upgrade replaces the cached row for id with upgraded only when the entry
+// still holds prev, so a concurrent invalidation or replacement is preserved.
+func (c *heartbeatRowCache) upgrade(id string, prev, upgraded *edgeheartbeat.Row) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[id]; ok && e.row == prev {
+		e.row = upgraded
 	}
 }
 
@@ -802,7 +819,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 		}
 	}()
 
-	if r.ContentLength > maxHeartbeatBody {
+	if r.ContentLength > maxBody {
 		defer req.finish("-", 0, "failed.body", "")
 		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)), pass)
 		return true
@@ -827,9 +844,10 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 		return true
 	}
 
-	admitter := e.Admitter()
-	if admitter != nil && (hbRules.AnswerWorkspaces != nil || hbRules.AnswerPercent != nil) {
-		return e.handleHeartbeatAnswer(w, r, pass, hp, pol, admitter, hasBoot, proxyVerdict, req, &slot, &handedOff)
+	if hbRules.AnswerWorkspaces != nil || hbRules.AnswerPercent != nil {
+		if admitter := e.Admitter(); admitter != nil {
+			return e.handleHeartbeatAnswer(w, r, pass, hp, pol, admitter, hasBoot, proxyVerdict, req, &slot, &handedOff)
+		}
 	}
 
 	var bootHeaders []string
@@ -885,7 +903,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 
 	tap := &settleBodyTap{
 		rc:     r.Body,
-		limit:  maxHeartbeatBody,
+		limit:  maxBody,
 		length: r.ContentLength,
 		slot:   slot,
 		onDrop: job.abandon,
@@ -964,10 +982,64 @@ func heartbeatRequestID(h http.Header) string {
 	return hex.EncodeToString(b[:])
 }
 
-func writeHeartbeatAnswer(w http.ResponseWriter, reqHeader http.Header, rep edgeheartbeat.Reply) {
+func writeHeartbeatAnswer(w http.ResponseWriter, reqHeader http.Header, rep edgeheartbeat.Reply) bool {
 	rep.WriteHeaders(w.Header(), heartbeatRequestID(reqHeader))
 	w.WriteHeader(rep.Status)
-	_, _ = w.Write(rep.Body)
+	n, err := w.Write(rep.Body)
+	if err != nil || n < len(rep.Body) {
+		return false
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	return true
+}
+
+// readHeartbeatBody reads up to limit+1 bytes of r.Body within timeout,
+// matching Python's total upload deadline on RequestBodyLimitMiddleware.
+func readHeartbeatBody(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) (body []byte, timedOut bool, err error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, false, nil
+	}
+	deadline := time.Now().Add(timeout)
+	rc := http.NewResponseController(w)
+	if dlErr := rc.SetReadDeadline(deadline); dlErr == nil {
+		body, err = io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if err != nil {
+			var netErr net.Error
+			if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				return nil, true, err
+			}
+			_ = rc.SetReadDeadline(time.Time{})
+			return nil, false, err
+		}
+		_ = rc.SetReadDeadline(time.Time{})
+		return body, false, nil
+	}
+	// Fall back to closing r.Body on timeout when w does not support SetReadDeadline.
+	var (
+		mu      sync.Mutex
+		done    bool
+		expired bool
+	)
+	timer := time.AfterFunc(timeout, func() {
+		mu.Lock()
+		if !done {
+			expired = true
+			_ = r.Body.Close()
+		}
+		mu.Unlock()
+	})
+	body, err = io.ReadAll(io.LimitReader(r.Body, limit+1))
+	mu.Lock()
+	done = true
+	wasExpired := expired
+	mu.Unlock()
+	timer.Stop()
+	if err != nil {
+		return nil, wasExpired, err
+	}
+	return body, false, nil
 }
 
 func (e *Edge) forwardHeartbeatBody(w http.ResponseWriter, r *http.Request, ctx context.Context, body []byte, pass *passTrace) {
@@ -1005,6 +1077,7 @@ func (e *Edge) compareBufferedHeartbeat(
 	preRawRow store.SettleRow,
 	preRowFound bool,
 	preRowStatus edgeheartbeat.RowStatus,
+	preRowFromCache bool,
 	preRowErr error,
 	preRowCanceled bool,
 ) {
@@ -1012,30 +1085,31 @@ func (e *Edge) compareBufferedHeartbeat(
 	jobCtx, cancelJob := context.WithCancel(context.WithoutCancel(r.Context()))
 	stopReqCancel := context.AfterFunc(r.Context(), cancelJob)
 	job := &heartbeatJob{
-		ctx:            jobCtx,
-		cancel:         cancelJob,
-		arrivedAt:      at,
-		edge:           e,
-		method:         r.Method,
-		path:           path,
-		hasBoot:        hasBoot,
-		bootHeaders:    bootHeaders,
-		body:           body,
-		preParsed:      preParsed,
-		preRowLoaded:   preRowLoaded,
-		preRow:         preRow,
-		preRawRow:      preRawRow,
-		preRowFound:    preRowFound,
-		preRowStatus:   preRowStatus,
-		preRowErr:      preRowErr,
-		preRowCanceled: preRowCanceled,
-		policy:         hp,
-		pol:            pol,
-		snapshot:       hs,
-		traceID:        h.traceID(r.Header),
-		req:            req,
-		slot:           slot,
-		answer:         make(chan heartbeatAnswer, 1),
+		ctx:             jobCtx,
+		cancel:          cancelJob,
+		arrivedAt:       at,
+		edge:            e,
+		method:          r.Method,
+		path:            path,
+		hasBoot:         hasBoot,
+		bootHeaders:     bootHeaders,
+		body:            body,
+		preParsed:       preParsed,
+		preRowLoaded:    preRowLoaded,
+		preRow:          preRow,
+		preRawRow:       preRawRow,
+		preRowFound:     preRowFound,
+		preRowStatus:    preRowStatus,
+		preRowFromCache: preRowFromCache,
+		preRowErr:       preRowErr,
+		preRowCanceled:  preRowCanceled,
+		policy:          hp,
+		pol:             pol,
+		snapshot:        hs,
+		traceID:         h.traceID(r.Header),
+		req:             req,
+		slot:            slot,
+		answer:          make(chan heartbeatAnswer, 1),
 	}
 	slot.add()
 	*handedOff = true
@@ -1048,7 +1122,17 @@ func (e *Edge) compareBufferedHeartbeat(
 	}()
 	ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 	ctx = context.WithValue(ctx, heartbeatJobKey{}, job)
+	var busy *heartbeatBusy
+	if preParsed == nil {
+		// The edge could not identify the authorization, so drop cached rows on
+		// any non-accept or unobserved response as the busy path does.
+		busy = &heartbeatBusy{}
+		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
+	}
 	e.forwardHeartbeatBody(w, r, ctx, body, pass)
+	if busy != nil && !busy.observed.Load() {
+		h.cache.forgetAll()
+	}
 }
 
 func (e *Edge) handleHeartbeatAnswer(
@@ -1065,18 +1149,45 @@ func (e *Edge) handleHeartbeatAnswer(
 	handedOff *bool,
 ) bool {
 	h := e.heartbeats
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxHeartbeatBody+1))
+	if r.ContentLength > maxHeartbeatBody {
+		(*slot).release()
+		*slot = nil
+		defer req.finish("-", 0, "failed.body", "")
+		busy := &heartbeatBusy{}
+		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
+		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
+		e.forward(w, r.WithContext(ctx), pass)
+		if !busy.observed.Load() {
+			h.cache.forgetAll()
+		}
+		return true
+	}
+	body, timedOut, err := readHeartbeatBody(w, r, maxHeartbeatBody, heartbeatBodyReadTimeout)
 	if err != nil {
+		(*slot).release()
+		*slot = nil
 		req.finish("-", 0, "failed.body", "")
+		if timedOut {
+			w.Header().Set("Connection", "close")
+			answer(w, http.StatusRequestTimeout, "Request body timed out", "bad_request")
+			return true
+		}
 		answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
 		return true
 	}
 	if len(body) > maxHeartbeatBody {
+		(*slot).release()
+		*slot = nil
 		defer req.finish("-", 0, "failed.body", "")
+		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
+		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
 		out := r.Clone(ctx)
 		out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
 		e.forward(w, out, pass)
+		if !busy.observed.Load() {
+			h.cache.forgetAll()
+		}
 		return true
 	}
 	// Read the clock after the full body arrives so a policy or snapshot that
@@ -1109,7 +1220,7 @@ func (e *Edge) handleHeartbeatAnswer(
 		e.compareBufferedHeartbeat(
 			w, r, pass, at, body, hasBoot, bootHeaders, path, proxyVerdict,
 			hp, pol, hs, req, *slot, handedOff,
-			nil, false, nil, store.SettleRow{}, false, 0, nil, false,
+			nil, false, nil, store.SettleRow{}, false, 0, false, nil, false,
 		)
 		return true
 	}
@@ -1149,10 +1260,11 @@ func (e *Edge) handleHeartbeatAnswer(
 				e.forwardHeartbeatBody(w, r, ctx, body, pass)
 				return true
 			}
+			h.cache.upgrade(authID, row, upgraded)
 			row = upgraded
 		}
 		reply, answered, seenVerdict, end := h.answer(
-			r.Context(), e, r.Method, path, body, hasBoot, bootHeaders, parsed, row, fromCache, hp, pol, hs, admitter,
+			r.Context(), e, r.Method, path, body, hasBoot, bootHeaders, h.traceID(r.Header), parsed, row, fromCache, hp, pol, hs, admitter,
 		)
 		if answered {
 			if reply.Status >= http.StatusInternalServerError {
@@ -1160,7 +1272,11 @@ func (e *Edge) handleHeartbeatAnswer(
 			}
 			(*slot).release()
 			*slot = nil
-			writeHeartbeatAnswer(w, r.Header, reply)
+			if !writeHeartbeatAnswer(w, r.Header, reply) {
+				h.cache.forget(authID)
+				req.finish(authID, seq, "unwritten", "")
+				return true
+			}
 			req.finish(authID, seq, end, "")
 			return true
 		}
@@ -1177,7 +1293,7 @@ func (e *Edge) handleHeartbeatAnswer(
 	e.compareBufferedHeartbeat(
 		w, r, pass, at, body, hasBoot, bootHeaders, path, proxyVerdict,
 		hp, pol, hs, req, *slot, handedOff,
-		parsed, true, row, rawRow, found, rowStatus, readErr, preCanceled,
+		parsed, true, row, rawRow, found, rowStatus, fromCache, readErr, preCanceled,
 	)
 	return true
 }
@@ -1194,6 +1310,7 @@ func (h *heartbeats) answer(
 	body []byte,
 	hasBoot bool,
 	bootHeaders []string,
+	traceID string,
 	parsed *edgeheartbeat.Request,
 	row *edgeheartbeat.Row,
 	fromCache bool,
@@ -1279,7 +1396,14 @@ func (h *heartbeats) answer(
 	if err != nil {
 		return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic"
 	}
-	if !hp.freshAt(e.cfg.Clock()) {
+	now = e.cfg.Clock()
+	if !hp.freshAt(now) {
+		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
+	}
+	// Check the policy installed now so a withdrawal of answering permission
+	// takes effect before the edge asks the owner.
+	cur := e.heldPolicy()
+	if !cur.freshAt(now) || !cur.policy.AnswersHeartbeats(row.WorkspaceID) {
 		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
 	}
 	ans := admitter.Heartbeat(ctx, hbReq)
@@ -1301,6 +1425,7 @@ func (h *heartbeats) answer(
 			hbReq.Counts == nil ||
 			*ans.Hold.Counts != *hbReq.Counts ||
 			ans.Hold.Endpoint != hbReq.Endpoint {
+			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
 			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.accepted"
 		}
 		rep, err := edgeheartbeat.AcceptReply(verdict.Seq, ans.Deadline.UnixMilli(), verdict.CapMicro, verdict.RunningMicro)
@@ -1314,6 +1439,7 @@ func (h *heartbeats) answer(
 			ans.Hold.Endpoint != "" ||
 			ans.Hold.Rule != ownerRuleStaleSeq ||
 			ans.Hold.Before < max(int64(1), verdict.Seq) {
+			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
 			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.stale"
 		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusConflict, ownerRuleStaleSeq, "owner")
@@ -1335,6 +1461,7 @@ func (h *heartbeats) answer(
 			ans.Hold.Counts != nil ||
 			ans.Hold.Endpoint != "" ||
 			(!validEndpointMismatch && !validUsageRegression) {
+			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
 			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.rejected"
 		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusConflict, ans.Hold.Rule, "owner")

@@ -3356,6 +3356,70 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
     assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_ro, Clock(T0)).current().body)
 
 
+def test_edge_heartbeats_omits_answer_members_when_body_limits_are_stricter(
+    key, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Withhold heartbeat answer controls whenever the router's body limit or
+    upload deadline is stricter than the defaults the edge enforces."""
+    default_bytes = Settings.model_fields["max_request_body_bytes"].default
+    default_timeout = Settings.model_fields["request_body_read_timeout_seconds"].default
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": "ws-2,ws-1",
+        "fastpath_edge_heartbeat_percent": 25,
+    }
+    want_answers = {"answer_percent": 25, "answer_workspaces": ["ws-1", "ws-2"]}
+
+    # At defaults or looser limits, answer controls are published.
+    for overrides in (
+        {"max_request_body_bytes": default_bytes, "request_body_read_timeout_seconds": default_timeout},
+        {"max_request_body_bytes": default_bytes + 1, "request_body_read_timeout_seconds": default_timeout + 5.0},
+    ):
+        cfg = _settings(key, **base, **overrides)
+        published = json.loads(_publisher(cfg, Clock(T0)).current().body)
+        assert published["fastpath_edge_heartbeats"] == want_answers, overrides
+
+    # Stricter body limit or stricter upload deadline withholds answer controls.
+    for overrides in (
+        {"max_request_body_bytes": default_bytes - 1},
+        {"max_request_body_bytes": 1_048_576},
+        {"request_body_read_timeout_seconds": default_timeout - 0.5},
+        {"request_body_read_timeout_seconds": 10.0},
+        {"max_request_body_bytes": 1_048_576, "request_body_read_timeout_seconds": 10.0},
+    ):
+        cfg = _settings(key, **base, **overrides)
+        raw = _publisher(cfg, Clock(T0)).current().body
+        assert json.loads(raw)["fastpath_edge_heartbeats"] == {}, overrides
+        parsed = parse_edge_policy(raw)
+        assert parsed.fastpath_edge_heartbeats is not None
+        assert parsed.fastpath_edge_heartbeats.answer_workspaces is None
+        assert parsed.fastpath_edge_heartbeats.answer_percent is None
+
+    # Environment overrides follow the same rule, and off still omits the member.
+    monkeypatch.setenv("TR_MAX_REQUEST_BODY_BYTES", "1048576")
+    assert publisher_module.edge_heartbeats(_settings(key, **base)) == {"fastpath_edge_heartbeats": {}}
+    monkeypatch.delenv("TR_MAX_REQUEST_BODY_BYTES")
+    monkeypatch.setenv("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "10")
+    assert publisher_module.edge_heartbeats(_settings(key, **base)) == {"fastpath_edge_heartbeats": {}}
+
+    off_strict = _settings(
+        key,
+        **{
+            **base,
+            "fastpath_edge_heartbeats": False,
+            "fastpath_edge_heartbeat_workspaces": "",
+            "fastpath_edge_heartbeat_percent": 0,
+            "max_request_body_bytes": 1_048_576,
+            "request_body_read_timeout_seconds": 10.0,
+        },
+    )
+    assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_strict, Clock(T0)).current().body)
+
+
 def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
     from trusted_router import edge_policy as edge_policy_module
     from trusted_router.edge_policy import EdgePolicyV1

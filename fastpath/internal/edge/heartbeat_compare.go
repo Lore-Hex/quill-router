@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -41,6 +43,7 @@ const (
 	hbDiffRunningMicro   = "running_micro"
 	hbDiffClampedRunning = "clamped_running"
 	hbDiffAnswerBody     = "answer_body"
+	hbDiffOwnerAnswer    = "owner_answer"
 )
 
 type heartbeatJobKey struct{}
@@ -57,32 +60,33 @@ type heartbeatAnswer struct {
 }
 
 type heartbeatJob struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	arrivedAt      time.Time
-	edge           *Edge
-	method         string
-	path           string
-	hasBoot        bool
-	bootHeaders    []string
-	seenPrechecked bool
-	seen           BootSeen
-	body           []byte
-	preParsed      *edgeheartbeat.Request
-	preRowLoaded   bool
-	preRow         *edgeheartbeat.Row
-	preRawRow      store.SettleRow
-	preRowFound    bool
-	preRowStatus   edgeheartbeat.RowStatus
-	preRowErr      error
-	preRowCanceled bool
-	policy         *heldPolicy
-	pol            *routingsnapshot.EdgePolicy
-	snapshot       *held
-	traceID        string
-	req            *heartbeatReq
-	slot           *heartbeatSlot
-	answer         chan heartbeatAnswer
+	ctx             context.Context
+	cancel          context.CancelFunc
+	arrivedAt       time.Time
+	edge            *Edge
+	method          string
+	path            string
+	hasBoot         bool
+	bootHeaders     []string
+	seenPrechecked  bool
+	seen            BootSeen
+	body            []byte
+	preParsed       *edgeheartbeat.Request
+	preRowLoaded    bool
+	preRow          *edgeheartbeat.Row
+	preRawRow       store.SettleRow
+	preRowFound     bool
+	preRowStatus    edgeheartbeat.RowStatus
+	preRowFromCache bool
+	preRowErr       error
+	preRowCanceled  bool
+	policy          *heldPolicy
+	pol             *routingsnapshot.EdgePolicy
+	snapshot        *held
+	traceID         string
+	req             *heartbeatReq
+	slot            *heartbeatSlot
+	answer          chan heartbeatAnswer
 
 	mu        sync.Mutex
 	tap       *settleTap
@@ -398,7 +402,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 			Status: http.StatusServiceUnavailable,
 			Reason: edgeheartbeat.ReasonHeartbeatsDisabled,
 		}
-		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false)
+		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false, false)
 		return
 	}
 
@@ -450,8 +454,9 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 		}
 	}
 
+	now := h.clock()
 	var snap *routingsnapshot.Snapshot
-	if job.snapshot.freshAt(h.clock()) {
+	if job.snapshot.freshAt(now) {
 		snap = job.snapshot.snapshot
 	}
 	if found && snap == nil {
@@ -483,7 +488,26 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 		return
 	}
 
-	h.compareVerdict(job, parsed, found, rawRow, bootCheck, env, snap != nil, verdict, true)
+	// Track whether an answering edge would have passed this held-back request
+	// on instead of answering it, so agreeing comparisons do not inflate
+	// held_back.same toward the rollout reference threshold.
+	heldBackWouldPass := false
+	if job.req.heldBack {
+		if (job.hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found) || !job.policy.freshAt(now) {
+			heldBackWouldPass = true
+		} else if !verdict.Accepted {
+			if job.preRowFromCache && verdict.NeedsOpenRow {
+				heldBackWouldPass = true
+			}
+		} else if job.edge != nil && row != nil {
+			cur := job.edge.heldPolicy()
+			if !cur.freshAt(now) || !cur.policy.AnswersHeartbeats(row.WorkspaceID) {
+				heldBackWouldPass = true
+			}
+		}
+	}
+
+	h.compareVerdict(job, parsed, found, rawRow, bootCheck, env, snap != nil, verdict, true, heldBackWouldPass)
 }
 
 func (h *heartbeats) waitAnswer(job *heartbeatJob) heartbeatAnswer {
@@ -570,6 +594,7 @@ func (h *heartbeats) compareVerdict(
 	hasSnap bool,
 	verdict edgeheartbeat.Verdict,
 	hasRow bool,
+	heldBackWouldPass bool,
 ) {
 	authID := parsed.AuthorizationID
 	var seq int64
@@ -617,6 +642,10 @@ func (h *heartbeats) compareVerdict(
 
 	diffClass := compareVerdictWithPython(verdict, py)
 	if diffClass == "" {
+		if heldBackWouldPass {
+			job.req.finish(authID, seq, "same.would_pass", "")
+			return
+		}
 		job.req.finish(authID, seq, "same", "")
 		return
 	}
@@ -730,6 +759,31 @@ func (h *heartbeats) logDiff(
 	if rereadFailed {
 		line += " reread=failed"
 	}
+	h.writeDiffLine(line)
+}
+
+func (h *heartbeats) logOwnerDiff(
+	authID string, seq int64, verdict edgeheartbeat.Verdict, ans frontdoor.HeartbeatAnswer, traceID string,
+) {
+	if traceID == "" {
+		traceID = "-"
+	}
+	ownerStatus := cleanReasonToken(string(ans.Status))
+	if ownerStatus == "" {
+		ownerStatus = "unknown"
+	}
+	ownerBefore := "unsaid"
+	ownerRule := "-"
+	if ans.Hold != nil {
+		ownerBefore = strconv.FormatInt(ans.Hold.Before, 10)
+		if ans.Hold.Rule != "" {
+			ownerRule = cleanReasonToken(ans.Hold.Rule)
+		}
+	}
+	line := fmt.Sprintf(
+		"fastpath.heartbeat_differs authorization_id=%s seq=%d what=%s edge_status=%d edge_reason=accepted python_status=0 python_reason=owner.%s trace=%s owner_before=%s owner_rule=%s",
+		authID, seq, hbDiffOwnerAnswer, verdict.Status, ownerStatus, traceID, ownerBefore, ownerRule,
+	)
 	h.writeDiffLine(line)
 }
 

@@ -1232,6 +1232,11 @@ func TestParseRowOmitsAnswerOnlyFields(t *testing.T) {
 	if _, err := OwnerHeartbeat(req, answerRow, verdict); err != nil {
 		t.Fatalf("OwnerHeartbeat on ParseRowForAnswer row: %v", err)
 	}
+	noAdmission := *answerRow
+	noAdmission.Admission = ""
+	if _, err := OwnerHeartbeat(req, &noAdmission, verdict); err == nil {
+		t.Fatal("OwnerHeartbeat unexpectedly succeeded with only Admission cleared")
+	}
 }
 
 func TestEchoRequestID(t *testing.T) {
