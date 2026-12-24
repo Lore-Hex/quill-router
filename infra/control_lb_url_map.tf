@@ -226,6 +226,30 @@ resource "google_compute_url_map" "control" {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
 
+      # Only NYTE, not the shared bucket or the router. Start with one day,
+      # without subdomains or preload. Leave script and checkout origins
+      # report-only until the market's inline code has been migrated.
+      dynamic "header_action" {
+        for_each = path_matcher.value.slug == "new-york" ? [1] : []
+        content {
+          response_headers_to_add {
+            header_name  = "Strict-Transport-Security"
+            header_value = "max-age=86400"
+            replace      = true
+          }
+          response_headers_to_add {
+            header_name  = "Content-Security-Policy"
+            header_value = "base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+            replace      = true
+          }
+          response_headers_to_add {
+            header_name  = "Content-Security-Policy-Report-Only"
+            header_value = "default-src 'self'; script-src 'self'; connect-src 'self' https://trustedrouter.com https://api.trustedrouter.com; img-src 'self' data: https:; form-action 'self' https://trustedrouter.com https://checkout.stripe.com"
+            replace      = true
+          }
+        }
+      }
+
       # Use a matcher-level error policy, not the shared bucket's website fallback.
       dynamic "default_custom_error_response_policy" {
         for_each = path_matcher.value.name == "exchange-new-york" && path_matcher.value.redirect == null ? [1] : []
