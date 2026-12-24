@@ -202,7 +202,7 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # All nine alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 9
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 11
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -270,7 +270,7 @@ def test_the_channels_are_read_not_managed() -> None:
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 8
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 10
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
