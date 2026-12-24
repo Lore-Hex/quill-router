@@ -353,7 +353,9 @@ def record_gemini_stream_payload(state: ProviderStreamState, payload: dict[str, 
             elif thoughts_tokens is not None and (
                 state.output_tokens_reported or state.output_tokens
             ):
-                state.output_tokens += max(thoughts_tokens - previous_reasoning_tokens, 0)
+                state.output_tokens = max(
+                    state.output_tokens + thoughts_tokens - previous_reasoning_tokens, 0
+                )
             # Gemini exposes cache hits via `cachedContentTokenCount`.
             if usage.get("cachedContentTokenCount") is not None:
                 state.cached_input_tokens = max(int(usage["cachedContentTokenCount"]), 0)

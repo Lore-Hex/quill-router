@@ -19,12 +19,12 @@ from fastapi import HTTPException, Request
 
 from trusted_router.adapter import resolve_max_output_tokens
 from trusted_router.auth import Principal
-from trusted_router.authorize_candidates import endpoint_cost_microdollars
 from trusted_router.catalog import (
     MODELS,
     PROVIDERS,
     Model,
     auto_candidate_models,
+    effective_endpoint,
     endpoint_for_id,
 )
 from trusted_router.config import Settings
@@ -89,38 +89,18 @@ def _result_with_prompt_tokens(result: Any, total_input: int) -> Any:
     return copied
 
 
-def _actual_chat_cost_microdollars(
-    client: ProviderClient,
-    model: Model,
-    usage_type: UsageType,
-    *,
-    uncached_input: int,
-    output_tokens: int,
-    cache_read: int,
-    cache_creation: int,
-    cache_creation_1h: int,
-) -> int:
-    endpoint = None
+def _chat_pricing(client: ProviderClient, model: Model, usage_type: UsageType) -> dict[str, Any]:
+    """The prices of the endpoint that serves this chat, read before it is sent.
+
+    A price that changes while the provider answers does not change this
+    charge, as at the gateway, which prices at the time of its authorization.
+    """
     if client.uses_live_provider(model):
         suffix = "byok" if usage_type.is_byok() else "prepaid"
         endpoint = endpoint_for_id(f"{model.id}@{model.provider}/{suffix}")
-    if endpoint is not None:
-        return endpoint_cost_microdollars(
-            endpoint,
-            uncached_input,
-            output_tokens,
-            cache_read_tokens=cache_read,
-            cache_creation_tokens=cache_creation,
-            cache_creation_1h_tokens=cache_creation_1h,
-        )
-    return endpoint_cost_microdollars_from_candidate(
-        endpoint_pricing_candidate(model),
-        uncached_input,
-        output_tokens,
-        cache_read_tokens=cache_read,
-        cache_creation_tokens=cache_creation,
-        cache_creation_1h_tokens=cache_creation_1h,
-    )
+        if endpoint is not None:
+            return endpoint_pricing_candidate(effective_endpoint(endpoint))
+    return endpoint_pricing_candidate(model)
 
 
 def provider_client(settings: Settings) -> ProviderClient:
@@ -266,6 +246,7 @@ async def _run_stream(
         usage_type_override=usage_type,
         request=request,
     ) as ticket:
+        pricing = _chat_pricing(client, model, ticket.usage_type)
         state = client.new_stream_state(model, body)
         saw_chunk = False
         async for chunk in stream_provider(client, model, body, state):
@@ -277,15 +258,13 @@ async def _run_stream(
         uncached_input, total_input, cache_read, cache_creation, cache_creation_1h = (
             _normalize_prompt_accounting(model, result)
         )
-        actual_cost = _actual_chat_cost_microdollars(
-            client,
-            model,
-            ticket.usage_type,
-            uncached_input=uncached_input,
-            output_tokens=max(int(result.output_tokens), 0),
-            cache_read=cache_read,
-            cache_creation=cache_creation,
-            cache_creation_1h=cache_creation_1h,
+        actual_cost = endpoint_cost_microdollars_from_candidate(
+            pricing,
+            uncached_input,
+            max(int(result.output_tokens), 0),
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
         )
         ticket.settle(actual_cost)
         STORE.add_generation(
@@ -328,19 +307,18 @@ async def run_chat(
         usage_type_override=usage_type,
         request=request,
     ) as ticket:
+        pricing = _chat_pricing(client, model, ticket.usage_type)
         result = await client.chat(model, body)
         uncached_input, total_input, cache_read, cache_creation, cache_creation_1h = (
             _normalize_prompt_accounting(model, result)
         )
-        actual_cost = _actual_chat_cost_microdollars(
-            client,
-            model,
-            ticket.usage_type,
-            uncached_input=uncached_input,
-            output_tokens=max(int(result.output_tokens), 0),
-            cache_read=cache_read,
-            cache_creation=cache_creation,
-            cache_creation_1h=cache_creation_1h,
+        actual_cost = endpoint_cost_microdollars_from_candidate(
+            pricing,
+            uncached_input,
+            max(int(result.output_tokens), 0),
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
         )
         ticket.settle(actual_cost)
         generation = Generation.from_chat_result(

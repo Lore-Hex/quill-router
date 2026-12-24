@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
-from trusted_router.catalog import MODELS, endpoint_for_id
+from trusted_router.catalog import MODELS, effective_endpoint, endpoint_for_id
 from trusted_router.catalog_data import Model, PriceTier
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -153,6 +153,7 @@ def _install_fake_http(
     *,
     post_json: dict[str, Any] | None = None,
     stream_lines: list[str] | None = None,
+    on_send: Callable[[], None] = lambda: None,
 ) -> None:
     class FakeStreamResponse:
         status_code = 200
@@ -184,9 +185,11 @@ def _install_fake_http(
 
         async def post(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
             assert post_json is not None
+            on_send()
             return httpx.Response(200, json=post_json)
 
         def stream(self, *_args: Any, **_kwargs: Any) -> FakeStreamResponse:
+            on_send()
             return FakeStreamResponse()
 
     monkeypatch.setattr("trusted_router.provider_adapters.httpx.AsyncClient", FakeAsyncClient)
@@ -1140,7 +1143,8 @@ async def test_adapters_and_streams_keep_reported_zero_and_estimate_unreported(
     assert gemini_state.to_result().input_tokens == 0
     assert gemini_state.to_result().output_tokens == 0
 
-    # No event gave output_tokens, so to_result() falls back to estimating output from text.
+    # No event gave output_tokens, so to_result() estimates the output from its
+    # text, as it did before cache writes were read.
     missing_out_state = ProviderStreamState(
         provider_name="Anthropic", request_id="a", input_tokens=100
     )
@@ -1518,3 +1522,92 @@ def test_direct_falls_back_to_model_tariff_when_serving_endpoint_absent(
     assert resp.status_code == 200, resp.text
     direct_gen = _latest_direct_generation("chatcmpl_no_ep_fallback")
     assert direct_gen.total_cost_microdollars == 23
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_direct_charge_uses_the_prices_from_before_the_request_was_sent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    model_id = "anthropic/claude-haiku-4.5"
+    client, key = _live_client_and_key(tmp_path)
+    request_id = f"msg_price_change_{'stream' if stream else 'whole'}"
+    usage = {
+        "input_tokens": 14,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 2000,
+    }
+    sent: list[bool] = []
+
+    def price_now(endpoint: Any) -> Any:
+        current = effective_endpoint(endpoint)
+        if not sent:
+            return current
+        return replace(
+            current,
+            prompt_price_microdollars_per_million_tokens=90_000_000,
+            completion_price_microdollars_per_million_tokens=90_000_000,
+            price_tiers=(),
+        )
+
+    monkeypatch.setattr("trusted_router.services.inference.effective_endpoint", price_now)
+    if stream:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=_anthropic_sse_lines(
+                request_id=request_id, start_usage=usage, delta_usage={"output_tokens": 2}
+            ),
+            on_send=lambda: sent.append(True),
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": usage,
+            },
+            on_send=lambda: sent.append(True),
+        )
+
+    payload = {
+        "model": model_id,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }
+    with client.stream(
+        "POST",
+        "/v1/messages",
+        headers={"authorization": f"Bearer {key['secret']}"},
+        json=payload,
+    ) as resp:
+        assert resp.status_code == 200
+        b"".join(resp.iter_bytes())
+
+    assert sent == [True]
+    gw_cost, _ = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=14,
+        actual_output_tokens=2,
+        cache_read_input_tokens=1000,
+        cache_creation_input_tokens=2000,
+    )
+    assert _latest_direct_generation(request_id).total_cost_microdollars == gw_cost
+
+
+def test_gemini_stream_takes_a_later_lower_reasoning_count() -> None:
+    state = ProviderStreamState(provider_name="Gemini", request_id="g", input_tokens=100)
+    record_gemini_stream_payload(
+        state,
+        {"usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 50, "thoughtsTokenCount": 10}},
+    )
+    assert state.output_tokens == 60
+    record_gemini_stream_payload(state, {"usageMetadata": {"thoughtsTokenCount": 0}})
+    assert state.reasoning_tokens == 0
+    assert state.output_tokens == 50
