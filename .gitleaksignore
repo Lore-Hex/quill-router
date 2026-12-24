@@ -141,3 +141,7 @@ be20326937d12e019868a557f33bc4cbe3241604:tests/test_token_auction_book.py:generi
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1567
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1580
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1588
+
+# The fast path's internal port: one vector for Go and Python, the HMAC of the made-up token "test-internal-gateway-token".
+becd5e06d7de631d309e56cbb53c85392ea0427d:tests/test_fastpath_frontdoor.py:generic-api-key:1578
+becd5e06d7de631d309e56cbb53c85392ea0427d:fastpath/internal/frontdoor/http_test.go:generic-api-key:882
