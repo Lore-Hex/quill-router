@@ -1831,9 +1831,9 @@ line says that a pause passed its retry day unannounced: the ERROR lines of
 the runs during that day are the signal, so a pause whose lines continue to
 the end of its day was not announced.
 
-`offer_paused` is true when the offer was paused for errors as the answer was
-built, whether this report did it or an earlier one, and also when the offer
-is live but its provider is in a cooldown that another of its offers started. A grant that does not
+`offer_paused` is true when, as the answer was built, the offer had an error
+pause or its provider was in an active cooldown. It does not matter which report
+or which of the provider's offers started either one. A grant that does not
 exist, that nobody has claimed or that was last claimed by another gateway
 is 404; the route checks only that the grant was last claimed by the
 reporting gateway, so a report for a grant the gateway has already settled,

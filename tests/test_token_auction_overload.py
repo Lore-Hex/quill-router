@@ -2160,21 +2160,25 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
     _, first = _make_live_offer_and_claimed_grant(env.book)
     _, second = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
     sentry: list[str] = []
+    causes: list[alerts.PauseCause | None] = []
     def capture(
         offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
     ) -> bool:
         assert timed_cooldown
-        assert cause is not None and cause.status_codes == (502,)
         sentry.append(offer.offer_id)
+        causes.append(cause)
         return True
     monkeypatch.setattr(alerts, "_send", capture)
     start = threading.Barrier(2)
-    def report(grant: Grant) -> bool:
+    def report(grant: Grant, status_code: int) -> bool:
         start.wait(timeout=10)
-        return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
+        return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=status_code).offer_paused
     with ThreadPoolExecutor(max_workers=2) as executor:
-        assert list(executor.map(report, (first, second))) == [True, True]
+        assert list(executor.map(report, (first, second), (502, 503))) == [True, True]
     assert len(sentry) == 1
+    # The alert names the report that started the pause, not the one that lost.
+    [cause], [pause] = causes, _fetch_pauses(env.pool, sentry[0])
+    assert cause is not None and list(cause.status_codes) == list(pause[5]) == [502 if sentry == [first.offer_id] else 503]
     notices: list[OverloadPause] = []
     assert _make_watch(env, timed=True).announce_unsent(_record_announce(notices)) == 1
     assert [p.offer_id for p in notices] == sentry
