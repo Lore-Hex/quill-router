@@ -1247,8 +1247,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "That prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
         "read likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"`, `--restart-journal-start "
-        "\"$RESTART_START\"`, and `--release COMMIT` (the 40-hex "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
         "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the "
         "commit that pinned it) on every `--start` pool read so the script verifies the "
         "restart, and at weights `5`, `50`, and `100` (closing reads included) also pass "
@@ -1280,11 +1279,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert (
         "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`"
     ) in flat_step5
-    from scripts.fastpath import settle_weight_gate as gate_mod
-
-    rj_window_min = gate_mod.RESTART_JOURNAL_WINDOW_MS // 60_000
-    rj_lookback_min = gate_mod.RESTART_JOURNAL_LOOKBACK_MS // 60_000
-    rj_five_min = gate_mod.FIVE_MINUTES_MS // 60_000
     assert (
         "Every restart within a pool, planned or not, starts the step again (on a `--scope pool` read, "
         "closing reads included, any process of a node in `--nodes` whose `started_ms` is within the "
@@ -1311,17 +1305,13 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "restart. When a node is replaced or added under a new name during a step, once the old "
         "node has drained and is removed, restart a serving node once more by \"Taking a pinned "
         "release\"'s leave and restart (the other node serving, the balancer saying `HEALTHY` of "
-        "it before and after) only once every systemd start of the retiring node is older than "
-        f"the {rj_window_min}-minute window `[S - {rj_lookback_min} minutes, S - {rj_five_min} minutes]` "
-        "that the next `--start` pool's `--restart-journal` reads (older than "
-        f"{rj_lookback_min} minutes before that pool's `--start` `S`, which holds once the retiring "
-        f"node's last start is more than {rj_window_min} minutes old), then read the fresh `--start` "
-        "pool at the first hour boundary at least five minutes after that start, with `--nodes` naming "
-        "only the nodes that serve, as for any prescribed restart. That prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "it before and after) only once the retired node has written its last line, then read the "
+        "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
+        "with `--nodes` naming only the nodes that serve, as for any prescribed restart. That "
+        "prescribed restart starts both continuity chains afresh: read the fresh pool "
         "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly read "
         "likewise without `--previous-end`. Pass `--restart-journal "
-        "\"$HOME/.tr-settle-weight/restart_journal.json\"`, `--restart-journal-start "
-        "\"$RESTART_START\"`, and `--release COMMIT` (the 40-hex release "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex release "
         "the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned "
         "it) on every `--start` pool read so the script verifies the restart, and at weights `5`, `50`, "
         "and `100` (closing reads included) also pass `--handoff` from "
@@ -1342,13 +1332,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "(\"Raising the settle route weight\", step 5), once the old node has drained and is "
         "removed, restart a serving node once more by \"Taking a pinned release\"'s leave and "
         "restart (the other node serving, the balancer saying `HEALTHY` of it before and after) "
-        f"only once every systemd start of the retiring node is older than the {rj_window_min}-minute "
-        f"window `[S - {rj_lookback_min} minutes, S - {rj_five_min} minutes]` that the next `--start` "
-        f"pool's `--restart-journal` reads (older than {rj_lookback_min} minutes before that pool's "
-        f"`--start` `S`, which holds once the retiring node's last start is more than {rj_window_min} "
-        "minutes old), then read the fresh `--start` pool at the first hour boundary at least five "
-        "minutes after that start, with `--nodes` naming only the nodes that serve, as for any "
-        "prescribed restart."
+        "only once the retired node has written its last line, then read the fresh `--start` "
+        "pool at the first hour boundary at least five minutes after that start, with `--nodes` "
+        "naming only the nodes that serve, as for any prescribed restart."
     ) in flat_edge_on
     assert "read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it" in flat_step5
     assert "roll or replacement made by hand" not in flat_step5
@@ -2486,7 +2472,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert len(pool_blocks) == 2 and len(hour_blocks) == 1
     for blk in [*pool_blocks, *hour_blocks]:
         assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in blk, blk
-        assert '--journal-start "$j_start"' in blk, blk
+        assert "--journal-start" not in blk, blk
     for blk in pool_blocks:
         assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in blk, blk
     non_closing_pool = next(b for b in pool_blocks if "--closing" not in b)
@@ -2497,6 +2483,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if "$HOME/.tr-settle-weight/ramp.txt" in b and "$HOME/.tr-settle-weight/handoff.txt" in b
     )
     assert "$HOME/.tr-settle-weight/way_back.txt" in cleanup_block and "unset RAMP" in cleanup_block
+    assert "$HOME/.tr-settle-weight/configured_weight.txt" in cleanup_block
     assert "$HOME/.tr-settle-weight/last_hour_end.txt" in cleanup_block
     assert "$HOME/.tr-settle-weight/last_pool_end.txt" in cleanup_block
     ramp_home = tmp_path / "ramp_lifecycle_home"
@@ -2518,6 +2505,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert res_ramp_write.returncode == 0, res_ramp_write.stdout + res_ramp_write.stderr
     assert (ramp_state / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
     (ramp_state / "handoff.txt").write_text("5,2026-12-22T10:20:00Z,2026-12-22T10:20:30Z\n", encoding="utf-8")
+    (ramp_state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
     (ramp_state / "last_hour_end.txt").write_text("2026-12-22T11:00:00Z\n", encoding="utf-8")
     (ramp_state / "last_pool_end.txt").write_text("2026-12-22T10:25:30Z\n", encoding="utf-8")
     res_ramp_cleanup = subprocess.run(  # noqa: S603
@@ -2532,6 +2520,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert res_ramp_cleanup.stdout.strip() == "UNSET"
     assert not (ramp_state / "ramp.txt").exists()
     assert not (ramp_state / "handoff.txt").exists()
+    assert not (ramp_state / "configured_weight.txt").exists()
     assert not (ramp_state / "last_hour_end.txt").exists()
     assert not (ramp_state / "last_pool_end.txt").exists()
     wb_ts = (ramp_state / "way_back.txt").read_text(encoding="utf-8").strip()

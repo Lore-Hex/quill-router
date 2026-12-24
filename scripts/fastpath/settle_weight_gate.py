@@ -3,12 +3,12 @@
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
     settle_weight_gate.py --weight W --configured-weight N \\
-        (--start S --restart-journal FILE --restart-journal-start T --release COMMIT | --applied A0,A1) \\
+        (--start S --restart-journal FILE --release COMMIT | --applied A0,A1) \\
         (--end E | --closing --next-applied B0,B1) \\
         --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] \\
         [--ramp R0,R1] --way-back PATH --nodes NODE,NODE \\
         --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
-        --journal-start T --journal FILE... [--compare FILE...]
+        --journal FILE... [--compare FILE...]
 
 Each journal, restart-journal, or compare FILE is one `gcloud logging read
 --format=json` output.
@@ -59,32 +59,9 @@ HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
 LB_FILE_KEYS = frozenset({"backend", "start", "end", "fetched", "entries"})
 START_LINE_WINDOW_MS = 5_000
-# Margin above startBudget plus service.WarmStall covering execve, Go runtime
-# init and flag parsing between systemd's start line and main arming
-# startWatch, local listener and edge setup between WarmSession returning and
-# edge.New taking started_ms, and journald timestamp skew. Keeps the whole
-# bound (240 s) below the 5-minute journal lookback.
-SYSTEMD_START_MARGIN_MS = 15_000
-# Whole start bound from systemd's "Started fastpath.service" line to
-# edge.New taking started_ms: startBudget(2) in fastpath/cmd/fastpath/main.go
-# (2 secret reads at secretDeadline 15 s plus service.StartStall 60 s = 90 s),
-# plus service.WarmStall (store.WarmSessionWait 2 min plus StartDeadline
-# 15 s = 135 s), plus SYSTEMD_START_MARGIN_MS (15 s) = 240 s.
-SYSTEMD_START_WINDOW_MS = 240_000
-SYSTEMD_START_WINDOW_NS = SYSTEMD_START_WINDOW_MS * 1_000_000
 TWO_MINUTES_MS = 120_000
-THREE_MINUTES_MS = 3 * 60_000
 FIVE_MINUTES_MS = 5 * 60_000
-SEVEN_MINUTES_MS = 7 * 60_000
 SIXTY_FIVE_MINUTES_MS = HOUR_MS + FIVE_MINUTES_MS
-# Journal reads begin SYSTEMD_START_WINDOW_MS earlier than their lookback floor
-# so any intervening process line between a candidate start and started_ms is in
-# the read.
-JOURNAL_LOOKBACK_MS = FIVE_MINUTES_MS + SYSTEMD_START_WINDOW_MS
-JOURNAL_LOOKBACK_NS = JOURNAL_LOOKBACK_MS * 1_000_000
-RESTART_JOURNAL_LOOKBACK_MS = SIXTY_FIVE_MINUTES_MS + SYSTEMD_START_WINDOW_MS
-RESTART_JOURNAL_LOOKBACK_NS = RESTART_JOURNAL_LOOKBACK_MS * 1_000_000
-RESTART_JOURNAL_WINDOW_MS = RESTART_JOURNAL_LOOKBACK_MS - FIVE_MINUTES_MS
 # Margin for the load balancer to take up a newly applied weight.
 WEIGHT_PROPAGATION_MS = 5 * 60_000
 MAX_RESTART_GAP_MS = 60_000
@@ -170,11 +147,20 @@ SETTLES_TOTAL_RE = re.compile(
 SETTLE_DIFFERS_RE = re.compile(r"\bfastpath\.settle_differs\b")
 SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service( - .*)?\.$")
 RELEASE_RE = re.compile(r"^[0-9a-f]{40}$")
+INVOCATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _systemd_start_message(release: str) -> str:
     """Return the exact systemd start message for a pinned release."""
     return f"Started fastpath.service - TrustedRouter fast admission node ({release})."
+
+
+def _parse_invocation_id(payload: dict[str, Any], field: str, what: str) -> str:
+    """Require a 32-character lowercase hex systemd invocation id."""
+    raw = payload.get(field)
+    if not isinstance(raw, str) or not INVOCATION_ID_RE.fullmatch(raw):
+        raise Refused(f"{what} must carry a 32-character lowercase hex {field}, got {raw!r}")
+    return raw
 
 
 def _is_systemd_start(text: str, payload: dict[str, Any], *, require_fields: bool) -> bool:
@@ -227,6 +213,7 @@ class LBSummary:
 class PassLine:
     node: str
     process: str
+    invocation_id: str
     started_ms: int
     last: bool
     at_ms: int
@@ -241,10 +228,20 @@ class PassLine:
 class SettleLine:
     node: str
     process: str
+    invocation_id: str
     started_ms: int | None
     last: bool
     at_ms: int
     totals: dict[str, int]
+
+
+@dataclass(frozen=True)
+class SystemdStart:
+    node: str
+    ts_ns: int
+    ts_raw: str
+    text: str
+    invocation_id: str
 
 
 @dataclass(frozen=True)
@@ -841,7 +838,7 @@ def _is_start_line(line: PassLine) -> bool:
     )
 
 
-def _parse_pass_line(node: str, match: re.Match[str]) -> PassLine:
+def _parse_pass_line(node: str, match: re.Match[str], invocation_id: str) -> PassLine:
     process = match.group("process")
     started_ms = int(match.group("started_ms"))
     last = match.group("last") == "1"
@@ -888,6 +885,7 @@ def _parse_pass_line(node: str, match: re.Match[str]) -> PassLine:
     return PassLine(
         node=node,
         process=process,
+        invocation_id=invocation_id,
         started_ms=started_ms,
         last=last,
         at_ms=at_ms,
@@ -899,7 +897,7 @@ def _parse_pass_line(node: str, match: re.Match[str]) -> PassLine:
     )
 
 
-def _parse_settle_line(node: str, match: re.Match[str]) -> SettleLine:
+def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> SettleLine:
     process = match.group("process")
     started_raw = match.group("started_ms")
     started_ms = int(started_raw) if started_raw is not None else None
@@ -936,6 +934,7 @@ def _parse_settle_line(node: str, match: re.Match[str]) -> SettleLine:
     return SettleLine(
         node=node,
         process=process,
+        invocation_id=invocation_id,
         started_ms=started_ms,
         last=last,
         at_ms=at_ms,
@@ -946,6 +945,8 @@ def _parse_settle_line(node: str, match: re.Match[str]) -> SettleLine:
 def _validate_pass_series(process: str, lines: list[PassLine]) -> list[PassLine]:
     if len({ln.node for ln in lines}) != 1:
         raise Refused(f"process {process} appears on more than one node")
+    if len({ln.invocation_id for ln in lines}) != 1:
+        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across pass totals")
     if len({ln.started_ms for ln in lines}) != 1:
         raise Refused(f"process {process} changes started_ms across lines")
     ordered = sorted(lines, key=lambda ln: (ln.at_ms, ln.last, ln.passes, ln.aborted, ln.cut or 0))
@@ -989,6 +990,8 @@ def _validate_pass_series(process: str, lines: list[PassLine]) -> list[PassLine]
 def _validate_settle_series(process: str, lines: list[SettleLine]) -> list[SettleLine]:
     if len({ln.node for ln in lines}) != 1:
         raise Refused(f"process {process} settle totals appear on more than one node")
+    if len({ln.invocation_id for ln in lines}) != 1:
+        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across settle totals")
     starts = {ln.started_ms for ln in lines if ln.started_ms is not None}
     if len(starts) > 1:
         raise Refused(f"process {process} settle totals change started_ms across lines")
@@ -1005,6 +1008,25 @@ def _validate_settle_series(process: str, lines: list[SettleLine]) -> list[Settl
     return ordered
 
 
+def _validate_cross_stream_identity(
+    proc: str,
+    plines: list[PassLine],
+    slines: list[SettleLine],
+) -> None:
+    """Verify node, invocation id, and start time agree between pass and settle streams."""
+    pnode = plines[0].node
+    pstart = plines[0].started_ms
+    if slines[0].node != pnode:
+        raise Refused(f"process {proc} reports node {slines[0].node!r} in settle totals and {pnode!r} in pass totals")
+    if slines[0].invocation_id != plines[0].invocation_id:
+        raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between settle totals and pass totals")
+    for sln in slines:
+        if sln.started_ms is not None and sln.started_ms != pstart:
+            raise Refused(f"process {proc} started_ms differs between settle totals and pass totals")
+        if sln.at_ms < pstart:
+            raise Refused(f"process {proc} settle total at_ms {sln.at_ms} is before started_ms {pstart}")
+
+
 def _validate_cross_stream(
     proc: str,
     plines: list[PassLine],
@@ -1016,15 +1038,7 @@ def _validate_cross_stream(
     """Hold the cross-stream invariants guaranteed by service.go shutdown order:
     WaitSettles flushes settles total (last=1) after periodic workers stop and
     before FlushPasses flushes settle pass total (last=1)."""
-    pnode = plines[0].node
-    pstart = plines[0].started_ms
-    if slines[0].node != pnode:
-        raise Refused(f"process {proc} reports node {slines[0].node!r} in settle totals and {pnode!r} in pass totals")
-    for sln in slines:
-        if sln.started_ms is not None and sln.started_ms != pstart:
-            raise Refused(f"process {proc} started_ms differs between settle totals and pass totals")
-        if sln.at_ms < pstart:
-            raise Refused(f"process {proc} settle total at_ms {sln.at_ms} is before started_ms {pstart}")
+    _validate_cross_stream_identity(proc, plines, slines)
 
     p_last = plines[-1] if plines[-1].last else None
     s_last = slines[-1] if slines[-1].last else None
@@ -1239,13 +1253,19 @@ def _parse_journal_envelope(
     entries: Sequence[dict[str, Any]],
     *,
     label: str,
-    min_ts_ns: int,
-    max_ts_ns: int,
     allowed_nodes: set[str],
-) -> list[tuple[str, int, str, str, str, dict[str, Any]]]:
-    """Validate insertId, timestamp bounds, node label, and MESSAGE on journal entries."""
+    unlisted_floor_ns: int,
+    min_ts_ns: int | None = None,
+    max_ts_ns: int | None = None,
+) -> list[tuple[int, str, int, str, str, str, dict[str, Any]]]:
+    """Validate insertId, timestamp, node label, and MESSAGE on journal entries.
+
+    A node not in allowed_nodes whose entries are all strictly before
+    unlisted_floor_ns (S - 5 minutes) is skipped regardless of its entry text;
+    any entry for an unlisted node at or after unlisted_floor_ns refuses the read.
+    """
     seen_ids: set[str] = set()
-    parsed: list[tuple[str, int, str, str, str, dict[str, Any]]] = []
+    parsed: list[tuple[int, str, int, str, str, str, dict[str, Any]]] = []
     for idx, entry in enumerate(entries):
         insert_id = entry.get("insertId")
         if not isinstance(insert_id, str) or not insert_id:
@@ -1258,8 +1278,6 @@ def _parse_journal_envelope(
         if not isinstance(ts_raw, str):
             raise Refused(f"{label} entry {idx} is missing timestamp")
         ts_ns = parse_utc_ns(ts_raw)
-        if ts_ns < min_ts_ns or ts_ns > max_ts_ns:
-            raise Refused(f"{label} entry {idx} timestamp {ts_raw!r} is outside allowed span")
 
         labels = entry.get("labels")
         if not isinstance(labels, dict):
@@ -1268,7 +1286,12 @@ def _parse_journal_envelope(
         if not isinstance(node, str) or not node:
             raise Refused(f"{label} entry {idx} is missing compute.googleapis.com/resource_name")
         if node not in allowed_nodes:
-            raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
+            if ts_ns >= unlisted_floor_ns:
+                raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
+            continue
+
+        if (min_ts_ns is not None and ts_ns < min_ts_ns) or (max_ts_ns is not None and ts_ns > max_ts_ns):
+            raise Refused(f"{label} entry {idx} timestamp {ts_raw!r} is outside allowed span")
 
         payload = entry.get("jsonPayload")
         if not isinstance(payload, dict):
@@ -1276,7 +1299,7 @@ def _parse_journal_envelope(
         message = payload.get("MESSAGE")
         if not isinstance(message, str):
             raise Refused(f"{label} entry {idx} is missing jsonPayload.MESSAGE")
-        parsed.append((insert_id, ts_ns, ts_raw, node, message.rstrip("\r\n"), payload))
+        parsed.append((idx, insert_id, ts_ns, ts_raw, node, message.rstrip("\r\n"), payload))
     return parsed
 
 
@@ -1417,21 +1440,6 @@ def _select_compare_close_line(
     )
 
 
-def _intervening_process(
-    node_lines: Sequence[tuple[int, str]],
-    *,
-    after_ns: int,
-    at_or_before_ns: int,
-    exclude_proc: str,
-) -> str | None:
-    """Return another process on the node that logged a pass or settle line
-    strictly after after_ns and at or before at_or_before_ns."""
-    for line_ns, other_proc in node_lines:
-        if other_proc != exclude_proc and after_ns < line_ns <= at_or_before_ns:
-            return other_proc
-    return None
-
-
 def _read_way_back_ms(raw_path: str) -> tuple[int, str, Path] | None:
     """Read the way-back confirmation time W0 from PATH when it exists."""
     if not raw_path:
@@ -1457,91 +1465,61 @@ def read_restart_journal(
     start_ms: int,
     nodes: Sequence[str],
     release: str,
-    restart_journal_start_ms: int | None = None,
     min_restart_ms: int | None = None,
     ramp_min_restart_ms: int | None = None,
-) -> dict[str, list[tuple[int, bool]]]:
+) -> dict[str, SystemdStart]:
     """Require at least one systemd start line for --nodes naming release in
     (S - 65m, S - 5m], at or after ramp_min_restart_ms when given, and at or
-    after min_restart_ms when given. Return each listed node's systemd start
-    timestamps (in ns) in that window, each with whether it names release: a
-    process's start is the latest before it, whichever release that names.
+    after min_restart_ms when given. Return each listed node's systemd starts in
+    that window keyed by INVOCATION_ID.
 
-    The read itself must begin at or before S - RESTART_JOURNAL_LOOKBACK_MS
-    (S - 69m); any entry strictly before restart_journal_start_ms is refused as
-    malformed. Entries between restart_journal_start_ms and S - 65m, or after
-    S - 5m, are ignored for qualification; any entry on a node not in --nodes or
-    that is not systemd's Started fastpath.service line (with UNIT
-    fastpath.service and SYSLOG_IDENTIFIER systemd) is refused. Valid systemd
-    start lines naming another release, or no release, do not count.
+    Entries on nodes not in --nodes strictly before S - 5m are skipped; any
+    entry on an unlisted node at or after S - 5m is refused. Entries on listed
+    nodes outside (S - 65m, S - 5m] are ignored for qualification; any listed
+    node entry that is not systemd's Started fastpath.service line (with UNIT
+    fastpath.service, SYSLOG_IDENTIFIER systemd, and a unique 32-hex
+    INVOCATION_ID) is refused.
     """
     allowed_nodes = set(nodes)
     expected_release_msg = _systemd_start_message(release)
     start_ns = start_ms * 1_000_000
-    max_rj_start_ms = start_ms - RESTART_JOURNAL_LOOKBACK_MS
-    eff_rj_start_ms = max_rj_start_ms if restart_journal_start_ms is None else restart_journal_start_ms
-    if eff_rj_start_ms > max_rj_start_ms:
-        raise Refused(
-            f"--restart-journal-start {format_utc_ms(eff_rj_start_ms)!r} is later than required start "
-            f"{format_utc_ms(max_rj_start_ms)!r}"
-        )
-    rj_start_ns = eff_rj_start_ms * 1_000_000
     window_start_ns = start_ns - SIXTY_FIVE_MINUTES_NS
     window_end_ns = start_ns - FIVE_MINUTES_NS
     min_restart_ns = min_restart_ms * 1_000_000 if min_restart_ms is not None else None
     ramp_min_restart_ns = ramp_min_restart_ms * 1_000_000 if ramp_min_restart_ms is not None else None
-    seen_ids: set[str] = set()
-    starts_by_node: dict[str, list[tuple[int, bool]]] = defaultdict(list)
+    seen_inv_ids: set[str] = set()
+    starts_by_id: dict[str, SystemdStart] = {}
     in_window_any = 0
     in_window = 0
     in_ramp = 0
     qualifying = 0
 
-    for idx, entry in enumerate(entries):
-        insert_id = entry.get("insertId")
-        if not isinstance(insert_id, str) or not insert_id:
-            raise Refused(f"restart journal entry {idx} is missing insertId")
-        if insert_id in seen_ids:
-            raise Refused(f"duplicate restart journal insertId {insert_id!r}")
-        seen_ids.add(insert_id)
-
-        ts_raw = entry.get("timestamp")
-        if not isinstance(ts_raw, str):
-            raise Refused(f"restart journal entry {idx} is missing timestamp")
-        ts_ns = parse_utc_ns(ts_raw)
-
-        labels = entry.get("labels")
-        if not isinstance(labels, dict):
-            raise Refused(f"restart journal entry {idx} is missing labels")
-        node = labels.get("compute.googleapis.com/resource_name")
-        if not isinstance(node, str) or not node:
-            raise Refused(f"restart journal entry {idx} is missing compute.googleapis.com/resource_name")
-        if node not in allowed_nodes:
-            raise Refused(f"restart journal entry {idx} node {node!r} is not in --nodes")
-
-        payload = entry.get("jsonPayload")
-        if not isinstance(payload, dict):
-            raise Refused(f"restart journal entry {idx} is missing jsonPayload")
-        message = payload.get("MESSAGE")
-        if not isinstance(message, str):
-            raise Refused(f"restart journal entry {idx} is missing jsonPayload.MESSAGE")
-        text = message.rstrip("\r\n")
+    for idx, _insert_id, ts_ns, ts_raw, node, text, payload in _parse_journal_envelope(
+        entries,
+        label="restart journal",
+        allowed_nodes=allowed_nodes,
+        unlisted_floor_ns=window_end_ns,
+    ):
         if not _is_systemd_start(text, payload, require_fields=True):
             raise Refused(
                 f"restart journal entry {idx} is not a systemd Started fastpath.service line "
                 f"(UNIT={payload.get('UNIT')!r}, SYSLOG_IDENTIFIER={payload.get('SYSLOG_IDENTIFIER')!r}): {text!r}"
             )
-        if ts_ns < rj_start_ns:
-            raise Refused(
-                f"restart journal entry {idx} timestamp {ts_raw!r} is before "
-                f"--restart-journal-start {format_utc_ms(eff_rj_start_ms)!r}"
-            )
+        inv_id = _parse_invocation_id(payload, "INVOCATION_ID", f"restart journal entry {idx}")
+        if inv_id in seen_inv_ids:
+            raise Refused(f"duplicate restart journal INVOCATION_ID {inv_id!r}")
+        seen_inv_ids.add(inv_id)
 
         if window_start_ns < ts_ns <= window_end_ns:
             in_window_any += 1
-            names_release = text == expected_release_msg
-            starts_by_node[node].append((ts_ns, names_release))
-            if names_release:
+            starts_by_id[inv_id] = SystemdStart(
+                node=node,
+                ts_ns=ts_ns,
+                ts_raw=ts_raw,
+                text=text,
+                invocation_id=inv_id,
+            )
+            if text == expected_release_msg:
                 in_window += 1
                 if ramp_min_restart_ns is None or ts_ns >= ramp_min_restart_ns:
                     in_ramp += 1
@@ -1553,46 +1531,57 @@ def read_restart_journal(
         w_hi = format_utc_ms(start_ms - FIVE_MINUTES_MS)
         if in_window > 0:
             if ramp_min_restart_ms is not None and in_ramp == 0:
-                raise Refused(
-                    f"restart journal Started fastpath.service entries for --nodes naming --release {release!r} in "
-                    f"({w_lo}, {w_hi}] are earlier than --ramp apply end plus 5 minutes "
-                    f"({format_utc_ms(ramp_min_restart_ms)})"
-                )
-            if min_restart_ms is not None:
-                raise Refused(
-                    f"restart journal Started fastpath.service entries for --nodes naming --release {release!r} in "
-                    f"({w_lo}, {w_hi}] are earlier than handoff apply end plus 5 minutes "
-                    f"({format_utc_ms(min_restart_ms)})"
-                )
+                bound = f"--ramp apply end plus 5 minutes ({format_utc_ms(ramp_min_restart_ms)})"
+            else:
+                assert min_restart_ms is not None
+                bound = f"handoff apply end plus 5 minutes ({format_utc_ms(min_restart_ms)})"
+            raise Refused(
+                f"restart journal Started fastpath.service entries for --nodes naming --release {release!r} in "
+                f"({w_lo}, {w_hi}] are earlier than {bound}"
+            )
         if in_window_any > 0:
             raise Refused(
                 "restart journal Started fastpath.service entries for --nodes in "
                 f"({w_lo}, {w_hi}] do not name --release {release!r}"
             )
-        if min_restart_ms is not None and ramp_min_restart_ms is not None:
-            raise Refused(
-                f"restart journal has no Started fastpath.service entry for --nodes naming --release {release!r} in "
-                f"({w_lo}, {w_hi}] at or after --ramp apply end plus 5 minutes "
-                f"({format_utc_ms(ramp_min_restart_ms)}) and handoff apply end plus 5 minutes "
-                f"({format_utc_ms(min_restart_ms)})"
-            )
+        bounds: list[str] = []
         if ramp_min_restart_ms is not None:
-            raise Refused(
-                f"restart journal has no Started fastpath.service entry for --nodes naming --release {release!r} in "
-                f"({w_lo}, {w_hi}] at or after --ramp apply end plus 5 minutes "
-                f"({format_utc_ms(ramp_min_restart_ms)})"
-            )
+            bounds.append(f"--ramp apply end plus 5 minutes ({format_utc_ms(ramp_min_restart_ms)})")
         if min_restart_ms is not None:
-            raise Refused(
-                f"restart journal has no Started fastpath.service entry for --nodes naming --release {release!r} in "
-                f"({w_lo}, {w_hi}] at or after handoff apply end plus 5 minutes "
-                f"({format_utc_ms(min_restart_ms)})"
-            )
+            bounds.append(f"handoff apply end plus 5 minutes ({format_utc_ms(min_restart_ms)})")
+        suffix = f" at or after {' and '.join(bounds)}" if bounds else ""
         raise Refused(
             f"restart journal has no Started fastpath.service entry for --nodes naming --release {release!r} in "
-            f"({w_lo}, {w_hi}]"
+            f"({w_lo}, {w_hi}]{suffix}"
         )
-    return {node: sorted(starts) for node, starts in starts_by_node.items()}
+    return starts_by_id
+
+
+def _replaced_before_lookback(
+    proc: str,
+    node: str,
+    last_at_ms: int,
+    pass_by_proc: dict[str, list[PassLine]],
+    starts_by_id: dict[str, SystemdStart],
+    floor_ms: int,
+) -> bool:
+    """Return True when another process on node replaced proc before floor_ms."""
+    if last_at_ms >= floor_ms:
+        return False
+    floor_ns = floor_ms * 1_000_000
+    last_ns = last_at_ms * 1_000_000
+    for other_proc, other_lines in pass_by_proc.items():
+        if other_proc == proc or other_lines[0].node != node:
+            continue
+        other_started_ms = other_lines[0].started_ms
+        if other_started_ms <= last_at_ms:
+            continue
+        other_start = starts_by_id.get(other_lines[0].invocation_id)
+        if other_started_ms < floor_ms or (
+            other_start is not None and last_ns <= other_start.ts_ns <= floor_ns
+        ):
+            return True
+    return False
 
 
 def read_journal(
@@ -1601,14 +1590,13 @@ def read_journal(
     start_ms: int,
     end_ms: int,
     nodes: Sequence[str],
-    journal_start_ms: int | None = None,
     narrow_start_ms: int | None = None,
     narrow_end_ms: int | None = None,
     require_compare_close: bool = False,
     closing: bool = False,
     reject_pre_start_restarts: bool = False,
     reject_pool_restarts: bool = False,
-    restart_systemd_starts: dict[str, list[tuple[int, bool]]] | None = None,
+    restart_systemd_starts: dict[str, SystemdStart] | None = None,
     release: str | None = None,
 ) -> tuple[
     SpanTotals,
@@ -1617,6 +1605,8 @@ def read_journal(
     dict[str, int],
     JournalDiffers,
     dict[str, list[int]],
+    dict[str, str],
+    dict[str, SystemdStart],
 ]:
     """Validate journal totals, check node coverage, systemd starts, and start
     lines, and sum wide and narrow span deltas."""
@@ -1624,49 +1614,53 @@ def read_journal(
     n_start_ms = start_ms if narrow_start_ms is None else narrow_start_ms
     n_end_ms = end_ms if narrow_end_ms is None else narrow_end_ms
     start_ns = start_ms * 1_000_000
-    max_j_start_ms = start_ms - JOURNAL_LOOKBACK_MS
-    eff_j_start_ms = max_j_start_ms if journal_start_ms is None else journal_start_ms
-    if eff_j_start_ms > max_j_start_ms:
-        raise Refused(
-            f"--journal-start {format_utc_ms(eff_j_start_ms)!r} is later than required start "
-            f"{format_utc_ms(max_j_start_ms)!r}"
-        )
-    min_ts_ns = eff_j_start_ms * 1_000_000
     pre_start_floor_ns = start_ns - FIVE_MINUTES_NS
     tail_ns = SEVEN_MINUTES_NS if require_compare_close else THREE_MINUTES_NS
-    tail_ms = SEVEN_MINUTES_MS if require_compare_close else THREE_MINUTES_MS
     max_ts_ns = end_ms * 1_000_000 + tail_ns
     pass_raw: dict[str, list[PassLine]] = defaultdict(list)
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
-    systemd_starts: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+    journal_starts_by_id: dict[str, SystemdStart] = {}
     differs_ids: set[str] = set()
+    differs_node_inv: list[tuple[str, str]] = []
 
-    for idx, (insert_id, ts_ns, ts_raw, node, text, payload) in enumerate(
-        _parse_journal_envelope(
-            entries,
-            label="journal",
-            min_ts_ns=min_ts_ns,
-            max_ts_ns=max_ts_ns,
-            allowed_nodes=allowed_nodes,
-        )
+    for idx, insert_id, ts_ns, ts_raw, node, text, payload in _parse_journal_envelope(
+        entries,
+        label="journal",
+        allowed_nodes=allowed_nodes,
+        unlisted_floor_ns=pre_start_floor_ns,
+        min_ts_ns=pre_start_floor_ns,
+        max_ts_ns=max_ts_ns,
     ):
         pass_match = PASS_TOTAL_RE.search(text)
         if pass_match:
-            line = _parse_pass_line(node, pass_match)
+            inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
+            line = _parse_pass_line(node, pass_match, inv_id)
             pass_raw[line.process].append(line)
             continue
 
         settle_match = SETTLES_TOTAL_RE.search(text)
         if settle_match:
-            sline = _parse_settle_line(node, settle_match)
+            inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
+            sline = _parse_settle_line(node, settle_match, inv_id)
             settle_raw[sline.process].append(sline)
             continue
 
         if _is_systemd_start(text, payload, require_fields=False):
-            systemd_starts[node].append((ts_ns, ts_raw, text))
+            inv_id = _parse_invocation_id(payload, "INVOCATION_ID", f"journal entry {idx}")
+            if inv_id in journal_starts_by_id:
+                raise Refused(f"duplicate journal INVOCATION_ID {inv_id!r}")
+            journal_starts_by_id[inv_id] = SystemdStart(
+                node=node,
+                ts_ns=ts_ns,
+                ts_raw=ts_raw,
+                text=text,
+                invocation_id=inv_id,
+            )
             continue
 
         if SETTLE_DIFFERS_RE.search(text):
+            inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
+            differs_node_inv.append((node, inv_id))
             if ts_ns >= start_ns:
                 differs_ids.add(insert_id)
             continue
@@ -1676,201 +1670,172 @@ def read_journal(
             f"systemd start, or settle_differs line: {text!r}"
         )
 
-    if reject_pre_start_restarts:
-        for node in nodes:
-            for ts_ns, ts_raw, _ in sorted(systemd_starts.get(node, ())):
-                if pre_start_floor_ns < ts_ns < start_ns:
+    all_starts_by_id: dict[str, SystemdStart] = dict(journal_starts_by_id)
+    if restart_systemd_starts is not None:
+        for inv_id, rstart in restart_systemd_starts.items():
+            jstart = all_starts_by_id.get(inv_id)
+            if jstart is not None:
+                if (jstart.node, jstart.ts_ns, jstart.text) != (rstart.node, rstart.ts_ns, rstart.text):
                     raise Refused(
-                        f"node {node} has a fastpath.service systemd start at {ts_raw!r} "
-                        f"between --start minus 5 minutes and --start ({format_utc_ms(start_ms)!r})"
+                        f"systemd start INVOCATION_ID {inv_id!r} differs between --journal and --restart-journal"
                     )
+            else:
+                all_starts_by_id[inv_id] = rstart
 
-    cut_flags = {ln.cut is not None for lines in pass_raw.values() for ln in lines}
-    if len(cut_flags) > 1:
-        raise Refused("journal mixes pass totals with and without cut")
-    has_cut = cut_flags == {True}
+    if reject_pre_start_restarts:
+        for start in sorted(journal_starts_by_id.values(), key=lambda s: (s.node, s.ts_ns)):
+            if pre_start_floor_ns < start.ts_ns < start_ns:
+                raise Refused(
+                    f"node {start.node} has a fastpath.service systemd start at {start.ts_raw!r} "
+                    f"between --start minus 5 minutes and --start ({format_utc_ms(start_ms)!r})"
+                )
 
     pass_by_proc = {p: _validate_pass_series(p, lines) for p, lines in pass_raw.items()}
     settle_by_proc = {p: _validate_settle_series(p, lines) for p, lines in settle_raw.items()}
 
-    # Every process starting within the journal read window must write its
-    # all-zero start line within 5 seconds of started_ms.
-    start_line_floor_ms = start_ms - FIVE_MINUTES_MS
-    for proc, lines in sorted(pass_by_proc.items()):
-        if lines[0].started_ms >= start_line_floor_ms and not _is_start_line(lines[0]):
-            raise Refused(f"process {proc} is missing its start line within 5 seconds of started_ms")
+    for proc, slines in settle_by_proc.items():
+        if proc in pass_by_proc:
+            _validate_cross_stream_identity(proc, pass_by_proc[proc], slines)
 
-    # Match systemd's "Started fastpath.service" lines per node against
-    # processes starting within the journal read window, within
-    # SYSTEMD_START_WINDOW_MS (whole start bound).
-    expected_release_msg = _systemd_start_message(release) if release is not None else None
-    read_end_ms = end_ms + tail_ms
-    matched_sys_ns_by_proc: dict[str, int] = {}
-    for node in nodes:
-        sys_entries = sorted(
-            (ts_ns, ts_ns // 1_000_000, text) for ts_ns, _, text in systemd_starts.get(node, ())
-        )
-        sys_starts = [ms for _, ms, _ in sys_entries]
-        node_lines = sorted(
-            [
-                (ln.at_ms * 1_000_000, p)
-                for p, lines in pass_by_proc.items()
-                if lines[0].node == node
-                for ln in lines
-            ]
-            + [
-                (sln.at_ms * 1_000_000, p)
-                for p, slines in settle_by_proc.items()
-                if slines[0].node == node
-                for sln in slines
-            ]
-        )
-        proc_starts = sorted(
-            (lines[0].started_ms, proc)
-            for proc, lines in pass_by_proc.items()
-            if lines[0].node == node and lines[0].started_ms >= start_line_floor_ms
-        )
-        # A leading process started less than SYSTEMD_START_WINDOW_MS after the
-        # read begins may have its systemd line before the read, where it
-        # cannot be seen, provided no systemd line in the read precedes it.
-        # On a --start pool read, that systemd start must appear for the node
-        # in --restart-journal naming --release at or before started_ms within
-        # SYSTEMD_START_WINDOW_MS, with no other process of that node logging a
-        # pass or settle line after that start and at or before started_ms.
-        if (
-            proc_starts
-            and proc_starts[0][0] < start_line_floor_ms + SYSTEMD_START_WINDOW_MS
-            and (not sys_starts or proc_starts[0][0] < sys_starts[0])
-        ):
-            if restart_systemd_starts is None:
-                # Its systemd start can lie before the read only if no other
-                # process of the node logged a line in the read before it: a
-                # start after such a line is in the read and must be seen.
-                lead_started_ms, lead_proc = proc_starts[0]
-                blocker = _intervening_process(
-                    node_lines,
-                    after_ns=min_ts_ns - 1,
-                    at_or_before_ns=lead_started_ms * 1_000_000,
-                    exclude_proc=lead_proc,
-                )
-                if blocker is not None:
-                    raise Refused(
-                        f"node {node} process {lead_proc} started_ms {lead_started_ms} "
-                        f"has no systemd start in --journal, and process {blocker} "
-                        f"has a journal line in the read before it"
-                    )
-                proc_starts.pop(0)
-            else:
-                lead_started_ms, lead_proc = proc_starts[0]
-                lead_started_ns = lead_started_ms * 1_000_000
-                # Its start is the latest at or before it, which must be
-                # within the window, precede no other process's lines up to
-                # started_ms, and name --release.
-                lead_start = max(
-                    (start for start in restart_systemd_starts.get(node, ()) if start[0] <= lead_started_ns),
-                    default=None,
-                )
-                if (
-                    lead_start is not None
-                    and lead_started_ns - lead_start[0] <= SYSTEMD_START_WINDOW_MS * 1_000_000
-                ):
-                    blocker = _intervening_process(
-                        node_lines,
-                        after_ns=lead_start[0],
-                        at_or_before_ns=lead_started_ns,
-                        exclude_proc=lead_proc,
-                    )
-                    if blocker is not None:
-                        raise Refused(
-                            f"node {node} process {lead_proc} started_ms {lead_started_ms} "
-                            f"cannot match systemd start at {format_utc_ms(lead_start[0] // 1_000_000)!r} "
-                            f"in --restart-journal because process {blocker} has a journal line after it"
-                        )
-                    if lead_start[1]:
-                        matched_sys_ns_by_proc[lead_proc] = lead_start[0]
-                        proc_starts.pop(0)
-                    else:
-                        release_note = f" naming --release {release!r}" if release is not None else ""
-                        raise Refused(
-                            f"node {node} process {lead_proc} started_ms {lead_started_ms} "
-                            f"has no matching systemd start{release_note} in --restart-journal within "
-                            f"{SYSTEMD_START_WINDOW_MS} ms"
-                        )
-                else:
-                    release_note = f" naming --release {release!r}" if release is not None else ""
-                    raise Refused(
-                        f"node {node} process {lead_proc} started_ms {lead_started_ms} "
-                        f"has no matching systemd start{release_note} in --restart-journal within "
-                        f"{SYSTEMD_START_WINDOW_MS} ms"
-                    )
-
-        # Match each process to the latest unmatched systemd start line at or
-        # before its started_ms within SYSTEMD_START_WINDOW_MS. Scanning
-        # processes from latest to earliest always finds a valid 1-to-1
-        # matching when one exists, even when two restarts are closer than the
-        # startup bound. A candidate start with another process's line after it
-        # and at or before started_ms is refused rather than skipped.
-        matched_sys: set[int] = set()
-        for proc_started_ms, proc in reversed(proc_starts):
-            require_release = expected_release_msg is not None and proc_started_ms < start_ms
-            match_idx: int | None = None
-            for idx in range(len(sys_entries) - 1, -1, -1):
-                if idx in matched_sys:
-                    continue
-                sys_ns, sys_ms, sys_text = sys_entries[idx]
-                if sys_ms > proc_started_ms:
-                    continue
-                if proc_started_ms - sys_ms > SYSTEMD_START_WINDOW_MS:
-                    break
-                blocker = _intervening_process(
-                    node_lines,
-                    after_ns=sys_ns,
-                    at_or_before_ns=proc_started_ms * 1_000_000,
-                    exclude_proc=proc,
-                )
-                if blocker is not None:
-                    raise Refused(
-                        f"node {node} process {proc} started_ms {proc_started_ms} cannot match "
-                        f"systemd start at {format_utc_ms(sys_ms)!r} because process {blocker} "
-                        f"has a journal line after it"
-                    )
-                if require_release and sys_text != expected_release_msg:
-                    break
-                match_idx = idx
-                break
-            if match_idx is None:
-                release_note = f" naming --release {release!r}" if require_release else ""
-                raise Refused(
-                    f"node {node} process {proc} started_ms {proc_started_ms} has no matching "
-                    f"systemd start{release_note} within {SYSTEMD_START_WINDOW_MS} ms"
-                )
-            matched_sys.add(match_idx)
-            matched_sys_ns_by_proc[proc] = sys_entries[match_idx][0]
-
-        unmatched_sys = [
-            idx
-            for idx in range(len(sys_starts))
-            if idx not in matched_sys and sys_starts[idx] >= start_line_floor_ms
-        ]
-        # Mirror the read's start: a trailing systemd start line less than
-        # SYSTEMD_START_WINDOW_MS before the read ends, after every process
-        # started in the read, need not yet have a process in the read.
-        if (
-            unmatched_sys
-            and unmatched_sys[-1] == len(sys_starts) - 1
-            and read_end_ms - sys_starts[unmatched_sys[-1]] < SYSTEMD_START_WINDOW_MS
-            and (not proc_starts or sys_starts[unmatched_sys[-1]] > proc_starts[-1][0])
-        ):
-            unmatched_sys.pop()
-
-        if unmatched_sys:
+    proc_by_inv_id: dict[str, str] = {}
+    node_by_inv_id: dict[str, str] = {inv_id: s.node for inv_id, s in all_starts_by_id.items()}
+    for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
+        first_line: PassLine | SettleLine = pass_by_proc[proc][0] if proc in pass_by_proc else settle_by_proc[proc][0]
+        proc_node, proc_inv_id = first_line.node, first_line.invocation_id
+        other_proc = proc_by_inv_id.get(proc_inv_id)
+        if other_proc is not None and other_proc != proc:
+            raise Refused(f"processes {other_proc!r} and {proc!r} share _SYSTEMD_INVOCATION_ID {proc_inv_id!r}")
+        known_node = node_by_inv_id.get(proc_inv_id)
+        if known_node is not None and known_node != proc_node:
             raise Refused(
-                f"node {node} has {len(unmatched_sys)} unmatched systemd start lines in the read"
+                f"process {proc} on node {proc_node} shares invocation id {proc_inv_id!r} with node {known_node}"
             )
+        proc_by_inv_id[proc_inv_id] = proc
+        node_by_inv_id[proc_inv_id] = proc_node
+
+    for d_node, d_inv_id in differs_node_inv:
+        known_node = node_by_inv_id.get(d_inv_id)
+        if known_node is not None and known_node != d_node:
+            raise Refused(
+                f"settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+            )
+        node_by_inv_id[d_inv_id] = d_node
+
+    # Leave out any process already replaced on its node before S - 5 minutes
+    # before checking shutdown completeness so a lost final line cannot refuse
+    # the read.
+    start_line_floor_ms = start_ms - FIVE_MINUTES_MS
+    pre_lookback_replaced: set[str] = set()
+    for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
+        p_lines = pass_by_proc.get(proc)
+        s_lines = settle_by_proc.get(proc)
+        p_node = p_lines[0].node if p_lines is not None else settle_by_proc[proc][0].node
+        last_at_ms = max(
+            [*(ln.at_ms for ln in (p_lines or ())), *(ln.at_ms for ln in (s_lines or ()))]
+        )
+        if _replaced_before_lookback(proc, p_node, last_at_ms, pass_by_proc, all_starts_by_id, start_line_floor_ms):
+            pre_lookback_replaced.add(proc)
+
+    matched_journal_start_ids: set[str] = set()
+    for proc in pre_lookback_replaced:
+        rep_line = pass_by_proc[proc][0] if proc in pass_by_proc else settle_by_proc[proc][0]
+        if rep_line.invocation_id in journal_starts_by_id:
+            matched_journal_start_ids.add(rep_line.invocation_id)
+        pass_by_proc.pop(proc, None)
+        settle_by_proc.pop(proc, None)
+
+    cut_flags = {ln.cut is not None for lines in pass_by_proc.values() for ln in lines}
+    if len(cut_flags) > 1:
+        raise Refused("journal mixes pass totals with and without cut")
+    has_cut = cut_flags == {True}
 
     for proc, slines in settle_by_proc.items():
         if proc in pass_by_proc:
             _validate_cross_stream(proc, pass_by_proc[proc], slines, start_ms=start_ms, end_ms=end_ms)
+
+    # Every process starting within the journal read window must write its
+    # all-zero start line within 5 seconds of started_ms.
+    for proc, lines in sorted(pass_by_proc.items()):
+        if lines[0].started_ms >= start_line_floor_ms and not _is_start_line(lines[0]):
+            raise Refused(f"process {proc} is missing its start line within 5 seconds of started_ms")
+
+    # Match each process to its systemd start by invocation id alone.
+    expected_release_msg = _systemd_start_message(release) if release is not None else None
+    end_ns = end_ms * 1_000_000
+    for proc, lines in sorted(pass_by_proc.items()):
+        node = lines[0].node
+        proc_started_ms = lines[0].started_ms
+        inv_id = lines[0].invocation_id
+        matched = all_starts_by_id.get(inv_id)
+        if matched is not None:
+            if inv_id in journal_starts_by_id:
+                matched_journal_start_ids.add(inv_id)
+            if (
+                expected_release_msg is not None
+                and proc_started_ms < start_ms
+                and _process_overlaps_span(proc, pass_by_proc, settle_by_proc, start_ms=start_ms, end_ms=end_ms)
+                and matched.text != expected_release_msg
+            ):
+                raise Refused(
+                    f"node {node} process {proc} started_ms {proc_started_ms} systemd start "
+                    f"does not name --release {release!r}"
+                )
+            continue
+
+        if proc_started_ms < start_line_floor_ms:
+            continue
+
+        if restart_systemd_starts is not None:
+            raise Refused(
+                f"node {node} process {proc} started_ms {proc_started_ms} "
+                "has no matching systemd start in --journal or --restart-journal"
+            )
+
+        # Without --restart-journal, a leading process starting before S may
+        # have its systemd start before S - 5 minutes if nothing on its node
+        # precedes it in the read.
+        has_earlier_proc = any(
+            other != proc and other_lines[0].node == node and other_lines[0].at_ms <= proc_started_ms
+            for other, other_lines in pass_by_proc.items()
+        ) or any(
+            other != proc and other_slines[0].node == node and other_slines[0].at_ms <= proc_started_ms
+            for other, other_slines in settle_by_proc.items()
+        )
+        has_earlier_sys = any(
+            s.node == node and s.ts_ns <= proc_started_ms * 1_000_000
+            for s in journal_starts_by_id.values()
+        )
+        if proc_started_ms >= start_ms or has_earlier_proc or has_earlier_sys:
+            raise Refused(
+                f"node {node} process {proc} started_ms {proc_started_ms} "
+                "has no matching systemd start in --journal"
+            )
+
+    for node in nodes:
+        node_starts = sorted(
+            (s for s in journal_starts_by_id.values() if s.node == node),
+            key=lambda s: s.ts_ns,
+        )
+        unmatched = [s for s in node_starts if s.invocation_id not in matched_journal_start_ids]
+        if not unmatched:
+            continue
+        node_proc_starts = [
+            lines[0].started_ms * 1_000_000
+            for lines in pass_by_proc.values()
+            if lines[0].node == node
+        ]
+        # A trailing systemd start at or after E, after every other start on
+        # the node, need not yet have a process in the read.
+        if (
+            unmatched[-1] is node_starts[-1]
+            and unmatched[-1].ts_ns >= end_ns
+            and (not node_proc_starts or unmatched[-1].ts_ns > max(node_proc_starts))
+        ):
+            unmatched.pop()
+        if unmatched:
+            raise Refused(
+                f"node {node} has {len(unmatched)} unmatched systemd start lines in the read"
+            )
 
     if reject_pool_restarts:
         for proc, lines in sorted(pass_by_proc.items()):
@@ -1889,45 +1854,9 @@ def read_journal(
                     f"within pool span [{format_utc_ms(start_ms)!r}, {format_utc_ms(end_ms)!r})"
                 )
 
-    # A process that died without last=1 before the 5-minute lookback and was
-    # already replaced on the same node at or before S - 5 minutes appears in
-    # the journal only because the read reaches back by SYSTEMD_START_WINDOW_MS.
-    # It had already ended before S - 5 minutes, so exclude it from span totals
-    # and coverage while keeping its lines in systemd-start matching above.
-    pre_lookback_replaced: set[str] = set()
-    for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
-        p_lines = pass_by_proc.get(proc)
-        s_lines = settle_by_proc.get(proc)
-        if (p_lines is not None and p_lines[-1].last) or (s_lines is not None and s_lines[-1].last):
-            continue
-        if p_lines is not None:
-            p_node = p_lines[0].node
-        else:
-            assert s_lines is not None
-            p_node = s_lines[0].node
-        last_at_ms = max(
-            [*(ln.at_ms for ln in (p_lines or ())), *(ln.at_ms for ln in (s_lines or ()))]
-        )
-        if last_at_ms >= start_line_floor_ms:
-            continue
-        for other_proc, other_lines in pass_by_proc.items():
-            if other_proc == proc or other_lines[0].node != p_node:
-                continue
-            other_started_ms = other_lines[0].started_ms
-            if other_started_ms <= last_at_ms:
-                continue
-            other_sys_ns = matched_sys_ns_by_proc.get(other_proc)
-            if other_started_ms < start_line_floor_ms or (
-                other_sys_ns is not None and other_sys_ns <= pre_start_floor_ns
-            ):
-                pre_lookback_replaced.add(proc)
-                break
-
     active_pass_procs: set[str] = set()
     active_settle_procs: set[str] = set()
     for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
-        if proc in pre_lookback_replaced:
-            continue
         if not _process_overlaps_span(proc, pass_by_proc, settle_by_proc, start_ms=start_ms, end_ms=end_ms):
             continue
         if proc in pass_by_proc:
@@ -1942,16 +1871,13 @@ def read_journal(
             f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
         )
 
-    active_pass_starts: dict[str, int] = {}
     # Every process a node ran around the span, as (start, stop, stopped
     # cleanly): stop is its last=1 line's at_ms, or at least E for one still
     # running. Include processes started at or after E so a clean stop before E
     # followed by a verified start after E within the allowed gap closes the
     # trailing restart gap.
     intervals_by_node: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
-    for proc, lines in pass_by_proc.items():
-        if proc in pre_lookback_replaced:
-            continue
+    for lines in pass_by_proc.values():
         if lines[-1].last:
             intervals_by_node[lines[0].node].append((lines[0].started_ms, lines[-1].at_ms, True))
         else:
@@ -1990,10 +1916,10 @@ def read_journal(
         if covered < end_ms:
             raise Refused(f"node {node} has a coverage gap from {covered} to {end_ms}")
 
-    systemd_start_ns_by_node: dict[str, list[int]] = {
-        node: sorted(ts_ns for ts_ns, _, _ in entries_list)
-        for node, entries_list in systemd_starts.items()
-    }
+    systemd_start_ns_by_node: dict[str, list[int]] = defaultdict(list)
+    for start in journal_starts_by_id.values():
+        systemd_start_ns_by_node[start.node].append(start.ts_ns)
+    sorted_sys_ns_by_node = {node: sorted(ts_list) for node, ts_list in systemd_start_ns_by_node.items()}
     journal_differs_by_proc: dict[str, int] = {}
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
@@ -2009,7 +1935,7 @@ def read_journal(
                 end_ms=end_ms,
                 pass_by_proc=pass_by_proc,
                 settle_by_proc=settle_by_proc,
-                systemd_start_ns_by_node=systemd_start_ns_by_node,
+                systemd_start_ns_by_node=sorted_sys_ns_by_node,
             )
             close_line = _select_compare_close_line(
                 proc,
@@ -2034,7 +1960,9 @@ def read_journal(
         settle_by_proc,
         active_pass_starts,
         journal_differs,
-        systemd_start_ns_by_node,
+        sorted_sys_ns_by_node,
+        proc_by_inv_id,
+        all_starts_by_id,
     )
 
 
@@ -2081,6 +2009,8 @@ def read_compare(
     journal_differs: JournalDiffers,
     closing: bool = False,
     systemd_start_ns_by_node: dict[str, list[int]] | None = None,
+    journal_proc_by_inv_id: dict[str, str] | None = None,
+    all_starts_by_id: dict[str, SystemdStart] | None = None,
 ) -> CompareSummary:
     """Validate comparison journal lines, reconcile overlapping settle totals
     with --journal, and combine differs evidence from both reads through
@@ -2091,23 +2021,26 @@ def read_compare(
     max_ts_ns = end_ms * 1_000_000 + SEVEN_MINUTES_NS
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
     compare_differs_ids: set[str] = set()
+    compare_differs_node_inv: list[tuple[str, str]] = []
 
-    for idx, (insert_id, ts_ns, _ts_raw, node, text, _payload) in enumerate(
-        _parse_journal_envelope(
-            entries,
-            label="compare",
-            min_ts_ns=min_ts_ns,
-            max_ts_ns=max_ts_ns,
-            allowed_nodes=allowed_nodes,
-        )
+    for idx, insert_id, ts_ns, _ts_raw, node, text, payload in _parse_journal_envelope(
+        entries,
+        label="compare",
+        allowed_nodes=allowed_nodes,
+        unlisted_floor_ns=min_ts_ns,
+        min_ts_ns=min_ts_ns,
+        max_ts_ns=max_ts_ns,
     ):
         settle_match = SETTLES_TOTAL_RE.search(text)
         if settle_match:
-            sline = _parse_settle_line(node, settle_match)
+            inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"compare entry {idx}")
+            sline = _parse_settle_line(node, settle_match, inv_id)
             settle_raw[sline.process].append(sline)
             continue
 
         if SETTLE_DIFFERS_RE.search(text):
+            inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"compare entry {idx}")
+            compare_differs_node_inv.append((node, inv_id))
             if ts_ns >= start_ns:
                 compare_differs_ids.add(insert_id)
             continue
@@ -2115,6 +2048,48 @@ def read_compare(
         raise Refused(f"compare entry {idx} does not parse as a settle total or settle_differs line: {text!r}")
 
     settle_by_proc = {p: _validate_settle_series(p, lines) for p, lines in settle_raw.items()}
+
+    starts_by_id = all_starts_by_id or {}
+    known_proc_by_inv_id: dict[str, str] = dict(journal_proc_by_inv_id or {})
+    journal_inv_by_proc: dict[str, str] = {p: iid for iid, p in known_proc_by_inv_id.items()}
+    known_node_by_inv_id: dict[str, str] = {iid: s.node for iid, s in starts_by_id.items()}
+    for lines in pass_by_proc.values():
+        known_node_by_inv_id[lines[0].invocation_id] = lines[0].node
+    for slines in journal_settles.values():
+        known_node_by_inv_id[slines[0].invocation_id] = slines[0].node
+    for proc, slines in sorted(settle_by_proc.items()):
+        inv_id = slines[0].invocation_id
+        other = known_proc_by_inv_id.get(inv_id)
+        if other is not None and other != proc:
+            raise Refused(
+                f"processes {other!r} and {proc!r} share _SYSTEMD_INVOCATION_ID {inv_id!r}"
+            )
+        prev_inv = journal_inv_by_proc.get(proc)
+        if prev_inv is not None and prev_inv != inv_id:
+            raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between --journal and --compare")
+        known_node = known_node_by_inv_id.get(inv_id)
+        if known_node is not None and known_node != slines[0].node:
+            raise Refused(
+                f"compare process {proc} on node {slines[0].node} shares invocation id {inv_id!r} with node {known_node}"
+            )
+        known_proc_by_inv_id[inv_id] = proc
+        known_node_by_inv_id[inv_id] = slines[0].node
+    for d_node, d_inv_id in compare_differs_node_inv:
+        known_node = known_node_by_inv_id.get(d_inv_id)
+        if known_node is not None and known_node != d_node:
+            raise Refused(
+                f"compare settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+            )
+        known_node_by_inv_id[d_inv_id] = d_node
+
+    start_line_floor_ms = start_ms - FIVE_MINUTES_MS
+    for proc in list(settle_by_proc):
+        slines = settle_by_proc[proc]
+        if _replaced_before_lookback(
+            proc, slines[0].node, slines[-1].at_ms, pass_by_proc, starts_by_id, start_line_floor_ms
+        ):
+            del settle_by_proc[proc]
+
     _reconcile_settle_reads(journal_settles, settle_by_proc)
 
     for proc, slines in settle_by_proc.items():
@@ -2486,10 +2461,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
-    parser.add_argument("--journal-start", default=None, metavar="TIME")
     parser.add_argument("--journal", action="extend", nargs="+", required=True, metavar="FILE")
     parser.add_argument("--restart-journal", default=None, metavar="FILE")
-    parser.add_argument("--restart-journal-start", default=None, metavar="TIME")
     parser.add_argument("--release", default=None, metavar="COMMIT")
     parser.add_argument("--compare", action="extend", nargs="+", default=None, metavar="FILE")
     args = parser.parse_args(argv)
@@ -2534,8 +2507,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("--ramp is only valid for --scope pool")
             if args.restart_journal is not None:
                 raise Refused("--restart-journal is only valid with --start on --scope pool")
-            if args.restart_journal_start is not None:
-                raise Refused("--restart-journal-start is only valid with --start on --scope pool")
             if args.release is not None:
                 raise Refused("--release is only valid with --start on --scope pool")
             if args.way_back is None:
@@ -2619,8 +2590,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.applied is not None:
                 if args.restart_journal is not None:
                     raise Refused("--restart-journal is only valid with --start on --scope pool")
-                if args.restart_journal_start is not None:
-                    raise Refused("--restart-journal-start is only valid with --start on --scope pool")
                 if args.release is not None:
                     raise Refused("--release is only valid with --start on --scope pool")
                 a0_ms, a1_ms, a0_raw, a1_raw = parse_applied_window(args.applied, "--applied")
@@ -2665,8 +2634,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assert args.start is not None
                 if args.restart_journal is None:
                     raise Refused("--start on --scope pool requires --restart-journal")
-                if args.restart_journal_start is None:
-                    raise Refused("--start on --scope pool requires --restart-journal-start")
                 if args.release is None:
                     raise Refused("--start on --scope pool requires --release")
                 if not RELEASE_RE.fullmatch(args.release):
@@ -2792,33 +2759,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if [h for h, _ in edge_windows] != [h for h, _ in other_windows]:
             raise Refused("edge_lb and other_lb must cover the exact same hours")
 
-        if args.journal_start is None:
-            raise Refused("--journal-start is required")
-        journal_start_ms = parse_utc_ms(args.journal_start)
-        max_journal_start_ms = wide_start_ms - JOURNAL_LOOKBACK_MS
-        if journal_start_ms > max_journal_start_ms:
-            raise Refused(
-                f"--journal-start {args.journal_start!r} is later than required start "
-                f"{format_utc_ms(max_journal_start_ms)!r}"
-            )
-
-        restart_systemd_starts: dict[str, list[tuple[int, bool]]] | None = None
+        restart_systemd_starts: dict[str, SystemdStart] | None = None
         if args.restart_journal is not None:
             assert args.release is not None
-            assert args.restart_journal_start is not None
-            restart_journal_start_ms = parse_utc_ms(args.restart_journal_start)
-            max_restart_journal_start_ms = wide_start_ms - RESTART_JOURNAL_LOOKBACK_MS
-            if restart_journal_start_ms > max_restart_journal_start_ms:
-                raise Refused(
-                    f"--restart-journal-start {args.restart_journal_start!r} is later than required start "
-                    f"{format_utc_ms(max_restart_journal_start_ms)!r}"
-                )
             restart_systemd_starts = read_restart_journal(
                 read_log_files([args.restart_journal]),
                 start_ms=wide_start_ms,
                 nodes=nodes,
                 release=args.release,
-                restart_journal_start_ms=restart_journal_start_ms,
                 min_restart_ms=min_restart_ms,
                 ramp_min_restart_ms=ramp_min_restart_ms,
             )
@@ -2858,12 +2806,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             active_pass_starts,
             journal_differs,
             systemd_start_ns_by_node,
+            journal_proc_by_inv_id,
+            all_starts_by_id,
         ) = read_journal(
             read_log_files(args.journal),
             start_ms=wide_start_ms,
             end_ms=wide_end_ms,
             nodes=nodes,
-            journal_start_ms=journal_start_ms,
             narrow_start_ms=narrow_start_ms,
             narrow_end_ms=narrow_end_ms,
             require_compare_close=args.closing and not args.compare,
@@ -2904,6 +2853,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 journal_differs=journal_differs,
                 closing=args.closing,
                 systemd_start_ns_by_node=systemd_start_ns_by_node,
+                journal_proc_by_inv_id=journal_proc_by_inv_id,
+                all_starts_by_id=all_starts_by_id,
             )
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
