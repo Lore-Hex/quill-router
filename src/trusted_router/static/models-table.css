@@ -121,7 +121,7 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 .models-card-facts,.models-card-badge{display:none}
 
 @media (min-width:901px){
-  .models-table td.models-cell-model{min-width:380px}
+  .models-table td.models-cell-model{min-width:340px}
 }
 
 /* Columns follow the chosen tab. */
