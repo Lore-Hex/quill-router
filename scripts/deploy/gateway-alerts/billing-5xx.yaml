@@ -5,8 +5,8 @@ documentation:
   mimeType: text/markdown
   content: |
     A customer-facing authorize, settle, or refund call returned an unexpected
-    5xx. Treat this as immediate router-core impact. Intentional 501
-    compatibility rejections are excluded because they happen before a billing
+    5xx, or the load balancer cut a heartbeat off. Treat this as immediate
+    router-core impact. Intentional 501 compatibility rejections are excluded because they happen before a billing
     hold and do not indicate storage or settlement failure. Authorize 503s are
     excluded here only because "TR Gateway: authorize 503 not lease headroom"
     pages on every one the app did not mark as designed and retryable: lease
