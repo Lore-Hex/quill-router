@@ -3044,6 +3044,15 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "tencent/hy4.1-flash": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "thinkingmachines/inkling": {
       "mandatory": false,
       "default_enabled": true,
