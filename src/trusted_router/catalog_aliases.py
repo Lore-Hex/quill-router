@@ -46,9 +46,28 @@ _DOCUMENTED_ABLITERATED_IDS = {
 }
 
 
+# A name that is a provider's serving ID: "Qwen/Qwen3-8B", "@cf/zai-org/glm-4.7-flash",
+# or the same behind a label ("Proxy: zai-org/GLM-4.7"). Any other space
+# means prose, such as "DeepSeek V4.1 Flash Abliterated/Uncensored".
+_SERVING_ID_NAME = re.compile(
+    r"((?:[^/:]+: )?)(?:@cf/)?[a-z0-9][\w.-]*/(?!uncensored)([^\s/]+)", re.I | re.A,
+)
+
+
+def model_public_name(model: Model) -> str:
+    """The catalog name without stray whitespace or a serving ID's org path.
+
+    Display only: `Model.name` keeps the source's spelling, and the checkpoint
+    keeps its own after the path is dropped.
+    """
+    name = model.name.strip()
+    serving_id = _SERVING_ID_NAME.fullmatch(name)
+    return f"{serving_id[1]}{serving_id[2]}" if serving_id else name
+
+
 def model_display_name(model: Model) -> str:
     """Pair the two discovery terms on variants explicitly labeled as abliterated."""
-    name = model.name
+    name = model_public_name(model)
     identity = f"{model.id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
     if "abliterate" not in identity and model.id not in _DOCUMENTED_ABLITERATED_IDS:
         return name

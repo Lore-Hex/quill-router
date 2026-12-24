@@ -17,6 +17,7 @@ from scripts.pricing.providers import neurometric
 from tests.fixture_routes import bypass_catalog_caches
 from tests.pinned_manifests import build_manifest_rows
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS, model_open_weights
+from trusted_router.catalog_aliases import model_public_name
 from trusted_router.catalog_data import ModelDocumentation
 from trusted_router.provider_contract import (
     PROVIDER_CATALOG_V2_EXAMPLE,
@@ -592,7 +593,7 @@ def test_neurometric_task_model_page_shows_usage_guidance(client: Any) -> None:
     for model_id, documentation in _published_task_documentation().items():
         response = client.get(f"/models/{model_id}")
         assert response.status_code == 200
-        assert f"How to use {escape(MODELS[model_id].name)}" in response.text
+        assert f"How to use {escape(model_public_name(MODELS[model_id]))}" in response.text
         assert "Example input" in response.text
         assert "Example output" in response.text
         for value in documentation.values():

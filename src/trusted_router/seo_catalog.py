@@ -27,7 +27,7 @@ from trusted_router.catalog import (
     is_publicly_listed,
     provider_confidential_inference,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_public_name
 from trusted_router.measured import measured_snapshot
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
@@ -236,7 +236,7 @@ def _model_row(
             availability = representative.get("uptime")
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_public_name(model),
         "detail_href": f"/models/{model.id}",
         "context_length": f"{model.context_length:,}",
         "route_count": len(endpoints),
