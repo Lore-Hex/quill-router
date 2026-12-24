@@ -1079,9 +1079,9 @@ def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixt
     assert too_many.value.code == 2
 
 
-def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
-    held = {"arrived": 10, "same": 9, "failed.busy": 1}
-    lines = _served("a1", "settle", held_back=held)
+def test_a_settles_held_back_is_in_its_totals_line_and_no_part_of_a_day() -> None:
+    held = {"arrived": 1, "same": 1}
+    lines = _served("a1", "settle", had=1, held_back=held)
     found = _day(lines, "settle")
     assert found["whole"] and found["counts"]
     assert found["wrong"] == {} and found["ends"] == {"same": 1200}
@@ -2191,6 +2191,104 @@ def _hb_size_lines(
     return lines
 
 
+SETTLE_SIZE_END = START + 6 * HOUR
+
+
+def _settle_size(
+    answered: int = 1000,
+    held: int = 10,
+    *,
+    first_open: int = 0,
+    end_held: Mapping[str, int] | None = None,
+    **more: int,
+) -> list[str]:
+    """An edge that answered 50 settles before a size and `answered` in it, and
+    compared 3 of the hundredth before it and `held` in it. Its last line is a
+    minute after the size's end."""
+    def line(at: int, open_: int, held_back: Mapping[str, int], **ends: int) -> str:
+        return _line(at, of="settle", open_=open_, held_back=dict(held_back), **ends)
+
+    had = {"arrived": 3, "same": 3}
+    got = {"arrived": 3 + held, "same": 3 + held}
+    before = {"answered": 50, "same": 3}
+    after = {"answered": 50 + answered, "same": 3 + held, **more}
+    return [
+        line(START - MINUTE, 0, had, **before),
+        line(START + MINUTE, first_open, had, **before),
+        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, SETTLE_SIZE_END, 5 * MINUTE)),
+        line(SETTLE_SIZE_END + MINUTE, 0, end_held if end_held is not None else got, **after),
+    ]
+
+
+def _read_settle_size(lines: Sequence[str]) -> dict[str, Any]:
+    served = _served_for(lines, "settle")
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True)
+    return dict(found)
+
+
+def test_a_size_of_step_11_counts_what_the_edge_answered_and_what_it_held_back() -> None:
+    found = _read_settle_size(_settle_size())
+    assert found["whole"] and found["counts"] and found["wrong"] == {}, found
+    assert (found["served"], found["held_back_compared"]) == (1000, 10)
+
+
+@pytest.mark.parametrize(("answered", "held", "first_open"), [(999, 10, 0), (1000, 9, 0), (1000, 10, 1)])
+def test_a_size_of_step_11_needs_a_thousand_answers_and_ten_compared(answered: int, held: int, first_open: int) -> None:
+    """One that was open at the first line within the size may have come before it."""
+    found = _read_settle_size(_settle_size(answered, held, first_open=first_open))
+    assert found["whole"] and found["wrong"] == {} and not found["counts"], found
+
+
+@pytest.mark.parametrize(
+    ("word", "right"),
+    [
+        ("asked.refused", True), ("asked.unclear", True), ("passed.not_marked", True),
+        ("failed.busy", False), ("passed.no_rules", False), ("differs", False),
+    ],
+)
+def test_only_an_answer_and_a_question_are_right_at_a_size_and_wrong_on_a_day(word: str, right: bool) -> None:
+    lines = _settle_size(**{word: 1})
+    if word == "differs":
+        lines.append(_diff("gwa-1", at=START + 3 * MINUTE))
+    if word == "failed.busy":
+        lines.append(_apart(1, word, "gwa-1", of="settle"))
+    found = _read_settle_size(lines)
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {word: 1})
+    # On step 10's day the edge answers nothing, so there both are wrong.
+    day = _day(_served("a1", "settle", **{word: 1}), "settle")
+    assert (word in day["wrong"]) is (not right or word.startswith("asked."))
+    assert _day(_served("a1", "settle", answered=1), "settle")["wrong"] == {"answered": 1}
+
+
+@pytest.mark.parametrize(
+    ("end_held", "said"),
+    [
+        ({"arrived": 14, "same": 14}, "impossible held_back"),
+        ({"arrived": 12, "same": 12}, "counts less held_back"),
+        ({}, "counts less held_back"),
+    ],
+)
+def test_a_settles_held_back_that_cannot_be_leaves_its_size_unread(end_held: dict[str, int], said: str) -> None:
+    """The hundredth is a part of the totals and only grows."""
+    found = _read_settle_size(_settle_size(end_held=end_held))
+    assert not found["whole"] and not found["counts"]
+    assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lines = _settle_size()
+    log = tmp_path / "settles.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    served = _write_served(tmp_path / "served.txt", _served_for(lines, "settle"))
+    assert comparison_day.main([
+        "--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END),
+        "--served", str(served), str(log),
+    ]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["size"] and (found["served"], found["held_back_compared"]) == (1000, 10)
+
+
 def test_heartbeat_held_back_is_validated_strictly() -> None:
     """For --of heartbeat, held_back must be valid JSON with whole non-negative
     counts, no duplicate keys, keys of the form <same|differs>@YYYY-MM-DDTHH
@@ -2445,8 +2543,8 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert f_failed["whole"] and not f_failed["counts"] and f_failed["wrong"] == {"failed": 1}
 
     # Direct API rejections.
-    with pytest.raises(ValueError, match="--size is only for --of heartbeat"):
-        comparison_day.day(lines, "settle", START, end, served, size=True)
+    with pytest.raises(ValueError, match="--size is not for --of edge_heartbeat"):
+        comparison_day.day(lines, "edge_heartbeat", START, end, served, size=True)
     with pytest.raises(ValueError, match="after its start"):
         comparison_day.day(lines, "heartbeat", START, START, served, size=True)
     with pytest.raises(ValueError, match="--earlier"):
@@ -2468,7 +2566,7 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert apart_path.read_text(encoding="utf-8") == ""
 
     for bad_argv in (
-        ["--of", "settle", "--size", "--start", start_iso, "--served", str(served_path), str(log_path)],
+        ["--of", "edge_heartbeat", "--size", "--start", start_iso, "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--start", start_iso, "--end", end_iso, "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", start_iso, "--earlier", "1000", "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", end_iso, "--end", start_iso, "--served", str(served_path), str(log_path)],

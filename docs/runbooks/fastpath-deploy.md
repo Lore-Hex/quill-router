@@ -1705,7 +1705,8 @@ Each settle that was counted apart must have its line too, and `apart.txt` has
 the authorization of each.
 
 Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
-`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`) only once:
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`; "Answering
+settles", below) only once:
 
 - it has exited 0 for the day. It holds the edge to every settle that the
   comparison takes (the edge's `arrived`). Any other settle is answered by
@@ -3131,6 +3132,125 @@ also that of a hold which ended at nothing long ago and whose settle comes now, 
 then nobody reads it. The last is deleted some 30 days after it ended. The lists and the
 setting are the way back; the code goes forward.
 
+## Answering settles
+
+Step 11 of `docs/design/fast-admission-terminals.md` (sections 5.1 and 8): for
+the workspaces that the edge policy names, the edge answers a marked `async-v1`
+settle once the lease's owner has given it the win, and Python never sees it.
+Whose settles those are is `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT`, in `scripts/deploy/rollout.sh` beside
+`TR_FASTPATH_EDGE_SETTLES`.
+
+A settle that the edge asks about and gets no win for (`asked.<reason>`) goes
+on to Python, which asks the lease again and answers, as it does every settle
+that the edge passes. One settle in a hundred of those that the edge would
+answer is Python's at every size, and is compared as in step 10; so is every
+settle of a workspace that the edge does not answer yet.
+
+**Before the first size**, all of these hold:
+
+1. The three conditions at the end of "Raising the settle route weight", step 5
+   ("Go on to step 11 ..."), and the route is still at weight `100`.
+2. Step 8's last size is closed off, and its day has counted ("Marking
+   settles").
+3. The corpus, the calendar and the faults have passed on the releases that run
+   (section 8.1 of the design), and each shape signature that production
+   counted in the last seven days has its case. A signature or a heartbeat
+   verdict that has none blocks the size until it has one.
+4. No router is read-only: such a router publishes a policy that names nobody,
+   and the edge would answer in turns with whichever policy came last.
+
+   ```bash
+   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || { echo "$region: not read"; continue; }
+     echo "$region $rev $(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])')"
+   done
+   ```
+
+   Each of the four regions prints `[None, 'true', None, None]`. After a size's
+   deploy, the last is the size's percent, as `'10'`.
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
+test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
+region. No size is one workspace by name, since this file and that one are
+public. Each has a day of its own, and all is answered only after the tenth's
+day is closed off.
+
+**A size starts at S.** Every node has logged `fastpath edge policy: poll
+status=200 outcome=installed` with an `issued_at` later than the end of the last
+region's deploy: S is the first tenth minute (the start of one of the comparer's
+windows) two minutes or more after the last of those lines, and is written down
+before anything is read. A deploy that failed or was made again has another S,
+after it. E is 24 hours after S.
+
+**Within the size's day**, look at it each hour, and stop (below) at once when
+any of these is so:
+
+- a `fastpath.settle_differs` line, which pages (`fastpath-alerts.md`). It
+  blocks the next size and restarts the day;
+- a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
+  settle unavailable surge`, `TR Gateway: billing path 5xx` or `TR Gateway:
+  settle 503 not marked retryable`;
+- a page that section 4.6 of the design names, or `settle_quarantined`;
+- a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
+  replacing it.
+
+**A size is closed off** ten minutes or more after E:
+
+1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
+   settle route weight", step 5, with this day's times, and hold each to its
+   limit as there.
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of settle --size \
+     --start 2026-12-26T14:00:00Z --end 2026-12-27T14:00:00Z \
+     --served served.txt --apart apart.txt settles.log
+   ```
+
+   with S and E in place of the times. It exits 0 only if every settle that
+   arrived has its end and every node reported, as in step 10; none differs,
+   failed or hit `passed.no_rules`; the edge answered a thousand or more
+   (`served`); and ten or more of the hundredth were compared
+   (`held_back_compared`). A process whose totals stop without `last=1` is
+   explained as in step 10. One that ended before its first totals is not in
+   that file at all, but wrote its passes' start line before it served
+   anything, so this prints nothing and exits 0:
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
+     AND timestamp>="2026-12-26T14:00:00Z" AND timestamp<"2026-12-27T14:00:00Z"' \
+     --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
+   awk '!match($0, / process=[0-9a-f]+/) { next }
+     { id = substr($0, RSTART, RLENGTH) }
+     FILENAME == ARGV[1] { if (/metric=edge_settles /) told[id]; next }
+     { seen = 1; if (!(id in told) && !(id in said)) { said[id]; print "no totals of" id; bad = 1 } }
+     END { exit bad || !seen }' settles.log passes.log
+   ```
+
+   A process that it names fails the day.
+3. In what it printed, the `asked.<reason>` ends together are no more than one
+   in a hundred of `answered`. More is no wrong answer, since Python gave each
+   of those its own, but the edge is not doing what the step is for: find out
+   why before the next size.
+4. The day's records are closed off as step 8's are, by all four numbered steps
+   of "Closing off a day, or a size", with this S and E and `--day-end` in the
+   third. That holds what the edge's settles booked to what they were charged,
+   and to section 4.6's bound: 99 of a hundred records written in 30 seconds.
+
+**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, or back to the size
+before, and deploy every region. Python answers again two minutes after the last
+of them. Nothing else moves: what the edge answered is won in the lease, its
+auditor writes it, and a retry of it gets the same win from Python. That is all
+that is done in a hurry. The route goes back to weight `0` only for a fault
+that passing a settle on would have too ("The way back", above), and a node goes
+back to a release from before this step's only after a stop.
+
 ## Turning the fleet audit on
 
 The fleet audit (`docs/design/fast-admission-widening.md` §7,
@@ -3869,7 +3989,7 @@ its settles marked; any non-zero percent requires
    `TR_FASTPATH_SETTLE_FOLLOWUPS=true`, and `TR_FASTPATH_EDGE_SETTLES=true` are
    on in every region. Step 8's settle marks already cover any workspace to be
    second-marked (or are at 100 percent before any non-zero heartbeat mark
-   percent). Step 11 (Go answering settles across one workspace, a tenth, and
+   percent). Step 11 (Go answering settles across a tenth and then
    all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and its two qualifying days
    closed off) is live and complete before the first second mark (design
    section 8). The control-plane alert `heartbeat_divergence` in
