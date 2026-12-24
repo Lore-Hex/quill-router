@@ -1365,8 +1365,8 @@ resource "google_spanner_database_iam_member" "fastpath_node_database" {
 # does; its binding goes once every node is seen to work with this one
 # (docs/runbooks/fastpath-deploy.md, "The nodes' database role"). It reaches
 # every table: naming tables takes database roles in Spanner.
-# Bootstrap: the deploy identity cannot create a custom role, so an owner
-# creates it once (the command is in the runbook), and it is imported here.
+# Bootstrap: the deploy identity has no right to add a custom role, so an owner
+# adds it once (the command is in the runbook), and it is imported here.
 import {
   to = google_project_iam_custom_role.fastpath_data
   id = "projects/quill-cloud-proxy/roles/trustedRouterFastpathData"
