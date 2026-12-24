@@ -1304,9 +1304,9 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims one row at a time, the one that could
-  have been claimed for longest first, just before it makes its check, and ends it
-  at once. So a check that takes long, or fails, or whose worker stops, is in
+- The control plane's follow-up drain claims one row at a time, of those whose turn
+  has come the one that could have been claimed for longest first, just before it
+  makes its check, and ends it at once. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
   whose claim ran out goes behind those that have been due since before that, as
   does one whose claim the store refuses a process, in that process's own order.
@@ -1402,8 +1402,11 @@ follow-ups are per workspace and per key:
 
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,
-every five seconds. `TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the
-settings refuse a mark without it.
+every five seconds. They all look at the same rows, so each waits its own turn
+for one, up to six seconds from when it could be claimed; as they look at
+different moments, most often one alone goes for it.
+`TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the settings refuse a mark
+without it.
 
 Python makes no refill check, sends no budget email and records no milestone
 of its own for a marked settle: the follow-up drain does all three, after the

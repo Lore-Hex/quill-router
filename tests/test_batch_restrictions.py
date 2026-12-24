@@ -124,7 +124,10 @@ class TestRestrictions(unittest.TestCase):
         desk = Mock()
         retired = replace(_WORKSPACE, deleted=True)
         with patch.object(auction, "_auction_desk", return_value=desk):
-            for path, operation in (("cancel", desk.cancel_order), ("status", desk.order_status)):
+            for path, operation, by_key in (
+                ("cancel", desk.cancel_order, {"api_key_hash": _ORDINARY.hash}),
+                ("status", desk.order_status, {}),
+            ):
                 endpoint = next(route.endpoint for route in router.routes if route.path.endswith("/orders/" + path))
                 order = operation.return_value
                 order.order_id = body.order_id
@@ -136,14 +139,14 @@ class TestRestrictions(unittest.TestCase):
                     self.set_identity(key, retired)
                     operation.reset_mock()
                     self.assertEqual(endpoint(body, self.settings)["data"]["order_id"], body.order_id)
-                    operation.assert_called_once_with(order_id=body.order_id, owner=_WS[1])
+                    operation.assert_called_once_with(order_id=body.order_id, owner=_WS[1], **by_key)
                 self.set_identity(replace(_ORDINARY, workspace_id="other"), replace(retired, id="other"))
                 operation.side_effect = OrderNotFound("unknown")
                 with self.assertRaises(HTTPException) as failure:
                     endpoint(body, self.settings)
                 self.assertEqual(failure.exception.status_code, 404)
                 self.assertEqual(failure.exception.detail["error"]["type"], auction.ERROR_TYPE_ORDER_NOT_FOUND)
-                operation.assert_called_with(order_id=body.order_id, owner="other")
+                operation.assert_called_with(order_id=body.order_id, owner="other", **by_key)
                 self.set_identity(_ORDINARY, retired)
                 operation.reset_mock()
                 operation.side_effect = None

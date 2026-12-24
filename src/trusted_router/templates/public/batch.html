@@ -5,11 +5,11 @@
   <div class="marketing-copy">
     <span class="eyebrow">OpenRouter-compatible Batch API</span>
     <h2>Submit many requests. Poll one batch.</h2>
-    <p>TrustedRouter implements the OpenRouter inline Batch API shape at <code>/api/beta/batches</code>. Existing integrations can switch the hostname and API key without uploading a JSONL file.</p>
-    <p>Batch items use the same attested authorization, routing, fallback, and integer billing as ordinary inference. When native execution is enabled for an eligible direct route, TrustedRouter uses that provider's Batch API and applies its published discount.</p>
+    <p>TrustedRouter implements the OpenRouter inline Batch API shape at <code>/api/beta/batches</code>. Existing integrations can switch the hostname and API key without uploading a JSONL file. A batch sent this way is unsealed: your client sends it over TLS, and the attested gateway encrypts prompts and outputs before storing them. To seal each request on your own machine, see <a href="#sealed-batches">Sealed batches</a>.</p>
+    <p>Batch items use the same attested authorization, routing, fallback, and integer billing as ordinary inference. When native execution is enabled for an unsealed batch on an eligible direct route, TrustedRouter uses that provider's Batch API and applies its published discount.</p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Create and poll</span><span>Python</span></div>
+    <div class="code-head"><span>Create and poll, unsealed</span><span>Python</span></div>
     <pre><code>import os
 import time
 import requests
@@ -62,7 +62,7 @@ print(batch["results"])</code></pre>
 </section>
 
 <section style="margin-top:48px">
-  <h2 class="section-center">Drop-in contract</h2>
+  <h2 class="section-center">Drop-in contract for unsealed batches</h2>
   <div class="marketing-grid three">
     <div class="marketing-card">
       <span class="card-label">Create</span>
@@ -72,7 +72,7 @@ print(batch["results"])</code></pre>
     <div class="marketing-card">
       <span class="card-label">Poll</span>
       <h3><code>GET /api/beta/batches/{id}</code></h3>
-      <p>Poll with the same API key. A completed batch returns results inline in original request order.</p>
+      <p>Poll with the same API key. A completed unsealed batch returns results inline in original request order. For a sealed batch, see <a href="#sealed-batches">Sealed batches</a>.</p>
     </div>
     <div class="marketing-card">
       <span class="card-label">Results</span>
@@ -86,29 +86,29 @@ print(batch["results"])</code></pre>
   <div class="panel-head"><h2>“This model is only available through the Batch API”</h2></div>
   <div class="panel-body">
     <p>If an integration returns <code>This model is only available through the Batch API. Use the /api/beta/batches endpoint instead.</code>, the selected route requires asynchronous submission. Retrying the same model on the synchronous endpoint will not resolve that error.</p>
-    <p>Use the create-and-poll example above: send <code>endpoint</code>, <code>model</code>, and the inline <code>requests</code> array to <code>POST /api/beta/batches</code>. Poll the returned batch ID with the same API key until it reaches a terminal status, then inspect each item's response or error. Use a model ID available in the destination gateway's catalog.</p>
+    <p>Use the unsealed create-and-poll example above: send <code>endpoint</code>, <code>model</code>, and the inline <code>requests</code> array to <code>POST /api/beta/batches</code>. Poll the returned batch ID with the same API key until it reaches a terminal status, then inspect each item's response or error. Use a model ID available in the destination gateway's catalog.</p>
     <p>If you need an immediate or streaming response, select a route that supports synchronous requests instead. Batch submission opts into the encrypted retention described below.</p>
   </div>
 </section>
 
 <section class="marketing-split" style="margin-top:48px">
   <div class="marketing-copy">
-    <span class="eyebrow">Native discounts</span>
+    <span class="eyebrow">Native discounts, unsealed batches only</span>
     <h2>Use the provider's real Batch API.</h2>
-    <p>When native execution is enabled, eligible direct OpenAI and Parasail chat or embedding jobs are uploaded by the attested gateway to that provider's native asynchronous Batch API. Both currently publish a 50% discount, which TrustedRouter applies with integer microdollar accounting after the provider completes each item.</p>
+    <p>When native execution is enabled, the attested gateway uploads eligible unsealed OpenAI and Parasail chat or embedding jobs on direct routes to that provider's native asynchronous Batch API, as a file. You upload nothing yourself. Both currently publish a 50% discount, which TrustedRouter applies with integer microdollar accounting after the provider completes each item.</p>
     <p>If native submission is unsupported or a native item fails, TrustedRouter releases its native hold and runs that item through the ordinary attested fallback path at the selected fallback route's normal price.</p>
   </div>
   <div class="marketing-card">
     <span class="card-label">Guardrails</span>
     <h3>No silent privacy downgrade</h3>
-    <p>Native provider Batch APIs retain prompt and output content. TrustedRouter therefore keeps ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and Broadcast-enabled jobs on the ordinary enclave-managed path.</p>
+    <p>Native provider Batch APIs retain prompt and output content. TrustedRouter therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and Broadcast-enabled jobs on the ordinary enclave-managed path.</p>
   </div>
 </section>
 
 <section class="marketing-split" style="margin-top:48px">
   <div class="marketing-copy">
     <span class="eyebrow">Supported endpoints</span>
-    <h2>One batch format across four APIs.</h2>
+    <h2>Four supported batch endpoints.</h2>
     <ul class="check-list">
       <li><code>/v1/chat/completions</code></li>
       <li><code>/v1/responses</code></li>
@@ -118,7 +118,7 @@ print(batch["results"])</code></pre>
     <p>Streaming is not available inside a batch. Embedding batches accept text, text arrays, token arrays, and arrays of token arrays. Provider preferences, <code>input_type</code>, and multimodal embedding inputs are rejected before the job is created.</p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Wire shape</span><span>JSON</span></div>
+    <div class="code-head"><span>Unsealed request format</span><span>JSON</span></div>
     <pre><code>{
   "endpoint": "/v1/responses",
   "model": "your/model",
@@ -139,16 +139,16 @@ print(batch["results"])</code></pre>
   <h2 class="section-center">Execution guarantees</h2>
   <div class="marketing-grid three">
     <div class="marketing-card">
-      <h3>Exactly-once settlement</h3>
-      <p>Each item has a deterministic idempotency key. Worker restarts recover encrypted checkpoints instead of rerunning completed requests.</p>
+      <h3>Resuming after a restart</h3>
+      <p>In a managed batch, each item has a deterministic idempotency key. Workers can resume from stored checkpoints if they still have the keys they need. An item whose answer was not stored may run again. TrustedRouter charges an item of a sealed batch at most once, even if it runs again. With your own provider key, your provider may bill each run.</p>
     </div>
     <div class="marketing-card">
       <h3>Regional lease safety</h3>
-      <p>Workers claim jobs with generation-checked leases. Only one region executes an item while another region can recover an abandoned job.</p>
+      <p>Workers claim jobs with generation-checked leases. One region at a time holds a job's lease, and another region can recover an abandoned job. A request already sent to a provider can still run there after the lease was lost.</p>
     </div>
     <div class="marketing-card">
       <h3>Partial results</h3>
-      <p>A provider or validation failure is attached to that item. Successful items remain successful and are billed once.</p>
+      <p>A failed item gets its own error, and the other items keep their results. If the gateway gives up an unfinished sealed batch, it serves no partial results, even for items that succeeded.</p>
     </div>
   </div>
 </section>
@@ -159,12 +159,96 @@ print(batch["results"])</code></pre>
     <h2>Encrypted job state. No plaintext storage.</h2>
   </div>
   <div>
-    <p>Submitting to the Batch API opts into temporary encrypted storage so jobs survive restarts and results can be polled. Prompts and outputs are encrypted inside the attested gateway with a per-artifact key. The raw API key is validated and discarded during submission; it is never persisted, even inside an encrypted artifact.</p>
-    <p>Under the deployed GCP IAM policy, only approved production enclave image digests are granted access to the ciphertext and its Cloud KMS envelope key. The control plane, object storage, logs, billing records, Sentry, and analytics do not receive plaintext batch content. Batch artifacts are automatically deleted after 30 days.</p>
+    <p>Submitting to the Batch API opts into temporary encrypted storage so workers can resume jobs and you can poll for results. For an unsealed batch, the attested gateway encrypts prompts and outputs before storing them. The raw API key is validated and discarded during submission; it is never persisted, even inside an encrypted artifact.</p>
+    <p>Under the deployed GCP IAM policy, only approved production enclave image digests are granted access to an unsealed batch's ciphertext and its Cloud KMS envelope key. The control plane, object storage, logs, billing records, Sentry, and analytics do not receive plaintext batch content. Each stored part of a batch becomes eligible for automatic deletion 30 days after it was written, and storage deletes it at some time after that.</p>
     <p>When an eligible job uses a provider-native Batch API, that provider receives and temporarily retains plaintext input for up to 26 hours and provider results for up to 6 hours after availability. This is why native Batch execution is never used for privacy-constrained aliases or requests.</p>
-    <p>This encrypted-retention boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration. It is intentionally stronger than ordinary application-layer storage, but it is not the same zero-retention property as synchronous and streaming inference.</p>
+    <p>For unsealed batches, this encrypted-retention boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration. It is intentionally stronger than ordinary application-layer storage, but it is not the same zero-retention property as synchronous and streaming inference.</p>
+    <p>Sealed batches do not rely on Cloud KMS: no cloud key service can release their keys. See <a href="#sealed-batches">Sealed batches</a>.</p>
     <p>Ordinary synchronous and streaming inference remains content-stateless. Strict EU data-residency batch execution is not included in this first beta.</p>
     <p><a class="btn" href="https://trust.trustedrouter.com">Verify the gateway</a> <a class="btn ghost" href="/security">Read the security boundary</a></p>
+  </div>
+</section>
+
+<section id="sealed-batches" style="margin-top:48px" aria-label="Sealed batches">
+  <div class="marketing-split">
+    <div class="marketing-copy">
+      <span class="eyebrow">Sealed batches (preview)</span>
+      <h2>Seal each request before it leaves your machine.</h2>
+      <p>The <a href="https://github.com/Lore-Hex/trusted-router-py">Python SDK</a> first checks the gateway's attestation against the signed public list of releases. That shows a gateway running a listed release held the private sealing key when the attestation was issued. The SDK then seals each request on your machine. The gateway processes the batch and seals each answer, including errors, to your result key. The SDK also checks signed evidence that the gateway accepted the batch, usually a receipt. Before it opens any answer, it checks the batch's signed final summary and every answer's signature, and it opens nothing that does not verify. While a batch runs, the gateway does not sign its live status or the counts of completed and failed items.</p>
+      <p>Nobody can read a sealed batch without first publishing a release of the gateway that does it, and every release is published and <a href="https://trust.trustedrouter.com">can be checked</a>. This claim covers sealed batches only. Unsealed batches are protected at rest as described above, but they are not sealed. The claim also has limits, listed below: the model provider still sees each request and its answer, some details stay visible, and an unfinished batch can be lost with its key.</p>
+      <p>Sealed batches have their own request format, so create and read them with the SDK, as in the example. To fetch the answers you need the job file it writes and the API key that created the batch, so if you lose the file, you lose the answers. By default the file also holds the private key that opens them: anyone with the file can decrypt them, so keep it where your secrets live. If you supply your own result key with <code>result_key</code>, the file does not hold its private half; whoever has that half can decrypt the answers. Sealed batches are in preview.</p>
+    </div>
+    <div class="copy-terminal" style="min-width:0">
+      <div class="code-head"><span>Seal, wait, and read</span><span>Python SDK</span></div>
+      <pre><code># pip install "trustedrouter[sealed]"
+import os
+
+from trustedrouter import TrustedRouter
+
+key = os.environ["TRUSTEDROUTER_API_KEY"]
+with TrustedRouter(api_key=key) as client:
+    job = client.batches.create(
+        endpoint="/v1/chat/completions",
+        model="deepseek/deepseek-v4-flash",
+        requests=[
+            {
+                "custom_id": "summary-001",
+                "body": {
+                    "messages": [{
+                        "role": "user",
+                        "content": "Reply exactly PONG",
+                    }],
+                    "max_tokens": 64,
+                },
+            }
+        ],
+        # The job file opens the answers. Keep it safe.
+        job_file="summary.sealed.json",
+    )
+    job.wait(timeout=26 * 3600)
+    for item in job.results():  # checked, then opened
+        print(item.custom_id, item.response, item.error)
+
+    # Later, in another process:
+    job = client.batches.open("summary.sealed.json")</code></pre>
+    </div>
+  </div>
+  <div class="marketing-grid two" style="margin-top:18px">
+    <div class="marketing-card">
+      <span class="card-label">Limits</span>
+      <h3>What sealing does not hide</h3>
+      <p>The model provider sees each request and its answer. A provider that does not run in an enclave sees them in the clear, and TrustedRouter may be able to see them through its account with that provider. For more protection, require confidential routes where the endpoint accepts provider preferences: set <code>provider.min_privacy</code> to <code>"confidential"</code> in each request. Embedding batches reject provider preferences.</p>
+      <p>Details that stay visible include the batch id, the sealing key's id, a hash or tag that identifies the owning API key, the endpoint, the batch's status and timing, the number and size of its requests and which have answers, the model and fallback models, the provider chosen, routing preferences, service tier, parameter names, input types, token estimates and counts, and costs. A sealing key is only as safe as every gateway release that has held it. When a release is taken off the signed list, a gateway that already holds a key keeps it until the key expires.</p>
+    </div>
+    <div class="marketing-card">
+      <span class="card-label">Routes</span>
+      <h3>Managed execution only</h3>
+      <ul class="check-list">
+        <li>The four endpoints above, under their usual batch rules: routing preferences, fallback models, and privacy floors where the endpoint accepts them</li>
+        <li>Always the gateway's managed path at normal route prices. A discounted batch run through a provider's own Batch API is never sealed</li>
+        <li>No <code>pool</code> block: <code>400 sealed_pool_unavailable</code></li>
+        <li>No orchestration models or tools, such as Fusion, advisors, subagents, and Polyphemus, and no web search. A create that names such a model gets <code>400 sealed_model_unavailable</code>; an item that asks for one fails and is not charged</li>
+        <li>Tags, user, session, trace, and metadata are not sent to the control plane, so they do not appear in activity. Broadcast destinations receive nothing from a sealed item</li>
+        <li>The 10 MiB create limit counts the whole sealed body. Base64 makes each ciphertext about a third larger, and the batch header and each item add overhead</li>
+      </ul>
+    </div>
+    <div class="marketing-card">
+      <span class="card-label">Retention</span>
+      <h3>Readable for 28 days</h3>
+      <p>A finished sealed batch can be read for 28 days from the end time in its signed summary. After that, a read answers <code>410 batch_expired</code> while the summary is still stored. Once the summary is gone, neither results nor status are guaranteed, and even a <code>410 sealing_key_lost</code> no longer shows that the batch never finished. Each stored part of the batch becomes eligible for automatic deletion 30 days after it was written, and storage deletes it at some time after that. The gateway normally removes the sealed requests sooner, after it writes the signed summary; if it cannot, they stay until storage deletes them. Billing records are kept separately. There is no way yet to delete a sealed batch sooner.</p>
+    </div>
+    <div class="marketing-card">
+      <span class="card-label">Key loss</span>
+      <h3>When a sealing key is lost</h3>
+      <p>Only running gateways hold private sealing keys. A key is lost when every gateway holding it stops and no hand-off to another gateway can complete, or when its holders can no longer report that they hold it. The gateway treats a key as lost no sooner than two hours after the last report, and it may give up a batch later than that. If it gives up your unfinished batch, a read answers <code>410 sealing_key_lost</code> while the loss record is stored and there is no signed final summary. You get no answers, even for items that finished. If a signed final summary is written later, the batch can be read as usual. If the key is gone but the loss cannot be confirmed, the unfinished batch stays unavailable until storage deletes it. To replace a lost batch, seal the requests again and submit a new batch.</p>
+      <p>Charges are given back on request, as credit to the workspace that paid them, in two cases: every charge for a batch given up with its key, and the charge for an item whose answer is an error although it was charged, as can happen with <code>batch_item_not_run</code>. What comes back is what the batch took from the workspace's credits. For an item that ran on your own provider key, that is TrustedRouter's fee, if there was one.</p>
+      <p>The workspace's owner asks <a href="/support">support</a>, signed in, under Billing and credits. Name the workspace, and settle everything about one batch in one request. Ask soon: the records of an item's charge can be deleted from 30 days after it was charged. Never send the job file, a key, or any content.</p>
+      <ul class="check-list">
+        <li>For a batch given up with its key, read it again an hour or more after the first <code>410 sealing_key_lost</code>, and within 28 days after you created it. If the answer is the same, send the batch id and the number of its requests. If you do not know the number, or it is too late for the second read, ask anyway</li>
+        <li>For items, send the batch id and the <code>index</code> of every item whose answer is an error, as the SDK reports it, counting from zero. Support looks up which of them were charged, and agrees an amount with you if its records no longer show that. A <code>custom_id</code> will not do: it is sealed, so support cannot see it. If the list is too long for the form, say so and send it in your reply to support's answer</li>
+      </ul>
+      <p>If your sealed batch is still unfinished more than 26 hours after you created it, ask support about its charges as well; it may still finish later.</p>
+    </div>
   </div>
 </section>
 
@@ -173,13 +257,14 @@ print(batch["results"])</code></pre>
   <div class="marketing-grid two">
     <div class="marketing-card">
       <h3>Native discount eligibility</h3>
-      <p>Eligible OpenAI and Parasail native Batch items receive their published 50% discount when native execution is enabled. Managed fallback and providers without a verified native discount use normal route pricing. Read returned usage instead of assuming every item was discounted.</p>
+      <p>Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% discount when native execution is enabled. A sealed batch never does. Managed fallback and providers without a verified native discount use normal route pricing. Read returned usage instead of assuming every item was discounted.</p>
     </div>
     <div class="marketing-card">
       <h3>Current beta limits</h3>
       <ul class="check-list">
-        <li>24-hour completion window</li>
-        <li>32 MiB create request limit</li>
+        <li>The managed batch window is 24 hours. No item of a sealed batch starts after it, but the items already running can take up to an hour more. If your wait ends first, open the job file and wait again</li>
+        <li>For unsealed Pool orders, <code>pool.finish_within</code> sets how long to wait for a match</li>
+        <li>10 MiB create request limit</li>
         <li>50,000 requests per batch</li>
         <li>64 MiB response limit per item</li>
         <li>Unique <code>custom_id</code> values, up to 256 bytes</li>

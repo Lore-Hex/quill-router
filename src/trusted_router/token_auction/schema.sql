@@ -164,8 +164,9 @@ CREATE INDEX IF NOT EXISTS auction_offers_by_owner
 -- (delivered), and the rest closed unfilled. charged can never pass the hold
 -- taken at entry, and is nothing until some of the order's work is done.
 -- api_key_hash is the hash of the API key that placed the order (its store id,
--- not its lookup hash), or '' when none was given. No matching rule reads it; the ledger worker holds an
--- order whose hold is named key-hold:<order_id> against that key's limits.
+-- not its lookup hash), or '' when none was given. No matching rule reads it; the
+-- ledger worker holds an order whose hold is named key-hold:<order_id> against
+-- that key's limits, and the gateway can cancel an order only for this key.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,

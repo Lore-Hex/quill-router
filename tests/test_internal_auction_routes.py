@@ -267,6 +267,7 @@ def _sample_order(
     order_id: str = "ord-fake",
     owner: str = "ws-buyer",
     status: OrderStatus = OrderStatus.NEW,
+    api_key_hash: str = "key-hash",
 ) -> Order:
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
     if status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
@@ -278,7 +279,7 @@ def _sample_order(
         grade="advanced",
         owner=owner,
         batch_id="batch-fake",
-        api_key_hash="key-hash",
+        api_key_hash=api_key_hash,
         state=state,
         limit_price=50_000_000,
         limit_bps=10_000,
@@ -1254,7 +1255,7 @@ def test_register_key_refusals_allow_list_and_precedence_order(
     assert in_resp.status_code == 200, in_resp.text
 
 
-def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_workspace(
+def test_cancel_is_for_the_key_of_the_order_and_status_for_its_workspace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _make_settings(
@@ -1282,9 +1283,16 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
         user_id="u-other", email="other@example.com", ws_name="ws-other"
     )
 
+    _, key_same_workspace = STORE.create_api_key(
+        workspace_id=ws_owner,
+        name="k-same",
+        creator_user_id="u-own",
+    )
+    placed_by = [""]
+
     class _OwnershipDesk:
-        def cancel_order(self, *, order_id: str, owner: str) -> Order:
-            if owner != ws_owner:
+        def cancel_order(self, *, order_id: str, owner: str, api_key_hash: str) -> Order:
+            if (owner, api_key_hash) != (ws_owner, placed_by[0]):
                 raise OrderNotFound(f"order {order_id!r} does not exist")
             return _sample_order(order_id=order_id, owner=owner, status=OrderStatus.CANCELED)
 
@@ -1300,7 +1308,10 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
         "/internal/gateway/auction/orders/cancel",
         "/internal/gateway/auction/orders/status",
     ):
+        # The key that placed the order is taken also when it could not place
+        # one any more.
         for key in (key_disabled, key_expired, key_narrow):
+            placed_by[0] = key.hash
             resp = client.post(
                 route,
                 headers=_headers(),
@@ -1308,6 +1319,16 @@ def test_cancel_and_status_accept_disabled_expired_narrow_key_and_hide_other_wor
             )
             assert resp.status_code == 200, (route, resp.text)
             assert resp.json()["data"]["order_id"] == "ord-owned"
+
+        same_workspace_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-owned", "api_key_lookup_hash": key_same_workspace.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            _assert_typed_error(same_workspace_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND)
+        else:
+            assert same_workspace_resp.status_code == 200, same_workspace_resp.text
 
         other_resp = client.post(
             route,
@@ -2389,8 +2410,12 @@ def test_immediate_ledger_apply_failure_does_not_change_cancel_or_settle_answer(
         user_id="u-apply-fail", email="apply-fail@example.com", ws_name="ws-apply-fail"
     )
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    active_order = _sample_order(order_id="ord-af", owner=ws_id, status=OrderStatus.NEW)
-    canceled_order = _sample_order(order_id="ord-af", owner=ws_id, status=OrderStatus.CANCELED)
+    active_order = _sample_order(
+        order_id="ord-af", owner=ws_id, status=OrderStatus.NEW, api_key_hash=api_key.hash
+    )
+    canceled_order = _sample_order(
+        order_id="ord-af", owner=ws_id, status=OrderStatus.CANCELED, api_key_hash=api_key.hash
+    )
     claimed_grant = Grant(
         grant_id="grant-af",
         clear_id=1,
@@ -2623,6 +2648,9 @@ def test_order_status_and_cancel_order_not_found_contract_through_app(
     ws_a, key_a = _seed_workspace_and_key(
         user_id="u-onf-a", email="onf-a@example.com", ws_name="ws-onf-a"
     )
+    _, key_a_other = STORE.create_api_key(
+        workspace_id=ws_a, name="k-onf-a-other", creator_user_id="u-onf-a"
+    )
     _, key_b = _seed_workspace_and_key(
         user_id="u-onf-b", email="onf-b@example.com", ws_name="ws-onf-b"
     )
@@ -2795,6 +2823,20 @@ def test_order_status_and_cancel_order_not_found_contract_through_app(
         assert missing_err["message"].replace("ord-onf-absent", "<ID>") == other_err[
             "message"
         ].replace("ord-onf-owned", "<ID>")
+        assert stored["ord-onf-owned"].state.status is OrderStatus.NEW
+
+        # Another key of the same workspace reads the order's status. To a
+        # cancellation it is answered like the key of another workspace.
+        same_ws_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-onf-owned", "api_key_lookup_hash": key_a_other.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            assert _assert_typed_error(same_ws_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND) == other_err
+        else:
+            assert same_ws_resp.status_code == 200, same_ws_resp.text
+            assert same_ws_resp.json()["data"]["status"] == "new"
         assert stored["ord-onf-owned"].state.status is OrderStatus.NEW
 
         # Never order_not_found: unknown lookup hash (absent and existing order) -> 404 invalid_api_key.
@@ -5582,11 +5624,14 @@ def test_pg_order_status_and_cancel_order_not_found_contract(
         )
     )
 
-    _, key_a = _seed_workspace_and_key(
+    ws_a, key_a = _seed_workspace_and_key(
         user_id="u-pg-onf-a",
         email="pg-onf-a@example.com",
         ws_name="ws-pg-onf-a",
         credits=20_000_000,
+    )
+    _, key_a_other = STORE.create_api_key(
+        workspace_id=ws_a, name="k-pg-onf-a-other", creator_user_id="u-pg-onf-a"
     )
     _, key_b = _seed_workspace_and_key(
         user_id="u-pg-onf-b",
@@ -5642,6 +5687,18 @@ def test_pg_order_status_and_cancel_order_not_found_contract(
         assert missing_err["message"].replace("ord-pg-onf-absent", "<ID>") == other_err[
             "message"
         ].replace("ord-pg-onf-owned", "<ID>")
+        assert service.book.get_order("ord-pg-onf-owned") == order_before
+
+        same_ws_resp = client.post(
+            route,
+            headers=_headers(),
+            json={"order_id": "ord-pg-onf-owned", "api_key_lookup_hash": key_a_other.lookup_hash},
+        )
+        if route.endswith("/cancel"):
+            assert _assert_typed_error(same_ws_resp, 404, ERROR_TYPE_ORDER_NOT_FOUND) == other_err
+        else:
+            assert same_ws_resp.status_code == 200, same_ws_resp.text
+            assert same_ws_resp.json()["data"]["status"] == "new"
         assert service.book.get_order("ord-pg-onf-owned") == order_before
 
         for oid in ("ord-pg-onf-absent", "ord-pg-onf-owned"):
