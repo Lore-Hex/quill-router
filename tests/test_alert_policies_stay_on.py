@@ -25,15 +25,21 @@ OFF = "False,13,Recompilation of log match condition failed during update."
 
 STUB_GCLOUD = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
-case "$*" in
+args="$*"
+case "$args" in
   *"monitoring policies list"*"--format=csv[no-heading](enabled,validity.code,validity.message)"*) printf '%s' "$STUB_STATE" ;;
-  *"monitoring policies list"*) [ "$STUB_MISSING" = 1 ] || echo "projects/p/alertPolicies/1" ;;
+  *"monitoring policies list"*)
+    # Each policy has an id of its own: its name.
+    name="${args#*displayName=\"}"; name="${name%%\"*}"
+    [ "$STUB_MISSING" = 1 ] || echo "projects/p/alertPolicies/${name// /_}" ;;
   *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
   *"compute instances list"*) echo 1 ;;
   *"monitoring policies $STUB_HOW "*"--policy-from-file="*)
-    args="$*"
     file="${args##*--policy-from-file=}"
-    sed -n 's/^displayName: "\(.*\)"$/applied \1/p' "${file%% *}" >>"$STUB_LOG" ;;
+    name="$(sed -n 's/^displayName: "\(.*\)"$/\1/p' "${file%% *}")"
+    case "$args" in
+      *"policies create "*|*"policies update projects/p/alertPolicies/${name// /_} "*) echo "applied $name" >>"$STUB_LOG" ;;
+    esac ;;
 esac
 """
 
@@ -59,6 +65,12 @@ def test_every_alert_text_is_within_cloud_monitorings_limit() -> None:
         assert any(f"/{folder}/" in name for name in texts), folder
     assert any(name.startswith("infra/") and text for name, text in texts.items())
     assert {name: len(text) for name, text in texts.items() if len(text) > TEXT_LIMIT} == {}
+
+
+def test_every_applied_policy_says_that_it_is_on() -> None:
+    files = sorted(DEPLOY.glob("*-alerts/*.yaml"))
+    assert files
+    assert [path.name for path in files if yaml.safe_load(path.read_text(encoding="utf-8")).get("enabled") is not True] == []
 
 
 def _run(tmp_path: Path, script: str, state: str, missing: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:

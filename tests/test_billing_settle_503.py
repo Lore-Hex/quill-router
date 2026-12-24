@@ -437,7 +437,7 @@ def test_alert_documentation_states_lease_recorded_and_refund_scope() -> None:
 
     assert '"TR Gateway: settle unavailable surge" bounds the marked ones except reason=lease_recorded' in doc_5xx
     assert "bounds the marked ones;" not in doc_5xx
-    assert "Refund 503s, and every settle 5xx but a 501 or a 503, still page here at once." in doc_5xx
+    assert "Of what Cloud Run answers, refund 503s and every settle 5xx but a 501 or a 503 still page here at once." in doc_5xx
 
     assert "this is the only page for counted settle 503s" in doc_surge
     assert "this is the only page for them" not in doc_surge

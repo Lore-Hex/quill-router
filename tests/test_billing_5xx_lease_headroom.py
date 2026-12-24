@@ -3844,7 +3844,10 @@ case "$args" in
     esac ;;
   *"monitoring policies list"*"displayName=\"${STUB_MISSING_POLICY:-none}\""*)
     if [ -f "$STUB_LOG.landed" ]; then echo "projects/p/alertPolicies/9"; fi ;;
-  *"monitoring policies list"*) echo "projects/p/alertPolicies/1" ;;
+  *"monitoring policies list"*)
+    # Each policy has an id of its own: its name.
+    name="${args#*displayName=\"}"; name="${name%%\"*}"
+    echo "projects/p/alertPolicies/${name// /_}" ;;
   *"monitoring policies "*"/${STUB_FAIL_POLICY:-none} "*) exit 1 ;;
   *"monitoring policies "*"--policy-from-file="*)
     for spec in ${STUB_NOT_READY:-}; do
@@ -3910,7 +3913,10 @@ def _applied_and_read(calls: list[str]) -> list[tuple[str, str]]:
             done.append(("read", name))
         elif "--policy-from-file=" in call:
             file = Path(call.split("--policy-from-file=")[1].split()[0])
-            done.append(("applied", yaml.safe_load(file.read_text(encoding="utf-8"))["displayName"]))
+            name = yaml.safe_load(file.read_text(encoding="utf-8"))["displayName"]
+            if "policies update" in call:
+                assert f"policies update projects/p/alertPolicies/{name.replace(' ', '_')} " in call
+            done.append(("applied", name))
     return done
 
 

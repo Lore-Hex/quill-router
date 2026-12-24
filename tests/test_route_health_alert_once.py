@@ -212,6 +212,7 @@ def test_fast_refusal_scope_alerts_once_across_instances(
     refusal = RouteHealthFlag("maple", "x/y", 3, 3, 1.0, "provider_auth_config", None,
                               kind="configuration", account_refusal=True)
     monkeypatch.setattr(synthetic_routes, "evaluate_account_refusals", lambda _store: [refusal])
+    monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
     client = TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
     for _instance in range(2):
         # A second regional instance has its own in-process cooldown.

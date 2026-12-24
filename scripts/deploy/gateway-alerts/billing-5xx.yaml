@@ -6,7 +6,8 @@ documentation:
   content: |
     A customer-facing authorize, settle, or refund call returned an unexpected
     5xx, or a heartbeat got one from the edge or from the load balancer. Treat
-    this as immediate router-core impact.
+    this as immediate router-core impact. What follows is of URLs without a
+    query string: the filter reads the whole URL.
 
     Left out, of what Cloud Run answers (a settle's or a heartbeat's 503 that
     the load balancer makes itself pages here at once):
@@ -27,19 +28,19 @@ documentation:
       submitted terminal's charge is not guaranteed to win, as an earlier refund
       or reap can, and the outcome is decided by the lease rather than lost.
 
-    These policies must exist before this filter is applied. Refund 503s, and
-    every settle 5xx but a 501 or a 503, still page here at once. Because
+    These policies must exist before this filter is applied. Of what Cloud Run
+    answers, refund 503s and every settle 5xx but a 501 or a 503 still page here
+    at once. Because
     unversioned /internal/gateway/settle carries a 24 s route timeout across
     both tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
     and unversioned /internal/gateway/heartbeat will carry the same 24 s route
     timeout once its weighted route is applied, this same policy also reads
     both backends' http_load_balancer request logs for exact unversioned
     /internal/gateway/settle and /internal/gateway/heartbeat. On
-    tr-fastpath-edge-backend it reads the failures that never reach Cloud Run
-    (the edge's own 502, a 504, a 503 when no edge node is healthy) and leaves
-    out a 503 that the edge passed on (jsonPayload.statusDetails =
-    "response_sent_by_backend"). On trusted-router-control-terminal-c1-backend
-    it reads only the balancer's own 5xx.
+    tr-fastpath-edge-backend it reads every 5xx but a 501 and but a 503 that the
+    edge sent (jsonPayload.statusDetails = "response_sent_by_backend"). On
+    trusted-router-control-terminal-c1-backend it reads every 5xx but those that
+    the backend sent. A settle that got a 504 can have been booked all the same.
 
     All of it shares this one policy, which notifies at most once in 30
     minutes: a failure within 30 minutes of another may notify nobody. Read the
