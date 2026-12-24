@@ -681,5 +681,8 @@ def test_split_settle_rule_through_all_python_callers(tmp_path, monkeypatch, cal
     )
     tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
     fallback = GATEWAY if caller == "gateway" else internal
+    if enabled and edge_weight != 50:
+        assert _resolve_backend(rendered, "trustedrouter.com", URL_MAP.SETTLE_PATH) == (
+            edge_link if edge_weight else terminal_link)
     assert tests_by_path["/internal/gateway/settle"] == (edge_link if enabled else fallback)
     assert tests_by_path["/v1/internal/gateway/settle"] == (terminal_link if enabled else fallback)

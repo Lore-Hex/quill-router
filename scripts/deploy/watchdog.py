@@ -134,6 +134,7 @@ DEFAULT_STAGES = {
 UNREADABLE = "unreadable"
 URL_MAP_NAME = "trusted-router-control-map"
 SURFACE_MATCHER = "trusted-router-service-surfaces"
+SPLIT_BACKENDS = ("tr-fastpath-edge-backend", "trusted-router-control-terminal-c1-backend")
 CONTROL_LB_URL_MAP_TF = REPO_ROOT / "infra" / "control_lb_url_map.tf"
 FASTPATH_EDGE_BACKEND_TF = REPO_ROOT / "infra" / "fastpath_edge_backend.tf"
 FASTPATH_TF = REPO_ROOT / "infra" / "fastpath.tf"
@@ -221,14 +222,20 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                 return UNREADABLE
             total_weight = 0
             split_regions: set[str] = set()
+            # Both of these, once each and in this project, and no other.
+            wanted = {f"projects/{project}/global/backendServices/{name}" for name in SPLIT_BACKENDS}
             for entry in weighted:
                 # The API leaves a weight of 0 out of what it answers.
                 if not isinstance(entry, dict) or set(entry) | {"weight"} != {"backendService", "weight"}:
                     return UNREADABLE
                 link = entry["backendService"]
                 weight = entry.get("weight", 0)
-                if not isinstance(link, str) or not link or type(weight) is not int or weight < 0:
+                if not isinstance(link, str) or type(weight) is not int or weight < 0:
                     return UNREADABLE
+                path = re.sub(r"^https://(www|compute)\.googleapis\.com/compute/v1/", "", link)
+                if path not in wanted:
+                    return UNREADABLE
+                wanted.remove(path)
                 total_weight += weight
                 if weight == 0:
                     continue
@@ -236,7 +243,7 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                 if regions is None or len(regions) != 1:
                     return UNREADABLE
                 split_regions.update(regions)
-            if total_weight != 100 or len(split_regions) != 1:
+            if wanted or total_weight != 100 or len(split_regions) != 1:
                 return UNREADABLE
             return next(iter(split_regions))
         return UNREADABLE

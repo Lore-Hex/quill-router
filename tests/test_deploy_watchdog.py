@@ -66,6 +66,7 @@ def _routes(watchdog: Any, terminal: Any = "us-central1", unversioned_settle: An
 def _routes_from_terraform(monkeypatch) -> None:
     # Unit tests never call gcloud; live URL map reading has its own tests.
     monkeypatch.setenv("TR_WATCHDOG_LIVE_ROUTES", "0")
+    monkeypatch.delenv("PROJECT_ID", raising=False)
 
 
 def _gw(status: str, region: str = "us-central1", probe: str = "tls_health", target: str | None = None) -> dict:
@@ -1503,12 +1504,13 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
 
 
 ZONE_IG = "https://compute/projects/p/zones/{}/instanceGroups/tr-fastpath-17-edge"
+SPLIT_LINK = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/global/backendServices/"
 
 
 def _split_url_map(c1_weight: int, edge_weight: int, *, zero_left_out: bool = True) -> dict:
     """As the live map is read, a weight of 0 is left out."""
     weighted: list[dict[str, object]] = [
-        {"backendService": f"https://compute/projects/p/global/backendServices/{name}", "weight": weight}
+        {"backendService": SPLIT_LINK + name, "weight": weight}
         for name, weight in (
             ("trusted-router-control-terminal-c1-backend", c1_weight), ("tr-fastpath-edge-backend", edge_weight))
     ]
@@ -1622,8 +1624,14 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "sum-under-100",
     "sum-over-100",
     "left-out-beside-50",
-    "extra-weight-key",
+    "extra-key-without-weight",
+    "extra-key-beside-weight",
     "zero-weight-without-backend",
+    "same-backend-twice",
+    "one-backend",
+    "third-backend",
+    "backend-of-another-name",
+    "backend-of-another-project",
     "missing-weighted-services",
     "only-v1-rule",
 ])
@@ -1662,10 +1670,23 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         weighted[0]["weight"] = 51
     elif bad_case == "left-out-beside-50":
         del weighted[0]["weight"]
-    elif bad_case == "extra-weight-key":
+    elif bad_case == "extra-key-without-weight":
         weighted[:] = [{"backendService": weighted[0]["backendService"], "headerAction": {}}, {**weighted[1], "weight": 100}]
+    elif bad_case == "extra-key-beside-weight":
+        weighted[0]["headerAction"] = {}
     elif bad_case == "zero-weight-without-backend":
         weighted[:] = [{"weight": 0}, {**weighted[1], "weight": 100}]
+    elif bad_case == "same-backend-twice":
+        weighted[:] = [{"backendService": weighted[1]["backendService"]}, {**weighted[1], "weight": 100}]
+    elif bad_case == "one-backend":
+        weighted[:] = [{**weighted[1], "weight": 100}]
+    elif bad_case == "third-backend":
+        weighted.append({"backendService": SPLIT_LINK + "trusted-router-control-backend"})
+    elif bad_case == "backend-of-another-name":
+        weighted[:] = [{"backendService": SPLIT_LINK + "trusted-router-control-backend"}, {**weighted[1], "weight": 100}]
+    elif bad_case == "backend-of-another-project":
+        other = weighted[1]["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        weighted[:] = [{"backendService": weighted[0]["backendService"]}, {"backendService": other, "weight": 100}]
     elif bad_case == "missing-weighted-services":
         url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
     elif bad_case == "only-v1-rule":

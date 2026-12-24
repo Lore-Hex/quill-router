@@ -635,6 +635,7 @@ def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests
         "extra-rule-key",
         "extra-action-key",
         "extra-weight-key",
+        "extra-key-without-weight",
         "service-and-action",
         "v1-settle-split",
         "plain-settle-beside-plain-five",
@@ -696,6 +697,10 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         settle_rule["routeAction"]["retryPolicy"] = {"numRetries": 1}
     elif bad_case == "extra-weight-key":
         settle_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    elif bad_case == "extra-key-without-weight":
+        entry = settle_rule["routeAction"]["weightedBackendServices"][1]
+        entry.pop("weight", None)
+        entry["headerAction"] = {}
     elif bad_case == "service-and-action":
         settle_rule["service"] = BASE_LINK + module.TERMINAL_BACKEND_NAME
     elif bad_case == "v1-settle-split":

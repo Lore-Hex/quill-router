@@ -1013,6 +1013,7 @@ def test_configured_weight_replaces_measured_traffic_share(
         "bool_weight": _url_map_json(True, 99),  # type: ignore[arg-type]
         "sum_over_100": _url_map_json(50, 51),
         "extra_key": _url_map_json(100),
+        "extra_key_beside_weight": _url_map_json(50),
         "no_backend": _url_map_json(100),
         "bad_timeout": _url_map_json(50, timeout_seconds="8"),
         "wrong_backend": {
@@ -1038,8 +1039,9 @@ def test_configured_weight_replaces_measured_traffic_share(
     }
     [null_rule] = bad_maps["null_weight"]["pathMatchers"][0]["pathRules"]
     null_rule["routeAction"]["weightedBackendServices"][0]["weight"] = None
-    [extra_rule] = bad_maps["extra_key"]["pathMatchers"][0]["pathRules"]
-    extra_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    for label in ("extra_key", "extra_key_beside_weight"):
+        [extra_rule] = bad_maps[label]["pathMatchers"][0]["pathRules"]
+        extra_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
     [no_backend_rule] = bad_maps["no_backend"]["pathMatchers"][0]["pathRules"]
     no_backend_rule["routeAction"]["weightedBackendServices"][0] = {"weight": 0}
     for label, obj in bad_maps.items():
