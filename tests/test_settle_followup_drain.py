@@ -32,7 +32,7 @@ from trusted_router.services.email import EmailAddressRejected
 from trusted_router.services.settle_followup_drain import drain_settle_followups
 from trusted_router.spend_windows import window_floors
 from trusted_router.storage import STORE
-from trusted_router.storage_gcp_settle_followups import TURN_SECONDS, SpannerSettleFollowups
+from trusted_router.storage_gcp_settle_followups import TURN_SECONDS, Due, SpannerSettleFollowups
 from trusted_router.storage_models import AcquisitionAttribution
 from trusted_router.synthetic import fleet, remediator
 
@@ -1069,8 +1069,8 @@ def test_a_claim_whose_answer_is_lost_each_time_is_told_of(
     """No worker has the claim, and for as long as it lasts none sees the row."""
     claim = drain.table.queue.claim
 
-    def lost(key: Any) -> Any:
-        claim(key)
+    def lost(*of: Any) -> Any:
+        claim(*of)
         raise DeadlineExceeded("its answer was lost")
 
     drain.table.now = TODAY
@@ -1194,7 +1194,7 @@ def test_one_check_that_fails_holds_up_no_other(
 
 def test_a_row_that_another_has_by_now_is_no_check_of_this_pass(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
     drain.table.batch()
-    monkeypatch.setattr(drain.table.queue, "claim", lambda _key: None)
+    monkeypatch.setattr(drain.table.queue, "claim", lambda *_of: None)
     assert drain.run() == {} and not drain.refills
 
 
@@ -1286,15 +1286,56 @@ def test_a_worker_looks_at_the_rows_whose_turn_has_not_come_and_goes_for_the_oth
     monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 50)
     went: list[str] = []
     claim = worker.claim
-    monkeypatch.setattr(worker, "claim", lambda key: went.append(key[2]) or claim(key))
+    monkeypatch.setattr(worker, "claim", lambda key, since: went.append(key[2]) or claim(key, since))
     table.now = turns[1]
     with monkeypatch.context() as ending:
-        ending.setattr(settle_followup_drain, "_make", lambda key, *_: went.append(key[2]))
+        ending.setattr(settle_followup_drain, "_make", lambda row, *_: went.append(row.key[2]))
         assert drain.run(worker) == {} and went == ["daily"]
     table.now = turns[0]
     went.clear()
     assert drain.run(worker) == {"finished": 2} and went == ["", "daily"]
     assert not _alerts(caplog)
+
+
+def test_a_row_that_another_checked_and_was_asked_for_again_waits_for_the_next_look(drain: Drain) -> None:
+    """Whose turn for it is counted from when it was asked for."""
+    table = drain.table
+    table.batch()
+    table.now += dt.timedelta(seconds=1)
+    table.batch(windows={("daily", TODAY): 1}, workspace=False)
+
+    def meanwhile() -> AutoRefillOutcome:
+        table.now += dt.timedelta(seconds=1)
+        assert drain.run(table.worker()) == {"finished": 1}
+        table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+        return CHARGED
+
+    drain.outcomes = [meanwhile]
+    assert drain.run() == {"finished": 1} and not drain.mail and len(drain.refills) == 1
+    assert table.queue.passed_over == {"read": 1}
+    assert drain.run() == {"finished": 1} and len(drain.mail) == 1
+
+
+def test_a_turn_that_comes_during_a_check_counts_at_the_next(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next check is that of the row that could be claimed for longest by then."""
+    table, days = drain.table, [TODAY + dt.timedelta(days=n) for n in range(3)]
+    for day in days:
+        table.batch(windows={("daily", day): 1}, workspace=False)
+    # At the second after the middle one the first and the last have had their turns.
+    worker, middle = next(
+        (worker, turns[1]) for worker in _workers(monkeypatch, table, 1024)
+        if (turns := [row.turn for row in worker.due(limit=50)])[0] < turns[2] < turns[1])
+    table.now = middle - dt.timedelta(microseconds=1)
+    went: list[dt.datetime] = []
+
+    def takes_a_while(row: Due, *_rest: Any) -> None:
+        went.append(row.key[3])
+        table.now = middle
+
+    monkeypatch.setattr(settle_followup_drain, "_make", takes_a_while)
+    assert drain.run(worker) == {} and went == days
 
 
 def test_a_row_that_is_late_is_told_of_by_a_worker_whose_turn_has_not_come(
@@ -1362,8 +1403,8 @@ def test_a_row_that_was_late_is_told_of_in_the_hour_that_it_was(
     drain.table.now = TODAY
     claim = drain.table.queue.claim
 
-    def stops(key: Any) -> Any:
-        claimed = claim(key)
+    def stops(*of: Any) -> Any:
+        claimed = claim(*of)
         drain.table.now += dt.timedelta(hours=1)
         return claimed
 
@@ -1398,8 +1439,8 @@ def test_a_worker_that_stopped_tells_of_no_row_that_another_has_finished(
     drain.table.batch()
     claim = drain.table.queue.claim
 
-    def stall(key: Any) -> Any:
-        claimed = claim(key)
+    def stall(*of: Any) -> Any:
+        claimed = claim(*of)
         monkeypatch.undo()
         drain.table.now += cases.LEASE
         assert drain.run(drain.table.worker()) == {"finished": 1}

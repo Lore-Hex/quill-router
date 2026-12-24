@@ -1403,8 +1403,8 @@ follow-ups are per workspace and per key:
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,
 every five seconds. They all look at the same rows, so each waits its own turn
-for one, up to six seconds from when it could be claimed, and most often one
-alone goes for it.
+for one, up to six seconds from when it could be claimed; as they look at
+different moments, most often one alone goes for it.
 `TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the settings refuse a mark
 without it.
 

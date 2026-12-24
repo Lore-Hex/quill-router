@@ -5242,6 +5242,20 @@
         }
       ]
     },
+    "storage_gcp_settle_followups:constants:2": {
+      "fingerprint": "d16c4f951e6d89c62b7cb2c4dbd49aa13b8de18c512cf6cb9707f862c3f8a423",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "key_hash": "STRING",
+            "spend_window": "STRING",
+            "window_start": "TIMESTAMP",
+            "workspace_id": "STRING"
+          }
+        }
+      ]
+    },
     "sealed_assigned:constants:1": {
       "fingerprint": "29c1b39dfacb8740b28e0345d7526a53e19711c6fc8855bdeea4775bf6fbf6f7",
       "scenarios": [
@@ -5723,7 +5737,8 @@
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
     "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952",
     "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075",
-    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "9e3c9630ac662c66b8681cdc4576ea8b2cffba49332c24b07f6bdbd3799ffe94",
+    "storage_gcp_settle_followups:SpannerSettleFollowups._read": "902eb54e8109bc05eb24a4d65ab7a819ff418c303d62c557a4d44e827ee1429c",
+    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "6da87add5afb35f613d7c71e82ef745914e009957de87b69a060c9b65a6f2335",
     "sealed_assigned:assigned": "8a954407280736eaab6a009e86b61130b13d6c78aec7c622d6fa5f1921c38d50",
     "sealed_budget:reserve": "fec596868e8590436e2712eff819a5cf2d1567e3d4e30e981beeb0e3b65cef43",
     "sealed_budget:covered": "24a3dc2da0bc08548423b96969880bd141eae60598228b2404b8b7396d873886",

@@ -93,7 +93,8 @@ Key = tuple[str, str, str, datetime]
 class Due(NamedTuple):
     key: Key
     due_at: datetime
-    # From when this worker may go for it.
+    # From when it could be claimed, and from when this worker may go for it.
+    since: datetime
     turn: datetime
 
 
@@ -192,10 +193,11 @@ class SpannerSettleFollowups:
                 _DUE_SQL, params={"now": now, "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             ):
+                waited = since
                 if (at := self._refused.get(tuple(key))) is not None:
                     refused[tuple(key)] = at
-                    since = max(since, at)
-                found.append((since, Due(tuple(key), due_at, self._turn(tuple(key), since))))
+                    waited = max(since, at)
+                found.append((waited, Due(tuple(key), due_at, since, self._turn(tuple(key), waited))))
         self._refused = refused
         return [row for _, row in sorted(found, key=lambda each: each[0])[:limit]]
 
@@ -206,9 +208,11 @@ class SpannerSettleFollowups:
         share = (int.from_bytes(of[:8]) + 1) / 2**64
         return since + timedelta(seconds=max(0.0, self._turn_seconds + math.log2(share)))
 
-    def claim(self, key: Key) -> Claim | None:
+    def claim(self, key: Key, since: datetime | None = None) -> Claim | None:
         """None if it may not be claimed any more: another worker has it, or has ended
-        its check. Reads due_at and claimed_until from a strong snapshot first, without
+        its check. With since, as a look found it, None too if it could be claimed only
+        from another time on: it was checked and asked for again, and this worker's turn
+        for it is another. Reads due_at and claimed_until from a strong snapshot first, without
         locks, so workers whose due list is behind another's claim do not open a locking
         transaction on a row the winner or a settle batch is writing; the transaction
         checks again in case another worker takes the row in between."""
@@ -216,7 +220,7 @@ class SpannerSettleFollowups:
         try:
             with self._database.snapshot() as snapshot:
                 found = [tuple(row) for row in snapshot.read(_TABLE, ("due_at", "claimed_until"), self._keys([key]))]
-            if not found or not _claimable(found[0][0], found[0][1], now):
+            if not found or not _claimable(found[0][0], found[0][1], now, since):
                 self.passed_over["read"] += 1
                 return None
             claim_id = secrets.token_hex(16)
@@ -224,7 +228,7 @@ class SpannerSettleFollowups:
 
             def txn(transaction: Any) -> Followup | None:
                 row = self._read(transaction, key)
-                if row is None or not _claimable(row["due_at"], row["claimed_until"], now):
+                if row is None or not _claimable(row["due_at"], row["claimed_until"], now, since):
                     return None
                 self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
                 return Followup(
@@ -301,8 +305,13 @@ class SpannerSettleFollowups:
         transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN]])
 
 
-def _claimable(due_at: datetime | None, claimed_until: datetime | None, now: datetime) -> bool:
-    return due_at is not None and due_at <= now and (claimed_until is None or claimed_until <= now)
+def _claimable(
+    due_at: datetime | None, claimed_until: datetime | None, now: datetime, since: datetime | None,
+) -> bool:
+    if due_at is None:
+        return False
+    could = max(due_at, claimed_until or due_at)
+    return could <= now and since in (None, could)
 
 
 def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:

@@ -242,7 +242,7 @@ def test_due_matches_model_across_shards_and_limits(table: Table) -> None:
             key: Key = (row["workspace_id"], row["key_hash"], row["spend_window"], row["window_start"])
             eligible.append((since, key, due_at))
         eligible.sort(key=lambda item: (item[0], item[1]))
-        return [Due(key, due_at, since) for since, key, due_at in eligible[:limit]]
+        return [Due(key, due_at, since, since) for since, key, due_at in eligible[:limit]]
 
     expected_now = model_due(NOW, len(rows))
     assert len(expected_now) == 20

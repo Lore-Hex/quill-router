@@ -57,7 +57,6 @@ from trusted_router.storage_gcp_settle_followups import (
     Due,
     Ended,
     Followup,
-    Key,
     SpannerSettleFollowups,
     settle_followups,
 )
@@ -121,17 +120,19 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
         due = queue.due(limit=ROWS_PER_LOOK)
         with alerts_once(_once_an_hour(asked, at)):
             _alert_late(due, at)
-        ours = [row for row in due if row.turn <= at]
-        for row in ours:
+        rest = list(due)
+        # Its turn for a row can come while it makes the check of another.
+        while (row := next((row for row in rest if row.turn <= queue.clock()), None)) is not None:
+            rest.remove(row)
             try:
-                ended = _make(row.key, settings, queue, asked)
+                ended = _make(row, settings, queue, asked)
             except Exception as exc:  # noqa: BLE001 - raised below
                 failure = failure or exc
             else:
                 counts.update([ended] if ended else [])
             if queue.clock() >= ends:
                 break
-        if failure is not None or not ours or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
+        if failure is not None or rest == due or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
             break
     if counts or queue.passed_over:
         safe_log(
@@ -144,9 +145,9 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
     return dict(counts)
 
 
-def _make(key: Key, settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> Ended | None:
+def _make(row: Due, settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> Ended | None:
     """Claim the row, make its check and end it, unless another worker has it."""
-    claim = queue.claim(key)
+    claim = queue.claim(row.key, row.since)
     if claim is None:
         return None
     checked = _check_budget(claim, settings, queue) if claim.row.key_hash else _check_workspace(claim.row, settings)
