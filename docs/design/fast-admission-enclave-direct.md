@@ -256,6 +256,21 @@ long-tail backend behind the edge.
    (network only). The edge is on its own port with its own firewall rule,
    or its own instance group.
 
+9. **The nodes gone.** At a route's weight of 100 every authorize, settle or
+   heartbeat reaches the nodes first, Python's own included, and the
+   balancer does not fail over from one backend service to another. The
+   enclave does: the first attempt goes to the path that the balancer can
+   give to the nodes, and each retry to the same path under `/v1`, which it
+   gives to the control plane (`around_nodes.go` in `quill-cloud-proxy`).
+   The retry has the same body and idempotency key, and the boot signs it
+   for the path it is sent to. Python answers it: an authorize by today's
+   path when no front door can be reached, a settle as it settles one that
+   the edge passed on, and a heartbeat of a stream that it holds. A stream
+   whose hold is the nodes' still ends without them, and its settle waits
+   for the drain. So with every node gone a request costs one failed attempt
+   and its delay more, and no route has to be changed by hand; the weight at
+   0 saves that attempt while the nodes stay away.
+
 ## 5. Open questions
 
 - Whether the control load balancer can take a VM backend group in

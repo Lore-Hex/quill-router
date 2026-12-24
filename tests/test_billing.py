@@ -744,10 +744,13 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     )
 
 
+@pytest.mark.parametrize("retried_at", ["/v1/internal/gateway/authorize", "/internal/gateway/authorize"])
 def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     user_headers: dict[str, str],
     client,
+    retried_at: str,
 ) -> None:
+    """At either path: the enclave retries at the other one (around_nodes.go)."""
     created = client.post("/v1/keys", headers=user_headers, json={"name": "gateway"}).json()
     key_hash = created["data"]["hash"]
     workspace_id = created["data"]["workspace_id"]
@@ -768,7 +771,7 @@ def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     first_reserved = STORE.credit_money[workspace_id].reserved_microdollars
 
     repeat = client.post(
-        "/v1/internal/gateway/authorize",
+        retried_at,
         headers={"idempotency-key": "idem-gateway-1"},
         json=body,
     )

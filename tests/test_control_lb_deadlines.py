@@ -114,6 +114,28 @@ def test_each_weight_accepts_every_runbook_step_and_rejects_other_weights(name: 
         assert _weight_local(updated, name) not in WEIGHT_STEPS
 
 
+def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
+    """The enclave sends the retry of an authorize, a settle and a heartbeat to
+    the same path under /v1 (quill-cloud-proxy
+    enclave-go/internal/trustedrouter/around_nodes.go). A path that can go to
+    the nodes and is not one of the three has no way around them."""
+    source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', source, re.MULTILINE | re.DOTALL)
+    listed = [
+        (re.findall(r'"([^"]+)"', paths.group(1)), "google_compute_backend_service.fastpath_edge.id" in block)
+        for block in blocks
+        if (paths := re.search(r"\bpaths\s*=\s*\[(.*?)\]", block, re.DOTALL)) is not None
+    ]
+    to_nodes = sorted(path for paths, nodes in listed if nodes for path in paths)
+    assert to_nodes == ["/internal/gateway/authorize", "/internal/gateway/heartbeat", "/internal/gateway/settle"]
+    around = [path for paths, nodes in listed if not nodes for path in paths]
+    # An exact path, or the longest prefix that covers it: neither is the nodes'.
+    assert "/v1/internal/gateway/settle" in around and "/v1/internal/gateway/heartbeat" in around
+    assert "/v1/internal/*" in around
+    assert source.count("google_compute_backend_service.fastpath_edge.id") == len(to_nodes)
+
+
 def test_heartbeat_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
     source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
