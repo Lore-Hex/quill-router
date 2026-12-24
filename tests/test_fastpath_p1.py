@@ -94,7 +94,9 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     # watch must not name them.
     assert "archive" not in watch
     load = watch.split("-run ", 1)[1]
-    for flag in ("-workspace $WS", "-database $DB", "-mix /opt/fastpath/load-mix.json", "-rate 1", "-front $FRONT"):
+    for flag in ("-workspace $WS", "-database $DB", "-mix /opt/fastpath/load-mix.json", "-rate 1", "-front $FRONT",
+                 "-required-tier $TIER", "-floor $FLOOR", "-allowance-tier2 $ALLOWANCE2",
+                 "-allowance-tier1 $ALLOWANCE1"):
         assert flag in load, flag
     # The front doors are read from the nodes, never written down: a node
     # keeps its IP only until it is replaced.
@@ -115,12 +117,17 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     assert "FUNDED=100000000" not in runbook and not re.search(r"`100000000` micro-credits,\s+the `-funded`", runbook)
     role = next(i for i, c in enumerate(commands) if "roles/monitoring.viewer" in c and "tr-fastpath-node@" in c)
     # The load machine's account holds nothing of the database or Monitoring
-    # but for a run: each grant to it ends by itself.
+    # but for a run: each grant to it, of one database or for a role that has
+    # no narrower scope, ends by itself.
+    ends = "--condition=\"expression=request.time < timestamp('$END'),title=fastpath-load-run\""
+    member = "--member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com"
     granted = [c for c in commands if "tr-fastpath-loadgen@" in c]
-    assert [re.search(r"--role=(\S+)", c).group(1) for c in granted] == [  # type: ignore[union-attr]
-        "roles/spanner.databaseUser", "roles/monitoring.viewer"], granted
-    for grant in granted:
-        assert "--condition=\"expression=request.time < timestamp('$END'),title=fastpath-load-run\"" in grant, grant
+    assert granted == [
+        "gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6"
+        f" --project=quill-cloud-proxy {member} --role=roles/spanner.databaseUser {ends}",
+        "gcloud projects add-iam-policy-binding quill-cloud-proxy"
+        f" {member} --role=roles/monitoring.viewer {ends} --quiet",
+    ]
     assert max(override, role, *(commands.index(c) for c in granted)) < commands.index(watch)
     exercised = runbook.index("the stops P1 can produce are exercised once")
     raised = re.search(r"raises\s+`-rate` by a step", runbook)
@@ -143,29 +150,49 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
 
 def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
     """The generator's machine does not hold the nodes' identity, which reads
-    the envelope key and the gateway token and writes the database: its own
+    the envelope key and the gateway token and writes the database. Its own
     account reads the release bucket, and nothing in infra/ grants it more.
-    Unless a change says otherwise, an apply stops it."""
-    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
-    start = tf.index('resource "google_compute_instance" "fastpath_loadgen" {')
-    machine = tf[start:tf.index("\n}\n", start)]
-    account = re.search(r"  service_account \{\n(.*?)\n  \}", machine, re.S)
-    assert account is not None
-    assert re.findall(r"google_service_account\.(\w+)\.email", account.group(1)) == ["fastpath_loadgen"]
-    assert re.search(r'^  desired_status = local\.fastpath_loadgen_running \? "RUNNING" : "TERMINATED"$', machine, re.M)
-    assert re.search(r"^  fastpath_loadgen_running\s*= false$", tf, re.M)
-    # Every other mention of the account, in any file: the one grant.
-    named = []
+    An apply starts or stops it as the one switch says."""
+    named = {}
     for path in sorted((ROOT / "infra").glob("*.tf")):
-        text = path.read_text(encoding="utf-8")
-        for block in re.finditer(r'^resource "(\w+)" "(\w+)" \{\n(.*?)^\}', text, re.M | re.S):
-            if "google_service_account.fastpath_loadgen" in block.group(3) or "tr-fastpath-loadgen@" in block.group(3):
-                named.append((block.group(1), block.group(2)))
-        assert "tr-fastpath-loadgen@" not in text, path.name
-    assert named == [("google_storage_bucket_iam_member", "fastpath_releases_loadgen_reader"),
-                     ("google_compute_instance", "fastpath_loadgen")]
-    grant = tf[tf.index('"fastpath_releases_loadgen_reader" {'):]
-    assert re.search(r'^  role\s*= "roles/storage\.objectViewer"$', grant[:grant.index("\n}\n")], re.M)
+        text = re.sub(r"^\s*(#|//).*$", "", path.read_text(encoding="utf-8"), flags=re.M)
+        lines = [" ".join(line.split()) for line in text.splitlines() if re.search(r"fastpath\w*[_-]loadgen", line)]
+        if lines:
+            named[path.name] = lines
+    # Every line of infra/ that names the machine or its account, the switch's
+    # value apart: a grant, or a local that holds the account for one, is a
+    # line more.
+    switch = [line for line in named["fastpath.tf"] if re.fullmatch(r"fastpath_loadgen_running = (true|false)", line)]
+    assert len(switch) == 1, switch
+    named["fastpath.tf"].remove(switch[0])
+    assert named == {"fastpath.tf": [
+        "fastpath_loadgen = true",
+        'resource "google_service_account" "fastpath_loadgen" {',
+        'account_id = "tr-fastpath-loadgen"',
+        'resource "google_storage_bucket_iam_member" "fastpath_releases_loadgen_reader" {',
+        "member = google_service_account.fastpath_loadgen.member",
+        'resource "google_compute_instance" "fastpath_loadgen" {',
+        "count = local.fastpath_loadgen ? 1 : 0",
+        'name = "tr-fastpath-loadgen"',
+        'desired_status = local.fastpath_loadgen_running ? "RUNNING" : "TERMINATED"',
+        "email = google_service_account.fastpath_loadgen.email",
+        'echo "fastpath-loadgen: release $release failed verification: $1; nothing installed" | systemd-cat -t fastpath-loadgen -p err',
+        "google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,",
+    ]}, named
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+
+    def block(kind: str, name: str) -> str:
+        start = tf.index(f'resource "{kind}" "{name}" {{\n')
+        return tf[start:tf.index("\n}\n", start)]
+
+    assert re.findall(r"^  (\w+)\s*= (.+)$", block("google_storage_bucket_iam_member", "fastpath_releases_loadgen_reader"),
+                      re.M) == [
+        ("bucket", "google_storage_bucket.fastpath_releases.name"),
+        ("role", '"roles/storage.objectViewer"'),
+        ("member", "google_service_account.fastpath_loadgen.member"),
+    ]
+    machine = block("google_compute_instance", "fastpath_loadgen")
+    assert re.findall(r"google_service_account\.(\w+)", machine) == ["fastpath_loadgen"]
 
 
 def test_commands_keep_their_order_within_a_block() -> None:

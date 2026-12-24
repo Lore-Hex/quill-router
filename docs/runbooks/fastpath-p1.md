@@ -49,32 +49,39 @@ on `main`.
 
 The load generator's machine is stopped between runs, and its account
 (`tr-fastpath-loadgen`) reads the release bucket and nothing else
-(`infra/fastpath.tf`). The operator does this for each run:
+(`infra/fastpath.tf`). `fastpathctl` is not installed on it: every
+`fastpathctl` command of this page is run on a serving node. The operator
+does this for each run:
 
 1. **Start the machine**: a reviewed change that sets
    `local.fastpath_loadgen_running` to `true` in `infra/fastpath.tf`.
    Started by hand instead, the next apply of `infra/` stops it, in the
-   middle of a run if one is on. Its start script installs the release
-   pinned then.
-2. **Grant what the run needs, with an end.** `END` is a UTC time just past
-   the run, written out, such as `2027-01-05T18:00:00Z`. The generator reads
-   the workspace's readiness from the database, and the watch turns the
-   workspace off there; the watch also reads Cloud Monitoring:
+   middle of a run if one is on.
+2. **Check its release.** Its start script installs the pinned release, and a
+   machine that could not leaves the files that it had. Run the check of
+   `/opt/fastpath/release` and the three installed files that
+   `fastpath-deploy.md` gives for the load generator ("Marking heartbeats",
+   step 1).
+3. **Grant what the run needs, with an end.** `END` is a UTC time written
+   out, such as `2027-01-05T18:00:00Z`, at least an hour past the end of the
+   run and of its outstanding work: the watch turns the workspace off with
+   these rights, so if they end first it stops the generator and leaves the
+   workspace on. Keep a session open on a serving node all the while, ready
+   to run `/opt/fastpath/fastpathctl -database $DB disable $WS`.
 
    ```bash
    gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run"
    gcloud projects add-iam-policy-binding quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/monitoring.viewer --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run" --quiet
    ```
 
-   The database role lets its holder write any table until `END`, so keep
-   `END` close.
+   The database role lets its holder write any table until `END`.
 
-After the last run, set `local.fastpath_loadgen_running` back to `false`:
-the apply stops the machine. Copy the logs off first, since `/tmp` is
-emptied when it next starts. Then remove the two bindings with the same
-commands, `remove-iam-policy-binding` in place of
-`add-iam-policy-binding`: past `END` they grant nothing, but they stay in
-the policies.
+After the run, remove its two bindings: the same commands with
+`remove-iam-policy-binding` in place of `add-iam-policy-binding` and the same
+`END`, since only the exact condition matches. A run with another `END` has
+two of its own. After the last run, copy the logs off, since `/tmp` is
+emptied when the machine next starts, and set
+`local.fastpath_loadgen_running` back to `false`: the apply stops it.
 
 ## Each run
 
@@ -127,22 +134,19 @@ FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-r
    and takes its first look, and only then starts the generator it is
    given after `-run`, so no load runs unwatched and `-max-spend` counts
    the whole run. The generator asks the store, as a grant would, whether
-   the workspace is enabled, funded and at the tier, with the fleet's
-   `-required-tier` and `-floor` (its defaults are the service's, in
-   `fastpath/internal/service/service.go`, which a node runs unless its
-   metadata names the money settings, "The money settings" in
-   `fastpath-deploy.md`; once the nodes run them, the generator is given
-   the same two, and with the required tier below 3 also the nodes'
-   `-allowance-tier2` and `-allowance-tier1`, which default to 0 and would
-   otherwise read a lower-tier workspace as refused),
-   and refuses to start otherwise. Past any of W3's ceilings for P1, or
+   the workspace is enabled, funded and at the tier, and refuses to start
+   otherwise. It is given the nodes' own money settings for that ("The money
+   settings" in `fastpath-deploy.md`), or it would read a lower-tier
+   workspace as refused: `TIER`, `FLOOR`, `ALLOWANCE2` and `ALLOWANCE1` are
+   `fastpath_required_tier`, `fastpath_floor`, `fastpath_allowance_tier2` and
+   `fastpath_allowance_tier1` in `infra/fastpath.tf`. Past any of W3's ceilings for P1, or
    once the watch cannot see, it stops the generator and turns the
    workspace off, exiting 3 and printing why
    (`docs/runbooks/fastpath-watch.md`); when the generator ends on its
    own, the watch ends with it, exiting 0 with the workspace left on:
 
    ```bash
-   /opt/fastpath/fastpathwatch -database $DB -project quill-cloud-proxy -instance trusted-router-nam6 -subscriptions auditor,stager -workspace $WS -max-cpu 0.35 -max-undelivered 1000 -max-oldest 2m -overdue 5m -max-overdue 0 -max-spend $((FUNDED / 10)) -run /opt/fastpath/loadgen -front $FRONT -mix /opt/fastpath/load-mix.json -workspace $WS -database $DB -rate 1 -duration 10m -log /tmp/p1-$(date -u +%Y%m%dT%H%M)Z.jsonl
+   /opt/fastpath/fastpathwatch -database $DB -project quill-cloud-proxy -instance trusted-router-nam6 -subscriptions auditor,stager -workspace $WS -max-cpu 0.35 -max-undelivered 1000 -max-oldest 2m -overdue 5m -max-overdue 0 -max-spend $((FUNDED / 10)) -run /opt/fastpath/loadgen -front $FRONT -mix /opt/fastpath/load-mix.json -workspace $WS -database $DB -required-tier $TIER -floor $FLOOR -allowance-tier2 $ALLOWANCE2 -allowance-tier1 $ALLOWANCE1 -rate 1 -duration 10m -log /tmp/p1-$(date -u +%Y%m%dT%H%M)Z.jsonl
    ```
 
    The generator's report is its standard output, the watch's answer the
