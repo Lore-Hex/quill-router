@@ -67,7 +67,7 @@
   <p>Each request asked for 100 short handbook entries in a different order, with about 4,000 input tokens, a 15,000-token output limit and a 210-second timeout. We pinned each request to one provider on Credits with no fallback or retries.</p>
   {% if scheduled %}
   <p>We compare fast text routes and include Maple and Tinfoil for a private inference comparison. Those requests require Confidential on Maple or Trusted on Tinfoil, with data collection denied. We test each upstream deployment once per round, not once per alias.</p>
-  <p>Every four hours we prioritize routes below {{ target }} qualifying generation samples in the last 30 days and rotate through the rest within a spending limit. Answer-only counts can be lower. We count repeated reasoning fields once and never infer speed from billed totals. A stream can qualify even if it hits the output limit.</p>
+  <p>We test one route every two hours, targeting {{ target }} qualifying generation samples per route over 60 days. Answer-only counts can be lower. We count repeated reasoning fields once and never infer speed from billed totals. A stream can qualify even if it hits the output limit.</p>
   {% else %}
   <p>Timing started with run 3. An answer that hits the token limit can still qualify if enough visible text arrived. Reasoning tokens and time to first text do not count toward speed. Reported output totals can include reasoning or estimated usage.</p>
   <p>On Fireworks, we requested reasoning off for Kimi K3.1 Pro in runs 8 and 9 and GLM 5.3 Flash in run 8. Only Kimi returned text with this setting. All other runs used the provider defaults.</p>

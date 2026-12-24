@@ -20,7 +20,7 @@ class Encoder:
 
 def test_paid_set_and_budget():
     assert len(bench.ARCHIVE_ROUTES) == 20
-    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 34
+    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 26
     assert len({p for p, _ in bench.ROUTES}) == 11
     assert not any(p == "venice" for p, _ in bench.ROUTES)
     assert bench.CAP == 15_000
@@ -29,7 +29,7 @@ def test_paid_set_and_budget():
     assert bench.projected_cost("maple", "unknown") is None
 
 
-@pytest.mark.parametrize("provider,floor,count", [("maple", "confidential", 3), ("tinfoil", "trusted", 9)])
+@pytest.mark.parametrize("provider,floor,count", [("maple", "confidential", 2), ("tinfoil", "trusted", 2)])
 @pytest.mark.asyncio
 async def test_private_text_streams_pin_tier_and_exclude_duplicates(provider, floor, count, monkeypatch):
     from trusted_router import catalog

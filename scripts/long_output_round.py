@@ -75,8 +75,8 @@ def main(action: str) -> None:
         rows = unpack(current["content"], now)
         sha = current["sha"]
         if action == "reserve":
-            run = int(now.timestamp()) // (4 * 3600)
-            claims = rounds.plan(rows, now, run, rotate=True)
+            run = int(now.timestamp()) // (2 * 3600)
+            claims = rounds.plan(rows, now, run)
             if not claims:
                 print("No eligible outstanding slots for this interval.")
                 return

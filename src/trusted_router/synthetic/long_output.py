@@ -46,19 +46,10 @@ ARCHIVE_ROUTES = (
 ADDITIONAL_ROUTES = (
     ("fireworks", "moonshotai/kimi-k3-fast"),
     ("fireworks", "z-ai/glm-5.3-fast"),
-    ("maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored"),
     ("maple", "benthecarman/inkling-2-small-uncensored"),
     ("maple", "deepseek/deepseek-v4.1-flash-1214"),
-    # The unsuffixed Tinfoil Flash slug serves the same native model as 1017.
-    ("tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
     ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
-    ("tinfoil", "google/gemma-4-31b-it"),
-    ("tinfoil", "meta-llama/llama-3.3-70b-instruct"),
-    ("tinfoil", "moonshotai/kimi-k3.1-pro"),
     ("tinfoil", "openai/gpt-oss-120b"),
-    ("tinfoil", "openai/gpt-oss-safeguard-120b"),
-    ("tinfoil", "thinkingmachines/inkling-2-small"),
-    ("tinfoil", "z-ai/glm-5.3"),
 )
 ROUTES = ARCHIVE_ROUTES + ADDITIONAL_ROUTES
 PRIVACY_FLOORS = {"maple": "confidential", "tinfoil": "trusted"}

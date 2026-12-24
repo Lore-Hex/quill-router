@@ -1,7 +1,6 @@
-"""Content-free, bounded samples shared by the four-hour job and the public page."""
+"""Content-free measurements for the two-hour probe and public page."""
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import logging
 import threading
@@ -15,10 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from trusted_router.synthetic import long_output as bench
 
 TARGET = 20
-WINDOW = dt.timedelta(days=30)
+WINDOW = dt.timedelta(days=60)
+SPEND_WINDOW = dt.timedelta(days=30)
 MAX_ATTEMPTS = 30
-MAX_BUDGET = 50_000_000  # microdollars over WINDOW, including abandoned reservations
-MAX_ROUND = 1_700_000
+MAX_BUDGET = 50_000_000  # microdollars over SPEND_WINDOW, including abandoned reservations
+MAX_ROUND = 520_000  # The highest reviewed single quote is 512,730 microdollars.
 BRANCH = "ultrafast-measurements"
 FILE = "long-output.json"
 PUBLIC_URL = f"https://raw.githubusercontent.com/Lore-Hex/quill-router/{BRANCH}/{FILE}"
@@ -124,35 +124,35 @@ def public_samples() -> list[dict[str, Any]]:
     return [s.model_dump(exclude_none=True) for s in _last_good if s.outcome != "pending" and s.timestamp > now - WINDOW]
 
 
-def plan(history: list[Sample], now: dt.datetime, run: int, *, rotate: bool = False) -> list[Sample]:
+def plan(history: list[Sample], now: dt.datetime, run: int) -> list[Sample]:
     """Reserve the full quoted ceiling even on failure, timeout or job cancellation."""
     if any(s.run >= run for s in history):
         return []
-    budget = min(MAX_ROUND, MAX_BUDGET - sum(s.reserved for s in history))
+    spent = sum(s.reserved for s in history if s.timestamp > now - SPEND_WINDOW)
+    budget = min(MAX_ROUND, MAX_BUDGET - spent)
     by_route: dict[Route, list[Sample]] = defaultdict(list)
     for sample in history:
         by_route[sample.route].append(sample)
-    selected = []
-    # Prioritize gaps. Once covered, refresh one route per four-hour slot.
-    refresh = bench.ROUTES[run % len(bench.ROUTES)] if rotate else None
-    counts = {r: sum(s.qualifies() for s in by_route[r]) for r in bench.ROUTES}
-    for route in sorted(bench.ROUTES, key=counts.__getitem__):
+    # Never let one underperforming endpoint monopolize the queue. Rotate
+    # least recently tried first among routes still short of the target.
+    def priority(route: Route) -> tuple[bool, str]:
+        rows = by_route[route]
+        return sum(s.qualifies() for s in rows) >= TARGET, max((s.started for s in rows), default="")
+
+    for route in sorted(bench.ROUTES, key=priority):
         prior = sorted(by_route[route], key=lambda s: s.started)
         if len(prior) >= MAX_ATTEMPTS:
-            continue
-        if route != refresh and counts[route] >= TARGET:
             continue
         if len(prior) >= 3 and not any(s.qualifies() for s in prior[-3:]):
             continue
         amount = bench.projected_cost(*route)
         if not amount or amount > budget:
             continue
-        budget -= amount
-        selected.append(Sample(
+        return [Sample(
             provider=route[0], model=route[1], run=run, reserved=amount,
             started=now.strftime("%Y-%m-%dT%H:%M:%SZ"), reasoning_effort=bench.EFFORTS.get(route),
-        ))
-    return selected
+        )]
+    return []
 
 
 def result(claim: Sample, sample: bench.LongOutputSample, start: dt.datetime) -> Sample:
@@ -188,23 +188,16 @@ def result(claim: Sample, sample: bench.LongOutputSample, start: dt.datetime) ->
 
 
 async def collect(claims: list[Sample], key: str, encoder: bench.ReferenceEncoder) -> list[Sample]:
-    if (not key or len({c.route for c in claims}) != len(claims)
-            or sum(c.reserved for c in claims) > MAX_ROUND):
-        raise ValueError("invalid reservations")
-    for c in claims:
-        if (c.outcome != "pending" or bench.projected_cost(*c.route) != c.reserved
-                or len(encoder.encode_ordinary(bench.writing_task(c.run))) > 4500):
-            raise ValueError("changed quote, prompt or claim")
-    # Avoid concurrent probes to the same host, and limit pressure on the gateway.
-    slots = asyncio.Semaphore(4)
-    hosts: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+    if not key or len(claims) != 1:
+        raise ValueError("expected one reservation")
+    c = claims[0]
+    if (c.outcome != "pending" or bench.projected_cost(*c.route) != c.reserved
+            or len(encoder.encode_ordinary(bench.writing_task(c.run))) > 4500):
+        raise ValueError("changed quote, prompt or claim")
     async with httpx.AsyncClient(timeout=httpx.Timeout(205, connect=12), follow_redirects=False) as client:
-        async def probe(c: Sample) -> Sample:
-            async with hosts[c.provider], slots:
-                start = dt.datetime.now(dt.UTC)
-                sample = await bench.measure(
-                    client, provider=c.provider, model=c.model, key=key, edition=c.run,
-                    region="us", encoder=encoder, effort=c.reasoning_effort,
-                )
-                return result(c, sample, start)
-        return list(await asyncio.gather(*(probe(c) for c in claims)))
+        start = dt.datetime.now(dt.UTC)
+        sample = await bench.measure(
+            client, provider=c.provider, model=c.model, key=key, edition=c.run,
+            region="us", encoder=encoder, effort=c.reasoning_effort,
+        )
+        return [result(c, sample, start)]

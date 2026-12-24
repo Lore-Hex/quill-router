@@ -339,7 +339,8 @@ def test_workflow_step_is_exactly_the_reviewed_one():
     assert text.count("service_account: tr-ci-probe@quill-cloud-proxy.iam.gserviceaccount.com") == 2
     assert "github.event.schedule == '17 13 * * *'" in job["if"] and "!inputs.long_output" in job["if"]
     jobs = workflow["jobs"]
-    assert "github.event.schedule == '31 */4 * * *'" in jobs["reserve"]["if"]
+    assert {"cron": "31 */2 * * *"} in workflow[True]["schedule"]
+    assert "github.event.schedule == '31 */2 * * *'" in jobs["reserve"]["if"]
     for name in ("reserve", "publish"):
         assert jobs[name]["permissions"] == {"contents": "write"}
         assert "service_account" not in str(jobs[name])

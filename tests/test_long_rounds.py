@@ -18,42 +18,47 @@ def claim(run=12):
                          reserved=30000, started="2026-12-24T18:00:00Z", reasoning_effort="low")
 
 
-def test_reserve_once_and_stop_after_target_or_budget(monkeypatch):
+def test_initial_single_slot_ceiling_covers_measured_quotes():
+    assert rounds.MAX_ROUND >= 512_730
+    assert rounds.MAX_BUDGET == 50_000_000
+    assert all((bench.projected_cost(*route) or 0) <= rounds.MAX_ROUND for route in bench.ROUTES)
+
+
+def test_single_slot_spend_expiry_and_failures(monkeypatch):
     monkeypatch.setattr(bench, "projected_cost", lambda *_: 30000)
-    pending = rounds.plan([], NOW, 12)
-    assert len(pending) == len(bench.ROUTES)
-    assert not rounds.plan(pending, NOW, 12)
-    assert claim() in pending
-    assert claim(13) in rounds.plan(pending, NOW, 13)
-    assert claim(15) not in rounds.plan([claim(n) for n in range(12, 15)], NOW, 15)
-    history = [rounds.Sample.model_validate({
-        **claim(n).model_dump(), "outcome": "capped", "input": 4300, "output": 15000, "elapsed_ms": 12000,
-        "first_generated_ms": 200, "generated_tokens": 6100, "generated_ms": 11600,
-    }) for n in range(12, 32)]
-    assert claim(32) in rounds.plan(history[:-1], NOW, 32)
-    assert claim(32) not in rounds.plan(history, NOW, 32)
+    monkeypatch.setattr(bench, "ROUTES", (claim().route,))
+    assert rounds.plan([], NOW, 12) == [claim()]
+    assert not rounds.plan([claim()], NOW, 12)
+    assert not rounds.plan([claim(n) for n in range(12, 15)], NOW, 15)
+    assert not rounds.plan([measured(n) for n in range(12, 42)], NOW, 42)
     monkeypatch.setattr(rounds, "MAX_BUDGET", 30000)
     assert not rounds.plan([claim()], NOW, 13)
-    assert len(rounds.plan([], NOW, 13)) == 1
-    p, m = bench.ROUTES[0]
-    first = measured(12).model_copy(update={"provider": p, "model": m, "reasoning_effort": None})
-    monkeypatch.setattr(rounds, "MAX_BUDGET", 60000)
-    [next_up] = rounds.plan([first], NOW, 13)
-    assert next_up.route == bench.ROUTES[1]
+    assert len(rounds.plan([claim()], NOW + rounds.SPEND_WINDOW, 13)) == 1
+    assert rounds.SPEND_WINDOW == dt.timedelta(days=30)
 
 
-def test_maintenance_rotates_and_prevents_any_same_slot_replay(monkeypatch):
+def test_maintenance_regime_reaches_target_and_prevents_same_slot_replay(monkeypatch):
     monkeypatch.setattr(bench, "projected_cost", lambda *_: 30000)
-    history = [measured(n).model_copy(update={
-        "provider": p, "model": m, "reasoning_effort": bench.EFFORTS.get((p, m)),
-    }) for p, m in bench.ROUTES for n in range(12, 32)]
-    selected = []
-    for n in range(32, 32 + len(bench.ROUTES)):
-        [pending] = rounds.plan(history, NOW, n, rotate=True)
-        selected.append(pending.route)
-        assert not rounds.plan([pending], NOW, n, rotate=True)
-        history.append(pending)
-    assert set(selected) == set(bench.ROUTES)
+    history = []
+    for n in range(720):
+        now = NOW + dt.timedelta(hours=n*2)
+        slot = int(now.timestamp()) // 7200
+        [pending] = rounds.plan(history, now, slot)
+        assert pending.route == bench.ROUTES[n % len(bench.ROUTES)]
+        assert not rounds.plan([pending], now, slot)
+        history.append(measured(slot).model_copy(update={
+            "provider": pending.provider, "model": pending.model, "reasoning_effort": pending.reasoning_effort,
+            "started": pending.started,
+        }))
+    assert rounds.WINDOW == dt.timedelta(days=60)
+    for route in bench.ROUTES:
+        assert sum(s.qualifies() for s in history if s.route == route) >= rounds.TARGET
+
+
+@pytest.mark.asyncio
+async def test_probe_refuses_multi_route_job():
+    with pytest.raises(ValueError, match="one reservation"):
+        await rounds.collect([claim(), claim(13)], "test", object())
 
 
 def test_strict_public_format_and_expiry():

@@ -8,11 +8,11 @@ name: Daily Embeddings Probe
 on:
   schedule:
     - cron: "17 13 * * *" # 13:17 UTC daily — off the top-of-hour deploy/cron rush.
-    - cron: "31 */4 * * *" # Long-output only; independent of short probes.
+    - cron: "31 */2 * * *" # One long-output route, independent of short probes.
   workflow_dispatch:
     inputs:
       long_output:
-        description: "Run this four-hour benchmark slot instead of embeddings (no repeats)"
+        description: "Run one route in this two-hour slot instead of embeddings (no repeats)"
         type: boolean
         default: false
       include_cohere:
@@ -73,7 +73,7 @@ jobs:
   # This workflow is the existing allowlisted tr-ci-probe identity. Only
   # the middle job has OIDC. Both writers lack cloud and inference access.
   reserve:
-    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event.schedule == '31 */4 * * *' || inputs.long_output)
+    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event.schedule == '31 */2 * * *' || inputs.long_output)
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -99,7 +99,7 @@ jobs:
       contents: read
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 15
     outputs:
       results: ${{ steps.collect.outputs.results }}
     steps:
