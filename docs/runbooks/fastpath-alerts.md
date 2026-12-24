@@ -1231,12 +1231,11 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
-The auditor is not keeping up, so records stop being checked and leases
-stop draining. A member acknowledges a live lease's records only in its
-round of commits, once a second, and the settle log hands a lease's next
-record over only once the one before is acknowledged: one member whose
-round is stuck holds every lease whose key it has, and, as streams move,
-takes more.
+The auditor is not keeping up, so records stop being checked and leases stop
+draining. A member acknowledges a live lease's records only in its round of
+commits, once a second, and a lease's records go to one member at a time:
+one member whose round is stuck holds every lease whose key it has, and, as
+streams move, takes more.
 
 1. Read the members' own lines (below) on each auditor node, newest first.
    A watchdog line followed by a restart means the watchdog did its job:
@@ -1252,8 +1251,8 @@ takes more.
 4. The `auditor` subscription drops a message 31 days after it was published,
    read or not. If one may have been dropped, or may be before the auditors
    catch up, start none before the fast path's owner has looked at the region's
-   open and draining leases: a lease whose last records expired closes without
-   their charges, and no alert says so
+   open and draining leases: a lease whose last records expired can close
+   without their charges, and no alert says so
    (`docs/design/fast-admission-and-batched-settlement.md` section 4.8,
    Retention).
 

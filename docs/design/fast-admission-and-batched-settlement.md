@@ -183,7 +183,7 @@ Per GCP region:
   - Every settle, refund, heartbeat and reap record is published before it is
     acknowledged.
   - Subscriptions keep unacknowledged messages for up to 31 days, Pub/Sub's
-    maximum, and an archive subscription copies every record to Cloud
+    maximum, and an archive subscription copies the records to Cloud
     Storage. The archive's lag bounds what a lost subscription can lose
     (§4.8).
 - **Lease auditor.** A consumer group on each region's settle log, and the
@@ -897,7 +897,7 @@ sets `TR_REAP_SNAPSHOT_BOOKING_ENABLED=true`; the code default is false.)
   life the authorization gave it while its lease is renewed.
 - **Once the lease is draining,** the auditor publishes ticks, each carrying
   its time (§4.8). Once S is stored, a hold with no terminal is reaped when a
-  tick is applied whose time is past its deadline, as of that point in the log,
+  tick comes whose time has reached its deadline, as of that point in the log,
   plus the grace. A terminal in the drain log by then wins.
   - The grace is longer than twice the skew allowance. So a heartbeat
     acknowledged before its deadline is received before any tick that could
@@ -1126,7 +1126,8 @@ synchronous holds, through `settle_atomic`.
     lease is draining, and are loaded then.
 - Each auditor node's ticker publishes ticks for the draining leases of its
   region, whichever member holds them, numbered by its clock's microseconds. A
-  member skips a tick at or below the last that it applied.
+  tick at or below the last that a member applied does not change the lease's
+  progress. It can still set off what the drain has left to do.
 - A gap in an owner's sequence numbers stops the lease's processing and
   alerts. Numbers are given at decision (§4.2), so this is the backstop for
   the lease's order: a later record stored without an earlier one shows as
@@ -1274,9 +1275,10 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
 
 **Retention.**
 
-- A lease whose records wait undelivered stays reserved, and nothing is
-  released from it, for as long as Pub/Sub keeps the records: 31 days. That
-  covers a region whose Pub/Sub is down and a stopped auditor.
+- A lease with a record that waits undelivered does not close, and what is
+  reserved for its open holds stays so, for as long as Pub/Sub keeps the
+  record: 31 days. That covers a region whose Pub/Sub is down and a stopped
+  auditor.
 - The archive subscription copies the records to Cloud Storage on its own, so a
   stopped auditor does not keep them from being there.
 - A lease whose owner sequence numbers show a gap does not close by the
@@ -1309,6 +1311,10 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     - The lease is draining. The ticker drains a stopped lease as it does any
       other, once its expiry and the skew allowance have passed. If its owner
       is still renewing it, the operator revokes the renewal first and waits.
+    - The archive subscription is the one that was there when the lease was
+      granted, and was not detached, purged or sought since: the project's audit
+      log says so. A new one starts with no backlog, and looks like one that has
+      delivered everything.
     - Nothing of the lease can have expired unread. The lease row says when it
       was granted (`granted_at`, Spanner's time, which W2b adds), and the
       sample below was taken less than 31 days after that, by a margin. A lease
@@ -1344,10 +1350,10 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   had seven days until v45.)
 - **Two kinds of record are lost to the auditor:** one that waited longer than
   31 days, and one that it cannot decode, which it passes over with an alert.
-  If a later record of the lease is delivered before S is stored, there is a
-  gap, and the lease stops. If none is, the lease looks like one whose owner
-  wrote nothing more: the fence tick stores S below the lost record, and the
-  lease closes without its charge, though the owner may have answered it as
+  If a later record that can be decoded is delivered before the fence tick,
+  there is a gap, and the lease stops. If none is, the lease looks like one
+  whose owner wrote nothing more: S is stored below the lost record, and the
+  lease can close without its charge, though the owner may have answered it as
   settled.
   - The first kind has no alert of its own. The lag alerts are meant to come
     long before. When a record may have expired unread, an operator looks at the
