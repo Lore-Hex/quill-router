@@ -74,6 +74,9 @@ def test_each_heartbeat_difference_pages() -> None:
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
     assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
+    # The totals of a process keep a difference until it ends.
+    for prefix in ("heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1", "heartbeats: arrived=1 answered=0 ends={}"):
+        assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"differs":1}} held_back={{}}'))
 
     # It reads its own filter, and all but the names and the words are the settle's.
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
@@ -82,6 +85,7 @@ def test_each_heartbeat_difference_pages() -> None:
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
         mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
                      for what in ("heartbeat", "settle"))
+        assert "settle" not in mine and "heartbeat" not in its
         assert mine.replace("heartbeat", "settle").replace(" line or counted one", " line") == its
 
 
@@ -102,7 +106,8 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
             assert matches(query, journal(_minute(what, ends, busy))) is counted, (ends, busy)
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute(other, {"same": 1})))
-    assert not matches(query, journal(f'{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
+    for prefix in (f"{what} total: metric=edge_{what} process=a last=1 at_ms=1", f"{what}: arrived=1 answered=0 ends={{}}"):
+        assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"same":1,"differs":1}} held_back={{}}'))
     for before in (LOGGED + "x", "fastpath.heartbeat_differs authorization_id=a ", LOGGED + "a "):  # a caller's own text in a line
         assert not matches(query, journal(f'{before}fastpath edge {what}: arrived=1 ends={{"same":1}}'))
     line = journal(_minute(what, {"same": 1}))

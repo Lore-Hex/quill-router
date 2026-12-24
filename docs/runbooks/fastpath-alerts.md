@@ -597,9 +597,8 @@ failure of Python's. Then find the cause, add it to the corpus, and only then go
 
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
-`ends` of its minute line, and for about two hours no such line has reached Cloud
-Logging.
-Read the lines of the route that the mail names (`heartbeats` in the place of
+`ends` of its minute line, and for about two hours Monitoring has had no point of
+such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
 `settles` for a heartbeat), one a minute from each node:
 
 ```bash
@@ -608,12 +607,14 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
-- No line at all: none reached Cloud Logging. See whether the nodes run
-  (`fastpath-p1.md`), then the journal on a node.
+- Lines with `same` or `differs` among their `ends`: the edge compares, and the
+  metric is late or broken.
+- No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
+  on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's
   `wires`, the route's weight in the live URL map and the backend's health.
-- Lines that arrive and end otherwise: the `ends` and `reasons` say why each was
-  not compared (`fastpath-terminal-counts.md`).
+- Lines that arrive and end otherwise: their `ends` and `reasons` say why
+  (`fastpath/internal/edge/settle.go`, `heartbeat.go`).
 
 No gate and no size is read as met over a time in which nothing was compared.
 
