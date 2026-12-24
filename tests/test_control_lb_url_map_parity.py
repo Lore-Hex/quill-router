@@ -760,13 +760,12 @@ def test_rollout_after_apply_preserves_split_heartbeat_weights_and_tests(
     assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
 
 
-def test_renderer_rule_order_matches_terraform_and_heartbeat_fixture(
+def test_renderer_rule_order_matches_terraform(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The renderer writes every rule in the exact index order of
-    infra/control_lb_url_map.tf (indices 0..7) and the heartbeat route fixture
-    (indices 0..8), even when the live input has webfonts or split rules out of
-    order."""
+    infra/control_lb_url_map.tf (indices 0..8), even when the live input has
+    webfonts or split rules out of order."""
     module = _module()
     _switch(module, tmp_path, monkeypatch, True)
     terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME

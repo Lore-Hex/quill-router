@@ -194,6 +194,15 @@ def test_heartbeat_route_has_an_explicit_deadline_and_keeps_existing_rule_indice
     ]
 
     assert _heartbeat_weight(edge_backend) in WEIGHT_STEPS
+    # Without the routers' member the edge has no rules, and would count every
+    # heartbeat that it is sent as a fault (passed.no_rules).
+    for weight, routers, right in (
+        (_heartbeat_weight(edge_backend), rollout, True),
+        (0, "", True), (1, "", False), (1, '  "TR_FASTPATH_EDGE_HEARTBEATS=false"\n', False),
+        (1, '  "TR_FASTPATH_EDGE_HEARTBEATS=true"\n', True),
+    ):
+        said = re.search(r'^\s*"TR_FASTPATH_EDGE_HEARTBEATS=true"$', routers, re.MULTILINE)
+        assert (weight == 0 or said is not None) is right, (weight, routers[:60])
 
     # The rule's comment matches infra/control_terminal_backend.tf (timeout_sec
     # does not apply to serverless NEGs), and the gate and the alert say that the
