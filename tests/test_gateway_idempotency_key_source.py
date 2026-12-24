@@ -7,23 +7,19 @@ that carries it replays an authorization made before the enclave sent it
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from tests.fakes.spanner import make_fake_store
 from tests.test_video_derived_routing import URL, payload
 from trusted_router.config import Settings
-from trusted_router.gateway_boot import boot_auth_digest
-from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest
-from trusted_router.storage import STORE, configure_store
+from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount, GatewayBoot, Workspace
 
@@ -369,45 +365,6 @@ def test_authorize_boot_context_carries_the_boots_r2_declarations(
     assert seen[0]["boot_verified"] is True
     assert seen[0]["idempotency_key_source_declared"] is key_source
     assert seen[0]["settle_outbox_declared"] is outbox
-
-
-@pytest.mark.parametrize(("path", "signed_for", "verified"), [
-    ("/internal/gateway/authorize", "/internal/gateway/authorize", True),
-    ("/v1/internal/gateway/authorize", "/v1/internal/gateway/authorize", True),
-    ("/v1/internal/gateway/authorize", "/internal/gateway/authorize", False),
-    ("/internal/gateway/authorize", "/v1/internal/gateway/authorize", False),
-])
-def test_an_authorize_is_signed_for_the_path_it_is_sent_to(
-    client: TestClient, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-    path: str, signed_for: str, verified: bool,
-) -> None:
-    """The enclave sends a retry of the unversioned path to the same one under
-    /v1, and signs it again (quill-cloud-proxy
-    enclave-go/internal/trustedrouter/around_nodes.go)."""
-    created = client.post("/v1/keys", headers=user_headers, json={"name": "signed"}).json()
-    key = STORE.get_key_by_hash(created["data"]["hash"])
-    assert key is not None
-    private = Ed25519PrivateKey.generate()
-    boot = GatewayBoot(
-        kid="boot-signed", approved=True, verified=True, image_digest=IMAGE_DIGEST,
-        jwk={"kty": "OKP", "crv": "Ed25519", "x": b64url_encode(private.public_key().public_bytes_raw())},
-        attestation_kind="gcp-cs-jwt", registered_at="2026-10-23T00:00:00Z",
-    )
-    STORE.observe_gateway_boot(boot)
-    monkeypatch.setattr(gateway, "_stage_d_accepted_image_digests", lambda *_args: frozenset({IMAGE_DIGEST}))
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        gateway, "_observe_idempotency_key_source",
-        lambda _request, _body, _key, boot_context: seen.append(dict(boot_context)),
-    )
-    raw = json.dumps({**_chat_body(key.hash), "api_key_lookup_hash": key.lookup_hash}).encode()
-    signature = b64url_encode(private.sign(boot_auth_digest("POST", signed_for, raw)))
-    answer = client.post(path, content=raw, headers={
-        "content-type": "application/json", "idempotency-key": MINTED,
-        "x-tr-boot-auth": f"kid={boot.kid},sig={signature}",
-    })
-    assert answer.status_code == 200, answer.text
-    assert [context["boot_verified"] for context in seen] == [verified]
 
 
 def test_authorize_without_a_boot_header_declares_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

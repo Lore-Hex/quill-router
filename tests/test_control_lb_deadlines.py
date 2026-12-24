@@ -126,6 +126,8 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
     control, public = (f'"projects/${{local.gcp_project_id}}/global/backendServices/trusted-router-{name}-backend"' for name in ("control", "public"))
     terminal = "google_compute_backend_service.control_terminal_c1.id"
     nodes = "google_compute_backend_service.fastpath_edge.id"
+    # No rule is written in a way that leaves it out of the blocks.
+    assert matcher.count("path_rule") == len(blocks)
     goes_to: dict[str, list[str]] = {}
     for block in blocks:
         services = re.findall(r"\b(?:backend_)?service\s*=\s*(\S.*?)\s*$", block, re.MULTILINE)

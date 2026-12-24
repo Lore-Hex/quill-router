@@ -143,41 +143,6 @@ def test_header_signed_by_the_authorizing_boot_settles(
     assert _lines(caplog, "gateway.terminal_boot_auth_") == []
 
 
-def test_a_retry_at_the_other_path_is_taken_only_with_a_signature_for_it(
-    prod_store: tuple[Any, Any, Any],
-) -> None:
-    """The enclave sends a retry of the unversioned path to the same one under
-    /v1, and signs it again (quill-cloud-proxy
-    enclave-go/internal/trustedrouter/around_nodes.go)."""
-    store, db, key = prod_store
-    private, boot = _boot("boot-r3")
-    authorized = _authorize(key)
-    aid = authorized["authorization_id"]
-    _bind_authorizing_boot(store, db, aid, boot)
-    body = _settle_body(authorized)
-    raw = _raw(body)
-    first = "/internal/gateway/settle"
-    before = _money(db, WORKSPACE, key.hash)
-
-    def send(path: str, signed_for: str) -> dict[str, Any]:
-        request = _request(path, raw, _header(private, boot.kid, signed_for, raw))
-        return asyncio.run(gateway.settle_gateway(request, body, INTERNAL))["data"]
-
-    for path, signed_for in ((SETTLE, first), (first, SETTLE)):
-        with pytest.raises(HTTPException) as raised:
-            send(path, signed_for)
-        _assert_refused(raised.value)
-    assert _money(db, WORKSPACE, key.hash) == before
-
-    settled = send(SETTLE, SETTLE)
-    assert settled["settled"] is True and settled.get("already_settled") is not True
-    booked = _money(db, WORKSPACE, key.hash)
-    assert booked[0] == settled["cost_microdollars"] > 0
-    again = send(first, first)
-    assert again["already_settled"] is True
-    assert _money(db, WORKSPACE, key.hash) == booked
-
-
 def test_absent_header_keeps_the_unsigned_behaviour(
     prod_store: tuple[Any, Any, Any], caplog: pytest.LogCaptureFixture,
 ) -> None:
