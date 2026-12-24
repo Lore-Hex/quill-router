@@ -19,7 +19,7 @@ class Encoder:
 
 
 def test_paid_set_and_budget():
-    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 19
+    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 20
     assert len({p for p, _ in bench.ROUTES}) == 9
     assert not any(p == "venice" for p, _ in bench.ROUTES)
     assert bench.CAP == 15_000
@@ -29,13 +29,15 @@ def test_paid_set_and_budget():
 
 
 @pytest.mark.parametrize("case,expected", [
-    ("ok", None), ("wrong", "wrong_route"), ("short", "short_output"),
+    ("ok", None), ("reasoning_off", None), ("wrong", "wrong_route"), ("short", "short_output"),
     ("limit", "truncated"), ("no_text", "missing_usage_or_content"),
     ("gateway", "truncated"), ("lost", "incomplete"), ("bad_usage", "invalid_usage"),
     ("no_done", "incomplete"), ("no_receipt", "missing_receipt"), ("503", "http_error"),
 ])
 def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
     provider, model = bench.ROUTES[0]
+    if case == "reasoning_off":
+        provider, model = "fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"
     monkeypatch.setattr(bench, "projected_cost", lambda *_: 5000)
     times = iter([0.0, 0.1, 0.5, 2.1, 2.5])
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: next(times)))
@@ -46,6 +48,10 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
         payload = json.loads(req.content)
         assert payload["provider"] == {"only": [provider], "usage": "credits", "allow_fallbacks": False}
         assert payload["model"] == model and payload["max_tokens"] == 15000
+        if case == "reasoning_off":
+            assert payload["reasoning_effort"] == "none"
+        else:
+            assert "reasoning_effort" not in payload
         if case == "503":
             return httpx.Response(503)
         metadata = {
@@ -72,6 +78,7 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             return await bench.measure(
                 client, provider=provider, model=model, key="fixture", edition=1, region="test", encoder=Encoder(),
+                disable_reasoning=case == "reasoning_off",
             )
 
     result = asyncio.run(run())
@@ -83,20 +90,24 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
     assert "sample" not in str(result)
     assert "second chunk" not in str(result) and "internal" not in str(result)
     assert result.gateway_cap == (case == "gateway")
-    if case in {"ok", "limit", "short", "gateway"}:
+    if case in {"ok", "limit", "short", "gateway", "reasoning_off"}:
         assert (result.stream_tokens, result.stream_ms) == (3200, 2000)
     else:
         assert result.stream_tokens is result.stream_ms is None
 
 
-def test_excluded_route_cannot_send_a_request(monkeypatch):
+@pytest.mark.parametrize("provider,model,disable_reasoning", [
+    ("venice", "deepseek/deepseek-v4-1-flash-1017-ultrafast", False),
+    ("fireworks", "z-ai/glm-5.3-flash-ultrafast", True),
+])
+def test_excluded_route_cannot_send_a_request(monkeypatch, provider, model, disable_reasoning):
     monkeypatch.setattr(bench, "projected_cost", lambda *_: 5000)
 
     async def run():
         transport = httpx.MockTransport(lambda _: pytest.fail("excluded route sent a request"))
         async with httpx.AsyncClient(transport=transport) as client:
             return await bench.measure(
-                client, provider="venice", model="deepseek/deepseek-v4-1-flash-1017-ultrafast",
+                client, provider=provider, model=model, disable_reasoning=disable_reasoning,
                 key="fixture", edition=1, region="test", encoder=Encoder(),
             )
 
@@ -116,13 +127,21 @@ def test_sustained_speed_rejects_bursts_and_unverified_samples(field, value):
 def test_published_results_separate_sustained_streams_from_finished_runs():
     rows = bench.published_results()
     assert {(row["provider"], row["model"]) for row in rows} == set(bench.ROUTES)
-    assert all([s["run"] for s in row["samples"]] == [1, 2, 3, 4, 5] for row in rows)
+    glm = ("fireworks", "z-ai/glm-5.3-flash-ultrafast")
+    kimi = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
+    deepseek = ("fireworks", "deepseek/deepseek-v4.1-flash-1214-ultrafast")
+    schedules = {glm: [6, 7, 8], kimi: list(range(1, 10)), deepseek: list(range(1, 8))}
+    for row in rows:
+        route = row["provider"], row["model"]
+        assert [s["run"] for s in row["samples"]] == schedules.get(route, [1, 2, 3, 4, 5])
+        assert row["reasoning_off"] == (route == kimi)
+        assert len({s.get("reasoning_effort") for s in row["samples"] if s.get("stream_speed")}) <= 1
     medians = [row["stream_median"] or 0 for row in rows]
     assert medians == sorted(medians, reverse=True)
-    assert sum(bool(m) for m in medians) == 12
-    assert sum(row["stream_count"] for row in rows) == 31
-    assert sum(row["count"] for row in rows) == 19
-    assert sum(row["median"] is not None for row in rows) == 5
+    assert sum(bool(m) for m in medians) == 13
+    assert sum(row["stream_count"] for row in rows) == 35
+    assert sum(row["count"] for row in rows) == 21
+    assert sum(row["median"] is not None for row in rows) == 6
     for row in rows:
         speeds = []
         streams = []
@@ -130,7 +149,9 @@ def test_published_results_separate_sustained_streams_from_finished_runs():
             assert set(sample) <= {
                 "provider", "model", "started", "input", "output", "first_ms",
                 "elapsed_ms", "outcome", "run", "speed", "stream_ms", "stream_tokens", "stream_speed",
+                "reasoning_effort", "http_status",
             }
+            assert (sample.get("reasoning_effort") == "none") == (sample["run"] >= 8)
             assert sample["outcome"] in {"complete", "no_text", "capped", "timeout", "short", "error"}
             if "stream_tokens" in sample:
                 assert sample["run"] >= 3 and sample["stream_tokens"] > 0
@@ -161,18 +182,30 @@ def test_benchmark_is_indexable_without_javascript(client):
     assert page.status_code == 200
     soup = BeautifulSoup(page.text, "html.parser")
     assert soup.select_one('link[rel="canonical"]')["href"] == url
-    assert len(soup.select("details.ultra-row")) == 19
-    assert len(soup.select(".ultra-run")) == 95
+    ranked = soup.select(".ultra-results > .ultra-row")
+    unranked = soup.select(".ultra-unranked > .ultra-row")
+    assert len(ranked) == 13 and len(unranked) == 7
+    for row in ranked + unranked:
+        provider_name = row.select_one(".ultra-id small").contents[0].strip()
+        assert row.select_one(".ultra-id img")["alt"] == f"{provider_name} logo"
+    assert len(soup.select(".ultra-run")) == 104
+    assert "Finished" not in soup.select_one(".ultra-results").get_text()
+    assert all(int(r.select_one("summary strong").contents[-1].replace(",", "")) > 0 for r in ranked)
+    assert all(r.select_one("summary .ultra-reason") and not r.select_one("summary strong") for r in unranked)
+    assert any("HTTP 400" in r.get_text() and "z-ai/glm-5.3-flash-ultrafast" in r.get_text() for r in unranked)
+    kimi = next(r for r in ranked if "moonshotai/kimi-k3.1-pro-ultrafast" in r.get_text())
+    assert "Reasoning off requested" in kimi.summary.get_text() and "316" in kimi.summary.get_text()
+    assert kimi.select_one('a[href="/providers/fireworks"]')
     assert "venice" not in str(soup.select_one(".ultra-results")).lower()
-    assert "31 streams" in soup.select_one(".ultra-results").get_text()
+    assert "33 qualifying streams" in soup.select_one(".ultra-results").get_text()
     assert "1,520" in soup.select_one(".ultra-row summary strong").get_text()
     assert "Brief stream" in soup.select_one(".ultra-results").get_text()
-    assert "Limit, no text" in soup.select_one(".ultra-results").get_text()
-    assert "95 streaming requests" in soup.select_one('meta[name="description"]')["content"]
+    assert "Token limit before text" in soup.select_one(".ultra-results").get_text()
+    assert "104 streaming requests" in soup.select_one('meta[name="description"]')["content"]
     assert "noindex" not in page.text
     graph = json.loads(soup.select_one('script[type="application/ld+json"]').string)["@graph"]
     dataset = next(n for n in graph if n["@type"] == "Dataset" and n["url"] == url)
-    assert "95 streaming requests" in dataset["description"]
+    assert "104 streaming requests" in dataset["description"]
     assert f"<loc>{url}</loc>" in client.get("/sitemap-core.xml").text
     assert url in client.get("/docs/llms.txt").text
     for source in ("/leaderboard", "/ultra-low-latency-llm-api"):

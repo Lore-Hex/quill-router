@@ -49,7 +49,7 @@ locals {
   # calls the control load balancer sends through the edge
   # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
   # never to the multi-region control backend. 0 is the way back.
-  fastpath_edge_settle_weight = 50
+  fastpath_edge_settle_weight = 100
   # The share, in percent, of the enclave's unversioned /internal/gateway/heartbeat
   # calls the control load balancer sends through the edge
   # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,

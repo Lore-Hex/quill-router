@@ -365,8 +365,38 @@
       "output_token_price_per_m": 252000,
       "cached_input_token_price_per_m": 2000,
       "max_output_tokens": 131072
+    },
+    {
+      "display_name": "glm-5.4",
+      "title": "glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "glm-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 943718,
+      "routable": true,
+      "supported_features": [
+        "chat",
+        "completion",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-24T08:46:11Z",
-  "model_count": 12
+  "generated_at": "2026-12-24T13:48:07Z",
+  "model_count": 13
 }

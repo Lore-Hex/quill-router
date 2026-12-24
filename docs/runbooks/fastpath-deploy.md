@@ -952,10 +952,11 @@ allowed_prefixes = (
 )
 by_backend = {}
 for item in weighted:
-    if not isinstance(item, dict) or set(item) != {"backendService", "weight"}:
+    # The API leaves a weight of 0 out of what it answers.
+    if not isinstance(item, dict) or set(item) | {"weight"} != {"backendService", "weight"}:
         raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
     raw_backend = item["backendService"]
-    weight = item["weight"]
+    weight = item.get("weight", 0)
     canonical = None
     if isinstance(raw_backend, str):
         for prefix in allowed_prefixes:
@@ -2979,8 +2980,11 @@ and in this order:
      --sql="SELECT COUNT(*) AS waiting FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} WHERE due_shard BETWEEN 0 AND 15 AND due_at IS NOT NULL"
    ```
 
-5. Set `TR_FASTPATH_MARKED_SETTLES` to false in `scripts/deploy/rollout.sh`, and
-   in the two tests that hold it there
+5. A router does not start with `TR_FASTPATH_EDGE_SETTLES`,
+   `TR_FASTPATH_MARKED_HEARTBEATS` or `TR_FASTPATH_EDGE_HEARTBEATS` on and
+   `TR_FASTPATH_MARKED_SETTLES` off, so each of the three goes off first, by the
+   way back of its own section. Then set `TR_FASTPATH_MARKED_SETTLES` to false
+   in `scripts/deploy/rollout.sh`, and in the two tests that hold it there
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
    `test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark` in
@@ -4285,8 +4289,11 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    2 h 40 min, resolve it as `leased_reap_overdue` or `settle_quarantined`
    (`fastpath-alerts.md`), then re-run the census with T and confirm a fresh
    `open_second_marked` count of 0 before going on.
-4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` in `scripts/deploy/rollout.sh`
-   together with the tests that hold it
+4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` and, since a router does not
+   start with it on without the marks, `TR_FASTPATH_EDGE_HEARTBEATS=false`
+   (the heartbeat route at weight `0` first, by "Raising the heartbeat route
+   weight") in `scripts/deploy/rollout.sh`, together with the tests that hold
+   them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
    `test_the_switch_is_a_literal_once_with_its_comment` in
