@@ -67,7 +67,7 @@
   <p>Each request asked for 100 short handbook entries in a different order, with about 4,000 input tokens, a 15,000-token output limit and a 210-second timeout. We pinned each request to one provider on Credits with no fallback or retries.</p>
   {% if scheduled %}
   <p>We compare fast text routes and include Maple and Tinfoil for a private inference comparison. Those requests require Confidential on Maple or Trusted on Tinfoil, with data collection denied. We test each upstream deployment once per round, not once per alias.</p>
-  <p>New Fast and Ultra-fast routes and leaders in regular speed checks get three trials. To join the rotation they need at least two qualifying streams with a median of 150 tokens/s or more. We rotate up to 30 routes and keep past results for comparison.</p>
+  <p>New Fast and Ultra-fast routes and leaders in regular speed checks get three trials. To join the rotation they need at least two qualifying streams with a median of {{ min_rate }} tokens/s or more. The rotation has {{ rotation_limit }} slots, including one for trials. Past results stay available for comparison.</p>
   <p>We test one route every two hours, targeting {{ target }} qualifying generation samples per route over 60 days. Answer-only counts can be lower. We count repeated reasoning fields once and never infer speed from billed totals. A stream can qualify even if it hits the output limit.</p>
   {% else %}
   <p>Timing started with run 3. An answer that hits the token limit can still qualify if enough visible text arrived. Reasoning tokens and time to first text do not count toward speed. Reported output totals can include reasoning or estimated usage.</p>

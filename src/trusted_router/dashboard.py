@@ -5725,6 +5725,7 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
         heading="Long-output LLM speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
         metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
+        rotation_limit=fast_routes.ACTIVE_LIMIT, min_rate=fast_routes.MIN_RATE,
         unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
         streams=sum(row["stream_count"] for row in rows),
