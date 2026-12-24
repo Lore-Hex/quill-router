@@ -391,9 +391,9 @@ jobs:
       # transactions. Each conformance test provisions disposable resources;
       # SQL acceptance shares its own database and always rolls back DML.
       - name: Native GoogleSQL conformance
-        # The fault tests need Go to build two nodes: the fastpath-faults job
-        # runs that file.
-        run: uv run pytest -q -rsx tests/conformance -k spanner-emulator --ignore=tests/conformance/test_fastpath_faults_native.py
+        # The fault and corpus tests need Go: the fastpath-faults job runs both
+        # files.
+        run: uv run pytest -q -rsx tests/conformance -k spanner-emulator --ignore=tests/conformance/test_fastpath_faults_native.py --ignore=tests/conformance/test_fastpath_corpus_native.py
       - name: Production SQL acceptance and schema drift
         if: ${{ !cancelled() }}
         run: >-
@@ -1355,6 +1355,15 @@ jobs:
           python3 - <<'PY'
           from tests.conformance.fastpath_nodes import verify_fault_junit
           verify_fault_junit("fastpath-faults.xml")
+          PY
+      - name: The async-v1 terminal corpus through Python and Go
+        run: uv run pytest -q -rsx tests/conformance/test_fastpath_corpus_native.py --junitxml=fastpath-corpus.xml
+      # Every required corpus check must run by name with no skips: no other job runs this file.
+      - name: Every corpus test ran
+        run: |
+          python3 - <<'PY'
+          from tests.conformance.fastpath_nodes import verify_corpus_junit
+          verify_corpus_junit("fastpath-corpus.xml")
           PY
 
   # The walks (walk_test.go, debt_walk_test.go) drive the store through
