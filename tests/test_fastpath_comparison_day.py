@@ -1019,7 +1019,7 @@ RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1094,9 +1094,11 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     for name in (
         f"metric={comparison_day.METRIC['settle']}",
         comparison_day.APART_LINE["settle"],
-        comparison_day.DIFF_LINE["settle"],
     ):
         assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
+    # A difference pages, so its line is told from one that has the name in an id.
+    differs = re.escape(comparison_day.DIFF_LINE["settle"]).replace("\\.", "[.]")
+    assert f'jsonPayload.MESSAGE=~"^{differs} "' in NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
     # The nodes' lines from ten minutes before the day to ten minutes after it; the
     # balancer's of the day itself; and the day is the one the tool is given.
@@ -1362,7 +1364,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
-        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
     restart_block = next(

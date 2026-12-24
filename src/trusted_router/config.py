@@ -2738,8 +2738,9 @@ class Settings(BaseSettings):
 
     def fastpath_answers_settles_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's settles itself
-        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles."""
-        if not self.fastpath_edge_settles:
+        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles. None
+        are while the router is read-only (services/edge_policy_publisher)."""
+        if not self.fastpath_edge_settles or self.read_only:
             return False
         from trusted_router.services.fastpath_shares import answers_settles_of
 

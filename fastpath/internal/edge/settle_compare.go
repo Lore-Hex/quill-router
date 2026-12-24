@@ -459,10 +459,11 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 			job.req.finish(authID, "same")
 			return
 		}
-		// The end is counted and its line written before the records are looked
-		// up: the line pages, and a node that stops meanwhile has written it.
-		job.req.finish(authID, "differs")
+		// The line is written first, since it pages, then the end is counted, and
+		// only then are the records looked up: a node that stops at any of them
+		// has not counted a difference that has no line.
 		s.logDiff(authID, "record", pyStatus, "-")
+		job.req.finish(authID, "differs")
 		s.recordDiffNow(authID, ask.Settle.Envelope, ask.Settle.Row.Lease, ask.Settle.Full, disp.Digest)
 	}
 }

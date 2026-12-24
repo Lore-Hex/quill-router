@@ -2465,6 +2465,34 @@ func TestSettleLateRecordLookup(t *testing.T) {
 		return h, []byte(otherFull), otherSum[:]
 	}
 
+	t.Run("the line is written before the end is counted", func(t *testing.T) {
+		row, _, ourFull, _ := withSealedEnvelope(t, base, "lease-order-1")
+		otherSum := sha256.Sum256([]byte(strings.Replace(string(ourFull), `"shard":16`, `"shard":9`, 1)))
+		var h *settleHarness
+		var counted []int64 // how many differences were counted as each one's line was written
+		h = newSettleHarness(t, base, func(cfg *Config) {
+			cfg.Settles.LogDiff = func(line string) {
+				if strings.HasPrefix(line, "fastpath.settle_differs ") {
+					h.edge.settles.mu.Lock()
+					counted = append(counted, h.edge.settles.totals["differs"])
+					h.edge.settles.mu.Unlock()
+				}
+			}
+		}, nil, nil)
+		h.rows.by[row.AuthorizationID] = row
+		h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: "settled",
+				Cost: base.Expect.Ask.Charge, CostKnown: true, Digest: otherSum[:],
+			}
+		}
+		h.post(t, base.Body, nil)
+		h.waitInflight()
+		if h.edge.settles.totals["differs"] != 1 || !slices.Equal(counted, []int64{0}) {
+			t.Fatalf("%d differences, %v counted when their lines were written; want 1 and [0]", h.edge.settles.totals["differs"], counted)
+		}
+	})
+
 	t.Run("found on flush 2 in ReadStaged", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			h, otherFull, otherSum := makeDiffHarness(t, "lease-late-1")

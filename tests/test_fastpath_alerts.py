@@ -699,7 +699,8 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
     settle_compare = _read("fastpath", "internal", "edge", "settle_compare.go")
     service = _read("fastpath", "internal", "service", "service.go")
     assert 'fmt.Sprintf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",' in settle_compare
-    assert "LogDiff: func(line string) { writeError(alertOutput, line) }," in service
+    settles = re.search(r"settles = &edge\.SettleConfig\{\n(.*?)\n\t\t\}", service, re.S)
+    assert settles and "LogDiff: func(line string) { writeError(alertOutput, line) }," in settles.group(1)
     assert 'fmt.Fprintln(w, "<3>"+line)' in service
 
     tf = _tf(POLICIES)

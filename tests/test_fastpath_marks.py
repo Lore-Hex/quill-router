@@ -454,6 +454,9 @@ def test_edge_settle_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) 
     assert loaded.fastpath_edge_settle_workspace_ids == {WORKSPACE, OTHER}
     assert loaded.fastpath_edge_settle_percent == 10
     assert loaded.fastpath_answers_settles_of(WORKSPACE) and loaded.fastpath_answers_settles_of(OTHER)
+    # A read-only router publishes no answers, so none of its settles is the edge's.
+    read_only = loaded.model_copy(update={"read_only": True})
+    assert not read_only.fastpath_answers_settles_of(WORKSPACE) and not read_only.fastpath_answers_settles_of(OTHER)
 
 
 def _heartbeat_mark_settings(**changes: Any) -> Settings:

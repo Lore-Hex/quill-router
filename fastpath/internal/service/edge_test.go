@@ -4259,6 +4259,7 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.SetInsertDeadline(10 * time.Minute)
 
 	ws := workspace(t, 100_000)
 	keyHash := storetest.UniqueID("kh-origin")
@@ -4320,10 +4321,11 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	fdCfg.Shards = func(string) int64 { return 1 }
 	fdCfg.SendOrigin = true
 	fdCfg.AnswerDigest = true
-	fdCfg.OwnerWait = 10 * time.Second
-	fdCfg.PublishWait = 10 * time.Second
-	fdCfg.PublishMax = 10 * time.Second
-	fdCfg.AnswerWithin = 30 * time.Second
+	// None of these is what this tests, so none ends before a slow emulator.
+	fdCfg.OwnerWait = 10 * time.Minute
+	fdCfg.PublishWait = 10 * time.Minute
+	fdCfg.PublishMax = 10 * time.Minute
+	fdCfg.AnswerWithin = time.Hour
 	fdCfg.RevokeAfter = 0
 	door, err := frontdoor.New(fdCfg)
 	if err != nil {
@@ -4699,8 +4701,8 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 		Token: "token-1", Upstream: upURL, Boots: storeBoots{s},
 		Clock:    func() time.Time { return now },
 		Admitter: holder,
-		Snapshot: edge.SnapshotConfig{URL: snapURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1"},
-		Policy:   edge.PolicyConfig{URL: polURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1"},
+		Snapshot: edge.SnapshotConfig{URL: snapURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1", Timeout: 10 * time.Minute},
+		Policy:   edge.PolicyConfig{URL: polURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1", Timeout: 10 * time.Minute},
 		// An hour: how long the emulator takes to read a row is not what this tests.
 		Settles: &edge.SettleConfig{Rows: s, Records: s, ReadWithin: time.Hour},
 		Logf: func(format string, args ...any) {
@@ -4833,7 +4835,7 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 
 	// 3. Do the pack's pending work and check tr_gateway_authorization.settle_origins.
 	pending, err := auditor.NewPending(auditor.PendingConfig{
-		Store: s, Records: noopAuditorRecordLog{}, Every: time.Hour, Limit: 100, Wait: 5 * time.Second,
+		Store: s, Records: noopAuditorRecordLog{}, Every: time.Hour, Limit: 100, Wait: 10 * time.Minute,
 		Alert: func(subject, what string) { t.Errorf("unexpected pending alert: %s %s", subject, what) },
 		Settles: &auditor.SettleRowsConfig{
 			Store: s,

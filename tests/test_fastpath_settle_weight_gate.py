@@ -3814,14 +3814,14 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
-        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
     assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     assert "--project=quill-cloud-proxy" in restart_block
     assert "--limit=100000" in restart_block
     assert "--format=json" in restart_block
-    assert "fastpath.settle_differs" in compare_block
+    assert 'jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"' in compare_block
     assert "fastpath edge settles total: metric=edge_settles " in compare_block
     assert "11:07:00Z" in compare_block
     assert "--configured-weight" in script_block
@@ -3886,13 +3886,13 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         "    if 'fastpath edge settle pass total: ' in query:\n"
         "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
         "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
-        "        assert 'fastpath.settle_differs' in query, query\n"
+        "        assert '^fastpath[.]settle_differs ' in query, query\n"
         "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
         "        assert 'Started fastpath.service' in query, query\n"
         "        print(json.dumps(fixtures[f'journal|{start}|{end}']))\n"
         "    elif 'fastpath edge settles total: metric=edge_settles ' in query:\n"
         "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
-        "        assert 'fastpath.settle_differs' in query, query\n"
+        "        assert '^fastpath[.]settle_differs ' in query, query\n"
         "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
         "    else:\n"
         "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
@@ -9604,7 +9604,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
         'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
-        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
     ) in journal_block
 
@@ -9622,11 +9622,12 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         "assert m, query\n"
         "assert '(jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\")' in query, query\n"
         "unit_terms = re.findall(r'jsonPayload\\.MESSAGE:\"([^\"]+)\"', m.group(1))\n"
+        "unit_patterns = re.findall(r'jsonPayload\\.MESSAGE=~\"([^\"]+)\"', m.group(1))\n"
         "selected = []\n"
         "for e in all_entries:\n"
         "    msg = e['jsonPayload']['MESSAGE']\n"
         "    unit = e['labels'].get('unit')\n"
-        "    if unit == 'fastpath.service' and any(t in msg for t in unit_terms):\n"
+        "    if unit == 'fastpath.service' and (any(t in msg for t in unit_terms) or any(re.search(p, msg) for p in unit_patterns)):\n"
         "        selected.append(e)\n"
         "    elif e['jsonPayload'].get('UNIT') == 'fastpath.service' and 'Started fastpath.service' in msg:\n"
         "        selected.append(e)\n"

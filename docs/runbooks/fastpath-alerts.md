@@ -80,6 +80,9 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels.fastpath_alert,labels."compute.googleapis.com/resource_name",jsonPayload.subject)'
 ```
 
+A policy that reads the node's own lines (the differences, the silences) has no
+such label: its section below has the command.
+
 Then, on a node (`gcloud compute ssh tr-fastpath-17 --zone=us-central1-a
 --project=quill-cloud-proxy --tunnel-through-iap`, with
 `DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router`),
@@ -531,12 +534,14 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
-Each line carries `authorization_id=<id> what=<kind> python=<status> members=<fields>`,
+Each `fastpath.settle_differs` line carries
+`authorization_id=<id> what=<kind> python=<status> members=<fields>`,
 where `what` is `answer`, `charge`, `refused`, `winner`, or `record`. For
 `record` the members follow in a line of their own,
 `fastpath.settle_record_members`, once the other record is read, within five
-minutes. `members=unread` there means that it was not read, or that too many
-waited to be; a node that stops first writes no such line. A release from
+minutes, with only `authorization_id` and `members`. `members=unread` there means
+that it was not read in that time or before the node was shut down, or that too
+many waited to be; a node that is killed first writes no such line. A release from
 before that line (a9ddb48ee is one) writes the difference only after it has
 looked for the other record, with the members in it.
 

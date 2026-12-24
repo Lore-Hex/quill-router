@@ -178,11 +178,12 @@ ONE_APART = re.compile(
     r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
-    r"\b(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
+    r"(?<!\S)(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
 APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
-DIFF_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in DIFF_LINE.items()}
+# A word of its own: another line can be given the name in an id.
+DIFF_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
 _EMPTY_COUNTS: Mapping[str, int] = types.MappingProxyType({})
