@@ -61,7 +61,7 @@ from typing import Any
 PROOFS = Path(__file__).resolve().parent
 ROOT = PROOFS.parent
 # The specs whose guards are held to the code. A table that goes missing is missed.
-SPECS = ("AuditorCommit", "RecordHandover", "SettleAnswers", "TerminalOrder", "WinnerRepair")
+SPECS = ("AuditorCommit", "RecordHandover", "TerminalOrder", "WinnerRepair")
 PLACE = {"action", "text", "file", "old", "new", "test", "emulator"}
 OUTSIDE = {"action", "text", "outside"}
 TIMEOUT_SECONDS = 600

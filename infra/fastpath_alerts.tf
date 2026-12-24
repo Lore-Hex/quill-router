@@ -562,14 +562,14 @@ resource "google_monitoring_alert_policy" "fastpath_record_compare_absent" {
 # written by service.go through writeError at journald err priority <3> as
 # plain text). Step 10's shadow comparison and step 11's reference hundredth
 # must have zero differences (docs/design/fast-admission-terminals.md section
-# 8.1, "The reference after a cut-over"). The trailing space after the event
-# name keeps longer event names from matching, and the unit and severity
-# guards bind the policy to fastpath.service's ERROR lines alone.
+# 8.1, "The reference after a cut-over"). The line begins with the event's
+# name, so the pattern is held to the start: another line can carry the name in
+# an id that it was given. The space after it keeps longer names out.
 locals {
   fastpath_settle_differs_filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath.service\"",
-    "jsonPayload.MESSAGE:\"fastpath.settle_differs \"",
+    "jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \"",
     "severity>=ERROR",
   ])
 }
@@ -610,7 +610,7 @@ resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
   }
 
   documentation {
-    content   = "A fast path node wrote a `fastpath.settle_differs` line; the line names the authorization, what differed, Python's status, and the differing members. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path node wrote a `fastpath.settle_differs` line; the line names the authorization, what differed and Python's status. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

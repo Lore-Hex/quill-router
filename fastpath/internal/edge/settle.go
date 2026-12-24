@@ -745,6 +745,8 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 		return nil, "passed." + reason
 	}
 	settle := ask.Settle
+	// Who sent the settle, and not who answers it: should this reply be lost,
+	// Python answers the retry with the edge's win. "answered" counts answers.
 	settle.Origin = settleOriginEdge
 	ans, cause := admitter.SettleByOwner(ctx, settle)
 	wantDigest := sha256.Sum256(settle.Full)

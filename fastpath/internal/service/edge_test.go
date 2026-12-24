@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4700,7 +4701,8 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 		Admitter: holder,
 		Snapshot: edge.SnapshotConfig{URL: snapURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1"},
 		Policy:   edge.PolicyConfig{URL: polURL, Keys: []edge.SnapshotKey{{Kid: polKid, PublicKey: polPub}}, Plane: "gcp/us-central1"},
-		Settles:  &edge.SettleConfig{Rows: s, Records: s},
+		// An hour: how long the emulator takes to read a row is not what this tests.
+		Settles: &edge.SettleConfig{Rows: s, Records: s, ReadWithin: time.Hour},
 		Logf: func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
 			if strings.Contains(line, "outcome=refused") || strings.Contains(line, "outcome=failed") {
@@ -4760,6 +4762,14 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	e.WaitSettles(ctx)
 	if pyHits.Load() != 1 {
 		t.Fatalf("upstream python hits = %d, want 1 (held-back settle only)", pyHits.Load())
+	}
+
+	// The full record's own message has the origin too.
+	recLog.mu.Lock()
+	staged := maps.Clone(recLog.staged)
+	recLog.mu.Unlock()
+	if want := map[string][]string{edgeLeaseAuth: {"edge"}, passLeaseAuth: {"async_v1"}}; !maps.EqualFunc(staged, want, slices.Equal) {
+		t.Fatalf("full records published with origins %v, want %v", staged, want)
 	}
 
 	// 1. Check the owner's settle-log records as owner/origin_test.go reads them.

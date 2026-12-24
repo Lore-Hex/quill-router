@@ -526,7 +526,7 @@ written by `fastpath.service` at `ERROR` or above (`fastpath/internal/edge/settl
 Find the lines with:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE:"fastpath.settle_differs " AND severity>=ERROR' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE:("fastpath.settle_differs " OR "fastpath.settle_record_members ")' \
   --project=quill-cloud-proxy --freshness=2h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
@@ -535,14 +535,19 @@ Each line carries `authorization_id=<id> what=<kind> python=<status> members=<fi
 where `what` is `answer`, `charge`, `refused`, `winner`, or `record`. For
 `record` the members follow in a line of their own,
 `fastpath.settle_record_members`, once the other record is read, within five
-minutes; `members=unread` there means that it never could be. Any
-difference in step 10 or in step 11's reference hundredth blocks the next size
-and restarts the hold (`docs/design/fast-admission-terminals.md` section 8.1).
+minutes. `members=unread` there means that it was not read, or that too many
+waited to be; a node that stops first writes no such line. A release from
+before that line (a9ddb48ee is one) writes the difference only after it has
+looked for the other record, with the members in it.
+
+Any difference in step 10 or in step 11's reference hundredth blocks the next
+size and restarts the hold (`docs/design/fast-admission-terminals.md` section
+8.1).
 Read the named authorization row and its lease record by primary key at low
 priority; if step 11 is answering settles and the cause is not immediately
 cleared, stop edge settle answers first by clearing
 `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and setting
-`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "Answering settles"),
+`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "6. The way back"),
 then add the cause to the synthetic match corpus before restarting the hold.
 
 ## The control plane's lines

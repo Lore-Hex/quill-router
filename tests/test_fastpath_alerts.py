@@ -709,7 +709,7 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
     assert parts == [
         '"logName=\\"projects/${local.gcp_project_id}/logs/fastpath_journal\\""',
         '"labels.unit=\\"fastpath.service\\""',
-        '"jsonPayload.MESSAGE:\\"fastpath.settle_differs \\""',
+        '"jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\""',
         '"severity>=ERROR"',
     ]
 
@@ -751,6 +751,11 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
             severity="ERROR",
         ),
     )
+    # Another line that was given the name in an id.
+    assert not matches(
+        alert_filter,
+        journal("fastpath.heartbeat_differs authorization_id=fastpath.settle_differs seq=1 what=answer", severity="ERROR"),
+    )
     wrong_log = dict(real_line, logName="projects/quill-cloud-proxy/logs/other_log")
     assert not matches(alert_filter, wrong_log)
     assert not matches(
@@ -774,5 +779,5 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "**TR Fast path: settle_differs**" in runbook
     assert "\n## Edge settle differences (`settle_differs`)\n" in runbook
-    assert 'jsonPayload.MESSAGE:"fastpath.settle_differs "' in runbook
+    assert 'jsonPayload.MESSAGE:("fastpath.settle_differs " OR "fastpath.settle_record_members ")' in runbook
     assert "logging.googleapis.com/user/fastpath_settle_differs" in runbook
