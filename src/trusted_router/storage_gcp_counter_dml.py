@@ -467,12 +467,16 @@ def lock_key_row_statement(param_types: Any, key_hash: str, shard: int) -> DmlSt
     A Pool key hold or settle (``pool_budget``) reads a key's rows and writes
     back the ones its order is booked to. Reading them under a shared lock and
     writing later would abort another such transaction on the upgrade, as the
-    unhinted releases did. This statement does only the locking: it scans its
-    one row under the exclusive lock and writes ``usage`` back unchanged. One
-    row, one table, no subquery.
+    unhinted releases did. Spanner locks cells, not rows, so this statement
+    writes back unchanged every cell the hold or settle reads and then
+    rewrites: ``usage`` and the three windows' start and usage. It does only
+    the locking. One row, one table, no subquery.
     """
     return (
-        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET usage = usage "
+        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET usage = usage, "
+        "day_start = day_start, day_usage = day_usage, "
+        "week_start = week_start, week_usage = week_usage, "
+        "month_start = month_start, month_usage = month_usage "
         "WHERE key_hash=@kh AND shard=@shard",
         {"kh": key_hash, "shard": int(shard)},
         {"kh": param_types.STRING, "shard": param_types.INT64},

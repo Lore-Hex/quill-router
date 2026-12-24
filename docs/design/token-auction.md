@@ -709,8 +709,9 @@ outlive a request's reservation. What this choice costs:
   order ends. The order screen has to show held money from the exchange's
   own rows.
 - The hold does not pass through a request's reservation. A key's spend
-  limits see it only through the key hold below (`TR_AUCTION_KEY_BUDGETS`);
-  while that setting is off, an order from a key with a limit is refused.
+  limits see it only through the key hold below (`TR_AUCTION_KEY_BUDGETS`,
+  on by default); with that setting off, an order from a key with a limit is
+  refused.
 - Auction spending is not booked as usage on the buyer's balance, and a
   provider's proceeds arrive as an ordinary credit. Activity, statements
   and the provider's earnings screen come from the requests' own records
@@ -761,13 +762,14 @@ stopped firing after that check, the book rolls the placement back
 (`KeyHoldUnavailable`, the same 403 `pool_key_capped`) rather than hold the
 order against the workspace only. The trigger must stay enabled while keyed
 orders are open.
-The setting goes on only
-once every process that runs the book or applies ledger instructions (each
-control plane instance as well as the worker) knows the names, and every
-key reshard runs from this version or later: an older reshard does not wait
-for open Pool orders and could spread one's usage off the shard its close
-returns it to. Before rolling back below that version, turn the setting off
-and wait until no keyed order is open and every keyed release is applied.
+The setting is on by default. It was turned on one release after the names
+shipped, once every process that runs the book or applies ledger
+instructions (each control plane instance as well as the worker) knew them,
+and every key reshard ran from that version or later: an older reshard does
+not wait for open Pool orders and could spread one's usage off the shard its
+close returns it to. Before rolling back below the version that shipped the
+names, turn the setting off (`TR_AUCTION_KEY_BUDGETS=false`) and wait until
+no keyed order is open and every keyed release is applied.
 
 - **Hold.** The guarded hold debit takes the workspace's money and then, in
   the same transaction and after the credit row (every transaction that
@@ -818,7 +820,10 @@ and wait until no keyed order is open and every keyed release is applied.
   it went with it, and nothing comes back. A counter that counts less than
   the order booked to it was changed by something else (a repair): nothing
   comes off it, since what is left may be what the order did spend, and it
-  is logged (`pool_budget.counter_below_booking`). What no shard can take is
+  is logged (`pool_budget.counter_below_booking`). The check compares one
+  order's booking with the whole counter, so other open orders' usage on the
+  same counter can hide a repair that lowered it; nothing in normal operation
+  lowers usage, so it needs earlier damage. What no shard can take is
   logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is

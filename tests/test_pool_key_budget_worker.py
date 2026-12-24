@@ -146,7 +146,19 @@ def _fill(book: AuctionBook, *, input_tokens: int, output_tokens: int) -> None:
     )
 
 
-def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
+def _release_log(caplog: pytest.LogCaptureFixture, order_id: str) -> str:
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("auction_ledger.applied kind=release ")
+        and f" order_id={order_id} " in r.getMessage()
+    ]
+    return line
+
+
+def test_key_hold_refusal_partial_and_full_fill(
+    env: LedgerEnv, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.token_auction.ledger")
     store = InMemoryStore()
     ws, key = _buyer(store, limit_microdollars=100_000)
     book = AuctionBook(env.pool, key_budgets=True)
@@ -169,6 +181,8 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert refused is not None and refused.state.status is OrderStatus.REJECTED
     assert _key(store, key) == (0, 50_000)
     assert _available(store, ws) == 950_000
+    # A refused hold booked nothing to the key, so its release closes nothing.
+    assert "ledger_called=False key_settled=False" in _release_log(caplog, "ord-b")
 
     # Part of ord-a sells, the rest is canceled: the key keeps only the cost.
     _fill(book, input_tokens=10_000, output_tokens=1_000)
@@ -181,6 +195,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert _key(store, key) == (0, cost)
     assert _available(store, ws) == 1_000_000 - cost
     assert _settled(store, book, "ord-a") == cost
+    assert "ledger_called=True key_settled=True" in _release_log(caplog, "ord-a")
 
     # A hold the fill uses up entirely: no wallet release, the key still closes.
     _place(book, "ord-c", ws, key, cost, limit_price=30_000_000)
@@ -192,6 +207,7 @@ def test_key_hold_refusal_partial_and_full_fill(env: LedgerEnv) -> None:
     assert _available(store, ws) == 1_000_000 - 2 * cost
     # Nothing came back, and the key side still closed (once).
     assert _settled(store, book, "ord-c") == cost
+    assert "ledger_called=False key_settled=True" in _release_log(caplog, "ord-c")
 
 
 def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
@@ -221,12 +237,31 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     assert _settled(store, book, "ord-n") == 0
     assert _available(store, ws) == 1_000_000
 
-    # Switching key budgets off later does not rename an open order's release.
+    # Switching key budgets off later does not rename an open order's release,
+    # and a worker beside the switched-off book still closes the key side.
     off = AuctionBook(env.pool)
+    on_worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
     _place(book, "ord-m", ws, key, 10_000)
+    assert on_worker.drain().hold.applied == 1
+    assert _key(store, key) == (0, 10_000)
     off.cancel_order("ord-m")
     names = [r.idempotency_key for r in off.list_order_outbox("ord-m")]
     assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
+    assert AuctionLedgerWorker(off, StoreAuctionLedger(store)).drain().release.applied == 1
+    assert _key(store, key) == (0, 0)
+    assert _available(store, ws) == 1_000_000
+
+    # And the reverse: an order placed as a plain hold while the setting was
+    # off is closed as one by a book and worker with it on. Its key is
+    # untouched throughout.
+    _place(off, "ord-p", ws, key, 10_000)
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-p")] == ["hold:ord-p"]
+    assert on_worker.drain().hold.applied == 1
+    assert (_key(store, key), _available(store, ws)) == ((0, 0), 990_000)
+    book.cancel_order("ord-p")
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-p")] == ["hold:ord-p", "release:ord-p"]
+    assert on_worker.drain().release.applied == 1
+    assert (_key(store, key), _available(store, ws)) == ((0, 0), 1_000_000)
 
 
 def test_key_holds_wait_for_the_release_guard(env: LedgerEnv, caplog: pytest.LogCaptureFixture) -> None:
@@ -540,3 +575,60 @@ def test_a_key_booking_runs_the_budget_alert_check(
 
     monkeypatch.setattr(InMemoryStore, "typed_key_usage", unsupported)
     service_mod._budget_alerts(Settings(environment="test"))(owner_ws, alert_key.hash)
+
+
+def test_the_budget_alert_check_does_not_hold_up_the_hold(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The service's hook only submits the check to the post-commit runner,
+    so the hold answers without waiting for it (here the runner holds the
+    check until the test runs it). A failure in the check is logged in
+    fixed text."""
+    from collections.abc import Callable
+
+    from trusted_router import post_commit
+    from trusted_router.config import Settings
+    from trusted_router.services import budget_alerts
+    from trusted_router.token_auction import service as service_mod
+
+    queued: list[tuple[str, Callable[[], None]]] = []
+
+    class Deferred(post_commit.PostCommitExecutor):
+        def _dispatch(self, kind: str, task: Callable[[], None]) -> None:
+            queued.append((kind, task))
+
+    runner = Deferred()
+    monkeypatch.setattr(post_commit, "POST_COMMIT", runner)
+    checked: list[tuple[str, str]] = []
+
+    def check(*, api_key_hash: str, workspace_id: str, settings: Any) -> None:
+        checked.append((workspace_id, api_key_hash))
+
+    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", check)
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_daily_microdollars=5_000, budget_alert_only=True)
+    ledger = StoreAuctionLedger(store, on_key_booked=service_mod._budget_alerts(Settings(environment="test")))
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=6_000,
+        event_id=hold_event_id("0123456789ab", "ord-later"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    assert checked == [] and [kind for kind, _task in queued] == ["pool_budget_alert_check"]
+    kind, task = queued.pop()
+    runner._run(kind, task)
+    assert checked == [(ws, key.hash)] and runner.in_flight == 0
+
+    def broken(**_kw: Any) -> None:
+        raise RuntimeError("mail down at smtp-sentinel-4417")
+
+    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", broken)
+    assert ledger.hold(
+        workspace_id=ws, amount_microdollars=1_000,
+        event_id=hold_event_id("0123456789ab", "ord-later-2"), pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    with caplog.at_level(logging.DEBUG):
+        runner._run(*queued.pop())
+    [line] = [r for r in caplog.records if "budget_alert_check_failed" in r.getMessage()]
+    assert "error_class=RuntimeError" in line.getMessage() and line.exc_info is None
+    assert "smtp-sentinel-4417" not in caplog.text
+    assert "post_commit_task_failed" not in caplog.text
+    assert runner.in_flight == 0
