@@ -165,7 +165,7 @@ def homepage_assets_version() -> str:
 
 
 def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
-    from trusted_router.dashboard import _catalog_row_facts, _model_view
+    from trusted_router.dashboard import _catalog_row_facts, _model_view, _short_dollars
 
     icons = publisher_icons()
     cards = []
@@ -189,13 +189,11 @@ def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
             continue
         inputs = {view["prompt_price_sort"] for view in views}
         facts = [_catalog_row_facts(view) for view in views]
-        # Same rounding as the catalog table below, so the two never disagree.
-        prices = {view["prompt_price_sort"]: fact["input_price_short"] for view, fact in zip(views, facts, strict=True)}
         cards.append({
             "links": links,
             "blurb": card.blurb,
             "icon": icons.get(card.model_id.split("/")[0]) or provider_logo_url(card.logo),
-            "price": prices[min(inputs)] or "$0",
+            "price": _short_dollars(min(inputs), digits=2),  # as the homepage table below
             "price_from": len(inputs) > 1 or any(" to " in str(view["prompt_price"]) for view in views),
             "free": all(not view["prompt_price_sort"] and not view["completion_price_sort"] for view in views),
             # Trusted routes meet the Verified level too, so both show the one badge.

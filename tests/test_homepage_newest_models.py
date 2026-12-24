@@ -44,7 +44,7 @@ def test_cards_read_name_price_and_privacy_from_the_catalog(views: dict[str, dic
     views[IDS[3]].update(zdr_available=True, e2e_available=True, trusted_available=True)
     cards = _newest_models(set(IDS), TODAY)
     assert [card["links"][0]["name"] for card in cards] == ["Model 0", "Model 1", "Model 2", "Model 3"]
-    assert (cards[0]["price"], cards[0]["price_from"], cards[0]["free"]) == ("$0.0527", True, False)
+    assert (cards[0]["price"], cards[0]["price_from"], cards[0]["free"]) == ("$0.053", True, False)
     assert cards[1]["free"] and not cards[2]["free"]
     # Trusted includes Verified; zero retention alone does not.
     assert [card["verified"] for card in cards] == [True, False, False, True]
@@ -58,7 +58,7 @@ def test_two_models_share_a_card_at_the_lower_price(
     monkeypatch.setattr(homepage, "NEWEST_MODELS", (replace(first, sibling=(IDS[3], "Mini")), second, third))
     card = _newest_models(set(IDS), TODAY)[0]
     assert [link["name"] for link in card["links"]] == ["Model 0", "Mini"]
-    assert (card["price"], card["price_from"]) == ("$0.5", True)
+    assert (card["price"], card["price_from"]) == ("$0.50", True)
     assert not card["verified"], "the badge covers every model on the card"
     # On its own, the second model needs its full name.
     card = _newest_models(set(IDS) - {IDS[0]}, TODAY)[0]
