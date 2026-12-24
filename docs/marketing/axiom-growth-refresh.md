@@ -96,8 +96,10 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 The committed-checkpoint log includes uncompressed and compressed bytes and the
 fraction of the highest state limit. At 70% it logs a warning. The limits are
-300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 40 MB of gzip;
-do not increase them to silence failures. The November incident involved about
+300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 60 MB of gzip.
+Peak memory follows the size of the JSON, so do not increase that limit, or the
+row limits, to silence failures; the gzip limit only has to leave room for it
+(see December 24). The November incident involved about
 126,000 retained events. **The single-checkpoint design is not qualified for
 10x sustained volume.** Before reaching a guard, partition event and daily usage
 history, keep identity and attribution indexes across partitions, and recompute
@@ -211,6 +213,22 @@ heartbeat alone do not prove source delivery.
 The optional operator tool `scripts.axiom_growth.alerts` configures a debounced
 email monitor for the recipients in `AXIOM_ALERT_EMAILS`. It has not been enabled: notification delivery requires separate
 approval. Freshness warnings on all four dashboards are active.
+
+### December 24 gzip limit
+
+The export failed now and then from December 23 at 19:00 UTC and on every run
+after December 24 at 04:23 UTC: the checkpoint had grown to 40 MB of gzip, its
+limit then. The compact format of December 8 had made the JSON smaller and the
+gzip hardly, so the gzip limit came first, with the JSON at 135.5 MB of its 180
+MB. The limit is now 60 MB. With the JSON at 135.5 MB the worker's memory peaked
+at 54% of 2 GiB. It had grown by a third of a percent for each MB since December
+12, which gives about 70% at 180 MB. The slowest run took 98 of its 240 seconds.
+An image from before this change cannot read a checkpoint above 40 MB: after one
+is committed, roll forward.
+
+This is room, not a cure. At the growth of the week before, the limits on events
+and on JSON are both reached around January 5, 2027. The partitioned writer must
+have taken over by then.
 
 ## Dense-source recovery
 

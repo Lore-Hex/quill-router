@@ -241,6 +241,34 @@ def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
         runtime.pack_checkpoint(value)
 
 
+def test_the_json_limit_is_reached_before_the_gzip_limit(monkeypatch):
+    """Memory was measured by the JSON's size. Rows whose identifiers are hashes
+    pack to 3.4 to 1 at worst (2026-12-24), so gzip must have room for the JSON
+    limit at that ratio."""
+    assert runtime.MAX_STATE_BYTES / 3.3 < runtime.MAX_COMPRESSED_BYTES < runtime.MAX_STATE_BYTES / 2.5
+
+
+def test_a_failed_sync_exits_1_and_prints_only_where_it_failed(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    import google.auth
+
+    def default(**_):
+        raise ValueError('row data')
+
+    monkeypatch.setattr(google.auth, 'default', default)
+    monkeypatch.delitem(sys.modules, runtime.__name__)
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module(runtime.__name__, run_name='__main__')
+    assert ended.value.code == 1 and ended.value.__suppress_context__
+    out, err = capsys.readouterr()
+    assert 'row data' not in out + err
+    logged = json.loads(out)
+    assert (logged['severity'], logged['event'], logged['error_type']) == ('ERROR', 'growth.sync_failed', 'ValueError')
+    assert [at.rsplit(' ', 1)[1] for at in logged['failed_at']] == ['<module>', 'main', '__init__']
+
+
 @pytest.mark.parametrize('value', [
     {'events': [], 'daily': [], 'hashes': {}},
     {'events': [{'path': '\u00e9/"quoted"', 'maybe': None, 'flag': False, 'n': 0}],
