@@ -501,10 +501,15 @@ def test_a_federated_key_keeps_a_pilot_workspace_on_todays_path(
 ) -> None:
     caplog.set_level(logging.INFO)
     store, _database, key = _seed()
+    settings = _pilot().model_copy(update={
+        "federation_home_base_url": "https://home.example",
+        "federation_home_token": "test-directory",
+    })
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
     federated = dataclasses.replace(key, federated_home="home-1")
     monkeypatch.setattr(type(store), "get_key_by_hash", lambda _self, key_hash: (
         federated if key_hash == key.hash else None))
-    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)["data"]
     assert store.get_gateway_authorization(data["authorization_id"]).fastpath_envelope is None
     assert door.seen == []
     assert _passed_over(caplog) == [f"fastpath pilot passed over reason=federated workspace_id={WORKSPACE}"]

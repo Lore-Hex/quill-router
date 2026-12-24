@@ -52,10 +52,9 @@ logger = logging.getLogger(__name__)
 
 # A federated record is trusted for this long before a refresh is
 # scheduled; it keeps SERVING while that refresh happens.
-SOFT_TTL_SECONDS = 15 * 60
-# Past this, the record is refused. A full day of home-plane outage is
-# survivable; a week of serving a key that may have been revoked is not.
-HARD_TTL_SECONDS = 24 * 60 * 60
+SOFT_TTL_SECONDS = 5 * 60
+# Bound the revocation delay even if the home directory stops responding.
+HARD_TTL_SECONDS = 15 * 60
 # A key the home plane says it does not know is remembered as unknown for
 # this long, so a leaked or rotated key in a retry loop cannot turn into
 # sustained cross-border QPS.
