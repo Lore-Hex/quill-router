@@ -137,18 +137,20 @@ def homepage_assets_version() -> str:
 
 
 def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
+    from trusted_router.dashboard import _BRAND_DISPLAY_NAMES
+
     icons = publisher_icons()
     models = []
     for model_id in HERO_MODELS:
         if model_id not in public_ids or model_id not in MODELS:
             continue
-        # Catalog names read "Lab: Model"; the lab names the icon.
-        lab, _, name = MODELS[model_id].name.rpartition(": ")
+        publisher = model_id.split("/")[0]
         models.append({
             "id": model_id,
-            "lab": lab,
-            "name": name,
-            "icon": icons.get(model_id.split("/")[0], "/static/homepage/mark.svg"),
+            "lab": _BRAND_DISPLAY_NAMES.get(publisher, publisher),
+            # Most catalog names read "Lab: Model"; some are the model alone.
+            "name": MODELS[model_id].name.rpartition(": ")[2],
+            "icon": icons.get(publisher, "/static/homepage/mark.svg"),
         })
     return models
 

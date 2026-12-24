@@ -146,8 +146,9 @@ def test_homepage_catalog_matches_model_directory() -> None:
 def test_hero_models_take_names_and_listing_from_the_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    kept, dropped = [m["id"] for m in homepage_context("https://example.test/v1")["hero_models"]][:2]
-    monkeypatch.setitem(MODELS, kept, replace(MODELS[kept], name="Some Lab: Renamed 9"))
+    kept, dropped, prefixed = [m["id"] for m in homepage_context("https://example.test/v1")["hero_models"]][:3]
+    monkeypatch.setitem(MODELS, kept, replace(MODELS[kept], name="Renamed 9"))
+    monkeypatch.setitem(MODELS, prefixed, replace(MODELS[prefixed], name="Some Lab: Renamed 10"))
     monkeypatch.setattr(
         "trusted_router.homepage.HERO_MODELS",
         (kept, "nobody/not-listed", *(m for m in HERO_MODELS if m not in (kept, dropped))),
@@ -157,8 +158,10 @@ def test_hero_models_take_names_and_listing_from_the_catalog(
     first, second = page.select(".labtrack > .labgroup")
     buttons = first.select("button[data-search-model]")
     assert buttons[0].get_text(strip=True) == "Renamed 9"
-    assert buttons[0].img["alt"] == "Some Lab"
+    # The logo's alt text can't depend on the name: some catalog names have no "Lab: " prefix.
+    assert all(button.img["alt"] for button in buttons)
     shown = [button["data-search-model"] for button in buttons]
+    assert buttons[shown.index(prefixed)].get_text(strip=True) == "Renamed 10"
     assert shown[0] == kept
     assert "nobody/not-listed" not in shown
     # The second group only makes the scroll loop, so it repeats the first and stays hidden.
