@@ -35,6 +35,7 @@ whole site in one change.
 | 3 | Home | `/` | In review |
 | 4 | SEO pages | `/abliterated-deepseek` and `/uncensored-ai-models` | In review |
 | 5 | App and model usage rankings | `/encrypted-ai`, `/app-rankings` | In review |
+| 6 | Long-output leaderboard | `/leaderboard/ultrafast` | In review |
 
 Skipped, by phone traffic (Axiom, 3 to 21 Dec 2026): provider pages, the models
 list, docs, other guide and blog pages, and the model and provider performance
