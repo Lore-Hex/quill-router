@@ -49,7 +49,7 @@ def test_each_heartbeat_difference_pages() -> None:
     assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
     for form in forms:
         for what in kinds:
-            said = re.sub(r"%[ds]", "0", form.replace("what=%s", f"what={what}").replace("authorization_id=%s", "authorization_id=gwa-1"))
+            said = form.replace("what=%s", f"what={what}").replace("%d", "200").replace("%s", "word")
             line = journal(said, severity="ERROR")
             assert matches(query, line), said
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]

@@ -580,12 +580,9 @@ or beside the owner's. The line's fields, the counts beside it and the command
 that finds them are in the section on the edge's heartbeat lines below
 (`fastpath edge heartbeats`).
 
-The line and the counts are written apart, so a difference's line can stand
-beside the counts of the minute before or after its own: look for it there
-first. If there is none, the node dropped it, because too many waited to be
-written or because its shutdown ran out of time. It is a difference all the
-same: the minute's `diffs` say of what kind, and nothing says of which
-authorization.
+The line and the counts are written apart, the line possibly later, and a node
+can drop a line that waits. So a minute that counts a difference has one, with
+or without a line for it; its `diffs` say of what kind.
 
 Any difference blocks the next size and restarts the hold
 (`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
@@ -595,9 +592,7 @@ that comes before the rest. `what=answer_body` is an answer of Python's that the
 edge could not read, whatever its status (`python_status`), and the caller has
 that answer. `what=owner_answer` is the owner's answer beside the edge's, written
 before the heartbeat goes on to Python: its `python_status=0` says that Python
-was not asked yet, not that it failed. The line does not say what the caller got.
-That is Python's answer, or the edge's 502 if it could not reach Python: read the
-request's own entry in the balancer's log. Then find the cause, add it to the corpus, and only then go on.
+was not asked yet, and the line does not say what the caller got. Then find the cause, add it to the corpus, and only then go on.
 
 ## Nothing compared
 
@@ -616,11 +611,8 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 
 - No line at all: no node writes its counts. See whether the nodes run
   (`fastpath-p1.md`), then the node's journal.
-- Lines with `arrived=0`: the edge took none in to compare. A settle line's
-  `wires` count what came all the same: with `sync` or another there, the
-  gateways do not send `async-v1`, and the question is why. With none there, or
-  for heartbeats, see the route's weight in the live URL map, the backend's health
-  and the balancer's request log.
+- Lines with `arrived=0`: the edge took none in to compare. See a settle line's
+  `wires`, the route's weight in the live URL map and the backend's health.
 - Lines that arrive and end otherwise: the `ends` and `reasons` say why each was
   not compared (`fastpath-terminal-counts.md`).
 
