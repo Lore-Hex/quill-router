@@ -30,6 +30,7 @@
       "id": "thinkingmachines/inkling-small",
       "upstream_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
       "display_name": "Thinking Machines Inkling Small 256K",
+      "model_type": "chat",
       "context_length": 262144,
       "input_modalities": [
         "text",
@@ -49,6 +50,7 @@
       "id": "thinkingmachines/inkling-2-mini",
       "upstream_id": "thinkingmachines/Inkling-2-Mini:peft:262144",
       "display_name": "Thinking Machines Inkling 2 Mini 256K",
+      "model_type": "chat",
       "context_length": 262144,
       "input_modalities": [
         "text",
@@ -62,14 +64,13 @@
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 15000,
-      "routable": false,
-      "routable_reason": "provider-access-unavailable"
+      "cached_input_token_price_per_m": 15000
     },
     {
       "id": "thinkingmachines/inkling-2-small",
       "upstream_id": "thinkingmachines/Inkling-2-Small:peft:262144",
       "display_name": "Thinking Machines Inkling 2 Small 256K",
+      "model_type": "chat",
       "context_length": 262144,
       "input_modalities": [
         "text",
@@ -83,14 +84,13 @@
       ],
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1000000,
-      "cached_input_token_price_per_m": 30000,
-      "routable": false,
-      "routable_reason": "provider-access-unavailable"
+      "cached_input_token_price_per_m": 30000
     },
     {
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3:peft:262144",
       "display_name": "Z.ai GLM 5.3 256K",
+      "model_type": "chat",
       "context_length": 262144,
       "input_modalities": [
         "text"

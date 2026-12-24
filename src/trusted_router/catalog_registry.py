@@ -1036,7 +1036,8 @@ DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {
 }
 # The same for rows held for another reason. Their tariff can change while
 # held, so it never prices a settlement: a refund charges nothing, and a
-# settlement needs the prices its authorization froze.
+# settlement needs the prices its authorization froze. Credential-gated chat
+# routes dropped in this region by apply_gateway_admission_holds go here too.
 HELD_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
@@ -1972,7 +1973,7 @@ if "amazon/ergo" in MODELS:
 
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
-apply_gateway_admission_holds(MODELS, MODEL_ENDPOINTS)
+apply_gateway_admission_holds(MODELS, MODEL_ENDPOINTS, held=HELD_CHAT_SETTLEMENT_ROUTES)
 
 # Normalize the completed route inventory before any routing or public reader
 # sees it. Reviewed contracts update the declarations those readers share.
