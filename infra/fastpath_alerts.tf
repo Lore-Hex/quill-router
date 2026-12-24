@@ -672,7 +672,8 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
 
 # That the two comparisons go on. A node writes the period's counts once a
 # minute (settle.go flush, heartbeat.go snapshot), with "same" or "differs"
-# among the ends of a minute in which it compared one. No such minute on any
+# among the ends of a minute in which it compared one; the logger puts the date
+# and the time before the line's words. No such minute on any
 # node for two hours is no comparison: one that is silent has no difference
 # either, so without this the two policies above say nothing by saying nothing.
 # Each is on while its route sends everything through the edge
@@ -693,7 +694,7 @@ resource "google_logging_metric" "fastpath_compared" {
   filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath.service\"",
-    "jsonPayload.MESSAGE=~\"^fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
+    "jsonPayload.MESSAGE=~\"(^| )fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
   ])
 
   metric_descriptor {

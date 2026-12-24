@@ -579,19 +579,23 @@ section on the edge's heartbeat lines below (`fastpath edge heartbeats`).
 
 Any difference blocks the next size and restarts the hold
 (`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
-compares, the caller got Python's answer, so no customer was answered wrongly.
-Find the cause, add it to the corpus, and only then go on.
+compares, the caller got Python's answer. So find out first which of the two
+answers was wrong: if the edge's, no caller has it; if Python's, one does, and
+that comes before the rest. `what=answer_body` is a 200 of Python's whose body
+the edge could not read, and the caller has that body. Then find the cause, add
+it to the corpus, and only then go on.
 
 ## Nothing compared
 
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
 `ends` of its minute line, and no node has written such a line for two hours.
-Read the lines:
+Read the lines of the route that the mail names (`heartbeats` in the place of
+`settles` for a heartbeat), one a minute from each node:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^fastpath edge (settles|heartbeats): "' \
-  --project=quill-cloud-proxy --freshness=3h --limit=100 \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"(^| )fastpath edge settles: "' \
+  --project=quill-cloud-proxy --freshness=3h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 

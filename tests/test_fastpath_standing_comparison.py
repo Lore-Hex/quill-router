@@ -13,6 +13,7 @@ from tests.test_logging_sampling import EXCLUSIONS, _filter, journal, matches, m
 RUNBOOK = _read("docs", "runbooks", "fastpath-alerts.md")
 LOG, UNIT = "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"", 'labels.unit="fastpath.service"'
 KINDS = {"settle": "settles", "heartbeat": "heartbeats"}
+LOGGED = "2026/12/24 21:30:00 "
 
 
 def _joined(block: str, name: str) -> list[str]:
@@ -24,11 +25,12 @@ def _joined(block: str, name: str) -> list[str]:
 
 
 def _minute(what: str, ends: dict[str, int]) -> str:
-    """A node's minute line, by the format that the Go code has for it."""
+    """A node's minute line, by the format that the Go code has for it. The Go
+    logger puts the date and the time before it."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
     words = {"arrived": str(sum(ends.values())), "answered": "0", "ends": json.dumps(ends, separators=(",", ":"))}
-    return re.sub(r"(\w+)=%[ds]", lambda m: f"{m[1]}={words.get(m[1], json.dumps({'same': 7}, separators=(',', ':')))}", form)
+    return LOGGED + re.sub(r"(\w+)=%[ds]", lambda m: f"{m[1]}={words.get(m[1], json.dumps({'same': 7}, separators=(',', ':')))}", form)
 
 
 def test_each_heartbeat_difference_pages() -> None:
@@ -72,7 +74,8 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
         assert matches(query, journal(_minute(what, ends))) is counted, ends
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute(other, {"same": 1})))
-    assert not matches(query, journal(f'fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
+    assert not matches(query, journal(f'{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
+    assert not matches(query, journal(f'{LOGGED}xfastpath edge {what}: arrived=1 ends={{"same":1}}'))
     line = journal(_minute(what, {"same": 1}))
     assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
 
@@ -101,6 +104,8 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
         assert RUNBOOK.count(f"\n## {heading}\n") == 1
     section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
     (query,) = re.findall(r"gcloud logging read '([^']*)'", section)
+    assert "--limit" not in section  # two nodes and more write one line a minute each
     for what in KINDS.values():
-        assert matches(query, journal(_minute(what, {})))
-        assert not matches(query, journal(f"fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))
+        its = query.replace("edge settles:", f"edge {what}:")
+        assert matches(its, journal(_minute(what, {})))
+        assert not matches(its, journal(f"{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))

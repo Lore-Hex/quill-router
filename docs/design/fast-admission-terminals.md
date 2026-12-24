@@ -2162,7 +2162,8 @@ A comparison on a route that carries everything runs for as long as the route
 does, so since 2026-12-24 it is watched all the time, by two alerts
 (`infra/fastpath_alerts.tf`): one for each difference, and one for two hours in
 which nothing was compared. From step 11 on, a gate or a size is read over a
-window that ends when it is read, in place of a day of its own:
+window that ends at least ten minutes before it is read, in place of a day of
+its own:
 
 - **It begins** at the last of these: every node and router that can serve has
   the code that is compared, as the gate names it; the cause of the last
@@ -2172,7 +2173,8 @@ window that ends when it is read, in place of a day of its own:
   new path and ten of its hundredth compared. A gate needs no share of an
   earlier day's number.
 - **It counts** by the rest of the rules of a day below: every process's totals,
-  an end for each request that arrived, no difference, nothing paged.
+  an end for each request that arrived, no difference, nothing paged. A
+  difference written within the ten minutes after its end is one of its own.
 
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
