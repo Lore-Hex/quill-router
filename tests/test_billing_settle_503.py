@@ -1680,7 +1680,9 @@ if 'resource.type="http_load_balancer"' in query:
 elif "billing.settle_frontdoor_failed" in query:
     emit("lines")
 elif "httpRequest.status=503" in query:
-    if 'timestamp>"' in query:
+    if 'timestamp>"' in query or 'timestamp<"' in query:
+        with (stub_dir / "cand_overlap_queries.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(query) + "\n")
         emit("overlap")
     else:
         counter = stub_dir / "req_calls"
@@ -2556,3 +2558,165 @@ def test_pre_since_untraced_direct_c1_502_blocks_edge_heartbeat_502(tmp_path: Pa
         since=since,
     )
     assert settle_pre.returncode == 0, settle_pre.stdout + settle_pre.stderr
+
+
+def test_pre_since_candidate_503_blocks_ambiguous_retry_mark_without_being_judged(tmp_path: Path) -> None:
+    """A candidate 503 starting before SINCE and still running at SINCE joins
+    mark ambiguity without being judged, bounded below by the service's
+    request timeout (300 s)."""
+    from collections import Counter
+
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    since = "2026-11-13T13:00:00Z"
+
+    # Finding's case: pre-SINCE heartbeat 503 runs from SINCE - 10 ms to +45 ms
+    # and writes its owner-retry mark at +30 ms; an unmarked heartbeat 503 of
+    # the same trace runs from +10 ms to +70 ms and must not be excused.
+    pre_hb_503 = _heartbeat_503(TRACE, latency="0.055s")
+    in_hb_503 = _heartbeat_503(TRACE, latency="0.060s")
+    mark = _owner_retry_line_entry(TRACE)
+
+    blocked_dir = tmp_path / "blocked"
+    blocked_dir.mkdir()
+    blocked = _run_cutoff_relative_edge_gate(
+        blocked_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[(10_000_000, in_hb_503)],
+        lines=[(30_000_000, mark)],
+        overlap=[(-10_000_000, pre_hb_503)],
+        anchor="since",
+        since=since,
+    )
+    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+    assert "heartbeat 503s: 1, paired with an owner-retry line: 0, unpaired: 1" in blocked.stdout
+    overlap_queries = [
+        json.loads(line)
+        for line in (blocked_dir / "cand_overlap_queries.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(overlap_queries) == 1
+    assert 'timestamp>="2026-11-13T12:55:00.000000Z"' in overlap_queries[0]
+    assert f'timestamp<"{since}"' in overlap_queries[0]
+    assert 'httpRequest.status=503' in overlap_queries[0]
+
+    # Exact 300 s lookback boundary: a 503 starting at SINCE - 300 s and still
+    # running at +45 ms blocks pairing, while one starting 1 ms earlier is
+    # outside the read window.
+    long_pre_hb = _heartbeat_503(TRACE, latency="300.045s")
+    at_bound_dir = tmp_path / "at_bound"
+    at_bound_dir.mkdir()
+    at_bound = _run_cutoff_relative_edge_gate(
+        at_bound_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[(10_000_000, in_hb_503)],
+        lines=[(30_000_000, mark)],
+        overlap=[(-300_000_000_000, long_pre_hb)],
+        anchor="since",
+        since=since,
+    )
+    assert at_bound.returncode == 1, at_bound.stdout + at_bound.stderr
+    assert "unpaired: 1" in at_bound.stdout
+
+    past_bound_dir = tmp_path / "past_bound"
+    past_bound_dir.mkdir()
+    past_bound = _run_cutoff_relative_edge_gate(
+        past_bound_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[(10_000_000, in_hb_503)],
+        lines=[(30_000_000, mark)],
+        overlap=[(-300_000_001_000, long_pre_hb)],
+        anchor="since",
+        since=since,
+    )
+    assert past_bound.returncode == 0, past_bound.stdout + past_bound.stderr
+
+    # Pre-SINCE 503s are never judged and do not count against the allowance:
+    # different trace, finished before the mark, different route, or zero
+    # in-window 503s all pass.
+    finished_pre = _heartbeat_503(TRACE, latency="0.005s")
+    other_trace_pre = _heartbeat_503(OTHER_TRACE, latency="0.055s")
+    settle_pre = _settle_503(TRACE, latency="0.055s")
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean = _run_cutoff_relative_edge_gate(
+        clean_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[(10_000_000, in_hb_503)],
+        lines=[(30_000_000, mark)],
+        overlap=[
+            (-10_000_000, finished_pre),
+            (-10_000_000, other_trace_pre),
+            (-10_000_000, settle_pre),
+        ],
+        anchor="since",
+        since=since,
+        env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": "1"},
+    )
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "heartbeat 503s: 1, paired with an owner-retry line: 1, unpaired: 0" in clean.stdout
+
+    no_in_window_dir = tmp_path / "no_in_window"
+    no_in_window_dir.mkdir()
+    no_in_window = _run_cutoff_relative_edge_gate(
+        no_in_window_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[],
+        lines=[],
+        overlap=[(-10_000_000, pre_hb_503)],
+        anchor="since",
+        since=since,
+    )
+    assert no_in_window.returncode == 0, no_in_window.stdout + no_in_window.stderr
+
+    # A pre-SINCE 503 missing latency has an unknown end and fails closed.
+    no_latency_pre = {
+        **pre_hb_503,
+        "httpRequest": {k: v for k, v in pre_hb_503["httpRequest"].items() if k != "latency"},
+    }
+    no_lat_dir = tmp_path / "no_latency"
+    no_lat_dir.mkdir()
+    no_lat = _run_cutoff_relative_edge_gate(
+        no_lat_dir,
+        edge=[],
+        edge_cr=[],
+        requests=[(10_000_000, in_hb_503)],
+        lines=[(30_000_000, mark)],
+        overlap=[(-10_000_000, no_latency_pre)],
+        anchor="since",
+        since=since,
+    )
+    assert no_lat.returncode == 1, no_lat.stdout + no_lat.stderr
+    assert "unpaired: 1" in no_lat.stdout
+
+    # Direct pairing unit check: pre-SINCE overlapping 503 blocks an in-window
+    # mark, while a pre-SINCE 503 ending before the mark does not.
+    req_in = _heartbeat_503(TRACE, timestamp="2026-11-13T13:00:00.010000Z", latency="0.060s")
+    mark_in = _owner_retry_line_entry(TRACE, timestamp="2026-11-13T13:00:00.030000Z")
+    pre_overlap = _heartbeat_503(TRACE, timestamp="2026-11-13T12:59:59.990000Z", latency="0.055s")
+    pre_finished = _heartbeat_503(TRACE, timestamp="2026-11-13T12:59:59.990000Z", latency="0.005s")
+    assert pairing.pair([req_in], [mark_in], [pre_overlap]) == ([req_in], Counter())
+    assert pairing.pair([req_in], [mark_in], [pre_finished]) == ([], Counter({"heartbeat owner retry": 1}))
+
+    # Invalid TR_CLOUD_RUN_TIMEOUT_SECONDS fails closed.
+    bad_timeout_dir = tmp_path / "bad_timeout"
+    bad_timeout_dir.mkdir()
+    bad_timeout = _run_cutoff_relative_edge_gate(
+        bad_timeout_dir,
+        edge=[],
+        edge_cr=[],
+        anchor="since",
+        since=since,
+        env={"TR_CLOUD_RUN_TIMEOUT_SECONDS": "0"},
+    )
+    assert bad_timeout.returncode == 1
+    assert "TR_CLOUD_RUN_TIMEOUT_SECONDS must be a positive whole number" in bad_timeout.stderr
+
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
+    gate_src = (ROOT / "scripts" / "deploy" / "assert_no_billing_5xx.sh").read_text(encoding="utf-8")
+    assert '--timeout "${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}"' in rollout
+    assert 'SERVICE_REQUEST_TIMEOUT_SECONDS="${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}"' in gate_src

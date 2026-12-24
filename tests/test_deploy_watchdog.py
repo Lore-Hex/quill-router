@@ -2132,14 +2132,14 @@ def test_versioned_heartbeat_probe_uses_heartbeat_paths_own_rule(
     ) is None
 
 
-@pytest.mark.parametrize("failure_kind", ["timeout", "error"])
+@pytest.mark.parametrize("failure_kind", ["timeout", "error", "null", "list", "not_json"])
 def test_versioned_settle_backend_failure_keeps_live_url_map_and_heartbeat_evidence(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, failure_kind: str,
 ) -> None:
-    """A failed or timed-out backend description for versioned settle keeps
-    what the live URL map already gave (including independent heartbeat
-    evidence), and Terraform fallback places a European versioned heartbeat
-    probe where the rule does."""
+    """A failed, timed-out, or non-object backend description for versioned
+    settle keeps what the live URL map already gave (including independent
+    heartbeat evidence), and Terraform fallback places a European versioned
+    heartbeat probe where the rule does."""
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
     backends = {
@@ -2152,13 +2152,22 @@ def test_versioned_settle_backend_failure_keeps_live_url_map_and_heartbeat_evide
     base_run = _gcloud(no_v1_hb, backends)
     c1_calls = 0
 
+    def c1_failure(args: list[str], timeout: Any) -> subprocess.CompletedProcess[str]:
+        if failure_kind == "timeout":
+            raise subprocess.TimeoutExpired(args, timeout)
+        if failure_kind == "null":
+            return subprocess.CompletedProcess(args, 0, "null\n", "")
+        if failure_kind == "list":
+            return subprocess.CompletedProcess(args, 0, "[]\n", "")
+        if failure_kind == "not_json":
+            return subprocess.CompletedProcess(args, 0, "not json\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "ERROR: backend describe failed")
+
     def failing_c1(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal c1_calls
         if args[2] == "backend-services" and args[4] == "trusted-router-control-terminal-c1-backend":
             c1_calls += 1
-            if failure_kind == "timeout":
-                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
-            return subprocess.CompletedProcess(args, 1, "", "ERROR: backend describe failed")
+            return c1_failure(args, kwargs.get("timeout", 60))
         return base_run(args, **kwargs)
 
     # live_routes keeps the read URL map: versioned settle is unreadable, while
@@ -2212,9 +2221,7 @@ def test_versioned_settle_backend_failure_keeps_live_url_map_and_heartbeat_evide
 
     def failing_c1_sep(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if args[2] == "backend-services" and args[4] == "trusted-router-control-terminal-c1-backend":
-            if failure_kind == "timeout":
-                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
-            return subprocess.CompletedProcess(args, 1, "", "ERROR: backend describe failed")
+            return c1_failure(args, kwargs.get("timeout", 60))
         return sep_base(args, **kwargs)
 
     sep_live = watchdog.live_routes(failing_c1_sep)

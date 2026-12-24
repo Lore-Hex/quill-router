@@ -1819,6 +1819,14 @@ case "$query" in
     echo $((n + 1)) >"$STUB_DIR/line_calls"
     if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi
     if [ -f "$STUB_DIR/lines.rc" ]; then exit "$(cat "$STUB_DIR/lines.rc")"; fi ;;
+  *'timestamp<"'*"httpRequest.status=503"*)
+    printf '%s' "$query" >"$STUB_DIR/pre_overlap_query.txt"
+    n="$(cat "$STUB_DIR/pre_overlap_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/pre_overlap_calls"
+    if [ -f "$STUB_DIR/pre_overlap.$n.json" ]; then cat "$STUB_DIR/pre_overlap.$n.json"
+    elif [ -f "$STUB_DIR/pre_overlap.json" ]; then cat "$STUB_DIR/pre_overlap.json"
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/pre_overlap.rc" ]; then exit "$(cat "$STUB_DIR/pre_overlap.rc")"; fi ;;
   *"httpRequest.status=503"*)
     printf '%s' "$query" >"$STUB_DIR/read_query.txt"
     n="$(cat "$STUB_DIR/request_calls" 2>/dev/null || echo 0)"
@@ -2991,6 +2999,13 @@ stub_dir = Path(os.environ["STUB_DIR"])
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log_handle:
     log_handle.write(" ".join(sys.argv[1:]).replace("\n", " ") + "\n")
 
+if 'resource.type="http_load_balancer"' in query:
+    print("[]")
+    sys.exit(0)
+if 'timestamp<"' in query and "httpRequest.status=503" in query:
+    print("[]")
+    sys.exit(0)
+
 upper_match = re.search(r'timestamp<="([^"]+)"', query)
 assert upper_match is not None, query
 bound_str = upper_match.group(1)
@@ -2999,9 +3014,6 @@ assert bound_ns is not None, bound_str
 
 if "NOT (httpRequest.status=503" in query:
     (stub_dir / "cutoff.txt").write_text(bound_str, encoding="utf-8")
-    sys.exit(0)
-if 'resource.type="http_load_balancer"' in query:
-    print("[]")
     sys.exit(0)
 
 cutoff_ns = parse_timestamp_ns((stub_dir / "cutoff.txt").read_text(encoding="utf-8").strip())
@@ -3375,7 +3387,12 @@ def test_gate_fixes_observation_cutoff_before_grace_and_reuses_it_on_retries(tmp
         assert match is not None, call
         return match.group(1)
 
-    req_calls = [c for c in calls if "httpRequest.status=503" in c and "NOT (httpRequest.status=503" not in c]
+    req_calls = [
+        c for c in calls
+        if "httpRequest.status=503" in c
+        and "NOT (httpRequest.status=503" not in c
+        and 'timestamp<"' not in c
+    ]
     line_calls = [c for c in calls if "billing.settle_frontdoor_failed" in c]
     assert len(req_calls) == 3 and len(line_calls) == 3
     cutoff = _upper(calls[0])
@@ -3437,6 +3454,9 @@ stub_dir = Path(os.environ["STUB_DIR"])
 if "NOT (httpRequest.status=503" in query:
     sys.exit(0)
 if 'resource.type="http_load_balancer"' in query:
+    print("[]")
+    sys.exit(0)
+if 'timestamp<"' in query and "httpRequest.status=503" in query:
     print("[]")
     sys.exit(0)
 upper = re.search(r'timestamp<="([^"]+)"', query)

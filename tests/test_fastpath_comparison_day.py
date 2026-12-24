@@ -42,6 +42,21 @@ METRIC = {
 }
 
 
+def _inv(tag: str) -> str:
+    """Derive a deterministic 32-lowercase-hex systemd invocation id from a tag."""
+    if re.fullmatch(r"[0-9a-f]{32}", tag):
+        return tag
+    return hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
+
+
+def _systemd_start(at: int, invocation: str, instance: str = "node-a") -> str:
+    inv = _inv(invocation)
+    return (
+        f"{instance}\t{_iso(at)}\t\t{inv}\t"
+        "Started fastpath.service - TrustedRouter fast admission node (a9ddb48eef).\n"
+    )
+
+
 def _line(
     at: int,
     process: str = "a1",
@@ -51,18 +66,23 @@ def _line(
     *,
     instance: str | None = None,
     held_back: dict[str, int] | None = None,
+    invocation: str | None = None,
     **ends: int,
 ) -> str:
     totals = {"arrived": sum(ends.values()) + open_, **ends}
     inst = f"inst-{process}" if instance is None else instance
-    prefix = f"{inst} " if inst else ""
     if held_back is None and of == "edge_heartbeat":
         held_back = {}
     tail = f" held_back={json.dumps(held_back, separators=(',', ':'))}" if held_back is not None else ""
-    return (
-        f"{prefix}2026-12-23T00:00:00Z INFO trusted_router metric={METRIC[of]} process={process} last={last} "
-        f"at_ms={at} totals={json.dumps({word: n for word, n in totals.items() if n}, separators=(',', ':'))}{tail}\n"
+    payload = (
+        f"metric={METRIC[of]} process={process} last={last} "
+        f"at_ms={at} totals={json.dumps({word: n for word, n in totals.items() if n}, separators=(',', ':'))}{tail}"
     )
+    if of == "edge_heartbeat" or invocation is not None:
+        inv = _inv(process if invocation is None else invocation)
+        return f"{inst}\t{_iso(at)}\t{inv}\t\tfastpath edge {of} total: {payload}\n"
+    prefix = f"{inst} " if inst else ""
+    return f"{prefix}2026-12-23T00:00:00Z INFO trusted_router {payload}\n"
 
 
 def _apart(
@@ -73,11 +93,16 @@ def _apart(
     of: str = "heartbeat",
     *,
     instance: str | None = None,
+    invocation: str | None = None,
+    at: int = START + MINUTE,
 ) -> str:
     name = {"heartbeat": "heartbeat_rules_apart", "settle": "settle_apart"}[of]
     inst = f"inst-{process}" if instance is None else instance
+    msg = f"fastpath.{name} process={process} end={word} number={number} authorization_id={who}{' seq=3' * (of == 'heartbeat')}"
+    if invocation is not None:
+        return f"{inst}\t{_iso(at)}\t{_inv(invocation)}\t\t{msg}\n"
     prefix = f"{inst} " if inst else ""
-    return f"{prefix}fastpath.{name} process={process} end={word} number={number} authorization_id={who}{' seq=3' * (of == 'heartbeat')}\n"
+    return f"{prefix}{msg}\n"
 
 
 def _diff(
@@ -90,28 +115,68 @@ def _diff(
     what: str | None = None,
     status: int = 200,
     members: str = "data",
+    invocation: str | None = None,
 ) -> str:
-    prefix = f"{instance} " if instance else ""
-    stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
         kind = "answer" if what is None else what
-        return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={kind} python={status} members={members}\n"
+        msg = f"fastpath.settle_differs authorization_id={who} what={kind} python={status} members={members}"
+        if invocation is not None:
+            stamp = _iso(at) if at is not None else ""
+            return f"{instance}\t{stamp}\t{_inv(invocation)}\t\t{msg}\n"
+        prefix = f"{instance} " if instance else ""
+        stamp = f"{_iso(at)} " if at is not None else ""
+        return f"{prefix}{stamp}{msg}\n"
     if of == "edge_heartbeat":
         kind = "accept_vs_refuse" if what is None else what
+        inv = _inv(HB_PROC_A if invocation is None else invocation)
+        stamp = _iso(at) if at is not None else ""
         return (
-            f"{prefix}{stamp}fastpath.heartbeat_differs authorization_id={who} seq={seq} what={kind} "
+            f"{instance}\t{stamp}\t{inv}\t\t"
+            f"fastpath.heartbeat_differs authorization_id={who} seq={seq} what={kind} "
             f"edge_status={status} edge_reason=accepted python_status=409 python_reason=already_terminal trace=-\n"
         )
+    prefix = f"{instance} " if instance else ""
+    stamp = f"{_iso(at)} " if at is not None else ""
     return (
         f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
     )
 
 
-_EMPTY_TIMING_TOTALS = (
-    '{"passes":0,"aborted":0,"cut":0,'
-    '"added":{"0-5ms":0,"5-10ms":0,"10-20ms":0,"20-50ms":0,"50-100ms":0,"100-200ms":0,"200ms+":0},"status":{}}'
+# Copied verbatim from wantHB2 in fastpath/internal/edge/pass_timing_test.go.
+_REAL_HB_TIMING_TOTALS = (
+    '{"passes":2,"aborted":0,"cut":0,'
+    '"added":{"le_5ms":1,"le_10ms":0,"le_25ms":0,"le_50ms":0,"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},'
+    '"status":{"200":1,"503":1}}'
 )
+_PASS_BUCKETS_ORDER = ("le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms", "le_250ms", "le_1s", "gt_1s")
+
+
+def _pass_totals_json(
+    passes: int = 0,
+    *,
+    aborted: int = 0,
+    cut: int = 0,
+    added: dict[str, int] | None = None,
+    status: dict[str, int] | None = None,
+) -> str:
+    """Build a pass totals JSON object matching fastpath/internal/edge/pass_timing.go."""
+    base = json.loads(_REAL_HB_TIMING_TOTALS)
+    added_map = {bucket: 0 for bucket in _PASS_BUCKETS_ORDER}
+    if added is not None:
+        added_map.update(added)
+    else:
+        added_map["le_5ms"] = passes
+    if status is not None:
+        status_map = dict(status)
+    else:
+        status_map = {"200": passes} if passes else {}
+    base["passes"] = passes
+    base["aborted"] = aborted
+    base["cut"] = cut
+    base["added"] = added_map
+    base["status"] = status_map
+    return json.dumps(base, separators=(",", ":"))
 
 
 def _pass_line(
@@ -122,14 +187,22 @@ def _pass_line(
     *,
     of: str = "edge_heartbeat",
     instance: str | None = None,
+    invocation: str | None = None,
+    passes: int = 0,
+    aborted: int = 0,
+    cut: int = 0,
+    added: dict[str, int] | None = None,
+    status: dict[str, int] | None = None,
+    raw_totals: str | None = None,
 ) -> str:
     inst = f"inst-{process}" if instance is None else instance
-    prefix = f"{inst} " if inst else ""
+    inv = _inv(process if invocation is None else invocation)
     started = at if started_ms is None else started_ms
     label = "fastpath edge heartbeat pass total: " if of == "edge_heartbeat" else "fastpath edge settle pass total: "
+    totals = _pass_totals_json(passes, aborted=aborted, cut=cut, added=added, status=status) if raw_totals is None else raw_totals
     return (
-        f"{prefix}{_iso(at)} {label}process={process} started_ms={started} "
-        f"last={last} at_ms={at} totals={_EMPTY_TIMING_TOTALS}\n"
+        f"{inst}\t{_iso(at)}\t{inv}\t\t{label}process={process} started_ms={started} "
+        f"last={last} at_ms={at} totals={totals}\n"
     )
 
 
@@ -141,18 +214,19 @@ def _served(
     *,
     instance: str | None = None,
     held_back: dict[str, int] | None = None,
+    invocation: str | None = None,
     **more: int,
 ) -> list[str]:
     """A process that served the whole day: `had` from before it, `got` the same in
     it, some of them by the first of the day's lines and by the last, and `more` in
     its middle."""
     lines = [
-        _line(START - MINUTE, process, of=of, instance=instance, held_back=held_back, same=had),
-        _line(START + MINUTE, process, of=of, instance=instance, held_back=held_back, same=had + 1),
+        _line(START - MINUTE, process, of=of, instance=instance, held_back=held_back, invocation=invocation, same=had),
+        _line(START + MINUTE, process, of=of, instance=instance, held_back=held_back, invocation=invocation, same=had + 1),
     ]
     for at in range(START + 5 * MINUTE, END, 5 * MINUTE):
-        lines.append(_line(at, process, of=of, instance=instance, held_back=held_back, same=had + got - 1, **more))
-    return [*lines, _line(END + MINUTE, process, of=of, instance=instance, held_back=held_back, same=had + got, **more)]
+        lines.append(_line(at, process, of=of, instance=instance, held_back=held_back, invocation=invocation, same=had + got - 1, **more))
+    return [*lines, _line(END + MINUTE, process, of=of, instance=instance, held_back=held_back, invocation=invocation, same=had + got, **more)]
 
 
 def _served_for(lines: Sequence[str], of: str = "heartbeat") -> dict[str, list[int]]:
@@ -196,9 +270,9 @@ def test_a_whole_day(of: str) -> None:
     p_c = HB_PROC_C if of == "edge_heartbeat" else "c3"
     starts = (
         [
-            _pass_line(START - HOUR, p_a),
-            _pass_line(START + 30_000, p_b),
-            _pass_line(START - 2 * MINUTE, p_c),
+            _systemd_start(START - HOUR, p_a, f"inst-{p_a}"),
+            _systemd_start(START + 30_000, p_b, f"inst-{p_b}"),
+            _systemd_start(START - 2 * MINUTE, p_c, f"inst-{p_c}"),
         ]
         if of == "edge_heartbeat"
         else []
@@ -215,11 +289,12 @@ def test_a_whole_day(of: str) -> None:
             for i, other in enumerate(others, 4)
         ),
     ]
+    # For edge_heartbeat, p_b began in the day so all 9 of its comparisons count
+    # from zero; for legacy formats without start lines, its first 5 are excluded.
+    b_compared = 9 if of == "edge_heartbeat" else 4
     assert _day(lines, of) == {
-        # 1200 and 9, of which the first of a1's, its last and the first five of b2's
-        # may have been of other days.
         "of": of, "start": comparison_day._iso_ms(START), "end": comparison_day._iso_ms(END),
-        "processes": 2, "arrived": 1209, "compared": 1198 + 4, "least": 1000, "ends": {"same": 1209},
+        "processes": 2, "arrived": 1209, "compared": 1198 + b_compared, "least": 1000, "ends": {"same": 1209},
         "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "apart": 0,
         "apart_sha256": hashlib.sha256(b"").hexdigest(),
         "whole": True, "counts": True,
@@ -701,17 +776,17 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     p_a = HB_PROC_A if of == "edge_heartbeat" else "a1"
     p_b = HB_PROC_B if of == "edge_heartbeat" else "b2"
     p_c = HB_PROC_C if of == "edge_heartbeat" else "cc"
-    start_a = [_pass_line(START - HOUR, p_a, instance="inst-a1")] if of == "edge_heartbeat" else []
-    start_c = [_pass_line(START + 10_000, p_c, instance="inst-cc")] if of == "edge_heartbeat" else []
+    start_a = [_systemd_start(START - HOUR, p_a, "inst-a1")] if of == "edge_heartbeat" else []
+    start_c = [_systemd_start(START + 10_000, p_c, "inst-cc")] if of == "edge_heartbeat" else []
     base = [*start_a, *_served(p_a, of, got=1002, instance="inst-a1")]
     lines = [
         *base,
         *start_c,
         _line(START + MINUTE, p_c, of=of, instance="inst-cc", same=53),
-        _diff("gwa-diff", of, instance="inst-cc"),
+        _diff("gwa-diff", of, instance="inst-cc", invocation=p_c if of == "edge_heartbeat" else None),
     ]
     served = {**_served_for(base, of), "inst-cc": [START + 30_000, START + 90_000]}
-    exp_c = f"inst-cc/{p_c}" if of == "edge_heartbeat" else p_c
+    exp_c = f"inst-cc/{_inv(p_c)}" if of == "edge_heartbeat" else p_c
     found = _day(lines, of, explained=(exp_c,), served=served)
     assert found["whole"] and not found["counts"]
     assert found["wrong"] == {"differs": 1}
@@ -736,20 +811,20 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # B's individual differs line lost. B's post-day increment must NOT absorb A's.
     if of == "edge_heartbeat":
         shared_b = [
-            _pass_line(START + 3 * MINUTE, p_b, instance="inst-shared"),
+            _systemd_start(START + 3 * MINUTE, p_b, "inst-shared"),
             _line(START + 4 * MINUTE, p_b, of=of, instance="inst-shared", same=1),
             *(_line(at, p_b, of=of, instance="inst-shared", same=1199) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
             _line(END + MINUTE, p_b, of=of, instance="inst-shared", same=1200),
         ]
         finding4 = [
-            _pass_line(START - HOUR, p_a, instance="inst-shared"),
+            _systemd_start(START - HOUR, p_a, "inst-shared"),
             _line(START - MINUTE, p_a, of=of, instance="inst-shared", same=10),
             _line(START + MINUTE, p_a, of=of, instance="inst-shared", same=20),
-            _diff("gwa-from-a", of, instance="inst-shared", at=START + 2 * MINUTE),
+            _diff("gwa-from-a", of, instance="inst-shared", at=START + 2 * MINUTE, invocation=p_a),
             *shared_b,
             _line(END + 5 * MINUTE, p_b, of=of, instance="inst-shared", same=1200, differs=1),
         ]
-        exp_a = f"inst-shared/{p_a}"
+        exp_a = f"inst-shared/{_inv(p_a)}"
     else:
         shared_b = _served(p_b, of, got=1200, instance="inst-shared")
         finding4 = [
@@ -782,9 +857,18 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     found11 = _day(finding11, of, served=_served_for(pre_day_totals, of))
     assert found11["whole"] and found11["counts"] and found11["wrong"] == {}
 
-    # A pre-day differs on another instance with no totals lines also counts for nothing.
+    # A pre-day differs on another instance that ended before START counts for nothing.
+    old_inst_lines = (
+        [
+            _systemd_start(START - HOUR, p_c, "inst-gone"),
+            _diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE, invocation=p_c),
+            _line(START - 2 * MINUTE, p_c, last=1, of=of, instance="inst-gone", differs=1),
+        ]
+        if of == "edge_heartbeat"
+        else [_diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE)]
+    )
     found11_other = _day(
-        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE)],
+        [*base, *old_inst_lines],
         of,
         served=_served_for(base, of),
     )
@@ -800,12 +884,13 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert no_ts["wrong"] == {"differs": 1}
     assert any("has no timestamp" in fault for fault in no_ts["first_of_them"])
 
-    # A line whose first word is a timestamp (instance omitted) is a fault.
+    # A line whose node/instance is omitted is a fault.
     ts_first_diff = _diff("gwa-no-inst", of, instance="", at=START + MINUTE)
     found_ts_first = _day([*base, ts_first_diff], of, served=_served_for(base, of))
     assert not found_ts_first["whole"] and not found_ts_first["counts"]
     assert found_ts_first["wrong"] == {"differs": 1}
-    assert any("has no instance" in fault for fault in found_ts_first["first_of_them"])
+    want_no_node = "has no node" if of == "edge_heartbeat" else "has no instance"
+    assert any(want_no_node in fault for fault in found_ts_first["first_of_them"])
 
     # Finding 4 / C7: a 23:59 differs line that first appears in totals at 00:01
     # counts ONCE (by its own line), never twice.
@@ -852,7 +937,7 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # and a dropped diff line (e.g. Go shutdown deadline) counts from zero and fails
     # the day, even alongside 1,200 clean comparisons elsewhere.
     p_d = HB_PROC_D if of == "edge_heartbeat" else "c2"
-    start_c1 = [_pass_line(START, p_c, instance="inst-c1")] if of == "edge_heartbeat" else []
+    start_c1 = [_systemd_start(START, p_c, "inst-c1")] if of == "edge_heartbeat" else []
     for restart_lines in (
         [_line(START + 3 * MINUTE, p_c, last=1, of=of, instance="inst-c1", differs=1)],
         [_line(START, p_c, last=1, of=of, instance="inst-c1", differs=1)],
@@ -871,7 +956,7 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
 
     # A brand-new process whose first report lands after END with differs=1 also
     # counts from zero, fails the day, and faults when its diff line is missing.
-    start_d = [_pass_line(END - 30_000, p_d, instance="inst-c2")] if of == "edge_heartbeat" else []
+    start_d = [_systemd_start(END - 30_000, p_d, "inst-c2")] if of == "edge_heartbeat" else []
     post_new = [
         *start_a,
         *_served(p_a, of, got=1200, instance="inst-a1"),
@@ -888,32 +973,50 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # reported by totals count in wrong.
     if of == "edge_heartbeat":
         p2 = [
-            _pass_line(START, p_b, instance="inst-two"),
+            _systemd_start(START, p_b, "inst-two"),
             _line(START + 2 * MINUTE, p_b, of=of, instance="inst-two", same=1),
             _line(START + 3 * MINUTE, p_b, last=1, of=of, instance="inst-two", same=2, differs=1),
-            _pass_line(START + 3 * MINUTE, p_b, started_ms=START, last=1, instance="inst-two"),
+            _pass_line(START + 3 * MINUTE, p_b, started_ms=START, last=1, instance="inst-two", passes=3),
         ]
         p1 = [
-            _pass_line(START + 4 * MINUTE, p_a, instance="inst-two"),
+            _systemd_start(START + 4 * MINUTE, p_a, "inst-two"),
             _line(START + 5 * MINUTE, p_a, of=of, instance="inst-two", same=1, differs=1),
             *(_line(at, p_a, of=of, instance="inst-two", same=1001, differs=1) for at in range(START + 10 * MINUTE, END, 5 * MINUTE)),
             _line(END + MINUTE, p_a, of=of, instance="inst-two", same=1002, differs=1),
         ]
+        only_one_line = _day(
+            [*p1, *p2, _diff("gwa-only-1", of, instance="inst-two", at=START + 5 * MINUTE, invocation=p_a)],
+            of,
+            served=_served_for(p1, of),
+        )
+        assert not only_one_line["whole"] and not only_one_line["counts"]
+        assert only_one_line["wrong"] == {"differs": 2}
+        assert any("totals report 1 differs within the day" in fault for fault in only_one_line["first_of_them"])
+        both_lines = _day(
+            [
+                *p1,
+                *p2,
+                _diff("gwa-only-1", of, instance="inst-two", at=START + 5 * MINUTE, invocation=p_a),
+                _diff("gwa-only-2", of, instance="inst-two", at=START + 2 * MINUTE, invocation=p_b),
+            ],
+            of,
+            served=_served_for(p1, of),
+        )
     else:
         p1 = _served(p_a, of, got=1002, instance="inst-two", differs=1)
         p2 = [
             _line(START + 2 * MINUTE, p_b, of=of, instance="inst-two", same=1),
             _line(START + 3 * MINUTE, p_b, last=1, of=of, instance="inst-two", same=2, differs=1),
         ]
-    only_one_line = _day([*p1, *p2, _diff("gwa-only-1", of, instance="inst-two")], of, served=_served_for(p1, of))
-    assert not only_one_line["whole"] and not only_one_line["counts"]
-    assert only_one_line["wrong"] == {"differs": 2}
-    assert any("totals report 2 differs within the day" in fault for fault in only_one_line["first_of_them"])
-    both_lines = _day(
-        [*p1, *p2, _diff("gwa-only-1", of, instance="inst-two"), _diff("gwa-only-2", of, instance="inst-two")],
-        of,
-        served=_served_for(p1, of),
-    )
+        only_one_line = _day([*p1, *p2, _diff("gwa-only-1", of, instance="inst-two")], of, served=_served_for(p1, of))
+        assert not only_one_line["whole"] and not only_one_line["counts"]
+        assert only_one_line["wrong"] == {"differs": 2}
+        assert any("totals report 2 differs within the day" in fault for fault in only_one_line["first_of_them"])
+        both_lines = _day(
+            [*p1, *p2, _diff("gwa-only-1", of, instance="inst-two"), _diff("gwa-only-2", of, instance="inst-two")],
+            of,
+            served=_served_for(p1, of),
+        )
     assert both_lines["whole"] and not both_lines["counts"]
     assert both_lines["wrong"] == {"differs": 2}
 
@@ -924,7 +1027,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     flooring, so an event 500 us after midnight belongs only to the next day."""
     next_start, next_end = END, END + DAY
     p_a = HB_PROC_A if of == "edge_heartbeat" else "a1"
-    start_a = [_pass_line(START - HOUR, p_a, instance="inst-a1")] if of == "edge_heartbeat" else []
+    start_a = [_systemd_start(START - HOUR, p_a, "inst-a1")] if of == "edge_heartbeat" else []
     # Two consecutive clean days for one process.
     day1_lines = [*start_a, *_served(p_a, of, got=1002, instance="inst-a1")]
     day2_lines = [
@@ -943,7 +1046,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     diff_name = comparison_day.DIFF_LINE[of]
     if of == "edge_heartbeat":
         diff_after_midnight = (
-            f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us seq=2 what=accept_vs_refuse "
+            f"inst-a1\t{end_plus_500us}\t{_inv(p_a)}\t\t{diff_name} authorization_id=gwa-500us seq=2 what=accept_vs_refuse "
             "edge_status=200 edge_reason=accepted python_status=409 python_reason=already_terminal trace=-\n"
         )
     else:
@@ -962,7 +1065,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     assert d2_clean["whole"] and d2_clean["counts"] and d2_clean["wrong"] == {}
 
     # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
-    next_start_lines = [_pass_line(next_start, HB_PROC_B, instance="inst-next")] if of == "edge_heartbeat" else []
+    next_start_lines = [_systemd_start(next_start, HB_PROC_B, "inst-next")] if of == "edge_heartbeat" else []
     d1_served_end, _ = comparison_day.day(
         [*day1_lines, *next_start_lines], of, START, END, {**_served_for(day1_lines, of), "inst-next": [END]},
     )
@@ -972,7 +1075,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     )
     assert not d2_served_start["whole"] and not d2_served_start["counts"]
     if of == "edge_heartbeat":
-        assert f"inst-next/{HB_PROC_B}" in d2_served_start["ended_by_force"]
+        assert f"inst-next/{_inv(HB_PROC_B)}" in d2_served_start["ended_by_force"]
         d2_no_start, _ = comparison_day.day(
             day2_lines, of, next_start, next_end, {**d2_served, "inst-next": [next_start]},
         )
@@ -1035,7 +1138,7 @@ def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
     # every such line fails closed with an unknown-word fault.
     for word in ("answered", "asked.retry", "asked.failed", "asked.unknown", "asked"):
         lines = [
-            _pass_line(START - HOUR, HB_PROC_A, instance="inst-a1"),
+            _systemd_start(START - HOUR, HB_PROC_A, "inst-a1"),
             *(
                 line.replace('"asked_end"', f'"{word}"')
                 for line in _served(HB_PROC_A, "edge_heartbeat", got=1200, instance="inst-a1", asked_end=3)
@@ -1234,14 +1337,15 @@ def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtu
     """Edge heartbeat days count owner refusals, retries, row_changed, unanswered,
     and normal pass-throughs apart without apart lines, fail on wrong ends and
     diffs, and follow the same per-process rules as settles."""
-    # Exact Go edge heartbeat totals format with held_back={}.
+    # Exact Go edge heartbeat totals format with systemd invocation id and held_back={}.
+    inv_a = _inv(HB_PROC_A)
     edge_line = (
-        f"node-a\t{_iso(START + MINUTE)}\tfastpath edge heartbeats total: "
+        f"node-a\t{_iso(START + MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_A} last=1 at_ms={START + MINUTE} '
         'totals={"arrived":4,"owner_refused":1,"same":3} held_back={}\n'
     )
     (proc, (parsed_line,)), = comparison_day.read([edge_line], "edge_heartbeat")[0].items()
-    assert proc == HB_PROC_A and parsed_line.instance == "node-a"
+    assert proc == inv_a and parsed_line.instance == "node-a"
     assert parsed_line.totals == {"arrived": 4, "owner_refused": 1, "same": 3}
 
     # Every non-wrong end written by heartbeat.go and heartbeat_compare.go is
@@ -1264,8 +1368,8 @@ def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtu
         "passed.usage_overflow": 1,
         "passed.other": 1,
     }
-    start_a = _pass_line(START - HOUR, HB_PROC_A, instance="inst-a1")
-    start_b = _pass_line(START + 2 * MINUTE, HB_PROC_B, instance="inst-b2")
+    start_a = _systemd_start(START - HOUR, HB_PROC_A, "inst-a1")
+    start_b = _systemd_start(START + 2 * MINUTE, HB_PROC_B, "inst-b2")
     raw_lines = _served(
         HB_PROC_A, "edge_heartbeat", had=50, got=1002, instance="inst-a1", held_back={},
         **{k.replace(".", "_"): v for k, v in apart_and_passed.items()},
@@ -1274,9 +1378,9 @@ def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtu
         start_a,
         *(line.replace('"passed_', '"passed.') for line in raw_lines),
     ]
-    # Add a second process that started within the day (counted from nothing)
-    # and drained with last=1, plus owner refusals that must not count toward
-    # the required thousand comparisons.
+    # Add a second process that started within the day (counted from zero, its
+    # first report included) and drained with last=1, plus owner refusals that
+    # must not count toward the required thousand comparisons.
     lines.extend([
         start_b,
         _line(START + 3 * MINUTE, HB_PROC_B, of="edge_heartbeat", instance="inst-b2", held_back={}, same=5, owner_refused=30),
@@ -1286,7 +1390,7 @@ def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert found["whole"] and found["counts"]
     assert found["wrong"] == {}
     assert found["apart"] == 0
-    assert found["compared"] == 1000 + 1
+    assert found["compared"] == 1000 + 6
     assert found["ends"]["same"] == 1002 + 6
     assert found["ends"]["owner_refused"] == 12 + 40
     for word, count in apart_and_passed.items():
@@ -1329,7 +1433,7 @@ def test_edge_heartbeat_ends_and_cli(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert any("after its last=1 line" in fault for fault in res_post["first_of_them"])
 
     impossible = (
-        f"inst-bad {_iso(START + MINUTE)} fastpath edge heartbeats total: "
+        f"inst-bad\t{_iso(START + MINUTE)}\t{_inv(HB_PROC_C)}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_C} last=1 at_ms={START + MINUTE} '
         'totals={"arrived":1,"same":2} held_back={}\n'
     )
@@ -1362,7 +1466,7 @@ def test_empty_or_out_of_window_served_fails_closed(
     refuses the day even when one node supplies 1,200 clean comparisons."""
     for of in ("heartbeat", "settle", "edge_heartbeat"):
         p_a = HB_PROC_A if of == "edge_heartbeat" else "a1"
-        starts = [_pass_line(START - HOUR, p_a, instance="inst-a1")] if of == "edge_heartbeat" else []
+        starts = [_systemd_start(START - HOUR, p_a, "inst-a1")] if of == "edge_heartbeat" else []
         clean = [*starts, *_served(p_a, of, got=1200, instance="inst-a1")]
         empty_res = _day(clean, of, served={})
         assert not empty_res["whole"] and not empty_res["counts"], of
@@ -1381,7 +1485,7 @@ def test_empty_or_out_of_window_served_fails_closed(
     # CLI refuses empty and out-of-window served files with exit 1 and whole=False.
     log = tmp_path / "hb.log"
     clean_hb = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="inst-a1"),
+        _systemd_start(START - HOUR, HB_PROC_A, "inst-a1"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="inst-a1", held_back={}),
     ]
     log.write_text("".join(clean_hb), encoding="utf-8")
@@ -1411,14 +1515,15 @@ def test_unknown_end_words_and_malformed_held_back_fail_closed() -> None:
     held_back) fail closed with clear messages, and the edge_heartbeat
     vocabulary matches the Go writer in fastpath/internal/edge."""
     # Exact reviewer reproducer: unknown word "differ" + malformed held_back={garbage}.
-    start_a = _pass_line(START - HOUR, HB_PROC_A, instance="inst-a1")
+    start_a = _systemd_start(START - HOUR, HB_PROC_A, "inst-a1")
+    inv_a = _inv(HB_PROC_A)
     bad_hb = [
         start_a,
-        f"inst-a1 {_iso(START - MINUTE)} fastpath edge heartbeats total: "
+        f"inst-a1\t{_iso(START - MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_A} last=0 at_ms={START - MINUTE} totals={{}} held_back={{}}\n',
-        f"inst-a1 {_iso(START + MINUTE)} fastpath edge heartbeats total: "
+        f"inst-a1\t{_iso(START + MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_A} last=0 at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}}\n',
-        f"inst-a1 {_iso(START + 2 * MINUTE)} fastpath edge heartbeats total: "
+        f"inst-a1\t{_iso(START + 2 * MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_A} last=1 at_ms={START + 2 * MINUTE} '
         'totals={"arrived":1201,"same":1200,"differ":1} held_back={garbage}\n',
     ]
@@ -2780,11 +2885,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
 
 HEARTBEAT_NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
-  AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs" OR jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: ")
+  AND ((labels."unit"="fastpath.service"
+    AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs" OR jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "))
+    OR (jsonPayload.SYSLOG_IDENTIFIER="systemd" AND jsonPayload.UNIT="fastpath.service" AND jsonPayload.MESSAGE:"Started fastpath.service"))
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
-  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload._SYSTEMD_INVOCATION_ID,jsonPayload.INVOCATION_ID,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
 """
 HEARTBEAT_SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
   --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
@@ -2818,8 +2924,12 @@ def test_the_runbooks_counted_day_of_heartbeats_is_held_whole() -> None:
         f"metric={comparison_day.METRIC['edge_heartbeat']}",
         comparison_day.DIFF_LINE["edge_heartbeat"],
         comparison_day.PASS_TOTAL_PREFIX["edge_heartbeat"],
+        "Started fastpath.service",
     ):
         assert f'jsonPayload.MESSAGE:"{name}"' in HEARTBEAT_NODES_LINES
+    assert 'jsonPayload.SYSLOG_IDENTIFIER="systemd"' in HEARTBEAT_NODES_LINES
+    assert 'jsonPayload.UNIT="fastpath.service"' in HEARTBEAT_NODES_LINES
+    assert "jsonPayload._SYSTEMD_INVOCATION_ID,jsonPayload.INVOCATION_ID" in HEARTBEAT_NODES_LINES
     assert "heartbeat_apart" not in HEARTBEAT_NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
@@ -2844,26 +2954,29 @@ def test_the_runbooks_counted_day_of_heartbeats_is_one_the_tool_reads(
     start = comparison_day.milliseconds("2026-12-23T00:00:00Z")
     end = start + DAY
 
-    def node_lines(node: str, process: str, pass_process: str) -> list[str]:
+    def node_lines(node: str, process: str, pass_process: str, invocation: str) -> list[str]:
         said = [(start - MINUTE, 1, 0, 0), (start + MINUTE, 2, 1, 0)]
         said += [(at, 600, 15, 0) for at in range(start + 5 * MINUTE, end, 5 * MINUTE)]
         said.append((end + MINUTE, 601, 15, 1))
         started_ms = start - HOUR
+        inv = _inv(invocation)
+        pre_pass = _pass_totals_json(1, status={"200": 1})
+        final_pass = _pass_totals_json(616, status={"200": 601, "409": 15})
         return [
             (
-                f"{node}\t{_iso(start - MINUTE)}\tfastpath edge heartbeat pass total: "
+                f"{node}\t{_iso(start - MINUTE)}\t{inv}\t\tfastpath edge heartbeat pass total: "
                 f"process={pass_process} started_ms={started_ms} last=0 at_ms={start - MINUTE} "
-                f"totals={_EMPTY_TIMING_TOTALS}\n"
+                f"totals={pre_pass}\n"
             ),
             *(
-                f"{node}\t{_iso(at)}\tfastpath edge heartbeats total: metric=edge_heartbeats process={process} last={last} "
+                f"{node}\t{_iso(at)}\t{inv}\t\tfastpath edge heartbeats total: metric=edge_heartbeats process={process} last={last} "
                 f'at_ms={at} totals={{"arrived":{same + refused},"owner_refused":{refused},"same":{same}}} held_back={{}}\n'
                 for at, same, refused, last in said
             ),
             (
-                f"{node}\t{_iso(end + MINUTE)}\tfastpath edge heartbeat pass total: "
+                f"{node}\t{_iso(end + MINUTE)}\t{inv}\t\tfastpath edge heartbeat pass total: "
                 f"process={pass_process} started_ms={started_ms} last=1 at_ms={end + MINUTE} "
-                f"totals={_EMPTY_TIMING_TOTALS}\n"
+                f"totals={final_pass}\n"
             ),
         ]
 
@@ -2895,7 +3008,10 @@ def test_the_runbooks_counted_day_of_heartbeats_is_one_the_tool_reads(
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     monkeypatch.chdir(tmp_path)
 
-    both = node_lines("tr-fastpath-19", HB_PROC_A, HB_PROC_C) + node_lines("tr-fastpath-20", HB_PROC_B, HB_PROC_D)
+    both = (
+        node_lines("tr-fastpath-19", HB_PROC_A, HB_PROC_C, "inv-node-19")
+        + node_lines("tr-fastpath-20", HB_PROC_B, HB_PROC_D, "inv-node-20")
+    )
     (tmp_path / "heartbeats.log").write_text("".join(both), encoding="utf-8")
 
     # Whole check prints whole when both files are non-empty and under limit,
@@ -2917,14 +3033,14 @@ def test_the_runbooks_counted_day_of_heartbeats_is_one_the_tool_reads(
     assert found["least"] == 1100 and found["ends"] == {"owner_refused": 30, "same": 1200}
 
     # A node that served within the day and whose lines are missing fails the day.
-    (tmp_path / "heartbeats.log").write_text("".join(node_lines("tr-fastpath-19", HB_PROC_A, HB_PROC_C)), encoding="utf-8")
+    (tmp_path / "heartbeats.log").write_text("".join(node_lines("tr-fastpath-19", HB_PROC_A, HB_PROC_C, "inv-node-19")), encoding="utf-8")
     assert comparison_day.main(words[2:]) == 1
     missing = json.loads(capsys.readouterr().out)
     assert not missing["whole"] and not missing["counts"]
 
     # A difference line within the day fails the day.
     diff_line = (
-        f"tr-fastpath-19\t{_iso(start + 10 * MINUTE)}\tfastpath.heartbeat_differs "
+        f"tr-fastpath-19\t{_iso(start + 10 * MINUTE)}\t{_inv('inv-node-19')}\t\tfastpath.heartbeat_differs "
         "authorization_id=gwa-1 seq=2 what=accept_vs_refuse edge_status=200 edge_reason=accepted "
         "python_status=409 python_reason=already_terminal trace=-\n"
     )
@@ -3235,8 +3351,10 @@ def test_runbook_heartbeat_route_ramp_gates_pipefail_and_rollback(tmp_path: Path
     assert split_disc_out["failed"] == [] and split_disc_out["throttled"] == 0
 
     # Execute paginated ceiling Monitoring block (token in private mktemp -d).
-    # Put the ceiling maximum (4,500) on page 2 so removing pagination fails, and
-    # also verify page 1 > page 2 so overwriting page 1 fails.
+    # Production returns all 1,440 aligned one-minute points of the requested
+    # 24-hour window in one series. Put the maximum (4,500) on page 2 so
+    # removing pagination fails, and verify page 1 > page 2 so overwriting
+    # page 1 fails.
     mon_dir = tmp_path / "hb_mon"
     mon_dir.mkdir()
     mon_bin = tmp_path / "hb_mon_bin"
@@ -3250,15 +3368,69 @@ def test_runbook_heartbeat_route_ramp_gates_pipefail_and_rollback(tmp_path: Path
     (mon_bin / "gcloud").chmod(0o755)
     (mon_bin / "curl").write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        "args = ' '.join(sys.argv[1:])\n"
-        "is_p2 = 'pageToken=p2' in args\n"
+        "import datetime as dt, json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "start_str = next(a.split('=', 1)[1] for a in args if a.startswith('interval.startTime='))\n"
+        "end_str = next(a.split('=', 1)[1] for a in args if a.startswith('interval.endTime='))\n"
+        "end_dt = dt.datetime.strptime(end_str, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.UTC)\n"
+        "start_dt = dt.datetime.strptime(start_str, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.UTC)\n"
+        "assert end_dt - start_dt == dt.timedelta(hours=24), (start_str, end_str)\n"
+        "is_p2 = any(a == 'pageToken=p2' for a in args)\n"
+        "mode = os.environ.get('CEIL_MODE', 'ok_two_pages')\n"
         "p1_val = os.environ.get('CEIL_P1', '1200')\n"
         "p2_val = os.environ.get('CEIL_P2', '4500')\n"
-        "if not is_p2:\n"
-        "    print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': p1_val}}]}], 'nextPageToken': 'p2'}))\n"
-        "else:\n"
-        "    print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': p2_val}}]}]}))\n",
+        "def pt(k, val, width_sec=60):\n"
+        "    t_end = end_dt - dt.timedelta(minutes=k)\n"
+        "    t_start = t_end - dt.timedelta(seconds=width_sec)\n"
+        "    return {'interval': {'startTime': t_start.strftime('%Y-%m-%dT%H:%M:%SZ'), 'endTime': t_end.strftime('%Y-%m-%dT%H:%M:%SZ')}, 'value': {'int64Value': str(val)}}\n"
+        "def series(points, extra=None):\n"
+        "    entry = {'metric': {'type': 'loadbalancing.googleapis.com/https/backend_request_count'}, 'resource': {'type': 'https_lb_rule', 'labels': {'project_id': 'quill-cloud-proxy'}}, 'metricKind': 'DELTA', 'valueType': 'INT64', 'points': points}\n"
+        "    if extra:\n"
+        "        entry.update(extra)\n"
+        "    return entry\n"
+        "if mode == 'ok_two_pages':\n"
+        "    if not is_p2:\n"
+        "        pts = [pt(0, p1_val)] + [pt(k, 100) for k in range(1, 1000)]\n"
+        "        print(json.dumps({'timeSeries': [series(pts)], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        pts = [pt(1000, p2_val)] + [pt(k, 100) for k in range(1001, 1440)]\n"
+        "        print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'finding_empty_p2':\n"
+        "    if not is_p2:\n"
+        "        print(json.dumps({'timeSeries': [series([pt(0, 4500)])], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        print('{}')\n"
+        "elif mode == 'full_p1_empty_p2':\n"
+        "    if not is_p2:\n"
+        "        pts = [pt(0, 4500)] + [pt(k, 100) for k in range(1, 1440)]\n"
+        "        print(json.dumps({'timeSeries': [series(pts)], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        print('{}')\n"
+        "elif mode == 'full_p1_empty_list_p2':\n"
+        "    if not is_p2:\n"
+        "        pts = [pt(0, 4500)] + [pt(k, 100) for k in range(1, 1440)]\n"
+        "        print(json.dumps({'timeSeries': [series(pts)], 'nextPageToken': 'p2'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'timeSeries': []}))\n"
+        "elif mode == 'missing_one_minute':\n"
+        "    pts = [pt(0, 4500)] + [pt(k, 100) for k in range(1, 1439)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'duplicate_minute':\n"
+        "    pts = [pt(0, 4500), pt(0, 4500)] + [pt(k, 100) for k in range(1, 1440)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'dup_replaces_missing':\n"
+        "    pts = [pt(0, 4500), pt(0, 100)] + [pt(k, 100) for k in range(1, 1439)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'out_of_window_minute':\n"
+        "    pts = [pt(0, 4500)] + [pt(k, 100) for k in range(1, 1439)] + [pt(1440, 100)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'wrong_interval_width':\n"
+        "    pts = [pt(0, 4500, width_sec=30)] + [pt(k, 100) for k in range(1, 1440)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts)]}))\n"
+        "elif mode == 'two_series':\n"
+        "    pts1 = [pt(k, 100) for k in range(0, 720)]\n"
+        "    pts2 = [pt(k, 4500 if k == 720 else 100) for k in range(720, 1440)]\n"
+        "    print(json.dumps({'timeSeries': [series(pts1), series(pts2)]}))\n",
         encoding="utf-8",
     )
     (mon_bin / "curl").chmod(0o755)
@@ -3267,6 +3439,26 @@ def test_runbook_heartbeat_route_ramp_gates_pipefail_and_rollback(tmp_path: Path
     assert ceil_p2_max.returncode == 0 and ceil_p2_max.stdout.strip() == "4500", ceil_p2_max.stdout + ceil_p2_max.stderr
     ceil_p1_max = subprocess.run([bash, "-c", ceiling_block], cwd=mon_dir, env={**mon_env, "CEIL_P1": "4500", "CEIL_P2": "1200"}, capture_output=True, text=True, check=False)  # noqa: S603
     assert ceil_p1_max.returncode == 0 and ceil_p1_max.stdout.strip() == "4500", ceil_p1_max.stdout + ceil_p1_max.stderr
+
+    for bad_mode, want_err in (
+        ("finding_empty_p2", "timeSeries"),
+        ("full_p1_empty_p2", "timeSeries"),
+        ("full_p1_empty_list_p2", "timeSeries"),
+        ("missing_one_minute", "1440 minutes"),
+        ("duplicate_minute", "duplicate minute"),
+        ("dup_replaces_missing", "duplicate minute"),
+        ("out_of_window_minute", "outside"),
+        ("wrong_interval_width", "one minute"),
+        ("two_series", "more than one timeSeries"),
+    ):
+        bad_ceil = subprocess.run(  # noqa: S603
+            [bash, "-c", ceiling_block],
+            cwd=mon_dir, env={**mon_env, "CEIL_MODE": bad_mode},
+            capture_output=True, text=True, check=False,
+        )
+        assert bad_ceil.returncode == 1, (bad_mode, bad_ceil.returncode, bad_ceil.stdout, bad_ceil.stderr)
+        assert bad_ceil.stdout.strip() == "", (bad_mode, bad_ceil.stdout)
+        assert want_err in bad_ceil.stderr, (bad_mode, bad_ceil.stderr)
 
     # Ceiling Monitoring responses with executionErrors, partialErrors, error,
     # or non-object bodies must fail closed (on page 1 or page 2).
@@ -4276,18 +4468,19 @@ def test_edge_heartbeat_requires_exact_go_record_format() -> None:
     """The edge heartbeat reader accepts only records shaped as the pinned Go
     writer emits them: 16 lowercase hex process id, mandatory held_back={},
     and full difference lines with sequence and verdict fields."""
-    pass_a = _pass_line(START - HOUR, HB_PROC_A, instance="node-a")
+    inv_a = _inv(HB_PROC_A)
+    start_a = _systemd_start(START - HOUR, HB_PROC_A, "node-a")
     clean_totals = _served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={})
-    clean = [pass_a, *clean_totals]
+    clean = [start_a, *clean_totals]
     clean_served = {"node-a": [START + MINUTE]}
     assert _day(clean, "edge_heartbeat", served=clean_served)["counts"]
 
     # A final last=1 report missing held_back={} cannot close a clean day.
     missing_hb_last = [
-        pass_a,
+        start_a,
         *clean_totals[:-1],
         (
-            f"node-a {_iso(END + MINUTE)} fastpath edge heartbeats total: "
+            f"node-a\t{_iso(END + MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
             f'metric=edge_heartbeats process={HB_PROC_A} last=1 at_ms={END + MINUTE} '
             'totals={"arrived":1200,"same":1200}\n'
         ),
@@ -4298,7 +4491,7 @@ def test_edge_heartbeat_requires_exact_go_record_format() -> None:
 
     # Whitespace inside held_back braces is also refused for edge_heartbeat.
     spaced_hb = [
-        pass_a,
+        start_a,
         *(line.replace("held_back={}", "held_back={ }") if i == 1 else line for i, line in enumerate(clean_totals)),
     ]
     res_spaced = _day(spaced_hb, "edge_heartbeat", served=clean_served)
@@ -4307,7 +4500,7 @@ def test_edge_heartbeat_requires_exact_go_record_format() -> None:
 
     # Non-16-hex process IDs (such as a1, 15 chars, 17 chars, or uppercase) fail closed.
     for bad_proc in ("a1", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF"):
-        bad_proc_lines = [pass_a, *(line.replace(f"process={HB_PROC_A}", f"process={bad_proc}") for line in clean_totals)]
+        bad_proc_lines = [start_a, *(line.replace(f"process={HB_PROC_A}", f"process={bad_proc}") for line in clean_totals)]
         res_proc = _day(bad_proc_lines, "edge_heartbeat", served=clean_served)
         assert not res_proc["whole"] and not res_proc["counts"], bad_proc
         assert res_proc["first_of_them"], bad_proc
@@ -4326,7 +4519,7 @@ def test_edge_heartbeat_requires_exact_go_record_format() -> None:
         "fastpath.heartbeat_differs authorization_id=x seq=1 what=accept_vs_refuse edge_status=200 edge_reason=accepted python_status=409 python_reason=already_terminal trace=- extra=1",
     ]
     for payload in bad_diffs:
-        bad_diff_line = f"node-a {_iso(END + 5 * MINUTE)} {payload}\n"
+        bad_diff_line = f"node-a\t{_iso(END + 5 * MINUTE)}\t{inv_a}\t\t{payload}\n"
         res_diff = _day([*clean, bad_diff_line], "edge_heartbeat", served=clean_served)
         assert not res_diff["whole"] and not res_diff["counts"], payload
         assert any("malformed fastpath.heartbeat_differs line" in f for f in res_diff["first_of_them"]), (payload, res_diff)
@@ -4336,14 +4529,14 @@ def test_edge_heartbeat_requires_exact_go_record_format() -> None:
     # cleanly without malformed faults; outside-day lines do not spoil the day,
     # while an in-day line fails with differs=1 and whole=True.
     valid_post_diffs = [
-        f"node-a {_iso(END + 5 * MINUTE)} fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=accept_vs_refuse edge_status=200 edge_reason=accepted python_status=409 python_reason=already_terminal trace=-\n",
-        f"node-a {_iso(END + 6 * MINUTE)} fastpath.heartbeat_differs authorization_id=gwa-2 seq=0 what=running_micro edge_status=200 edge_reason=accepted python_status=200 python_reason=accepted trace=0123456789abcdef0123456789abcdef reread=failed\n",
+        f"node-a\t{_iso(END + 5 * MINUTE)}\t{inv_a}\t\tfastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=accept_vs_refuse edge_status=200 edge_reason=accepted python_status=409 python_reason=already_terminal trace=-\n",
+        f"node-a\t{_iso(END + 6 * MINUTE)}\t{inv_a}\t\tfastpath.heartbeat_differs authorization_id=gwa-2 seq=0 what=running_micro edge_status=200 edge_reason=accepted python_status=200 python_reason=accepted trace=0123456789abcdef0123456789abcdef reread=failed\n",
     ]
     res_post_valid = _day([*clean, *valid_post_diffs], "edge_heartbeat", served=clean_served)
     assert res_post_valid["whole"] and res_post_valid["counts"] and res_post_valid["wrong"] == {}
 
     valid_in_day = (
-        f"node-a {_iso(START + 5 * MINUTE)} fastpath.heartbeat_differs authorization_id=gwa-3 seq=-1 "
+        f"node-a\t{_iso(START + 5 * MINUTE)}\t{inv_a}\t\tfastpath.heartbeat_differs authorization_id=gwa-3 seq=-1 "
         "what=refusal_reason edge_status=409 edge_reason=endpoint_mismatch python_status=409 "
         "python_reason=out_of_cohort trace=0123456789abcdef0123456789abcdef reread=failed\n"
     )
@@ -4364,10 +4557,10 @@ def test_optional_held_back_snapshots_sort_without_type_error() -> None:
 
     # On edge_heartbeat, the same pair must not raise TypeError either; it must
     # cleanly reject the line missing held_back={}.
-    pass_a = _pass_line(START - HOUR, HB_PROC_A, instance="node-a")
+    start_a = _systemd_start(START - HOUR, HB_PROC_A, "node-a")
     hb_with = _served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={})
     hb_missing = hb_with[1].replace(" held_back={}", "")
-    res_edge = _day([pass_a, *hb_with, hb_missing], "edge_heartbeat", served={"node-a": [START + MINUTE]})
+    res_edge = _day([start_a, *hb_with, hb_missing], "edge_heartbeat", served={"node-a": [START + MINUTE]})
     assert not res_edge["whole"] and not res_edge["counts"]
     assert any("missing held_back={}" in f for f in res_edge["first_of_them"]), res_edge
 
@@ -4376,18 +4569,18 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     """A replacement process reporting totals={} held_back={} cannot cover an
     earlier served request from a process that died before its first report;
     the missing process counts as a forced stop requiring explanation by
-    node and process id."""
+    node and invocation id."""
     node_a = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
     ]
-    dead_proc = "1111111111111111"
-    dead_key = f"node-b/{dead_proc}"
+    dead_inv = _inv("dead-idle-1")
+    dead_key = f"node-b/{dead_inv}"
     # Node B starts, serves at START + 1 min, dies before its first report, and
     # its replacement starts at START + 90 s and reports totals={} held_back={}.
     idle_b = [
-        _pass_line(START, dead_proc, instance="node-b"),
-        _pass_line(START + 90_000, HB_PROC_B, instance="node-b"),
+        _systemd_start(START, dead_inv, "node-b"),
+        _systemd_start(START + 90_000, HB_PROC_B, "node-b"),
         *(
             _line(at, HB_PROC_B, of="edge_heartbeat", instance="node-b", held_back={})
             for at in (START + 2 * MINUTE, *range(START + 7 * MINUTE, END, 5 * MINUTE), END + MINUTE)
@@ -4398,10 +4591,10 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     assert not found["whole"] and not found["counts"]
     assert found["ended_by_force"] == {dead_key: START + MINUTE}
     assert found["unexplained"] == [dead_key]
-    assert found["first_of_them"] == [f"instance node-b process {dead_proc} served at {START + MINUTE} with no totals line"]
+    assert found["first_of_them"] == [f"instance node-b process {dead_inv} served at {START + MINUTE} with no totals line"]
 
     # Naming only the node does not clear the missing process; naming node and
-    # process id clears it while still counting it toward the five-stop limit.
+    # invocation id clears it while still counting it toward the five-stop limit.
     bare_node = _day([*node_a, *idle_b], "edge_heartbeat", explained=("node-b",), served=served)
     assert not bare_node["whole"] and not bare_node["counts"]
     assert bare_node["unexplained"] == [dead_key]
@@ -4417,12 +4610,12 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     six_names: list[str] = []
     for idx in range(6):
         inst = f"node-b{idx}"
-        dead_i = f"{idx + 100:016x}"
+        dead_i = _inv(f"dead-six-{idx}")
         proc = f"{idx + 10:016x}"
         six_names.append(f"{inst}/{dead_i}")
         six_served[inst] = [START + MINUTE]
-        six_idle_lines.append(_pass_line(START, dead_i, instance=inst))
-        six_idle_lines.append(_pass_line(START + 90_000, proc, instance=inst))
+        six_idle_lines.append(_systemd_start(START, dead_i, inst))
+        six_idle_lines.append(_systemd_start(START + 90_000, proc, inst))
         six_idle_lines.extend(
             _line(at, proc, of="edge_heartbeat", instance=inst, held_back={})
             for at in (START + 2 * MINUTE, *range(START + 7 * MINUTE, END, 5 * MINUTE), END + MINUTE)
@@ -4434,8 +4627,8 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     # Even if the replacement later serves a request of its own within ten
     # minutes, the earlier dead process still requires explanation.
     later_busy_b = [
-        _pass_line(START, dead_proc, instance="node-b"),
-        _pass_line(START + 90_000, HB_PROC_B, instance="node-b"),
+        _systemd_start(START, dead_inv, "node-b"),
+        _systemd_start(START + 90_000, HB_PROC_B, "node-b"),
         _line(START + 2 * MINUTE, HB_PROC_B, of="edge_heartbeat", instance="node-b", held_back={}),
         *(
             _line(at, HB_PROC_B, of="edge_heartbeat", instance="node-b", held_back={}, same=1)
@@ -4454,7 +4647,7 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     # An idle carryover process from before the day (zero arrivals during the
     # day) also cannot cover a served request in the day.
     carryover_idle_b = [
-        _pass_line(START - HOUR, HB_PROC_C, instance="node-b"),
+        _systemd_start(START - HOUR, HB_PROC_C, "node-b"),
         *(
             _line(at, HB_PROC_C, of="edge_heartbeat", instance="node-b", held_back={}, same=50)
             for at in (START - MINUTE, START + 2 * MINUTE, *range(START + 7 * MINUTE, END, 5 * MINUTE), END + MINUTE)
@@ -4462,14 +4655,12 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
     ]
     res_carryover = _day([*node_a, *carryover_idle_b], "edge_heartbeat", served=served)
     assert not res_carryover["whole"] and not res_carryover["counts"]
-    assert res_carryover["first_of_them"] == [
-        f"instance node-b process {HB_PROC_C} served at {START + MINUTE} with no totals line"
-    ]
+    assert any("served at least 1 sampled requests" in f for f in res_carryover["first_of_them"]), res_carryover
 
     # Control: a process that flushes totals={} at the exact same millisecond as
     # t and then reports arrived=1 a minute later covers t cleanly.
     same_ms_b = [
-        _pass_line(START + 30_000, HB_PROC_D, instance="node-b"),
+        _systemd_start(START + 30_000, HB_PROC_D, "node-b"),
         _line(START + MINUTE, HB_PROC_D, of="edge_heartbeat", instance="node-b", held_back={}),
         *(
             _line(at, HB_PROC_D, of="edge_heartbeat", instance="node-b", held_back={}, same=1)
@@ -4484,13 +4675,14 @@ def test_replacement_idle_process_cannot_conceal_missing_process() -> None:
 def test_busy_replacement_cannot_conceal_missing_process() -> None:
     """A busy replacement process cannot conceal a process that served a
     sampled request and died before reporting. Both edge_heartbeat and settle
-    tie sampled requests to process lifetimes from the journal's start lines."""
+    tie sampled requests to systemd invocation lives."""
     noon = START + 12 * HOUR
-    p1 = "1111111111111111"
+    inv1 = _inv("busy-dead-1")
+    inv2 = _inv("busy-repl-2")
     p2 = "2222222222222222"
     q2 = "3333333333333333"
     node_a = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
     ]
     served = {
@@ -4499,61 +4691,64 @@ def test_busy_replacement_cannot_conceal_missing_process() -> None:
     }
 
     for replacement_same in (1, 50):
+        # Pass totals (p2) and heartbeat totals (q2) have distinct Go hex ids
+        # and share systemd invocation id inv2.
         node_b = [
-            _pass_line(noon - 5_000, p1, instance="node-b"),
-            _pass_line(noon + 25_000, p2, instance="node-b"),
-            _line(noon + 75_000, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=replacement_same),
+            _systemd_start(noon - 5_000, inv1, "node-b"),
+            _systemd_start(noon + 25_000, inv2, "node-b"),
+            _pass_line(noon + 25_000, p2, instance="node-b", invocation=inv2),
+            _line(noon + 75_000, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=replacement_same),
             *(
-                _line(at, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=replacement_same)
+                _line(at, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=replacement_same)
                 for at in range(noon + 5 * MINUTE, END, 5 * MINUTE)
             ),
-            _line(END + MINUTE, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=replacement_same),
+            _line(END + MINUTE, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=replacement_same),
         ]
         found = _day([*node_a, *node_b], "edge_heartbeat", served=served)
         assert not found["whole"] and not found["counts"], replacement_same
-        assert found["ended_by_force"] == {f"node-b/{p1}": noon}
-        assert found["unexplained"] == [f"node-b/{p1}"]
-        assert found["first_of_them"] == [f"instance node-b process {p1} served at {noon} with no totals line"]
+        assert found["ended_by_force"] == {f"node-b/{inv1}": noon}
+        assert found["unexplained"] == [f"node-b/{inv1}"]
+        assert found["first_of_them"] == [f"instance node-b process {inv1} served at {noon} with no totals line"]
 
         bare = _day([*node_a, *node_b], "edge_heartbeat", explained=("node-b",), served=served)
         assert not bare["whole"] and not bare["counts"]
-        assert bare["unexplained"] == [f"node-b/{p1}"]
+        assert bare["unexplained"] == [f"node-b/{inv1}"]
 
-        explained = _day([*node_a, *node_b], "edge_heartbeat", explained=(f"node-b/{p1}",), served=served)
+        explained = _day([*node_a, *node_b], "edge_heartbeat", explained=(f"node-b/{inv1}",), served=served)
         assert explained["whole"] and explained["counts"]
-        assert explained["ended_by_force"] == {f"node-b/{p1}": noon}
+        assert explained["ended_by_force"] == {f"node-b/{inv1}": noon}
         assert explained["unexplained"] == []
 
     # Missing the dead process's start line fails closed and cannot be cleared.
     no_p1_start = [
-        _pass_line(noon + 25_000, p2, instance="node-b"),
-        _line(noon + 75_000, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=1),
+        _systemd_start(noon + 25_000, inv2, "node-b"),
+        _line(noon + 75_000, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=1),
         *(
-            _line(at, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=1)
+            _line(at, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=1)
             for at in range(noon + 5 * MINUTE, END, 5 * MINUTE)
         ),
-        _line(END + MINUTE, q2, of="edge_heartbeat", instance="node-b", held_back={}, same=1),
+        _line(END + MINUTE, q2, of="edge_heartbeat", instance="node-b", held_back={}, invocation=inv2, same=1),
     ]
-    missing_start = _day([*node_a, *no_p1_start], "edge_heartbeat", explained=("node-b", f"node-b/{p1}"), served=served)
+    missing_start = _day([*node_a, *no_p1_start], "edge_heartbeat", explained=("node-b", f"node-b/{inv1}"), served=served)
     assert not missing_start["whole"] and not missing_start["counts"]
     assert any("with no process start line" in fault for fault in missing_start["first_of_them"])
 
-    # Settle with pass-total start lines catches the same busy-replacement case.
+    # Settle with systemd invocation ids catches the same busy-replacement case.
     settle_a = [
-        _pass_line(START - HOUR, HB_PROC_A, of="settle", instance="node-a"),
-        *_served(HB_PROC_A, "settle", got=1200, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "settle", got=1200, instance="node-a", invocation=HB_PROC_A),
     ]
     settle_b = [
-        _pass_line(noon - 5_000, p1, of="settle", instance="node-b"),
-        _pass_line(noon + 25_000, p2, of="settle", instance="node-b"),
-        _line(noon + 75_000, p2, of="settle", instance="node-b", same=1),
-        *(_line(at, p2, of="settle", instance="node-b", same=1) for at in range(noon + 5 * MINUTE, END, 5 * MINUTE)),
-        _line(END + MINUTE, p2, of="settle", instance="node-b", same=1),
+        _systemd_start(noon - 5_000, inv1, "node-b"),
+        _systemd_start(noon + 25_000, inv2, "node-b"),
+        _line(noon + 75_000, p2, of="settle", instance="node-b", invocation=inv2, same=1),
+        *(_line(at, p2, of="settle", instance="node-b", invocation=inv2, same=1) for at in range(noon + 5 * MINUTE, END, 5 * MINUTE)),
+        _line(END + MINUTE, p2, of="settle", instance="node-b", invocation=inv2, same=1),
     ]
     settle_found = _day([*settle_a, *settle_b], "settle", served=served)
     assert not settle_found["whole"] and not settle_found["counts"]
-    assert settle_found["ended_by_force"] == {f"node-b/{p1}": noon}
-    assert settle_found["unexplained"] == [f"node-b/{p1}"]
+    assert settle_found["ended_by_force"] == {f"node-b/{inv1}": noon}
+    assert settle_found["unexplained"] == [f"node-b/{inv1}"]
 
 
 def test_six_crashes_on_one_node_fail_even_when_all_explained() -> None:
@@ -4561,7 +4756,7 @@ def test_six_crashes_on_one_node_fail_even_when_all_explained() -> None:
     restarts, produce six distinct forced-stop entries and fail section 8.1's
     five-process limit even when every process is explained."""
     node_a = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
     ]
 
@@ -4571,20 +4766,22 @@ def test_six_crashes_on_one_node_fail_even_when_all_explained() -> None:
         dead_keys: list[str] = []
         for idx in range(count):
             base_t = START + (idx + 1) * HOUR
-            dead_id = f"aa{idx:014x}"
+            dead_inv = _inv(f"crash-dead-{idx}")
+            clean_inv = _inv(f"crash-clean-{idx}")
             clean_pass_id = f"bb{idx:014x}"
             clean_hb_id = f"cc{idx:014x}"
-            dead_keys.append(f"node-b/{dead_id}")
-            lines.append(_pass_line(base_t, dead_id, instance="node-b"))
+            dead_keys.append(f"node-b/{dead_inv}")
+            lines.append(_systemd_start(base_t, dead_inv, "node-b"))
             node_b_served.append(base_t + 10_000)
             # Independently observed clean restart between crashes.
             restart_t = base_t + 2 * MINUTE
             end_t = base_t + 5 * MINUTE
             lines.extend([
-                _pass_line(restart_t, clean_pass_id, instance="node-b"),
-                _line(restart_t + MINUTE, clean_hb_id, of="edge_heartbeat", instance="node-b", held_back={}, same=5),
-                _line(end_t, clean_hb_id, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=6),
-                _pass_line(end_t, clean_pass_id, started_ms=restart_t, last=1, instance="node-b"),
+                _systemd_start(restart_t, clean_inv, "node-b"),
+                _pass_line(restart_t, clean_pass_id, instance="node-b", invocation=clean_inv, passes=0),
+                _line(restart_t + MINUTE, clean_hb_id, of="edge_heartbeat", instance="node-b", held_back={}, invocation=clean_inv, same=5),
+                _line(end_t, clean_hb_id, last=1, of="edge_heartbeat", instance="node-b", held_back={}, invocation=clean_inv, same=6),
+                _pass_line(end_t, clean_pass_id, started_ms=restart_t, last=1, instance="node-b", invocation=clean_inv, passes=6),
             ])
             node_b_served.append(restart_t + 30_000)
         return lines, {"node-a": [START + MINUTE], "node-b": node_b_served}, dead_keys
@@ -4635,7 +4832,7 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
         served = {"node-a": [END - 3 * MINUTE]}
         if of == "edge_heartbeat":
             for started_at in (END - 5 * MINUTE, START - HOUR):
-                lines = [_pass_line(started_at, proc, instance="node-a"), *last_five_totals]
+                lines = [_systemd_start(started_at, proc, "node-a"), *last_five_totals]
                 found = _day(lines, of, served=served)
                 assert not found["whole"] and not found["counts"], (of, started_at)
                 assert any("no totals line reported from" in f for f in found["first_of_them"]), found
@@ -4646,11 +4843,11 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
 
     # First five minutes only (closed with last=1 at START + 5m) also fails.
     first_five = [
-        _pass_line(START, HB_PROC_A, instance="node-a"),
+        _systemd_start(START, HB_PROC_A, "node-a"),
         _line(START, HB_PROC_A, of="edge_heartbeat", instance="node-a", held_back={}),
         _line(START + 4 * MINUTE, HB_PROC_A, of="edge_heartbeat", instance="node-a", held_back={}, same=1200),
         _line(START + 5 * MINUTE, HB_PROC_A, last=1, of="edge_heartbeat", instance="node-a", held_back={}, same=1200),
-        _pass_line(START + 5 * MINUTE, HB_PROC_A, started_ms=START, last=1, instance="node-a"),
+        _pass_line(START + 5 * MINUTE, HB_PROC_A, started_ms=START, last=1, instance="node-a", passes=1200),
     ]
     res_first_five = _day(first_five, "edge_heartbeat", served={"node-a": [START + 2 * MINUTE]})
     assert not res_first_five["whole"] and not res_first_five["counts"]
@@ -4659,15 +4856,15 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
     # Mid-day 15-minute blackout between two clean processes fails.
     mid = START + 12 * HOUR
     gap_lines = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         _line(START - MINUTE, HB_PROC_A, of="edge_heartbeat", instance="node-a", held_back={}),
         *(
             _line(at, HB_PROC_A, of="edge_heartbeat", instance="node-a", held_back={}, same=600)
             for at in range(START + 5 * MINUTE, mid, 5 * MINUTE)
         ),
         _line(mid, HB_PROC_A, last=1, of="edge_heartbeat", instance="node-a", held_back={}, same=600),
-        _pass_line(mid, HB_PROC_A, started_ms=START - HOUR, last=1, instance="node-a"),
-        _pass_line(mid + 15 * MINUTE, HB_PROC_B, instance="node-a"),
+        _pass_line(mid, HB_PROC_A, started_ms=START - HOUR, last=1, instance="node-a", passes=600),
+        _systemd_start(mid + 15 * MINUTE, HB_PROC_B, "node-a"),
         _line(mid + 15 * MINUTE, HB_PROC_B, of="edge_heartbeat", instance="node-a", held_back={}),
         *(
             _line(at, HB_PROC_B, of="edge_heartbeat", instance="node-a", held_back={}, same=600)
@@ -4681,7 +4878,7 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
 
     # Per-process start, carryover, and end bounds while node-a covers the full day.
     node_a = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
     ]
     base_served = {"node-a": [START + MINUTE]}
@@ -4689,16 +4886,16 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
 
     # Report at start + 10m passes; start + 10m + 1ms fails.
     exact_start_b = [
-        _pass_line(proc_start, HB_PROC_B, instance="node-b"),
+        _systemd_start(proc_start, HB_PROC_B, "node-b"),
         _line(proc_start + 10 * MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=2),
-        _pass_line(proc_start + 10 * MINUTE, HB_PROC_B, started_ms=proc_start, last=1, instance="node-b"),
+        _pass_line(proc_start + 10 * MINUTE, HB_PROC_B, started_ms=proc_start, last=1, instance="node-b", passes=2),
     ]
     assert _day([*node_a, *exact_start_b], "edge_heartbeat", served=base_served)["counts"]
 
     late_start_b = [
-        _pass_line(proc_start, HB_PROC_B, instance="node-b"),
+        _systemd_start(proc_start, HB_PROC_B, "node-b"),
         _line(proc_start + 10 * MINUTE + 1, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=2),
-        _pass_line(proc_start + 10 * MINUTE + 1, HB_PROC_B, started_ms=proc_start, last=1, instance="node-b"),
+        _pass_line(proc_start + 10 * MINUTE + 1, HB_PROC_B, started_ms=proc_start, last=1, instance="node-b", passes=2),
     ]
     res_late_start = _day([*node_a, *late_start_b], "edge_heartbeat", served=base_served)
     assert not res_late_start["whole"] and not res_late_start["counts"]
@@ -4706,9 +4903,9 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
 
     # Carryover process started before S - 10m with no pre-S baseline report fails.
     missing_pre_b = [
-        _pass_line(START - HOUR, HB_PROC_C, instance="node-b"),
+        _systemd_start(START - HOUR, HB_PROC_C, "node-b"),
         _line(START + 2 * MINUTE, HB_PROC_C, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=5),
-        _pass_line(START + 2 * MINUTE, HB_PROC_C, started_ms=START - HOUR, last=1, instance="node-b"),
+        _pass_line(START + 2 * MINUTE, HB_PROC_C, started_ms=START - HOUR, last=1, instance="node-b", passes=5),
     ]
     res_missing_pre = _day([*node_a, *missing_pre_b], "edge_heartbeat", served=base_served)
     assert not res_missing_pre["whole"] and not res_missing_pre["counts"]
@@ -4717,23 +4914,23 @@ def test_partial_day_and_uncovered_process_lifetimes_fail() -> None:
     # Process whose totals stop more than 10m before its pass-total end fails
     # both for last=1 and for an explained forced stop.
     early_last_b = [
-        _pass_line(proc_start, HB_PROC_D, instance="node-b"),
+        _systemd_start(proc_start, HB_PROC_D, "node-b"),
         _line(proc_start + 2 * MINUTE, HB_PROC_D, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=2),
-        _pass_line(proc_start + 13 * MINUTE, HB_PROC_D, started_ms=proc_start, last=1, instance="node-b"),
+        _pass_line(proc_start + 13 * MINUTE, HB_PROC_D, started_ms=proc_start, last=1, instance="node-b", passes=2),
     ]
     res_early_last = _day([*node_a, *early_last_b], "edge_heartbeat", served=base_served)
     assert not res_early_last["whole"] and not res_early_last["counts"]
     assert any("has no report within 600000 ms" in f for f in res_early_last["first_of_them"])
 
     silent_forced_b = [
-        _pass_line(proc_start, HB_PROC_D, instance="node-b"),
+        _systemd_start(proc_start, HB_PROC_D, "node-b"),
         _line(proc_start + 2 * MINUTE, HB_PROC_D, last=0, of="edge_heartbeat", instance="node-b", held_back={}, same=2),
-        _pass_line(proc_start + 13 * MINUTE, HB_PROC_D, started_ms=proc_start, last=0, instance="node-b"),
+        _pass_line(proc_start + 13 * MINUTE, HB_PROC_D, started_ms=proc_start, last=0, instance="node-b", passes=2),
     ]
     res_silent_forced = _day(
         [*node_a, *silent_forced_b],
         "edge_heartbeat",
-        explained=(f"node-b/{HB_PROC_D}",),
+        explained=(f"node-b/{_inv(HB_PROC_D)}",),
         served=base_served,
     )
     assert not res_silent_forced["whole"] and not res_silent_forced["counts"]
@@ -4751,7 +4948,7 @@ def test_impossible_go_counts_above_int64_and_open_last_report_fail() -> None:
     # while exact INT64_MAX (2**63 - 1) is accepted.
     for of in ("edge_heartbeat", "settle"):
         proc = HB_PROC_A if of == "edge_heartbeat" else "a1"
-        starts = [_pass_line(START - HOUR, proc, of=of, instance="node-a")] if of == "edge_heartbeat" else []
+        starts = [_systemd_start(START - HOUR, proc, "node-a")] if of == "edge_heartbeat" else []
         overflow_lines = [
             *starts,
             _line(START - MINUTE, proc, of=of, instance="node-a"),
@@ -4781,12 +4978,13 @@ def test_impossible_go_counts_above_int64_and_open_last_report_fail() -> None:
         assert res_max["whole"] and res_max["counts"], of
 
     # Out-of-range at_ms and edge_heartbeat diff seq also fail closed.
+    inv_a = _inv(HB_PROC_A)
     base_hb = [
-        _pass_line(START - HOUR, HB_PROC_A, instance="node-a"),
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
         *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
     ]
     bad_at_ms = (
-        f"node-a {_iso(END + MINUTE)} fastpath edge heartbeats total: "
+        f"node-a\t{_iso(END + MINUTE)}\t{inv_a}\t\tfastpath edge heartbeats total: "
         f'metric=edge_heartbeats process={HB_PROC_A} last=0 at_ms={over_int64} totals={{"arrived":1200,"same":1200}} held_back={{}}\n'
     )
     res_bad_at = _day([*base_hb, bad_at_ms], "edge_heartbeat", served={"node-a": [START + MINUTE]})
@@ -4802,7 +5000,7 @@ def test_impossible_go_counts_above_int64_and_open_last_report_fail() -> None:
     # across edge_heartbeat, settle, and heartbeat, while a balanced last=1 passes.
     for of in ("edge_heartbeat", "settle", "heartbeat"):
         proc = HB_PROC_A if of == "edge_heartbeat" else "a1"
-        starts = [_pass_line(START - HOUR, proc, instance="node-a")] if of == "edge_heartbeat" else []
+        starts = [_systemd_start(START - HOUR, proc, "node-a")] if of == "edge_heartbeat" else []
         clean = [*starts, *_served(proc, of, got=1200, instance="node-a")]
         open_last = [
             *clean,
@@ -4822,9 +5020,516 @@ def test_impossible_go_counts_above_int64_and_open_last_report_fail() -> None:
     # An in-day last=1 line with one open arrival on a second process also fails.
     in_day_open_last = [
         *base_hb,
-        _pass_line(START + HOUR, HB_PROC_B, instance="node-b"),
+        _systemd_start(START + HOUR, HB_PROC_B, "node-b"),
         _line(START + HOUR + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", held_back={}, same=5, open_=1),
     ]
     res_in_day = _day(in_day_open_last, "edge_heartbeat", served={"node-a": [START + MINUTE]})
     assert not res_in_day["whole"] and not res_in_day["counts"]
     assert any("has 1 open at its last=1 line" in f for f in res_in_day["first_of_them"])
+
+
+def test_invocation_id_identity_faults() -> None:
+    """Missing or malformed systemd invocation ids, one id on two nodes, one id
+    with two start lines, multiple startless lives on one node, or a startless
+    life logging after a later start are all faults."""
+    inv_a = _inv(HB_PROC_A)
+    inv_b = _inv(HB_PROC_B)
+    base = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
+    ]
+    served = {"node-a": [START + MINUTE]}
+    assert _day(base, "edge_heartbeat", served=served)["counts"]
+
+    # Process line missing invocation column (old 3-column TSV format) fails.
+    three_col = (
+        f"node-b\t{_iso(START + MINUTE)}\tfastpath edge heartbeats total: "
+        f'metric=edge_heartbeats process={HB_PROC_B} last=1 at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}}\n'
+    )
+    res_3col = _day([*base, three_col], "edge_heartbeat", served=served)
+    assert not res_3col["whole"] and not res_3col["counts"]
+    assert any("missing its invocation id column" in f for f in res_3col["first_of_them"]), res_3col
+
+    # Process line with empty col 3, or id placed in col 4, or both cols populated fails.
+    msg_b = (
+        f"fastpath edge heartbeats total: metric=edge_heartbeats process={HB_PROC_B} "
+        f'last=1 at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}}'
+    )
+    for bad_line, want in (
+        (f"node-b\t{_iso(START + MINUTE)}\t\t\t{msg_b}\n", "missing _SYSTEMD_INVOCATION_ID"),
+        (f"node-b\t{_iso(START + MINUTE)}\t\t{inv_b}\t{msg_b}\n", "missing _SYSTEMD_INVOCATION_ID"),
+        (f"node-b\t{_iso(START + MINUTE)}\t{inv_b}\t{inv_b}\t{msg_b}\n", "both invocation id columns"),
+    ):
+        res = _day([*base, bad_line], "edge_heartbeat", served=served)
+        assert not res["whole"] and not res["counts"], bad_line
+        assert any(want in f for f in res["first_of_them"]), (bad_line, res["first_of_them"])
+
+    # Malformed invocation ids on process lines and systemd start lines fail.
+    for bad_inv in ("short", "a" * 31, "a" * 33, "A" * 32, "g" + "0" * 31):
+        bad_proc = f"node-b\t{_iso(START + MINUTE)}\t{bad_inv}\t\t{msg_b}\n"
+        res_p = _day([*base, bad_proc], "edge_heartbeat", served=served)
+        assert not res_p["whole"] and any("malformed invocation id" in f for f in res_p["first_of_them"]), bad_inv
+
+        bad_start = f"node-b\t{_iso(START + MINUTE)}\t\t{bad_inv}\tStarted fastpath.service - node.\n"
+        res_s = _day([*base, bad_start], "edge_heartbeat", served=served)
+        assert not res_s["whole"] and any("malformed invocation id" in f for f in res_s["first_of_them"]), bad_inv
+
+    # Systemd start line missing INVOCATION_ID, carrying _SYSTEMD_INVOCATION_ID,
+    # missing node, or invalid timestamp all fail.
+    for bad_start, want in (
+        (f"node-b\t{_iso(START + MINUTE)}\t\t\tStarted fastpath.service - node.\n", "missing INVOCATION_ID"),
+        (f"node-b\t{_iso(START + MINUTE)}\t{inv_b}\t\tStarted fastpath.service - node.\n", "missing INVOCATION_ID"),
+        (f"\t{_iso(START + MINUTE)}\t\t{inv_b}\tStarted fastpath.service - node.\n", "has no node"),
+        (f"node-b\tnot-a-time\t\t{inv_b}\tStarted fastpath.service - node.\n", "invalid timestamp"),
+    ):
+        res = _day([*base, bad_start], "edge_heartbeat", served=served)
+        assert not res["whole"] and any(want in f for f in res["first_of_them"]), (bad_start, res["first_of_them"])
+
+    # One invocation id appearing on two nodes is a fault.
+    two_nodes = [
+        *base,
+        _line(START + 2 * MINUTE, HB_PROC_A, last=0, of="edge_heartbeat", instance="node-b", invocation=inv_a, same=5),
+    ]
+    res_two_nodes = _day(two_nodes, "edge_heartbeat", served=served)
+    assert not res_two_nodes["whole"] and not res_two_nodes["counts"]
+    assert any("more than one node" in f for f in res_two_nodes["first_of_them"]), res_two_nodes
+
+    # One invocation id with two systemd start lines is a fault.
+    two_starts = [*base, _systemd_start(START - 30 * MINUTE, inv_a, "node-a")]
+    res_two_starts = _day(two_starts, "edge_heartbeat", served=served)
+    assert not res_two_starts["whole"] and not res_two_starts["counts"]
+    assert any("more than one start line" in f for f in res_two_starts["first_of_them"]), res_two_starts
+
+    # Two lives on one node without systemd start lines fail.
+    two_startless = [
+        *base,
+        _line(START - MINUTE, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=1),
+        _line(START + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=2),
+        _line(START - MINUTE, HB_PROC_C, last=0, of="edge_heartbeat", instance="node-b", same=1),
+        _line(START + 2 * MINUTE, HB_PROC_C, last=1, of="edge_heartbeat", instance="node-b", same=2),
+    ]
+    res_startless = _day(two_startless, "edge_heartbeat", served=served)
+    assert not res_startless["whole"] and any("multiple lives without a systemd start line" in f for f in res_startless["first_of_them"])
+
+    # Startless pre-read life writing a line at or after a later systemd start fails.
+    late_startless = [
+        *base,
+        _line(START - MINUTE, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=1),
+        _systemd_start(START + 2 * MINUTE, HB_PROC_C, "node-b"),
+        _line(START + 3 * MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=2),
+        _line(START + 3 * MINUTE, HB_PROC_C, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_late = _day(late_startless, "edge_heartbeat", served=served)
+    assert not res_late["whole"] and any("at or after the next systemd start" in f for f in res_late["first_of_them"])
+
+    # Settle with 5-column invocation ids enforces the same identity rules.
+    settle_inv = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "settle", got=1200, instance="node-a", invocation=HB_PROC_A),
+    ]
+    assert _day(settle_inv, "settle", served=served)["counts"]
+    res_settle_dup = _day([*settle_inv, _systemd_start(START - 30 * MINUTE, HB_PROC_A, "node-a")], "settle", served=served)
+    assert not res_settle_dup["whole"] and any("more than one start line" in f for f in res_settle_dup["first_of_them"])
+
+
+def test_crash_across_midnight_and_silent_life_are_forced_stops() -> None:
+    """A process whose last line is before START while its replacement starts
+    inside the day overlaps [START, END) and counts as a forced stop, as does
+    an in-day life that wrote no line at all."""
+    node_a = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
+    ]
+    old_inv = _inv("midnight-old")
+    new_inv = _inv("midnight-new")
+    new_proc = "2222222222222222"
+    old_key = f"node-b/{old_inv}"
+
+    # Exact finding case: last balanced heartbeat and pass reports at 23:59:30
+    # without last=1, crashes at 00:00:10 after an unsampled request, and its
+    # replacement starts at 00:00:20 and serves normally. Test both without a
+    # start line (started before the read) and with a pre-midnight start line.
+    for include_old_start in (False, True):
+        old_start = [_systemd_start(START - 8 * MINUTE, old_inv, "node-b")] if include_old_start else []
+        node_b = [
+            *old_start,
+            _pass_line(START - 30_000, HB_PROC_B, started_ms=START - HOUR, last=0, instance="node-b", invocation=old_inv, passes=50),
+            _line(START - 30_000, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", invocation=old_inv, same=50),
+            _systemd_start(START + 20_000, new_inv, "node-b"),
+            _line(START + MINUTE, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=10),
+            *(_line(at, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=20) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
+            _line(END + MINUTE, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=21),
+        ]
+        served = {"node-a": [START + MINUTE], "node-b": [START + 40_000]}
+        unexplained = _day([*node_a, *node_b], "edge_heartbeat", served=served)
+        assert not unexplained["whole"] and not unexplained["counts"], include_old_start
+        assert unexplained["ended_by_force"] == {old_key: START - 30_000}, unexplained
+        assert unexplained["unexplained"] == [old_key]
+
+        explained = _day([*node_a, *node_b], "edge_heartbeat", explained=(old_key,), served=served)
+        assert explained["whole"] and explained["counts"], include_old_start
+        assert explained["ended_by_force"] == {old_key: START - 30_000}
+        assert explained["unexplained"] == []
+
+    # Six midnight-crossing crashes exceed the limit of five even when all explained.
+    six_lines = list(node_a)
+    six_served = {"node-a": [START + MINUTE]}
+    six_keys: list[str] = []
+    for idx in range(6):
+        inst = f"node-m{idx}"
+        o_inv = _inv(f"mid-old-{idx}")
+        n_inv = _inv(f"mid-new-{idx}")
+        o_proc = f"aa{idx:014x}"
+        n_proc = f"bb{idx:014x}"
+        six_keys.append(f"{inst}/{o_inv}")
+        six_served[inst] = [START + 40_000]
+        six_lines.extend([
+            _line(START - 30_000, o_proc, last=0, of="edge_heartbeat", instance=inst, invocation=o_inv, same=50),
+            _systemd_start(START + 20_000, n_inv, inst),
+            _line(START + MINUTE, n_proc, of="edge_heartbeat", instance=inst, invocation=n_inv, same=5),
+            *(_line(at, n_proc, of="edge_heartbeat", instance=inst, invocation=n_inv, same=6) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
+            _line(END + MINUTE, n_proc, of="edge_heartbeat", instance=inst, invocation=n_inv, same=7),
+        ])
+    res_six = _day(six_lines, "edge_heartbeat", explained=tuple(six_keys), served=six_served)
+    assert not res_six["whole"] and not res_six["counts"]
+    assert res_six["first_of_them"] == ["6 processes were ended by force, more than 5"]
+
+    # Control: replacement starting before START (or at exact START) means the
+    # old life ended before [START, END) and requires no explanation.
+    for repl_at in (START - 10_000, START):
+        pre_crash_b = [
+            _line(START - 30_000, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", invocation=old_inv, same=50),
+            _systemd_start(repl_at, new_inv, "node-b"),
+            _line(START + MINUTE, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=10),
+            *(_line(at, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=20) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
+            _line(END + MINUTE, new_proc, of="edge_heartbeat", instance="node-b", invocation=new_inv, same=21),
+        ]
+        res_pre = _day([*node_a, *pre_crash_b], "edge_heartbeat", served={"node-a": [START + MINUTE], "node-b": [START + 40_000]})
+        assert res_pre["whole"] and res_pre["counts"] and res_pre["ended_by_force"] == {}, repl_at
+
+    # A life that started in the day and wrote no line at all (nor served any
+    # sampled request) is still a forced stop requiring explanation.
+    noon = START + 12 * HOUR
+    silent_inv = _inv("silent-life")
+    after_inv = _inv("after-silent")
+    silent_key = f"node-b/{silent_inv}"
+    silent_b = [
+        _systemd_start(noon, silent_inv, "node-b"),
+        _systemd_start(noon + 35_000, after_inv, "node-b"),
+        _line(noon + MINUTE, new_proc, last=1, of="edge_heartbeat", instance="node-b", invocation=after_inv, same=1),
+    ]
+    res_silent = _day([*node_a, *silent_b], "edge_heartbeat", served={"node-a": [START + MINUTE]})
+    assert not res_silent["whole"] and not res_silent["counts"]
+    assert res_silent["ended_by_force"] == {silent_key: noon}
+    assert res_silent["unexplained"] == [silent_key]
+
+    res_silent_ok = _day([*node_a, *silent_b], "edge_heartbeat", explained=(silent_key,), served={"node-a": [START + MINUTE]})
+    assert res_silent_ok["whole"] and res_silent_ok["counts"]
+    assert res_silent_ok["ended_by_force"] == {silent_key: noon}
+
+    # A silent life with pass totals more than ten minutes after start fails even if explained.
+    silent_long = [
+        _systemd_start(noon, silent_inv, "node-b"),
+        _pass_line(noon + 11 * MINUTE, HB_PROC_C, started_ms=noon, last=0, instance="node-b", invocation=silent_inv, passes=0),
+    ]
+    res_silent_long = _day([*node_a, *silent_long], "edge_heartbeat", explained=(silent_key,), served={"node-a": [START + MINUTE]})
+    assert not res_silent_long["whole"] and any("has no report within 600000 ms" in f for f in res_silent_long["first_of_them"])
+
+
+def test_in_day_start_counts_from_zero_and_post_day_start_counts_for_nothing() -> None:
+    """A life that began in the day counts from zero with its first report
+    included; a life that began at or after END counts for nothing, faults and
+    failures included."""
+    # Exact finding 4: 999 comparisons elsewhere + new in-day process whose sole
+    # last=1 report has one clean comparison reaches 1,000 and counts.
+    node_a_999 = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1001, instance="node-a", held_back={}),
+    ]
+    served = {"node-a": [START + MINUTE]}
+    assert _day(node_a_999, "edge_heartbeat", served=served)["compared"] == 999
+
+    sole_in_day_b = [
+        _systemd_start(START + 10 * MINUTE, HB_PROC_B, "node-b"),
+        _line(START + 11 * MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+        _pass_line(START + 11 * MINUTE, HB_PROC_B, started_ms=START + 10 * MINUTE, last=1, instance="node-b", passes=1),
+    ]
+    res_1000 = _day([*node_a_999, *sole_in_day_b], "edge_heartbeat", served=served)
+    assert res_1000["whole"] and res_1000["counts"] and res_1000["compared"] == 1000
+
+    # Control: a life begun before START with only one in-day line cannot prove
+    # that comparison happened after START, so it contributes 0 to compared.
+    carryover_sole_b = [
+        _systemd_start(START - HOUR, HB_PROC_B, "node-b"),
+        _line(START - MINUTE, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=50),
+        _line(START + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=51),
+        _pass_line(START + MINUTE, HB_PROC_B, started_ms=START - HOUR, last=1, instance="node-b", passes=51),
+    ]
+    res_999 = _day([*node_a_999, *carryover_sole_b], "edge_heartbeat", served=served)
+    assert res_999["whole"] and not res_999["counts"] and res_999["compared"] == 999
+
+    # Exact finding 5: replacement starting at END + 2m reporting failed.busy at
+    # END + 3m (and a life starting at exact END with failures, diffs, malformed
+    # totals, and no last=1) counts for nothing.
+    node_a_1200 = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
+    ]
+    post_busy = [
+        _systemd_start(END + 2 * MINUTE, HB_PROC_B, "node-b"),
+        _line(END + 3 * MINUTE, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", failed_busy=1).replace('"failed_busy"', '"failed.busy"'),
+    ]
+    res_post_busy = _day([*node_a_1200, *post_busy], "edge_heartbeat", served=served)
+    assert res_post_busy["whole"] and res_post_busy["counts"]
+    assert res_post_busy["wrong"] == {} and res_post_busy["faults"] == 0 and res_post_busy["ended_by_force"] == {}
+
+    inv_c = _inv(HB_PROC_C)
+    at_end_everything = [
+        _systemd_start(END, HB_PROC_C, "node-c"),
+        _line(END + MINUTE, HB_PROC_C, last=0, of="edge_heartbeat", instance="node-c", failed_busy=1, differs=1).replace('"failed_busy"', '"failed.busy"'),
+        _diff("gwa-after-end", "edge_heartbeat", instance="node-c", at=END + MINUTE, invocation=inv_c),
+        f"node-c\t{_iso(END + 2 * MINUTE)}\t{inv_c}\t\tfastpath edge heartbeats total: metric=edge_heartbeats process={HB_PROC_C} last=0 at_ms={END + 2 * MINUTE} totals={{not-json}} held_back={{}}\n",
+    ]
+    res_at_end = _day([*node_a_1200, *at_end_everything], "edge_heartbeat", served=served)
+    assert res_at_end["whole"] and res_at_end["counts"]
+    assert res_at_end["wrong"] == {} and res_at_end["faults"] == 0 and res_at_end["ended_by_force"] == {}
+
+    # Control: a life starting 1 ms before END IS judged and fails on failed.busy.
+    before_end_busy = [
+        _systemd_start(END - 1, HB_PROC_D, "node-d"),
+        _line(END + 3 * MINUTE, HB_PROC_D, last=1, of="edge_heartbeat", instance="node-d", failed_busy=1).replace('"failed_busy"', '"failed.busy"'),
+    ]
+    res_before_end = _day([*node_a_1200, *before_end_busy], "edge_heartbeat", served=served)
+    assert not res_before_end["counts"] and res_before_end["wrong"] == {"failed.busy": 1}
+
+
+def test_sampled_requests_and_pass_totals_catch_missing_comparisons() -> None:
+    """Cumulative arrivals must account for each life's sampled requests (with a
+    1 s margin on periodic lines and none at last=1), and at last=1 of both
+    comparison and pass totals, arrivals must agree with pass totals as far as
+    both count the same requests."""
+    noon = START + 12 * HOUR
+    node_a = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
+    ]
+    base_served = {"node-a": [START + MINUTE]}
+
+    # Exact must-fix 2 scenario: two sampled heartbeats at 12:00 and 12:00:40,
+    # pass totals close with 2 completed 200s, heartbeat totals close with 1.
+    node_b_both = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _pass_line(noon + 50_000, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, passes=2),
+        _line(noon + 50_000, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_both = _day([*node_a, *node_b_both], "edge_heartbeat", served={**base_served, "node-b": [noon, noon + 40_000]})
+    assert not res_both["whole"] and not res_both["counts"]
+    assert any("served at least 2 sampled requests" in f for f in res_both["first_of_them"]), res_both
+    assert any("arrived 1 at last=1 does not match pass totals 2" in f for f in res_both["first_of_them"]), res_both
+
+    # Sampled-request check alone (no pass totals) catches 2 samples vs 1 arrival.
+    node_b_samples_only = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _line(noon + 50_000, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_samples = _day([*node_a, *node_b_samples_only], "edge_heartbeat", served={**base_served, "node-b": [noon, noon + 40_000]})
+    assert not res_samples["whole"] and any("served at least 2 sampled requests" in f for f in res_samples["first_of_them"])
+
+    # Periodic last=0 1-second margin: 500 ms after 2nd sample allows arrived=1
+    # when last=1 closes at arrived=2; 1,000 ms after 2nd sample fails; last=1
+    # 500 ms after 2nd sample leaves nothing out and fails.
+    skew_ok = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _line(noon + 40_500, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=1),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=2),
+    ]
+    assert _day([*node_a, *skew_ok], "edge_heartbeat", served={**base_served, "node-b": [noon, noon + 40_000]})["counts"]
+
+    skew_exact_1s_fail = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _line(noon + 41_000, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=1),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=2),
+    ]
+    res_1s = _day([*node_a, *skew_exact_1s_fail], "edge_heartbeat", served={**base_served, "node-b": [noon, noon + 40_000]})
+    assert not res_1s["whole"] and any("served at least 2 sampled requests" in f for f in res_1s["first_of_them"])
+
+    last_no_skew_fail = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _line(noon + 40_500, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_last_skew = _day([*node_a, *last_no_skew_fail], "edge_heartbeat", served={**base_served, "node-b": [noon, noon + 40_000]})
+    assert not res_last_skew["whole"] and any("served at least 2 sampled requests" in f for f in res_last_skew["first_of_them"])
+
+    # Carryover process subtracts its pre-day baseline arrived count.
+    for final_same, expect_ok in ((51, False), (52, True)):
+        carry = [
+            _systemd_start(START - HOUR, HB_PROC_B, "node-b"),
+            _line(START - MINUTE, HB_PROC_B, last=0, of="edge_heartbeat", instance="node-b", same=50),
+            _line(START + 2 * MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=final_same),
+        ]
+        res_carry = _day([*node_a, *carry], "edge_heartbeat", served={**base_served, "node-b": [START + 10_000, START + 20_000]})
+        assert res_carry["counts"] is expect_ok, final_same
+
+    # Pass-totals cross-check alone (no sampled requests on node-b) for edge_heartbeat:
+    # arrived == passes passes; arrived < passes or arrived > passes fails; and
+    # pass last=0 exceeding comp last=1 arrived also fails.
+    for arrived_same, pass_count, expect_ok in ((2, 2, True), (1, 2, False), (3, 2, False)):
+        hb_pair = [
+            _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+            _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=arrived_same),
+            _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, passes=pass_count),
+        ]
+        res_pair = _day([*node_a, *hb_pair], "edge_heartbeat", served=base_served)
+        assert res_pair["counts"] is expect_ok, (arrived_same, pass_count)
+        if not expect_ok:
+            assert any("does not match pass totals" in f for f in res_pair["first_of_them"]), res_pair
+
+    pass_open_over = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+        _pass_line(noon + 30_000, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, passes=2),
+    ]
+    res_open_over = _day([*node_a, *pass_open_over], "edge_heartbeat", served=base_served)
+    assert not res_open_over["whole"] and any("is less than pass totals" in f for f in res_open_over["first_of_them"])
+
+    # Settle with invocation ids: settlePasses counts sync/older/boot settles too,
+    # so arrived - answered <= passes passes, while arrived - answered > passes fails.
+    settle_a = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "settle", got=1200, instance="node-a", invocation=HB_PROC_A),
+    ]
+    for same_n, answered_n, pass_n, expect_pass_fault in (
+        (2, 0, 2, False),
+        (2, 0, 5, False),
+        (5, 0, 4, True),
+        (4, 1, 4, False),
+    ):
+        ends_kw = {"same": same_n, **({"answered": answered_n} if answered_n else {})}
+        settle_b = [
+            _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+            _line(noon + MINUTE, HB_PROC_B, last=1, of="settle", instance="node-b", invocation=HB_PROC_B, **ends_kw),
+            _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=1, of="settle", instance="node-b", invocation=HB_PROC_B, passes=pass_n),
+        ]
+        res_s = _day([*settle_a, *settle_b], "settle", served=base_served)
+        has_pass_fault = any("more than pass totals" in f for f in res_s["first_of_them"])
+        assert has_pass_fault is expect_pass_fault, (same_n, answered_n, pass_n, res_s)
+        if not expect_pass_fault and not answered_n:
+            assert res_s["whole"] and res_s["counts"], (same_n, pass_n, res_s)
+
+
+def test_pass_totals_validation_matches_go_writer() -> None:
+    """Pass totals are validated against fastpath/internal/edge/pass_timing.go:
+    exact bucket names, status keys, per-line invariants, monotonicity, and
+    impossible step deltas."""
+    edge_dir = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    pass_go = (edge_dir / "pass_timing.go").read_text(encoding="utf-8")
+    pass_test_go = (edge_dir / "pass_timing_test.go").read_text(encoding="utf-8")
+
+    # Pin PASS_ADDED_BUCKETS to addedBuckets in pass_timing.go.
+    buckets_match = re.search(r"addedBuckets\s*=\s*\[\]string\{([^}]+)\}", pass_go)
+    assert buckets_match is not None
+    go_buckets = set(re.findall(r'"([^"]+)"', buckets_match.group(1)))
+    assert comparison_day.PASS_ADDED_BUCKETS == go_buckets
+
+    # Pin _REAL_HB_TIMING_TOTALS to wantHB2 in pass_timing_test.go.
+    flat_go_test = pass_test_go.replace("` +\n\t\t\t\t`", "")
+    assert _REAL_HB_TIMING_TOTALS in flat_go_test
+
+    base = [
+        _systemd_start(START - HOUR, HB_PROC_A, "node-a"),
+        *_served(HB_PROC_A, "edge_heartbeat", got=1200, instance="node-a", held_back={}),
+    ]
+    served = {"node-a": [START + MINUTE]}
+    noon = START + 12 * HOUR
+
+    # Real Go test snapshots (wantHB2 and wantAuth2 with aborted=1, cut=2, status none) pass.
+    want_auth2 = (
+        '{"passes":3,"aborted":1,"cut":2,'
+        '"added":{"le_5ms":2,"le_10ms":0,"le_25ms":1,"le_50ms":0,"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},'
+        '"status":{"200":1,"402":1,"none":1}}'
+    )
+    assert want_auth2 in flat_go_test
+    for raw_ok, arrived_n in ((_REAL_HB_TIMING_TOTALS, 2), (want_auth2, 3)):
+        ok_b = [
+            _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+            _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, raw_totals=raw_ok),
+            _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=arrived_n),
+        ]
+        res_ok = _day([*base, *ok_b], "edge_heartbeat", served=served)
+        assert res_ok["whole"] and res_ok["counts"], (raw_ok, res_ok)
+
+    # Reject the old invented 7-bucket fixture, the finding's impossible line,
+    # bad keys/buckets/status entries, and broken per-line sum/bound invariants.
+    old_seven_buckets = (
+        '{"passes":0,"aborted":0,"cut":0,'
+        '"added":{"0-5ms":0,"5-10ms":0,"10-20ms":0,"20-50ms":0,"50-100ms":0,"100-200ms":0,"200ms+":0},"status":{}}'
+    )
+    valid_zero_added = '{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0}'
+    valid_one_added = '{"le_5ms":1,"le_10ms":0,"le_25ms":0,"le_50ms":0,"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0}'
+    bad_payloads = [
+        (old_seven_buckets, "bad added buckets"),
+        ('{"passes":0,"aborted":1,"cut":0,"added":{},"status":{}}', "bad added buckets"),
+        (f'{{"passes":0,"aborted":1,"cut":0,"added":{valid_zero_added},"status":{{}}}}', "aborted exceeds answered passes"),
+        (f'{{"passes":1,"aborted":1,"cut":1,"added":{valid_one_added},"status":{{"none":1}}}}', "aborted exceeds answered passes"),
+        (f'{{"passes":1,"aborted":0,"cut":1,"added":{valid_one_added},"status":{{"200":1}}}}', "cut exceeds aborted plus status none"),
+        (f'{{"passes":2,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"200":2}}}}', "added buckets do not sum to passes"),
+        (f'{{"passes":1,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"200":2}}}}', "status counts do not sum to passes"),
+        (f'{{"passes":1,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"200":1,"503":0}}}}', "bad status entry"),
+        (f'{{"passes":1,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"99":1}}}}', "bad status entry"),
+        (f'{{"passes":1,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"1000":1}}}}', "bad status entry"),
+        (f'{{"passes":1,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"ok":1}}}}', "bad status entry"),
+        (f'{{"passes":0,"aborted":0,"cut":0,"added":{valid_zero_added},"status":{{}},"extra":0}}', "unexpected keys"),
+        (f'{{"passes":-1,"aborted":0,"cut":0,"added":{valid_zero_added},"status":{{}}}}', "bad passes count"),
+        (f'{{"passes":true,"aborted":0,"cut":0,"added":{valid_one_added},"status":{{"200":1}}}}', "bad passes count"),
+        ("{not-json}", "not valid JSON"),
+    ]
+    for raw_bad, want in bad_payloads:
+        bad_b = [
+            _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+            _pass_line(noon, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, raw_totals=raw_bad),
+            _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+        ]
+        res_bad = _day([*base, *bad_b], "edge_heartbeat", served=served)
+        assert not res_bad["whole"] and not res_bad["counts"], raw_bad
+        assert any(want in f for f in res_bad["first_of_them"]), (raw_bad, res_bad["first_of_them"])
+
+    # Non-monotonic pass totals across lines fail.
+    non_mono = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _pass_line(noon, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, passes=2),
+        _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, passes=1),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_mono = _day([*base, *non_mono], "edge_heartbeat", served=served)
+    assert not res_mono["whole"] and any("pass totals count less" in f for f in res_mono["first_of_them"])
+
+    # Two individually valid monotonic lines with an impossible step delta fail:
+    # pass 1 was status="none" (not cut), pass 2 was status=200 (not aborted),
+    # yet cut increased by 1 (dc=1 > da + dn = 0).
+    bad_step = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _pass_line(noon, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, passes=1, aborted=0, cut=0, status={"none": 1}),
+        _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, passes=2, aborted=0, cut=1, status={"200": 1, "none": 1}),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=2),
+    ]
+    res_step = _day([*base, *bad_step], "edge_heartbeat", served=served)
+    assert not res_step["whole"] and any("impossible pass totals step" in f for f in res_step["first_of_them"])
+
+    # A pass totals line after last=1 fails, as do conflicting started_ms or process tags.
+    after_last = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _pass_line(noon, HB_PROC_C, started_ms=noon - MINUTE, last=1, instance="node-b", invocation=HB_PROC_B, passes=1),
+        _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, passes=1),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_after = _day([*base, *after_last], "edge_heartbeat", served=served)
+    assert not res_after["whole"] and any("pass totals line" in f and "after its last=1" in f for f in res_after["first_of_them"])
+
+    conflict_started = [
+        _systemd_start(noon - MINUTE, HB_PROC_B, "node-b"),
+        _pass_line(noon, HB_PROC_C, started_ms=noon - MINUTE, last=0, instance="node-b", invocation=HB_PROC_B, passes=1),
+        _pass_line(noon + MINUTE, HB_PROC_C, started_ms=noon - 30_000, last=1, instance="node-b", invocation=HB_PROC_B, passes=1),
+        _line(noon + MINUTE, HB_PROC_B, last=1, of="edge_heartbeat", instance="node-b", same=1),
+    ]
+    res_started = _day([*base, *conflict_started], "edge_heartbeat", served=served)
+    assert not res_started["whole"] and any("conflicting started_ms" in f for f in res_started["first_of_them"])

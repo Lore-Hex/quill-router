@@ -178,7 +178,9 @@ def _backend_group_region(group: str) -> str | None:
     return None
 
 
-def _backend_regions(backend: dict[str, Any]) -> set[str] | None:
+def _backend_regions(backend: Any) -> set[str] | None:
+    if not isinstance(backend, dict):
+        return None
     entries = backend.get("backends", [])
     if not isinstance(entries, list) or not entries:
         return None

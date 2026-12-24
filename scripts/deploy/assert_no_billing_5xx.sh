@@ -103,6 +103,9 @@ if [ "${HEARTBEAT_ROUTE_TIMEOUT_SECONDS}" -gt "${EDGE_ROUTE_TIMEOUT_SECONDS}" ];
 fi
 LOG_INGESTION_GRACE_SECONDS=20
 LOG_GRACE_SECONDS="${TR_BILLING_5XX_LOG_GRACE_SECONDS:-$((EDGE_ROUTE_TIMEOUT_SECONDS + LOG_INGESTION_GRACE_SECONDS))}"
+# Match rollout.sh's --timeout: a request starting earlier than this before
+# SINCE cannot still be running at SINCE on this service.
+SERVICE_REQUEST_TIMEOUT_SECONDS="${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}"
 # A count that is not a whole number would make the retry test below an
 # error, which `if` reads as false, and the loop would retry until the job's
 # timeout. Refuse it at once instead.
@@ -143,6 +146,17 @@ case "${LOG_GRACE_SECONDS}" in
     ;;
 esac
 LOG_GRACE_SECONDS="$((10#${LOG_GRACE_SECONDS}))"
+case "${SERVICE_REQUEST_TIMEOUT_SECONDS}" in
+  '' | *[!0-9]*)
+    echo "billing-path 5xx gate: TR_CLOUD_RUN_TIMEOUT_SECONDS must be a positive whole number; failing closed" >&2
+    exit 1
+    ;;
+esac
+SERVICE_REQUEST_TIMEOUT_SECONDS="$((10#${SERVICE_REQUEST_TIMEOUT_SECONDS}))"
+if [ "${SERVICE_REQUEST_TIMEOUT_SECONDS}" -le 0 ]; then
+  echo "billing-path 5xx gate: TR_CLOUD_RUN_TIMEOUT_SECONDS must be a positive whole number; failing closed" >&2
+  exit 1
+fi
 
 if [ "${TR_BILLING_5XX_GATE_SKIP:-false}" = "true" ]; then
   echo "hotfix mode: skipping historical billing-path 5xx gate for ${REGION}"
@@ -167,10 +181,11 @@ LINE_CUTOFF="${window#* }"
 # Give request logs time to become queryable before deciding the rollout is clean.
 sleep "${LOG_GRACE_SECONDS}"
 
-revision_scope="resource.type=\"cloud_run_revision\"
+revision_base_scope="resource.type=\"cloud_run_revision\"
 resource.labels.service_name=\"${SERVICE}\"
 resource.labels.location=\"${REGION}\"
-resource.labels.revision_name=\"${REVISION}\"
+resource.labels.revision_name=\"${REVISION}\""
+revision_scope="${revision_base_scope}
 timestamp>=\"${SINCE}\""
 request_scope="${revision_scope}
 timestamp<=\"${CUTOFF}\""
@@ -221,6 +236,7 @@ line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.l
 echo '[]' >"${work}/requests_read.json"
 echo '[]' >"${work}/edge_promoted.json"
 echo '[]' >"${work}/requests.json"
+echo '[]' >"${work}/pre_overlap_read.json"
 echo '[]' >"${work}/overlap_read.json"
 echo '[]' >"${work}/edge_overlap_503s.json"
 echo '[]' >"${work}/overlap.json"
@@ -256,15 +272,7 @@ check_edge_billing_5xx() {
     return 0
   fi
   local edge_query edge_overlap_scope edge_cr_scope pre_since edge_attempt=0 edge_new_count edge_count edge_cr_cutoff latest_edge_end trace_clause edge_cr_chunk_count edge_overlap_count edge_report edge_status
-  if ! pre_since="$(python3 -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-from billing_5xx_lease_headroom import format_timestamp_ns, parse_timestamp_ns
-since_ns = parse_timestamp_ns(sys.argv[2])
-if since_ns is None:
-    raise SystemExit(1)
-print(format_timestamp_ns(since_ns - int(sys.argv[3], 10) * 1_000_000_000))
-' "${SCRIPT_DIR}" "${SINCE}" "${EDGE_ROUTE_TIMEOUT_SECONDS}")"; then
+  if ! pre_since="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --before "${SINCE}" "${EDGE_ROUTE_TIMEOUT_SECONDS}")"; then
     echo "billing-path 5xx gate could not compute pre-window overlap start for ${REGION} before ${SINCE}; failing closed"
     return 1
   fi
@@ -488,7 +496,11 @@ recheck_edge_billing_5xx() {
 
 CANDIDATE_503_COUNT=0
 check_candidate_designed_503s() {
-  local attempt=0 confirmations=0 count report status attempt_line_cutoff line_query line_count latest_end overlap_count waiting
+  local attempt=0 confirmations=0 count report status attempt_line_cutoff line_query line_count pre_since_cr pre_overlap_new_count pre_overlap_count latest_end overlap_count waiting
+  if ! pre_since_cr="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --before "${SINCE}" "${SERVICE_REQUEST_TIMEOUT_SECONDS}")"; then
+    echo "billing-path 5xx gate could not compute pre-window overlap start for ${REGION} revision ${REVISION} before ${SINCE}; failing closed"
+    return 1
+  fi
   while :; do
     if [ "${attempt}" -gt 0 ] || [ "${confirmations}" -gt 0 ]; then
       if ! check_candidate_immediate_5xx; then
@@ -552,6 +564,37 @@ ${line_filter}"
       echo "billing-path 5xx gate: ${line_count} mark lines in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
       return 1
     fi
+    # A 503 that started before SINCE and was still running at SINCE is never
+    # judged here, but a mark read in [SINCE, ...] may be that earlier
+    # request's. Read those too, bounded below by the service request timeout,
+    # so such a mark is ambiguous and excuses neither.
+    if ! gcloud logging read "${revision_base_scope}
+timestamp>=\"${pre_since_cr}\"
+timestamp<\"${SINCE}\"
+${lease_503_shape}" \
+      --project="${PROJECT_ID}" \
+      --limit="${LEASE_503_LIMIT}" \
+      --order=desc \
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/pre_overlap_read.new.json"; then
+      echo "billing-path 5xx gate could not read pre-window overlapping 503 request logs in ${REGION} revision ${REVISION} before ${SINCE}; failing closed"
+      return 1
+    fi
+    if ! pre_overlap_new_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/pre_overlap_read.new.json")"; then
+      echo "billing-path 5xx gate could not read pre-window overlapping 503 request logs in ${REGION} revision ${REVISION} before ${SINCE}; failing closed"
+      return 1
+    fi
+    if [ "${pre_overlap_new_count}" -ge "${LEASE_503_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${pre_overlap_new_count} pre-window overlapping 503s in ${REGION} revision ${REVISION} before ${SINCE} reach the read limit; cannot pair them all"
+      return 1
+    fi
+    if ! keep_seen pre_overlap_read || ! pre_overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/pre_overlap_read.json")"; then
+      echo "billing-path 5xx gate could not read pre-window overlapping 503 request logs in ${REGION} revision ${REVISION} before ${SINCE}; failing closed"
+      return 1
+    fi
+    if [ "${pre_overlap_count}" -ge "${LEASE_503_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${pre_overlap_count} pre-window overlapping 503s in ${REGION} revision ${REVISION} before ${SINCE} reach the read limit; cannot pair them all"
+      return 1
+    fi
     # A request that started after the cutoff is not judged here, but a mark read
     # for a request still running at the cutoff may be the later one's. Read those
     # too, so such a mark is ambiguous and excuses neither.
@@ -580,7 +623,7 @@ ${lease_503_shape}" \
         return 1
       fi
     fi
-    if ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen "${work}/overlap_read.json" "${work}/edge_overlap_503s.json" >"${work}/overlap.json"; then
+    if ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen "${work}/pre_overlap_read.json" "${work}/overlap_read.json" "${work}/edge_overlap_503s.json" >"${work}/overlap.json"; then
       echo "billing-path 5xx gate could not merge overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
       return 1
     fi

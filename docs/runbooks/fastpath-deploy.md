@@ -1764,8 +1764,9 @@ Before each step:
     test -s "$work/token.txt" || exit 1
     token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
     test -n "$token" || exit 1
-    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    times="$(python3 -c 'import datetime as d; end = d.datetime.now(d.timezone.utc); print((end - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    start_time="${times%% *}"
+    end_time="${times#* }"
     : > "$work/ceiling_pages.jsonl"
     page_token=""
     while :; do
@@ -1782,7 +1783,7 @@ Before each step:
         --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
         --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se '
+      (set -o pipefail; jq -se --arg prev_token "$page_token" '
         if length != 1 or (.[0] | type != "object") then
           ("monitoring response is not one JSON object\n" | halt_error(1))
         else .[0] |
@@ -1796,6 +1797,10 @@ Before each step:
             ("monitoring response carries unreachable (partial results)\n" | halt_error(1))
           elif (.timeSeries != null and (.timeSeries | type != "array")) then
             ("monitoring response timeSeries is not an array\n" | halt_error(1))
+          elif ($prev_token != "" and ((.timeSeries | type != "array") or (.timeSeries | length == 0))) then
+            ("monitoring response missing timeSeries after nextPageToken\n" | halt_error(1))
+          elif ((.timeSeries | type == "array") and (.timeSeries | length > 1)) then
+            ("monitoring response returned more than one timeSeries\n" | halt_error(1))
           elif (.nextPageToken != null and (.nextPageToken | type != "string")) then
             ("monitoring response nextPageToken is not a string\n" | halt_error(1))
           else true end
@@ -1804,14 +1809,73 @@ Before each step:
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
     done
-    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | if length == 0 then ("monitoring ceiling read returned no points\n" | halt_error(1)) else max end' "$work/ceiling_pages.jsonl") || exit 1
+    (set -o pipefail; python3 -c '
+  import datetime as dt, json, re, sys
+  start = dt.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+  end = dt.datetime.strptime(sys.argv[2], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+  if end - start != dt.timedelta(hours=24):
+      raise SystemExit("monitoring ceiling interval is not 24 hours")
+  expected = {end - dt.timedelta(minutes=k) for k in range(1440)}
+  ts_re = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.0{1,9})?Z$")
+  def parse_ts(raw):
+      m = ts_re.fullmatch(raw) if isinstance(raw, str) else None
+      if not m:
+          raise SystemExit(f"monitoring ceiling point has invalid timestamp: {raw!r}")
+      return dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+  seen = set()
+  peak = None
+  series_id = None
+  with open(sys.argv[3], encoding="utf-8") as handle:
+      for line in handle:
+          page = json.loads(line)
+          series = page.get("timeSeries") or []
+          if len(series) > 1:
+              raise SystemExit("monitoring ceiling read returned more than one timeSeries")
+          for entry in series:
+              if not isinstance(entry, dict):
+                  raise SystemExit("monitoring ceiling timeSeries entry is not an object")
+              ident = (entry.get("metric"), entry.get("resource"), entry.get("metricKind"), entry.get("valueType"))
+              if series_id is None:
+                  series_id = ident
+              elif ident != series_id:
+                  raise SystemExit("monitoring ceiling pages returned different timeSeries")
+              points = entry.get("points")
+              if not isinstance(points, list) or not points:
+                  raise SystemExit("monitoring ceiling timeSeries has no points")
+              for pt in points:
+                  iv = pt.get("interval") if isinstance(pt, dict) else None
+                  val = pt.get("value") if isinstance(pt, dict) else None
+                  if not isinstance(iv, dict) or not isinstance(val, dict):
+                      raise SystemExit("monitoring ceiling point missing interval or value")
+                  end_raw = iv.get("endTime")
+                  pt_end = parse_ts(end_raw)
+                  pt_start = parse_ts(iv.get("startTime"))
+                  if pt_end - pt_start != dt.timedelta(minutes=1):
+                      raise SystemExit("monitoring ceiling point interval is not one minute")
+                  if pt_end not in expected:
+                      raise SystemExit(f"monitoring ceiling point outside requested 24h window: {end_raw!r}")
+                  if pt_end in seen:
+                      raise SystemExit(f"monitoring ceiling read has duplicate minute: {end_raw!r}")
+                  seen.add(pt_end)
+                  raw_n = val.get("int64Value")
+                  if not isinstance(raw_n, str) or not re.fullmatch(r"0|[1-9][0-9]*", raw_n):
+                      raise SystemExit(f"monitoring ceiling point has invalid int64Value: {raw_n!r}")
+                  n = int(raw_n)
+                  peak = n if peak is None or n > peak else peak
+  if not seen:
+      raise SystemExit("monitoring ceiling read returned no points")
+  if seen != expected:
+      raise SystemExit(f"monitoring ceiling read returned {len(seen)} of 1440 minutes")
+  print(peak)
+  ' "$start_time" "$end_time" "$work/ceiling_pages.jsonl") || exit 1
   ) || exit 1
   ```
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0, carry
   one JSON object, and contain no `error`, `executionErrors`,
-  `partialErrors`, or `unreachable` entries (an empty body, any non-object
-  JSON value, partial results, or an empty point set fails the read). It prints one number, under 6,000. At or above
+  `partialErrors`, or `unreachable` entries; any page after a `nextPageToken`
+  must carry `timeSeries`, and the pages together must hold every one of the
+  1,440 minutes asked for, each once, in one series. It prints one number, under 6,000. At or above
   6,000, the ramp stops: do not raise the weight. Any raise to rule 1150 in
   `infra/cloud_armor.tf` must be applied by hand with owner credentials
   before merging, because `tr-deploy` cannot edit security policies
@@ -2025,19 +2089,22 @@ the day's own times in place of these. A nonzero exit of any read below is a
 failed read and must not be treated as whole.
 
 What the nodes said, from ten minutes before the day to ten minutes after it:
-each node's totals since its process started
-(`fastpath edge heartbeats total:`), its heartbeat pass totals start lines
-(`fastpath edge heartbeat pass total: `), and the line of each heartbeat that
-differs (`fastpath.heartbeat_differs`), each line carrying its node's name
-first and its log timestamp second:
+each process's comparison totals (`fastpath edge heartbeats total:`), its
+heartbeat pass totals (`fastpath edge heartbeat pass total: `), each heartbeat
+that differs (`fastpath.heartbeat_differs`), and systemd's
+`Started fastpath.service` lines. Each line carries five tab-separated
+columns: node name, timestamp, `jsonPayload._SYSTEMD_INVOCATION_ID` (for
+process lines), `jsonPayload.INVOCATION_ID` (for systemd start lines), and
+message:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
-  AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs" OR jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: ")
+  AND ((labels."unit"="fastpath.service"
+    AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs" OR jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "))
+    OR (jsonPayload.SYSLOG_IDENTIFIER="systemd" AND jsonPayload.UNIT="fastpath.service" AND jsonPayload.MESSAGE:"Started fastpath.service"))
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
-  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload._SYSTEMD_INVOCATION_ID,jsonPayload.INVOCATION_ID,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
 ```
 
 And which node served a heartbeat within the day, and when, by the balancer's
@@ -2081,19 +2148,13 @@ python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --start 2026-12-2
   --served served.txt --earlier 2000 --earlier 2400 heartbeats.log
 ```
 
-It exits 0 only if every heartbeat that arrived has its end, none differs,
-failed (`failed.*`), hit a parser gap (`gap.*`), answered, asked, or hit
-`passed.no_rules`, every process that ran in the day reported within ten
-minutes of its start, every ten minutes while running, and within ten minutes
-of its end, every sampled request is covered by the process that served it,
-and `compared` is at least `least` (the larger of 1,000 and half the mean of
-the `--earlier` days). Owner refusals (`owner_refused`, by
-`X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
-reconciled row races (`row_changed`), and `unanswered` are counted apart in
-`ends` and are not differences; no per-heartbeat apart lines are written. It
-names each process whose totals stop without `last=1` (or that served without
-reporting) as `NODE/PROCESS`: see in the node's journal what ended it, and if
-that was no heartbeat's doing, say so with `--explained NODE/PROCESS`.
+`scripts/fastpath/comparison_day.py` identifies each process on a node by its
+systemd invocation id and holds the full day's checks (see its module
+docstring for the exact checks and failure conditions). It exits 0 only when
+the day is whole, has no wrong ends, and meets its `compared` floor. It names
+each process that ended without `last=1` as `NODE/ID`: check the node's
+journal for what ended it, and if that was no heartbeat's doing, pass
+`--explained NODE/ID` (at most five forced stops are allowed).
 
 Advance to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
 `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only
