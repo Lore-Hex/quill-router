@@ -187,6 +187,9 @@ class BrandV3Tests(unittest.TestCase):
             ("If your API key has spend limits, the hold counts against them as well",
              "If the API key has spend limits (total, daily, weekly or monthly), the hold counts against them as well"),
             ("tries to match your batch at once, at your own max price", "tries to match your batch at once, at your own max price"),
+            ("Pool tries to match your batch at once against providers with free capacity, in a match of its own. For that, your max price must be at least 10% above",
+             "An Instant batch is matched only if your max_price is at least 10% above"),
+            ("When your order is placed, its worst case at your limit is held from your credits", "for an encrypted one when its order is placed"),
             ("An “open” batch refuses thinking and reasoning settings", 'Thinking and reasoning settings are refused on "open" batches'),
             ("no provider, models, web search, orchestration tools or n above 1", "No provider, models, web search, orchestration tools, or n above 1"),
         ):

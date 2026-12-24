@@ -890,7 +890,7 @@ def test_pool_docs_encrypted_example_creates_waits_and_reads(
     assert capsys.readouterr().out == printed
 
     example = main.find(id="sealed-pool").find("pre").get_text()
-    # The client seals a Pool order only from some version on, which is named here and nowhere else.
+    # The example asks for one version of the package or a later one, which is named only there.
     install, _, _ = example.partition("\n")
     version = re.fullmatch(r'# pip install "trustedrouter\[sealed\]>=([\w.]+)"', install)
     assert version is not None
@@ -991,10 +991,11 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "An encrypted order is placed only after the batch was accepted, so Pool's refusals 402, "
         "403, 429, and 503, as listed below, do not come back from its create. A hold that the exchange "
         "makes after the batch has ended is released without a charge. If you do not know whether "
-        "that create was accepted, call create(job_file=...) once more with the original file "
-        "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
-        "If this create is refused, open the job with client.batches.open(job_file) and call its "
-        "refresh(): the first one may still have been accepted. The job file stays with you.",
+        "that create was accepted, call it once more with the original job file alone, in Python as "
+        "create(job_file=...). Your SDK sends the saved encrypted requests again, which cannot make "
+        "a second batch. If this create is refused, open the job, in Python with "
+        "client.batches.open(job_file), and call its refresh(): the first one may still have been "
+        "accepted. The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
     assert [_words(entry) for entry in money.select("li")][:6] == [
