@@ -83,6 +83,8 @@
       "status": 1,
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "retirement_at": "2026-12-25T00:00:00Z",
+      "replacement_model_id": "deepseek/deepseek-v4.1-flash-1214",
       "routable": true,
       "input_token_price_per_m": 210000,
       "output_token_price_per_m": 1100000,
