@@ -167,6 +167,8 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "request_body_read_timeout_seconds": publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         **overrides,
     }
+    if values["read_only"] is None:  # as the environment has it
+        del values["read_only"]
     return Settings(**values)
 
 
@@ -3405,6 +3407,7 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
             "fastpath_edge_heartbeats": False,
             "fastpath_edge_heartbeat_workspaces": "",
             "fastpath_edge_heartbeat_percent": 0,
+            "read_only": None,
         },
     )
     assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_ro, Clock(T0)).current().body)
