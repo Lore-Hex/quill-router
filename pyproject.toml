@@ -45,6 +45,9 @@ build-backend = "hatchling.build"
 packages = ["src/trusted_router"]
 
 [dependency-groups]
+benchmark = [
+    "tiktoken==0.14.0",
+]
 dev = [
   "defusedxml>=0.7.1",
   # Evals can optionally parse PDFs/SEC filings, but these packages pull

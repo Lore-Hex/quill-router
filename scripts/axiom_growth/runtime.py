@@ -8,6 +8,7 @@ import io as streams
 import json
 import os
 import time
+import traceback
 from itertools import chain, islice
 from urllib.parse import quote
 
@@ -27,7 +28,9 @@ GATEWAY_SECONDS = 60
 INGEST_BATCH = 500
 INGEST_BYTES = 1024 * 1024
 MAX_STATE_BYTES = 180_000_000
-MAX_COMPRESSED_BYTES = 40_000_000
+# 180 MB of JSON is 53 MB at the 3.4 to 1 measured on 2026-12-24. Rows of mostly
+# distinct hashes pack worse and reach this limit first.
+MAX_COMPRESSED_BYTES = 60_000_000
 
 # build_journeys recomputes these from the retained source facts on every load.
 _DERIVED_DAILY = frozenset(('account_fingerprint', 'anonymous_fingerprint', 'identity_link_status',
@@ -572,6 +575,14 @@ class Sources:
         return version
 
 
+def failed_at(exc):
+    """Where it failed, as code positions. An error's text can hold row data; it is never logged."""
+    here = os.path.dirname(__file__)
+    ours = [(frame.f_code, line) for frame, line in traceback.walk_tb(exc.__traceback__)
+            if os.path.dirname(frame.f_code.co_filename) == here]
+    return [f'{os.path.basename(code.co_filename)}:{line} {code.co_name}' for code, line in ours[-3:]]
+
+
 def main():
     started = time.monotonic()
     io = Sources()
@@ -604,6 +615,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(json.dumps({'severity': 'ERROR', 'event': 'growth.sync_failed',
-                          'error_type': type(exc).__name__}))
-        raise SystemExit(1) from None
+        try:
+            print(json.dumps({'severity': 'ERROR', 'event': 'growth.sync_failed',
+                              'error_type': type(exc).__name__, 'failed_at': failed_at(exc)}), flush=True)
+        finally:
+            # However the line above ends, no traceback shows the error's text.
+            raise SystemExit(1) from None

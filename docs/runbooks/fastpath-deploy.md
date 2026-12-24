@@ -3849,7 +3849,10 @@ its settles marked; any non-zero percent requires
    (`tr-fastpath-loadgen`), which has no `fastpath` systemd unit and installs
    only `loadgen`, `fastpathwatch`, and `load-mix.json` (`infra/fastpath.tf`),
    verify `/opt/fastpath/release` against the pinned commit and check all three
-   installed artifacts against the release's verified `SHA256SUMS`:
+   installed artifacts against the release's verified `SHA256SUMS`. It is off
+   between runs: while it is, it runs no generator and there is nothing to
+   verify, and it is checked when it is next started, before a run
+   (`fastpath-p1.md`, "Before a run"):
 
    ```bash
    (
@@ -6079,7 +6082,8 @@ pin revert (below).
 do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
 `fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
 means it may hold an older startup script that skips digest verification,
-checking `/opt/fastpath/release` alone is not enough:
+checking `/opt/fastpath/release` alone is not enough. While it is off, the
+steps below wait until it is next started (`fastpath-p1.md`, "Before a run"):
 
 1. Inspect and quiesce running jobs (`pgrep -af 'loadgen|fastpathwatch'`).
 2. Update the installation after applying the pin (reset the VM, replace via

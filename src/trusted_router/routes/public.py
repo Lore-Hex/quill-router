@@ -2561,16 +2561,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             ).encode(),
         )
 
+    @app.get("/leaderboard/ultrafast/nominees.json", include_in_schema=False)
+    async def ultrafast_nominees(background_tasks: BackgroundTasks) -> Response:
+        def build() -> bytes:
+            from trusted_router.synthetic import fast_routes
+
+            # Reuse the published regular-probe snapshot, never a new analytics query.
+            snapshot = current_public_analytics_snapshot(
+                "leaderboard_evidence", reader=lambda _: _leaderboard_evidence_snapshot(settings),
+            )
+            pool = fast_routes.text_pool()
+            leaders = fast_routes.observed_leaders(
+                row for row in (snapshot or {}).get("models", [])
+                if (row.get("provider"), row.get("model")) in pool
+            )
+            return _json_body({"routes": leaders})
+
+        return await _cached_public_response(
+            settings, key="leaderboard:ultrafast:nominees:v1", media_type="application/json",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS, stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks, build=build,
+        )
+
     @public_html_route("/leaderboard/ultrafast")
-    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+    async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
+        metric = request.query_params.get("metric", "generation")
+        if metric not in {"generation", "answer", "archive"}:
+            metric = "generation"
         return await _cached_public_response(
             settings,
-            key="leaderboard:ultrafast:page",
+            key=f"leaderboard:ultrafast:{metric}",
             media_type="text/html",
             ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
             stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
             background_tasks=background_tasks,
-            build=lambda: public_ultrafast_html(settings).encode(),
+            build=lambda: public_ultrafast_html(settings, metric=metric).encode(),
         )
 
     @public_html_route("/leaderboard/video")
