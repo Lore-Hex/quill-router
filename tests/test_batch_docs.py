@@ -437,12 +437,13 @@ SEALED_INTRODUCTION = [
     "Unsealed batches are protected at rest as described above, but they are not sealed. The claim "
     "also has limits, listed below: the model provider still sees each request and its answer, some "
     "details stay visible, and an unfinished batch can be lost with its key.",
-    "Sealed batches have their own request format, so create and read them with the SDK, as in the "
-    "example. To fetch the answers you need the job file it writes and the API key that created the "
+    "Sealed batches have their own request format, so create and read them with the Python SDK, as "
+    "in the example, or with the JavaScript (0.13.0 or later) or Go (0.9.0 or later) SDK. To fetch "
+    "the answers you need the job file that your SDK writes and the API key that created the "
     "batch, so if you lose the file, you lose the answers. By default the file also holds the "
     "private key that opens them: anyone with the file can decrypt them, so keep it where your "
-    "secrets live. If you supply your own result key with result_key, the file does not hold its "
-    "private half; whoever has that half can decrypt the answers. Sealed batches are in preview.",
+    "secrets live. If you supply your own result key (in Python, result_key), the file does not "
+    "hold its private half; whoever has that half can decrypt the answers. Sealed batches are in preview.",
 ]
 SEALED_CARDS = {
     "Limits": [
@@ -540,6 +541,8 @@ def test_batch_docs_say_what_a_sealed_batch_is_and_promises(client: TestClient) 
     assert {_words(link): link["href"] for link in introduction.find_all("a")} == {
         "Python SDK": "https://github.com/Lore-Hex/trusted-router-py",
         "can be checked": "https://trust.trustedrouter.com",
+        "JavaScript": "https://github.com/Lore-Hex/trusted-router-js#encrypted-batches-preview",
+        "Go": "https://github.com/Lore-Hex/trusted-router-go#managed-encrypted-batches-preview",
     }
     cards = {
         _words(card.find(class_="card-label")): _text(card)
