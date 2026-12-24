@@ -3837,7 +3837,7 @@ case "$args" in
   *"logging metrics describe"*) [ "${STUB_METRICS_EXIST:-false}" = true ] && exit 0; exit 1 ;;
   *"logging metrics create ${STUB_FAIL_METRIC:-none} "*) exit 1 ;;
   *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
-  *"monitoring policies list"*"(enabled,validity"*)
+  *"monitoring policies list"*"--format=csv[no-heading](enabled,validity.code,validity.message)"*)
     case "$args" in
       *"displayName=\"${STUB_OFF_POLICY:-none}\""*) echo "False,13,Recompilation of log match condition failed during update." ;;
       *) echo "True,," ;;
@@ -3900,12 +3900,36 @@ def _run_reliability(
     return result.returncode, log.read_text(encoding="utf-8").splitlines()
 
 
-def _applied_and_read(calls: list[str]) -> list[str]:
-    """The writes of policies and the reads of whether one is on, in order."""
-    return [
-        "read" if "(enabled,validity" in call else call.split("--policy-from-file=")[1].split()[0].rsplit("/", 1)[1]
-        for call in calls if "(enabled,validity" in call or "--policy-from-file=" in call
-    ]
+def _applied_and_read(calls: list[str]) -> list[tuple[str, str]]:
+    """The writes of policies and the reads of whether one is on, in order, each
+    with the policy's name."""
+    done = []
+    for call in calls:
+        if "(enabled,validity" in call:
+            [name] = re.findall(r'--filter=displayName="([^"]+)"', call)
+            done.append(("read", name))
+        elif "--policy-from-file=" in call:
+            file = Path(call.split("--policy-from-file=")[1].split()[0])
+            done.append(("applied", yaml.safe_load(file.read_text(encoding="utf-8"))["displayName"]))
+    return done
+
+
+def _each_read_after(done: list[tuple[str, str]]) -> list[str]:
+    """The policies in order, each written once and then read once by its name."""
+    names = [name for _, name in done[::2]]
+    assert done == [step for name in names for step in (("applied", name), ("read", name))]
+    return names
+
+
+def test_reliability_looks_at_every_policy_that_it_applies(tmp_path: Path) -> None:
+    status, calls = _run_reliability(tmp_path)
+    assert status == 0, calls
+    names = _each_read_after(_applied_and_read(calls))
+    assert sorted(names) == sorted(
+        yaml.safe_load(path.read_text(encoding="utf-8"))["displayName"]
+        for path in (DEPLOY / "gateway-alerts").glob("*.yaml"))
+    # The 5xx policy is not the last one.
+    assert "TR Gateway: billing path 5xx" in names[:-1]
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["updated", "created"])
@@ -3926,21 +3950,30 @@ def test_reliability_stops_at_a_policy_that_is_off_after_it_was_applied(
     assert status == 1
     (applied,) = _applies(calls, file)
     assert ("monitoring policies create" in applied) is missing
-    done = _applied_and_read(calls)
-    assert done[-2:] == [file, "read"]
-    # Each one before it was read once, after it was applied and before the next.
-    assert done[1::2] == ["read"] * (len(done) // 2) and "read" not in done[::2]
+    assert _each_read_after(_applied_and_read(calls))[-1] == policy
 
 
-def test_reliability_stops_at_a_policy_that_is_off_after_a_retry(tmp_path: Path) -> None:
-    raced = "TR Gateway: credit headroom raced"
+@pytest.mark.parametrize("missing", [False, True], ids=["updated", "created"])
+@pytest.mark.parametrize(
+    ("policy", "file"),
+    [
+        ("TR Gateway: credit headroom raced", "billing-headroom-raced.yaml"),
+        ("TR Gateway: authorize 503 not lease headroom", "billing-authorize-503.yaml"),
+    ],
+)
+def test_reliability_stops_at_a_policy_that_is_off_after_a_retry(
+    tmp_path: Path, policy: str, file: str, missing: bool,
+) -> None:
     status, calls = _run_reliability(
-        tmp_path, metrics_exist=True, new_metric=RACED_COUNTER, missing_policy=raced, off_policy=raced,
-        not_ready={"billing-headroom-raced.yaml": 2},
+        tmp_path, metrics_exist=True, new_metric=RACED_COUNTER, off_policy=policy,
+        missing_policy=policy if missing else "none", not_ready={file: 2},
     )
     assert status == 1
+    assert ["monitoring policies create" in call for call in _applies(calls, file)] == [missing] * 3
     # A refused write is not read back, and the one that was taken is, once.
-    assert _applied_and_read(calls)[-4:] == ["billing-headroom-raced.yaml"] * 3 + ["read"]
+    done = _applied_and_read(calls)
+    assert done[-4:] == [("applied", policy)] * 3 + [("read", policy)]
+    _each_read_after(done[:-4])
 
 
 def test_a_dry_run_asks_of_no_policy_whether_it_is_on(tmp_path: Path) -> None:

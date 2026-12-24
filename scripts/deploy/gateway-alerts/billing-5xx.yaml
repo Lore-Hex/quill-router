@@ -12,27 +12,25 @@ documentation:
     the load balancer makes itself pages here at once):
 
     - 501, which refuses a request before any billing hold.
-    - Authorize 503s. "TR Gateway: authorize 503 not lease headroom" compares
-      their count over ten minutes with that of the lines that mark one as
-      designed and retryable, and pages when they have been more for three
-      minutes. Marked are lease headroom (TR_FASTPATH_LEASE_HEADROOM_503), and
-      those that
+    - Authorize 503s. "TR Gateway: authorize 503 not lease headroom" pages when
+      their count and that of the lines that mark one as designed and retryable
+      have differed for three minutes, either way. Marked are lease headroom
+      (TR_FASTPATH_LEASE_HEADROOM_503), and those that
       "TR Gateway: credit rebalance busy", "TR Gateway: strict budget busy" and
       "TR Gateway: credit headroom raced" bound.
-    - Settle 503s. "TR Gateway: settle 503 not marked retryable" compares them
-      the same way with the async_settle.unavailable lines. A marked one the
-      gateway retries on the same settlement identity until the outcome is
-      confirmed. "TR Gateway: settle unavailable surge" bounds the marked ones
-      except reason=lease_recorded: there the lease's auditor books the winning
-      outcome in lease order; the submitted terminal's charge is not guaranteed
-      to win, as an earlier refund or reap can, and the outcome is decided by
-      the lease rather than lost.
+    - Settle 503s. "TR Gateway: settle 503 not marked retryable" compares the
+      count of settle and refund 503s with that of the async_settle.unavailable
+      lines in the same way. A marked one the gateway retries on the same
+      settlement identity until the outcome is confirmed. "TR Gateway: settle
+      unavailable surge" bounds the marked ones except reason=lease_recorded:
+      there the lease's auditor books the winning outcome in lease order; the
+      submitted terminal's charge is not guaranteed to win, as an earlier refund
+      or reap can, and the outcome is decided by the lease rather than lost.
 
     These policies must exist before this filter is applied. Refund 503s, and
-    every settle 5xx but a 501
-    or a 503, still page here at once. Because unversioned
-    /internal/gateway/settle carries a 24 s route timeout across both
-    tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
+    every settle 5xx but a 501 or a 503, still page here at once. Because
+    unversioned /internal/gateway/settle carries a 24 s route timeout across
+    both tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
     and unversioned /internal/gateway/heartbeat will carry the same 24 s route
     timeout once its weighted route is applied, this same policy also reads
     both backends' http_load_balancer request logs for exact unversioned
@@ -43,14 +41,12 @@ documentation:
     "response_sent_by_backend"). On trusted-router-control-terminal-c1-backend
     it reads only the balancer's own 5xx.
 
-    All of it shares this one policy and its limit of one notification in 30
-    minutes. So a Cloud Run 5xx that the edge passed on notifies once, and a
-    failure within 30 minutes of another may notify nobody: read the logs until
-    it has stopped, not the mail.
+    All of it shares this one policy, which notifies at most once in 30
+    minutes: a failure within 30 minutes of another may notify nobody. Read the
+    logs until it has stopped, not the mail.
 
-    No policy reads a heartbeat's 503 without its
-    billing.heartbeat_owner_retry line, or a 5xx that Cloud Run answered to a
-    heartbeat sent straight to it; the deploy gate
+    Not read here: a 503 that Cloud Run answered to any heartbeat, and any 5xx
+    that it answered to one sent straight to it. The deploy gate
     (scripts/deploy/assert_no_billing_5xx.sh) reads both.
 
     Inspect Cloud Run request logs, load balancer request logs, Spanner

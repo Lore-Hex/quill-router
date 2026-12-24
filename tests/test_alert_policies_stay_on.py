@@ -26,10 +26,14 @@ OFF = "False,13,Recompilation of log match condition failed during update."
 STUB_GCLOUD = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
 case "$*" in
-  *"monitoring policies list"*"(enabled,validity"*) printf '%s' "$STUB_STATE" ;;
+  *"monitoring policies list"*"--format=csv[no-heading](enabled,validity.code,validity.message)"*) printf '%s' "$STUB_STATE" ;;
   *"monitoring policies list"*) [ "$STUB_MISSING" = 1 ] || echo "projects/p/alertPolicies/1" ;;
   *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
   *"compute instances list"*) echo 1 ;;
+  *"monitoring policies $STUB_HOW "*"--policy-from-file="*)
+    args="$*"
+    file="${args##*--policy-from-file=}"
+    sed -n 's/^displayName: "\(.*\)"$/applied \1/p' "${file%% *}" >>"$STUB_LOG" ;;
 esac
 """
 
@@ -76,6 +80,7 @@ def _run(tmp_path: Path, script: str, state: str, missing: bool = False) -> tupl
             "TMPDIR": str(tmp_path),
             "STUB_LOG": str(log),
             "STUB_MISSING": "1" if missing else "0",
+            "STUB_HOW": "create" if missing else "update",
             "STUB_STATE": state,
         },
     )
@@ -131,14 +136,17 @@ def test_the_other_scripts_stop_at_a_policy_that_is_off(
         state,
         missing,
     )
-    policies = len(list((DEPLOY / f"{name}-alerts").glob("*.yaml")))
-    how = "create" if missing else "update"
+    policies = [
+        yaml.safe_load(path.read_text(encoding="utf-8"))["displayName"]
+        for path in sorted((DEPLOY / f"{name}-alerts").glob("*.yaml"))
+    ]
     done = [
-        "read" if "(enabled,validity" in call else "applied"
-        for call in calls if "(enabled,validity" in call or f"monitoring policies {how} " in call
+        "read " + call.split('displayName="')[1].split('"')[0] if "(enabled,validity" in call else call
+        for call in calls if "(enabled,validity" in call or call.startswith("applied ")
     ]
     assert result.returncode == (1 if apply and state != "True,,\n" else 0), result.stderr
     if not apply:
         assert done == []
     else:
-        assert done == ["applied", "read"] * (policies if state == "True,,\n" else 1)
+        looked_at = policies if state == "True,,\n" else policies[:1]
+        assert done == [step for policy in looked_at for step in (f"applied {policy}", f"read {policy}")]
