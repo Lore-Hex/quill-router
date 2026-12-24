@@ -898,7 +898,8 @@ def test_direct_anthropic_omitted_input_tokens_matches_gateway_settle(
 ) -> None:
     model_id = "anthropic/claude-haiku-4.5"
     client, key = _live_client_and_key(tmp_path)
-    prompt_4000_chars = "a" * 4000
+    # Estimated at 2,000 tokens, which is not the number of cache reads.
+    prompt = "a" * 8000
     request_id = f"msg_omitted_input_{'stream' if stream else 'whole'}"
     if stream:
         _install_fake_http(
@@ -926,7 +927,7 @@ def test_direct_anthropic_omitted_input_tokens_matches_gateway_settle(
     payload = {
         "model": model_id,
         "max_tokens": 64,
-        "messages": [{"role": "user", "content": prompt_4000_chars}],
+        "messages": [{"role": "user", "content": prompt}],
     }
     if stream:
         with client.stream(
@@ -1539,11 +1540,12 @@ def test_direct_charge_uses_the_prices_from_before_the_request_was_sent(
         "cache_read_input_tokens": 1000,
         "cache_creation_input_tokens": 2000,
     }
-    sent: list[bool] = []
+    events: list[str] = []
 
     def price_now(endpoint: Any) -> Any:
         current = effective_endpoint(endpoint)
-        if not sent:
+        events.append("priced")
+        if "sent" not in events:
             return current
         return replace(
             current,
@@ -1559,7 +1561,7 @@ def test_direct_charge_uses_the_prices_from_before_the_request_was_sent(
             stream_lines=_anthropic_sse_lines(
                 request_id=request_id, start_usage=usage, delta_usage={"output_tokens": 2}
             ),
-            on_send=lambda: sent.append(True),
+            on_send=lambda: events.append("sent"),
         )
     else:
         _install_fake_http(
@@ -1570,7 +1572,7 @@ def test_direct_charge_uses_the_prices_from_before_the_request_was_sent(
                 "stop_reason": "end_turn",
                 "usage": usage,
             },
-            on_send=lambda: sent.append(True),
+            on_send=lambda: events.append("sent"),
         )
 
     payload = {
@@ -1588,7 +1590,7 @@ def test_direct_charge_uses_the_prices_from_before_the_request_was_sent(
         assert resp.status_code == 200
         b"".join(resp.iter_bytes())
 
-    assert sent == [True]
+    assert events == ["priced", "sent"]
     gw_cost, _ = _gateway_settle(
         client,
         key,
