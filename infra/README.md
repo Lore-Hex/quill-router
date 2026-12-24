@@ -259,7 +259,7 @@ writes its first completion line. After any apply that creates or changes that p
 or its metric, confirm the metric has a point newer than the apply, and do not
 count on the stall alert until it does. A policy that is switched off
 (`enabled = false`: each of `fastpath_compared_absent` until its route's weight
-is 100) watches nothing whatever its metric has: confirm the point after the
+is 100) tells no one whatever its metric has: confirm the point after the
 apply that switches it on. The commands are the DNS reconciler's;
 for another policy put its metric's name in. In Metrics Explorer, look at
 `logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,

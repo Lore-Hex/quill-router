@@ -717,7 +717,7 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   enabled      = each.value.on
 
   conditions {
-    display_name = "No fast path node compared a ${each.key} for about two hours"
+    display_name = "No ${each.key} logged as compared by a fast path node for about two hours"
     condition_absent {
       filter = join(" AND ", [
         "resource.type = \"gce_instance\"",
@@ -743,7 +743,7 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   }
 
   documentation {
-    content   = "No fast path node has compared a ${each.key} with Python's for about two hours, so a wrong one would raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "For about two hours no fast path node's log has shown a ${each.key} compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
