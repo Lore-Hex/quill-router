@@ -756,7 +756,7 @@ def test_console_paypal_phone_guidance_before_checkout_and_after_refusal(
     before = STORE.get_credit_account(workspace.id)
     assert "data-paypal-phone hidden" in client.get("/console/credits").text
     response = client.post(
-        "/console/credits/checkout", data={"amount": "20", "payment_method": "paypal"},
+        "/console/credits/checkout", headers={"Origin": "http://testserver"}, data={"amount": "20", "payment_method": "paypal"},
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -797,6 +797,7 @@ def test_console_first_topup_with_paypal_points_to_card_checkout() -> None:
     client, _, _ = _console_client(prior_topup=False)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "20", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -810,6 +811,7 @@ def test_console_first_topup_with_a_card_is_unaffected() -> None:
     client, _, _ = _console_client(prior_topup=False)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "20", "payment_method": "auto"},
         follow_redirects=False,
     )

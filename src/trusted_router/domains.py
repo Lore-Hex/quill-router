@@ -10,6 +10,7 @@ domain.
 from __future__ import annotations
 
 import re
+from urllib.parse import quote
 
 from fastapi import Request
 
@@ -70,6 +71,41 @@ def request_control_domain(request: Request, settings: Settings) -> str:
 
 def request_control_origin(request: Request, settings: Settings) -> str:
     return f"https://{request_control_domain(request, settings)}"
+
+
+def same_control_origin(request: Request, settings: Settings) -> bool:
+    """Browser writes must come from the exact console origin, not another alias."""
+    hosts = request.headers.getlist("host")
+    origins = request.headers.getlist("origin")
+    if len(hosts) != 1 or len(origins) != 1:
+        return False
+    if request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"]):
+        return False
+    host = hosts[0].lower()
+    if settings.environment.lower() in {"local", "test"}:
+        expected = f"{request.url.scheme}://{host}"
+    else:
+        if host not in configured_control_domains(settings):
+            return False
+        expected = f"https://{host}"
+    return origins[0].lower() == expected
+
+
+def safe_next_path(value: str | None) -> str | None:
+    """Keep local paths stable through URL parsing and redirects; leave nested queries intact."""
+    if not value or len(value) > 2048 or not value.startswith("/") or value.startswith("//"):
+        return None
+    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    # A browser resolves dot segments before serializing .pathname. The
+    # resulting path must never become a network-path reference.
+    path = re.split(r"[?#]", value, maxsplit=1)[0]
+    if re.search(r"%(?:25|2f|5c|0[0-9a-f]|1[0-9a-f]|7f)", path, re.I):
+        return None
+    if any(part in {".", ".."} for part in re.sub("%2e", ".", path, flags=re.I).split("/")):
+        return None
+    encoded = quote(value, safe=":/%#?=@[]!$&'()*+,;")
+    return encoded if len(encoded) <= 2048 else None
 
 
 def canonical_public_url(

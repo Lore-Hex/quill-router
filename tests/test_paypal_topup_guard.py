@@ -519,6 +519,7 @@ def test_console_checkout_over_cap_redirects_with_the_cap_line() -> None:
     client, _, _ = _console_client()
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "250", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -978,6 +979,7 @@ def test_console_card_checkout_for_latched_workspace_shows_the_paused_line() -> 
     _latch(workspace.id)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "25", "payment_method": "auto"},
         follow_redirects=False,
     )

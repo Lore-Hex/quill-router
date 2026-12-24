@@ -128,6 +128,7 @@ def test_active_wallet_session_attaches_verified_email_and_unlocks_byok(
     workspace = STORE.list_workspaces_for_user(user.id)[0]
     saved = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "openai", "api_key": "sk-test-0123456789abcdef"},
         follow_redirects=False,
     )
