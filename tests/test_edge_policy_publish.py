@@ -3159,13 +3159,18 @@ def test_edge_settles_omits_answers_in_read_only_mode(key: Any) -> None:
         "answer_workspaces": ["ws-1", "ws-2"],
         **expected_compare,
     }
-    for workspaces, percent in (("ws-2,ws-1", 10), ("ws-1", 0), ("", 10)):
+    answers_off = _settings(
+        key, **base, fastpath_edge_settle_workspaces="", fastpath_edge_settle_percent=0,
+    )
+    off_body = _publisher(answers_off, Clock(T0), runtime=lambda: rt).current().body
+    for workspaces, percent in (("ws-2,ws-1", 10), ("ws-1", 0), ("", 10), ("", 0)):
         ro = _settings(
             key, **base, read_only=True,
             fastpath_edge_settle_workspaces=workspaces, fastpath_edge_settle_percent=percent,
         )
         ro_body = _publisher(ro, Clock(T0), runtime=lambda: rt).current().body
         assert json.loads(ro_body)["fastpath_edge_settles"] == expected_compare
+        assert ro_body == off_body, (workspaces, percent)
         parsed = parse_edge_policy(ro_body)
         assert parsed.fastpath_edge_settles is not None
         assert parsed.fastpath_edge_settles.answer_workspaces is None
