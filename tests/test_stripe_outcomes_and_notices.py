@@ -7686,6 +7686,7 @@ def test_topup_failure_email_names_and_escapes_workspace(
     # Control: switching via the POST switcher selects ws_second and shows its notice.
     switched = client.post(
         "/console/workspaces/select",
+        headers={"Origin": "http://testserver"},
         data={"workspace_id": ws_second, "next": "/console/credits"},
         follow_redirects=True,
     )

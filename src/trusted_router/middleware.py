@@ -41,11 +41,13 @@ from trusted_router.auth import get_authorization_bearer
 from trusted_router.authorize_refusal_log import AuthorizeRefusalLog
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
+    canonical_public_url,
     control_domain_for_hostname,
     is_status_hostname,
     is_trust_hostname,
     is_www_hostname,
     request_hostname,
+    same_control_origin,
 )
 from trusted_router.errors import error_response
 from trusted_router.markdown_negotiation import RELAYED_PAGE_PATHS, MarkdownNegotiationMiddleware
@@ -293,7 +295,7 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 url=_apex_public_url(settings, request, hostname),
                 status_code=308,
             )
-        campaign_url = _canonical_campaign_url(request)
+        campaign_url = _canonical_campaign_url(request, settings)
         if campaign_url is not None:
             return RedirectResponse(url=campaign_url, status_code=307)
         response = await call_next(request)
@@ -436,10 +438,21 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         preload list is a one-way commitment."""
         nonce = secrets.token_urlsafe(16)
         token = _CSP_NONCE.set(nonce)
+        path = request.scope["path"]
+        console = path == "/console" or path.startswith("/console/")
+        response: Response
         try:
-            response = await call_next(request)
+            if (
+                console and request.method not in {"GET", "HEAD", "OPTIONS"}
+                and not same_control_origin(request, settings)
+            ):
+                response = error_response(403, "Same-origin request required.", "forbidden")
+            else:
+                response = await call_next(request)
         finally:
             _CSP_NONCE.reset(token)
+        if console:
+            response.headers["cache-control"] = "private, no-store"
         response.headers.setdefault(
             "strict-transport-security",
             "max-age=63072000; includeSubDomains",
@@ -634,14 +647,14 @@ def _is_cloud_mirror_hostname(settings: Settings, hostname: str) -> bool:
     )
 
 
-def _canonical_campaign_url(request: Request) -> str | None:
+def _canonical_campaign_url(request: Request, settings: Settings) -> str | None:
     if request.method.upper() not in {"GET", "HEAD"}:
         return None
     campaign = request.query_params.get("utm_campaign", "")
     target_path = CAMPAIGN_LANDING_PATHS.get(campaign)
     if target_path is None or request.url.path == target_path:
         return None
-    return str(request.url.replace(path=target_path))
+    return canonical_public_url(settings, target_path, query=request.url.query or None)
 
 
 async def _rate_limit_request(
@@ -686,7 +699,7 @@ async def _rate_limit_request(
 
     bearer = get_authorization_bearer(request)
     internal_token = request.headers.get("x-trustedrouter-internal-token")
-    source = normalized_client_identity(request, settings)
+    source = normalized_client_identity(request, settings, ingress=True)
     internal_path = path.startswith(("/internal/", "/v1/internal/"))
     trusted_internal = False
     if internal_path:

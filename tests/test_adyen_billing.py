@@ -533,6 +533,7 @@ def test_adyen_console_is_hidden_until_ready_and_embeds_pinned_dropin(
         assert '<option value="adyen">Adyen, usually within minutes</option>' in page.text
         checkout = enabled_client.post(
             "/console/credits/checkout",
+            headers={"Origin": "http://testserver"},
             data={"amount": "25", "payment_method": "adyen"},
         )
 

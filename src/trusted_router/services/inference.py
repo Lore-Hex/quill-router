@@ -72,6 +72,9 @@ def _normalize_prompt_accounting(model: Model, result: Any) -> tuple[int, int, i
             uncached_input = input_tokens
             total_input = input_tokens + cache_read + cache_creation
         else:
+            cache_read = min(input_tokens, cache_read)
+            cache_creation = min(input_tokens - cache_read, cache_creation)
+            cache_creation_1h = min(cache_creation_1h, cache_creation)
             uncached_input = max(input_tokens - cache_read - cache_creation, 0)
             total_input = input_tokens
     else:
@@ -79,13 +82,19 @@ def _normalize_prompt_accounting(model: Model, result: Any) -> tuple[int, int, i
     return uncached_input, total_input, cache_read, cache_creation, cache_creation_1h
 
 
-def _result_with_prompt_tokens(result: Any, total_input: int) -> Any:
-    if total_input == result.input_tokens:
+def _result_with_prompt_tokens(result: Any, total_input: int, cache_read: int) -> Any:
+    updates = {}
+    if total_input != result.input_tokens:
+        updates["input_tokens"] = total_input
+    if cache_read != (getattr(result, "cached_input_tokens", 0) or 0):
+        updates["cached_input_tokens"] = cache_read
+    if not updates:
         return result
     if is_dataclass(result) and not isinstance(result, type):
-        return replace(result, input_tokens=total_input)
+        return replace(result, **updates)
     copied = copy.copy(result)
-    copied.input_tokens = total_input
+    for field, count in updates.items():
+        setattr(copied, field, count)
     return copied
 
 
@@ -269,7 +278,7 @@ async def _run_stream(
         ticket.settle(actual_cost)
         STORE.add_generation(
             Generation.from_chat_result(
-                result=_result_with_prompt_tokens(result, total_input),
+                result=_result_with_prompt_tokens(result, total_input, cache_read),
                 workspace_id=principal.workspace.id,
                 key_hash=principal.api_key.hash,
                 model_id=model.id,
@@ -322,7 +331,7 @@ async def run_chat(
         )
         ticket.settle(actual_cost)
         generation = Generation.from_chat_result(
-            result=_result_with_prompt_tokens(result, total_input),
+            result=_result_with_prompt_tokens(result, total_input, cache_read),
             workspace_id=principal.workspace.id,
             key_hash=principal.api_key.hash,
             model_id=model.id,

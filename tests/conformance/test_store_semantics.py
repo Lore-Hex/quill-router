@@ -1770,6 +1770,11 @@ def test_earnings_cashout_lifecycle_is_exact_and_restart_safe(
     assert pending is not None
     assert pending.attempts == 1
     assert store.get_earnings_cashout_by_routable_payable(payable_id) == pending
+    # A delayed create rejection must not undo a reconciled payable.
+    assert store.release_earnings_cashout(
+        user_id, payout_id, state="rejected"
+    ) == ("unconfirmed", pending)
+    assert store.earnings_summary(user_id)["available"] == 2 * amount
 
     failed = store.mark_earnings_cashout(
         user_id,

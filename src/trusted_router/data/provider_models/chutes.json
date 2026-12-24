@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-24T13:48:07Z",
+  "generated_at": "2026-12-24T18:04:52Z",
   "price_scale": "microdollars_per_million",
   "model_count": 33,
   "models": [
@@ -412,9 +412,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 1250000,
-      "output_token_price_per_m": 3950000,
-      "cached_input_token_price_per_m": 125000
+      "input_token_price_per_m": 1350000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 135000
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Flash-0731",
@@ -475,9 +475,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 1850000,
-      "output_token_price_per_m": 9500000,
-      "cached_input_token_price_per_m": 140045
+      "input_token_price_per_m": 2300000,
+      "output_token_price_per_m": 12000000,
+      "cached_input_token_price_per_m": 174110
     },
     {
       "display_name": "Nemotron-3-Nano-Omni-30B",
@@ -625,9 +625,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 30000,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 50000,
       "routable": true,
       "unserved_hold_count": 1,
       "unserved_lifted_at": "2026-12-21T09:13:36Z"

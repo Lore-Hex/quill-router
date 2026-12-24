@@ -69,6 +69,7 @@ class FakeRoutableClient:
         self.reinvite_calls: list[tuple[str, str]] = []
         self.create_payable_calls: list[dict[str, Any]] = []
         self.create_payable_error: RoutableAPIError | None = None
+        self.find_payable_error: RoutableAPIError | None = None
         self.retrieve_payable_error: RoutableAPIError | None = None
 
     async def find_company(self, _external_id: str) -> dict[str, Any] | None:
@@ -119,6 +120,8 @@ class FakeRoutableClient:
         return self.payment_methods
 
     async def find_payable(self, external_id: str) -> dict[str, Any] | None:
+        if self.find_payable_error:
+            raise self.find_payable_error
         return self.payables.get(external_id)
 
     async def create_payable(self, **kwargs: Any) -> dict[str, Any]:
@@ -747,6 +750,9 @@ def test_idempotency_key_with_different_amount_is_rejected_without_second_hold(
     ("status_code", "expected_state", "expected_available"),
     [
         (400, "rejected", 100_000_000),
+        (401, "submission_unknown", 0),
+        (403, "submission_unknown", 0),
+        (422, "rejected", 100_000_000),
         (409, "submission_unknown", 0),
         (429, "submission_unknown", 0),
         (500, "submission_unknown", 0),
@@ -780,9 +786,11 @@ def test_submission_failure_releases_only_when_provider_proves_no_effect(
     assert STORE.earnings_summary(user.id)["available"] == expected_available
 
 
+@pytest.mark.parametrize("lookup_status", [400, 401, 403, 404, 422])
 def test_ambiguous_submission_can_be_retried_by_payout_id_without_second_hold(
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    lookup_status: int,
 ) -> None:
     client = _client(_settings(test_settings))
     user = _sign_in(client, email="retry-payout@example.com")
@@ -801,6 +809,13 @@ def test_ambiguous_submission_can_be_retried_by_payout_id_without_second_hold(
     payout_id = first.json()["data"]["id"]
     assert STORE.earnings_summary(user.id)["available"] == 0
 
+    fake.find_payable_error = RoutableAPIError("lookup_failed", status_code=lookup_status)
+    unknown = client.post(f"/v1/payouts/{payout_id}/retry")
+    assert unknown.status_code == 202
+    assert unknown.json()["data"]["state"] == "submission_unknown"
+    assert len(fake.create_payable_calls) == 1
+    assert STORE.earnings_summary(user.id)["available"] == 0
+    fake.find_payable_error = None
     fake.create_payable_error = None
     retried = client.post(f"/v1/payouts/{payout_id}/retry")
 

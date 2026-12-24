@@ -4,6 +4,7 @@ import datetime as dt
 import gzip
 import json
 import re
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -239,6 +240,46 @@ def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
     monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
     with pytest.raises(ValueError, match='Compressed state'):
         runtime.pack_checkpoint(value)
+
+
+def test_the_gzip_limit_has_room_for_the_json_limit_at_the_measured_ratio():
+    """On 2026-12-24 135.5 MB of JSON was 40 MB of gzip, and the limit on the gzip
+    stopped the export with a quarter of the JSON's room unused."""
+    assert runtime.MAX_STATE_BYTES * 40 / 135.5 < runtime.MAX_COMPRESSED_BYTES
+
+
+def test_a_checkpoint_of_exactly_the_gzip_limit_is_written_and_read(monkeypatch):
+    value = {'events': [{'event_id': content_hash({'n': n})} for n in range(2000)], 'daily': [], 'hashes': {}}
+    packed, _ = runtime.pack_checkpoint(value)
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed))
+    assert runtime.pack_checkpoint(value)[0] == packed
+    assert runtime.unpack_checkpoint(packed) == value
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
+    with pytest.raises(ValueError, match='Compressed state'):
+        runtime.pack_checkpoint(value)
+    with pytest.raises(ValueError, match='limit exceeded'):
+        runtime.unpack_checkpoint(packed)
+
+
+def test_a_failed_sync_exits_1_and_prints_only_where_it_failed(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    import google.auth
+
+    def default(**_):
+        raise ValueError('row data')
+
+    monkeypatch.setattr(google.auth, 'default', default)
+    monkeypatch.delitem(sys.modules, runtime.__name__)
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module(runtime.__name__, run_name='__main__')
+    assert ended.value.code == 1 and ended.value.__suppress_context__
+    out, err = capsys.readouterr()
+    assert 'row data' not in out + err
+    logged = json.loads(out)
+    assert (logged['severity'], logged['event'], logged['error_type']) == ('ERROR', 'growth.sync_failed', 'ValueError')
+    assert [at.rsplit(' ', 1)[1] for at in logged['failed_at']] == ['<module>', 'main', '__init__']
 
 
 @pytest.mark.parametrize('value', [
@@ -873,6 +914,27 @@ def test_evidence_repair_is_idempotent_and_never_invents_conversions():
     assert m.build_journeys(rows, [], NOW)[0]['customer_domain_verified'] is True
     ambiguous = [event()]
     assert recover(ambiguous, history + [{**history[0], 'account_fingerprint': 'd'*64}]) == 0
+
+
+def test_evidence_repair_saves_the_facts_that_the_worker_saves(monkeypatch):
+    from scripts.axiom_growth import repair_evidence as repair
+
+    row = event(workspace_fingerprint='b'*64)
+    history = [{'event_id': 'h', 'anonymous_fingerprint': row['anonymous_fingerprint'], 'account_fingerprint': 'c'*64}]
+    stored = {**state(), 'events': [row], 'daily': [usage()]}
+    assert stored == runtime.checkpoint_facts(stored)
+    saved = {}
+    monkeypatch.setattr(sys, 'argv', ['repair_evidence', '--apply'])
+    monkeypatch.setattr(repair, 'api', lambda *_: [])
+    monkeypatch.setattr(repair, 'query', lambda *_: None)
+    monkeypatch.setattr(m, 'rows', lambda _: history)
+    monkeypatch.setattr(repair, 'load', lambda name: (
+        {'until': '2025-01-01T00:00:00Z'} if name == 'lock.json.gz' else copy.deepcopy(stored), '1', 3))
+    monkeypatch.setattr(repair, 'save', lambda name, body, *_, **__: saved.update({name: copy.deepcopy(body)}))
+    repair.main()
+    after = saved['state.json.gz']
+    assert after['events'][0]['account_fingerprint'] == 'c'*64
+    assert after['daily'] == stored['daily'] == saved['backups/evidence-repair-1.json.gz']['daily']
 
 
 def test_auto_refill_does_not_fabricate_checkout_started():

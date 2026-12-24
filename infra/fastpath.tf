@@ -808,7 +808,11 @@ locals {
   #   The nodes, one at a time with the other serving, then the load generator
   #   ("Taking a pinned release"). The way back is a9ddb48ee, in the same order;
   #   a counted day of a comparison begins again after either.
-  fastpath_release        = "867e922096ef83281fe4473e1e0e91b4fad0bed6"
+  # ca3bb5398 (#3897): pass conflicting output limits to the router for
+  # rejection before admission. Includes #3895's Messages capability bit.
+  # No flag or traffic weights change; drain and verify one node at a time.
+  # The way back is 867e92209, one node at a time in either order.
+  fastpath_release        = "ca3bb5398da6fa77787db78181d6a58e568e6fb5"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -826,6 +830,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ca3bb5398da6fa77787db78181d6a58e568e6fb5" = {
+      fastpath   = "f4c45b03696d441e84a332805317fdb075627fb25be4b48604967f67c07cfb86"
+      sha256sums = "9f342c938a0075c78e931bd000d3146689ca81f961bb0f8ee746d788afd011dc"
+    }
     "867e922096ef83281fe4473e1e0e91b4fad0bed6" = {
       fastpath   = "566cfed7854070bef2bc1d6a9d053afc98546f18dae28f5a530e4b97c5e4b3df"
       sha256sums = "da21fde838e2ef9ed10773b9f253d051acf9cd46801b8a451fe8a6fddb2b4e4b"
@@ -1574,12 +1582,30 @@ resource "google_compute_instance" "fastpath_node" {
 # not measure a generator beside the front door and owner it drives (P1's
 # results, "Next"). It runs no node unit and joins no membership: its script
 # only installs the pinned release's loadgen, fastpathwatch and load mix, and
-# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md).
-# It takes the nodes' service account for the release bucket and the
-# readiness read loadgen makes, and the default-allow-internal rule for the
-# front doors' port. Off is local.fastpath_loadgen = false, which removes it.
+# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md),
+# and reaches the front doors' port by the default-allow-internal rule.
+#
+# It has an account of its own, which reads the release bucket and nothing
+# else: what a run needs beyond that is granted for the run, with an end
+# (docs/runbooks/fastpath-p1.md, "Before a run"). It is stopped between
+# runs: local.fastpath_loadgen_running = true starts it, by a reviewed
+# change, and while it is false every apply stops a machine left on.
+# local.fastpath_loadgen = false removes it.
 locals {
-  fastpath_loadgen = true
+  fastpath_loadgen         = true
+  fastpath_loadgen_running = false
+}
+
+resource "google_service_account" "fastpath_loadgen" {
+  project      = local.gcp_project_id
+  account_id   = "tr-fastpath-loadgen"
+  display_name = "TrustedRouter fast path load generator"
+}
+
+resource "google_storage_bucket_iam_member" "fastpath_releases_loadgen_reader" {
+  bucket = google_storage_bucket.fastpath_releases.name
+  role   = "roles/storage.objectViewer"
+  member = google_service_account.fastpath_loadgen.member
 }
 
 resource "google_compute_instance" "fastpath_loadgen" {
@@ -1589,6 +1615,8 @@ resource "google_compute_instance" "fastpath_loadgen" {
   name         = "tr-fastpath-loadgen"
   zone         = "us-central1-c"
   machine_type = "e2-standard-8"
+
+  desired_status = local.fastpath_loadgen_running ? "RUNNING" : "TERMINATED"
 
   boot_disk {
     initialize_params {
@@ -1604,7 +1632,7 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   service_account {
-    email  = google_service_account.fastpath_node.email
+    email  = google_service_account.fastpath_loadgen.email
     scopes = ["cloud-platform"]
   }
 
@@ -1677,6 +1705,6 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   depends_on = [
-    google_storage_bucket_iam_member.fastpath_releases_reader,
+    google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,
   ]
 }

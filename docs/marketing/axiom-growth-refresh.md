@@ -60,7 +60,7 @@ Manager with dedicated worker access and authorized operator access. No personal
 image. Operator provisioning uses the existing local login; it is never scheduled.
 The Axiom token expires in one year and must be rotated before expiry.
 
-The job uses 1 CPU and 2 GiB only while running. ClickHouse queries use at most
+The job uses 1 CPU and 4 GiB only while running. ClickHouse queries use at most
 two threads, 512 MiB and 45 seconds. Incremental export avoids reingesting every
 historical journey each run. No data goes to Google Ads or another ad platform.
 
@@ -86,7 +86,7 @@ sent data and a heartbeat and was killed for memory before committing. Subsequen
 executions sometimes exited successfully only because a stale lease was active.
 The worker now shares immutable historical rows, sends at most 500 changed rows
 at once, compresses JSON incrementally, and emits the heartbeat **after** the
-generation-checked save. The job has 2 GiB of working headroom. Its existing
+generation-checked save. The job got 2 GiB (4 GiB since December 24). Its existing
 row limits, timeout, CPU, network and identity remain unchanged. A failed
 release execution restores the previous image, memory limit and collector
 flags. Verify two advancing committed watermarks and late-day acquisition and
@@ -96,8 +96,9 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 The committed-checkpoint log includes uncompressed and compressed bytes and the
 fraction of the highest state limit. At 70% it logs a warning. The limits are
-300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 40 MB of gzip;
-do not increase them to silence failures. The November incident involved about
+300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 60 MB of gzip.
+Do not increase the limits on rows and JSON to silence failures: memory follows
+them. The gzip limit only has to leave room for the JSON (see December 24). The November incident involved about
 126,000 retained events. **The single-checkpoint design is not qualified for
 10x sustained volume.** Before reaching a guard, partition event and daily usage
 history, keep identity and attribution indexes across partitions, and recompute
@@ -211,6 +212,29 @@ heartbeat alone do not prove source delivery.
 The optional operator tool `scripts.axiom_growth.alerts` configures a debounced
 email monitor for the recipients in `AXIOM_ALERT_EMAILS`. It has not been enabled: notification delivery requires separate
 approval. Freshness warnings on all four dashboards are active.
+
+### December 24 gzip limit
+
+The export failed now and then from December 23 at 19:00 UTC and on every run
+after December 24 at 04:23 UTC: the checkpoint had grown to 40 MB of gzip, its
+limit then. The compact format of December 8 had made the JSON smaller and the
+gzip hardly, so the gzip limit came first, with the JSON at 135.5 MB of its 180
+MB. The limit is now 60 MB. With the JSON at 135.5 MB the worker's memory peaked
+at 1.1 GiB, 8.5 MiB more for each MB of JSON since December 12, which gives 1.5
+GiB at 180 MB. A state of the same size whose visitors are nearly all distinct
+needs over 2 GiB, so the job has 4 GiB. The slowest run took 98 of its 240
+seconds.
+
+An image from before this change cannot read a checkpoint above 40 MB: after one
+is committed, roll forward. The seed inventory and the writer trial of
+`ops/growth-source-replay` pin images of their own, which the deploy workflow
+leaves alone: give both an image with this change before they read a checkpoint,
+and apply the trial's 8 GiB, since it holds the seed and the rows that it
+rebuilds.
+
+This is room, not a cure. At the growth of the week before, the limits on events
+and on JSON are both reached around January 5, 2027. The partitioned writer must
+have taken over by then.
 
 ## Dense-source recovery
 

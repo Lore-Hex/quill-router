@@ -2253,6 +2253,7 @@ NAMED_EXAMPLES: tuple[NamedExample, ...] = (
         fields=(
             ("route_type", "chat.completions"),
             ("service_tier", "priority"),
+            ("actual_input_tokens", 250),
             ("cache_creation_input_tokens", 250),
             ("cache_creation_1h_input_tokens", 250),
         ),

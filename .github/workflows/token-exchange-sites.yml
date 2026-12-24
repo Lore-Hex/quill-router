@@ -8,6 +8,7 @@ on:
       - 'src/trusted_router/static/token-index*'
       - 'src/trusted_router/static/token-index/**'
       - 'src/trusted_router/data/token_exchange_origins.json'
+      - 'src/trusted_router/templates/public/pool_docs.html' # The Pool page repeats its rules.
       - 'tests/test_token_exchange_evidence.py'
       - 'infra/token_exchange_certificate_domains.json'
       - '.github/workflows/token-exchange-sites.yml'
@@ -21,6 +22,7 @@ on:
       - 'src/trusted_router/static/token-index*'
       - 'src/trusted_router/static/token-index/**'
       - 'src/trusted_router/data/token_exchange_origins.json'
+      - 'src/trusted_router/templates/public/pool_docs.html' # The Pool page repeats its rules.
       - 'tests/test_token_exchange_evidence.py'
       - 'infra/token_exchange_certificate_domains.json'
       - '.github/workflows/token-exchange-sites.yml'

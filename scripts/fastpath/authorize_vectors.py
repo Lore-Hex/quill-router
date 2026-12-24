@@ -665,7 +665,9 @@ def build_world(world: dict[str, Any], policy: dict[str, Any]) -> tuple[Any, Any
         )
     # The stored key as the case gives it, created at a fixed instant.
     store._write_entity("api_key", created.hash, dataclasses.replace(
-        created, disabled=key["disabled"], federated_home=key["federated_home"], created_at="2026-10-01T00:00:00Z",
+        created, disabled=key["disabled"], federated_home=key["federated_home"],
+        created_at=(gateway.dt.datetime.now(real_dt.UTC).isoformat() if key["federated_home"]
+                    else "2026-10-01T00:00:00Z"),
         # A shard count the store would refuse to create (a strict key with
         # two shards, which a reshard that failed after its commit could
         # leave), written behind its back.
@@ -1072,6 +1074,12 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
     at = ROUTING._instant(case["_at"])
     world, policy = case["_world"], case["_policy"]
     with pinned(at, case["name"]), contextlib.ExitStack() as stack:
+        if world["key"]["federated_home"]:
+            directory = gateway.get_settings().model_copy(update={
+                "federation_home_base_url": world["key"]["federated_home"],
+                "federation_home_token": "vector-directory",
+            })
+            stack.enter_context(patched(gateway, "get_settings", lambda: directory))
         if policy.get("async_settle", {}).get("edge_tickets"):
             # Pin only these new cases' signing clock; existing vectors keep their bytes.
             stack.enter_context(patched(async_settle_service, "time",
@@ -1622,7 +1630,9 @@ def cases() -> list[dict[str, Any]]:
         add(f"answer:output_field:{field}", body={"max_output_tokens": None, field: 2_048})
     add("answer:output_default_512", body={"max_output_tokens": None})
     add("answer:input_default_1", body={"estimated_input_tokens": None})
-    add("answer:max_tokens_wins", body={"max_tokens": 64, "max_completion_tokens": 128, "max_output_tokens": 256})
+    add("answer:equal_output_limits", body={"max_tokens": 64, "max_completion_tokens": 64, "max_output_tokens": 64})
+    add("pass:body.refused:output_limits", "body.refused",
+        body={"max_tokens": 64, "max_completion_tokens": 128, "max_output_tokens": 256})
     # Candidates: several, across models, filtered and ordered by the body.
     add("answer:fallback_models", body={"model": FLASH, "models": [GLM, GEMINI]})
     add("answer:fallback_models_no_fallbacks",
@@ -2057,8 +2067,7 @@ def cases() -> list[dict[str, Any]]:
     add("pass:workspace.tier:low", "workspace.tier", world={"credit_row": {"trust_tier": 0}})
     add("pass:workspace.tier:latched", "workspace.tier",
         world={"credit_row": {"trust_latched_at": "2026-10-18T00:00:00Z"}})
-    # A federated key, served from its local shadow: this plane has no home
-    # configured, so Python makes no home-plane call (_federated_key_still_valid).
+    # A freshly resolved shadow on a plane with a configured home needs no remote call.
     add("pass:key.federated", "key.federated", world={"key": {"federated_home": "https://home.example.invalid"}})
     # The leased insert refused with nothing applied: proven (§8.4's Failed),
     # and not provably (Go's Unknown, the 503).
