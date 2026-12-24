@@ -2267,9 +2267,9 @@ def _settle_size(
     ]
 
 
-def _read_settle_size(lines: Sequence[str]) -> dict[str, Any]:
+def _read_settle_size(lines: Sequence[str], explained: Sequence[str] = ()) -> dict[str, Any]:
     served = _served_for(lines, "settle")
-    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True)
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, explained, size=True)
     return dict(found)
 
 
@@ -2342,6 +2342,34 @@ def test_a_line_of_a_size_without_its_held_back_is_no_line_with_none() -> None:
     found = _read_settle_size(lines)
     assert not found["whole"] and not found["counts"]
     assert any("has no held_back" in fault for fault in found["first_of_them"])
+
+
+@pytest.mark.parametrize(
+    ("at", "last", "missed"),
+    [(START - MINUTE // 2, 0, True), (START - 10 * MINUTE, 0, True), (START - 10 * MINUTE - 1, 0, False),
+     (START - MINUTE // 2, 1, False)],
+)
+def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, last: int, missed: bool) -> None:
+    """What it answered after its last line is in no line, and the balancer's
+    sample may have none of it: here its node has no request in served.txt."""
+    lines = [*_settle_size(), _line(at, "b2", last=last, of="settle", held_back={}, answered=5)]
+    found = _read_settle_size(lines)
+    assert found["whole"] is not missed and found["counts"] is not missed, found
+    if missed:
+        assert list(found["ended_by_force"]) == ["b2"]
+        assert _read_settle_size(lines, explained=("b2",))["counts"]
+    # On step 10's day the edge answers nothing, and Python writes what it passes on.
+    before = _line(at, "b2", last=last, of="settle", same=5)
+    assert _day([*_served("a1", "settle"), before], "settle", served={"inst-a1": [START]})["ended_by_force"] == {}
+
+
+@pytest.mark.parametrize("word", ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked."])
+def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> None:
+    """A heartbeat's words have an hour: one here would be compared and never wrong."""
+    lines = _settle_size(end_held={"same": 13, word: 10}, **{word: 10})
+    found = _read_settle_size(lines)
+    assert not found["whole"] and not found["counts"]
+    assert any("invalid settle word" in fault for fault in found["first_of_them"])
 
 
 def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

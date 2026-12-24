@@ -38,9 +38,9 @@ def _run(words: list[str], *, stdin: str = "") -> subprocess.CompletedProcess[st
     return subprocess.run(words, input=stdin, capture_output=True, text=True, check=False)  # noqa: S603
 
 
-def _env_of(**env: str) -> str:
-    listed = [{"name": name, "value": value} for name, value in env.items()]
-    listed.append({"name": "TR_SECRET", "valueFrom": {}})  # type: ignore[dict-item]
+def _env_of(by_reference: str = "TR_OTHER", **env: str) -> str:
+    listed: list[dict[str, object]] = [{"name": name, "value": value} for name, value in env.items()]
+    listed.append({"name": by_reference, "valueFrom": {"secretKeyRef": {"name": "one", "key": "latest"}}})
     return json.dumps({"spec": {"containers": [{"env": listed}]}})
 
 
@@ -84,6 +84,20 @@ def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: 
     ]
     if not env:
         assert f"prints `{shown}`" in SECTION
+
+
+@pytest.mark.parametrize("name", ["TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES"])
+def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name: str) -> None:
+    """Its value stands elsewhere. Shown as none, it would name workspaces unseen."""
+    done = _look_at_the_routers(tmp_path, _env_of(name, TR_FASTPATH_EDGE_SETTLES="true"))
+    assert done.returncode == 0 and all("secretKeyRef" in line for line in done.stdout.splitlines()), done
+
+
+def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="0"))
+    [shown] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
+    assert f"prints `{shown}` of each" in " ".join(SECTION.split("**To stop**", 1)[1].split())
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])

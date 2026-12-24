@@ -1853,8 +1853,8 @@ STORE_READS = {
         'commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS '
         'NULL'
         '" \\',
-        "> closeoff-1.json",
-        "python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
+        "> closeoff-1.json \\",
+        "&& python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
     ],
 }
 
@@ -2561,7 +2561,7 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     # The query is held whole: what an answer left out before it summed or chose is not in the answer.
     assert as_the_shell_reads(ages[0]) == [
         "E=2026-12-21T12:00:00Z",
-        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        'curl -fsS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
         f"https://monitoring.googleapis.com/v3/projects/{close_off.AGE_PROJECT}/timeSeries \\",
         "--data-urlencode 'filter=resource.type = \"pubsub_subscription\" AND "
         f'metric.type = "{close_off.AGE_METRIC}" AND resource.labels.project_id = "{close_off.AGE_PROJECT}" AND '
@@ -2569,8 +2569,8 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
         '--data-urlencode "interval.startTime=$E" \\',
         "--data-urlencode \"interval.endTime=$(python3 -c 'import datetime as d; "
         "print(d.datetime.now(d.timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))')\" \\",
-        "> age.json",
-        'python3 scripts/fastpath/close_off.py age --end "$E" age.json',
+        "> age.json \\",
+        '&& python3 scripts/fastpath/close_off.py age --end "$E" age.json',
     ]
     # The routers' totals are read by times of their own, not by how fresh a line is.
     held = [block for block in blocks if "close_off.py held-back" in block]

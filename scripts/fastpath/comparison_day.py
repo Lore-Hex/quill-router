@@ -174,6 +174,8 @@ HEARTBEAT_TOTAL_WORDS = frozenset({
     "answered",
 })
 HEARTBEAT_HELD_BACK_KEY = re.compile(r"^(same|differs)@([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})$")
+# An end that the edge counts (settles.recordEnd, cleanReasonToken in settle.go).
+SETTLE_WORD = re.compile(r"[a-z_]+(?:\.[a-z0-9_-]+)?")
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 # A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
@@ -512,6 +514,11 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                 if unknown is not None:
                     faults.add(f"process {process} has unknown heartbeat word {unknown!r} in totals at {at}")
                     continue
+            if of == "settle" and size:
+                unknown = next((k for k in cleaned if not SETTLE_WORD.fullmatch(k)), None)
+                if unknown is not None:
+                    faults.add(f"process {process} has invalid settle word {unknown!r} in totals at {at}")
+                    continue
             arrived_count = cleaned.get("arrived", 0)
             ended_count = sum(v for k, v in cleaned.items() if k != "arrived")
             if ended_count > arrived_count:
@@ -809,7 +816,10 @@ def day(
         if close.at < start:
             if whole:
                 continue
-            if not (inst in served_in_day or close.open):
+            # The balancer's sample may have none of what it answered after its
+            # last line, so at a size of settles it is no sign that it did not.
+            may_have_served = of == "settle" and size and close.at >= start - SILENT
+            if not (inst in served_in_day or close.open or may_have_served):
                 continue
             if close.open:
                 faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")

@@ -2770,13 +2770,13 @@ with S the start and E the end:
 
    ```bash
    E=2026-12-21T12:00:00Z
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   curl -fsS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=resource.type = "pubsub_subscription" AND metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age" AND resource.labels.project_id = "quill-cloud-proxy" AND resource.labels.subscription_id = "auditor"' \
      --data-urlencode "interval.startTime=$E" \
      --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
-     > age.json
-   python3 scripts/fastpath/close_off.py age --end "$E" age.json
+     > age.json \
+     && python3 scripts/fastpath/close_off.py age --end "$E" age.json
    ```
 
    It exits 0 and prints T (`at`) and the sample: the first after E that is
@@ -2795,8 +2795,8 @@ with S the start and E the end:
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
      --sql="WITH live AS (SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE state IN ('open', 'draining')), won AS (SELECT p.workspace_id, p.lease_id, JSON_VALUE(w, '$.a') AS authorization_id FROM live l JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id CROSS JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '$.winners')) AS w), drained AS (SELECT DISTINCT d.workspace_id, d.lease_id, d.authorization_id FROM live l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.commit_ts < TIMESTAMP '2026-12-21T12:00:00Z') SELECT 'undecided' AS what, d.workspace_id, d.lease_id, d.authorization_id, CAST(NULL AS INT64) AS commit_version FROM drained d LEFT JOIN@{JOIN_METHOD=HASH_JOIN} won w ON w.workspace_id = d.workspace_id AND w.lease_id = d.lease_id AND w.authorization_id = d.authorization_id WHERE w.authorization_id IS NULL UNION ALL SELECT 'waiting' AS what, workspace_id, lease_id, CAST(NULL AS STRING) AS authorization_id, commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS NULL" \
-     > closeoff-1.json
-   python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json
+     > closeoff-1.json \
+     && python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json
    ```
 
    It seeks the leases that are open or draining by `tr_lease_by_state`, each
@@ -3176,13 +3176,15 @@ settle of a workspace that the edge does not answer yet.
      rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
        --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
      said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
+       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value", v.get("valueFrom")) for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
      echo "$region $rev $said"
    done) || exit 1
    ```
 
    It exits 0, and each of the four regions prints `[None, 'true', None, None]`.
-   After a size's deploy, the last is the size's percent, as `'10'`.
+   After a size's deploy, the last is the size's percent, as `'10'`, and the
+   others are as they were. A setting that is read from a secret shows the
+   secret's name, and is to be taken out first.
 
 **Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
@@ -3262,16 +3264,18 @@ any of these is so:
    down.
 
 **To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
-region. A stop is never the size before: the workspaces of that one would still
-be answered by the edge. Python answers every settle again once every node has
-installed a policy from after the last region's deploy, as for S, or, for a node
-that does not say so, two minutes after that deploy, when the policy that it
-holds has expired. Nothing else moves: what the edge answered is won in the
-lease, its auditor writes it, and a retry of it gets the same win from Python.
-That is all that is done in a hurry. The route goes back to weight `0` only for
-a fault that passing a settle on would have too, and a node goes back to an
-older release only after this stop, by "The way back" of "Raising the settle
-route weight", which has what must hold before it.
+region, until the look at the routers above prints `[None, 'true', None, '0']`
+of each: a list of workspaces, the third, would go on being answered. A stop is
+never the size before: the workspaces of that one would still be answered by
+the edge. Python answers every settle again once every node has installed a
+policy from after the last region's deploy, as for S, or, for a node that does
+not say so, two minutes after that deploy, when the policy that it holds has
+expired. Nothing else moves: what the edge answered is won in the lease, its
+auditor writes it, and a retry of it gets the same win from Python. That is all
+that is done in a hurry. The route goes back to weight `0` only for a fault
+that passing a settle on would have too, and a node goes back to an older
+release only after this stop, by "The way back" of "Raising the settle route
+weight", which has what must hold before it.
 
 ## Turning the fleet audit on
 
