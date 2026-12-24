@@ -706,7 +706,8 @@ ENCRYPTED_ORDERS = [
     "Encrypted Pool orders",
     "An encrypted Pool order is a sealed batch (preview) with a pool block. The Python SDK encrypts "
     "each request on your machine to a key that only attested gateway releases hold. The answers "
-    "come back encrypted to you and signed.",
+    "come back encrypted to you and signed. The JavaScript (0.13.0 or later) and Go (0.9.0 or "
+    "later) SDKs take encrypted Pool orders as well.",
     "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
     "and every release is published and can be checked. This claim covers sealed batches only. The "
     "orders in the examples above are not sealed. The claim also has limits, listed under Sealed "
@@ -772,6 +773,8 @@ def test_pool_docs_say_what_an_encrypted_order_is_and_promises(pool_client: Test
     assert links == [
         ("sealed batch", "/docs/batch#sealed-batches"),
         ("Python SDK", "https://github.com/Lore-Hex/trusted-router-py"),
+        ("JavaScript", "https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders"),
+        ("Go", "https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders"),
         ("can be checked", "https://trust.trustedrouter.com"),
         ("Sealed batches", "/docs/batch#sealed-batches"),
         ("below", "#pool-money"),
