@@ -2177,8 +2177,11 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
         assert list(executor.map(report, (first, second), (502, 503))) == [True, True]
     assert len(sentry) == 1
     # The alert names the report that started the pause, not the one that lost.
+    status = 502 if sentry == [first.offer_id] else 503
     [cause], [pause] = causes, _fetch_pauses(env.pool, sentry[0])
-    assert cause is not None and list(cause.status_codes) == list(pause[5]) == [502 if sentry == [first.offer_id] else 503]
+    assert cause is not None
+    assert (cause.status_codes, cause.last_status_code) == ((status,), status)
+    assert pause[5:7] == (str(status), status)
     notices: list[OverloadPause] = []
     assert _make_watch(env, timed=True).announce_unsent(_record_announce(notices)) == 1
     assert [p.offer_id for p in notices] == sentry
