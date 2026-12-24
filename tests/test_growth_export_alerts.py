@@ -72,9 +72,10 @@ def test_near_a_limit_is_85_percent_of_the_nearest(
 def test_each_limit_counts_as_the_nearest(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], limit: str,
 ) -> None:
-    state = {"events": [{}] * 9, "daily": [{}] * 9, "hashes": {}, "watermark": "2026-12-24T04:20:51Z"}
+    state = {"events": [{}] * 9, "daily": [{}] * 7, "hashes": {}, "watermark": "2026-12-24T04:20:51Z"}
     data, size = runtime.pack_checkpoint(state)
-    used = {"MAX_EVENTS": 9, "MAX_DAILY": 9, "MAX_STATE_BYTES": size, "MAX_COMPRESSED_BYTES": len(data)}
+    used = {"MAX_EVENTS": 9, "MAX_DAILY": 7, "MAX_STATE_BYTES": size, "MAX_COMPRESSED_BYTES": len(data)}
+    assert len(set(used.values())) == 4
     for name, value in used.items():
         monkeypatch.setattr(runtime, name, value if name == limit else 100 * value)
     worker = object.__new__(runtime.Sources)
