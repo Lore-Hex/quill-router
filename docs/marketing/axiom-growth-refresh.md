@@ -95,7 +95,9 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 ### Growth capacity
 
 The committed-checkpoint log includes uncompressed and compressed bytes and the
-fraction of the highest state limit. At 70% it logs a warning. The limits are
+fraction of the highest state limit. At 70% it logs a warning, and at 85% an
+alert is mailed; another is mailed when nothing was committed for an hour
+(`infra/growth_export_alerts.tf`). The limits are
 300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 60 MB of gzip.
 Do not increase the limits on rows and JSON to silence failures: memory follows
 them. The gzip limit only has to leave room for the JSON (see December 24). The November incident involved about

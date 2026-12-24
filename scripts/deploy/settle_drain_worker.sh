@@ -71,6 +71,7 @@ redact_addresses -- gc run deploy "$WORKER_SERVICE" --region "$REGION" --image "
   --concurrency 1 --timeout 10 --ingress internal --no-allow-unauthenticated \
   --network "${TR_CLOUD_RUN_NETWORK:-default}" \
   --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+  --network-tags tr-fastpath-client \
   --vpc-egress private-ranges-only \
   --set-secrets "$SET_SECRETS" --set-env-vars "$SET_ENV_VARS" \
   --startup-probe 'httpGet.path=/health,httpGet.port=8080,periodSeconds=5,timeoutSeconds=2,failureThreshold=12' \

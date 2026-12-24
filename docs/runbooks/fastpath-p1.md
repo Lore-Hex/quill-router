@@ -86,7 +86,7 @@ then remove the bindings and stop the machine.
    to run `/opt/fastpath/fastpathctl -database $DB disable $WS`.
 
    ```bash
-   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run"
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=projects/quill-cloud-proxy/roles/trustedRouterFastpathData --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run"
    gcloud projects add-iam-policy-binding quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/monitoring.viewer --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run" --quiet
    ```
 

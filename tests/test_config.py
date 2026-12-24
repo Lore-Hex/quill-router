@@ -123,3 +123,10 @@ def test_pool_key_holds_are_on_unless_switched_off(monkeypatch) -> None:
     assert Settings(_env_file=None).auction_key_budgets is True
     monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
     assert Settings(_env_file=None).auction_key_budgets is False
+
+
+def test_pool_pause_emails_are_off_unless_switched_on(monkeypatch) -> None:
+    monkeypatch.delenv("TR_AUCTION_PAUSE_EMAILS", raising=False)
+    assert Settings(_env_file=None).auction_pause_emails is False
+    monkeypatch.setenv("TR_AUCTION_PAUSE_EMAILS", "true")
+    assert Settings(_env_file=None).auction_pause_emails is True

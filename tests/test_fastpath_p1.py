@@ -124,7 +124,7 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     granted = [c for c in commands if "tr-fastpath-loadgen@" in c]
     assert granted == [
         "gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6"
-        f" --project=quill-cloud-proxy {member} --role=roles/spanner.databaseUser {ends}",
+        f" --project=quill-cloud-proxy {member} --role=projects/quill-cloud-proxy/roles/trustedRouterFastpathData {ends}",
         "gcloud projects add-iam-policy-binding quill-cloud-proxy"
         f" {member} --role=roles/monitoring.viewer {ends} --quiet",
     ]
@@ -194,7 +194,8 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
             named[path.name] = lines
     # Every line of infra/ that names the machine or its account, the switch's
     # value apart: a grant, or a local that holds the account for one, is a
-    # line more.
+    # line more. The nodes' firewall names the account as a caller and grants
+    # it nothing.
     switch = [line for line in named["fastpath.tf"] if re.fullmatch(r"fastpath_loadgen_running = (true|false)", line)]
     assert len(switch) == 1, switch
     named["fastpath.tf"].remove(switch[0])
@@ -211,7 +212,7 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
         "email = google_service_account.fastpath_loadgen.email",
         'echo "fastpath-loadgen: release $release failed verification: $1; nothing installed" | systemd-cat -t fastpath-loadgen -p err',
         "google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,",
-    ]}, named
+    ], "fastpath_door_firewall.tf": ["google_service_account.fastpath_loadgen.email,"]}, named
     tf = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 
     def block(kind: str, name: str) -> str:
@@ -625,7 +626,10 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
     start, command = sections["Service"][0]
     assert start == "ExecStart" and command.split() == ["/opt/fastpath/fastpath", *words]
     assert sections["Service"][1:] == [
-        ("KillSignal", "SIGTERM"), ("TimeoutStopSec", "60"), ("Restart", "on-failure"), ("RestartSec", "5")]
+        ("KillSignal", "SIGTERM"), ("TimeoutStopSec", "60"), ("Restart", "on-failure"), ("RestartSec", "5"),
+        # As a user of its own, with no capability and nothing to write.
+        ("DynamicUser", "yes"), ("CapabilityBoundingSet", ""), ("PrivateDevices", "yes"),
+        ("ProtectControlGroups", "yes"), ("ProtectKernelModules", "yes"), ("ProtectKernelTunables", "yes")]
     assert sections["Install"] == [("WantedBy", "multi-user.target")]
     # The values that no flag's parse holds. The topics are the two that
     # Terraform makes, in the order that the command reads them in: the settle

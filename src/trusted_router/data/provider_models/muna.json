@@ -156,10 +156,61 @@
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 2750000,
       "cached_input_token_price_per_m": 80000
+    },
+    {
+      "display_name": "muse-glimmer-1.5-30b-nvfp4",
+      "title": "meta-models/muse-glimmer-1.5-30b-nvfp4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-models/muse-glimmer-1.5-30b-nvfp4",
+      "upstream_id": "meta-models/muse-glimmer-1.5-30b-nvfp4",
+      "context_length": 65536,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "chat",
+        "completion",
+        "tools",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "lifecycle_status": "active",
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "routable": true,
+      "reliability": {
+        "first_token_timeout_seconds": 60.0,
+        "completion_timeout_seconds": 600.0,
+        "stream_idle_timeout_seconds": 30.0,
+        "capacity_scope": "model"
+      },
+      "provider_reliability": {
+        "provider_id": "muna",
+        "status_url": "https://status.muna.ai",
+        "regions": [
+          "us"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "insufficient_quota"
+        ]
+      },
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 20000
     }
   ],
   "source": "https://inference.muna.ai/integrations/trustedrouter/catalog",
-  "generated_at": "2026-12-24T18:04:52Z",
+  "generated_at": "2026-12-24T20:38:42Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3
+  "model_count": 4
 }

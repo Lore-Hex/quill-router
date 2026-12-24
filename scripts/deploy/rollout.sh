@@ -1432,6 +1432,7 @@ deploy_one_region() {
       --timeout "${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}" \
       --network "${TR_CLOUD_RUN_NETWORK:-default}" \
       --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+      --network-tags tr-fastpath-client \
       --vpc-egress private-ranges-only \
       --set-env-vars "${SET_ENV_VARS}|TR_SERVING_REGION=${target}" \
       --update-secrets "$UPDATE_SECRETS" \
