@@ -1925,7 +1925,8 @@ started in these five minutes has two ids as well: wait, and read again:
   AND (jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: " OR jsonPayload.MESSAGE:"metric=edge_heartbeats ")' \
   --project=quill-cloud-proxy --freshness=5m --limit=1000 \
   --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' |
-  awk '{ match($0, /process=[0-9a-f]+/); id = substr($0, RSTART, RLENGTH); total[$1, / pass total: / ? "passes" : "comparison"] = 1 }
+  awk '!match($0, / process=[0-9a-f]+ /) { print $1, "a line names no process"; bad = 1; next }
+    { id = substr($0, RSTART + 1, RLENGTH - 2); total[$1, / pass total: / ? "passes" : "comparison"] = 1 }
     !(($1, id) in seen) { seen[$1, id] = 1; ids[$1] = ids[$1] " " id; n[$1]++ }
     END { for (node in n) { ok = n[node] == 1 && ((node, "passes") in total) && ((node, "comparison") in total)
         print node ids[node], ok ? "ok" : "not both totals of one process"; if (!ok) bad = 1 }

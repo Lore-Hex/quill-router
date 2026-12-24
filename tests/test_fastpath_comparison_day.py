@@ -1028,6 +1028,7 @@ def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> N
     edge = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
     source = "".join((edge / one).read_text(encoding="utf-8") for one in ("heartbeat.go", "heartbeat_compare.go"))
     ends = set(re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', source))
+    ends |= set(re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', source))
     assert ends - {"passed.body", "passed.content_type"} == {
         "same", "differs", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
         "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "passed.no_snapshot",
@@ -1158,6 +1159,9 @@ def _counted_day_blocks() -> list[str]:
         ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "comparison", "b2")], ["20"]),
         ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2")], ["20"]),
         ([("19", "passes", "a1"), ("19", "comparison", "c3"), ("20", "passes", "b2"), ("20", "comparison", "b2")], ["19"]),
+        # An id that is none, or that has more after it than an id has, and one that is not there.
+        ([("19", "passes", "a1X"), ("19", "comparison", "a1Y")], []),
+        ([("19", "passes", ""), ("19", "comparison", "")], []),
         ([], None),
     ],
 )
@@ -1166,7 +1170,7 @@ def test_step_13_begins_with_both_totals_of_one_process_on_each_node(
 ) -> None:
     text = RUNBOOK.read_text(encoding="utf-8")
     section = text[text.index("## Raising the heartbeat route weight") :]
-    block = section[section.index("  awk '{ match($0, /process=") :]
+    block = section[section.index("  awk '!match($0, / process=") :]
     words = shlex.split(block[: block.index(") || exit 1")])
     said = {
         "passes": "fastpath edge heartbeat pass total: ",
@@ -1177,8 +1181,13 @@ def test_step_13_begins_with_both_totals_of_one_process_on_each_node(
         for node, kind, process in written
     ]
     done = subprocess.run(words, input="".join(lines * 2), capture_output=True, text=True, check=False)  # noqa: S603
-    assert done.returncode == (0 if refused == [] else 1), done
+    named = [process for _, _, process in written]
+    unread = any(not re.fullmatch("[0-9a-f]+", process) for process in named)
+    assert done.returncode == (0 if refused == [] and not unread else 1), done
     told = done.stdout.splitlines()
+    if unread:
+        assert told and all(line.endswith("a line names no process") for line in told)
+        return
     assert len(told) == len({node for node, _, _ in written})
     assert sorted(line.split()[0].removeprefix("tr-fastpath-") for line in told if "not both" in line) == (refused or [])
 
