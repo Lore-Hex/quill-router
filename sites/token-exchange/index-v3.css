@@ -12,9 +12,7 @@ body[data-nyte-page="index"]{background:var(--ink)}
 .ti3 .ti3-wrap{max-width:1440px;margin:0 auto;padding:0 64px}
 :where(.ti3) :where(h1,h2,h3,p,figure,ul){margin:0}
 .ti3 p{max-width:none;font-size:17px;line-height:1.55;color:inherit}
-.ti3 .ti3-bar{display:block;width:40px;height:4px;margin-bottom:16px;background:var(--yellow)}
-.ti3 .ti-eyebrow,.ti3 .ti-unit,.ti3 .ti-label,.ti3 .ti3-grade-head h3{margin:0;font:500 13px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:inherit}
-.ti3 .ti-eyebrow{margin-bottom:24px}
+.ti3 .ti-unit,.ti3 .ti-label,.ti3 .ti3-grade-head h3{margin:0;font:500 13px/1.2 var(--font-condensed);letter-spacing:.1em;text-transform:uppercase;color:inherit}
 .token-index.ti3 h1,.token-index.ti3 h2{font-weight:300;color:inherit;text-wrap:balance}
 .token-index.ti3 h1{margin-bottom:32px;font-size:104px;line-height:.96;letter-spacing:-.02em}
 .token-index.ti3 h2{font-size:72px;line-height:1;letter-spacing:-.015em}
@@ -33,7 +31,7 @@ body[data-nyte-page="index"]{background:var(--ink)}
 .ti3 .ti3-hero{padding:96px 0}
 .ti3 .ti3-hero-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;align-items:end}
 .ti3 .ti3-hero-head{grid-column:span 7}
-.ti3 .ti-lead{max-width:560px;margin:0;font-size:22px;line-height:1.45}
+.ti3 .ti-lead{max-width:680px;margin:0;font-size:22px;line-height:1.45}
 .ti3 .ti-quote{grid-column:9/span 4;display:block;margin:0;text-align:right}
 .ti3 .ti-value{display:block;font:300 168px/.9 var(--font-sans);letter-spacing:-.03em;color:var(--yellow);font-variant-numeric:tabular-nums}
 .ti3 .ti-unit{display:block;margin-top:16px}
@@ -107,7 +105,6 @@ body[data-nyte-page="index"]{background:var(--ink)}
 /* Operators: sky field, copy left. The canvas's photo slot is left out until there is a real photo. */
 .ti3 .ti3-supply{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:24px;padding:0 max(64px,calc((100% - 1312px)/2));border:0;background:var(--sky);color:var(--ink)}
 .ti3 .ti3-supply-copy{grid-column:span 8;padding:128px 0}
-.ti3 .ti3-supply .ti3-bar{background:var(--ink)}
 .ti3 .ti3-supply h2{margin-bottom:32px}
 .ti3 .ti3-supply-copy>p{max-width:600px;color:var(--ink)}
 .ti3 .index-actions{gap:12px;margin:40px 0 32px;align-items:center}
@@ -131,7 +128,6 @@ body[data-nyte-page="index"]{background:var(--ink)}
 @media (max-width:600px){
   [data-nyte-page="index"] header .wrap{padding:0 20px}
   .ti3 .ti3-wrap{padding:0 20px}
-  .ti3 .ti-eyebrow{margin-bottom:20px}
   .token-index.ti3 h1{margin-bottom:20px;font-size:48px;line-height:1;letter-spacing:-.02em}
   .token-index.ti3 h2{font-size:40px;line-height:1.02}
   .ti3 .ti3-hero{padding:48px 0 64px}
