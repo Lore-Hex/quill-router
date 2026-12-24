@@ -54,7 +54,7 @@ locals {
   # calls the control load balancer sends through the edge
   # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
   # never to the multi-region control backend. 0 is the way back.
-  fastpath_edge_heartbeat_weight = 0
+  fastpath_edge_heartbeat_weight = 1
   # Google's health checkers and the global external proxies, the only
   # sources outside the network the edge's port admits (the enclave's calls
   # arrive through them); the network's own default-allow-internal stays.
