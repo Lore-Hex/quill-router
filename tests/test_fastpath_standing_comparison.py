@@ -24,12 +24,13 @@ def _joined(block: str, name: str) -> list[str]:
     return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
 
 
-def _minute(what: str, ends: dict[str, int]) -> str:
+def _minute(what: str, ends: dict[str, int], arrived: int = 0) -> str:
     """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it."""
+    logger puts the date and the time before it. One that ends in this minute may
+    have arrived in the one before."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
-    words = {"arrived": str(sum(ends.values())), "answered": "0", "ends": json.dumps(ends, separators=(",", ":"))}
+    words = {"arrived": str(arrived), "answered": "0", "ends": json.dumps(ends, separators=(",", ":"))}
     return LOGGED + re.sub(r"(\w+)=%[ds]", lambda m: f"{m[1]}={words.get(m[1], json.dumps({'same': 7}, separators=(',', ':')))}", form)
 
 
@@ -49,10 +50,11 @@ def test_each_heartbeat_difference_pages() -> None:
     assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
     for form in forms:
         for what in kinds:
-            said = form.replace("what=%s", f"what={what}").replace("%d", "200").replace("%s", "word")
-            line = journal(said, severity="ERROR")
-            assert matches(query, line), said
-            assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+            for status in ("200", "409", "0"):
+                said = form.replace("what=%s", f"what={what}").replace("%d", status).replace("%s", "word")
+                line = journal(said, severity="ERROR")
+                assert matches(query, line), said
+                assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
     for other in (journal(said), journal(said, unit="other.service", severity="ERROR"),
                   journal(said.replace("differs", "differs_more", 1), severity="ERROR"),
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):

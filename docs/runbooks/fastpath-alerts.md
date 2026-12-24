@@ -586,13 +586,11 @@ or without a line for it; its `diffs` say of what kind.
 
 Any difference blocks the next size and restarts the hold
 (`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
-compares, the caller got Python's answer. So find out first which of the two
-answers was wrong: if the edge's, no caller has it; if Python's, one does, and
-that comes before the rest. `what=answer_body` is an answer of Python's that the
-edge could not read, whatever its status (`python_status`), and the caller has
-that answer. `what=owner_answer` is the owner's answer beside the edge's, written
-before the heartbeat goes on to Python: its `python_status=0` says that Python
-was not asked yet, and the line does not say what the caller got. Then find the cause, add it to the corpus, and only then go on.
+compares, it never gives the caller its own answer. So find out first which of
+the two was wrong: Python's comes before the rest. `what=answer_body` is an
+answer of Python's that the edge could not read. `what=owner_answer` compares
+with the owner's side and not with Python: its `python_status=0` is no failure of
+Python's. Then find the cause, add it to the corpus, and only then go on.
 
 ## Nothing compared
 
@@ -609,8 +607,8 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
-- No line at all: no node writes its counts. See whether the nodes run
-  (`fastpath-p1.md`), then the node's journal.
+- No line at all: none reached Cloud Logging. See whether the nodes run
+  (`fastpath-p1.md`), then the journal on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's
   `wires`, the route's weight in the live URL map and the backend's health.
 - Lines that arrive and end otherwise: the `ends` and `reasons` say why each was
