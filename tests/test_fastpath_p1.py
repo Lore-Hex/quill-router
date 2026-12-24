@@ -77,7 +77,7 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     # /opt/fastpath on its PATH (curl is the image's, for the floor).
     for command in commands:
         assert not re.match(r"(fastpathctl|loadgen|fastpathwatch)\b", command), command
-        assert re.match(r"(/opt/fastpath/|gcloud |uv run |curl |FRONT=)", command), command
+        assert re.match(r"(/opt/fastpath/|gcloud |uv run |curl |systemctl |FRONT=)", command), command
     # The load runs only under the watch: one command, the watch's, with
     # every ceiling of P1's, and the generator after -run; no generator
     # runs on its own, in the background or by PID.
@@ -128,7 +128,25 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
         "gcloud projects add-iam-policy-binding quill-cloud-proxy"
         f" {member} --role=roles/monitoring.viewer {ends} --quiet",
     ]
-    assert max(override, role, *(commands.index(c) for c in granted)) < commands.index(watch)
+    # Before the grants the start script is over and the release checked;
+    # after them, and before the workspace is on, both rights are seen to work.
+    started = commands.index("systemctl is-system-running --wait; systemctl show google-startup-scripts -p ActiveState --value")
+    reads = next(i for i, c in enumerate(commands) if "SELECT COUNT(*) FROM tr_fastpath_member" in c)
+    views = next(i for i, c in enumerate(commands) if "monitoring.googleapis.com/v3/projects/quill-cloud-proxy" in c)
+    enabled = commands.index("/opt/fastpath/fastpathctl -database $DB enable $WS")
+    first, second = (commands.index(c) for c in granted)
+    assert started < first < second < reads < views < commands.index(front) < enabled < commands.index(watch)
+    assert runbook.index("Then run the check of `/opt/fastpath/release`") < runbook.index(granted[0].split(" --instance")[0])
+    before = " ".join(runbook[runbook.index("## Before a run"):runbook.index("## Each run")].split())
+    for phrase in (
+        "A run of at most 128 a second can go from a serving node (\"Each run\"), and then nothing of this section is done.",
+        "If one has not, or the run is called off, remove whichever of step 3's bindings was made and stop the machine",
+    ):
+        assert phrase in before, phrase
+    each = " ".join(runbook[runbook.index("## Each run"):].split())
+    assert 'Stop if `echo "$FRONT"` shows nothing' in each
+    assert "A watch that ends with exit 1 could not take its first look: it started no load and leaves the workspace on" in each
+    assert max(override, role) < commands.index(watch)
     exercised = runbook.index("the stops P1 can produce are exercised once")
     raised = re.search(r"raises\s+`-rate` by a step", runbook)
     assert raised is not None and raised.start() > exercised
@@ -148,6 +166,13 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
         assert phrase not in runbook, phrase
 
 
+def _active_terraform(text: str) -> str:
+    """The configuration without its comments: a line's, and a block's, which
+    can leave every line in place and none of them in force."""
+    text = re.sub(r"^\s*/\*.*?\*/", "", text, flags=re.M | re.S)
+    return re.sub(r"^\s*(#|//).*$", "", text, flags=re.M)
+
+
 def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
     """The generator's machine does not hold the nodes' identity, which reads
     the envelope key and the gateway token and writes the database. Its own
@@ -155,7 +180,9 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
     An apply starts or stops it as the one switch says."""
     named = {}
     for path in sorted((ROOT / "infra").glob("*.tf")):
-        text = re.sub(r"^\s*(#|//).*$", "", path.read_text(encoding="utf-8"), flags=re.M)
+        text = _active_terraform(path.read_text(encoding="utf-8"))
+        # An account's name is written whole, so the search below finds it.
+        assert "tr-fastpath-$" not in text, path.name
         lines = [" ".join(line.split()) for line in text.splitlines() if re.search(r"fastpath\w*[_-]loadgen", line)]
         if lines:
             named[path.name] = lines
@@ -179,7 +206,7 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
         'echo "fastpath-loadgen: release $release failed verification: $1; nothing installed" | systemd-cat -t fastpath-loadgen -p err',
         "google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,",
     ]}, named
-    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    tf = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 
     def block(kind: str, name: str) -> str:
         start = tf.index(f'resource "{kind}" "{name}" {{\n')

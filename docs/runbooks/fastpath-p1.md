@@ -50,18 +50,30 @@ on `main`.
 The load generator's machine is stopped between runs, and its account
 (`tr-fastpath-loadgen`) reads the release bucket and nothing else
 (`infra/fastpath.tf`). `fastpathctl` is not installed on it: every
-`fastpathctl` command of this page is run on a serving node. The operator
-does this for each run:
+`fastpathctl` command of this page is run on a serving node. A run of at most
+128 a second can go from a serving node ("Each run"), and then nothing of
+this section is done. For a run from the machine the operator does this, and
+goes on only when a step has done what it says. If one has not, or the run is
+called off, remove whichever of step 3's bindings was made and stop the
+machine, as at the end of this section:
 
 1. **Start the machine**: a reviewed change that sets
    `local.fastpath_loadgen_running` to `true` in `infra/fastpath.tf`.
    Started by hand instead, the next apply of `infra/` stops it, in the
    middle of a run if one is on.
-2. **Check its release.** Its start script installs the pinned release, and a
-   machine that could not leaves the files that it had. Run the check of
-   `/opt/fastpath/release` and the three installed files that
-   `fastpath-deploy.md` gives for the load generator ("Marking heartbeats",
-   step 1).
+2. **Check its release, once its start script has ended.** The script
+   installs the pinned release at every start, after the machine shows as
+   running, and one that could not leaves the files that the machine had. On
+   the machine, this returns when the start is over, and must print
+   `inactive`:
+
+   ```bash
+   systemctl is-system-running --wait; systemctl show google-startup-scripts -p ActiveState --value
+   ```
+
+   Then run the check of `/opt/fastpath/release` and the three installed
+   files that `fastpath-deploy.md` gives for the load generator ("Marking
+   heartbeats", step 1).
 3. **Grant what the run needs, with an end.** `END` is a UTC time written
    out, such as `2027-01-05T18:00:00Z`, at least an hour past the end of the
    run and of its outstanding work: the watch turns the workspace off with
@@ -75,6 +87,14 @@ does this for each run:
    ```
 
    The database role lets its holder write any table until `END`.
+4. **See that they work**, before the workspace is turned on: a grant can take
+   minutes to reach the machine. There, both must answer, the first with a
+   count of 1 or more, the second with `200`:
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT COUNT(*) FROM tr_fastpath_member WHERE state = 'serving'"
+   curl -sS -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(gcloud auth print-access-token)" 'https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/metricDescriptors?pageSize=1'
+   ```
 
 After the run, remove its two bindings: the same commands with
 `remove-iam-policy-binding` in place of `add-iam-policy-binding` and the same
@@ -109,7 +129,8 @@ with `DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trus
 provisioner printed, and `FRONT`
 the serving front doors, read from the fleet's members (a node keeps its
 IP only until it is replaced, as the apply of 2026-10-13 01:38Z replaced
-both; the node's own identity reads Spanner and cannot list instances):
+both; the node's own identity reads Spanner and cannot list instances).
+Stop if `echo "$FRONT"` shows nothing: the read failed:
 
 ```bash
 FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT address FROM tr_fastpath_member WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address" | tail -n +2 | sed 's#^#http://#' | paste -sd, -)
@@ -129,7 +150,10 @@ FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-r
 
    On 2026-10-14 after run 5: 0.41 ms to this node's front door, 2.54 ms
    to the other's (`fast-admission-p1-results.md`).
-1. **On.** `/opt/fastpath/fastpathctl -database $DB enable $WS`.
+1. **On**, once the floor has been read from every front door.
+   `/opt/fastpath/fastpathctl -database $DB enable $WS`. A watch that ends
+   with exit 1 could not take its first look: it started no load and leaves
+   the workspace on, so turn it off with `disable $WS` in the same way.
 2. **The load, under the watch.** One command: the watch opens its reads
    and takes its first look, and only then starts the generator it is
    given after `-run`, so no load runs unwatched and `-max-spend` counts
