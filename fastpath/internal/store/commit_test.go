@@ -2136,8 +2136,11 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			estBuf = SatAdd(estBuf, r.BufferedWriteBytes(len(body)))
 			estBytes = SatAdd(estBytes, r.WriteBytes(len(body)))
 			estMut = SatAdd(estMut, r.WriteMutations())
-			winnerIndexBytes += len(r.Ref.Workspace) + len(r.Ref.LeaseID) + 128
-			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations + 12
+			if len(r.Winners) > 0 {
+				winnerIndexBytes += len(r.Ref.Workspace) + len(r.Ref.LeaseID) + 128
+				bufMut += 12
+			}
+			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations
 			if r.DropChunks {
 				bufMut++
 			}
@@ -2244,6 +2247,28 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			ops := []MoneyOp{Book(0, 20), Return(10), Return(10), Return(10)}
 			return []CommitRequest{{Ref: ref, AppliedSeq: 4, Money: ops}}, 3, 3
 		})
+	})
+
+	t.Run("a commit with winners stores its pack", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			db.setCreditRows(ws256, []fakeCredit{{shard: 0, credits: 100, reserved: 50}})
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", []int64{0}, 50, 0)
+			winners := make([]Winner, 3)
+			for i := range winners {
+				winners[i] = Winner{AuthorizationID: fmt.Sprintf("%064d", i), Kind: "refund", RecordID: fmt.Sprintf("o%d", i+1)}
+			}
+			return []CommitRequest{{Ref: ref, AppliedSeq: 3, Winners: winners}}, 0, 0
+		})
+		var packs int
+		for _, m := range fake.Commits()[0].GetMutations() {
+			if ins := m.GetInsert(); ins != nil && ins.GetTable() == "tr_lease_winners" {
+				packs++
+			}
+		}
+		if packs != 1 {
+			t.Fatalf("%d packs in the commit, want 1", packs)
+		}
 	})
 
 	t.Run("multi-lease shared 64-shard workspace", func(t *testing.T) {
@@ -2536,5 +2561,98 @@ func TestCommitWrappedHoldUsageEmulator(t *testing.T) {
 	loaded, err = s.Load(ctx, ref)
 	if err != nil || len(loaded.Holds) != 1 || string(loaded.Holds[0].SnapshotUsage) != `{"tokens":9}` {
 		t.Fatalf("row changed after rejected commit: %+v %v", loaded.Holds, err)
+	}
+}
+
+// TestACommitWithNoWinnerStoresNoPack: a commit without winners advances the
+// lease's version and applied sequence, inserts no row into tr_lease_winners,
+// and leaves PendingPacks and WorkspaceStatus counting none.
+func TestACommitWithNoWinnerStoresNoPack(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 30, 100)
+	got := commitOne(t, s, CommitRequest{
+		Ref:        ref,
+		AppliedSeq: 3,
+		LastTick:   2,
+		PutHolds:   []HoldRow{hold("a1", 10)},
+	})
+	if got.Refused != "" || got.NewVersion != 1 || got.State != "open" {
+		t.Fatalf("commit without winners: %+v", got)
+	}
+	l := readLease(t, s, ref)
+	if l.CommitVersion != 1 || l.AppliedSeq != 3 || l.LastTick != 2 {
+		t.Errorf("lease after commit: %+v", l)
+	}
+	var rows int64
+	err := shared.Single().Query(ctx, spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM tr_lease_winners WHERE workspace_id = @w AND lease_id = @l`,
+		Params: ref.params(),
+	}).Do(func(r *spanner.Row) error { return r.Column(0, &rows) })
+	if err != nil || rows != 0 {
+		t.Errorf("tr_lease_winners rows = %d, err = %v, want 0", rows, err)
+	}
+	packs, _, err := s.LoadWinners(ctx, ref)
+	if err != nil || len(packs) != 0 {
+		t.Errorf("LoadWinners = %+v %v, want none", packs, err)
+	}
+	page, err := s.PendingPacks(ctx, PendingPack{Ref: LeaseRef{Workspace: ref.Workspace}}, 10)
+	if err != nil {
+		t.Fatalf("PendingPacks: %v", err)
+	}
+	for _, p := range page {
+		if p.Ref.Workspace == ref.Workspace {
+			t.Errorf("PendingPacks listed %+v for a lease with no winners", p)
+		}
+	}
+	st, err := s.WorkspaceStatus(ctx, ref.Workspace)
+	if err != nil || st.PendingPacks != 0 {
+		t.Errorf("WorkspaceStatus = %+v %v, want PendingPacks 0", st, err)
+	}
+}
+
+// TestABatchStoresAPackOnlyForTheLeaseWithAWinner: one commit of two leases,
+// one with a winner and one without, advances both leases and inserts a pack
+// only for the first, at its new version.
+func TestABatchStoresAPackOnlyForTheLeaseWithAWinner(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	withWinner := grantLease(t, s, 30, 100)
+	withoutWinner := grantLease(t, s, 30, 100)
+	// Advance withWinner once without winners so its batch commit lands at
+	// version 2 rather than 1.
+	if pre := commitOne(t, s, CommitRequest{Ref: withWinner, AppliedSeq: 1}); pre.Refused != "" || pre.NewVersion != 1 {
+		t.Fatalf("preliminary commit: %+v", pre)
+	}
+	winner := Winner{AuthorizationID: "a1", Kind: "refund", RecordID: "o2"}
+	got, _, err := s.Commit(ctx, []CommitRequest{
+		{Ref: withWinner, ReadVersion: 1, AppliedSeq: 2, Winners: []Winner{winner}},
+		{Ref: withoutWinner, ReadVersion: 0, AppliedSeq: 1},
+	})
+	if err != nil || len(got) != 2 || got[0].Refused != "" || got[0].NewVersion != 2 ||
+		got[1].Refused != "" || got[1].NewVersion != 1 {
+		t.Fatalf("batch commit: %+v %v", got, err)
+	}
+	if l := readLease(t, s, withWinner); l.CommitVersion != 2 || l.AppliedSeq != 2 {
+		t.Fatalf("first lease after batch: %+v", l)
+	}
+	if l := readLease(t, s, withoutWinner); l.CommitVersion != 1 || l.AppliedSeq != 1 {
+		t.Fatalf("second lease after batch: %+v", l)
+	}
+	packs1, _, err := s.LoadWinners(ctx, withWinner)
+	if err != nil || len(packs1) != 1 || packs1[0].CommitVersion != 2 || !reflect.DeepEqual(packs1[0].Winners, []Winner{winner}) {
+		t.Errorf("first lease packs = %+v %v, want one pack at version 2", packs1, err)
+	}
+	packs2, _, err := s.LoadWinners(ctx, withoutWinner)
+	if err != nil || len(packs2) != 0 {
+		t.Errorf("second lease packs = %+v %v, want none", packs2, err)
+	}
+	var rows int64
+	err = shared.Single().Query(ctx, spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM tr_lease_winners WHERE workspace_id = @w AND lease_id = @l`,
+		Params: withoutWinner.params(),
+	}).Do(func(r *spanner.Row) error { return r.Column(0, &rows) })
+	if err != nil || rows != 0 {
+		t.Errorf("second lease tr_lease_winners rows = %d, err = %v, want 0", rows, err)
 	}
 }

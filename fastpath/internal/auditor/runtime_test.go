@@ -2089,7 +2089,9 @@ func (m *memStore) applyCommitLocked(reqs []store.CommitRequest) ([]store.Commit
 		for _, c := range r.PutChunks {
 			ml.chunks[c.Seq] = c
 		}
-		ml.packs = append(ml.packs, store.Pack{CommitVersion: ml.lease.CommitVersion, Winners: slices.Clone(r.Winners)})
+		if len(r.Winners) > 0 {
+			ml.packs = append(ml.packs, store.Pack{CommitVersion: ml.lease.CommitVersion, Winners: slices.Clone(r.Winners)})
+		}
 		res.NewVersion = ml.lease.CommitVersion
 		res.State = ml.lease.State
 		out[i] = res
@@ -4776,12 +4778,19 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					l.AuditOsum != 125 || !reflect.DeepEqual(ops, wantOps) {
 					t.Fatalf("final offline state: lease=%+v ops=%+v", l, ops)
 				}
-				assertPacksWinnerDetails(t, "redel final", packs, 4, map[string]winnerSnap{
+				assertPacksWinnerDetails(t, "redel final", packs, 3, map[string]winnerSnap{
 					"a1": {recordID: "o1", kind: "settle", charge: 40},
 					"a2": {recordID: "o2", kind: "settle", charge: 50},
 					"a3": {recordID: "o3", kind: "settle", charge: 15},
 					"a5": {recordID: "o5", kind: "settle", charge: 20},
 				})
+				var gotVers []int64
+				for _, p := range packs {
+					gotVers = append(gotVers, p.CommitVersion)
+				}
+				if !slices.Equal(gotVers, []int64{1, 2, 4}) {
+					t.Fatalf("redel final pack versions = %v, want [1 2 4]", gotVers)
+				}
 			},
 		)
 	}))
@@ -7344,7 +7353,7 @@ func runS1Core(t *testing.T, drv s1Driver, w s1Workload, split bool) s1CoreResul
 		t.Fatalf("skipped tick pending after clean ack = (%d, %d), want (0, 0)", cnt, byt)
 	}
 
-	stepDrain := func(tickNo int64, wantPaused bool, wantCursorZero bool, wantPackCount int, wantWinners map[string]string) {
+	stepDrain := func(tickNo int64, wantPaused bool, wantCursorZero bool, wantVersions []int64, wantWinners map[string]string) {
 		t.Helper()
 		dt := on(t, ref, tick(tickNo, fenceTime.Add(time.Duration(tickNo)*time.Second)))
 		handleAll(rtDrain, dt)
@@ -7359,17 +7368,25 @@ func runS1Core(t *testing.T, drv s1Driver, w s1Workload, split bool) s1CoreResul
 		if dt.acked() != 1 {
 			t.Fatalf("drain tick %d acked = %d, want 1", tickNo, dt.acked())
 		}
-		assertPacksWinners(t, fmt.Sprintf("drain tick %d", tickNo), drv.loadPacks(), wantPackCount, wantWinners)
+		packs := drv.loadPacks()
+		assertPacksWinners(t, fmt.Sprintf("drain tick %d", tickNo), packs, len(wantVersions), wantWinners)
+		var gotVers []int64
+		for _, p := range packs {
+			gotVers = append(gotVers, p.CommitVersion)
+		}
+		if !slices.Equal(gotVers, wantVersions) {
+			t.Fatalf("drain tick %d: pack versions = %v, want %v", tickNo, gotVers, wantVersions)
+		}
 	}
 	baseW := map[string]string{"a1": "o2", "a2": "o3", "a3": "o4", "a-over": "o10", "a4": "o11"}
 	baseW["dr-auth-0"] = "dr-0"
-	stepDrain(3, true, true, 12, mapsClone(baseW))
+	stepDrain(3, true, true, []int64{1, 2, 3, 9, 10, 12}, mapsClone(baseW))
 	baseW["dr-auth-1"] = "dr-1"
-	stepDrain(4, true, true, 13, mapsClone(baseW))
+	stepDrain(4, true, true, []int64{1, 2, 3, 9, 10, 12, 13}, mapsClone(baseW))
 	baseW["dr-auth-2"] = "dr-2"
-	stepDrain(5, true, true, 14, mapsClone(baseW))
+	stepDrain(5, true, true, []int64{1, 2, 3, 9, 10, 12, 13, 14}, mapsClone(baseW))
 	baseW["dr-auth-3"] = "dr-5"
-	stepDrain(6, false, false, 15, mapsClone(baseW))
+	stepDrain(6, false, false, []int64{1, 2, 3, 9, 10, 12, 13, 14, 15}, mapsClone(baseW))
 	_, _, rdFinal, _, _, _ := obsDrain.counts()
 	if rdFinal != 4 {
 		t.Fatalf("split drain ReadDrainSince count = %d, want 4", rdFinal)
@@ -8380,8 +8397,15 @@ func TestM3RedeliverySuccessiveLapsesEmulator(t *testing.T) {
 			t.Helper()
 			snap := readLeaseAccountSnap(t, "m3 redel final", f.db, f.s, ref)
 			assertMatchesExpected(t, "m3 redel final", snap, wantFinal)
-			if snap.loaded.Lease.CommitVersion != 4 || len(snap.packs) != 4 {
-				t.Fatalf("final version=%d packs=%d, want 4/4", snap.loaded.Lease.CommitVersion, len(snap.packs))
+			if snap.loaded.Lease.CommitVersion != 4 || len(snap.packs) != 3 {
+				t.Fatalf("final version=%d packs=%d, want 4/3", snap.loaded.Lease.CommitVersion, len(snap.packs))
+			}
+			var gotVers []int64
+			for _, p := range snap.packs {
+				gotVers = append(gotVers, p.CommitVersion)
+			}
+			if !slices.Equal(gotVers, []int64{1, 2, 4}) {
+				t.Fatalf("final pack versions = %v, want [1 2 4]", gotVers)
 			}
 		},
 	)
