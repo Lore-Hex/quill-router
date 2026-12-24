@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from scripts.fastpath import settle_winners
 from trusted_router.services import shape_counts
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "fastpath" / "comparison_day.py"
@@ -1040,7 +1042,7 @@ SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quil
 WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
 """
 DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log > settle_comparison.json
 """
 
 
@@ -1073,32 +1075,61 @@ def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
 
 def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     """What a filter leaves out cannot be seen in what it returns, so each command of the
-    counted day is held as it is, and what it names is what the tool and the balancer have."""
+    counted day is held as it is, and every settle_winners.py command in the runbook is
+    parsed through the script's parser."""
     blocks = _counted_day_blocks()
     assert blocks[:4] == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
-    # R5 + R7 + R8 + R9 + R10: reconciliation steps follow DAY_LINES
-    # (pending snapshot, pending primary-key wait + quarantine, pack+row origin check, edge wires).
+    # Reconciliation steps follow DAY_LINES: pending snapshot, wait, edge wires log, reconcile.
     assert len(blocks) == 8
-    pending_snap_block, pending_wait_block, reconcile_block, wires_block = blocks[4], blocks[5], blocks[6], blocks[7]
-    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in pending_snap_block
-    assert "work_done_at IS NULL" in pending_snap_block
-    assert "ORDER BY workspace_id, lease_id, commit_version" in pending_snap_block
-    assert "pending_packs.json" in pending_snap_block
-    assert "--priority=low" in pending_snap_block
-    assert "pending_packs.json" in pending_wait_block
-    assert "FROM tr_lease_winners WHERE" in pending_wait_block
-    assert "tr_lease_quarantine" in pending_wait_block
-    assert "--priority=low" in pending_wait_block
-    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in reconcile_block
-    assert "work_done_at <= TIMESTAMP '{T}'" in reconcile_block
-    assert "work_done_at < TIMESTAMP '{DAY_END}'" not in reconcile_block
-    assert "work_done_at <= TIMESTAMP '{DAY_END}'" not in reconcile_block
-    assert "late_band" in reconcile_block and "early_band" in reconcile_block
-    assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
-    assert "settle_origins" in reconcile_block
-    assert "--priority=low" in reconcile_block
+    pending_block, wait_block, wires_block, reconcile_block = [textwrap.dedent(b) for b in blocks[4:]]
+
+    parser = settle_winners.build_parser()
+    pending_words = shlex.split(pending_block.replace("\\\n", " "))
+    assert pending_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
+    pending_args = parser.parse_args(pending_words[2:])
+    assert pending_args.command == "pending"
+    assert pending_args.output == Path("pending_packs.json")
+
+    wait_words = shlex.split(wait_block.replace("\\\n", " "))
+    assert wait_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
+    wait_args = parser.parse_args(wait_words[2:])
+    assert wait_args.command == "wait"
+    assert wait_args.input == Path("pending_packs.json")
+
+    reconcile_words = shlex.split(reconcile_block.replace("\\\n", " "))
+    assert reconcile_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
+    reconcile_args = parser.parse_args(reconcile_words[2:])
+    assert reconcile_args.command == "reconcile"
+    assert reconcile_args.start == "2026-12-23T00:00:00Z"
+    assert reconcile_args.end == "2026-12-24T00:00:00Z"
+    assert reconcile_args.through == "2026-12-24T00:15:00Z"
+    assert reconcile_args.comparison == Path("settle_comparison.json")
+    assert reconcile_args.apart == Path("apart.txt")
+    assert reconcile_args.wires == Path("edge_wires.log")
+    assert reconcile_args.edge_answers is False
+
     assert 'jsonPayload.MESSAGE:"fastpath edge settles: arrived="' in wires_block
     assert "(set -o pipefail;" in wires_block
+    assert "> edge_wires.log) || exit 1" in wires_block
+    assert 'test "$(wc -l < edge_wires.log)" -lt 1000000 || exit 1' in wires_block
+    assert "--limit=1000000" in wires_block
+
+    full_doc = RUNBOOK.read_text(encoding="utf-8")
+    assert full_doc.count("python3 scripts/fastpath/settle_winners.py") == 3
+    step5_text = _settle_weight_section()
+    step4_start = step5_text.index("\n4. Confirm")
+    step4_text = step5_text[step4_start : step5_text.index("\nOnly once", step4_start)]
+    flat_step4 = " ".join(step4_text.split())
+    assert "`close_off.py windows` (`scripts/fastpath/close_off.py`)" in flat_step4
+    assert '"Closing off a day, or a size", step 3' in flat_step4
+    assert "### Closing off a day, or a size" in full_doc
+
+    edgepolicy_src = (
+        Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "routingsnapshot" / "edgepolicy.go"
+    ).read_text(encoding="utf-8")
+    edge_ws_match = re.search(r"workspaceID\s*=\s*regexp\.MustCompile\(`([^`]+)`\)", edgepolicy_src)
+    assert edge_ws_match is not None
+    assert settle_winners.WS_RE.pattern == edge_ws_match.group(1)
 
     for name in (
         f"metric={comparison_day.METRIC['settle']}",
@@ -1108,12 +1139,13 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
         assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
     # The nodes' lines from ten minutes before the day to ten minutes after it; the
-    # balancer's of the day itself; and the day is the one the tool is given.
+    # balancer's and wires' of the day itself; and the day is the one the tools are given.
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
     assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
+    assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in wires_block
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
     assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
@@ -1155,19 +1187,21 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
 
     words = shlex.split(DAY_LINES.replace("\\\n", " "))
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    assert words[-2:] == [">", "settle_comparison.json"]
+    day_argv = words[2:-2]
     monkeypatch.chdir(tmp_path)
 
     (tmp_path / "settles.log").write_text(
         "".join(node_lines("tr-fastpath-19", "a1") + node_lines("tr-fastpath-20", "b2")), encoding="utf-8"
     )
-    assert comparison_day.main(words[2:]) == 0
+    assert comparison_day.main(day_argv) == 0
     found = json.loads(capsys.readouterr().out)
     assert found["counts"] and found["whole"] and found["least"] == 1100 and found["ends"] == {"same": 1200, "undecided": 2}
     assert (tmp_path / "apart.txt").read_text(encoding="utf-8").split() == ["gwa-a1", "gwa-b2"]
 
     # A node that served within the day and whose lines are not there: the day does not count.
     (tmp_path / "settles.log").write_text("".join(node_lines("tr-fastpath-19", "a1")), encoding="utf-8")
-    assert comparison_day.main(words[2:]) == 1
+    assert comparison_day.main(day_argv) == 1
     found = json.loads(capsys.readouterr().out)
     assert not found["whole"] and not found["counts"]
 
@@ -1187,14 +1221,6 @@ def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: 
     assert made.stderr.endswith("no node was read\n")
 
 
-def _instant_ns(raw: str) -> int:
-    """A UTC timestamp with up to nine digits of a second, in nanoseconds."""
-    m = re.fullmatch(r"([0-9-]+T[0-9:]+)(?:[.]([0-9]{1,9}))?Z", raw)
-    assert m, raw
-    base = dt.datetime.fromisoformat(m.group(1) + "+00:00")
-    return int(base.timestamp()) * 10**9 + int((m.group(2) or "").ljust(9, "0"))
-
-
 def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
     """Findings 7-13 / R1-R13: verify post-apply backends, truncation and
     split-window recombination, weight-zero latency gate, no per-IP fallback,
@@ -1203,7 +1229,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     Monitoring reads, and valid rollback references."""
     import os
     import shutil
-    import textwrap
 
     bash = shutil.which("bash") or "/bin/bash"
     full_doc = RUNBOOK.read_text(encoding="utf-8")
@@ -1503,510 +1528,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert comb_out["slow"] == 2
     assert "all" not in comb_out and "rows" not in comb_out and "quick_by_status" not in comb_out
 
-    # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
-    # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
-    # still captured and waited on until work_done_at is set.
-    assert "does not record when it was won" in flat_step5
-    assert "among those pending after the day's end" in flat_step5
     counted_blocks = [textwrap.dedent(b) for b in _counted_day_blocks()]
-    pending_snap_block = counted_blocks[4]
-    pending_wait_block = counted_blocks[5]
-    reconcile_block = counted_blocks[6]
-    wires_block = counted_blocks[7]
-
-    pend_dir = tmp_path / "pending_wait"
-    pend_dir.mkdir()
-    pend_bin = pend_dir / "bin"
-    pend_bin.mkdir()
-    # 1,050 pending packs; the last one is ws-0001049, hidden past 1,000 rows.
-    all_pending = [[f"ws-{i:07d}", "lease-made-up", i + 1] for i in range(1050)]
-    pend_state = pend_dir / "state.json"
-    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1049, "quarantine": []}), encoding="utf-8")
-    (pend_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, re, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "state = json.loads(open(os.environ['PEND_STATE'], encoding='utf-8').read())\n"
-        "if 'CURRENT_TIMESTAMP()' in sql:\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': [{'name': 'now'}]}}, "
-        "'rows': [[state.get('now', '2026-12-24T01:00:00Z')]]}))\n"
-        "elif 'tr_lease_quarantine' in sql:\n"
-        "    rows = state['quarantine']\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'authorization_id'}, {'name': 'reason'}, {'name': 'quarantined_at'}"
-        "]}}, 'rows': rows}) if rows else '{}')\n"
-        "elif 'tr_lease_winners_by_work' in sql:\n"
-        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
-        "    m = re.search(r\"workspace_id > '([^']+)'\", sql)\n"
-        "    items = state['pending']\n"
-        "    if m:\n"
-        "        after_ws = m.group(1)\n"
-        "        after_lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
-        "        after_ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
-        "        items = [k for k in items if (k[0], k[1], k[2]) > (after_ws, after_lease, after_ver)]\n"
-        "    page = items[:limit]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}"
-        "]}}, 'rows': [[ws, l, str(v)] for ws, l, v in page]}))\n"
-        "else:\n"
-        "    asked = {(m.group(1), m.group(2), int(m.group(3))) for m in re.finditer("
-        "r\"workspace_id = '([^']+)' AND lease_id = '([^']+)' AND commit_version = (\\d+)\", sql)}\n"
-        "    done_set = {tuple(k) for k in state['pending'][:state['done_count']]}\n"
-        "    rows = [[ws, l, str(v), '2026-12-24T00:00:05Z' if (ws, l, v) in done_set else None] "
-        "for ws, l, v in sorted(asked)]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}"
-        "]}}, 'rows': rows}))\n",
-        encoding="utf-8",
-    )
-    (pend_bin / "gcloud").chmod(0o755)
-    pend_env = {**os.environ, "PATH": f"{pend_bin}:{os.environ['PATH']}", "PEND_STATE": str(pend_state)}
-
-    snap_run = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_snap_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert snap_run.returncode == 0, snap_run.stdout + snap_run.stderr
-    assert json.loads(snap_run.stdout)["pending_snapshot"] == 1050
-    saved_keys = json.loads((pend_dir / "pending_packs.json").read_text(encoding="utf-8"))
-    assert len(saved_keys) == 1050 and saved_keys[-1] == ["ws-0001049", "lease-made-up", 1050]
-
-    wait_not_done = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert wait_not_done.returncode == 1
-    wait_out = json.loads(wait_not_done.stdout)
-    assert wait_out["checked"] == 1050 and wait_out["still_pending"] == 1
-    assert wait_out["pending_sample"] == [["ws-0001049", "lease-made-up", 1050]]
-    assert wait_out["wait_ended_at"] is None
-
-    # Once the 1,050th pack has work_done_at set and quarantine is empty, wait
-    # exits 0 and prints wait_ended_at in the same UTC format as DAY_START.
-    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": []}), encoding="utf-8")
-    wait_done = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert wait_done.returncode == 0, wait_done.stdout + wait_done.stderr
-    wait_done_out = json.loads(wait_done.stdout)
-    assert wait_done_out["still_pending"] == 0
-    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", str(wait_done_out["wait_ended_at"]))
-    # T is two minutes past the later of the database's time and the last
-    # work_done_at the wait read (00:00:05), whichever of the two is later.
-    assert wait_done_out["wait_ended_at"] == "2026-12-24T01:02:00Z"
-    for now, want in (("2026-12-23T23:00:00Z", "2026-12-24T00:02:05Z"),
-                      ("2026-12-24T00:00:05.000000001Z", "2026-12-24T00:02:06Z")):
-        pend_state.write_text(
-            json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [], "now": now}), encoding="utf-8")
-        clocked = subprocess.run(  # noqa: S603
-            [bash, "-c", pending_wait_block],
-            cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-        )
-        assert clocked.returncode == 0, clocked.stdout + clocked.stderr
-        assert json.loads(clocked.stdout)["wait_ended_at"] == want, (now, clocked.stdout)
-    # A database time that cannot be read ends the wait with nothing written down.
-    pend_state.write_text(
-        json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [], "now": "not-a-time"}),
-        encoding="utf-8")
-    unclocked = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    assert unclocked.returncode == 1
-    assert "wait_ended_at" not in unclocked.stdout
-
-    # Any quarantined settle still holds step 11 (exits 1).
-    pend_state.write_text(
-        json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [["gwa-q-1", "row_missing", "2026-12-23T12:00:00Z"]]}),
-        encoding="utf-8",
-    )
-    wait_quar = subprocess.run(  # noqa: S603
-        [bash, "-c", pending_wait_block],
-        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
-    )
-    wait_quar_out = json.loads(wait_quar.stdout)
-    assert wait_quar.returncode == 1 and wait_quar_out["quarantined"] == 1
-    assert wait_quar_out["wait_ended_at"] is None
-
-    # R5 + R8 + R9 + K3 + K4: runbook text states T bounds the read, why every
-    # winner of the day finished before T, how acked splits day counts and
-    # late_band/early_band, and the band inequality.
-    assert "DAY_START <= acked < DAY_END" in flat_step5
-    assert "day_count - late_band <= edge_count <= day_count + early_band" in flat_step5
-    assert "bounds the read" in flat_step5
-    assert "finished before `T`" in flat_step5
-
-    # Execute the runbook's reconciliation block against stub gcloud for a clean
-    # day with: in-day winners, a 23:59:59 winner finishing at 00:00:01 (in-day
-    # and in late_band), an early-band winner acked 30 s before DAY_START, ten
-    # genuine next-day winners read before T (integrity-checked, excluded from
-    # day counts), a refund winner without acked, bad origins, missing acked,
-    # and duplicate winners.
-    rec_dir = tmp_path / "reconcile"
-    rec_dir.mkdir()
-    (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
-    rec_bin = rec_dir / "bin"
-    rec_bin.mkdir()
-    (rec_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "with open(os.environ['REC_SQL_LOG'], 'a', encoding='utf-8') as log:\n"
-        "    log.write(sql + '\\n')\n"
-        "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
-        "if 'tr_lease_winners' in sql:\n"
-        "    print(json.dumps(data['packs']))\n"
-        "else:\n"
-        "    print(json.dumps(data['auths']))\n",
-        encoding="utf-8",
-    )
-    (rec_bin / "gcloud").chmod(0o755)
-    early_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-early-band", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-22T23:59:30Z"}},
-        ],
-    })
-    clean_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
-            {"a": "gwa-refund-1", "kind": "refund", "work": {}},
-        ],
-    })
-    late_band_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T23:59:59Z"}},
-        ],
-    })
-    next_day_pack = json.dumps({
-        "v": 1,
-        "winners": [
-            {"a": f"gwa-next-day-{n}", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:01:00Z"}}
-            for n in range(1, 11)
-        ],
-    })
-    clean_data = {
-        "packs": {
-            "metadata": {"rowType": {"fields": [
-                {"name": "workspace_id"}, {"name": "lease_id"}, {"name": "commit_version"},
-                {"name": "work_done_at"}, {"name": "pack_json"},
-            ]}},
-            "rows": [
-                ["ws-made-up", "lease-1", "1", "2026-12-23T00:00:02Z", early_band_pack],
-                ["ws-made-up", "lease-1", "2", "2026-12-23T01:00:00Z", clean_pack],
-                # R8 + K3: settle acked at 23:59:59 whose work finished at 00:00:01.
-                ["ws-made-up", "lease-1", "3", "2026-12-24T00:00:01Z", late_band_pack],
-                # K3: ten genuine next-day winners read before T.
-                ["ws-made-up", "lease-1", "4", "2026-12-24T00:02:00Z", next_day_pack],
-            ],
-        },
-        "auths": {
-            "metadata": {"rowType": {"fields": [
-                {"name": "authorization_id"}, {"name": "lease_mark"}, {"name": "settled"},
-                {"name": "finalization_outcome"}, {"name": "settle_origins"},
-            ]}},
-            "rows": [
-                ["gwa-early-band", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
-                ["gwa-marked-2", "settle", True, "settled", ["older"]],
-                ["gwa-unmarked-1", None, True, "settled", None],
-                ["gwa-after-midnight", "settle", True, "settled", ["async_v1"]],
-                *(
-                    [f"gwa-next-day-{n}", "settle", True, "settled", ["async_v1"]]
-                    for n in range(1, 11)
-                ),
-                ["gwa-apart-1", "settle", True, "settled", ["sync"]],
-            ],
-        },
-    }
-    rec_data = rec_dir / "data.json"
-    rec_sql_log = rec_dir / "sql.log"
-    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
-    rec_env = {
-        **os.environ,
-        "PATH": f"{rec_bin}:{os.environ['PATH']}",
-        "REC_DATA": str(rec_data),
-        "REC_SQL_LOG": str(rec_sql_log),
-    }
-    ok_rec = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert ok_rec.returncode == 0, ok_rec.stdout + ok_rec.stderr
-    rec_out = json.loads(ok_rec.stdout)
-    # K3: ten next-day winners read before T and the early-band winner do NOT
-    # enter marked_winners_by_origin; the 23:59:59 settle IS in late_band, and
-    # the 23:59:30 pre-day settle IS in early_band.
-    assert rec_out["marked_winners_by_origin"] == {"async_v1": 2, "older": 1}
-    assert rec_out["late_band"] == {"async_v1": 1}
-    assert rec_out["early_band"] == {"async_v1": 1}
-    assert rec_out["unmarked_winners"] == 1
-    assert rec_out["unmarked_late_band"] == 0
-    assert rec_out["unmarked_early_band"] == 0
-    assert rec_out["out_of_day_winners"] == 11
-    assert rec_out["problem_count"] == 0
-    # K4: verify SQL query bounds work_done_at by [DAY_START - 120s, T], not DAY_END.
-    pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
-    assert "work_done_at >= TIMESTAMP '2026-12-22T23:58:00Z'" in pack_sql
-    assert "work_done_at <= TIMESTAMP '2026-12-24T00:15:00Z'" in pack_sql
-    assert "work_done_at < TIMESTAMP '2026-12-24T00:00:00Z'" not in pack_sql
-
-    # K3 integrity preservation: a fault on a next-day winner read before T is
-    # still caught even though next-day winners do not enter day counts.
-    bad_next_day = json.loads(json.dumps(clean_data))
-    bad_next_day["auths"]["rows"][5][4] = ["edge"]
-    rec_data.write_text(json.dumps(bad_next_day), encoding="utf-8")
-    bad_next_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert bad_next_res.returncode == 1
-    assert json.loads(bad_next_res.stdout)["problem_count"] == 2
-
-    # K3: a settle winner with no acked (or unreadable acked) is a problem.
-    for bad_acked in ("MISSING", None, "not-a-timestamp", "0001-01-01T00:00:00Z"):
-        missing_acked = json.loads(json.dumps(clean_data))
-        work_obj: dict[str, object] = {"origin": "async_v1"}
-        if bad_acked != "MISSING":
-            work_obj["acked"] = bad_acked
-        missing_acked["packs"]["rows"][2][4] = json.dumps({
-            "v": 1,
-            "winners": [{"a": "gwa-after-midnight", "kind": "settle", "work": work_obj}],
-        })
-        rec_data.write_text(json.dumps(missing_acked), encoding="utf-8")
-        miss_res = subprocess.run(  # noqa: S603
-            [bash, "-c", reconcile_block],
-            cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-        )
-        assert miss_res.returncode == 1, bad_acked
-        miss_out = json.loads(miss_res.stdout)
-        assert miss_out["problem_count"] == 1, (bad_acked, miss_out)
-        assert any("acked" in p for p in miss_out["problems"]), (bad_acked, miss_out)
-
-    # A refund winner whose pack says "edge" is a fault too: the rule is for every winner.
-    edge_refund = json.loads(json.dumps(clean_data))
-    for pack_row in edge_refund["packs"]["rows"]:
-        pack = json.loads(pack_row[4])
-        for winner in pack["winners"]:
-            if winner["a"] == "gwa-refund-1":
-                winner["work"]["origin"] = "edge"
-        pack_row[4] = json.dumps(pack)
-    rec_data.write_text(json.dumps(edge_refund), encoding="utf-8")
-    refund_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert refund_res.returncode == 1, refund_res.stdout + refund_res.stderr
-    assert any("gwa-refund-1" in p and "edge" in p for p in json.loads(refund_res.stdout)["problems"])
-
-    # An unmarked winner whose pack says "edge" is a fault, whatever its row's mark.
-    edge_unmarked = json.loads(json.dumps(clean_data))
-    for pack_row in edge_unmarked["packs"]["rows"]:
-        pack = json.loads(pack_row[4])
-        for winner in pack["winners"]:
-            if winner["a"] == "gwa-unmarked-1":
-                winner["work"]["origin"] = "edge"
-        pack_row[4] = json.dumps(pack)
-    rec_data.write_text(json.dumps(edge_unmarked), encoding="utf-8")
-    edge_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert edge_res.returncode == 1, edge_res.stdout + edge_res.stderr
-    edge_out = json.loads(edge_res.stdout)
-    assert any("gwa-unmarked-1" in p and "edge" in p for p in edge_out["problems"]), edge_out
-
-    # A DAY_START with a fraction of a second keeps it in the read's start.
-    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
-    rec_sql_log.write_text("", encoding="utf-8")
-    frac_block = reconcile_block.replace(
-        "DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z",
-        "DAY_START=2026-12-23T00:00:00.123456789Z DAY_END=2026-12-24T00:00:00.123456789Z",
-    )
-    assert frac_block != reconcile_block
-    subprocess.run(  # noqa: S603
-        [bash, "-c", frac_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    frac_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
-    read_start = re.search(r"work_done_at >= TIMESTAMP '([^']+)'", frac_sql)
-    assert read_start, frac_sql
-    assert _instant_ns(read_start.group(1)) == _instant_ns("2026-12-23T00:00:00.123456789Z") - 120 * 10**9
-
-    # A marked winner with missing settle_origins or unexpected "edge" origin fails.
-    bad_data = json.loads(json.dumps(clean_data))
-    bad_data["auths"]["rows"][1][4] = ["edge"]
-    rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
-    bad_rec = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert bad_rec.returncode == 1
-    assert json.loads(bad_rec.stdout)["problem_count"] == 2  # unexpected edge + origin != pack
-
-    # R9 / Finding 9: two packs reporting "older" then "async_v1" for the same
-    # authorization must fail (never overwrite the first winner), and two packs
-    # with the SAME origin must also fail as a duplicate winner.
-    dup_conflict = json.loads(json.dumps(clean_data))
-    dup_conflict["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-    ]
-    rec_data.write_text(json.dumps(dup_conflict), encoding="utf-8")
-    dup_conflict_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert dup_conflict_res.returncode == 1
-    dup_conflict_out = json.loads(dup_conflict_res.stdout)
-    assert dup_conflict_out["problem_count"] == 2
-    assert any("duplicate winner" in p for p in dup_conflict_out["problems"])
-    assert any("row origin 'async_v1' != pack origin 'older'" in p for p in dup_conflict_out["problems"])
-
-    dup_same = json.loads(json.dumps(clean_data))
-    dup_same["packs"]["rows"] = [
-        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
-        })],
-    ]
-    rec_data.write_text(json.dumps(dup_same), encoding="utf-8")
-    dup_same_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
-    )
-    assert dup_same_res.returncode == 1
-    dup_same_out = json.loads(dup_same_res.stdout)
-    assert dup_same_out["problem_count"] == 1
-    assert any("duplicate winner" in p for p in dup_same_out["problems"])
-
-    # K4: moving-database paging test. Seed 450 rows in [DAY_START, T] (440
-    # in-day + 10 next-day up to T, including a row right at T) and add 200 new
-    # rows after T between every two page reads; the loop must terminate in 3
-    # pages with all 450 rows up to T and none after T.
-    k4_dir = tmp_path / "k4_moving_db"
-    k4_dir.mkdir()
-    k4_bin = k4_dir / "bin"
-    k4_bin.mkdir()
-    base_ts = dt.datetime(2026, 12, 23, 1, 0, 0, tzinfo=dt.UTC)
-    t_str = "2026-12-24T00:15:00Z"
-    initial_rows: list[list[object]] = []
-    k4_auths: dict[str, list[object]] = {}
-    for idx in range(440):
-        done_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        acked_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        aid = f"gwa-k4-day-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append([f"ws-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    for idx in range(10):
-        done_ts = t_str if idx == 9 else f"2026-12-24T00:14:{idx:02d}Z"
-        aid = f"gwa-k4-pre-t-{idx:04d}"
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:05:00Z"}}]})
-        initial_rows.append([f"ws-t-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    # An early-band settle whose work was done before DAY_START is read and
-    # counted in its band; a pack done before the read's start is not read.
-    for aid, done_ts, acked_ts in (
-        ("gwa-k4-early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
-        ("gwa-k4-before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
-        ("gwa-k4-just-after-t", "2026-12-24T00:15:00.000000001Z", "2026-12-24T00:10:00Z"),
-    ):
-        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
-        initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, pack])
-        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
-    k4_state_path = k4_dir / "state.json"
-    k4_state_path.write_text(
-        json.dumps({"rows": initial_rows, "auths": k4_auths, "page_calls": 0, "added_after_t": 0, "seen_auth_ids": []}),
-        encoding="utf-8",
-    )
-    (k4_bin / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import datetime as dt, json, os, re, sys\n"
-        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
-        "state_path = os.environ['K4_STATE']\n"
-        "state = json.loads(open(state_path, encoding='utf-8').read())\n"
-        "if 'tr_lease_winners' in sql:\n"
-        "    state['page_calls'] += 1\n"
-        "    if state['page_calls'] > 10:\n"
-        "        raise SystemExit('unbounded pagination did not terminate')\n"
-        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
-        "    m_ge = re.search(r\"work_done_at >= TIMESTAMP '([^']+)'\", sql)\n"
-        "    m_le = re.search(r\"work_done_at <= TIMESTAMP '([^']+)'\", sql)\n"
-        "    m_gt = re.search(r\"work_done_at > TIMESTAMP '([^']+)' OR workspace_id > '([^']+)'\", sql)\n"
-        "    def ts(s):\n"
-        "        m = re.fullmatch(r'([0-9-]+T[0-9:]+)(?:[.]([0-9]{1,9}))?Z', s)\n"
-        "        base = dt.datetime.fromisoformat(m.group(1) + '+00:00')\n"
-        "        return int(base.timestamp()) * 10**9 + int((m.group(2) or '').ljust(9, '0'))\n"
-        "    rows = list(state['rows'])\n"
-        "    rows.sort(key=lambda r: (ts(r[3]), r[0], r[1], int(r[2])))\n"
-        "    if m_ge:\n"
-        "        rows = [r for r in rows if ts(r[3]) >= ts(m_ge.group(1))]\n"
-        "    if m_le:\n"
-        "        rows = [r for r in rows if ts(r[3]) <= ts(m_le.group(1))]\n"
-        "    if m_gt:\n"
-        "        at = m_gt.group(1)\n"
-        "        ws = m_gt.group(2)\n"
-        "        lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
-        "        ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
-        "        rows = [r for r in rows if (ts(r[3]), r[0], r[1], int(r[2])) > (ts(at), ws, lease, ver)]\n"
-        "    page = rows[:limit]\n"
-        "    # Add 200 new packs after T between successive page reads.\n"
-        "    base_after = dt.datetime(2026, 12, 24, 0, 15, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=state['added_after_t'])\n"
-        "    for j in range(200):\n"
-        "        n = state['added_after_t'] + j\n"
-        "        ts = (base_after + dt.timedelta(seconds=j)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
-        "        aid = f'gwa-after-t-{n:05d}'\n"
-        "        pack = json.dumps({'v': 1, 'winners': [{'a': aid, 'kind': 'settle', 'work': {'origin': 'async_v1', 'acked': ts}}]})\n"
-        "        state['rows'].append([f'ws-post-{n:05d}', 'lease-post', n + 1, ts, pack])\n"
-        "        state['auths'][aid] = [aid, 'settle', True, 'settled', ['async_v1']]\n"
-        "    state['added_after_t'] += 200\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}, {'name': 'pack_json'}"
-        "]}}, 'rows': [[r[0], r[1], str(r[2]), r[3], r[4]] for r in page]}))\n"
-        "else:\n"
-        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1])\n"
-        "    state['seen_auth_ids'].extend(asked)\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
-        "    rows = [state['auths'][aid] for aid in asked if aid in state['auths']]\n"
-        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
-        "{'name': 'authorization_id'}, {'name': 'lease_mark'}, {'name': 'settled'}, {'name': 'finalization_outcome'}, {'name': 'settle_origins'}"
-        "]}}, 'rows': rows}))\n",
-        encoding="utf-8",
-    )
-    (k4_bin / "gcloud").chmod(0o755)
-    k4_res = subprocess.run(  # noqa: S603
-        [bash, "-c", reconcile_block],
-        cwd=k4_dir,
-        env={**os.environ, "PATH": f"{k4_bin}:{os.environ['PATH']}", "K4_STATE": str(k4_state_path)},
-        capture_output=True, text=True, check=False,
-    )
-    assert k4_res.returncode == 0, k4_res.stdout + k4_res.stderr
-    k4_out = json.loads(k4_res.stdout)
-    k4_final_state = json.loads(k4_state_path.read_text(encoding="utf-8"))
-    assert k4_final_state["page_calls"] == 3
-    assert k4_out["marked_winners_by_origin"] == {"async_v1": 440}
-    assert k4_out["out_of_day_winners"] == 11
-    assert k4_out["early_band"] == {"async_v1": 1}
-    assert k4_out["problem_count"] == 0
-    assert len(k4_final_state["seen_auth_ids"]) == 451
-    assert "gwa-k4-early-band" in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-before-read" not in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-just-after-t" not in k4_final_state["seen_auth_ids"]
-    assert "gwa-k4-pre-t-0009" in k4_final_state["seen_auth_ids"]
-    assert not any(aid.startswith("gwa-after-t-") for aid in k4_final_state["seen_auth_ids"])
+    wires_block = counted_blocks[6]
 
     # R11 / Finding 11 + K5 + K6: Monitoring reads follow nextPageToken across
     # pages, keep the access token only inside a private temp dir (umask 077,
@@ -2366,23 +1889,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             'printf \'fastpath edge settles: arrived=10 wires={"async_v1":10}\\n\'\n'
             "exit 1\n"
         ),
-    )
-    _run_failing_read(
-        "pending_snapshot",
-        pending_snap_block,
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"}]}},"rows":[["ws-made-up","lease-1","1"]]}\\n\'\nexit 1\n',
-    )
-    assert not (tmp_path / "fail_pending_snapshot" / "pending_packs.json").exists()
-    _run_failing_read(
-        "pending_wait",
-        pending_wait_block,
-        prep={"pending_packs.json": json.dumps([["ws-made-up", "lease-1", 1]])},
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"},{"name":"work_done_at"}]}},"rows":[["ws-made-up","lease-1","1","2026-12-24T00:00:05Z"]]}\\n\'\nexit 1\n',
-    )
-    _run_failing_read(
-        "reconcile",
-        reconcile_block,
-        gcloud_body='#!/usr/bin/env bash\nprintf \'{}\\n\'\nexit 1\n',
     )
     _run_failing_read(
         "rollback_describe",
@@ -3235,3 +2741,86 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
             ])
         assert exc.value.code == 2
         assert "not an RFC 3339 time" in capsys.readouterr().err
+
+
+
+def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before step 12's second marks, one heartbeat_marked fails a comparison day
+    with 1,000 compared same outcomes. In step 12's --size reading,
+    heartbeat_marked is allowed and is not reported in wrong."""
+    # Pre-step-12 day: 1,000 compared same outcomes plus 1 heartbeat_marked fails.
+    pre_step12 = _served("a1", "heartbeat", got=1002, heartbeat_marked=1)
+    found = _day(pre_step12, "heartbeat")
+    assert found["whole"] is True
+    assert found["compared"] == 1000
+    assert found["ends"]["heartbeat_marked"] == 1
+    assert found["wrong"] == {"heartbeat_marked": 1}
+    assert found["counts"] is False
+
+    # CLI exits 1 for the pre-step-12 day.
+    log_path = tmp_path / "hb_pre.log"
+    served_path = _write_served(tmp_path / "hb_pre.served", _served_for(pre_step12, "heartbeat"))
+    log_path.write_text("".join(pre_step12), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path), str(log_path),
+    ]) == 1
+    cli_pre = json.loads(capsys.readouterr().out)
+    assert cli_pre["whole"] is True and cli_pre["counts"] is False
+    assert cli_pre["wrong"] == {"heartbeat_marked": 1}
+
+    # Pre-day heartbeat_marked that does not increase during [START, END) is not wrong.
+    before_only = _served("a1", "heartbeat", got=1002, heartbeat_marked=2)
+    before_only[0] = _line(START - MINUTE, "a1", of="heartbeat", same=0, heartbeat_marked=2)
+    before_only[1] = _line(START + MINUTE, "a1", of="heartbeat", same=1, heartbeat_marked=2)
+    found_before = _day(before_only, "heartbeat")
+    assert found_before["whole"] is True and found_before["wrong"] == {} and found_before["counts"] is True
+
+    # Boundary heartbeat_marked reflected on the post-END closing line still fails.
+    boundary_marked = _served("a1", "heartbeat", got=1002)
+    boundary_marked[-1] = _line(END + MINUTE, "a1", of="heartbeat", same=1002, heartbeat_marked=1)
+    found_boundary = _day(boundary_marked, "heartbeat")
+    assert found_boundary["whole"] is True and found_boundary["counts"] is False
+    assert found_boundary["wrong"] == {"heartbeat_marked": 1}
+
+    # Step 12's --size reading over a full 24-hour day: heartbeat_marked is not wrong
+    # and a size meeting the served and held-back minimums passes cleanly.
+    hour = _hour_at_or_after(START + comparison_day.HELD_BACK_CLOCK_SKEW_MS)
+    size_lines = _hb_size_lines(
+        start=START, end=END, served_delta=1000, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    size_served = _served_for(size_lines, "heartbeat")
+    found_size, _ = comparison_day.day(size_lines, "heartbeat", START, END, size_served, size=True)
+    assert found_size["whole"] is True
+    assert found_size["wrong"] == {}
+    assert found_size["served"] == 1000
+    assert found_size["held_back_compared"] == 10
+    assert found_size["counts"] is True
+
+    size_log = tmp_path / "hb_size.log"
+    size_served_path = _write_served(tmp_path / "hb_size.served", size_served)
+    size_log.write_text("".join(size_lines), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(END),
+        "--served", str(size_served_path), str(size_log),
+    ]) == 0
+    cli_size = json.loads(capsys.readouterr().out)
+    assert cli_size["whole"] is True and cli_size["wrong"] == {} and cli_size["counts"] is True
+
+    # Even with only 1 heartbeat_marked and 1,000 same, --size does not mark
+    # heartbeat_marked as wrong (counts is False only because served < 1,000).
+    one_marked_size = _hb_size_lines(
+        start=START, end=END, served_delta=1, held_same_delta=10,
+        had_marked=0, had_held=0, held_hour=hour,
+        extra_totals={"same": 1000},
+    )
+    found_one_size, _ = comparison_day.day(
+        one_marked_size, "heartbeat", START, END, _served_for(one_marked_size, "heartbeat"), size=True,
+    )
+    assert found_one_size["whole"] is True
+    assert found_one_size["wrong"] == {}
+    assert found_one_size["served"] == 1
+    assert found_one_size["counts"] is False
