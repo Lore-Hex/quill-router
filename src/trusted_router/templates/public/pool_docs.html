@@ -10,6 +10,7 @@
     <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route unless you choose <code>"open"</code>, and each result names the model that ran.</p>
     <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
     <p>Cannot wait a minute? <a href="#pool-instant">Pool Instant</a> matches your batch at once, at your own max price.</p>
+    <p>Want each request encrypted on your own machine? See <a href="#sealed-pool">Encrypted Pool orders</a>.</p>
     <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
     <p>This page is Pool's API reference. Pool's market page is on the <a href="https://nytokenexchange.com/pool">New York Token Exchange</a>. See <a href="https://nytokenexchange.com/pool#clearing-prices">minute clearing prices</a> for actual matches and the grade index at each round.</p>
   </div>
@@ -127,6 +128,7 @@ print(batch["results"])</code></pre>
           </tbody>
         </table>
       </div>
+      <p>An encrypted order takes fewer values of <code>finish_within</code>, <code>on_deadline</code>, and <code>min_privacy</code>: see <a href="#sealed-pool">Encrypted Pool orders</a>.</p>
     </div>
   </div>
 
@@ -140,6 +142,67 @@ print(batch["results"])</code></pre>
         <li><strong>Nothing waits.</strong> What is not matched runs at once at the ordinary price, so an Instant batch must use <code>"on_deadline": "spot"</code> (the default) and cannot use "cancel". If the instant match cannot run at that moment, the batch is handled as an ordinary 60 second order, which the match of the next Instant batch in the grade can still take up.</li>
         <li><strong>Everything else is the same.</strong> The hold, the batch id, polling, results, and <code>min_privacy</code> work as for any Pool batch.</li>
       </ul>
+    </div>
+  </div>
+
+  <div class="panel" id="sealed-pool">
+    <div class="panel-head"><h2>Encrypted Pool orders</h2></div>
+    <div class="panel-body">
+      <p>An encrypted Pool order is a <a href="/docs/batch#sealed-batches">sealed batch</a> (preview) with a <code>pool</code> block. The <a href="https://github.com/Lore-Hex/trusted-router-py">Python SDK</a> encrypts each request on your machine to a key that only attested gateway releases hold. The answers come back encrypted to you and signed.</p>
+      <p>Nobody can read a sealed batch without first publishing a release of the gateway that does it, and every release is published and <a href="https://trust.trustedrouter.com">can be checked</a>. This claim covers sealed batches only. The orders in the examples above are not sealed. The claim also has limits, listed under <a href="/docs/batch#sealed-batches">Sealed batches</a>.</p>
+      <div class="copy-terminal" style="min-width:0">
+        <div class="code-head"><span>Encrypt, wait, and read</span><span>Python SDK</span></div>
+        <pre><code># pip install "trustedrouter[sealed]&gt;=VERSION_TO_COME"
+import os
+
+from trustedrouter import TrustedRouter
+
+key = os.environ["TRUSTEDROUTER_API_KEY"]
+with TrustedRouter(api_key=key) as client:
+    job = client.batches.create(
+        endpoint="/v1/chat/completions",
+        model="professional",
+        pool={
+            "max_price": "85%",
+            "finish_within": "4h",
+            "on_deadline": "cancel",
+        },
+        requests=[
+            {
+                "custom_id": "summary-001",
+                "body": {
+                    "messages": [{
+                        "role": "user",
+                        "content": "Summarize the main risks in this contract in three bullets.",
+                    }],
+                    "max_tokens": 512,
+                },
+            }
+        ],
+        # The job file opens the answers. Keep it safe.
+        job_file="summary.sealed.json",
+    )
+    # What was matched in time can still run after the deadline.
+    job.wait(timeout=30 * 3600)
+    for item in job.results():  # checked, then opened
+        print(item.custom_id, item.response, item.error)</code></pre>
+      </div>
+      <ul class="check-list">
+        <li><strong>What the pool block takes for now.</strong> <code>max_price</code> is as for every order. <code>finish_within</code> is from 60 seconds to three days, and not <code>"instant"</code>. <code>on_deadline</code> has to be written, as <code>"cancel"</code>. <code>min_privacy</code> is <code>"confidential"</code>, or left out. Everything else is refused with HTTP 400. What is allowed only in other orders gets the code <code>sealed_pool_unavailable</code>.</li>
+        <li><strong>At the deadline nothing runs at the ordinary price.</strong> A request that was not matched is not run and not charged. Its answer is a signed error, <code>batch_item_not_run</code>. The results come at the end, all together.</li>
+        <li><strong>The create does not check your credit.</strong> With too little, it is accepted all the same, and the batch then ends as <code>failed</code>. Every answer is the error <code>pool_insufficient_balance</code>, and nothing is charged. After you add credit, the requests have to be encrypted again, as a new batch. An API key with a spend cap ends the batch the same way, with another code.</li>
+        <li><strong>Money works as for every Pool order.</strong> The hold, the price of the round, and the release when the order is final are described <a href="#pool-money">below</a>.</li>
+        <li><strong>Who sees what.</strong> The provider that runs a request sees that request and its answer. It is always a confidential provider. The exchange, which matches the orders, never sees the requests. Besides what stays visible for every sealed batch, it sees the grade, your <code>max_price</code> and <code>finish_within</code>, and for each request the length of its body in bytes and its output cap.</li>
+        <li><strong>Maple and Privatemode get no encrypted request</strong> for now, although they are confidential providers. If only these two offer capacity in the time you give, nothing is run and nothing is charged.</li>
+        <li><strong>Disabling your API key does not cancel an order</strong> that was placed. That is so for every Pool order. Reading the results can then fail.</li>
+        <li><strong>Finished results can be read for 25 days</strong> from the end time in the signed summary. Those of other sealed batches can be read for 28.</li>
+      </ul>
+      <p>What an order was charged can be given back, as credit, if you ask within a year after you created the batch. There are two cases:</p>
+      <ul class="check-list">
+        <li>You can read the results, but a request that was charged has an error as its answer. Send the batch id and the <code>index</code> of every request whose answer is an error. The amount is agreed with you, because Pool does not charge each request by itself.</li>
+        <li>You could not read the results in the time for reading, because the sealing key was lost, an answer is gone for good, or the results came only when that time was over. The batch id is enough, and all that the order was charged is given back. One read that broke off does not show that an answer is gone.</li>
+      </ul>
+      <p>Nothing is given back before the order is final. How to ask, and how to show that a key was lost, is under <a href="/docs/batch#sealed-batches">Sealed batches</a>.</p>
     </div>
   </div>
 
@@ -166,10 +229,11 @@ print(batch["results"])</code></pre>
     </div>
   </div>
 
-  <div class="panel">
+  <div class="panel" id="pool-money">
     <div class="panel-head"><h2>Money, holds, and status codes</h2></div>
     <div class="panel-body">
       <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them (for Pool Instant, at your max price); what is left of the hold is released when the order is final.</p>
+      <p>An <a href="#sealed-pool">encrypted order</a> is placed, and its hold made, only after the batch was accepted. So the answers 402, 403, and 503 below are for other orders.</p>
       <ul class="check-list">
         <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
         <li><strong>HTTP 403</strong>: API keys that carry a spend cap are refused for now.</li>

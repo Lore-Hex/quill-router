@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import re
+from collections.abc import Iterator
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
+from tests.test_batch_docs import _answered, _run_example, _words
 from trusted_router import pool_portal
 from trusted_router.config import Settings
 from trusted_router.content import token_index
@@ -246,6 +250,10 @@ def test_pool_docs_visible_with_auction_enabled_without_db_connection(
     sitemap_resp = auction_client.get("/sitemap-core.xml")
     assert sitemap_resp.status_code == 200
     assert "<loc>https://trustedrouter.com/docs/pool</loc>" in sitemap_resp.text
+
+    # The batch page links to the section on encrypted orders with either switch.
+    batch = _main(auction_client, "/docs/batch")
+    assert batch.find("a", href="/docs/pool#sealed-pool") is not None
 
 
 def test_pool_docs_content_examples_wording_and_hygiene(
@@ -673,6 +681,247 @@ def test_pool_docs_states_pre_provider_gateway_refusal_not_charged(
         "(HTTP 400, 413, 415, 422 or 501) gets that error as its result and is not charged."
     )
     assert expected in _collapsed_text(panel)
+
+
+def _main(client: TestClient, path: str) -> Any:
+    response = client.get(path)
+    assert response.status_code == 200, path
+    main = BeautifulSoup(response.text, "html.parser").find("main")
+    assert main is not None
+    return main
+
+
+# The section on encrypted orders as a reader sees it, whole: what is claimed, what is
+# taken, and what happens to the money. A clause that is right for one kind of order can be
+# wrong for the other, so a change here is a change of the promise.
+ENCRYPTED_ORDERS = [
+    "Encrypted Pool orders",
+    "An encrypted Pool order is a sealed batch (preview) with a pool block. The Python SDK encrypts "
+    "each request on your machine to a key that only attested gateway releases hold. The answers "
+    "come back encrypted to you and signed.",
+    "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
+    "and every release is published and can be checked. This claim covers sealed batches only. The "
+    "orders in the examples above are not sealed. The claim also has limits, listed under Sealed "
+    "batches.",
+    "What the pool block takes for now. max_price is as for every order. finish_within is from 60 "
+    'seconds to three days, and not "instant". on_deadline has to be written, as "cancel". '
+    'min_privacy is "confidential", or left out. Everything else is refused with HTTP 400. What '
+    "is allowed only in other orders gets the code sealed_pool_unavailable.",
+    "At the deadline nothing runs at the ordinary price. A request that was not matched is not run "
+    "and not charged. Its answer is a signed error, batch_item_not_run. The results come at the "
+    "end, all together.",
+    "The create does not check your credit. With too little, it is accepted all the same, and the "
+    "batch then ends as failed. Every answer is the error pool_insufficient_balance, and nothing is "
+    "charged. After you add credit, the requests have to be encrypted again, as a new batch. An API "
+    "key with a spend cap ends the batch the same way, with another code.",
+    "Money works as for every Pool order. The hold, the price of the round, and the release when "
+    "the order is final are described below.",
+    "Who sees what. The provider that runs a request sees that request and its answer. It is always "
+    "a confidential provider. The exchange, which matches the orders, never sees the requests. "
+    "Besides what stays visible for every sealed batch, it sees the grade, your max_price and "
+    "finish_within, and for each request the length of its body in bytes and its output cap.",
+    "Maple and Privatemode get no encrypted request for now, although they are confidential "
+    "providers. If only these two offer capacity in the time you give, nothing is run and nothing "
+    "is charged.",
+    "Disabling your API key does not cancel an order that was placed. That is so for every Pool "
+    "order. Reading the results can then fail.",
+    "Finished results can be read for 25 days from the end time in the signed summary. Those of "
+    "other sealed batches can be read for 28.",
+    "What an order was charged can be given back, as credit, if you ask within a year after you "
+    "created the batch. There are two cases:",
+    "You can read the results, but a request that was charged has an error as its answer. Send the "
+    "batch id and the index of every request whose answer is an error. The amount is agreed with "
+    "you, because Pool does not charge each request by itself.",
+    "You could not read the results in the time for reading, because the sealing key was lost, an "
+    "answer is gone for good, or the results came only when that time was over. The batch id is "
+    "enough, and all that the order was charged is given back. One read that broke off does not "
+    "show that an answer is gone.",
+    "Nothing is given back before the order is final. How to ask, and how to show that a key was "
+    "lost, is under Sealed batches.",
+]
+
+
+def test_pool_docs_say_what_an_encrypted_order_is_and_promises(pool_client: TestClient) -> None:
+    main = _main(pool_client, "/docs/pool")
+    section = main.find(id="sealed-pool")
+    assert section is not None
+    assert [_words(part) for part in section.select("h2, p, li")] == ENCRYPTED_ORDERS
+
+    links = [(_words(link), str(link["href"])) for link in section.find_all("a")]
+    assert links == [
+        ("sealed batch", "/docs/batch#sealed-batches"),
+        ("Python SDK", "https://github.com/Lore-Hex/trusted-router-py"),
+        ("can be checked", "https://trust.trustedrouter.com"),
+        ("Sealed batches", "/docs/batch#sealed-batches"),
+        ("below", "#pool-money"),
+        ("Sealed batches", "/docs/batch#sealed-batches"),
+    ]
+    assert _main(pool_client, "/docs/batch").find(id="sealed-batches") is not None
+    assert _words(main.find(id="pool-money").find("h2")) == "Money, holds, and status codes"
+
+
+def test_pool_docs_claim_what_the_batch_page_claims(pool_client: TestClient) -> None:
+    claims = []
+    for path in ("/docs/pool", "/docs/batch"):
+        main = _main(pool_client, path)
+        # It stands once on each page, up to the sentence that says what it covers.
+        [paragraph] = [p for p in main.find_all("p") if "Nobody can read" in _words(p)]
+        assert _words(main).count("Nobody can read") == 1
+        claim, covers, _ = _words(paragraph).partition("This claim covers sealed batches only.")
+        assert claim.startswith("Nobody can read a sealed batch without first publishing") and covers
+        checked = paragraph.find("a")
+        claims.append((claim, _words(checked), checked["href"]))
+    assert claims[0] == claims[1]
+
+
+@pytest.mark.parametrize(
+    ("status", "answer"),
+    [
+        ("completed", {"response": _answered("Three risks.")["response"], "error": None}),
+        (
+            "expired",
+            {"response": None, "error": {"code": "batch_item_not_run", "message": "It did not run."}},
+        ),
+        (
+            "failed",
+            {
+                "response": None,
+                "error": {"code": "pool_insufficient_balance", "message": "Too little credit."},
+            },
+        ),
+    ],
+)
+def test_pool_docs_encrypted_example_creates_waits_and_reads(
+    status: str,
+    answer: dict[str, Any],
+    pool_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    did: list[object] = []
+    # What is printed has to come from the result, so its id is not the request's here.
+    printed = f"the-result-s-own-id {answer['response']} {answer['error']}\n"
+
+    class Job:
+        def wait(self, *, timeout: float) -> SimpleNamespace:
+            did.append(("wait", timeout))
+            return SimpleNamespace(status=status, ended=True, summary=SimpleNamespace(count=1))
+
+        def results(self) -> Iterator[SimpleNamespace]:
+            did.append("results")
+            yield SimpleNamespace(custom_id="the-result-s-own-id", **copy.deepcopy(answer))
+
+    class Batches:
+        def create(
+            self, *, endpoint: str, model: str, pool: Any, requests: Any, job_file: str
+        ) -> Job:
+            assert (endpoint, model) == ("/v1/chat/completions", "professional")
+            assert pool == {"max_price": "85%", "finish_within": "4h", "on_deadline": "cancel"}
+            assert requests == [
+                {
+                    "custom_id": "summary-001",
+                    "body": {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Summarize the main risks in this contract in three "
+                                "bullets.",
+                            }
+                        ],
+                        "max_tokens": 512,
+                    },
+                }
+            ]
+            did.append(("create", job_file))
+            return Job()
+
+    class Client:
+        def __init__(self, *, api_key: str) -> None:
+            assert api_key == "sk-tr-reader"
+            self.batches = Batches()
+
+        def __enter__(self) -> Client:
+            did.append("enter")
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            did.append("exit")
+
+    main = _main(pool_client, "/docs/pool")
+    _run_example(
+        main,
+        "Encrypt, wait, and read",
+        monkeypatch,
+        trustedrouter=SimpleNamespace(TrustedRouter=Client),
+    )
+    # The order can wait for its four hours, and what was matched by then can take up to 25 more.
+    assert did == [
+        "enter",
+        ("create", "summary.sealed.json"),
+        ("wait", 30 * 3600),
+        "results",
+        "exit",
+    ]
+    assert capsys.readouterr().out == printed
+
+    example = main.find(id="sealed-pool").find("pre").get_text()
+    # The client seals a Pool order only from some version on, which is named here and nowhere else.
+    install, _, _ = example.partition("\n")
+    version = re.fullmatch(r'# pip install "trustedrouter\[sealed\]>=([\w.]+)"', install)
+    assert version is not None
+    assert _words(main).count(version.group(1)) == 1
+    assert "# The job file opens the answers. Keep it safe." in example
+    assert (
+        "    # What was matched in time can still run after the deadline.\n    job.wait("
+    ) in example
+
+
+def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: TestClient) -> None:
+    main = _main(pool_client, "/docs/pool")
+    [pointer] = [p for p in main.find_all("p") if _words(p).startswith("Want each request")]
+    assert _words(pointer) == (
+        "Want each request encrypted on your own machine? See Encrypted Pool orders."
+    )
+    assert pointer.find("a", href="#sealed-pool") is not None
+    assert _words(pointer.find_parent("section").find("h2")) == "What Pool is"
+
+    # The table of the fields says what an ordinary order may ask for.
+    [fields] = [p for p in main.select(".panel") if _words(p.find("h2")) == "Request fields"]
+    assert [_words(p) for p in fields.find_all("p")] == [
+        "An encrypted order takes fewer values of finish_within, on_deadline, and min_privacy: see "
+        "Encrypted Pool orders."
+    ]
+    assert fields.find("p").find("a", href="#sealed-pool") is not None
+
+    # An encrypted order is held for, and can be refused, after its create was answered.
+    money = main.find(id="pool-money")
+    assert [_words(p) for p in money.find_all("p")] == [
+        "When the batch is accepted, its worst case at your limit is held from your credits (each "
+        "request's input is counted by the bytes of its body, its output by its cap). You are "
+        "charged for the tokens that ran, at the price of the round that ran them (for Pool "
+        "Instant, at your max price); what is left of the hold is released when the order is final.",
+        "An encrypted order is placed, and its hold made, only after the batch was accepted. So the "
+        "answers 402, 403, and 503 below are for other orders.",
+    ]
+    assert money.find("a", href="#sealed-pool") is not None
+    codes = [_words(entry.find("strong")) for entry in money.select("li") if entry.find("strong")]
+    assert codes == ["HTTP 402", "HTTP 403", "HTTP 503"]
+    assert money.find("ul").find_previous("p") is money.find_all("p")[1]
+
+
+def test_batch_docs_link_to_encrypted_orders_while_their_page_is_up(
+    client: TestClient, pool_client: TestClient
+) -> None:
+    hidden, shown = _main(client, "/docs/batch"), _main(pool_client, "/docs/batch")
+    assert client.get("/docs/pool").status_code == 404
+    assert hidden.select('a[href*="/docs/pool"]') == []
+    links = shown.select('a[href*="/docs/pool"]')
+    assert [(_words(link), link["href"]) for link in links] == [
+        ("encrypted Pool order", "/docs/pool#sealed-pool"),
+        ("encrypted Pool order", "/docs/pool#sealed-pool"),
+    ]
+    assert _main(pool_client, "/docs/pool").find(id="sealed-pool") is not None
+    assert _words(hidden) == _words(shown)
 
 
 def test_pool_providers_page_metadata_links_and_sitemap(pool_client: TestClient) -> None:
