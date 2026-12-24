@@ -952,10 +952,11 @@ allowed_prefixes = (
 )
 by_backend = {}
 for item in weighted:
-    if not isinstance(item, dict) or set(item) != {"backendService", "weight"}:
+    # The API leaves a weight of 0 out of what it answers.
+    if not isinstance(item, dict) or set(item) | {"weight"} != {"backendService", "weight"}:
         raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
     raw_backend = item["backendService"]
-    weight = item["weight"]
+    weight = item.get("weight", 0)
     canonical = None
     if isinstance(raw_backend, str):
         for prefix in allowed_prefixes:

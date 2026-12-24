@@ -429,11 +429,14 @@ def _split_terminal_rule(
     *,
     timeout: dict[str, object] | None = None,
     reverse: bool = False,
+    zero_left_out: bool = True,
 ) -> dict[str, object]:
-    entries = [
+    entries: list[dict[str, object]] = [
         {"backendService": BASE_LINK + "trusted-router-control-terminal-c1-backend", "weight": terminal_weight},
         {"backendService": BASE_LINK + "tr-fastpath-edge-backend", "weight": edge_weight},
     ]
+    if zero_left_out:  # as the live map is read
+        entries = [{key: value for key, value in entry.items() if value != 0} for entry in entries]
     if reverse:
         entries.reverse()
     return {
@@ -451,6 +454,7 @@ def _split_settle_rule(
     *,
     timeout: dict[str, object] | None = None,
     reverse: bool = False,
+    zero_left_out: bool = True,
 ) -> dict[str, object]:
     return _split_terminal_rule(
         "/internal/gateway/settle",
@@ -458,6 +462,7 @@ def _split_settle_rule(
         edge_weight,
         timeout=timeout,
         reverse=reverse,
+        zero_left_out=zero_left_out,
     )
 
 
@@ -541,6 +546,7 @@ def test_rollout_between_merge_and_apply_keeps_six_path_plain_rule(
     assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
 
 
+@pytest.mark.parametrize("zero_left_out", [True, False], ids=["zero-left-out", "zero-written"])
 @pytest.mark.parametrize(
     ("terminal_weight", "edge_weight", "timeout", "reverse"),
     [
@@ -557,6 +563,7 @@ def test_rollout_after_apply_preserves_split_settle_weights_and_tests(
     edge_weight: int,
     timeout: dict[str, object],
     reverse: bool,
+    zero_left_out: bool,
 ) -> None:
     """After Terraform applies the split, a rollout keeps every rule in exact
     Terraform order (plain terminals at 4, authorize at 5, webfonts at 6,
@@ -564,7 +571,9 @@ def test_rollout_after_apply_preserves_split_settle_weights_and_tests(
     other five tests at c1."""
     module = _module()
     _switch(module, tmp_path, monkeypatch, True)
-    settle_rule = _split_settle_rule(terminal_weight, edge_weight, timeout=timeout, reverse=reverse)
+    settle_rule = _split_settle_rule(
+        terminal_weight, edge_weight, timeout=timeout, reverse=reverse, zero_left_out=zero_left_out,
+    )
     live = _live_map_with_tests(module, split=True, settle_rule=settle_rule)
     settle_test_service = BASE_LINK + (module.EDGE_BACKEND_NAME if edge_weight == 100 else module.TERMINAL_BACKEND_NAME)
     live["tests"][1]["service"] = settle_test_service
@@ -612,17 +621,26 @@ def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests
         "multi-region-control-backend",
         "short-backend-name",
         "duplicate-backend",
+        "a-backend-again",
+        "zero-weight-of-another-project",
+        "zero-weight-of-another-project-beside-the-edge",
         "weights-under-100",
         "weights-over-100",
         "negative-weight",
         "bool-weight",
         "float-weight",
+        "false-weight",
+        "float-zero-weight",
+        "no-weights",
+        "null-weight",
+        "weight-without-backend",
         "wrong-timeout",
         "nonzero-nanos",
         "missing-timeout",
         "extra-rule-key",
         "extra-action-key",
         "extra-weight-key",
+        "extra-key-without-weight",
         "service-and-action",
         "v1-settle-split",
         "plain-settle-beside-plain-five",
@@ -653,6 +671,20 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         settle_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = (
             BASE_LINK + module.TERMINAL_BACKEND_NAME
         )
+    elif bad_case == "a-backend-again":
+        weighted = settle_rule["routeAction"]["weightedBackendServices"]
+        weighted.append({"backendService": weighted[1]["backendService"]})
+    elif bad_case == "zero-weight-of-another-project":
+        entry = settle_rule["routeAction"]["weightedBackendServices"][1]
+        entry.pop("weight", None)
+        entry["backendService"] = entry["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        assert "/another/" in entry["backendService"]
+    elif bad_case == "zero-weight-of-another-project-beside-the-edge":
+        terminal, edge = settle_rule["routeAction"]["weightedBackendServices"]
+        del terminal["weight"]
+        terminal["backendService"] = terminal["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        assert "/another/" in terminal["backendService"]
+        edge["weight"] = 100
     elif bad_case == "weights-under-100":
         settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
     elif bad_case == "weights-over-100":
@@ -666,6 +698,15 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
     elif bad_case == "float-weight":
         settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
         settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case in ("false-weight", "float-zero-weight"):
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 100
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = False if bad_case == "false-weight" else 0.0
+    elif bad_case == "no-weights":
+        del settle_rule["routeAction"]["weightedBackendServices"][0]["weight"]
+    elif bad_case == "null-weight":
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = None
+    elif bad_case == "weight-without-backend":
+        settle_rule["routeAction"]["weightedBackendServices"][1] = {"weight": 0}
     elif bad_case == "wrong-timeout":
         settle_rule["routeAction"]["timeout"]["seconds"] = 8
     elif bad_case == "nonzero-nanos":
@@ -678,6 +719,10 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         settle_rule["routeAction"]["retryPolicy"] = {"numRetries": 1}
     elif bad_case == "extra-weight-key":
         settle_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    elif bad_case == "extra-key-without-weight":
+        entry = settle_rule["routeAction"]["weightedBackendServices"][1]
+        entry.pop("weight", None)
+        entry["headerAction"] = {}
     elif bad_case == "service-and-action":
         settle_rule["service"] = BASE_LINK + module.TERMINAL_BACKEND_NAME
     elif bad_case == "v1-settle-split":
@@ -736,6 +781,7 @@ def test_heartbeat_route_fixture_matches_expected_terraform_shape() -> None:
 
 
 @pytest.mark.parametrize("with_settle_split", [True, False], ids=["settle-and-heartbeat", "heartbeat-only"])
+@pytest.mark.parametrize("zero_left_out", [True, False], ids=["zero-left-out", "zero-written"])
 @pytest.mark.parametrize(
     ("terminal_weight", "edge_weight", "timeout", "reverse"),
     [
@@ -753,6 +799,7 @@ def test_rollout_after_apply_preserves_split_heartbeat_weights_and_tests(
     edge_weight: int,
     timeout: dict[str, object],
     reverse: bool,
+    zero_left_out: bool,
 ) -> None:
     """After Terraform applies the heartbeat split, a rollout keeps the
     remaining plain rule and the weighted heartbeat (and settle) rules verbatim,
@@ -762,6 +809,7 @@ def test_rollout_after_apply_preserves_split_heartbeat_weights_and_tests(
     terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
     hb_rule = _split_terminal_rule(
         module.HEARTBEAT_PATH, terminal_weight, edge_weight, timeout=timeout, reverse=reverse,
+        zero_left_out=zero_left_out,
     )
     settle_rule = _split_settle_rule(99, 1)
     live = _live_map_with_tests(module, split=with_settle_split, settle_rule=settle_rule)
@@ -931,6 +979,11 @@ def test_rollout_with_terminal_switch_off_discards_split_settle_and_heartbeat(
         "negative-weight",
         "bool-weight",
         "float-weight",
+        "false-weight",
+        "float-zero-weight",
+        "no-weights",
+        "null-weight",
+        "weight-without-backend",
         "wrong-timeout",
         "nonzero-nanos",
         "missing-timeout",
@@ -980,6 +1033,15 @@ def test_renderer_refuses_unknown_or_malformed_heartbeat_split(
     elif bad_case == "float-weight":
         hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
         hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case in ("false-weight", "float-zero-weight"):
+        hb_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 100
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = False if bad_case == "false-weight" else 0.0
+    elif bad_case == "no-weights":
+        del hb_rule["routeAction"]["weightedBackendServices"][0]["weight"]
+    elif bad_case == "null-weight":
+        hb_rule["routeAction"]["weightedBackendServices"][1]["weight"] = None
+    elif bad_case == "weight-without-backend":
+        hb_rule["routeAction"]["weightedBackendServices"][1] = {"weight": 0}
     elif bad_case == "wrong-timeout":
         hb_rule["routeAction"]["timeout"]["seconds"] = 8
     elif bad_case == "nonzero-nanos":
