@@ -8,12 +8,14 @@ is the Spanner store on the in-process fake (tests/fakes/spanner.py).
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +24,7 @@ from scripts import sealed_batch_compensation as compensation
 from tests.fakes.spanner import make_fake_store
 from tests.test_sealed_batch_compensation import money
 from tests.test_token_auction_ledger import _pure_grant, _pure_instr, _pure_order
+from trusted_router import storage_gcp
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_models import CreditProvenance
 from trusted_router.token_auction.book import Grant, LedgerInstruction, Order, OutboxKind
@@ -33,6 +36,7 @@ from trusted_router.token_auction.ledger import (
     ledger_event_id,
 )
 from trusted_router.token_auction.lifecycle import OrderState
+from trusted_router.token_auction.pricing import MAX_HOLD_MICRODOLLARS
 from trusted_router.typed_balance import live_credit_summary
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +47,10 @@ BOOK, OTHER_BOOK = "0123456789ab", "ba9876543210"
 HOLD_ID, RELEASE_ID = hold_event_id(BOOK, ORDER), ledger_event_id(BOOK, f"release:{ORDER}")
 HELD, RELEASED = 5_000_000, 1_250_000
 CHARGED = HELD - RELEASED
+# When the hold was made. A claim that is settled 400 days later or more has it in its record.
+HELD_AT = datetime(2020, 2, 3, 10, 15, 37, tzinfo=UTC)
+RECORDED = ["--recorded-hold", "5.00@2020-02-03T10:15:37Z"]
+OLD_ENOUGH = HELD_AT + timedelta(days=400)
 
 # The two claims, and what each gives back for an order without earlier grants.
 CLAIMS = pytest.mark.parametrize(
@@ -57,6 +65,12 @@ WAITS = (
     "charged that"
 )
 NOTHING_LEFT = "only $0.00 is left of what the order was charged"
+
+
+class HoldClock(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+        return HELD_AT + timedelta(microseconds=654_321)
 
 
 class PoolOrder:
@@ -87,11 +101,14 @@ class PoolOrder:
         return str(workspace.id)
 
     def hold(self, amount: int, order_id: str = ORDER) -> HoldOutcome:
-        return StoreAuctionLedger(self.store).hold(
-            workspace_id=self.workspace_id,
-            amount_microdollars=amount,
-            event_id=hold_event_id(BOOK, order_id),
-        )
+        clock = SimpleNamespace(**{**vars(storage_gcp.dt), "datetime": HoldClock})
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(storage_gcp, "dt", clock)
+            return StoreAuctionLedger(self.store).hold(
+                workspace_id=self.workspace_id,
+                amount_microdollars=amount,
+                event_id=hold_event_id(BOOK, order_id),
+            )
 
     def release(self, amount: int) -> None:
         StoreAuctionLedger(self.store).release(
@@ -99,6 +116,7 @@ class PoolOrder:
         )
 
     def delete_the_hold(self) -> None:
+        """As the ledger does after 400 days. The hold's marker stays."""
         del self.database.typed["tr_credit_movement"][(self.workspace_id, HOLD_ID)]
 
     def row(self, event_id: str) -> dict[str, Any]:
@@ -165,7 +183,7 @@ class PoolOrder:
                 f"order: {ORDER} of the book {BOOK}",
                 f"grants of this job in this workspace before: {len(grants)}",
                 *before,
-                f"hold: $5.00 at {self.row(HOLD_ID)['created_at']:%Y-%m-%dT%H:%M:%SZ}",
+                "hold: $5.00 at 2020-02-03T10:15:37Z",
                 f"release: {release}",
                 f"charged: {money(charged)}",
                 f"left of the charge: {money(charged - sum(grants))}\n",
@@ -197,10 +215,11 @@ def usd(microdollars: int) -> str:
 
 
 def had(grants: int) -> str:
-    """Why a command that knows of fewer grants is refused."""
+    """Why a command that knows of one grant less is refused."""
     return (
-        f"the job had {grants} grant{'' if grants == 1 else 's'} in this workspace before; what is "
-        f"still owed goes back as an agreed amount, with --after {grants}"
+        f"the order had {grants} grant{'' if grants == 1 else 's'} before, not {grants - 1}. Look "
+        "into the claim's record: when one of them is this claim's, it is paid. Only a later claim "
+        f"takes --after {grants}, for an amount or for the whole order"
     )
 
 
@@ -399,13 +418,9 @@ def test_an_order_without_a_hold_is_an_error(wrong: str, key: str, order: PoolOr
     assert order.stops("--whole-order", "--nothing-was-released", **ids) == (
         f"the ledger has no {key} in this workspace: the workspace, the batch or the book id is "
         "wrong, nothing was held for the order yet, or the hold was deleted after 400 days. For a "
-        "claim that came before that, --recorded-hold is the hold as the claim's record has it"
+        "claim that was made within a year after the job's create, --recorded-hold is the hold as "
+        "the claim's record has it"
     )
-
-
-RECORDED = ["--recorded-hold", "5.00@2026-12-24T10:15:00Z"]
-OLD_ENOUGH = datetime(2026, 12, 24, 10, 15, tzinfo=UTC) + timedelta(days=400)
-TOO_YOUNG = OLD_ENOUGH - timedelta(seconds=1)
 
 
 def test_a_claim_is_settled_after_its_hold_was_deleted(waiting: PoolOrder) -> None:
@@ -413,34 +428,87 @@ def test_a_claim_is_settled_after_its_hold_was_deleted(waiting: PoolOrder) -> No
     assert waiting.stops("--whole-order", *RECORDED, now=OLD_ENOUGH) == WAITS
     waiting.release(RELEASED)
     out = waiting.gives("--agreed-amount", "1", *RECORDED, now=OLD_ENOUGH)
-    assert "\nhold: $5.00 at 2026-12-24T10:15:00Z\nrelease: $1.25\ncharged: $3.75\n" in out
-    # The grants before and the limit hold as ever.
-    assert waiting.refuses("--whole-order", *RECORDED, now=OLD_ENOUGH) == had(1)
-    # By the machine's own clock this one is old enough.
-    recorded = ["--recorded-hold", "5.00@2020-01-01T00:00:00Z"]
-    waiting.gives("--whole-order", *recorded, "--after", "1")
+    assert waiting.shown() in out
+    # The grants before and the limit hold as ever, and the machine's own clock counts.
+    assert waiting.refuses("--whole-order", *RECORDED) == had(1)
+    waiting.gives("--whole-order", *RECORDED, "--after", "1")
     assert waiting.given_back() == [1_000_000, CHARGED - 1_000_000]
 
 
-@pytest.mark.parametrize(
-    ("deleted", "now", "why"),
-    [
-        (False, OLD_ENOUGH, "the ledger has the hold, which is used"),
-        (False, TOO_YOUNG, "the ledger has the hold, which is used"),
-        (
-            True,
-            TOO_YOUNG,
-            "that hold would still be there, so the workspace, the batch or the book id is wrong",
-        ),
-    ],
-)
+@pytest.mark.parametrize("seconds", [0, -1])
+@pytest.mark.parametrize("deleted", [False, True])
 def test_a_recorded_hold_is_taken_only_for_a_deleted_one(
-    deleted: bool, now: datetime, why: str, order: PoolOrder
+    deleted: bool, seconds: int, order: PoolOrder
 ) -> None:
+    """The ledger can delete a hold from the second on that it is 400 days old."""
+    now = OLD_ENOUGH + timedelta(seconds=seconds)
     if deleted:
         order.delete_the_hold()
-    said = f"--recorded-hold is wrong: {why}"
-    assert order.stops("--whole-order", *RECORDED, now=now) == said
+    if deleted and not seconds:
+        order.gives("--whole-order", *RECORDED, now=now)
+        return
+    why = "the ledger has the hold, which is used"
+    if deleted:
+        why = (
+            "that hold would still be there, so the workspace, the batch or the book id is wrong"
+        )
+    said = order.stops("--whole-order", *RECORDED, now=now)
+    assert said == f"--recorded-hold is wrong: {why}"
+
+
+def test_an_order_without_a_hold_or_a_release_is_known_by_the_hold_s_marker(
+    waiting: PoolOrder,
+) -> None:
+    waiting.delete_the_hold()
+    out = waiting.gives("--whole-order", "--nothing-was-released", *RECORDED)
+    assert waiting.shown(release="none (--nothing-was-released)", charged=HELD) in out
+    assert waiting.given_back() == [HELD]
+
+
+NEVER_HELD = "the ledger never had this hold, so the batch or the book id is wrong"
+
+
+@pytest.mark.parametrize(
+    ("wrong", "why"),
+    [
+        ("batch", NEVER_HELD),
+        ("book", NEVER_HELD),
+        ("refused", "the order's hold was refused"),
+        ("workspace", "the order's hold is another workspace's"),
+        ("time", "the order's hold has another time"),
+        ("amount", "the book never holds that much for an order"),
+    ],
+)
+def test_a_recorded_hold_that_its_marker_does_not_bear_out_is_an_error(
+    wrong: str, why: str, waiting: PoolOrder
+) -> None:
+    """The two options that a person answers for are used together: no other row shows
+    that the ids are right."""
+    waiting.delete_the_hold()
+    ids, recorded = {}, RECORDED
+    if wrong in ("batch", "refused"):
+        ids = {"batch_id": OTHER_BATCH}
+    if wrong == "refused":  # the workspace had less than the order needed
+        assert waiting.hold(1_000_000_000, OTHER_ORDER) is HoldOutcome.REFUSED
+    elif wrong == "book":
+        ids = {"book_id": OTHER_BOOK}
+    elif wrong == "workspace":  # the same owner's, and it has credits too
+        ids = {"workspace_id": waiting.funded_workspace()}
+    elif wrong == "time":
+        recorded = ["--recorded-hold", "5.00@2020-02-03T10:15:38Z"]
+    elif wrong == "amount":
+        recorded = ["--recorded-hold", "1000000000.000001@2020-02-03T10:15:37Z"]
+    said = waiting.stops("--whole-order", "--nothing-was-released", *recorded, **ids)
+    assert said == f"--recorded-hold is wrong: {why}"
+
+
+def test_the_highest_hold_of_the_book_is_taken(order: PoolOrder) -> None:
+    order.row(HOLD_ID)["amount_microdollars"] = -MAX_HOLD_MICRODOLLARS
+    charged = f"\ncharged: {money(MAX_HOLD_MICRODOLLARS - RELEASED)}\n"
+    assert charged in order.run("--whole-order")[1]
+    order.delete_the_hold()
+    recorded = f"{usd(MAX_HOLD_MICRODOLLARS)}@2020-02-03T10:15:37Z"
+    assert charged in order.run("--whole-order", "--recorded-hold", recorded)[1]
 
 
 def test_the_ledger_keeps_a_hold_for_as_long_as_its_migration_says() -> None:
@@ -452,6 +520,8 @@ def test_the_ledger_keeps_a_hold_for_as_long_as_its_migration_says() -> None:
 NOT_A_CREDIT: list[dict[str, Any]] = [
     {"kind": "payment"},
     {"provider": "stripe"},
+    {"lifecycle_status": "failed"},
+    {"lifecycle_status": None},
     {"credited_micro": None},
     {"amount_micro": None},
     {"credited_micro": None, "amount_micro": None},
@@ -464,7 +534,10 @@ NOT_A_CREDIT: list[dict[str, Any]] = [
 @pytest.mark.parametrize(
     ("row", "change"),
     [
-        *(("hold", {"amount_microdollars": amount}) for amount in (None, 0, HELD)),
+        *(
+            ("hold", {"amount_microdollars": amount})
+            for amount in (None, 0, HELD, -MAX_HOLD_MICRODOLLARS - 1)
+        ),
         ("hold", {"kind": "user_transfer_out"}),
         *(("release", change) for change in NOT_A_CREDIT),
         ("release", {"provider": "operator"}),
@@ -484,33 +557,84 @@ def test_a_row_that_is_not_what_it_should_be_stops_the_command(
         assert said.startswith(f"the ledger's row {key} is not what it should be (")
 
 
-def test_every_row_is_read_by_its_complete_primary_key(order: PoolOrder) -> None:
-    order.gives("--agreed-amount", "1")
+def reads(order: PoolOrder, *claim: str) -> list[tuple[str, ...]]:
+    """What a dry run reads: the table with the condition, and the key."""
     order.database.snapshot_sql.clear()
     order.database.snapshot_sql_params.clear()
-    assert order.run("--whole-order", "--after", "1")[0] == 0
-
+    assert order.run(*claim)[0] == 0
     read = zip(order.database.snapshot_sql, order.database.snapshot_sql_params, strict=True)
-    credit = "tr_trust_event WHERE workspace_id=@workspace_id AND event_id=@event_id"
-    movement = "tr_credit_movement WHERE account_id=@account_id AND movement_id=@movement_id"
-    assert [
+    return [
         (sql.partition(" FROM ")[2], *params.values())
         for sql, params in read
-        if "tr_trust_event" in sql or "tr_credit_movement" in sql
-    ] == [
-        (credit, order.workspace_id, order.grant_id(1)),
-        (credit, order.workspace_id, order.grant_id(2)),
-        (movement, order.workspace_id, HOLD_ID),
-        (credit, order.workspace_id, RELEASE_ID),
+        if "tr_credit_balance" not in sql
     ]
 
 
-def test_a_workspace_s_record_with_another_one_s_id_stops_the_command(order: PoolOrder) -> None:
+def test_every_row_is_read_by_its_complete_primary_key(order: PoolOrder) -> None:
+    order.gives("--agreed-amount", "1")
+    entity = "tr_entities WHERE kind=@kind AND id=@id"
+    credit = "tr_trust_event WHERE workspace_id=@workspace_id AND event_id=@event_id"
+    movement = "tr_credit_movement WHERE account_id=@account_id AND movement_id=@movement_id"
+    before = [
+        (entity, "workspace", order.workspace_id),
+        (entity, "credit", order.workspace_id),
+        (credit, order.workspace_id, order.grant_id(1)),
+        (credit, order.workspace_id, order.grant_id(2)),
+        (movement, order.workspace_id, HOLD_ID),
+    ]
+    release = (credit, order.workspace_id, RELEASE_ID)
+    assert reads(order, "--whole-order", "--after", "1") == [*before, release]
+    order.delete_the_hold()  # only then its marker is looked at
+    marker = (entity, "stripe_event", HOLD_ID)
+    assert reads(order, "--whole-order", "--after", "1", *RECORDED) == [*before, marker, release]
+
+
+@pytest.mark.parametrize("named", ["another one", "absent"])
+def test_a_workspace_s_record_with_another_one_s_id_stops_the_command(
+    named: str, order: PoolOrder
+) -> None:
+    """Before anything of the account that it names is read or shown."""
     other = order.funded_workspace()
     record = order.database.rows[("workspace", other)]
-    record.body = record.body.replace(other, order.workspace_id)
-    said = f"this workspace's record has the id of another one, {order.workspace_id}"
+    named = named if named == "absent" else order.workspace_id
+    record.body = record.body.replace(other, named)
+    said = f"this workspace's record has the id of another one, {named}"
     assert order.stops("--whole-order", workspace_id=other) == said
+    order.database.snapshot_sql.clear()
+    assert order.run("--whole-order", workspace_id=other)[1] == ""
+    assert len(order.database.snapshot_sql) == 1
+
+
+def test_the_order_of_a_deleted_workspace_is_shown_and_nothing_goes_back(order: PoolOrder) -> None:
+    """A claim's record needs the hold, which can be deleted before the workspace is back."""
+
+    def shown(*recorded: str) -> None:
+        assert order.run("--whole-order", *recorded) == (
+            0,
+            f"workspace: {order.workspace_id} (pool), deleted\nbatch: {BATCH}\n"
+            f"{order.shown()}whole order: $3.75\n"
+            "DRY-RUN: nothing given back; --apply would be refused: the workspace is deleted, and "
+            "nothing can go back before it is restored\n",
+            "",
+        )
+        refused = (1, "", "ERROR: workspace not found\n")
+        assert order.run("--whole-order", *recorded, "--apply") == refused
+
+    order.store.update_workspace(order.workspace_id, deleted=True)
+    shown()
+    order.delete_the_hold()
+    shown(*RECORDED)
+    assert order.given_back() == []
+    order.store.update_workspace(order.workspace_id, deleted=False)
+    order.gives("--whole-order", *RECORDED)
+    assert order.given_back() == [CHARGED]
+
+
+def test_a_workspace_without_a_credit_account_is_an_error(order: PoolOrder) -> None:
+    del order.database.rows[("credit", order.workspace_id)]
+    code, out, err = order.run("--whole-order")
+    assert (code, err) == (1, "ERROR: authoritative credit account not found\n")
+    assert out == f"workspace: {order.workspace_id} (pool)\nbatch: {BATCH}\n"
 
 
 # One command makes one grant, and all of them together stay within the charge.
@@ -545,8 +669,9 @@ def test_all_grants_of_an_order_together_are_at_most_its_charge(order: PoolOrder
 @pytest.mark.parametrize(
     ("made", "known", "why"),
     [
-        (0, 1, "the job had 0 grants in this workspace before, not 1"),
-        (1, 2, "the job had 1 grant in this workspace before, not 2"),
+        (0, 1, "the order had 0 grants before, not 1"),
+        (1, 2, "the order had 1 grant before, not 2"),
+        (1, 0, had(1)),
         (2, 1, had(2)),
     ],
 )
@@ -640,25 +765,27 @@ def test_a_command_that_was_cut_off_is_run_again(
 
 # The command line.
 
-WHOLE = ["--book-id", BOOK, "--whole-order"]
+IDS = ["--workspace-id", "workspace", "--book-id", BOOK]
+WHOLE = [*IDS, "--whole-order"]
 NOT_EXACT = "must be USD in whole microdollars, as in 0.25"
 
 
 @pytest.mark.parametrize(
     ("options", "said"),
     [
-        (["--whole-order"], "the following arguments are required: --book-id"),
+        (["--whole-order", *IDS[2:]], "the following arguments are required: --workspace-id"),
+        (["--whole-order", *IDS[:2]], "the following arguments are required: --book-id"),
         *(
-            (["--whole-order", "--book-id", book], "--book-id: must be 12 lowercase hex digits")
+            ([*WHOLE, "--book-id", book], "--book-id: must be 12 lowercase hex digits")
             for book in ("0123456789ag", BOOK.upper(), BOOK + "0", BOOK[1:])
         ),
-        (["--book-id", BOOK], "one of the arguments --agreed-amount --whole-order is required"),
+        (IDS, "one of the arguments --agreed-amount --whole-order is required"),
         ([*WHOLE, "--agreed-amount", "1"], "not allowed with argument --whole-order"),
         *(
-            (["--book-id", BOOK, "--agreed-amount", amount], f"--agreed-amount: {NOT_EXACT}")
+            ([*IDS, "--agreed-amount", amount], f"--agreed-amount: {NOT_EXACT}")
             for amount in ("0.0000005", "1.0000001", "1e-7", "-1", "$1", "1,000", "nan", "")
         ),
-        (["--book-id", BOOK, "--agreed-amount", "0.0"], "--agreed-amount: must be above zero"),
+        ([*IDS, "--agreed-amount", "0.0"], "--agreed-amount: must be above zero"),
         ([*WHOLE, "--after", "-1"], "--after: must be a whole number"),
         *(
             (
@@ -682,7 +809,7 @@ def test_the_command_line_is_checked_before_the_ledger_is_opened(
     options: list[str], said: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as ended:
-        compensation.main(["--workspace-id", "workspace", "--batch-id", BATCH, *options])
+        compensation.main(["--batch-id", BATCH, *options])
     out, err = capsys.readouterr()
     assert ended.value.code == 2 and out == "" and said in err
 
@@ -707,6 +834,38 @@ def test_the_batch_id_alone_says_which_kind_of_job_it_is(
     with pytest.raises(SystemExit) as ended:
         compensation.main(["--help", *argv])
     assert ended.value.code == 0 and shown in capsys.readouterr().out
+
+
+def test_a_managed_command_loads_nothing_of_the_exchange() -> None:
+    """Its help and its dry runs, in a process of their own. The settings load the package
+    itself, which holds names only (trusted_router/token_auction/__init__.py)."""
+    managed = f"""
+import sys
+from scripts import sealed_batch_compensation as compensation
+from tests.fakes.spanner import make_fake_store
+
+store = make_fake_store()[0]
+workspace = store.create_workspace("owner", "managed", trial_credit_microdollars=0).id
+ids = ["--workspace-id", workspace, "--batch-id", "{MANAGED_BATCH}"]
+for claim in (["--agreed-amount", "0.25"], ["--index", "0"]):
+    print(compensation.main([*ids, *claim], store=store))
+try:
+    compensation.main(["--help"])
+finally:
+    loaded = [name for name in sys.modules if name.startswith("trusted_router.token_auction.")]
+    print("loaded:", loaded, "psycopg" in sys.modules)
+"""
+    done = subprocess.run(  # noqa: S603 - this Python, on the lines above
+        [sys.executable, "-c", managed],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": f"{ROOT / 'src'}:{ROOT}"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "agreed: $0.25, checked against no item\n" in done.stdout
+    assert str(compensation.__doc__) in done.stdout
+    assert done.stdout.endswith("loaded: [] False\n")
 
 
 def test_the_runbook_s_lines_give_the_id_of_a_sealed_batch() -> None:

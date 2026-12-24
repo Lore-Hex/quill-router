@@ -2086,9 +2086,14 @@ as a whole, so the ledger does not say what one item cost. There are two claims:
 
   When a read came too late to show the reason, an amount is agreed instead.
 
-First check which job it is. The command cannot: neither the ledger nor the book tells
-a sealed Pool job from another one, and nothing goes back this way for one that is not
-sealed. Either of these shows that the batch is sealed, and the order is its own:
+A claim is made within a year after the batch's create time. The results can be read
+until 25 days after the batch's summary was made, or after its hard end if that is
+earlier. The hard end is the create time plus the order's `finish_within` plus 25 hours.
+It counts too when there is no summary, as for a job whose key was lost.
+
+The command cannot tell which job it is: neither the ledger nor the book tells a sealed
+Pool job from another one, and nothing goes back this way for one that is not sealed.
+Either of these shows that the batch is sealed, and the order is its own:
 
 - The batch as the API shows it to its owner, while it can be read: `sealed` is `true`,
   and `id` is the batch id that the owner named. Until the batch has ended, `order_id`
@@ -2107,33 +2112,8 @@ print(hashlib.sha256(b"trustedrouter-sealed-v1/batch-id\0" + fields).hexdigest()
 EOF
 ```
 
-A Pool job has times of its own:
-
-- Its create time is `created_at` of the batch as the API shows it, and in `final` once
-  the batch has ended. The hold is made after it, up to about an hour later. The hold's
-  time is what there is to go by once the batch cannot be read any more.
-- Its results can be read until 25 days after its summary was made, or after its hard
-  end if that is earlier. The hard end is the create time plus the order's
-  `finish_within` plus 25 hours. It counts too when there is no summary, as for a job
-  whose key was lost.
-- A claim is made within a year after the create time.
-
-The request comes from the workspace's owner, as in point 1 above. Whoever takes it runs
-the command without `--apply` at once, also when the order is not final yet, and writes
-down:
-
-- the date of the claim;
-- the owner, the batch id with its create time, and how the batch was checked;
-- the items, or the reason for the whole order;
-- the id of the book, and the hold with its time as the command prints them.
-
-This record is needed later. The ledger does not say for which items an amount went
-back, and it deletes a hold after 400 days. Keep the record for a year after the create
-time, for as long as a claim for the batch can come, and until the last one is settled
-if that is later.
-
-The id of the book is `book_id` in the line that the fence's `status` prints ("The
-fence", below):
+The id of the book and its state are in the line that the fence's `status` prints ("The
+fence", below), as `book_id` and what follows it:
 
 ```bash
 gcloud run jobs execute trusted-router-pool-round \
@@ -2141,35 +2121,59 @@ gcloud run jobs execute trusted-router-pool-round \
   --args=-m,trusted_router.token_auction.fence_cli,status
 gcloud logging read \
   'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round" AND "auction_fence.status"' \
-  --project=quill-cloud-proxy --freshness=10m --limit=1 --format='value(textPayload)'
+  --project=quill-cloud-proxy --freshness=10m --limit=1 --format='value(timestamp,textPayload)'
 ```
 
-When that line has a `stopped_at`, or its `ledger_mark` is above its `book_mark`, the
-claim waits. The book may have been put back to an earlier moment, and an order that has
-its release may not be final there. Settle claims again once the book is reconciled and
-the stop is cleared ("After a restore", below).
+One person at a time works on the claims of an order. Every claim takes these steps:
 
-Run the command for the claim without `--apply` and review what it prints. Then give the
-claim its number, and write it into the record before anything is paid. The grants of an
-order are numbered from 1. Take the lowest number that no grant has yet (the command
-lists them) and that no other claim of the order has in its record. After that, run the
-command with `--apply`, and keep what both printed with the record. `--help` explains
-the options of a Pool job when it comes with such a job's `--batch-id`:
+1. Take the claim. The request comes from the workspace's owner, as in point 1 above.
+   Write down at once:
+   - the date and time of the claim, with the time zone;
+   - the owner, the workspace, the batch id, and how the batch was checked;
+   - the batch's create time: `created_at` of the batch as the API shows it, which is in
+     `final` once the batch has ended. When the batch cannot be read any more, the
+     answer to the create has it, if the owner kept that. The client's job file has none;
+   - the items, or the reason for the whole order;
+   - the id of the book, and the order's hold with its time. The command shows the hold
+     without `--apply`, also when the order is not final or the workspace is deleted.
+
+   The hold's time is only a bound: the create came before it, by about an hour at most.
+   When nothing better is known and the hour matters, the claim counts as in time, and
+   so does a read near the hard end.
+
+   The ledger deletes a hold after 400 days, and it does not say for which items an
+   amount went back. So keep the record for a year after the create time, and until the
+   last claim is settled if that is later.
+2. Find the items that are left. Go through every claim of this order in the record,
+   paid and waiting, and take out what they cover. Write down the items that are left,
+   the amount and the number of the grant together. The grants of an order are numbered
+   from 1: take the lowest number that no grant has yet, as the command lists them, and
+   no other claim.
+3. Make the dry run when the claims with lower numbers are paid or withdrawn. It has
+   exactly the options that will be applied, but no `--apply`. `--after` is the number of
+   grants before this one, so one less than its number, and is left out for the first.
+   After any change, make the dry run again.
+4. Run `status` again right before each `--apply`, a repeat too, and read the new line of
+   this book. The claim waits when it has a `stopped_at`, a `ledger_mark` above its
+   `book_mark`, a mark that is missing, or `rounds_paused` for a reason that nobody
+   knows. "After a restore", below, says why.
+5. Run the same command with `--apply`, and keep what it printed with the record.
 
 ```bash
 uv run python scripts/sealed_batch_compensation.py \
   --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
-  --agreed-amount <USD>
+  --agreed-amount <USD> --after <N>
 uv run python scripts/sealed_batch_compensation.py \
   --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
-  --whole-order
+  --whole-order --after <N>
 ```
+
+`--help` explains these options when it comes with a Pool job's `--batch-id`.
 
 What the order was charged is its hold less its release. The book makes the release
 once, when the order is final: it has ended, and nothing more can be charged to it. The
 ledger gets it after every charge. As long as there is none, the command refuses and the
-claim waits: the order is not final yet, or its release is still on its way. Run the same
-command again later.
+claim waits: the order is not final yet, or its release is still on its way.
 
 Only an order that was charged its whole hold never gets a release, because a release of
 nothing leaves no row. When the release stays away, look the order up in one of two
@@ -2188,11 +2192,9 @@ record who looked and where. The command refuses the option for an order that ha
 release.
 
 One command makes one grant, for all items of the claim: it is paid as a whole or not at
-all. The grant's number, which its event id ends with, belongs to the claim. `--after` is
-the number of grants before it, so one less, and is left out for the order's first. Every
-repeat for the claim has the same `--after`, and the ledger takes each number once. So a
-repeat after a lost answer cannot pay the claim twice. Only a new claim for the order
-takes the next number.
+all. The grant's number, which its event id ends with, belongs to the claim. Every repeat
+has the same `--after`, and the ledger takes each number once. So a repeat cannot pay the
+claim twice, and a lost answer is never a reason for a new number.
 
 The command is refused when the order had other grants than `--after` says. So `--apply`
 pays the total that the dry run showed: a hold, a release and a grant never change, and a
@@ -2203,16 +2205,13 @@ charges are no part of it.
 
 After a refusal, or an `--apply` that was cut off:
 
-- When an `--apply` was cut off, or its answer was lost, run the same command again. It
-  makes the grant, or it is refused because the ledger has it, and shows what it gave.
-  Then the claim is paid. The refusal also names the next `--after`: that is for a new
-  claim, never for this one.
+- When an `--apply` was cut off, or its answer was lost, go on with step 4 and the same
+  command. It makes the grant, or it is refused because the ledger has it, and shows what
+  it gave. Then the claim is paid.
 - When the grant under the claim's number is another claim's, as the record of that one
-  shows, this claim is not paid yet. Write the next number into its record, take out of
-  an agreed amount what is paid already, and begin again with a dry run, for the whole
-  order too.
+  shows, this claim is not paid yet. Go back to step 2 for the next number.
 - When the order had fewer grants than `--after` says, a claim with a lower number is not
-  paid yet. That one comes first.
+  paid yet, and comes first. If it was withdrawn, this claim takes its number.
 - When less is left of the charge than was agreed, agree on another amount. When nothing
   is left, everything has gone back.
 - When a row of the ledger is not what it should be, the command names it. Find out how
@@ -2221,8 +2220,9 @@ After a refusal, or an `--apply` that was cut off:
   time and its record has a hold that is more than 400 days old, pass that hold:
   `--recorded-hold <USD>@<time>`, with the time as the record has it, as in
   `2026-12-24T10:15:00Z`. The command takes it only when the ledger has none and that
-  time is at least 400 days ago. Together with `--nothing-was-released`, no row of the
-  ledger shows that the three ids are right: check them against the record once more.
+  time is at least 400 days ago. A marker of the hold stays in the ledger, and the
+  command checks the three ids and the time with it. It does not have the amount, which
+  only the record shows.
 
 What is said above of a deleted workspace, of the lifetime top-up and of what the
 workspace owes holds for these grants too.
@@ -3613,6 +3613,9 @@ The line is `auction_fence.status` with `book_id`, `book_mark`,
 This is a rule, not advice: the fence cannot see history lost since the last
 round, and step 3 is what makes it see a restore to any moment.
 
+From the decision to restore on, money goes back for no Pool order. "After a restore"
+says for how long.
+
 1. Stop the rounds, with the command under "Stopping", which has its proof.
    Then wait three minutes: a run that had already started could undo part
    of step 3, and none lasts longer.
@@ -3648,6 +3651,12 @@ paused; here that is expected. The pause outlives the restore: it is not in
 the exchange database.
 
 #### After a restore
+
+No claim for a Pool order is paid or repeated ("Sealed Pool order compensation", above)
+from the decision to restore until the book is reconciled and the stop is cleared, which
+is step 3 here. Finish an `--apply` that is under way first, or note in the claim's
+record that its answer is open. A book that was put back can show an order as open that
+has its release already.
 
 1. Stop the book (step 3 above), also if you stopped it before the restore:
    the book that was put back does not know that. The proof is the same. Do

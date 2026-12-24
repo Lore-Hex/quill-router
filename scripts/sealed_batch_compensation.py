@@ -73,7 +73,6 @@ from trusted_router.config import Settings
 from trusted_router.money import dollars_to_microdollars, format_money_precise
 from trusted_router.storage import create_store
 from trusted_router.storage_models import CreditProvenance, GatewayAuthorization
-from trusted_router.token_auction.ledger import AUCTION_HOLD_KIND, hold_event_id, ledger_event_id
 from trusted_router.typed_balance import LiveCreditSummary, live_credit_summary
 from trusted_router.types import UsageType
 
@@ -398,15 +397,19 @@ the order is final, and the ledger gets it after every charge. Without a release
 claim waits. Only an order that was charged its whole hold never gets one: when somebody
 has seen in the book that it is final and was charged that, --nothing-was-released says
 so. The ledger keeps a hold for 400 days. For a claim that came in time and is settled
-after them, --recorded-hold USD@TIME is the hold as the claim's record has it.
+after them, --recorded-hold USD@TIME is the hold as the claim's record has it. The
+ledger's marker of that hold, which stays, has to name this workspace and that time. It
+does not know the amount.
 
 One command makes one grant. An order's grants are numbered from 1, as a managed job's
 are. --after N says how many it had before, 0 without it, and the command is refused
 when it had others. The ledger takes each number once. So all that goes back for an
-order is at most what it was charged, however two commands are timed.
+order is at most what it was charged, however two commands are timed. The number belongs
+to the claim: a command that is repeated for it has the same --after.
 
 The ledger is production's unless the environment names another, and the first line says
-which it is. Dry-run is the default, and --apply makes the grant.
+which it is. Dry-run is the default, also for a deleted workspace, and --apply makes the
+grant.
 
 Example:
   uv run python scripts/sealed_batch_compensation.py --workspace-id WORKSPACE_ID \\
@@ -419,6 +422,9 @@ HOLDS_KEPT = timedelta(days=400)
 
 # What --whole-order puts in the place of an agreed amount.
 ALL_THAT_IS_LEFT = "all that is left"
+
+# A hold's time, as the ledger's marker has it (storage_gcp.py: debit_workspace_guarded).
+TIME = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def _is_a_pool_job(argv: list[str] | None) -> bool:
@@ -447,7 +453,7 @@ def _exact_amount(value: str) -> int:
 def _recorded_hold(value: str) -> tuple[int, datetime]:
     amount, _, time = value.partition("@")
     try:
-        held_at = datetime.strptime(time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        held_at = datetime.strptime(time, TIME).replace(tzinfo=UTC)
     except ValueError:
         form = "must be USD@TIME, as in 5.00@2026-12-24T10:15:00Z"
         raise argparse.ArgumentTypeError(form) from None
@@ -494,15 +500,16 @@ def _credited(store: Any, workspace_id: str, event_id: str, provider: str) -> in
     """What this grant of the provider credited, or None when there is none."""
     row = _row(
         store,
-        "SELECT kind, provider, amount_micro, credited_micro FROM tr_trust_event "
+        "SELECT kind, provider, lifecycle_status, amount_micro, credited_micro FROM tr_trust_event "
         "WHERE workspace_id=@workspace_id AND event_id=@event_id",
         workspace_id=workspace_id,
         event_id=event_id,
     )
     if row is None:
         return None
-    kind, by, amount, credited = row
-    if (kind, by) != ("grant", provider) or credited != amount or not credited or credited < 0:
+    amount, credited = row[3:]
+    is_one = tuple(row[:3]) == ("grant", provider, "succeeded")
+    if not is_one or credited != amount or not credited or credited < 0:
         raise _unexpected(event_id, *row)
     return int(credited)
 
@@ -515,6 +522,9 @@ def _hold(
     now: datetime,
 ) -> tuple[int, datetime]:
     """What the order's hold took from the workspace's credits, and when."""
+    from trusted_router.token_auction.ledger import AUCTION_HOLD_KIND
+    from trusted_router.token_auction.pricing import MAX_HOLD_MICRODOLLARS
+
     row = _row(
         store,
         "SELECT kind, amount_microdollars, created_at FROM tr_credit_movement "
@@ -524,7 +534,7 @@ def _hold(
     )
     if row is not None:
         kind, amount, held_at = row
-        if kind != AUCTION_HOLD_KIND or not amount or amount > 0:
+        if kind != AUCTION_HOLD_KIND or not -MAX_HOLD_MICRODOLLARS <= (amount or 0) < 0:
             raise _unexpected(event_id, *row)
         if recorded is not None:
             raise ValueError("--recorded-hold is wrong: the ledger has the hold, which is used")
@@ -533,25 +543,47 @@ def _hold(
     if recorded is None:
         raise ValueError(
             f"the ledger has no {event_id} in this workspace: {wrong}, nothing was held for the "
-            "order yet, or the hold was deleted after 400 days. For a claim that came before "
-            "that, --recorded-hold is the hold as the claim's record has it"
+            "order yet, or the hold was deleted after 400 days. For a claim that was made within "
+            "a year after the job's create, --recorded-hold is the hold as the claim's record "
+            "has it"
         )
-    if now - recorded[1] < HOLDS_KEPT:
-        raise ValueError(f"--recorded-hold is wrong: that hold would still be there, so {wrong}")
+    held, held_at = recorded
+    # The hold was written together with this marker, which has no deletion rule.
+    marker = store._read_entity("stripe_event", event_id, dict) or {}
+    for it_is_so, why in (
+        (now - held_at < HOLDS_KEPT, f"that hold would still be there, so {wrong}"),
+        (held > MAX_HOLD_MICRODOLLARS, "the book never holds that much for an order"),
+        (not marker, "the ledger never had this hold, so the batch or the book id is wrong"),
+        ("outcome" in marker, "the order's hold was refused"),
+        (marker.get("workspace_id") != workspace_id, "the order's hold is another workspace's"),
+        (marker.get("created_at") != f"{held_at:{TIME}}", "the order's hold has another time"),
+    ):
+        if it_is_so:
+            raise ValueError(f"--recorded-hold is wrong: {why}")
     return recorded
 
 
-def _claim_on_an_order(
-    store: Any, workspace: Any, args: argparse.Namespace, now: datetime
-) -> tuple[int, str, str]:
-    """What goes back for the order, why the grant is not its next one, and why it is too
-    much. A reason is empty when there is none.
+def _claim_on_an_order(store: Any, args: argparse.Namespace, now: datetime) -> int:
+    """Shows the order and what goes back for it, and makes the grant with --apply.
 
     A hold, a release and a grant never change once they are made. So the number of the
     grants before stands for all that is worked out here, and of the commands that worked
     out the same, the ledger takes the next number from one."""
-    if workspace.id != args.workspace_id:
+    # Here and in ``_hold``: a managed command loads nothing of the exchange.
+    from trusted_router.token_auction.ledger import hold_event_id, ledger_event_id
+
+    workspace = store.get_workspace_for_owner_check(args.workspace_id)
+    if workspace is not None and workspace.id != args.workspace_id:
         raise ValueError(f"this workspace's record has the id of another one, {workspace.id}")
+    if workspace is None or (workspace.deleted and args.apply):
+        raise ValueError("workspace not found")
+    print(f"workspace: {workspace.id} ({workspace.name}){', deleted' if workspace.deleted else ''}")
+    print(f"batch: {args.batch_id}")
+    if not workspace.deleted:
+        before = live_credit_summary(workspace.id, store=store)
+        if before is None:
+            raise ValueError("authoritative credit account not found")
+        _print_summary("before", before)
     order_id = args.batch_id.removeprefix("batch_")
     print(f"owner: {workspace.owner_user_id}")
     print(f"order: {order_id} of the book {args.book_id}")
@@ -569,7 +601,7 @@ def _claim_on_an_order(
 
     event_id = hold_event_id(args.book_id, order_id)
     held, held_at = _hold(store, workspace.id, event_id, args.recorded_hold, now)
-    print(f"hold: {format_money_precise(held)} at {held_at:%Y-%m-%dT%H:%M:%SZ}")
+    print(f"hold: {format_money_precise(held)} at {held_at:{TIME}}")
     event_id = ledger_event_id(args.book_id, f"release:{order_id}")
     released = _credited(store, workspace.id, event_id, "system")
     if released is None and not args.nothing_was_released:
@@ -599,12 +631,23 @@ def _claim_on_an_order(
     else:
         said = "for which items stands in the claim's record, not in the ledger"
         print(f"agreed: {format_money_precise(total)}; {said}")
+
+    why_not = ""
+    made = len(grants)
+    if workspace.deleted:
+        why_not = "the workspace is deleted, and nothing can go back before it is restored"
+    elif made != args.after:
+        why_not = f"the order had {made} grant{'' if made == 1 else 's'} before, not {args.after}"
+        if made > args.after:
+            why_not += (
+                ". Look into the claim's record: when one of them is this claim's, it is paid. "
+                f"Only a later claim takes --after {made}, for an amount or for the whole order"
+            )
     # The usage that is booked to the workspace is no limit here, unlike for an amount
     # agreed for a managed job: an order's charges are no part of it.
-    too_much = ""
-    if not 0 < total <= left:
-        too_much = f"only {format_money_precise(left)} is left of what the order was charged"
-    return total, _why_not_next(len(grants), args.after), too_much
+    elif not 0 < total <= left:
+        why_not = f"only {format_money_precise(left)} is left of what the order was charged"
+    return _give_back(store, workspace, args, total, "", why_not)
 
 
 def main(
@@ -662,6 +705,8 @@ def main(
                 flush=True,  # it is seen before the store is opened, in a pipe too
             )
             store = create_store(settings)
+        if for_an_order:
+            return _claim_on_an_order(store, args, now or datetime.now(UTC))
         workspace = store.get_workspace(args.workspace_id)
         if workspace is None or workspace.deleted:
             raise ValueError("workspace not found")
@@ -671,9 +716,6 @@ def main(
         if before is None:
             raise ValueError("authoritative credit account not found")
         _print_summary("before", before)
-        if for_an_order:
-            claim = _claim_on_an_order(store, workspace, args, now or datetime.now(UTC))
-            return _give_back(store, workspace, args, *claim)
         grants = _grants_before(store, workspace.id, args.batch_id)
         print(f"grants of this job in this workspace before: {len(grants)}")
         for number, given in enumerate(grants, 1):
