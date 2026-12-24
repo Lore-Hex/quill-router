@@ -135,11 +135,12 @@ def plan(history: list[Sample], now: dt.datetime, run: int, *, rotate: bool = Fa
     selected = []
     # Prioritize gaps. Once covered, refresh one route per four-hour slot.
     refresh = bench.ROUTES[run % len(bench.ROUTES)] if rotate else None
-    for route in sorted(bench.ROUTES, key=lambda r: r == refresh):
+    counts = {r: sum(s.qualifies() for s in by_route[r]) for r in bench.ROUTES}
+    for route in sorted(bench.ROUTES, key=counts.__getitem__):
         prior = sorted(by_route[route], key=lambda s: s.started)
         if len(prior) >= MAX_ATTEMPTS:
             continue
-        if route != refresh and sum(s.qualifies() for s in prior) >= TARGET:
+        if route != refresh and counts[route] >= TARGET:
             continue
         if len(prior) >= 3 and not any(s.qualifies() for s in prior[-3:]):
             continue

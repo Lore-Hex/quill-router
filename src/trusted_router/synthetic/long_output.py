@@ -21,7 +21,7 @@ MIN_STREAM_TOKENS = 2_048
 MIN_STREAM_MS = 1_000
 # One public ID per distinct operator + upstream deployment. Do not expand
 # the paid set on discovery.
-ROUTES = (
+ARCHIVE_ROUTES = (
     ("baseten", "deepseek/deepseek-v4.1-flash-1017-fast"),
     ("cerebras", "cerebras/gpt-oss-120b"),
     ("cerebras", "cerebras/qwen-3.8-27b"),
@@ -43,6 +43,25 @@ ROUTES = (
     ("wafer", "qwen/qwen3.8-27b"),
     ("wandb", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
 )
+ADDITIONAL_ROUTES = (
+    ("fireworks", "moonshotai/kimi-k3-fast"),
+    ("fireworks", "z-ai/glm-5.3-fast"),
+    ("maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored"),
+    ("maple", "benthecarman/inkling-2-small-uncensored"),
+    ("maple", "deepseek/deepseek-v4.1-flash-1214"),
+    # The unsuffixed Tinfoil Flash slug serves the same native model as 1017.
+    ("tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
+    ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
+    ("tinfoil", "google/gemma-4-31b-it"),
+    ("tinfoil", "meta-llama/llama-3.3-70b-instruct"),
+    ("tinfoil", "moonshotai/kimi-k3.1-pro"),
+    ("tinfoil", "openai/gpt-oss-120b"),
+    ("tinfoil", "openai/gpt-oss-safeguard-120b"),
+    ("tinfoil", "thinkingmachines/inkling-2-small"),
+    ("tinfoil", "z-ai/glm-5.3"),
+)
+ROUTES = ARCHIVE_ROUTES + ADDITIONAL_ROUTES
+PRIVACY_FLOORS = {"maple": "confidential", "tinfoil": "trusted"}
 
 # Fireworks GLM Flash is thinking-only. Low works; none returns HTTP 400.
 REASONING_OFF_ROUTE = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
@@ -147,13 +166,26 @@ def writing_task(edition: int) -> str:
 
 def projected_cost(provider: str, model: str) -> int | None:
     """Refuse changed eligibility, unsupported limits or unbounded tariffs."""
-    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, effective_endpoint
+    from trusted_router.catalog import (
+        MODEL_ENDPOINTS,
+        MODELS,
+        PRIVACY_TIER_CONFIDENTIAL,
+        PRIVACY_TIER_TRUSTED,
+        effective_endpoint,
+        endpoint_meets_privacy_requirement,
+        is_publicly_listed,
+    )
     from trusted_router.money import token_cost_microdollars
 
     item = MODEL_ENDPOINTS.get(f"{model}@{provider}/prepaid")
-    if not item or not item.catalog_is_current() or item.usage_type != "Credits":
+    if (not item or not item.catalog_is_current() or item.usage_type != "Credits"
+            or not is_publicly_listed(MODELS[model])):
         return None
     e = effective_endpoint(item)
+    if floor := PRIVACY_FLOORS.get(provider):
+        privacy = PRIVACY_TIER_TRUSTED if floor == "trusted" else PRIVACY_TIER_CONFIDENTIAL
+        if not endpoint_meets_privacy_requirement(e, privacy):
+            return None
     if (e.max_completion_tokens or MODELS[model].max_completion_tokens or CAP) < CAP:
         return None
     if e.effective_context_length(MODELS[model]) < CAP + 6000 or "max_tokens" not in e.supported_parameters:
@@ -215,9 +247,12 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
     ):
         sample.error_type = "ineligible"
         return sample
+    pin: dict[str, Any] = {"only": [provider], "usage": "credits", "allow_fallbacks": False}
+    if floor := PRIVACY_FLOORS.get(provider):
+        pin.update(min_privacy=floor, data_collection="deny")
     body = {
         "model": model, "messages": [{"role": "user", "content": writing_task(edition)}],
-        "provider": {"only": [provider], "usage": "credits", "allow_fallbacks": False},
+        "provider": pin,
         "stream": True, "stream_options": {"include_usage": True}, "max_tokens": CAP,
         "metadata": {"trustedrouter_synthetic": "true", "trustedrouter_probe": "long_output"},
     }

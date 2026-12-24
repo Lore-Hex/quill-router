@@ -35,6 +35,11 @@ def test_reserve_once_and_stop_after_target_or_budget(monkeypatch):
     monkeypatch.setattr(rounds, "MAX_BUDGET", 30000)
     assert not rounds.plan([claim()], NOW, 13)
     assert len(rounds.plan([], NOW, 13)) == 1
+    p, m = bench.ROUTES[0]
+    first = measured(12).model_copy(update={"provider": p, "model": m, "reasoning_effort": None})
+    monkeypatch.setattr(rounds, "MAX_BUDGET", 60000)
+    [next_up] = rounds.plan([first], NOW, 13)
+    assert next_up.route == bench.ROUTES[1]
 
 
 def test_maintenance_rotates_and_prevents_any_same_slot_replay(monkeypatch):

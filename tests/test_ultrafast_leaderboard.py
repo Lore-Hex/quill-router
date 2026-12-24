@@ -19,13 +19,45 @@ class Encoder:
 
 
 def test_paid_set_and_budget():
-    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 20
-    assert len({p for p, _ in bench.ROUTES}) == 9
+    assert len(bench.ARCHIVE_ROUTES) == 20
+    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 34
+    assert len({p for p, _ in bench.ROUTES}) == 11
     assert not any(p == "venice" for p, _ in bench.ROUTES)
     assert bench.CAP == 15_000
     assert bench.writing_task(1).count("\n") == 100
     assert bench.writing_task(1) != bench.writing_task(2)
     assert bench.projected_cost("maple", "unknown") is None
+
+
+@pytest.mark.parametrize("provider,floor,count", [("maple", "confidential", 3), ("tinfoil", "trusted", 9)])
+@pytest.mark.asyncio
+async def test_private_text_streams_pin_tier_and_exclude_duplicates(provider, floor, count, monkeypatch):
+    from trusted_router import catalog
+
+    models = [m for p, m in bench.ROUTES if p == provider]
+    endpoints = [catalog.MODEL_ENDPOINTS[f"{m}@{provider}/prepaid"] for m in models]
+    assert len(models) == len({e.upstream_id for e in endpoints}) == count
+    assert all("max_tokens" in e.supported_parameters for e in endpoints)
+    seen = []
+
+    def respond(req):
+        payload = json.loads(req.content)
+        seen.append(payload["model"])
+        assert payload["provider"] == {
+            "only": [provider], "usage": "credits", "allow_fallbacks": False,
+            "min_privacy": floor, "data_collection": "deny",
+        }
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for model in models:
+            await bench.measure(client, provider=provider, model=model, key="fixture",
+                                edition=12, region="us", encoder=Encoder())
+        assert seen == models
+        monkeypatch.setattr(catalog, "endpoint_meets_privacy_requirement", lambda *_: False)
+        denied = await bench.measure(client, provider=provider, model=models[0], key="fixture",
+                                     edition=13, region="us", encoder=Encoder())
+        assert denied.error_type == "ineligible" and seen == models
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -131,7 +163,7 @@ def test_sustained_speed_rejects_bursts_and_unverified_samples(field, value):
 
 def test_published_results_separate_sustained_streams_from_finished_runs():
     rows = bench.published_results()
-    assert {(row["provider"], row["model"]) for row in rows} == set(bench.ROUTES)
+    assert {(row["provider"], row["model"]) for row in rows} == set(bench.ARCHIVE_ROUTES)
     glm = ("fireworks", "z-ai/glm-5.3-flash-ultrafast")
     kimi = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
     deepseek = ("fireworks", "deepseek/deepseek-v4.1-flash-1214-ultrafast")
