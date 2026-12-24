@@ -621,6 +621,8 @@ def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests
         "multi-region-control-backend",
         "short-backend-name",
         "duplicate-backend",
+        "a-backend-again",
+        "zero-weight-of-another-project",
         "weights-under-100",
         "weights-over-100",
         "negative-weight",
@@ -666,6 +668,14 @@ def test_renderer_refuses_unknown_or_malformed_settle_split(
         settle_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = (
             BASE_LINK + module.TERMINAL_BACKEND_NAME
         )
+    elif bad_case == "a-backend-again":
+        weighted = settle_rule["routeAction"]["weightedBackendServices"]
+        weighted.append({"backendService": weighted[1]["backendService"]})
+    elif bad_case == "zero-weight-of-another-project":
+        entry = settle_rule["routeAction"]["weightedBackendServices"][1]
+        entry.pop("weight", None)
+        entry["backendService"] = entry["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        assert "/another/" in entry["backendService"]
     elif bad_case == "weights-under-100":
         settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
     elif bad_case == "weights-over-100":

@@ -220,10 +220,7 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
             weighted = action.get("weightedBackendServices")
             if not isinstance(weighted, list) or not weighted:
                 return UNREADABLE
-            total_weight = 0
-            split_regions: set[str] = set()
-            # Both of these, once each and in this project, and no other.
-            wanted = {f"projects/{project}/global/backendServices/{name}" for name in SPLIT_BACKENDS}
+            weights: dict[str, int] = {}
             for entry in weighted:
                 # The API leaves a weight of 0 out of what it answers.
                 if not isinstance(entry, dict) or set(entry) | {"weight"} != {"backendService", "weight"}:
@@ -232,20 +229,16 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                 weight = entry.get("weight", 0)
                 if not isinstance(link, str) or type(weight) is not int or weight < 0:
                     return UNREADABLE
-                path = re.sub(r"^https://(www|compute)\.googleapis\.com/compute/v1/", "", link)
-                if path not in wanted:
-                    return UNREADABLE
-                wanted.remove(path)
-                total_weight += weight
-                if weight == 0:
-                    continue
-                regions = describe_regions(link)
-                if regions is None or len(regions) != 1:
-                    return UNREADABLE
-                split_regions.update(regions)
-            if wanted or total_weight != 100 or len(split_regions) != 1:
+                weights[re.sub(r"^https://(www|compute)\.googleapis\.com/compute/v1/", "", link)] = weight
+            # Both of these, once each and in this project, and no other. No
+            # backend is looked up for a split that is not whole.
+            wanted = {f"projects/{project}/global/backendServices/{name}" for name in SPLIT_BACKENDS}
+            if set(weights) != wanted or len(weighted) != len(wanted) or sum(weights.values()) != 100:
                 return UNREADABLE
-            return next(iter(split_regions))
+            split_regions = [describe_regions(link) for link, weight in weights.items() if weight]
+            if any(regions is None or len(regions) != 1 or regions != split_regions[0] for regions in split_regions):
+                return UNREADABLE
+            return next(iter(split_regions[0] or ()))
         return UNREADABLE
 
     url_map = describe("url-maps", "describe", URL_MAP_NAME)

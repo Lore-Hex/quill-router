@@ -1613,6 +1613,7 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
 @pytest.mark.parametrize("bad_case", [
     "edge-in-other-region",
     "edge-multi-region",
+    "edge-multi-region-at-100",
     "edge-empty-backends",
     "edge-unparseable-group",
     "edge-describe-error",
@@ -1628,10 +1629,13 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "extra-key-beside-weight",
     "zero-weight-without-backend",
     "same-backend-twice",
+    "a-backend-again",
+    "a-backend-again-at-0",
     "one-backend",
     "third-backend",
     "backend-of-another-name",
     "backend-of-another-project",
+    "zero-weight-of-another-project",
     "missing-weighted-services",
     "only-v1-rule",
 ])
@@ -1651,6 +1655,9 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     if bad_case == "edge-in-other-region":
         backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("europe-west4-a")]
     elif bad_case == "edge-multi-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-multi-region-at-100":
+        url_map = _split_url_map(0, 100)
         backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
     elif bad_case == "edge-empty-backends":
         backends["tr-fastpath-edge-backend"] = []
@@ -1678,6 +1685,10 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         weighted[:] = [{"weight": 0}, {**weighted[1], "weight": 100}]
     elif bad_case == "same-backend-twice":
         weighted[:] = [{"backendService": weighted[1]["backendService"]}, {**weighted[1], "weight": 100}]
+    elif bad_case == "a-backend-again":
+        weighted.append(dict(weighted[1]))
+    elif bad_case == "a-backend-again-at-0":
+        weighted.append({"backendService": weighted[1]["backendService"]})
     elif bad_case == "one-backend":
         weighted[:] = [{**weighted[1], "weight": 100}]
     elif bad_case == "third-backend":
@@ -1687,6 +1698,9 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     elif bad_case == "backend-of-another-project":
         other = weighted[1]["backendService"].replace("/quill-cloud-proxy/", "/another/")
         weighted[:] = [{"backendService": weighted[0]["backendService"]}, {"backendService": other, "weight": 100}]
+    elif bad_case == "zero-weight-of-another-project":
+        other = weighted[0]["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        weighted[:] = [{"backendService": other}, {**weighted[1], "weight": 100}]
     elif bad_case == "missing-weighted-services":
         url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
     elif bad_case == "only-v1-rule":
@@ -1703,13 +1717,22 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
             if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
                 raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
             return base_run(args, **kwargs)
-    else:
+    elif bad_case.startswith("edge-"):
         run = base_run
+    else:
+        # The split itself is wrong, so its edge backend is not asked for: a
+        # gcloud that does not start would send every route to Terraform's.
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                raise OSError("gcloud did not start")
+            return base_run(args, **kwargs)
 
     routes = watchdog.load_routes(run)
     assert routes.terminal == "us-central1"
     assert routes.unversioned_settle == watchdog.UNREADABLE
-    assert "unversioned settle" in capsys.readouterr().out
+    # Not one of two regions that Terraform's happens to differ from.
+    said = "serves unversioned settle from None" if bad_case == "only-v1-rule" else "unversioned settle route is unreadable"
+    assert said in capsys.readouterr().out
     # Versioned settle probe (the synthetic monitor's probe) stays usable and
     # still produces a down verdict alongside a fresh good authorize.
     versioned_settle = _cp("down", "europe-west4", "gateway_settle")
