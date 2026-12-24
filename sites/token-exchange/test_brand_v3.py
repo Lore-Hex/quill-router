@@ -181,8 +181,9 @@ class BrandV3Tests(unittest.TestCase):
             ('an Instant batch must use "on_deadline": "spot"', 'an Instant batch must use "on_deadline": "spot"'),
             ("handled as an ordinary 60-second order", "handled as an ordinary 60 second order"),
             ("a second auction for the grade, with its own price each minute", "a second auction for the same grade, with its own price each minute"),
-            ("API keys with a spend cap are refused", "API keys that carry a spend cap are refused"),
-            ("an “open” batch refuses thinking and reasoning settings", 'Thinking and reasoning settings are refused on "open" batches'),
+            ("If your API key has spend limits, the hold counts against them as well", "the hold counts against them as well"),
+            ("tries to match your batch at once, at your own max price", "tries to match your batch at once, at your own max price"),
+            ("An “open” batch refuses thinking and reasoning settings", 'Thinking and reasoning settings are refused on "open" batches'),
             ("no provider, models, web search, orchestration tools or n above 1", "No provider, models, web search, orchestration tools, or n above 1"),
         ):
             self.assertIn(on_page, text)
