@@ -678,15 +678,16 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
 # and the time before the line's words. No such minute on any
 # node for about two hours is no comparison: one that is silent has no difference
 # either, so without this the two policies above say nothing by saying nothing.
-# Each is on while its route sends everything through the edge
-# (fastpath_edge_backend.tf). At a smaller weight whole hours can pass with
+# Each is on while its route sends everything through the edge: the weight
+# (fastpath_edge_backend.tf) is 100, and the balancer has the route at all
+# (control_terminal_backend.tf). At a smaller weight whole hours can pass with
 # nothing to compare, and the step's own hourly reads stand in for it. A route
 # that is taken out for good keeps its entry, with on = false: the apply does
 # not delete a policy.
 locals {
   fastpath_compared = {
-    settle    = { line = "settles", on = local.fastpath_edge_settle_weight == 100 }
-    heartbeat = { line = "heartbeats", on = local.fastpath_edge_heartbeat_weight == 100 }
+    settle    = { line = "settles", on = local.terminal_c1_route_enabled && local.fastpath_edge_settle_weight == 100 }
+    heartbeat = { line = "heartbeats", on = local.terminal_c1_route_enabled && local.fastpath_edge_heartbeat_weight == 100 }
   }
 }
 

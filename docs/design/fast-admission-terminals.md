@@ -2166,8 +2166,8 @@ window that ends at least ten minutes before it is read, in place of a day of
 its own:
 
 - **It begins** at the last of these: every node and router that can serve has
-  the code that is compared, as the gate names it; the marks that the gate
-  needs are on, which for step 13's comparison at the edge is step 12 marking
+  the code that is compared, as the gate names it; for a comparison at the edge,
+  the route's weight is 100; the marks that the gate needs are on, which for step 13's comparison at the edge is step 12 marking
   every workspace that it can, however busy a tenth is (step 12's own gate is
   read before its first mark); the cause of the last difference is mended there;
   and, for a size, the size began.

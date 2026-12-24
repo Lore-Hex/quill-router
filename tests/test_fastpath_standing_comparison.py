@@ -27,10 +27,13 @@ def _joined(block: str, name: str) -> list[str]:
 def _minute(what: str, ends: dict[str, int], busy: bool = True) -> str:
     """A node's minute line, by the format that the Go code has for it. The Go
     logger puts the date and the time before it. Beside its ends all the rest is
-    busy, with their names in it, or nothing is."""
+    busy, with their names in it, or nothing is; one that it answered by itself
+    is among the ends too."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
     assert form.count("ends=%s") == 1
+    if busy:
+        ends = {"answered": 7, **ends, "unanswered": 1}
     said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
     return LOGGED + said.replace("%d", "7" if busy else "0").replace("%s", '{"differs":7,"same":7}' if busy else "{}")
 
@@ -88,7 +91,7 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     block = _resource(tf, "google_logging_metric", "fastpath_compared")
     assert re.search(r"^  for_each\s+= local\.fastpath_compared$", block, re.M)
     assert re.search(r'^  name\s+= "fastpath_\$\{each\.key\}_compared"$', block, re.M)
-    assert re.search(rf'^    {kind}\s+= \{{ line = "{what}", on = local\.fastpath_edge_{kind}_weight == 100 \}}$', tf, re.M)
+    assert re.search(rf'^    {kind}\s+= \{{ line = "{what}", on = local\.terminal_c1_route_enabled && local\.fastpath_edge_{kind}_weight == 100 \}}$', tf, re.M)
     parts = _joined(block, "filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts).replace("${each.value.line}", what)

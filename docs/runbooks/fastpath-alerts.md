@@ -68,14 +68,15 @@ policy opens an incident at `WARNING` and notifies no one:
   line, or a minute's counts that have one (metric
   `logging.googleapis.com/user/fastpath_heartbeat_differs`): the
   edge's heartbeat comparison (step 13's, which goes on in step 14 for the
-  reference hundredth) disagreed with Python's or the owner's answer. See
+  reference hundredth) disagreed with Python's or the front door's answer. See
   [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
 - **TR Fast path: no settle compared** and **TR Fast path: no heartbeat
   compared**, when no node's minute line has counted one compared, the same or
   not, for about two hours (metrics
   `logging.googleapis.com/user/fastpath_settle_compared` and
   `fastpath_heartbeat_compared`, absent): without a comparison there is no
-  difference to page on. Each is on while its route's weight is `100`. See
+  difference to page on. Each is on while its route is there
+  (`terminal_c1_route_enabled`) and its weight is `100`. See
   [Nothing compared](#nothing-compared).
 
 The auditor's two are tighter than the others' because a member that
