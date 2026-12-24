@@ -31,7 +31,8 @@ case "$args" in
     # A look that is limited does not see all that there are.
     limit=100
     case "$args" in *" --limit"*) limit="${args##* --limit?}"; limit="${limit%% *}" ;; esac
-    printf '%s' "$STUB_STATE" | head -n "$limit" ;;
+    printf '%s' "$STUB_STATE" | head -n "$limit"
+    exit "${STUB_LOOK_EXIT:-0}" ;;
   *"monitoring policies list"*)
     # Each policy has an id of its own: its name.
     name="${args#*displayName=\"}"; name="${name%%\"*}"
@@ -77,7 +78,9 @@ def test_every_applied_policy_says_that_it_is_on() -> None:
     assert [path.name for path in files if yaml.safe_load(path.read_text(encoding="utf-8")).get("enabled") is not True] == []
 
 
-def _run(tmp_path: Path, script: str, state: str, missing: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(
+    tmp_path: Path, script: str, state: str, missing: bool = False, look_exit: int = 0
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "gcloud").write_text(STUB_GCLOUD, encoding="utf-8")
@@ -98,6 +101,7 @@ def _run(tmp_path: Path, script: str, state: str, missing: bool = False) -> tupl
             "STUB_MISSING": "1" if missing else "0",
             "STUB_HOW": "create" if missing else "update",
             "STUB_STATE": state,
+            "STUB_LOOK_EXIT": str(look_exit),
         },
     )
     return result, log.read_text(encoding="utf-8").splitlines()
@@ -124,6 +128,16 @@ def test_a_policy_counts_as_on_only_when_enabled_and_valid(tmp_path: Path, state
     assert ('"A policy" is not on after it was applied' in result.stderr) is not on
     (asked,) = [call for call in calls if "(enabled,validity" in call]
     assert 'displayName="A policy"' in asked
+
+
+def test_a_look_that_failed_is_no_sign_that_a_policy_is_on(tmp_path: Path) -> None:
+    """What it printed before it failed may say so. `if` keeps `set -e` out of it,
+    as the caller's own check does."""
+    result, _ = _run(
+        tmp_path, 'source "${SCRIPT_DIR}/_lib.sh"; if require_alert_policy_on gc "A policy"; then echo went on; fi',
+        "True,,\n", look_exit=1,
+    )
+    assert "went on" not in result.stdout, result
 
 
 @pytest.mark.parametrize(("apply", "state"), [(1, "True,,\n"), (1, f"{OFF}\n"), (0, f"{OFF}\n")])

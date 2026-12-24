@@ -437,6 +437,8 @@ def test_alert_documentation_states_lease_recorded_and_refund_scope() -> None:
 
     assert '"TR Gateway: settle unavailable surge" bounds the marked ones except reason=lease_recorded' in doc_5xx
     assert "bounds the marked ones;" not in doc_5xx
+    assert "(an unversioned settle's or heartbeat's 503 that the load balancer makes itself pages here at once)" in doc_5xx
+    assert "unexpected" not in doc_5xx  # A refund's 5xx can be one that Python gives on purpose.
     assert "Of what Cloud Run answers, refund 503s and every settle 5xx but a 501 or a 503 still page here at once." in doc_5xx
 
     assert "this is the only page for counted settle 503s" in doc_surge
@@ -639,6 +641,23 @@ def _edge_lb_log(
         (503, "/internal/gateway/settle", "failed_to_pick_backend", "trusted-router-control-terminal-c1-backend", True),
         (500, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/settle", None, "trusted-router-control-terminal-c1-backend", True),
+        # Every 5xx and nothing but, to both ends of it.
+        (499, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (507, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", True),
+        (599, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", True),
+        (600, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (499, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
+        (507, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", True),
+        (599, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", True),
+        (600, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
+        (499, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (507, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (599, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (600, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (499, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (507, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (599, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (600, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", False),
         # The balancer refuses no request before a hold, so a 501 of its own is read there. On the edge no 501 is.
         (501, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
         (501, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
