@@ -220,6 +220,8 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
                 "id": selected.endpoint_id,
                 "model_id": selected.model_id,
                 "provider": selected.provider,
+                "upstream_id": selected.model_id.split("/")[-1],
+                "supported_parameters": ["max_tokens"],
                 "rates": selected.rates.model_dump(),
                 "request_fee_micro": selected.request_fee_micro,
                 "tiers": [
@@ -242,6 +244,8 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
             "id": selected.endpoint_id,
             "model_id": selected.model_id,
             "provider": selected.provider,
+            "upstream_id": selected.model_id.split("/")[-1],
+            "supported_parameters": ["max_tokens"],
             "rates": {
                 "input_micro_per_million": req.repriced_prompt_price,
                 "cached_input_micro_per_million": cached_rate,
@@ -278,8 +282,8 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
             model_id=live_endpoint["model_id"],
             provider=live_endpoint["provider"],
             usage_type="Credits",
-            upstream_id=live_endpoint["model_id"].split("/")[-1],
-            supported_parameters=("max_tokens",),
+            upstream_id=live_endpoint["upstream_id"],
+            supported_parameters=tuple(live_endpoint["supported_parameters"]),
             prompt_price_microdollars_per_million_tokens=rates["input_micro_per_million"],
             completion_price_microdollars_per_million_tokens=rates["output_micro_per_million"],
             request_price_microdollars=live_endpoint["request_fee_micro"],

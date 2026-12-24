@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -43,13 +44,15 @@ type settleCase struct {
 }
 
 type caseLiveEndpoint struct {
-	State           string           `json:"state"`
-	ID              string           `json:"id,omitempty"`
-	ModelID         string           `json:"model_id,omitempty"`
-	Provider        string           `json:"provider,omitempty"`
-	Rates           *billingv1.Rates `json:"rates,omitempty"`
-	RequestFeeMicro *int64           `json:"request_fee_micro,omitempty"`
-	Tiers           []billingv1.Tier `json:"tiers,omitempty"`
+	State               string           `json:"state"`
+	ID                  string           `json:"id,omitempty"`
+	ModelID             string           `json:"model_id,omitempty"`
+	Provider            string           `json:"provider,omitempty"`
+	UpstreamID          string           `json:"upstream_id,omitempty"`
+	SupportedParameters []string         `json:"supported_parameters,omitempty"`
+	Rates               *billingv1.Rates `json:"rates,omitempty"`
+	RequestFeeMicro     *int64           `json:"request_fee_micro,omitempty"`
+	Tiers               []billingv1.Tier `json:"tiers,omitempty"`
 }
 
 type casePolicy struct {
@@ -572,25 +575,24 @@ func TestComposeVectors(t *testing.T) {
 					t.Errorf("won body mismatch:\ngot:  %s\nwant: %s", ask.Won, exp.Won)
 				}
 
-				// Confirm Python's raw POST /v1/settle wire body unmarshals into the
-				// exact same frontdoor.SettleOf fields (with mode-specific Origin).
+				// Compare the whole decoded SettleOf structure so a field added to
+				// frontdoor.SettleOf later cannot be omitted, adjusting only fields
+				// listed in syncAskFieldDifferences for sync settles.
 				var wire frontdoor.SettleOf
 				dec := json.NewDecoder(strings.NewReader(exp.FrontDoorBody))
 				dec.DisallowUnknownFields()
 				if err := dec.Decode(&wire); err != nil {
 					t.Fatalf("decode frontdoor_body: %v", err)
 				}
-				if wire.Envelope != ask.Settle.Envelope ||
-					wire.Charge != ask.Settle.Charge ||
-					wire.Origin != wantOrigin ||
-					!bytes.Equal(wire.Full, ask.Settle.Full) ||
-					!bytes.Equal(wire.Money, ask.Settle.Money) ||
-					wire.Row == nil ||
-					wire.Row.Admission != ask.Settle.Row.Admission ||
-					wire.Row.Lease != ask.Settle.Row.Lease ||
-					wire.Row.Unmarked != ask.Settle.Row.Unmarked ||
-					!wire.Row.EndOfLife.Equal(ask.Settle.Row.EndOfLife) {
-					t.Errorf("frontdoor_body decoded differently from Ask.Settle")
+				wantSettle := ask.Settle
+				if c.Mode == "sync" {
+					wantSettle.Origin = syncAskFieldDifferences["origin"].syncValue
+				}
+				if !reflect.DeepEqual(wire, wantSettle) {
+					t.Errorf("frontdoor_body decoded differently from Ask.Settle: got envelope=%q charge=%d origin=%q endpoint=%q row=%+v fullSame=%v moneySame=%v; want envelope=%q charge=%d origin=%q endpoint=%q row=%+v",
+						wire.Envelope, wire.Charge, wire.Origin, wire.Endpoint, wire.Row,
+						bytes.Equal(wire.Full, wantSettle.Full), bytes.Equal(wire.Money, wantSettle.Money),
+						wantSettle.Envelope, wantSettle.Charge, wantSettle.Origin, wantSettle.Endpoint, wantSettle.Row)
 				}
 				return
 			}

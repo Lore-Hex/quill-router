@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -67,13 +68,15 @@ type settleVectorCase struct {
 }
 
 type settleVectorLiveEndpoint struct {
-	State           string                 `json:"state"`
-	ID              string                 `json:"id,omitempty"`
-	ModelID         string                 `json:"model_id,omitempty"`
-	Provider        string                 `json:"provider,omitempty"`
-	Rates           *routingsnapshot.Rates `json:"rates,omitempty"`
-	RequestFeeMicro *int64                 `json:"request_fee_micro,omitempty"`
-	Tiers           []routingsnapshot.Tier `json:"tiers,omitempty"`
+	State               string                 `json:"state"`
+	ID                  string                 `json:"id,omitempty"`
+	ModelID             string                 `json:"model_id,omitempty"`
+	Provider            string                 `json:"provider,omitempty"`
+	UpstreamID          string                 `json:"upstream_id,omitempty"`
+	SupportedParameters []string               `json:"supported_parameters,omitempty"`
+	Rates               *routingsnapshot.Rates `json:"rates,omitempty"`
+	RequestFeeMicro     *int64                 `json:"request_fee_micro,omitempty"`
+	Tiers               []routingsnapshot.Tier `json:"tiers,omitempty"`
 }
 
 type settleVectorPolicy struct {
@@ -298,6 +301,26 @@ func (v settleVectorRow) toSettleRow(t *testing.T) store.SettleRow {
 	}
 }
 
+func (v settleVectorRead) toAsyncSettle() asyncsettle.Settle {
+	return asyncsettle.Settle{
+		AuthorizationID: v.AuthorizationID,
+		GenerationID:    v.GenerationID,
+		WorkspaceID:     v.WorkspaceID,
+		KeyHash:         v.KeyHash,
+		ReservationID:   v.ReservationID,
+		InvocationNonce: v.InvocationNonce,
+		Endpoint:        v.Endpoint,
+		Model:           v.Model,
+		Provider:        v.Provider,
+		RouteType:       v.RouteType,
+		Streamed:        v.Streamed,
+		Usage:           v.Usage,
+		Charge:          v.Charge,
+		PayloadHash:     v.PayloadHash,
+		Expires:         v.Expires,
+	}
+}
+
 func (r settleVectorRules) toAsyncRules() asyncsettle.Rules {
 	keys := make([]asyncsettle.Key, len(r.Keys))
 	for i, k := range r.Keys {
@@ -381,11 +404,14 @@ func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerS
 	var headline routingsnapshot.Headline
 	var rates routingsnapshot.Rates
 	var requestFee int64
+	upstreamModel := modelID
+	supportedParameters := []string{}
 	tiers := []routingsnapshot.Tier{}
 	if live != nil {
 		switch live.State {
 		case "retired":
 			if live.ID != "" || live.ModelID != "" || live.Provider != "" ||
+				live.UpstreamID != "" || len(live.SupportedParameters) != 0 ||
 				live.Rates != nil || live.RequestFeeMicro != nil || len(live.Tiers) != 0 {
 				t.Fatalf("retired live_endpoint must carry no endpoint fields: %+v", live)
 			}
@@ -393,17 +419,21 @@ func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerS
 		case "unchanged", "repriced":
 			if live.ID == "" {
 				if live.State == "repriced" || live.ModelID != "" || live.Provider != "" ||
+					live.UpstreamID != "" || len(live.SupportedParameters) != 0 ||
 					live.Rates != nil || live.RequestFeeMicro != nil || len(live.Tiers) != 0 {
 					t.Fatalf("%s live_endpoint missing endpoint fields: %+v", live.State, live)
 				}
 				endpointID = ""
 			} else {
-				if live.ModelID == "" || live.Provider == "" || live.Rates == nil || live.RequestFeeMicro == nil {
-					t.Fatalf("%s live_endpoint requires model_id, provider, rates, and request_fee_micro: %+v", live.State, live)
+				if live.ModelID == "" || live.Provider == "" || live.UpstreamID == "" ||
+					live.SupportedParameters == nil || live.Rates == nil || live.RequestFeeMicro == nil {
+					t.Fatalf("%s live_endpoint requires model_id, provider, upstream_id, supported_parameters, rates, and request_fee_micro: %+v", live.State, live)
 				}
 				endpointID = live.ID
 				modelID = live.ModelID
 				providerSlug = live.Provider
+				upstreamModel = live.UpstreamID
+				supportedParameters = slices.Clone(live.SupportedParameters)
 				rates = *live.Rates
 				headline = routingsnapshot.Headline{
 					Prompt:     rates.InputMicroPerMillion,
@@ -451,8 +481,8 @@ func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerS
 			ModelID:             modelID,
 			Provider:            providerSlug,
 			UsageType:           "Credits",
-			UpstreamModel:       modelID,
-			SupportedParameters: []string{},
+			UpstreamModel:       upstreamModel,
+			SupportedParameters: supportedParameters,
 			InputModalities:     []string{"text"},
 			Privacy:             routingsnapshot.Privacy{Meets: []int64{}},
 			GatewayRegions:      routingsnapshot.GatewayRegions{Deny: []string{}},
@@ -1295,10 +1325,29 @@ func TestSettleNewValidation(t *testing.T) {
 	}
 }
 
+// answerModePythonHandoffs names every accepted async case that answering mode
+// hands to Python by design, with the handoff kind, expected reason, and why.
+var answerModePythonHandoffs = map[string]struct {
+	kind         string
+	goPassReason string
+	why          string
+}{
+	"boundary:endpoint:retired": {
+		kind:         "go_pass",
+		goPassReason: "no_provider_name",
+		why:          "Snapshot has no entry for the retired endpoint, so Compose returns no_provider_name and answering mode hands the settle to Python.",
+	},
+	"prompt_parts_includes_u0_r1_c1": {
+		kind: "held_back",
+		why:  "Authorization id falls in the StepAnswers held-back hundredth (marks.HeldBack), so answering mode hands the settle to Python and compares it.",
+	},
+}
+
 func TestSettleVectors(t *testing.T) {
 	cases := settleVectors(t)
 	var totalAsks, totalRefusals int
 	var asks, refusals, syncs, goPasses int
+	seenHandoffs := map[string]bool{}
 	for _, c := range cases {
 		if c.Expect.Ask != nil {
 			totalAsks++
@@ -1330,6 +1379,16 @@ func TestSettleVectors(t *testing.T) {
 						if ep.ID != c.LiveEndpoint.ID || ep.ModelID != c.LiveEndpoint.ModelID || ep.Provider != c.LiveEndpoint.Provider {
 							t.Fatalf("snapshot endpoint identity mismatch: got (%q,%q,%q) want (%q,%q,%q)",
 								ep.ID, ep.ModelID, ep.Provider, c.LiveEndpoint.ID, c.LiveEndpoint.ModelID, c.LiveEndpoint.Provider)
+						}
+						if ep.UpstreamModel != c.LiveEndpoint.UpstreamID {
+							t.Fatalf("snapshot upstream_model mismatch: got %q want %q", ep.UpstreamModel, c.LiveEndpoint.UpstreamID)
+						}
+						rawEp := snap.Endpoints[0]
+						if rawEp.UpstreamModel != c.LiveEndpoint.UpstreamID {
+							t.Fatalf("snapshot raw endpoint upstream_model mismatch: got %q want %q", rawEp.UpstreamModel, c.LiveEndpoint.UpstreamID)
+						}
+						if !slices.Equal(rawEp.SupportedParameters, c.LiveEndpoint.SupportedParameters) {
+							t.Fatalf("snapshot supported_parameters mismatch: got %v want %v", rawEp.SupportedParameters, c.LiveEndpoint.SupportedParameters)
 						}
 						if ep.ProviderName != c.ProviderName {
 							t.Fatalf("snapshot provider name mismatch: got %q want %q", ep.ProviderName, c.ProviderName)
@@ -1411,6 +1470,11 @@ func TestSettleVectors(t *testing.T) {
 					if c.Expect.Ask == nil {
 						t.Fatalf("go_pass_reason %q requires Python ask", c.Expect.GoPassReason)
 					}
+					handoff, listed := answerModePythonHandoffs[c.Name]
+					if !listed || handoff.kind != "go_pass" || c.Expect.GoPassReason != handoff.goPassReason {
+						t.Fatalf("unexpected go_pass_reason %q for case %q (handoff=%+v)", c.Expect.GoPassReason, c.Name, handoff)
+					}
+					seenHandoffs[c.Name] = true
 					// Comparison mode forwards to Python and counts a gap without asking the front door.
 					resp, body := h.post(t, c.Body, nil)
 					h.waitInflight()
@@ -1488,6 +1552,111 @@ func TestSettleVectors(t *testing.T) {
 						lines[0].ByName["wires"]["async_v1"] != 1 {
 						t.Fatalf("counts: %+v", lines)
 					}
+
+					// Answering mode: enable AnswerWorkspaces for this case's workspace and
+					// hold SettleByOwner to the vector's recorded ask (with edge origin).
+					hAns := newSettleHarness(t, c, nil, func(p *routingsnapshot.EdgePolicy) {
+						ws := []string{c.Settle.WorkspaceID}
+						p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+					}, nil)
+					hAns.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+						sum := sha256.Sum256(s.Full)
+						return frontdoor.TerminalAnswer{
+							Status: frontdoor.Won,
+							Kind:   record.Settle,
+							Charge: s.Charge,
+							Digest: sum[:],
+						}, ""
+					}
+					if handoff, listed := answerModePythonHandoffs[c.Name]; listed {
+						if handoff.kind != "held_back" {
+							t.Fatalf("case %q listed for answering-mode handoff kind %q without matching path", c.Name, handoff.kind)
+						}
+						seenHandoffs[c.Name] = true
+						if !marks.HeldBack(c.Settle.AuthorizationID, marks.StepAnswers) {
+							t.Fatalf("case %q listed as held_back (%s), but marks.HeldBack is false", c.Name, handoff.why)
+						}
+						respAns, bodyAns := hAns.post(t, c.Body, nil)
+						hAns.waitInflight()
+						if respAns.StatusCode != http.StatusOK || string(bodyAns) != c.Expect.Ask.Won {
+							t.Fatalf("answer held-back response: %d %q", respAns.StatusCode, bodyAns)
+						}
+						if reqs := hAns.pyRequests(); len(reqs) != 1 || reqs[0].body != c.Body {
+							t.Fatalf("answer held-back python saw %d requests, want 1 with exact body", len(reqs))
+						}
+						if sCount, dCount := hAns.admitter.counts(); sCount != 0 || dCount != 1 {
+							t.Fatalf("answer held-back front door calls: settles=%d dispositions=%d, want 0 and 1", sCount, dCount)
+						}
+						endedAns := hAns.assertPairs(t)
+						if len(endedAns) != 1 || endedAns[0]["end"] != "same" ||
+							endedAns[0]["authorization_id"] != c.Settle.AuthorizationID {
+							t.Fatalf("answer held-back ended: %+v", endedAns)
+						}
+						if diffs := hAns.linesWith(settleDiffPrefix); len(diffs) != 0 {
+							t.Fatalf("answer held-back unexpected differs: %v", diffs)
+						}
+						hAns.edge.settles.flush(false)
+						ansLines := parsedLines(t, hAns.logs)
+						if len(ansLines) != 1 || ansLines[0].Of != CountsSettles || ansLines[0].Counts["arrived"] != 1 ||
+							ansLines[0].Counts["answered"] != 0 || ansLines[0].ByName["ends"]["same"] != 1 ||
+							ansLines[0].ByName["wires"]["async_v1"] != 1 {
+							t.Fatalf("answer held-back counts: %+v", ansLines)
+						}
+						totals := hAns.linesWith(settlesTotalPrefix)
+						if len(totals) != 1 || logFields(totals[0])["held_back"] != `{"same":1}` {
+							t.Fatalf("answer held-back totals: %v", totals)
+						}
+						return
+					}
+					if marks.HeldBack(c.Settle.AuthorizationID, marks.StepAnswers) {
+						t.Fatalf("unlisted case %q is held back by marks.HeldBack(StepAnswers)", c.Name)
+					}
+					var wantSettle frontdoor.SettleOf
+					dec := json.NewDecoder(strings.NewReader(c.Expect.Ask.FrontDoorBody))
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&wantSettle); err != nil {
+						t.Fatalf("decode frontdoor_body: %v", err)
+					}
+					if wantSettle.Origin != "async_v1" {
+						t.Fatalf("recorded async frontdoor_body origin=%q, want async_v1", wantSettle.Origin)
+					}
+					wantSettle.Origin = settleOriginEdge
+
+					respAns, bodyAns := hAns.post(t, c.Body, nil)
+					hAns.waitInflight()
+					if respAns.StatusCode != http.StatusOK || string(bodyAns) != c.Expect.Ask.Won {
+						t.Fatalf("answer response: status=%d want=%d body=%q want=%q",
+							respAns.StatusCode, http.StatusOK, bodyAns, c.Expect.Ask.Won)
+					}
+					if reqs := hAns.pyRequests(); len(reqs) != 0 {
+						t.Fatalf("answer mode called python %d times, want 0", len(reqs))
+					}
+					hAns.admitter.mu.Lock()
+					settledCalls := slices.Clone(hAns.admitter.settled)
+					dispCalls := len(hAns.admitter.dispositions)
+					hAns.admitter.mu.Unlock()
+					if len(settledCalls) != 1 || dispCalls != 0 {
+						t.Fatalf("answer front door calls: settles=%d dispositions=%d, want 1 and 0", len(settledCalls), dispCalls)
+					}
+					if !reflect.DeepEqual(settledCalls[0], wantSettle) {
+						got := settledCalls[0]
+						t.Fatalf("answer SettleByOwner mismatch: got envelope=%q charge=%d origin=%q endpoint=%q row=%+v fullSame=%v moneySame=%v; want envelope=%q charge=%d origin=%q endpoint=%q row=%+v",
+							got.Envelope, got.Charge, got.Origin, got.Endpoint, got.Row,
+							bytes.Equal(got.Full, wantSettle.Full), bytes.Equal(got.Money, wantSettle.Money),
+							wantSettle.Envelope, wantSettle.Charge, wantSettle.Origin, wantSettle.Endpoint, wantSettle.Row)
+					}
+					endedAns := hAns.assertPairs(t)
+					if len(endedAns) != 1 || endedAns[0]["end"] != "answered" ||
+						endedAns[0]["authorization_id"] != c.Settle.AuthorizationID {
+						t.Fatalf("answer ended: %+v", endedAns)
+					}
+					hAns.edge.settles.flush(false)
+					ansLines := parsedLines(t, hAns.logs)
+					if len(ansLines) != 1 || ansLines[0].Of != CountsSettles || ansLines[0].Counts["arrived"] != 1 ||
+						ansLines[0].Counts["answered"] != 1 || ansLines[0].ByName["ends"]["answered"] != 1 ||
+						ansLines[0].ByName["wires"]["async_v1"] != 1 {
+						t.Fatalf("answer counts: %+v", ansLines)
+					}
 					return
 				}
 
@@ -1523,8 +1692,12 @@ func TestSettleVectors(t *testing.T) {
 					}
 					return
 				case "policy_not_taken":
-					if _, readWhy := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now); readWhy != asyncsettle.ReasonNone {
+					read, readWhy := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
+					if readWhy != asyncsettle.ReasonNone || read == nil {
 						t.Fatalf("unexpected Read refusal %q for policy_not_taken (%s)", readWhy, c.Name)
+					}
+					if wantSettle := c.Settle.toAsyncSettle(); *read != wantSettle {
+						t.Fatalf("policy_not_taken Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, wantSettle)
 					}
 					checkNotTaken := func(harness *settleHarness, label string) {
 						resp, body := harness.post(t, c.Body, nil)
@@ -1558,15 +1731,18 @@ func TestSettleVectors(t *testing.T) {
 					return
 				}
 
-				_, readWhy := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
+				read, readWhy := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
 				switch c.Expect.Refusal.Stage {
 				case "parse", "verify", "exclusion", "decide_off", "price", "intent", "ticket_expired", "verify_ticket":
 					if string(readWhy) != wantReason {
 						t.Fatalf("Read refusal %q for stage %q, want %q", readWhy, c.Expect.Refusal.Stage, wantReason)
 					}
 				default:
-					if readWhy != asyncsettle.ReasonNone {
+					if readWhy != asyncsettle.ReasonNone || read == nil {
 						t.Fatalf("unexpected Read refusal %q for stage %q (%s)", readWhy, c.Expect.Refusal.Stage, c.Name)
+					}
+					if wantSettle := c.Settle.toAsyncSettle(); *read != wantSettle {
+						t.Fatalf("Read settle mismatch for stage %q:\ngot:  %+v\nwant: %+v", c.Expect.Refusal.Stage, *read, wantSettle)
 					}
 				}
 				resp, body := h.post(t, c.Body, nil)
@@ -1590,8 +1766,24 @@ func TestSettleVectors(t *testing.T) {
 		if asks+refusals+syncs+goPasses != len(cases) {
 			t.Fatalf("asks=%d refusals=%d syncs=%d goPasses=%d total=%d", asks, refusals, syncs, goPasses, len(cases))
 		}
-	} else if totalAsks == 0 || totalRefusals == 0 {
-		t.Fatalf("asks=%d refusals=%d", totalAsks, totalRefusals)
+		if len(cases) >= 100 {
+			for name, handoff := range answerModePythonHandoffs {
+				if handoff.kind == "go_pass" && !seenHandoffs[name] {
+					t.Errorf("answerModePythonHandoffs entry %q was not exercised", name)
+				}
+			}
+		}
+	} else {
+		if totalAsks == 0 || totalRefusals == 0 {
+			t.Fatalf("asks=%d refusals=%d", totalAsks, totalRefusals)
+		}
+		if asks+refusals+syncs+goPasses == len(cases) {
+			for name, handoff := range answerModePythonHandoffs {
+				if handoff.kind == "held_back" && !seenHandoffs[name] {
+					t.Errorf("answerModePythonHandoffs entry %q was not exercised", name)
+				}
+			}
+		}
 	}
 }
 

@@ -168,6 +168,8 @@ def test_corpus_cases_are_all_accounted_for(
         "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
         "model_id": "fixture-lab/billing-v1",
         "provider": "fixture-provider",
+        "upstream_id": "billing-v1",
+        "supported_parameters": ["max_tokens"],
         "rates": {
             "input_micro_per_million": 1_000_000,
             "cached_input_micro_per_million": 1_000_000,
@@ -184,6 +186,8 @@ def test_corpus_cases_are_all_accounted_for(
         "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
         "model_id": "fixture-lab/billing-v1",
         "provider": "fixture-provider",
+        "upstream_id": "billing-v1",
+        "supported_parameters": ["max_tokens"],
         "rates": {
             "input_micro_per_million": 500_000,
             "cached_input_micro_per_million": 500_000,
@@ -371,6 +375,8 @@ def test_corpus_live_endpoints_match_handler_catalog(
                     "id": selected.endpoint_id,
                     "model_id": selected.model_id,
                     "provider": selected.provider,
+                    "upstream_id": selected.model_id.split("/")[-1],
+                    "supported_parameters": ["max_tokens"],
                     "rates": selected.rates.model_dump(),
                     "request_fee_micro": selected.request_fee_micro,
                     "tiers": [
@@ -387,6 +393,8 @@ def test_corpus_live_endpoints_match_handler_catalog(
                 "id": selected.endpoint_id,
                 "model_id": selected.model_id,
                 "provider": selected.provider,
+                "upstream_id": selected.model_id.split("/")[-1],
+                "supported_parameters": ["max_tokens"],
                 "rates": {
                     "input_micro_per_million": req.repriced_prompt_price,
                     "cached_input_micro_per_million": cached,
@@ -412,6 +420,8 @@ def test_corpus_live_endpoints_match_handler_catalog(
         assert ep.id == live["id"], name
         assert ep.model_id == live["model_id"], name
         assert ep.provider == live["provider"], name
+        assert ep.upstream_id == live["upstream_id"], name
+        assert list(ep.supported_parameters) == live["supported_parameters"], name
         assert ep.usage_type == "Credits", name
         assert ep.prompt_price_microdollars_per_million_tokens == live["rates"]["input_micro_per_million"], name
         assert ep.completion_price_microdollars_per_million_tokens == live["rates"]["output_micro_per_million"], name
@@ -601,6 +611,47 @@ def test_mutated_recorded_answer_fails_go_tests(
     batch2_out = batch2_res.stdout + batch2_res.stderr
     for vec in batch_money:
         assert f"--- FAIL: TestComposeVectors/{vec['name']}" in batch2_out
+
+    # Putting an unexpected Endpoint into frontdoor_body must fail
+    # TestComposeVectors for async, sync, and retired-endpoint cases, and must
+    # also fail answering mode in TestSettleVectors for async cases.
+    batch_endpoint: list[dict[str, Any]] = []
+    for target_name in ("boundary:hold:at", "word:mode:sync", "boundary:endpoint:retired"):
+        mut = copy.deepcopy(by_name[target_name])
+        fd = json.loads(mut["expect"]["ask"]["frontdoor_body"])
+        fd["Endpoint"] = "different-endpoint"
+        mut["expect"]["ask"]["frontdoor_body"] = json.dumps(fd, separators=(",", ":"))
+        batch_endpoint.append(mut)
+
+    batch3_path = tmp_path / "mutated_frontdoor_endpoint.json"
+    edge_settles.write_vectors(batch_endpoint, batch3_path)
+    batch3_res = _run_go_test("./internal/asyncsettle", "^TestComposeVectors$", vectors_path=batch3_path)
+    assert batch3_res.returncode != 0
+    batch3_out = batch3_res.stdout + batch3_res.stderr
+    for vec in batch_endpoint:
+        assert f"--- FAIL: TestComposeVectors/{vec['name']}" in batch3_out
+
+    # Changing the expected settle charge on a policy_not_taken case (76 for 75)
+    # and changing frontdoor_body on an answering-mode async case must each fail
+    # TestSettleVectors.
+    mut_not_taken = copy.deepcopy(by_name["counted_refused:admission:pilot_not_allowed"])
+    assert mut_not_taken["settle"]["charge"] == 75
+    mut_not_taken["settle"]["charge"] = 76
+
+    mut_hold_over = copy.deepcopy(by_name["boundary:hold:over"])
+    fd_over = json.loads(mut_hold_over["expect"]["ask"]["frontdoor_body"])
+    assert fd_over["Charge"] == 75 and mut_hold_over["row"]["estimated_microdollars"] == 74
+    fd_over["Charge"] = 74
+    mut_hold_over["expect"]["ask"]["frontdoor_body"] = json.dumps(fd_over, separators=(",", ":"))
+
+    batch4_vecs = [batch_endpoint[0], mut_not_taken, mut_hold_over]
+    batch4_path = tmp_path / "mutated_edge_checks.json"
+    edge_settles.write_vectors(batch4_vecs, batch4_path)
+    batch4_res = _run_go_test("./internal/edge", "^TestSettleVectors$", vectors_path=batch4_path)
+    assert batch4_res.returncode != 0
+    batch4_out = batch4_res.stdout + batch4_res.stderr
+    for vec in batch4_vecs:
+        assert f"--- FAIL: TestSettleVectors/{vec['name']}" in batch4_out
 
 
 def test_duplicated_vector_case_fails_name_check(
