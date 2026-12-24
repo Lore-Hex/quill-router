@@ -136,7 +136,7 @@ function trackFunnelEvent(event) {
 // Template markup names a control with data-track-element. A named container
 // that opens on click, such as a provider row, counts as a control too.
 const CLICKABLE = "a[href], button, summary, [role='button'], [data-track-element]";
-const CLICK_ELEMENTS = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"];
+const CLICK_ELEMENTS = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab", "model_bar"];
 // Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
 const MAX_TRACKED_CLICKS = 30;
 let trackedClicks = 0;

@@ -583,6 +583,23 @@ print(response.choices[0].message.content)
     {% if page.funded %}<p class="md-no-card">{{ no_card_line }}</p>{% endif %}
   </div>
 </section>
+
+{# The model, its price and one "Start building" button, for visitors reading
+   below the hero. model-detail.js shows it only while no other "Start
+   building" button is on screen; without script it stays hidden. #}
+<div class="md-bar" role="region" aria-label="Start building with {{ name }}" data-md-bar hidden>
+  <div class="md-bar-inner">
+    <p class="md-bar-text">
+      <strong>{{ name }}</strong>
+      {# One provider's own prices: the hero's lowest input and lowest output can
+         come from two providers. #}
+      {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}
+      {% if best and page.token_priced %}<span><span class="md-bar-wide">From </span>{{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-wide"> per 1M tokens</span><span class="md-bar-narrow"> / 1M</span></span>
+      {% elif page.price_label %}<span>{{ page.price_label }}</span>{% endif %}
+    </p>
+    {{ signup_button("model_bar", "md-cta-small") }}
+  </div>
+</div>
 {% endblock %}
 
 {% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/model-detail.js?v={{ static_version|default('local') }}"></script>{% endblock %}

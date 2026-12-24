@@ -1234,3 +1234,101 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Signup bar: the page's text colour as ground, so it reads apart from the
+ * page in either theme. Under the header (z-index 20) and its menu. */
+.md-bar {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 10;
+  padding: 10px 40px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: var(--md-text);
+  color: var(--md-bg);
+}
+
+.md-bar[hidden],
+html.signed-in .md-bar {
+  display: none;
+}
+
+.md-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.model-detail-page .md-bar-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+  min-width: 0;
+  margin: 0;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.md-bar-text strong {
+  overflow: hidden;
+  max-width: 100%;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Phones say "/ 1M" to keep the price on one line. */
+.md-bar-narrow {
+  display: none;
+}
+
+/* Keyboard focus and in-page links stay clear of the bar. */
+html.md-bar-open {
+  scroll-padding-bottom: 96px;
+}
+
+.md-bar .md-cta {
+  flex: none;
+}
+
+@media (max-width: 760px) {
+  .md-bar {
+    padding-inline: 20px;
+  }
+
+  .md-bar-inner {
+    gap: 12px;
+  }
+
+  .model-detail-page .md-bar-text {
+    font-size: 14px;
+  }
+
+  .md-bar-text strong {
+    font-size: 16px;
+  }
+
+  .md-bar-wide {
+    display: none;
+  }
+
+  .md-bar-narrow {
+    display: inline;
+  }
+
+  /* Leaves the price room to stay on one line. */
+  .model-detail-page .md-bar .btn.md-cta {
+    padding-inline: 14px;
+  }
+}
+
+@media (max-width: 380px) {
+  .model-detail-page .md-bar-text {
+    font-size: 13px;
+  }
+}
