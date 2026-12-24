@@ -619,20 +619,22 @@ resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
 
 # The edge's heartbeat comparison difference line (heartbeat_compare.go logDiff
 # and logOwnerDiff), written and matched as the settle's above. Step 13's
-# comparison and step 14's reference hundredth must have none.
+# comparison and step 14's reference hundredth must have none. A heartbeat's
+# line waits in a queue that a node drops when it is full or its shutdown runs
+# out of time, and the counts keep the difference: so a minute with "differs"
+# among its ends is matched too.
 locals {
   fastpath_heartbeat_differs_filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath.service\"",
-    "jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \"",
-    "severity>=ERROR",
+    "((severity>=ERROR AND jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \") OR jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge heartbeats: .* ends=[{][^}]*\\\"differs\\\":[1-9]\")",
   ])
 }
 
 resource "google_logging_metric" "fastpath_heartbeat_differs" {
   project     = local.gcp_project_id
   name        = "fastpath_heartbeat_differs"
-  description = "A fast path node wrote a fastpath.heartbeat_differs line (docs/design/fast-admission-terminals.md section 8.1)."
+  description = "A fast path node wrote a fastpath.heartbeat_differs line, or a minute's counts with a difference (docs/design/fast-admission-terminals.md section 8.1)."
   filter      = local.fastpath_heartbeat_differs_filter
 
   metric_descriptor {
@@ -649,7 +651,7 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
   severity     = "ERROR"
 
   conditions {
-    display_name = "A fast path node wrote a fastpath.heartbeat_differs line"
+    display_name = "A fast path node wrote a fastpath.heartbeat_differs line or counted one"
     condition_matched_log {
       filter = local.fastpath_heartbeat_differs_filter
     }
@@ -663,7 +665,7 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
   }
 
   documentation {
-    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line; the line names the authorization, the heartbeat's sequence, what differed and both answers. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line, or counted a difference in its minute's counts. The line names the authorization, the heartbeat's sequence, what differed and the edge's answer beside Python's, or beside the owner's. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -678,7 +680,9 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
 # either, so without this the two policies above say nothing by saying nothing.
 # Each is on while its route sends everything through the edge
 # (fastpath_edge_backend.tf). At a smaller weight whole hours can pass with
-# nothing to compare, and the step's own hourly reads stand in for it.
+# nothing to compare, and the step's own hourly reads stand in for it. A route
+# that is taken out for good keeps its entry, with on = false: the apply does
+# not delete a policy.
 locals {
   fastpath_compared = {
     settle    = { line = "settles", on = local.fastpath_edge_settle_weight == 100 }

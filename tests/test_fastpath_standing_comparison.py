@@ -42,7 +42,7 @@ def test_each_heartbeat_difference_pages() -> None:
 
     tf = _tf(POLICIES)
     parts = _joined(tf, "fastpath_heartbeat_differs_filter")
-    assert parts == [LOG, UNIT, 'jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs "', "severity>=ERROR"]
+    assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query, said = " AND ".join(parts), "fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=seq edge_status=200"
     line = journal(said, severity="ERROR")
     assert matches(query, line)
@@ -52,6 +52,15 @@ def test_each_heartbeat_difference_pages() -> None:
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
         assert not matches(query, other), other
 
+    # A line that a node dropped is in its minute's counts.
+    for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
+                          ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
+        minute = journal(_minute("heartbeats", ends))
+        assert matches(query, minute) is counted, ends
+        assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
+    assert not matches(query, journal(_minute("settles", {"differs": 1})))
+    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
+
     # It reads its own filter, and all but the names and the words are the settle's.
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
         block = _resource(tf, kind, "fastpath_heartbeat_differs")
@@ -59,7 +68,7 @@ def test_each_heartbeat_difference_pages() -> None:
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
         mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
                      for what in ("heartbeat", "settle"))
-        assert mine.replace("heartbeat", "settle") == its
+        assert mine.replace("heartbeat", "settle").replace(" line or counted one", " line") == its
 
 
 @pytest.mark.parametrize(("kind", "what"), KINDS.items())
@@ -72,7 +81,8 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     parts = _joined(block, "filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts).replace("${each.value.line}", what)
-    for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 1}, True), ({"same": 120}, True),
+    for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
+                          ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
                           ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
         assert matches(query, journal(_minute(what, ends))) is counted, ends
     other = next(word for word in KINDS.values() if word != what)
@@ -113,3 +123,13 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
         its = query.replace("edge settles:", f"edge {what}:")
         assert matches(its, journal(_minute(what, {})))
         assert not matches(its, journal(f"{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))
+
+    # The heartbeat differences' entry sends here for its lines and their counts.
+    (section,) = [part for part in RUNBOOK.split("\n## ") if "fastpath edge heartbeats( total)?: " in part]
+    (command,) = [part for part in section.split("```") if "fastpath edge heartbeats( total)?: " in part and part.startswith("bash\n")]
+    (query,) = re.findall(r"gcloud logging read '([^']*)'", command)
+    assert "--limit" not in command
+    for line in (journal("fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=seq", severity="ERROR"),
+                 journal(_minute("heartbeats", {"differs": 1})),
+                 journal(f"{LOGGED}fastpath edge heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1 totals={{}} held_back={{}}")):
+        assert matches(query, line), line

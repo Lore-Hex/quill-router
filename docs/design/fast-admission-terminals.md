@@ -2166,8 +2166,10 @@ window that ends at least ten minutes before it is read, in place of a day of
 its own:
 
 - **It begins** at the last of these: every node and router that can serve has
-  the code that is compared, as the gate names it; the cause of the last
-  difference is mended there; and, for a size, the size began.
+  the code that is compared, as the gate names it; the marks that the gate
+  needs are on, which for the heartbeats' is step 12 marking every workspace
+  that it can, however busy a tenth is; the cause of the last difference is
+  mended there; and, for a size, the size began.
 - **It is long enough** once it has four hours in a row and the numbers that a
   day needs: a thousand compared at a gate; at a size, a thousand served by the
   new path and ten of its hundredth compared. A gate needs no share of an

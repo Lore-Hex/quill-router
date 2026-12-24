@@ -65,7 +65,8 @@ policy opens an incident at `WARNING` and notifies no one:
   Python's answer, charge, winner, or full record. See
   [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
 - **TR Fast path: heartbeat_differs**, the same for a `fastpath.heartbeat_differs`
-  line (metric `logging.googleapis.com/user/fastpath_heartbeat_differs`): the
+  line, or a minute's counts that have one (metric
+  `logging.googleapis.com/user/fastpath_heartbeat_differs`): the
   edge's heartbeat comparison (step 13's, which goes on in step 14 for the
   reference hundredth) disagreed with Python's or the owner's answer. See
   [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
@@ -572,10 +573,17 @@ then add the cause to the synthetic match corpus before restarting the hold.
 ## Edge heartbeat differences (`heartbeat_differs`)
 
 **TR Fast path: heartbeat_differs** matches every `fastpath.heartbeat_differs`
-line written by `fastpath.service` at `ERROR` or above. Each line names the
-authorization, the heartbeat's sequence, what differed and both answers. The
-line's fields, the counts beside it and the command that finds them are in the
-section on the edge's heartbeat lines below (`fastpath edge heartbeats`).
+line written by `fastpath.service` at `ERROR` or above, and every minute line
+with `differs` among its `ends`. Each difference line names the authorization,
+the heartbeat's sequence, what differed and the edge's answer beside Python's,
+or beside the owner's. The line's fields, the counts beside it and the command
+that finds them are in the section on the edge's heartbeat lines below
+(`fastpath edge heartbeats`).
+
+A minute that counts a difference with no line for it is a node that dropped the
+line: too many waited to be written, or its shutdown ran out of time. It is a
+difference all the same. Its `diffs` say of what kind, and no line says of which
+authorization.
 
 Any difference blocks the next size and restarts the hold
 (`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
@@ -583,7 +591,10 @@ compares, the caller got Python's answer. So find out first which of the two
 answers was wrong: if the edge's, no caller has it; if Python's, one does, and
 that comes before the rest. `what=answer_body` is an answer of Python's that the
 edge could not read, whatever its status (`python_status`), and the caller has
-that answer. Then find the cause, add it to the corpus, and only then go on.
+that answer. `what=owner_answer` is the owner's answer beside the edge's, written
+before the heartbeat goes on to Python: its `python_status=0` says that Python
+was not asked yet, not that it failed, and the caller got what Python then said,
+which the router's log for that request has. Then find the cause, add it to the corpus, and only then go on.
 
 ## Nothing compared
 
@@ -960,7 +971,7 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   totals line alone.
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
   --project=quill-cloud-proxy --freshness=1h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
