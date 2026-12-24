@@ -3395,7 +3395,7 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
     # TR_READ_ONLY=1 from the environment produces the same empty member, and
     # with fastpath_edge_heartbeats off the member remains absent.
     monkeypatch.setenv("TR_READ_ONLY", "1")
-    env_settings = _settings(key, **base)
+    env_settings = _settings(key, **base, read_only=None)
     assert env_settings.read_only is True
     assert publisher_module.edge_heartbeats(env_settings) == {"fastpath_edge_heartbeats": {}}
     off_ro = _settings(
