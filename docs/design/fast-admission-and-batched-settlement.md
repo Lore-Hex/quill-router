@@ -1217,7 +1217,7 @@ by the first-terminal rule.
   transaction stores it, the auditor's and the owner's alike (a final
   checkpoint or a forced exit), from the lease's last renewed expiry. So no
   draining lease lacks F. F has one use: the auditor publishes a fence
-  tick only once its clock passes F plus the skew allowance.
+  tick only once its clock reaches F plus the skew allowance.
 - **The owner boundary S.** When the auditor applies its fence tick, it first
   stores S, the highest owner sequence number it has applied, in the lease
   row, with T, the publish time Pub/Sub gave the tick as delivered. It does
@@ -1311,11 +1311,6 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     - The lease is draining. The ticker drains a stopped lease as it does any
       other, once its expiry and the skew allowance have passed. If its owner
       is still renewing it, the operator revokes the renewal first and waits.
-    - The archive subscription was there when the lease was granted, and nothing
-      was done to it since: the project's audit log has no creation, update,
-      detachment or seek of it from then to the sample. A new one starts with no
-      backlog, and one that wrote to another bucket for a time leaves none, so
-      each looks like one that has delivered everything to this bucket.
     - Nothing of the lease can have expired unread. The lease row says when it
       was granted (`granted_at`, Spanner's time, which W2b adds), and the
       sample below was taken less than 31 days after that, by a margin. A lease
@@ -1334,6 +1329,16 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
       missing too, a person decides.
     - Every record under the lease's ordering key can be decoded. One that
       cannot be may have the highest number, so the refill stops at it.
+  - **What a refill takes on trust.** It cannot see for itself that the archive
+    was left alone. A subscription that was made anew, sought, or wrote to
+    another bucket for a time looks like one that delivered everything here,
+    and an object that was deleted leaves no trace among the others. So the
+    operator who runs it answers for the time from the lease's grant to the
+    sample: that nobody changed the settle log's topic or its archive
+    subscription, and that nobody deleted or replaced an object of the archive.
+    Nothing in the system does any of these by itself. An operator who cannot
+    establish it for all of that time, from the audit logs or otherwise, does
+    not run the refill, and the lease stays reserved.
   - **What is read.** The archive's files are Avro with message metadata, named
     by the time they were begun. A message is in a file that was begun at most
     a file's longest duration before it was published, or at any time after,
@@ -1349,13 +1354,13 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
 - **The settle log's subscriptions keep a message 31 days,** the auditor's and
   the archive's, as the record topic's do: Pub/Sub's most. (`infra/fastpath.tf`
   had seven days until v45.)
-- **Two kinds of record are lost to the auditor:** one that waited longer than
-  31 days, and one that it cannot decode, which it passes over with an alert.
-  If an owner's record with a higher number, that can be decoded, is delivered
-  before the fence tick, there is a gap, and the lease stops. If none is, the lease looks like one
-  whose owner wrote nothing more: S is stored below the lost record, and the
-  lease can close without its charge, though the owner may have answered it as
-  settled.
+- **Two kinds of record are lost to the auditor:** one that waited longer
+  than 31 days, and one that it cannot decode, which it passes over with an
+  alert. If an owner's record with a higher number, that can be decoded, is
+  delivered before the fence tick, there is a gap, and the lease stops. If none
+  is, the lease looks like one whose owner wrote nothing more: S is stored
+  below the lost record, and the lease can close without its charge, though the
+  owner may have answered it as settled.
   - The first kind has no alert of its own. The lag alerts are meant to come
     long before. When a record may have expired unread, an operator looks at the
     region's open and draining leases before an auditor runs there again.

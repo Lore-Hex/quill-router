@@ -365,7 +365,11 @@ def test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven() -> No
         runbook.index("## Subscription lag\n") : runbook.index("### Record subscription lag at one hour\n")
     ]
     assert "seven days" not in sub_lag_intro
-    assert "`auditor` and `stager` each keep unacknowledged messages 31 days" in sub_lag_intro
+    keeps = " ".join(sub_lag_intro.split())
+    assert (
+        "- `settle-log-archive`, `records-archive`: the archives are not being written. Nothing is lost while a "
+        "message is in its subscription: these two, `auditor` and `stager` each keep unacknowledged messages 31 days."
+    ) in keeps
 
 
 def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
