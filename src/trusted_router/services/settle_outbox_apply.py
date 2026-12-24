@@ -201,7 +201,7 @@ def normalized_prompt_accounting(
             # reads first and never charge a write for the same token.
             cache_read = min(input_tokens, cache_read)
             cache_creation = min(input_tokens - cache_read, cache_creation)
-            uncached_input = input_tokens - cache_read - cache_creation
+            uncached_input = max(input_tokens - cache_read - cache_creation, 0)
             total_input = input_tokens
     else:
         uncached_input = total_input = input_tokens

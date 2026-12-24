@@ -1851,7 +1851,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("schemas.cache_creation_1h_count", GatewaySettleRequest.cache_creation_1h_count, _SCH, "GatewaySettleRequest.cache_creation_1h_count", "5acb2f5512860f23"),
     ("schemas.selected_model_id", GatewaySettleRequest.selected_model_id, _SCH, "GatewaySettleRequest.selected_model_id", "04b2403027cb1101"),
     ("schemas.selected_endpoint_id", GatewaySettleRequest.selected_endpoint_id, _SCH, "GatewaySettleRequest.selected_endpoint_id", "e49f1f3f7d669ed5"),
-    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "a1285c468ea7cda4"),
+    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "d675b988bbd06482"),
     ("gateway._select_authorized_endpoint", gateway._select_authorized_endpoint, _GW, "_select_authorized_endpoint", "7e7ab80b91f0384f"),
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
@@ -1896,9 +1896,9 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "f60e26e76a8c7deb"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
-    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "83de38da8f9b6081"),
+    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "a8805088fd240e24"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )

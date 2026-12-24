@@ -5188,6 +5188,11 @@ def _settle_gateway_authorization(
     # Adding cache counts on top would double-bill the prompt and let an owner
     # who reports cached_tokens == prompt_tokens double their revenue. Owner
     # prices have no cache tier, so the whole prompt bills at the prompt price.
+    # Fixed-fee and media routes validate the submitted usage, not the
+    # normalized token partitions (which can legitimately clamp to zero).
+    reported_cache = bool(
+        body.cache_read_count or body.cache_creation_count or body.cache_creation_1h_input_tokens
+    )
     uncached_input, total_input, cache_read, cache_creation = normalized_prompt_accounting(
         selected_endpoint.provider, body, model_id=selected_endpoint.model_id
     )
@@ -5234,7 +5239,7 @@ def _settle_gateway_authorization(
     )
     video_cost = None
     if success and authorization.video_pricing_snapshot is not None:
-        if body.route_type != "videos" or total_input:
+        if body.route_type != "videos" or total_input or reported_cache:
             raise api_error(400, "Video settlement requires video output usage only", ErrorType.BAD_REQUEST)
         try:
             video_cost = video_cost_microdollars(
@@ -5363,7 +5368,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == design_billing.MODEL:
         job = STORE.design_purchases().owned(design_jobs.public_id(authorization.id), authorization.workspace_id, authorization.key_hash)
         if (not job or job.authorization_id != authorization.id or body.route_type != design_billing.ROUTE
-            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or cache_read or cache_creation
+            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or reported_cache
             or body.service_tier or body.usage_estimated or job.status != ("settle_due" if success else "refund_due")
             or (total_input, output_tokens) != (job.prompt_tokens, job.completion_tokens)):
             raise api_error(409, "Design settlement requires a matching terminal receipt", ErrorType.CONFLICT)
@@ -5377,7 +5382,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == FETCH_MODEL_ID:
         if additional_cost or (success and (
             body.route_type != FETCH_ROUTE_TYPE or total_input or output_tokens
-            or cache_read or cache_creation or body.service_tier
+            or reported_cache or body.service_tier
             or billing_snapshot is None
             or type(fetch_operator_cost) is not int or fetch_operator_cost <= 0
             or actual_cost <= 0
@@ -5395,13 +5400,13 @@ def _settle_gateway_authorization(
                 body.route_type != "audio.transcriptions" or additional_cost != 0
                 or not 0 < total_input <= TRANSCRIPTION_MAX_INPUT_TOKENS
                 or not 0 <= output_tokens <= TRANSCRIPTION_MAX_OUTPUT_TOKENS
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars
             ):
                 raise api_error(400, "Invalid transcription token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.transcriptions"
-            or total_input or output_tokens or cache_read or cache_creation
+            or total_input or output_tokens or reported_cache
             or body.service_tier
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
@@ -5420,12 +5425,12 @@ def _settle_gateway_authorization(
         if success and speech_spec.token_billed:
             if (body.route_type != "audio.speech" or additional_cost != 0
                 or not 0 < total_input <= 8192 or not 0 < output_tokens <= 16384
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars):
                 raise api_error(400, "Invalid speech token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.speech"
-            or total_input != 0 or output_tokens != 0
+            or total_input != 0 or output_tokens != 0 or reported_cache
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
         ):

@@ -1040,6 +1040,7 @@ def test_stripe_checkout_landing_on_latched_workspace_is_alerted(
     workspace_id = _latched_api_workspace(client, user_headers)
     session = {
         "id": "cs_held",
+        "currency": "usd",
         "mode": "payment",
         "payment_intent": "pi_held",
         "payment_status": "paid",
