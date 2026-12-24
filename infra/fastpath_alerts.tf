@@ -674,7 +674,7 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
 # minute (settle.go flush, heartbeat.go snapshot), with "same" or "differs"
 # among the ends of a minute in which it compared one; the logger puts the date
 # and the time before the line's words. No such minute on any
-# node for two hours is no comparison: one that is silent has no difference
+# node for about two hours is no comparison: one that is silent has no difference
 # either, so without this the two policies above say nothing by saying nothing.
 # Each is on while its route sends everything through the edge
 # (fastpath_edge_backend.tf). At a smaller weight whole hours can pass with
@@ -694,7 +694,7 @@ resource "google_logging_metric" "fastpath_compared" {
   filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath.service\"",
-    "jsonPayload.MESSAGE=~\"(^| )fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
+    "jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
   ])
 
   metric_descriptor {
@@ -713,13 +713,14 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   enabled      = each.value.on
 
   conditions {
-    display_name = "No fast path node compared a ${each.key} for two hours"
+    display_name = "No fast path node compared a ${each.key} for about two hours"
     condition_absent {
       filter = join(" AND ", [
         "resource.type = \"gce_instance\"",
         "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\"",
       ])
-      duration = "7200s"
+      # With the ten minutes that a point stays in the window below: two hours.
+      duration = "6600s"
 
       aggregations {
         alignment_period     = "600s"
@@ -738,7 +739,7 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   }
 
   documentation {
-    content   = "No fast path node has compared a ${each.key} with Python's for two hours, so a wrong one would raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "No fast path node has compared a ${each.key} with Python's for about two hours, so a wrong one would raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

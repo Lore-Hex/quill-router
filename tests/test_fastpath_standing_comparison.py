@@ -52,7 +52,10 @@ def test_each_heartbeat_difference_pages() -> None:
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
         assert not matches(query, other), other
 
-    # All but the names and the words are the settle's.
+    # It reads its own filter, and all but the names and the words are the settle's.
+    for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
+        block = _resource(tf, kind, "fastpath_heartbeat_differs")
+        assert re.findall(r"^\s+filter\s+= (.*)$", block, re.M) == ["local.fastpath_heartbeat_differs_filter"]
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
         mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
                      for what in ("heartbeat", "settle"))
@@ -75,7 +78,8 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute(other, {"same": 1})))
     assert not matches(query, journal(f'{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
-    assert not matches(query, journal(f'{LOGGED}xfastpath edge {what}: arrived=1 ends={{"same":1}}'))
+    for before in (LOGGED + "x", "fastpath.heartbeat_differs authorization_id=a ", LOGGED + "a "):  # a caller's own text in a line
+        assert not matches(query, journal(f'{before}fastpath edge {what}: arrived=1 ends={{"same":1}}'))
     line = journal(_minute(what, {"same": 1}))
     assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
 
@@ -86,10 +90,10 @@ def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything
     assert re.search(r"^  enabled\s+= each\.value\.on$", policy, re.M)
     condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
     assert condition and policy.count("conditions {") == 1
-    assert re.sub(r"\s+", " ", condition[1]).strip() == (
+    assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
         'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
         ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
-        ' duration = "7200s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
+        ' duration = "6600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
         ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
     )
     assert "notification_channels = local.fastpath_alert_channels" in policy

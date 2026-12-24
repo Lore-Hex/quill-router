@@ -71,7 +71,7 @@ policy opens an incident at `WARNING` and notifies no one:
   [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
 - **TR Fast path: no settle compared** and **TR Fast path: no heartbeat
   compared**, when no node's minute line has counted one compared, the same or
-  not, for two hours (metrics
+  not, for about two hours (metrics
   `logging.googleapis.com/user/fastpath_settle_compared` and
   `fastpath_heartbeat_compared`, absent): without a comparison there is no
   difference to page on. Each is on while its route's weight is `100`. See
@@ -581,20 +581,21 @@ Any difference blocks the next size and restarts the hold
 (`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
 compares, the caller got Python's answer. So find out first which of the two
 answers was wrong: if the edge's, no caller has it; if Python's, one does, and
-that comes before the rest. `what=answer_body` is a 200 of Python's whose body
-the edge could not read, and the caller has that body. Then find the cause, add
-it to the corpus, and only then go on.
+that comes before the rest. `what=answer_body` is an answer of Python's that the
+edge could not read, whatever its status (`python_status`), and the caller has
+that answer. Then find the cause, add it to the corpus, and only then go on.
 
 ## Nothing compared
 
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
-`ends` of its minute line, and no node has written such a line for two hours.
+`ends` of its minute line, and no node has written such a line for about two
+hours.
 Read the lines of the route that the mail names (`heartbeats` in the place of
 `settles` for a heartbeat), one a minute from each node:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"(^| )fastpath edge settles: "' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
   --project=quill-cloud-proxy --freshness=3h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
@@ -960,7 +961,7 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --project=quill-cloud-proxy --freshness=1h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
