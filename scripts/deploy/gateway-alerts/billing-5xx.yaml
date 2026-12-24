@@ -37,29 +37,36 @@ documentation:
     other than a 503 still page here at once. Because unversioned
     /internal/gateway/settle carries a 24 s route timeout across both
     tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
-    this same policy also reads both backends' http_load_balancer request logs
-    for exact unversioned /internal/gateway/settle. On tr-fastpath-edge-backend
-    it reads failures that never reach Cloud Run (the edge's own 502 when Cloud
-    Run cannot be reached, a 504 balancer timeout, a balancer 503 when no edge
-    node is healthy, or a future Go 5xx answer) while edge backend-sent settle
-    503s (jsonPayload.statusDetails = "response_sent_by_backend") stay set
-    aside so Cloud Run's designed settle 503s passed on by the edge do not
-    page here, while balancer-originated settle 503s still page here at once
-    and unmarked Cloud Run settle 503s still page on "TR Gateway: settle 503
-    not marked retryable". On trusted-router-control-terminal-c1-backend it
-    reads only balancer-generated 5xx (jsonPayload.statusDetails other than
+    and unversioned /internal/gateway/heartbeat will carry the same 24 s route
+    timeout once its weighted route is applied, this same policy also reads
+    both backends' http_load_balancer request logs for exact unversioned
+    /internal/gateway/settle and /internal/gateway/heartbeat. On
+    tr-fastpath-edge-backend it reads failures that never reach Cloud Run (the
+    edge's own 502 when Cloud Run cannot be reached, a 504 balancer timeout, a
+    balancer 503 when no edge node is healthy, or a future Go 5xx answer)
+    while edge backend-sent 503s (jsonPayload.statusDetails =
+    "response_sent_by_backend") stay set aside so Cloud Run's designed 503s
+    passed on by the edge do not page here, while balancer-originated 503s
+    still page here at once and unmarked Cloud Run settle 503s still page on
+    "TR Gateway: settle 503 not marked retryable". A heartbeat's designed 503
+    is the owner's retry, which the app marks with its
+    billing.heartbeat_owner_retry line and the gateway asks again after; no
+    policy reads an unmarked one, on this path or on Cloud Run's own, and the
+    deploy gate (scripts/deploy/assert_no_billing_5xx.sh) does. On
+    trusted-router-control-terminal-c1-backend it reads only
+    balancer-generated 5xx (jsonPayload.statusDetails other than
     "response_sent_by_backend", such as a 504 backend_timeout), leaving
-    backend-sent answers to the Cloud Run half of this policy and the settle
-    503 policies so Cloud Run answers are never paged twice. All log sources
-    share this single policy and its notification rate limit so a Cloud Run
-    5xx passed on by the edge pages once and not twice. Inspect Cloud Run
-    request logs, load balancer request logs, Spanner transaction contention,
-    and billing invariants. Do not silence the alert merely because Spanner is
-    otherwise healthy. Runbook: docs/spanner-reliability.md.
+    backend-sent answers to Cloud Run's policies so Cloud Run answers are
+    never paged twice. All log sources share this single policy and its
+    notification rate limit so a Cloud Run 5xx passed on by the edge pages
+    once and not twice. Inspect Cloud Run request logs, load balancer request
+    logs, Spanner transaction contention, and billing invariants. Do not
+    silence the alert merely because Spanner is otherwise healthy. Runbook:
+    docs/spanner-reliability.md.
 conditions:
   - displayName: "Any internal gateway billing 5xx"
     conditionMatchedLog:
-      filter: '(resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "/internal/gateway/(authorize|settle|refund)([?].*)?$" AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/settle([?].*)?$") AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "tr-fastpath-edge-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/settle([?].*)?$" AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "trusted-router-control-terminal-c1-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/settle([?].*)?$" AND NOT (jsonPayload.statusDetails = "response_sent_by_backend"))'
+      filter: '(resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "/internal/gateway/(authorize|settle|refund)([?].*)?$" AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/settle([?].*)?$") AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "tr-fastpath-edge-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$" AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "trusted-router-control-terminal-c1-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$" AND NOT (jsonPayload.statusDetails = "response_sent_by_backend"))'
 alertStrategy:
   notificationRateLimit:
     period: 1800s

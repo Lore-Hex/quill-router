@@ -28,9 +28,13 @@ def test_gateway_5xx_alert_is_immediate_and_debounced() -> None:
     assert 'AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")' in policy
     assert 'resource.type = "http_load_balancer"' in policy
     assert 'resource.labels.backend_service_name = "tr-fastpath-edge-backend"' in policy
-    assert 'AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend")' in policy
+    assert (
+        'AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend" '
+        'AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/settle([?].*)?$")'
+    ) in policy
     assert 'resource.labels.backend_service_name = "trusted-router-control-terminal-c1-backend"' in policy
     assert 'AND NOT (jsonPayload.statusDetails = "response_sent_by_backend")' in policy
+    assert policy.count('httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$"') == 2
     assert "notificationRateLimit:" in policy
     assert "period: 1800s" in policy
     assert "autoClose: 1800s" in policy

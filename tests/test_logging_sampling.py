@@ -503,6 +503,16 @@ JOURNAL_READ = [
     EDGE_HEARTBEAT_PASS_TOTAL_LINE,
     journal("2001/02/03 04:05:06 fastpath edge heartbeat pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
     journal("2001/02/03 04:05:06 fastpath edge proxy error: dropped=1"),
+    journal('2001/02/03 04:05:06 fastpath edge heartbeats: arrived=10 ends={"same":10} diffs={} reasons={}'),
+    journal(
+        '2001/02/03 04:05:06 fastpath edge heartbeats total: metric=edge_heartbeats process=a1 last=0 '
+        'at_ms=1798000060000 totals={"arrived":10,"same":10} held_back={}'
+    ),
+    journal(
+        "2001/02/03 04:05:06 fastpath.heartbeat_differs authorization_id=gwa-1 seq=1 what=accept_vs_refuse "
+        "edge_status=200 edge_reason=accepted python_status=409 python_reason=already_terminal trace=-",
+        severity="ERROR",
+    ),
     journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
     journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
 ]
@@ -1104,6 +1114,16 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
              "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
             {**lb(502, "0.01s", "failed_to_connect_to_backend", backend=TERMINAL_C1),
              "httpRequest": {"status": 502, "latency": "0.01s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+            {**lb(502, "0.2s", "response_sent_by_backend"),
+             "httpRequest": {"status": 502, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
+            {**lb(503, "0.2s", "response_sent_by_backend"),
+             "httpRequest": {"status": 503, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
+            {**lb(504, "24.0s", "backend_timeout"),
+             "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
+            {**lb(504, "24.0s", "backend_timeout", backend=TERMINAL_C1),
+             "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
+            {**lb(502, "0.01s", "failed_to_connect_to_backend", backend=TERMINAL_C1),
+             "httpRequest": {"status": 502, "latency": "0.01s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
         ],
         "client-invisible-outage.yaml": [
             run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t")
@@ -1593,6 +1613,64 @@ def test_terminal_c1_balancer_sampling_matches_edge_exclusion_and_logs_all_at_ba
     # The backend logs every request so failures are never sampled out before Logging.
     backend = (ROOT / "infra/control_terminal_backend.tf").read_text()
     assert re.search(r"\bsample_rate\s*=\s*1\.0(?:\s|$)", backend)
+
+
+def test_both_backends_keep_heartbeat_failures_slow_calls_and_sample_quick_successes() -> None:
+    """Both backends log every heartbeat at the backend and keep every >= 400,
+    every >= 1 s call, every answer the backend did not send, and 10% of quick
+    successes in Cloud Logging."""
+    hb_url = "https://trustedrouter.com/internal/gateway/heartbeat"
+
+    def hb_lb(
+        status: int | None, latency: str, details: str = "response_sent_by_backend",
+        *, backend: str, severity: str | None = None,
+    ) -> dict[str, Any]:
+        entry = lb(status, latency, details, backend=backend)
+        entry["httpRequest"]["requestUrl"] = hb_url
+        if severity is not None:
+            entry["severity"] = severity
+        return entry
+
+    for backend, exclusion_name in (
+        ("tr-fastpath-edge-backend", "sample_edge_lb_request_successes"),
+        (TERMINAL_C1, TERMINAL_C1_EXCLUSION),
+    ):
+        exclusion = _filter(exclusion_name)
+        assert "sample(insertId, 0.9)" in exclusion
+        # Quick successes sent by the backend are sampled 90% (keeping 10%).
+        for quick in (
+            hb_lb(200, "0.183s", backend=backend),
+            hb_lb(200, "0.999s", backend=backend),
+        ):
+            assert matches(exclusion, quick), (backend, quick)
+        # Every >= 400, every >= 1 s call, and every non-backend-sent answer stays whole.
+        kept = [
+            hb_lb(400, "0.050s", backend=backend, severity="INFO"),
+            hb_lb(401, "0.050s", backend=backend),
+            hb_lb(409, "0.050s", backend=backend),
+            hb_lb(429, "0.001s", "denied_by_security_policy", backend=backend),
+            hb_lb(500, "0.100s", backend=backend, severity="INFO"),
+            hb_lb(502, "0.050s", backend=backend),
+            hb_lb(503, "0.050s", backend=backend),
+            hb_lb(504, "24.000s", "backend_timeout", backend=backend),
+            hb_lb(200, "1.0s", backend=backend),
+            hb_lb(200, "2.5s", backend=backend),
+            hb_lb(502, "0.005s", "failed_to_connect_to_backend", backend=backend),
+            hb_lb(503, "0.005s", "failed_to_pick_backend", backend=backend),
+            hb_lb(200, "0.200s", "client_disconnected_after_partial_response", backend=backend),
+            hb_lb(None, "0.050s", "client_disconnected_before_any_response", backend=backend),
+        ]
+        for entry in kept:
+            for name in EXCLUSIONS:
+                assert not matches_either_way(_filter(name), entry), (backend, name, entry)
+
+    # Confirm both backends' Terraform configs log every request without sampling.
+    edge_tf = (ROOT / "infra/fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    edge_block = edge_tf[edge_tf.index('resource "google_compute_backend_service" "fastpath_edge"'):]
+    assert re.search(r"log_config\s*\{\s*enable\s*=\s*true\s*\}", edge_block)
+    assert "sample_rate" not in edge_block
+    c1_tf = (ROOT / "infra/control_terminal_backend.tf").read_text(encoding="utf-8")
+    assert re.search(r"log_config\s*\{[^}]*enable\s*=\s*true[^}]*sample_rate\s*=\s*1\.0", c1_tf, re.DOTALL)
 
 
 def test_static_site_sampling_is_scoped_to_the_two_site_backends() -> None:

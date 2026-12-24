@@ -3786,6 +3786,43 @@ def test_added_and_count_gate_boundaries(tmp_path: Path, capsys: pytest.CaptureF
         assert out_f is not None and out_f["gates"]["added"]["state"] == want, (passes, bucket, count)
 
 
+# What gcloud says to the runbook's own commands: the fixture of each read, by its times.
+RUNBOOK_GCLOUD = (
+    "import json, os, re, sys\n"
+    "fixtures = json.loads(open(os.environ['E2E_FIXTURES'], encoding='utf-8').read())\n"
+    "if sys.argv[1:4] == ['compute', 'url-maps', 'describe']:\n"
+    "    assert sys.argv[4] == 'trusted-router-control-map', sys.argv\n"
+    "    print(json.dumps(fixtures['url_map']))\n"
+    "    sys.exit(0)\n"
+    "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
+    "query = sys.argv[3]\n"
+    "assert '--limit=100000' in sys.argv and '--format=json' in sys.argv, sys.argv\n"
+    "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
+    "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
+    "if 'fastpath_journal' in query:\n"
+    "    if 'fastpath edge settle pass total: ' in query:\n"
+    "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
+    "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
+    "        assert '^fastpath[.]settle_differs ' in query, query\n"
+    "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
+    "        assert 'Started fastpath.service' in query, query\n"
+    "        print(json.dumps(fixtures[f'journal|{start}|{end}']))\n"
+    "    elif 'fastpath edge settles total: metric=edge_settles ' in query:\n"
+    "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
+    "        assert '^fastpath[.]settle_differs ' in query, query\n"
+    "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
+    "    else:\n"
+    "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
+    "        assert 'Started fastpath.service' in query, query\n"
+    "        assert 'labels.\"unit\"=\"fastpath.service\"' not in query, query\n"
+    "        print(json.dumps(fixtures[f'restart|{start}|{end}']))\n"
+    "else:\n"
+    "    assert 'httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\"' in query, query\n"
+    "    backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
+    "    print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n"
+)
+
+
 def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> None:
     """Step 5's URL map weight read, hourly LB read (recording backend and query intervals),
     journal read (including systemd starts), comparison read, and script block run end-to-end
@@ -3869,42 +3906,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
     fixtures_path = tmp_path / "fixtures.json"
     fixtures_path.write_text(json.dumps(fixtures), encoding="utf-8")
 
-    (bin_dir / "gcloud").write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, re, sys\n"
-        "fixtures = json.loads(open(os.environ['E2E_FIXTURES'], encoding='utf-8').read())\n"
-        "if sys.argv[1:4] == ['compute', 'url-maps', 'describe']:\n"
-        "    assert sys.argv[4] == 'trusted-router-control-map', sys.argv\n"
-        "    print(json.dumps(fixtures['url_map']))\n"
-        "    sys.exit(0)\n"
-        "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
-        "query = sys.argv[3]\n"
-        "assert '--limit=100000' in sys.argv and '--format=json' in sys.argv, sys.argv\n"
-        "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
-        "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
-        "if 'fastpath_journal' in query:\n"
-        "    if 'fastpath edge settle pass total: ' in query:\n"
-        "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
-        "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
-        "        assert '^fastpath[.]settle_differs ' in query, query\n"
-        "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
-        "        assert 'Started fastpath.service' in query, query\n"
-        "        print(json.dumps(fixtures[f'journal|{start}|{end}']))\n"
-        "    elif 'fastpath edge settles total: metric=edge_settles ' in query:\n"
-        "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
-        "        assert '^fastpath[.]settle_differs ' in query, query\n"
-        "        print(json.dumps(fixtures[f'compare|{start}|{end}']))\n"
-        "    else:\n"
-        "        assert 'jsonPayload.UNIT=\"fastpath.service\"' in query, query\n"
-        "        assert 'Started fastpath.service' in query, query\n"
-        "        assert 'labels.\"unit\"=\"fastpath.service\"' not in query, query\n"
-        "        print(json.dumps(fixtures[f'restart|{start}|{end}']))\n"
-        "else:\n"
-        "    assert 'httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\"' in query, query\n"
-        "    backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
-        "    print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n",
-        encoding="utf-8",
-    )
+    (bin_dir / "gcloud").write_text(f"#!{sys.executable}\n{RUNBOOK_GCLOUD}", encoding="utf-8")
     (bin_dir / "gcloud").chmod(0o755)
     (bin_dir / "python3").symlink_to(sys.executable)
 
@@ -16804,3 +16806,196 @@ def test_rollback_and_url_map_refresh_invalidate_configured_weight(tmp_path: Pat
     )
     assert res_hr_mismatch.returncode == 2 and res_hr_mismatch.stdout == ""
     assert "--configured-weight" in res_hr_mismatch.stderr
+
+
+HEARTBEAT_WORDS = (
+    ("/internal/gateway/settle", "/internal/gateway/heartbeat"),
+    ("fastpath edge settle pass total: ", "fastpath edge heartbeat pass total: "),
+    ("fastpath edge settles total: metric=edge_settles ", "fastpath edge heartbeats total: metric=edge_heartbeats "),
+    ("fastpath.settle_differs ", "fastpath.heartbeat_differs "),
+)
+
+
+def _in_heartbeat_words(text: str) -> str:
+    for settle, heartbeat in HEARTBEAT_WORDS:
+        text = text.replace(settle, heartbeat)
+    return text
+
+
+def _as_heartbeats(entries: Any) -> Any:
+    """The same requests, journal lines or URL map, of the heartbeat route."""
+    return json.loads(_in_heartbeat_words(json.dumps(entries)))
+
+
+def _hour_of_heartbeats(**journal: Any) -> dict[str, Any]:
+    return {
+        "scope": "hour",
+        "edge_lb": _as_heartbeats([_lb() for _ in range(3)]),
+        "other_lb": _as_heartbeats([_other_lb() for _ in range(3)]),
+        "journal": _as_heartbeats(_steady_journal(**journal)),
+        "compare": _as_heartbeats(_steady_compare()),
+    }
+
+
+def test_the_heartbeat_route_is_read_by_its_own_requests_and_lines(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    hour = _hour_of_heartbeats()
+    code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **hour)
+    assert (code, err) == (0, "") and report is not None
+    assert report["route"] == "heartbeat"
+    assert {name for name, one in report["gates"].items() if one["state"] == "met"} == {"hard", "comparison"}
+
+    settle_code, settles, _ = _run_gate(tmp_path, capsys, scope="hour", compare=_steady_compare())
+    assert settle_code == 0 and settles is not None
+    assert settles["route"] == "settle"
+    assert settles["gates"] == report["gates"]
+
+    # Neither route's read takes any one file of the other's.
+    of_settles = {
+        "edge_lb": [_lb()], "other_lb": [_other_lb()],
+        "journal": _steady_journal(), "compare": _steady_compare(),
+    }
+    for name, entries in of_settles.items():
+        code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **{**hour, name: entries})
+        assert (code, report) == (2, None), name
+        assert "heartbeat" in err, (name, err)
+        code, report, err = _run_gate(tmp_path, capsys, **{"scope": "hour", **of_settles, name: hour[name]})
+        assert (code, report) == (2, None), name
+        assert "settle" in err, (name, err)
+
+
+def _heartbeat_steps(home: Path) -> str:
+    """What the runbook's command writes for the heartbeat route, from the settle route's steps."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    section = doc[doc.index("## Raising the heartbeat route weight\n") : doc.index("## Turning the edge policy and the")]
+    (command,) = [b for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S) if "steps.md" in b]
+    done = subprocess.run(  # noqa: S603
+        [shutil.which("bash") or "/bin/bash", "-c", command],
+        cwd=ROOT, env={**os.environ, "HOME": str(home)}, capture_output=True, text=True, check=False,
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    return (home / ".tr-heartbeat-weight" / "steps.md").read_text(encoding="utf-8")
+
+
+def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp_path: Path) -> None:
+    steps = _heartbeat_steps(tmp_path)
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    settles = doc[doc.index("### 5. Steps of the weight\n") : doc.index("\n## Raising the heartbeat route weight\n")]
+    blocks = re.findall(r"```bash\n(.*?)```", steps, flags=re.S)
+    assert len(blocks) == len(re.findall(r"```bash\n(.*?)```", settles, flags=re.S)) >= 12
+    bash = shutil.which("bash") or "/bin/bash"
+    for block in blocks:
+        read = subprocess.run([bash, "-n"], input=textwrap.dedent(block), capture_output=True, text=True, check=False)  # noqa: S603
+        assert (read.returncode, read.stderr) == (0, ""), block
+    # The script and two policies keep the names that they have; nothing else is of settles.
+    kept = ("scripts/fastpath/settle_weight_gate.py", "TR Gateway: settle unavailable surge",
+            "TR Gateway: settle 503 not marked retryable")
+    rest = steps
+    for name in kept:
+        assert name in steps
+        rest = rest.replace(name, "")
+    assert "settle" not in rest.lower()
+    alerts = "".join(path.read_text(encoding="utf-8") for path in (ROOT / "scripts/deploy/gateway-alerts").glob("*.yaml"))
+    for policy in re.findall(r"`(TR Gateway: [^`]+)`", steps):
+        assert f'displayName: "{policy}"' in alerts, policy
+    assert steps.count("python3 scripts/fastpath/settle_weight_gate.py") == steps.count(
+        "python3 scripts/fastpath/settle_weight_gate.py --route heartbeat ") == 3
+    assert "comparison_day.py --of edge_heartbeat " in steps
+    # Both ends of the copy are there, and what holds for settles alone is not.
+    assert steps.startswith("### 5. Steps of the weight\n") and "### 6. The way back" in steps
+    assert "Hold weight `0` for an hour" in steps and steps.rstrip().endswith("on the release it has.")
+    for left_out in ("Materiality:", "Go on to step", "The route keeps its 24 s"):
+        assert left_out in settles and left_out not in steps
+
+
+def test_the_heartbeat_routes_commands_run_end_to_end_into_the_script(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    steps = _heartbeat_steps(home)
+    section = steps[: steps.index("### 6. The way back")]
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S)]
+    state = "$HOME/.tr-heartbeat-weight"
+    hour_read = [
+        next(b for b in blocks if words in b)
+        for words in (
+            "url-maps describe trusted-router-control-map",
+            f'mv "$work/edge_out.json" "{state}/edge_lb_${{tag}}.json"',
+            "fastpath edge heartbeat pass total: ",
+            f"COMPARE_OUT:-{state}/compare_journal.json",
+            "scripts/fastpath/settle_weight_gate.py",
+        )
+    ]
+    edge = "tr-fastpath-edge-backend|2026-12-22T09:59:30Z|2026-12-22T11:00:00Z"
+    other = "trusted-router-control-terminal-c1-backend|2026-12-22T09:59:30Z|2026-12-22T11:00:00Z"
+    fixtures = _as_heartbeats({
+        "url_map": _url_map_json(50),
+        edge: [_lb(200, "0.100s", timestamp="2026-12-22T10:20:00Z") for _ in range(10)],
+        other: [_other_lb(200, "0.090s", timestamp="2026-12-22T10:20:00Z") for _ in range(10)],
+        "journal|2026-12-22T09:55:00Z|2026-12-22T11:03:00Z": _steady_journal(500, 500, start_ms=START_MS, end_ms=END_MS),
+        "compare|2026-12-22T09:55:00Z|2026-12-22T11:07:00Z": _steady_compare(start_ms=START_MS, end_ms=END_MS),
+    })
+    fixtures_path = tmp_path / "fixtures.json"
+    fixtures_path.write_text(json.dumps(fixtures), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    of_heartbeats = _in_heartbeat_words(RUNBOOK_GCLOUD).replace("[.]settle_differs ", "[.]heartbeat_differs ")
+    assert "settle" not in of_heartbeats
+    (bin_dir / "gcloud").write_text(f"#!{sys.executable}\n{of_heartbeats}", encoding="utf-8")
+    (bin_dir / "gcloud").chmod(0o755)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    (home / ".tr-heartbeat-weight" / "last_hour_end.txt").write_text(f"{START_ISO}\n", encoding="utf-8")
+    done = subprocess.run(  # noqa: S603
+        [shutil.which("bash") or "/bin/bash", "-c", "\n".join(["set -e", *hour_read])],
+        cwd=ROOT,
+        env={**os.environ, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}", "E2E_FIXTURES": str(fixtures_path)},
+        capture_output=True, text=True, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = json.loads(done.stdout)
+    assert report["route"] == "heartbeat" and report["configured_weight"] == 50
+    assert report["gates"]["hard"]["state"] == report["gates"]["comparison"]["state"] == "met"
+    assert (home / ".tr-heartbeat-weight" / "last_hour_end.txt").read_text(encoding="utf-8").strip() == END_ISO
+    assert not (home / ".tr-settle-weight").exists()
+
+
+@pytest.mark.parametrize("fault", ["differs_line", "differs_total", "cut", "edge_502", "throttle"])
+def test_a_heartbeat_that_the_edge_fails_or_answers_apart_stops_the_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fault: str,
+) -> None:
+    hour = _hour_of_heartbeats(cut_n1=1 if fault == "cut" else 0)
+    gate_name = "comparison" if fault.startswith("differs") else "hard"
+    if fault == "differs_line":
+        hour["compare"] += _as_heartbeats([_differs_entry(NODES[0], START_MS + 5 * MINUTE)])
+    elif fault == "differs_total":
+        hour["compare"] = _as_heartbeats(_steady_compare(close_differs_n1=1))
+    elif fault == "edge_502":
+        hour["edge_lb"] += _as_heartbeats([_lb(502, details="failed_to_connect_to_backend")])
+    elif fault == "throttle":
+        hour["edge_lb"] += _as_heartbeats([_lb(429, details="denied_by_security_policy")])
+    code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **hour)
+    assert code == 4 and report is not None, (code, err)
+    assert report["gates"][gate_name]["state"] == "stop"
+
+
+@pytest.mark.parametrize("name", sorted(gate.ROUTES))
+def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
+    edge = ROOT / "fastpath" / "internal" / "edge"
+    written = "\n".join(
+        (edge / one).read_text(encoding="utf-8")
+        for one in ("pass_timing.go", "settle.go", "settle_compare.go", "heartbeat.go", "heartbeat_compare.go")
+        if (edge / one).exists()
+    )
+    route = gate.ROUTES[name]
+    pass_prefix = f"fastpath edge {name} pass total: "
+    total_prefix = f"fastpath edge {name}s total: metric=edge_{name}s "
+    differs = f"fastpath.{name}_differs authorization_id="
+    for said in (pass_prefix, total_prefix, differs):
+        assert f'"{said}' in written, said
+    assert route.pass_total.search(f"2026/12/22 10:00:00 {pass_prefix}process=a started_ms=1 last=0 at_ms=2 totals={{}}")
+    assert route.compared_total.search(
+        f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 totals={{}} held_back={{}}"
+    )
+    assert route.differs.search(f"{differs}gwa-1")
+    # Another line can be given the name in an id.
+    assert not route.differs.search(f"fastpath.other authorization_id=fastpath.{name}_differs")

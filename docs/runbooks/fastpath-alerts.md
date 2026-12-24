@@ -884,6 +884,33 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
+For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
+`heartbeat_compare.go`), each node also logs three lines to
+`fastpath_journal` under `labels."unit"="fastpath.service"`:
+
+- `fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}`:
+  per-minute counts of heartbeats entering the edge comparison, their end
+  head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
+  `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
+  `clamped_running`, `answer_body`), and sub-reasons.
+- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={}`:
+  cumulative per-process totals written whole once a minute (also when quiet,
+  `totals={}`) and with `last=1` once its last heartbeat drains; read by
+  `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
+- `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
+  one ERROR line per heartbeat where the edge's pre-owner verdict differed
+  from Python's after row-change reconciliation. No per-heartbeat apart lines
+  are written: owner refusals (`owner_refused`, by
+  `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
+  reconciled row races (`row_changed`), and `unanswered` are counted on the
+  totals line alone.
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND jsonPayload.MESSAGE=~"^fastpath([.]heartbeat_differs| edge heartbeats)"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
 ## Subscription lag
 
 The incident's resource names the subscription:

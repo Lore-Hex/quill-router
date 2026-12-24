@@ -1853,6 +1853,261 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `test_weight_replacement_works_from_any_configured_step`). Nothing calls
   for that while the alert and the gate read both backends.
 
+## Raising the heartbeat route weight
+
+`fastpath_edge_heartbeat_weight` (`infra/fastpath_edge_backend.tf`) is the
+share, in percent, of the enclave's unversioned `/internal/gateway/heartbeat`
+calls that the control load balancer sends through `tr-fastpath-edge-backend`.
+The remainder stays on `trusted-router-control-terminal-c1-backend`, never on
+the multi-region `trusted-router-control-backend`.
+`/v1/internal/gateway/heartbeat`, `/v1/internal/gateway/settle`, and both
+refunds stay on the plain `trusted-router-control-terminal-c1-backend` rule,
+and `/internal/gateway/settle` keeps its own weighted rule. Both sides of the
+split serve from `us-central1`, so raising this weight moves no heartbeat
+across regions.
+
+Follow step 13 of `docs/design/fast-admission-terminals.md` (section 5.2 and
+section 8) in strict order. Do not raise `fastpath_edge_heartbeat_weight`
+above `0` until steps 1 through 4 are complete.
+
+The step comes as two changes, and the second is not merged before the first
+has rolled out, since each rolls out by itself as soon as it is merged
+(`deploy-production.yml` for the routers and the scripts, `infra-apply.yml`
+for `infra/`, whatever else has or has not happened):
+
+1. Everything but the route: Go (steps 1 and 3 below, already on every node),
+   the router's policy field `TR_FASTPATH_EDGE_HEARTBEATS` (step 2, which
+   needs step 12's second marks and publishes nothing until its setting is
+   on), and what watches the route (step 4, up to "Before applying"): the
+   comparison tool, the watchdog, the URL map script, the 5xx gate, the
+   alert, and both backends' request logs kept in full for what fails. These
+   read the map as it is today and as it will be.
+2. The route itself, at weight `0` (`infra/control_lb_url_map.tf` and
+   `fastpath_edge_heartbeat_weight`; the rest of step 4). Merged only once
+   the first change's deploy has ended in every region and its alert has been
+   reconciled: the route's 24 s holds for every unversioned heartbeat from
+   its apply on, also at weight `0`, and nothing before the first change
+   pages or fails a deploy for a heartbeat that the balancer cut off there.
+
+### 1. Go on every node
+
+The switched-off half of step 13 is already merged and running on every
+fast-path node: the Go edge accepts `fastpath_edge_heartbeats` in the signed
+edge policy, checks and prices second-marked heartbeats beside Python
+(`fastpath/internal/edge/heartbeat.go`, `heartbeat_compare.go`), and holds
+`Stopping` (`fastpath/internal/service/service.go`) at 25 s past the 24 s
+heartbeat route timeout.
+
+Before moving on, confirm on every serving node that `/opt/fastpath/release`
+names a release containing that code, the running process matches
+`/opt/fastpath/fastpath`, and the balancer sees every node `HEALTHY`:
+
+```bash
+cat /opt/fastpath/release
+sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+```
+
+### 2. The router's policy fields
+
+Deploy the control-plane change (`scripts/deploy/rollout.sh` via
+`.github/workflows/deploy-production.yml`) that turns on
+`TR_FASTPATH_EDGE_HEARTBEATS=true` (leaving
+`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` empty and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=0` so Go only compares beside Python
+during step 13).
+
+Before deploying:
+
+- Confirm step 1 is complete on every fast-path node. The edge policy parser
+  refuses unknown fields, so publishing `fastpath_edge_heartbeats` before
+  every node runs the reader release breaks policy refreshes on older nodes.
+- Confirm step 12's second marks (`TR_FASTPATH_MARKED_HEARTBEATS=true`) are
+  already deployed across every serving revision. `Settings` refuses
+  `TR_FASTPATH_EDGE_HEARTBEATS=true` without
+  `TR_FASTPATH_MARKED_HEARTBEATS=true` (`src/trusted_router/config.py`), and
+  the edge compares only second-marked streams and tells owner refusals apart
+  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. To share
+  step 12's second (all-workspaces) day without adding an extra day
+  (`docs/design/fast-admission-terminals.md`, sections 8 and 8.1), step 13's
+  code and route at weight `100` must be live before step 12's all-workspaces
+  day starts; otherwise step 13's gate takes a full 24-hour day of its own
+  once step 12 covers all eligible workspaces (a single-workspace or 10%
+  pilot does not satisfy step 13's gate).
+
+After deploying:
+
+- Confirm every region serves the new `trusted-router` revision:
+
+  ```bash
+  gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+  ```
+
+- Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
+  parse errors) and no open `TR Fast path` alert.
+
+### 3. Every node stops after its requests
+
+A heartbeat may take 24 s (its 20 s Spanner budget plus 2 s rollback cleanup
+and 1.5 s front-door wait), so a node that stops waits longer than that for
+its requests (`Stopping` is 25 s in `fastpath/internal/service/service.go`),
+its unit waits longer (`TimeoutStopSec` is 60 s), and the balancer drains it
+for as long (`connection_draining_timeout_sec` is 60 s). Confirm both on
+every serving node, and replace any node that says less:
+
+```bash
+systemctl show fastpath -p TimeoutStopUSec
+gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+```
+
+Both are a minute (`1min`, `60`).
+
+### 4. The watchdog, the URL map script, alerts, and the zero-weight route
+
+Deploy the control-plane scripts that read the split heartbeat route and edge
+heartbeat 5xx before applying the split URL map:
+
+- `scripts/fastpath/comparison_day.py` (`--of edge_heartbeat` reads the
+  edge's heartbeat totals and diff lines) and
+  `scripts/fastpath/settle_weight_gate.py` (`--route heartbeat`).
+- `scripts/deploy/watchdog.py` (reads both sides of the heartbeat split in
+  `us-central1` from the live URL map and `infra/`).
+- `scripts/deploy/service_surface_url_map.py` (preserves live settle and
+  heartbeat split rules verbatim once applied while keeping the existing map
+  between merge and apply).
+- `scripts/deploy/assert_no_billing_5xx.sh` and
+  `scripts/deploy/billing_5xx_lease_headroom.py` (count edge-originated and
+  balancer-originated heartbeat 5xx on `tr-fastpath-edge-backend` and
+  `trusted-router-control-terminal-c1-backend`, paired by trace and path with
+  Cloud Run's entries and failing closed on unreadable entries).
+- `scripts/deploy/gateway-alerts/billing-5xx.yaml` (reconciled live via
+  `bash scripts/deploy/gateway_reliability.sh --apply` or
+  `.github/workflows/gateway-reliability.yml`).
+- Logging (`infra/logging_sampling.tf`, `infra/control_terminal_backend.tf`,
+  `infra/fastpath_edge_backend.tf`): both backends already log every request
+  without backend-side sampling and keep every heartbeat answer of 400 or
+  more, every call of 1 s or longer, every answer the backend did not send,
+  and a tenth of the quick successes.
+
+Before applying the zero-weight route in `infra/control_lb_url_map.tf`:
+
+- Confirm `fastpath_edge_heartbeat_weight = 0` in
+  `infra/fastpath_edge_backend.tf` and `terminal_c1_route_enabled = true` in
+  `infra/control_terminal_backend.tf`.
+- Confirm `"TR Gateway: billing path 5xx"` has been reconciled with the
+  heartbeat clause on both `tr-fastpath-edge-backend` and
+  `trusted-router-control-terminal-c1-backend`.
+- Check live Cloud Armor 429s on `tr-fastpath-edge-backend` against rule
+  1150's 12,000 requests/min per-IP ceiling
+  (`google_compute_security_policy.legacy_edge` in `infra/cloud_armor.tf`):
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status=429' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.remoteIp,httpRequest.requestUrl,jsonPayload.statusDetails)'
+  ```
+
+After `infra-apply.yml` applies the route (plan:
+`0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`,
+removing `/internal/gateway/heartbeat` from rule 4 and appending the weighted
+heartbeat rule at index 8):
+
+- Read back the live URL map and confirm `/v1/internal/gateway/heartbeat`,
+  `/v1/internal/gateway/settle`, and both refunds stay on the plain
+  `trusted-router-control-terminal-c1-backend` rule, `/internal/gateway/settle`
+  keeps its weighted rule at index 7, and `/internal/gateway/heartbeat` has
+  `routeAction.timeout.seconds = 24` with weights `100` on
+  `trusted-router-control-terminal-c1-backend` and `0` on
+  `tr-fastpath-edge-backend` (never `trusted-router-control-backend`):
+
+  ```bash
+  gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+  ```
+
+- Confirm zero balancer timeout (504 `backend_timeout`), other
+  balancer-generated 5xx, or edge 502 entries appear for
+  `/internal/gateway/heartbeat` on either backend. At weight `0` all
+  unversioned heartbeats still go to
+  `trusted-router-control-terminal-c1-backend`, so reading both backends
+  catches a 24 s `backend_timeout` there too. A nonzero exit of the read is a
+  failed read; if 50 rows are returned, rerun in smaller windows so nothing
+  is cut off by the limit:
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND (resource.labels.backend_service_name="tr-fastpath-edge-backend" OR resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend") AND httpRequest.status>=500 AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$"' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,resource.labels.backend_service_name,httpRequest.status,jsonPayload.statusDetails,httpRequest.latency,trace)'
+  ```
+
+### 5. Steps of the weight, and the way back
+
+This route is raised, read and taken back by the commands of "Raising the
+settle route weight", steps 5 and 6, with its own names in them. This writes
+them out, to `$HOME/.tr-heartbeat-weight/steps.md`, from the page as it is in
+this checkout, less the parts that hold for settles alone:
+
+```bash
+(set -o pipefail; mkdir -p "$HOME/.tr-heartbeat-weight" || exit 1
+  awk '
+    /^## / { on = 0 }
+    /^### 5\. Steps of the weight$/ { on = 1 }
+    /^Materiality: / || /^Go on to step 11 / || /^- \*\*The route keeps its 24 s/ { cut = 1 }
+    /^Hold weight `0` for an hour/ || /^### / { cut = 0 }
+    on && !cut' docs/runbooks/fastpath-deploy.md |
+    sed -e 's/settle/heartbeat/g' -e 's/Settle/Heartbeat/g' -e 's/SETTLE/HEARTBEAT/g' \
+      -e 's/step 11/step 14/g' -e 's/step 10/step 13/g' \
+      -e 's/TR Gateway: heartbeat/TR Gateway: settle/g' \
+      -e 's/heartbeat_weight_gate\.py/settle_weight_gate.py/g' \
+      -e 's#python3 scripts/fastpath/settle_weight_gate\.py#& --route heartbeat#' \
+      -e 's/--of heartbeat /--of edge_heartbeat /' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
+    test -s "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
+    mv "$HOME/.tr-heartbeat-weight/steps.md.tmp" "$HOME/.tr-heartbeat-weight/steps.md"
+) || exit 1
+```
+
+Follow that file. Its state is in `$HOME/.tr-heartbeat-weight`, so the two
+routes' reads do not touch each other's, and at most one of the two weights
+changes in an hour: a step of either needs the other route's last hour met.
+
+What is left out of it, for this route:
+
+- **Materiality.** The limits are the settle route's. The gateway sends a
+  heartbeat within an answer and passes on no more of it until the reply is
+  there or its budget is over (`defaultHeartbeatBudget`, 5 s, in
+  `quill-cloud-proxy` `enclave-go/cmd/enclave/stage_d.go`), once in ten seconds
+  or 256 tokens, so what the edge adds is a pause of that length in the answer,
+  and what is not material at a settle's end is not material here. Python's
+  own answer, a 503 that asks for another try among them, is the same on
+  either path.
+- **What the comparison counts apart.** A heartbeat that differs has a line
+  (`fastpath.heartbeat_differs`); one counted apart has none, so the counted
+  day writes no `apart.txt` to look up. An owner's own refusal
+  (`owner_refused`), a retry (`owner_retry`, `retry`), a row that changed in
+  between (`row_changed`) and no answer from Python (`unanswered`) are no
+  differences; `gap.*`, `failed.*`, `answered`, `asked.*` and
+  `passed.no_rules` fail the day
+  ([fastpath-terminal-counts.md](fastpath-terminal-counts.md), "`edge_heartbeats`").
+- **The route's 24 s at weight 0.** It stays, as the settle route's does, and
+  goes only with the weighted rule, whose assertions are in the same four test
+  files.
+- **A release from before step 12's readers** (`f2d71bb2e`) is not given to a
+  node by the way back alone: "Stopping heartbeat marks, and going back" comes
+  first.
+
+The comparison's counted day is one at weight `100` on which step 12 marks
+every workspace that it can: the second day of step 12, or a day of its own
+after it. One workspace or a tenth is not enough, however busy. The synthetic
+match, the calendar and the faults have passed on the releases it runs, and
+one that changes the path compared starts them and the day again
+(`docs/design/fast-admission-terminals.md`, section 8.1).
+
+Go on to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only once
+`comparison_day.py --of edge_heartbeat` has exited 0 for such a day, with
+nothing paged in it (section 4.6) and none of its latencies passed.
+
 ## Turning the edge policy and the decide shadow on
 
 The edge polls Python's signed edge policy

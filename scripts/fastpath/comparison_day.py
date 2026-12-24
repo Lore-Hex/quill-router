@@ -29,6 +29,10 @@ Each request that differs also has a line of its own:
 
     <instance> ... fastpath.heartbeat_rules_differ authorization_id=<id> ...
     <instance> ... fastpath.settle_differs authorization_id=<id> ...
+    <instance> ... fastpath.heartbeat_differs authorization_id=<id> ...
+
+The edge's comparison of heartbeats (--of edge_heartbeat) writes no numbered
+apart lines: those counted apart are on its totals line alone.
 
 What the operator must bring:
 
@@ -92,7 +96,8 @@ What is checked:
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
   vocabulary; an unknown word is a fault and discards the line.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason>, for --of settle passed.no_rules, and for --of heartbeat
+  failed.<reason>, for --of settle and --of edge_heartbeat passed.no_rules, for
+  --of edge_heartbeat any gap or gap.<reason>, and for --of heartbeat
   without --size heartbeat_marked (second marks may not exist before step 12's
   sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
@@ -157,18 +162,30 @@ HEARTBEAT_TOTAL_WORDS = frozenset({
     "answered",
 })
 HEARTBEAT_HELD_BACK_KEY = re.compile(r"^(same|differs)@([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})$")
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
+METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
+# A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
-DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
+DIFF_LINE = {
+    "heartbeat": "fastpath.heartbeat_rules_differ",
+    "settle": "fastpath.settle_differs",
+    "edge_heartbeat": "fastpath.heartbeat_differs",
+}
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
+    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "answered"}),
 }
-WRONG_PREFIXES = frozenset({"failed", "asked"})
+WRONG_PREFIXES = {
+    "heartbeat": frozenset({"failed", "asked"}),
+    # A settle's gap has a line of its own to look it up by; a heartbeat's has none.
+    "settle": frozenset({"failed", "asked"}),
+    "edge_heartbeat": frozenset({"failed", "asked", "gap"}),
+}
 # The words that have a line each. Of a word with a reason after a dot, what is before it.
 APART = {
     "heartbeat": ("no_verdict", "decided", "other_sequence", "not_asked"),
     "settle": ("undecided", "unanswered", "lost", "expired", "no_verdict", "gap", "failed"),
+    "edge_heartbeat": (),
 }
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
@@ -178,7 +195,7 @@ ONE_APART = re.compile(
     r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
-    r"(?<!\S)(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
+    r"(?<!\S)(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
 APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
@@ -376,7 +393,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
     faults: set[str] = set()
     want_metric = METRIC[of]
-    want_apart = APART_LINE[of]
+    want_apart = APART_LINE.get(of)
     want_diff = DIFF_LINE[of]
 
     for raw in lines:
@@ -437,7 +454,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
                 else:
                     apart[process, word][num] = authorization
-        elif APART_TAG[of].search(text):
+        elif want_apart and APART_TAG[of].search(text):
             m_any = ONE_APART.search(text)
             if m_any and m_any.group(1) == want_apart:
                 _, process, word, num_str, authorization = m_any.groups()
@@ -888,7 +905,7 @@ def day(
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in wrong_words or word.split(".")[0] in WRONG_PREFIXES
+        if word in wrong_words or word.split(".")[0] in WRONG_PREFIXES[of]
     }
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)
