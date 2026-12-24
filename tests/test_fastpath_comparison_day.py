@@ -1034,6 +1034,9 @@ def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> N
         "passed.not_marked", "passed.row_canceled", "passed.row_unread", "passed.row_unreadable",
         "same.would_pass", "unwritten",
     }
+    # Those that answering a heartbeat gives back, by what is before a dot.
+    given = re.findall(r'return [^\n]*, (?:true|false), seenVerdict, "([^".]*)', source)
+    assert set(given) == {"answered", "asked", "passed", "failed"}
     # And those that it puts together from a reason ("owner." is a part of a line, and no end).
     assert set(re.findall(r'"([a-z_]+)[.](?:[a-z_]+)?" ?[+]', source)) == {"answered", "asked", "passed", "owner"}
 
@@ -1145,6 +1148,39 @@ def _counted_day_blocks() -> list[str]:
     section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
     day = section[section.index("The comparison's counted day is a day at `100`") :]
     return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
+
+
+@pytest.mark.parametrize(
+    ("written", "refused"),
+    [
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2"), ("20", "comparison", "b2")], []),
+        # As a release from before the passes' totals writes them, and one from before #3884.
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "comparison", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "c3"), ("20", "passes", "b2"), ("20", "comparison", "b2")], ["19"]),
+        ([], None),
+    ],
+)
+def test_step_13_begins_with_both_totals_of_one_process_on_each_node(
+    written: list[tuple[str, str, str]], refused: list[str] | None
+) -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## Raising the heartbeat route weight") :]
+    block = section[section.index("  awk '{ match($0, /process=") :]
+    words = shlex.split(block[: block.index(") || exit 1")])
+    said = {
+        "passes": "fastpath edge heartbeat pass total: ",
+        "comparison": "fastpath edge heartbeats total: metric=edge_heartbeats ",
+    }
+    lines = [
+        f"tr-fastpath-{node}\t2026/12/24 09:30:41 {said[kind]}process={process} last=0\n"
+        for node, kind, process in written
+    ]
+    done = subprocess.run(words, input="".join(lines * 2), capture_output=True, text=True, check=False)  # noqa: S603
+    assert done.returncode == (0 if refused == [] else 1), done
+    told = done.stdout.splitlines()
+    assert len(told) == len({node for node, _, _ in written})
+    assert sorted(line.split()[0].removeprefix("tr-fastpath-") for line in told if "not both" in line) == (refused or [])
 
 
 def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:

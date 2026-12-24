@@ -16616,7 +16616,7 @@ def test_invocation_id_validation_and_uniqueness_across_all_reads(
     rc_xs, out_xs, err_xs = _run_gate(
         tmp_path, capsys, weight=0, scope="hour", edge_lb=[], other_lb=[], journal=cross_j
     )
-    assert rc_xs == 2 and out_xs is None and "differs between settle totals and pass totals" in err_xs
+    assert rc_xs == 2 and out_xs is None and "differs between comparison totals and pass totals" in err_xs
 
     chg_cmp = [
         {**e, "jsonPayload": {**e["jsonPayload"], "_SYSTEMD_INVOCATION_ID": other_id}}

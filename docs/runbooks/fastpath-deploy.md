@@ -1912,10 +1912,13 @@ sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fast
 gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
 ```
 
-A node's two totals of heartbeats, its passes' and its comparison's, must also
-name one process, as a release from before #3884 (a9ddb48ee is one) does not:
-the reads of step 5 refuse its lines. This prints one id for each node, and
-exits nonzero if a node has two:
+A node must also write both totals of its heartbeats, its passes' and its
+comparison's, and name one process in them. A release from before the passes'
+totals (91fa09273) writes the second alone, and one from before #3884
+(a9ddb48ee) names two: the reads of step 5 refuse the lines of either. This
+exits 0 only if each node that it prints has both and one process. A node that
+the balancer named above and this does not print has neither. One whose process
+started in these five minutes has two ids as well: wait, and read again:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
@@ -1923,9 +1926,11 @@ exits nonzero if a node has two:
   AND (jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: " OR jsonPayload.MESSAGE:"metric=edge_heartbeats ")' \
   --project=quill-cloud-proxy --freshness=5m --limit=1000 \
   --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' |
-  awk '{ match($0, /process=[0-9a-f]+/); id = $1 " " substr($0, RSTART, RLENGTH) }
-    !(id in seen) { seen[id] = 1; print id; if (++n[$1] > 1) bad = 1 }
-    END { exit bad || !NR }') || exit 1
+  awk '{ match($0, /process=[0-9a-f]+/); id = substr($0, RSTART, RLENGTH); total[$1, / pass total: / ? "passes" : "comparison"] = 1 }
+    !(($1, id) in seen) { seen[$1, id] = 1; ids[$1] = ids[$1] " " id; n[$1]++ }
+    END { for (node in n) { ok = n[node] == 1 && ((node, "passes") in total) && ((node, "comparison") in total)
+        print node ids[node], ok ? "ok" : "not both totals of one process"; if (!ok) bad = 1 }
+      exit bad || !NR }') || exit 1
 ```
 
 ### 2. The router's policy fields

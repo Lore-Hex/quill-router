@@ -935,24 +935,24 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
     last = match.group("last") == "1"
     at_ms = int(match.group("at_ms"))
     if started_ms is not None and at_ms < started_ms:
-        raise Refused(f"process {process} settle total has at_ms {at_ms} before started_ms {started_ms}")
-    totals_raw = _loads_strict(match.group("totals"), f"process {process} settle totals")
+        raise Refused(f"process {process} comparison total has at_ms {at_ms} before started_ms {started_ms}")
+    totals_raw = _loads_strict(match.group("totals"), f"process {process} comparison totals")
     if not isinstance(totals_raw, dict):
-        raise Refused(f"process {process} settle totals must be a JSON object")
+        raise Refused(f"process {process} comparison totals must be a JSON object")
     totals: dict[str, int] = {}
     for key, val in totals_raw.items():
         if not isinstance(key, str) or not key:
-            raise Refused(f"process {process} settle totals has invalid key {key!r}")
-        totals[key] = _non_neg_int(val, f"process {process} settle totals.{key}")
+            raise Refused(f"process {process} comparison totals has invalid key {key!r}")
+        totals[key] = _non_neg_int(val, f"process {process} comparison totals.{key}")
     arrived = totals.get("arrived", 0)
     # Each arrived settle ends once under one mutually exclusive end word
     # (including differs), and WaitSettles waits for every inflight settle
     # before flush(true) writes last=1.
     ended = sum(v for k, v in totals.items() if k != "arrived")
     if ended > arrived:
-        raise Refused(f"process {process} settle totals has {ended} ended, more than {arrived} arrived")
+        raise Refused(f"process {process} comparison totals has {ended} ended, more than {arrived} arrived")
     if last and ended != arrived:
-        raise Refused(f"process {process} final settle total has {ended} ended for {arrived} arrived")
+        raise Refused(f"process {process} final comparison total has {ended} ended for {arrived} arrived")
     held_back_raw = match.group("held_back")
     if held_back_raw is not None:
         held_back = _loads_strict(held_back_raw, f"process {process} held_back")
@@ -1020,22 +1020,22 @@ def _validate_pass_series(process: str, lines: list[PassLine]) -> list[PassLine]
 
 def _validate_settle_series(process: str, lines: list[SettleLine]) -> list[SettleLine]:
     if len({ln.node for ln in lines}) != 1:
-        raise Refused(f"process {process} settle totals appear on more than one node")
+        raise Refused(f"process {process} comparison totals appear on more than one node")
     if len({ln.invocation_id for ln in lines}) != 1:
-        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across settle totals")
+        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across comparison totals")
     starts = {ln.started_ms for ln in lines if ln.started_ms is not None}
     if len(starts) > 1:
-        raise Refused(f"process {process} settle totals change started_ms across lines")
+        raise Refused(f"process {process} comparison totals change started_ms across lines")
     ordered = sorted(lines, key=lambda ln: (ln.at_ms, ln.last, ln.totals.get("arrived", 0), sum(ln.totals.values())))
     last_count = sum(1 for ln in ordered if ln.last)
     if last_count > 1:
-        raise Refused(f"process {process} settle totals wrote last=1 more than once")
+        raise Refused(f"process {process} comparison totals wrote last=1 more than once")
     if last_count == 1 and not ordered[-1].last:
-        raise Refused(f"process {process} settle totals wrote a line after last=1")
+        raise Refused(f"process {process} comparison totals wrote a line after last=1")
     for prev, cur in zip(ordered, ordered[1:], strict=False):
         for key, count in prev.totals.items():
             if cur.totals.get(key, 0) < count:
-                raise Refused(f"process {process} settle totals.{key} decreased at {cur.at_ms}")
+                raise Refused(f"process {process} comparison totals.{key} decreased at {cur.at_ms}")
     return ordered
 
 
@@ -1048,14 +1048,14 @@ def _validate_cross_stream_identity(
     pnode = plines[0].node
     pstart = plines[0].started_ms
     if slines[0].node != pnode:
-        raise Refused(f"process {proc} reports node {slines[0].node!r} in settle totals and {pnode!r} in pass totals")
+        raise Refused(f"process {proc} reports node {slines[0].node!r} in comparison totals and {pnode!r} in pass totals")
     if slines[0].invocation_id != plines[0].invocation_id:
-        raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between settle totals and pass totals")
+        raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between comparison totals and pass totals")
     for sln in slines:
         if sln.started_ms is not None and sln.started_ms != pstart:
-            raise Refused(f"process {proc} started_ms differs between settle totals and pass totals")
+            raise Refused(f"process {proc} started_ms differs between comparison totals and pass totals")
         if sln.at_ms < pstart:
-            raise Refused(f"process {proc} settle total at_ms {sln.at_ms} is before started_ms {pstart}")
+            raise Refused(f"process {proc} comparison total at_ms {sln.at_ms} is before started_ms {pstart}")
 
 
 def _validate_cross_stream(
@@ -1076,18 +1076,18 @@ def _validate_cross_stream(
     if p_last is not None:
         if slines[-1].at_ms > p_last.at_ms:
             raise Refused(
-                f"process {proc} settle total at_ms {slines[-1].at_ms} is after final pass total at_ms {p_last.at_ms}"
+                f"process {proc} comparison total at_ms {slines[-1].at_ms} is after final pass total at_ms {p_last.at_ms}"
             )
         if s_last is None and p_last.at_ms >= start_ms:
-            raise Refused(f"process {proc} wrote final pass total without final settle total")
+            raise Refused(f"process {proc} wrote final pass total without final comparison total")
     if s_last is not None:
         for pln in plines:
             if not pln.last and pln.at_ms > s_last.at_ms:
                 raise Refused(
-                    f"process {proc} wrote non-final pass total at {pln.at_ms} after final settle total at {s_last.at_ms}"
+                    f"process {proc} wrote non-final pass total at {pln.at_ms} after final comparison total at {s_last.at_ms}"
                 )
         if p_last is None and s_last.at_ms < end_ms:
-            raise Refused(f"process {proc} wrote final settle total before E without final pass total")
+            raise Refused(f"process {proc} wrote final comparison total before E without final pass total")
 
 
 def _select_wide_pass_bounds(
@@ -1909,7 +1909,7 @@ def read_journal(
         only_pass = sorted(active_pass_procs - active_settle_procs)
         only_settle = sorted(active_settle_procs - active_pass_procs)
         raise Refused(
-            f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
+            f"process sets differ over the span (only in pass totals: {only_pass}, only in comparison totals: {only_settle})"
         )
 
     # A start that qualifies the pool must have made a process that served in it:
@@ -2044,7 +2044,7 @@ def _reconcile_settle_reads(
                     if jln.last == cln.last or not (j_has_both and c_has_both):
                         if jln.totals != cln.totals:
                             raise Refused(
-                                f"process {proc} settle totals at {at_ms} differ between --journal and --compare"
+                                f"process {proc} comparison totals at {at_ms} differ between --journal and --compare"
                             )
 
 
@@ -2064,7 +2064,7 @@ def read_compare(
     all_starts_by_id: dict[str, SystemdStart] | None = None,
     route: Route = SETTLE,
 ) -> CompareSummary:
-    """Validate comparison journal lines, reconcile overlapping settle totals
+    """Validate comparison journal lines, reconcile overlapping comparison totals
     with --journal, and combine differs evidence from both reads through
     E + 5 minutes (or last=1)."""
     allowed_nodes = set(nodes)
