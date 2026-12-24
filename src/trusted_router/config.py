@@ -2951,11 +2951,19 @@ class Settings(BaseSettings):
                 "temporary TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true migration bridge "
                 "is explicitly enabled"
             )
-        if deployed_combined_bridge and self.rate_limit_enabled:
+        ingress_edge = self.rate_limit_client_ip_mode == "ingress_edge_header"
+        if ingress_edge and not (
+            deployed_combined_bridge and environment == "production" and self.rate_limit_enabled
+        ):
+            raise ValueError(
+                "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header requires the production "
+                "combined bridge with its ingress limiter enabled"
+            )
+        if deployed_combined_bridge and self.rate_limit_enabled and not ingress_edge:
             raise ValueError(
                 "the temporary deployed combined bridge requires "
-                "TR_RATE_LIMIT_ENABLED=false until #712 installs trusted per-client "
-                "edge identity"
+                "TR_RATE_LIMIT_ENABLED=false unless the ingress_edge_header contract "
+                "is verified"
             )
         if self.synthetic_control_plane_base_url:
             parsed_control_plane = urlsplit(self.synthetic_control_plane_base_url)
@@ -3005,8 +3013,8 @@ class Settings(BaseSettings):
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
-        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header"}:
-            raise ValueError("TR_RATE_LIMIT_CLIENT_IP_MODE must be 'untrusted' or 'edge_header'")
+        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header", "ingress_edge_header"}:
+            raise ValueError("invalid TR_RATE_LIMIT_CLIENT_IP_MODE")
         if self.signup_trial_credit_microdollars < 0:
             raise ValueError("TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS cannot be negative")
         if self.stripe_paypal_fee_multiplier_basis_points < 10_000:

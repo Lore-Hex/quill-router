@@ -540,6 +540,30 @@ for gate in "$NEW_SIGNUPS_ENABLED" "$WALLET_SIGNUP_ENABLED"; do
   case "$gate" in true|false) ;; *) echo "Invalid registration gate" >&2; exit 1 ;; esac
 done
 
+# Never collapse public traffic into the shared missing-header bucket. Check
+# both the normal and terminal backends before creating even a staged revision.
+LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
+for backend in "$LB_BACKEND_SERVICE" trusted-router-control-terminal-c1-backend; do
+  if ! gc compute backend-services describe "$backend" --global --format=json | python3 -c '
+import json, sys
+
+backend = json.load(sys.stdin)
+values = [
+    value.strip()
+    for header in backend.get("customRequestHeaders", [])
+    for name, _, value in [header.partition(":")]
+    if name.strip().casefold() == "x-trustedrouter-client-ip"
+]
+if (backend.get("loadBalancingScheme") != "EXTERNAL_MANAGED"
+        or backend.get("securityPolicy", "").split("/")[-1] != "trusted-router-legacy-edge"
+        or values != ["{client_ip_address}"]):
+    raise SystemExit("missing external load balancer, expected policy or client IP overwrite")
+'; then
+    echo "ERROR: cannot verify ingress limiter identity on ${backend}" >&2
+    exit 1
+  fi
+done
+
 ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
@@ -563,11 +587,11 @@ ENV_VARS=(
   "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
-  # The legacy backend does not yet receive a trusted, edge-overwritten client
-  # identity. The #714 process-local limiter would collapse all Internet users
-  # into one 240/min bucket. #712 removes this exception while installing each
-  # split service's edge identity and independent capacity policy.
-  "TR_RATE_LIMIT_ENABLED=false"
+  "TR_RATE_LIMIT_ENABLED=true"
+  "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header"
+  "TR_RATE_LIMIT_IP_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_KEY_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_INTERNAL_PER_WINDOW=12000"
   "TR_SETTLE_PER_KEY_INFLIGHT_LIMIT=16"
   # One workspace's synchronous authorizes, settles and refunds on its single
   # credit row take turns inside each process, settles first, instead of
@@ -1637,7 +1661,6 @@ done
 # Idempotent: skip-if-exists on every step (NEG create, backend add).
 # Safe to re-run on every deploy.
 # ---------------------------------------------------------------------------
-LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
 LB_NEG_NAME="${LB_NEG_NAME:-trusted-router-control-neg}"
 
 attach_region_to_lb() {

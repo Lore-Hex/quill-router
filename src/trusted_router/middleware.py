@@ -699,7 +699,7 @@ async def _rate_limit_request(
 
     bearer = get_authorization_bearer(request)
     internal_token = request.headers.get("x-trustedrouter-internal-token")
-    source = normalized_client_identity(request, settings)
+    source = normalized_client_identity(request, settings, ingress=True)
     internal_path = path.startswith(("/internal/", "/v1/internal/"))
     trusted_internal = False
     if internal_path:
