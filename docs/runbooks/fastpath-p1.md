@@ -53,9 +53,13 @@ The load generator's machine is stopped between runs, and its account
 `fastpathctl` command of this page is run on a serving node. A run of at most
 128 a second can go from a serving node ("Each run"), and then nothing of
 this section is done. For a run from the machine the operator does this, and
-goes on only when a step has done what it says. If one has not, or the run is
-called off, remove whichever of step 3's bindings was made and stop the
-machine, as at the end of this section:
+goes on only when a step has done what it says. If one has not, remove
+whichever of step 3's bindings was made and stop the machine, as at the end of
+this section. A run that is called off once its load has started ends in this
+order, since the watch turns the workspace off with those bindings: stop the
+watch, see that `pgrep -a 'loadgen|fastpathwatch'` on the machine prints
+nothing, turn the workspace off from a serving node with `disable $WS`, and only
+then remove the bindings and stop the machine.
 
 1. **Start the machine**: a reviewed change that sets
    `local.fastpath_loadgen_running` to `true` in `infra/fastpath.tf`.
@@ -152,8 +156,9 @@ FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-r
    to the other's (`fast-admission-p1-results.md`).
 1. **On**, once the floor has been read from every front door.
    `/opt/fastpath/fastpathctl -database $DB enable $WS`. A watch that ends
-   with exit 1 could not take its first look: it started no load and leaves
-   the workspace on, so turn it off with `disable $WS` in the same way.
+   with exit 1 may have left the workspace on: turn it off with `disable $WS`
+   in the same way, and read what it printed. If it had started the
+   generator, the run is audited like any other.
 2. **The load, under the watch.** One command: the watch opens its reads
    and takes its first look, and only then starts the generator it is
    given after `-run`, so no load runs unwatched and `-max-spend` counts

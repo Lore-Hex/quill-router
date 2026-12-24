@@ -136,16 +136,21 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     enabled = commands.index("/opt/fastpath/fastpathctl -database $DB enable $WS")
     first, second = (commands.index(c) for c in granted)
     assert started < first < second < reads < views < commands.index(front) < enabled < commands.index(watch)
-    assert runbook.index("Then run the check of `/opt/fastpath/release`") < runbook.index(granted[0].split(" --instance")[0])
+    assert (runbook.index("systemctl is-system-running --wait")
+            < runbook.index("Then run the check of `/opt/fastpath/release`")
+            < runbook.index(granted[0].split(" --instance")[0]))
     before = " ".join(runbook[runbook.index("## Before a run"):runbook.index("## Each run")].split())
     for phrase in (
         "A run of at most 128 a second can go from a serving node (\"Each run\"), and then nothing of this section is done.",
-        "If one has not, or the run is called off, remove whichever of step 3's bindings was made and stop the machine",
+        "If one has not, remove whichever of step 3's bindings was made and stop the machine",
+        "stop the watch, see that `pgrep -a 'loadgen|fastpathwatch'` on the machine prints nothing, turn the workspace off"
+        " from a serving node with `disable $WS`, and only then remove the bindings and stop the machine.",
     ):
         assert phrase in before, phrase
     each = " ".join(runbook[runbook.index("## Each run"):].split())
     assert 'Stop if `echo "$FRONT"` shows nothing' in each
-    assert "A watch that ends with exit 1 could not take its first look: it started no load and leaves the workspace on" in each
+    assert "A watch that ends with exit 1 may have left the workspace on: turn it off with `disable $WS`" in each
+    assert "If it had started the generator, the run is audited like any other." in each
     assert max(override, role) < commands.index(watch)
     exercised = runbook.index("the stops P1 can produce are exercised once")
     raised = re.search(r"raises\s+`-rate` by a step", runbook)
@@ -167,10 +172,11 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
 
 
 def _active_terraform(text: str) -> str:
-    """The configuration without its comments: a line's, and a block's, which
-    can leave every line in place and none of them in force."""
-    text = re.sub(r"^\s*/\*.*?\*/", "", text, flags=re.M | re.S)
-    return re.sub(r"^\s*(#|//).*$", "", text, flags=re.M)
+    """The configuration without its comments, wherever one begins: a block's can
+    leave every line in place and none of them in force. A comment's sign in a
+    string or a heredoc is text."""
+    kept = r'<<-?\s*(?P<end>\w+)\n.*?\n\s*(?P=end)\b|"(?:\\.|[^"\\\n])*"'
+    return re.sub(rf"(?P<kept>{kept})|/\*.*?\*/|(?:#|//)[^\n]*", lambda m: m["kept"] or "", text, flags=re.S)
 
 
 def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
