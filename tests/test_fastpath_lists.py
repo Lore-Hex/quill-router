@@ -227,6 +227,46 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         assert settings.fastpath_covers(workspace) and settings.fastpath_marks_settles_of(workspace)
 
 
+@pytest.mark.parametrize(
+    ("step", "marks", "refused"),
+    [
+        (r"^4\. Set `TR_FASTPATH_MARKED_HEARTBEATS=false`.*?(?=^5\. )", ("HEARTBEAT",), ("TR_FASTPATH_EDGE_HEARTBEATS",)),
+        (r"^5\. A router does not start with.*?(?=\s+in `scripts/deploy/rollout\.sh`)", ("HEARTBEAT", "SETTLE"),
+         ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_MARKED_HEARTBEATS")),
+    ],
+    ids=["step-12", "step-8"],
+)
+def test_a_way_back_leaves_settings_that_a_router_starts_with(
+    monkeypatch: pytest.MonkeyPatch, step: str, marks: tuple[str, ...], refused: tuple[str, ...],
+) -> None:
+    """The runbook names every switch that goes off with the marks, or before
+    them: one left on is refused at the start, in every region."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    [text] = re.findall(step, runbook, re.M | re.S)
+    off = set(re.findall(r"`(TR_FASTPATH_[A-Z_]+)(?:=false)?`", text))
+    assert set(refused) < off
+    for name in list(os.environ):
+        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
+            monkeypatch.delenv(name)
+    for name, value in _every_region().items():
+        monkeypatch.setenv(name, "false" if name in off else value)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        monkeypatch.setenv(name, "true")
+    for mark in marks:
+        monkeypatch.setenv(f"TR_FASTPATH_{mark}_MARK_WORKSPACES", "")
+        monkeypatch.setenv(f"TR_FASTPATH_{mark}_MARK_PERCENT", "0")
+
+    def start() -> Settings:
+        return Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+
+    start()
+    for name in refused:
+        monkeypatch.setenv(name, "true")
+        with pytest.raises(ValueError, match="require fastpath_"):
+            start()
+        monkeypatch.setenv(name, "false")
+
+
 def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:
     """The settle drain's worker is deployed after the routers, and copies the
     marks from a serving router in one spelling alone

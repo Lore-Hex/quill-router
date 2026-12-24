@@ -969,7 +969,8 @@ ENV_VARS=(
   # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
   # settings. Way back: empty the second-mark list and set the percent to 0
   # first, wait for every live second-marked stream to finish (up to 2 h 20
-  # min), then set this literal to false here and in the tests that hold it
+  # min), then set this literal and TR_FASTPATH_EDGE_HEARTBEATS below, which
+  # needs it, to false here and in the tests that hold them
   # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
   # together, and deploy every region before any node goes back below that
   # release. While nobody has been second-marked, the wait is none.
