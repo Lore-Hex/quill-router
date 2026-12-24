@@ -776,7 +776,8 @@ terminal's origin, and the auditor writes it on the authorization's row, in
 `settle_origins`: the winner's first, then every other origin the staged
 record had merged when the auditor read it (its `origins`). An origin merged
 after that is a retry's after the win: the stager counts it and the row
-does not keep it, since the gates need the winner's (§8). So the same
+does not keep it, since what is read of a row is its winner's: the settle
+writer checks it when it writes a settle again. So the same
 settle's bytes, from the same stored intent that keeps its provider's name, are
 the same from every path, and
 every winning settle keeps where it came from.
@@ -1822,11 +1823,13 @@ difference:
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
 - Step 10 compares the answer, the charge and the full record for every marked
-  `async-v1` settle with a live ticket. Every other marked settle the lease
-  says won is accounted for by its winning origin, kept on its row (§4.3), and
-  by the edge's count of what it passed through and why. An unmarked row is
-  Python's to write, keeps no origin, and is counted apart, by why the edge
-  passed it through.
+  `async-v1` settle with a live ticket. Every other settle, of a marked row or
+  an unmarked one, is Python's to answer in step 10 and in step 11 alike. The
+  edge counts those it passes through: by its wire, and by why if it is of the
+  `async-v1` wire and has no boot header. They are not held against the
+  winners in the lease's books: a settle can also reach Python past the edge,
+  which says nothing of an answer that the edge would give. A marked row keeps
+  its winning origin (§4.3), and what was recorded is checked as in step 7.
 - Step 12's gate compares the owner's word on a heartbeat with the row's,
   for the rules the owner takes over in step 9 and no others (§5.2, item 2:
   sequence and replay, counts never falling, the endpoint, the first
