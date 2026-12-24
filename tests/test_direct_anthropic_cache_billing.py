@@ -18,9 +18,23 @@ from trusted_router.catalog_data import Model, PriceTier
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import token_cost_microdollars
-from trusted_router.provider_adapters import anthropic_chat
-from trusted_router.provider_streaming import record_anthropic_stream_payload
-from trusted_router.provider_types import ProviderResult, ProviderStreamState
+from trusted_router.provider_adapters import (
+    anthropic_chat,
+    gemini_chat,
+    openai_compatible_chat,
+)
+from trusted_router.provider_streaming import (
+    record_anthropic_stream_payload,
+    record_gemini_stream_payload,
+    record_openai_stream_payload,
+)
+from trusted_router.provider_types import (
+    ProviderResult,
+    ProviderStreamState,
+    estimate_tokens_from_text,
+)
+from trusted_router.routes.helpers import cost_microdollars
+from trusted_router.services.inference import _estimate_reserve
 from trusted_router.storage import STORE
 from trusted_router.typed_balance import live_credit_summary
 
@@ -30,7 +44,8 @@ def _live_client_and_key(tmp_path: Path) -> tuple[TestClient, dict[str, Any]]:
     key_file.write_text(
         "ANTHROPIC_API_KEY=anthropic-test-key\n"
         "OPENAI_API_KEY=openai-test-key\n"
-        "GEMINI_API_KEY=gemini-test-key\n",
+        "GEMINI_API_KEY=gemini-test-key\n"
+        "KIMI_API_KEY=kimi-test-key\n",
         encoding="utf-8",
     )
     app = create_app(
@@ -65,32 +80,37 @@ def _gateway_settle(
     key: dict[str, Any],
     model_id: str,
     *,
-    actual_input_tokens: int,
+    actual_input_tokens: int | None,
     actual_output_tokens: int,
     cache_read_input_tokens: int = 0,
     cache_creation_input_tokens: int = 0,
     cache_creation_1h_input_tokens: int = 0,
+    provider: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
+    authorize_body: dict[str, Any] = {
+        "api_key_hash": key["hash"],
+        "model": model_id,
+        "estimated_input_tokens": 10_000,
+        "max_output_tokens": 1_000,
+    }
+    if provider is not None:
+        authorize_body["provider"] = provider
     authorize = client.post(
         "/v1/internal/gateway/authorize",
-        json={
-            "api_key_hash": key["hash"],
-            "model": model_id,
-            "estimated_input_tokens": 10_000,
-            "max_output_tokens": 1_000,
-        },
+        json=authorize_body,
     )
     assert authorize.status_code == 200, authorize.text
     auth = authorize.json()["data"]
     settle_body: dict[str, Any] = {
         "authorization_id": auth["authorization_id"],
-        "actual_input_tokens": actual_input_tokens,
         "actual_output_tokens": actual_output_tokens,
         "cache_read_input_tokens": cache_read_input_tokens,
         "cache_creation_input_tokens": cache_creation_input_tokens,
         "request_id": f"gw-{auth['authorization_id']}",
         "elapsed_seconds": 1.0,
     }
+    if actual_input_tokens is not None:
+        settle_body["actual_input_tokens"] = actual_input_tokens
     if cache_creation_1h_input_tokens:
         settle_body["cache_creation_1h_input_tokens"] = cache_creation_1h_input_tokens
     settle = client.post("/v1/internal/gateway/settle", json=settle_body)
@@ -363,14 +383,26 @@ def test_direct_anthropic_whole_answer_matches_gateway_settle(
     assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == raw_input + 6081 + 2000
     assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 6081
     assert direct_gen.tokens_completion == 6
+    body = resp.json()
     if route_path == "/v1/chat/completions":
-        body = resp.json()
         assert body["usage"]["prompt_tokens"] == raw_input + 6081 + 2000
         assert body["usage"]["prompt_tokens_details"] == {"cached_tokens": 6081}
+    else:
+        clamped_1h = min(raw_one_hour, 2000)
+        assert body["usage"] == {
+            "input_tokens": raw_input,
+            "output_tokens": 6,
+            "cache_read_input_tokens": 6081,
+            "cache_creation_input_tokens": 2000,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 2000 - clamped_1h,
+                "ephemeral_1h_input_tokens": clamped_1h,
+            },
+        }
 
 
 @pytest.mark.parametrize(
-    ("start_usage", "delta_usage", "expected"),
+    ("start_usage", "delta_usage", "raw_state_1h", "expected"),
     [
         (
             {
@@ -390,6 +422,7 @@ def test_direct_anthropic_whole_answer_matches_gateway_settle(
                     "ephemeral_1h_input_tokens": 800,
                 },
             },
+            800,
             (14, 6, 6081, 2000, 800),
         ),
         (
@@ -404,16 +437,39 @@ def test_direct_anthropic_whole_answer_matches_gateway_settle(
                 "output_tokens": 6,
                 "cache_creation_input_tokens": 1000,
             },
+            1500,
             (14, 6, 6081, 1000, 1000),
         ),
+        (
+            {
+                "input_tokens": 14,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 6081,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 0,
+                    "ephemeral_1h_input_tokens": 800,
+                },
+            },
+            {
+                "output_tokens": 6,
+                "cache_creation_input_tokens": 2000,
+            },
+            800,
+            (14, 6, 6081, 2000, 800),
+        ),
     ],
-    ids=["delta_updates_all_cache_fields", "delta_clamps_prior_1h_to_lower_creation"],
+    ids=[
+        "delta_updates_all_cache_fields",
+        "delta_clamps_prior_1h_to_lower_creation",
+        "one_hour_in_start_total_in_delta",
+    ],
 )
 def test_anthropic_stream_message_delta_updates_cache_counts_and_billing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     start_usage: dict[str, Any],
     delta_usage: dict[str, Any],
+    raw_state_1h: int,
     expected: tuple[int, int, int, int, int],
 ) -> None:
     expected_in, expected_out, expected_read, expected_create, expected_1h = expected
@@ -437,7 +493,8 @@ def test_anthropic_stream_message_delta_updates_cache_counts_and_billing(
     assert state.output_tokens == expected_out
     assert state.cached_input_tokens == expected_read
     assert state.cache_creation_input_tokens == expected_create
-    assert state.cache_creation_1h_input_tokens == expected_1h
+    # State keeps the reported 1-hour subset until to_result() clamps it to total writes.
+    assert state.cache_creation_1h_input_tokens == raw_state_1h
     result = state.to_result()
     assert result.cached_input_tokens == expected_read
     assert result.cache_creation_input_tokens == expected_create
@@ -611,11 +668,14 @@ async def test_provider_types_and_anthropic_chat_clamp_1h_cache_writes(
         request_id="req_clamp_state",
         input_tokens=14,
         output_tokens=6,
-        cache_creation_input_tokens=2000,
-        cache_creation_1h_input_tokens=3000,
+        cache_creation_input_tokens=0,
+        cache_creation_1h_input_tokens=800,
     )
-    assert clamped_state.cache_creation_1h_input_tokens == 2000
+    assert clamped_state.cache_creation_1h_input_tokens == 800
+    clamped_state.cache_creation_input_tokens = 2000
+    assert clamped_state.to_result().cache_creation_1h_input_tokens == 800
     clamped_state.cache_creation_1h_input_tokens = 3500
+    assert clamped_state.cache_creation_1h_input_tokens == 3500
     assert clamped_state.to_result().cache_creation_1h_input_tokens == 2000
 
     _install_fake_http(
@@ -644,7 +704,7 @@ async def test_provider_types_and_anthropic_chat_clamp_1h_cache_writes(
     assert chat_result.cache_creation_1h_input_tokens == 2000
 
 
-def test_direct_openai_compatible_stream_cached_tokens_priced_as_before(
+def test_direct_openai_stream_cached_charge_unchanged_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -732,7 +792,7 @@ def test_direct_openai_compatible_stream_cached_tokens_priced_as_before(
     assert direct_gen.tokens_completion == 50
 
 
-def test_direct_gemini_stream_cached_tokens_priced_as_before(
+def test_direct_gemini_stream_cached_charge_unchanged_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -823,3 +883,638 @@ def test_direct_gemini_stream_cached_tokens_priced_as_before(
     assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 1000
     assert direct_gen.cached_input_tokens == 900
     assert direct_gen.tokens_completion == 50
+
+
+@pytest.mark.parametrize("route_path", ["/v1/messages", "/v1/chat/completions"])
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_direct_anthropic_omitted_input_tokens_matches_gateway_settle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    stream: bool,
+) -> None:
+    model_id = "anthropic/claude-haiku-4.5"
+    client, key = _live_client_and_key(tmp_path)
+    prompt_4000_chars = "a" * 4000
+    request_id = f"msg_omitted_input_{'stream' if stream else 'whole'}"
+    if stream:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=_anthropic_sse_lines(
+                request_id=request_id,
+                start_usage={"cache_read_input_tokens": 1000},
+                delta_usage={"output_tokens": 1},
+            ),
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"cache_read_input_tokens": 1000, "output_tokens": 1},
+                "stop_reason": "end_turn",
+            },
+        )
+
+    before_usage = _credit_usage(key["workspace_id"])
+    payload = {
+        "model": model_id,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": prompt_4000_chars}],
+    }
+    if stream:
+        with client.stream(
+            "POST",
+            route_path,
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={**payload, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            b"".join(resp.iter_bytes())
+    else:
+        resp = client.post(
+            route_path,
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+        if route_path == "/v1/messages":
+            assert resp.json()["usage"] == {
+                "input_tokens": 0,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 1000,
+            }
+    after_usage = _credit_usage(key["workspace_id"])
+
+    direct_gen = _latest_direct_generation(request_id)
+    gw_cost, gw_gen = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=None,
+        actual_output_tokens=1,
+        cache_read_input_tokens=1000,
+    )
+    assert direct_gen.total_cost_microdollars == gw_cost
+    assert after_usage - before_usage == gw_cost
+    assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 1000
+    assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 1000
+    assert direct_gen.tokens_completion == 1
+
+
+@pytest.mark.parametrize("route_path", ["/v1/messages", "/v1/chat/completions"])
+@pytest.mark.parametrize("mode", ["whole", "stream_empty", "stream_delta_lowers_to_zero"])
+def test_direct_anthropic_reported_zero_counts_not_replaced_by_estimate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    mode: str,
+) -> None:
+    model_id = "anthropic/claude-haiku-4.5"
+    client, key = _live_client_and_key(tmp_path)
+    request_id = f"msg_zero_{mode}"
+    stream = mode != "whole"
+    if mode == "whole":
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "stop_reason": "end_turn",
+            },
+        )
+    elif mode == "stream_empty":
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=[
+                "event: message_start",
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": request_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "usage": {"input_tokens": 0, "output_tokens": 0},
+                        },
+                    }
+                ),
+                "event: message_stop",
+                'data: {"type":"message_stop"}',
+            ],
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=[
+                "event: message_start",
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": request_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "usage": {"input_tokens": 10, "output_tokens": 1},
+                        },
+                    }
+                ),
+                "event: message_delta",
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    }
+                ),
+                "event: message_stop",
+                'data: {"type":"message_stop"}',
+            ],
+        )
+
+    before_usage = _credit_usage(key["workspace_id"])
+    payload = {
+        "model": model_id,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello world"}],
+    }
+    if stream:
+        with client.stream(
+            "POST",
+            route_path,
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={**payload, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            b"".join(resp.iter_bytes())
+    else:
+        resp = client.post(
+            route_path,
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+    after_usage = _credit_usage(key["workspace_id"])
+
+    direct_gen = _latest_direct_generation(request_id)
+    gw_cost, gw_gen = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=0,
+        actual_output_tokens=0,
+    )
+    assert direct_gen.total_cost_microdollars == gw_cost == 0
+    assert after_usage - before_usage == 0
+    assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 0
+    assert direct_gen.tokens_completion == 0
+
+
+@pytest.mark.asyncio
+async def test_adapters_and_streams_keep_reported_zero_and_estimate_unreported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = {"messages": [{"role": "user", "content": "a" * 400}]}
+    _install_fake_http(
+        monkeypatch,
+        post_json={
+            "id": "chatcmpl_zero",
+            "choices": [{"message": {"content": "hello world"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+        },
+    )
+    openai_res = await openai_compatible_chat(
+        MODELS["openai/gpt-4.1-mini"],
+        request,
+        api_key="openai-test-key",
+        base_url="https://api.openai.com/v1",
+    )
+    assert openai_res.input_tokens == 0
+    assert openai_res.output_tokens == 0
+    assert openai_res.usage_estimated is False
+
+    _install_fake_http(
+        monkeypatch,
+        post_json={
+            "candidates": [{"content": {"parts": [{"text": "hello world"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0},
+        },
+    )
+    gemini_res = await gemini_chat(
+        MODELS["google/gemini-2.5-flash"],
+        request,
+        api_key="gemini-test-key",
+    )
+    assert gemini_res.input_tokens == 0
+    assert gemini_res.output_tokens == 0
+    assert gemini_res.usage_estimated is False
+
+    openai_state = ProviderStreamState(provider_name="OpenAI", request_id="o", input_tokens=100)
+    record_openai_stream_payload(
+        openai_state,
+        {
+            "choices": [{"delta": {"content": "hello world"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+        },
+    )
+    assert openai_state.to_result().input_tokens == 0
+    assert openai_state.to_result().output_tokens == 0
+
+    gemini_state = ProviderStreamState(provider_name="Gemini", request_id="g", input_tokens=100)
+    record_gemini_stream_payload(
+        gemini_state,
+        {
+            "candidates": [{"content": {"parts": [{"text": "hello world"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0},
+        },
+    )
+    assert gemini_state.to_result().input_tokens == 0
+    assert gemini_state.to_result().output_tokens == 0
+
+    # No event gave output_tokens, so to_result() falls back to estimating output from text.
+    missing_out_state = ProviderStreamState(
+        provider_name="Anthropic", request_id="a", input_tokens=100
+    )
+    record_anthropic_stream_payload(
+        missing_out_state,
+        {"type": "message_start", "message": {"id": "msg_no_out", "usage": {"input_tokens": 14}}},
+    )
+    record_anthropic_stream_payload(
+        missing_out_state,
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hello world"}},
+    )
+    missing_out_result = missing_out_state.to_result()
+    assert missing_out_result.input_tokens == 14
+    assert missing_out_result.output_tokens == estimate_tokens_from_text("hello world")
+
+
+def test_reserve_estimates_and_embeddings_cost_unchanged_without_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    embed_model = MODELS["openai/text-embedding-3-small"]
+    assert cost_microdollars(embed_model, 1, 0) == 0
+    assert cost_microdollars(embed_model, 23, 0) == 0
+    assert cost_microdollars(embed_model, 24, 0) == 1
+
+    gpt_oss = MODELS["openai/gpt-oss-20b"]
+    assert cost_microdollars(gpt_oss, 1, 1) == 0
+    assert (
+        _estimate_reserve(
+            {"messages": [{"role": "user", "content": "a"}], "max_tokens": 1},
+            gpt_oss,
+            input_estimate=1,
+        )
+        == 0
+    )
+
+    client, key = _live_client_and_key(tmp_path)
+    for token_count, expected_cost in ((1, 0), (23, 0), (24, 1)):
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "object": "list",
+                "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+                "usage": {"prompt_tokens": token_count, "total_tokens": token_count},
+            },
+        )
+        before_usage = _credit_usage(key["workspace_id"])
+        resp = client.post(
+            "/v1/embeddings",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={"model": embed_model.id, "input": "a" * (token_count * 4)},
+        )
+        assert resp.status_code == 200, resp.text
+        after_usage = _credit_usage(key["workspace_id"])
+        generation = STORE.get_generation(resp.json()["trustedrouter"]["generation_id"])
+        assert generation is not None
+        assert generation.total_cost_microdollars == expected_cost
+        assert after_usage - before_usage == expected_cost
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_direct_chat_actual_cost_applies_one_microdollar_floor_like_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    model_id = "openai/tiny-chat-fixture"
+    tier = PriceTier(None, 1_000, 1_000, None)
+    fixture_model = Model(
+        id=model_id,
+        name="Tiny Chat Fixture",
+        provider="openai",
+        context_length=131_072,
+        prepaid_available=True,
+        prompt_price_microdollars_per_million_tokens=1_000,
+        completion_price_microdollars_per_million_tokens=1_000,
+        published_prompt_price_microdollars_per_million_tokens=1_000,
+        published_completion_price_microdollars_per_million_tokens=1_000,
+        price_tiers=(tier,),
+        published_price_tiers=(tier,),
+    )
+    serve_on_fixture_route(
+        monkeypatch,
+        model_id,
+        "openai",
+        author="openai",
+        model=fixture_model,
+        prompt_price_microdollars_per_million_tokens=1_000,
+        completion_price_microdollars_per_million_tokens=1_000,
+        price_tiers=(tier,),
+        published_price_tiers=(tier,),
+    )
+    assert _estimate_reserve({"max_tokens": 1}, fixture_model, input_estimate=1) == 0
+
+    client, key = _live_client_and_key(tmp_path)
+    request_id = f"chatcmpl_tiny_{'stream' if stream else 'whole'}"
+    if stream:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=[
+                "data: "
+                + json.dumps(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                    }
+                ),
+                "data: [DONE]",
+            ],
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "choices": [{"message": {"content": "x"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    before_usage = _credit_usage(key["workspace_id"])
+    payload = {
+        "model": model_id,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "a"}],
+    }
+    if stream:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={**payload, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            b"".join(resp.iter_bytes())
+    else:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+    after_usage = _credit_usage(key["workspace_id"])
+
+    direct_gen = _latest_direct_generation(request_id)
+    gw_cost, _ = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=1,
+        actual_output_tokens=1,
+    )
+    assert direct_gen.total_cost_microdollars == gw_cost == 1
+    assert after_usage - before_usage == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_direct_inclusive_cached_exceeding_input_matches_gateway_settle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    model_id = "openai/gpt-4.1-mini"
+    client, key = _live_client_and_key(tmp_path)
+    request_id = f"chatcmpl_excess_cached_{'stream' if stream else 'whole'}"
+    usage = {
+        "prompt_tokens": 100,
+        "completion_tokens": 1,
+        "prompt_tokens_details": {"cached_tokens": 200},
+    }
+    if stream:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=[
+                "data: "
+                + json.dumps(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": "gpt-4.1-mini",
+                        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    }
+                ),
+                "data: [DONE]",
+            ],
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+
+    before_usage = _credit_usage(key["workspace_id"])
+    payload = {
+        "model": model_id,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    if stream:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={**payload, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            b"".join(resp.iter_bytes())
+    else:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+    after_usage = _credit_usage(key["workspace_id"])
+
+    direct_gen = _latest_direct_generation(request_id)
+    gw_cost, gw_gen = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=100,
+        actual_output_tokens=1,
+        cache_read_input_tokens=200,
+    )
+    capped_cost = cost_microdollars(MODELS[model_id], 100, 1, cached_input_tokens=200)
+    assert gw_cost > capped_cost
+    assert direct_gen.total_cost_microdollars == gw_cost
+    assert after_usage - before_usage == gw_cost
+    assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 100
+    assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 200
+    assert direct_gen.tokens_completion == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+def test_direct_kimi_prices_serving_endpoint_tariff_matching_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    model_id = "moonshotai/kimi-k2.6"
+    model = MODELS[model_id]
+    endpoint = endpoint_for_id(f"{model_id}@kimi/prepaid")
+    assert endpoint is not None
+    client, key = _live_client_and_key(tmp_path)
+    request_id = f"chatcmpl_kimi_ep_{'stream' if stream else 'whole'}"
+    usage = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 1,
+        "prompt_tokens_details": {"cached_tokens": 1000},
+    }
+    if stream:
+        _install_fake_http(
+            monkeypatch,
+            stream_lines=[
+                "data: "
+                + json.dumps(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": "kimi-k2.6",
+                        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    }
+                ),
+                "data: [DONE]",
+            ],
+        )
+    else:
+        _install_fake_http(
+            monkeypatch,
+            post_json={
+                "id": request_id,
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+
+    before_usage = _credit_usage(key["workspace_id"])
+    payload = {
+        "model": model_id,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    if stream:
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json={**payload, "stream": True},
+        ) as resp:
+            assert resp.status_code == 200
+            b"".join(resp.iter_bytes())
+    else:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"authorization": f"Bearer {key['secret']}"},
+            json=payload,
+        )
+        assert resp.status_code == 200, resp.text
+    after_usage = _credit_usage(key["workspace_id"])
+
+    direct_gen = _latest_direct_generation(request_id)
+    gw_cost, gw_gen = _gateway_settle(
+        client,
+        key,
+        model_id,
+        actual_input_tokens=1000,
+        actual_output_tokens=1,
+        cache_read_input_tokens=1000,
+        provider={"only": ["kimi"]},
+    )
+    assert direct_gen.total_cost_microdollars == gw_cost
+    assert after_usage - before_usage == gw_cost
+    assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 1000
+    assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 1000
+    if endpoint.price_tiers != model.price_tiers:
+        assert direct_gen.total_cost_microdollars != cost_microdollars(
+            model, 1000, 1, cached_input_tokens=1000
+        )
+
+
+def test_direct_falls_back_to_model_tariff_when_serving_endpoint_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id = "openai/direct-no-endpoint-fixture"
+    tier = PriceTier(None, 422_000, 1_688_000, 105_500)
+    fixture_model = Model(
+        id=model_id,
+        name="No Endpoint Fixture",
+        provider="openai",
+        context_length=8192,
+        prepaid_available=True,
+        prompt_price_microdollars_per_million_tokens=422_000,
+        completion_price_microdollars_per_million_tokens=1_688_000,
+        published_prompt_price_microdollars_per_million_tokens=422_000,
+        published_completion_price_microdollars_per_million_tokens=1_688_000,
+        price_tiers=(tier,),
+        published_price_tiers=(tier,),
+    )
+    monkeypatch.setitem(MODELS, model_id, fixture_model)
+    assert endpoint_for_id(f"{model_id}@openai/prepaid") is None
+
+    client, key = _live_client_and_key(tmp_path)
+    _install_fake_http(
+        monkeypatch,
+        post_json={
+            "id": "chatcmpl_no_ep_fallback",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 1,
+                "prompt_tokens_details": {"cached_tokens": 200},
+            },
+        },
+    )
+    resp = client.post(
+        "/v1/chat/completions",
+        headers={"authorization": f"Bearer {key['secret']}"},
+        json={
+            "model": model_id,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    direct_gen = _latest_direct_generation("chatcmpl_no_ep_fallback")
+    assert direct_gen.total_cost_microdollars == 23

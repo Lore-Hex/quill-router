@@ -54,6 +54,8 @@ class ProviderStreamState:
     tool_calls: list[dict[str, Any]] | None = None
     cache_creation_input_tokens: int = 0
     cache_creation_1h_input_tokens: int = 0
+    input_tokens_reported: bool = False
+    output_tokens_reported: bool = False
 
     def __post_init__(self) -> None:
         if self.text_parts is None:
@@ -61,10 +63,8 @@ class ProviderStreamState:
         if self.started_at == 0.0:
             self.started_at = time.monotonic()
         self.cache_creation_input_tokens = max(self.cache_creation_input_tokens, 0)
-        self.cache_creation_1h_input_tokens = min(
-            max(self.cache_creation_1h_input_tokens, 0),
-            self.cache_creation_input_tokens,
-        )
+        # Keep the reported 1-hour subset unclamped until to_result() builds the final usage.
+        self.cache_creation_1h_input_tokens = max(self.cache_creation_1h_input_tokens, 0)
 
     def record_text(self, text: str) -> None:
         if text:
@@ -76,9 +76,12 @@ class ProviderStreamState:
     def to_result(self) -> ProviderResult:
         assert self.text_parts is not None
         text = "".join(self.text_parts)
-        output_tokens = self.output_tokens or estimate_tokens_from_text(text)
-        if not self.output_tokens and self.reasoning_tokens:
-            output_tokens += self.reasoning_tokens
+        if self.output_tokens_reported or self.output_tokens:
+            output_tokens = max(self.output_tokens, 0)
+        else:
+            output_tokens = estimate_tokens_from_text(text)
+            if self.reasoning_tokens:
+                output_tokens += self.reasoning_tokens
         cache_creation_tokens = max(self.cache_creation_input_tokens, 0)
         cache_creation_1h_tokens = min(
             max(self.cache_creation_1h_input_tokens, 0),

@@ -157,6 +157,15 @@ class ProviderClient:
         self.key_file = key_file
         self.live = live
 
+    def uses_live_provider(self, model: Model) -> bool:
+        if not self.live:
+            return False
+        return (
+            model.provider in OPENAI_COMPATIBLE_PROVIDERS
+            or model.provider in {"anthropic", "google-ai-studio"}
+            or (model.provider == "google-vertex" and is_vertex_openai_model(model))
+        )
+
     async def chat(self, model: Model, request: dict[str, Any]) -> ProviderResult:
         provider = PROVIDERS[model.provider]
         if self.live:
@@ -358,6 +367,12 @@ class ProviderClient:
         state.provider_name = result.provider_name
         state.input_tokens = result.input_tokens
         state.output_tokens = result.output_tokens
+        state.input_tokens_reported = not result.usage_estimated
+        state.output_tokens_reported = not result.usage_estimated
+        state.cached_input_tokens = result.cached_input_tokens
+        state.reasoning_tokens = result.reasoning_tokens
+        state.cache_creation_input_tokens = result.cache_creation_input_tokens
+        state.cache_creation_1h_input_tokens = result.cache_creation_1h_input_tokens
         state.finish_reason = result.finish_reason
         state.usage_estimated = result.usage_estimated
         state.elapsed_seconds = result.elapsed_seconds
@@ -382,6 +397,12 @@ class ProviderClient:
         state.provider_name = result.provider_name
         state.input_tokens = result.input_tokens
         state.output_tokens = result.output_tokens
+        state.input_tokens_reported = not result.usage_estimated
+        state.output_tokens_reported = not result.usage_estimated
+        state.cached_input_tokens = result.cached_input_tokens
+        state.reasoning_tokens = result.reasoning_tokens
+        state.cache_creation_input_tokens = result.cache_creation_input_tokens
+        state.cache_creation_1h_input_tokens = result.cache_creation_1h_input_tokens
         state.finish_reason = result.finish_reason
         state.usage_estimated = result.usage_estimated
         state.elapsed_seconds = result.elapsed_seconds

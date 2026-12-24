@@ -346,6 +346,7 @@ def register_inference_routes(router: APIRouter) -> None:
                 result=result,
                 model_id=model.id,
                 generation_id=generation.id,
+                generation=generation,
             )
         )
 
@@ -372,10 +373,15 @@ def _chat_completion_envelope(
     }
     if extra_tr_block:
         tr_block.update(extra_tr_block)
+    prompt_tokens = (
+        generation.tokens_prompt
+        if generation is not None
+        else result.input_tokens
+    )
     usage: dict[str, Any] = {
-        "prompt_tokens": result.input_tokens,
+        "prompt_tokens": prompt_tokens,
         "completion_tokens": result.output_tokens,
-        "total_tokens": result.input_tokens + result.output_tokens,
+        "total_tokens": prompt_tokens + result.output_tokens,
     }
     cached_tokens = _known_positive_int(
         getattr(result, "cached_input_tokens", 0),
@@ -447,6 +453,25 @@ def _anthropic_messages_envelope(
     generation_id: str,
 ) -> dict[str, Any]:
     """Anthropic `/v1/messages` shape."""
+    usage: dict[str, Any] = {
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
+    }
+    cache_read = _known_positive_int(getattr(result, "cached_input_tokens", 0))
+    if cache_read:
+        usage["cache_read_input_tokens"] = cache_read
+    cache_creation = _known_positive_int(getattr(result, "cache_creation_input_tokens", 0))
+    if cache_creation:
+        usage["cache_creation_input_tokens"] = cache_creation
+        cache_creation_1h = min(
+            _known_positive_int(getattr(result, "cache_creation_1h_input_tokens", 0)),
+            cache_creation,
+        )
+        if cache_creation_1h:
+            usage["cache_creation"] = {
+                "ephemeral_5m_input_tokens": cache_creation - cache_creation_1h,
+                "ephemeral_1h_input_tokens": cache_creation_1h,
+            }
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
@@ -455,10 +480,7 @@ def _anthropic_messages_envelope(
         "content": [{"type": "text", "text": result.text}],
         "stop_reason": result.finish_reason,
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": result.input_tokens,
-            "output_tokens": result.output_tokens,
-        },
+        "usage": usage,
         "trustedrouter": {"generation_id": generation_id, "content_stored": False},
     }
 
@@ -468,8 +490,14 @@ def _responses_api_envelope(
     result: Any,
     model_id: str,
     generation_id: str,
+    generation: Any | None = None,
 ) -> dict[str, Any]:
     """OpenAI `/v1/responses` shape."""
+    prompt_tokens = (
+        generation.tokens_prompt
+        if generation is not None
+        else result.input_tokens
+    )
     return {
         "id": f"resp_{uuid.uuid4().hex}",
         "object": "response",
@@ -494,9 +522,9 @@ def _responses_api_envelope(
             }
         ],
         "usage": {
-            "input_tokens": result.input_tokens,
+            "input_tokens": prompt_tokens,
             "output_tokens": result.output_tokens,
-            "total_tokens": result.input_tokens + result.output_tokens,
+            "total_tokens": prompt_tokens + result.output_tokens,
         },
         "trustedrouter": {"generation_id": generation_id, "content_stored": False},
     }

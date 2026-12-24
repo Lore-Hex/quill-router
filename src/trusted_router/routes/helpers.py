@@ -115,7 +115,7 @@ def cost_microdollars(
     )
     cache_creation_1h_rate = CACHE_WRITE_1H_MULTIPLIER * prompt_rate
     request_fee = model.request_price_microdollars
-    cost = (
+    return (
         request_fee
         + token_cost_microdollars(uncached_input_tokens, prompt_rate)
         + token_cost_microdollars(cached_read_tokens, cached_rate)
@@ -123,15 +123,6 @@ def cost_microdollars(
         + token_cost_microdollars(cache_creation_1h_tokens, cache_creation_1h_rate)
         + token_cost_microdollars(output_tokens, completion_rate)
     )
-    positive = (
-        request_fee > 0
-        or (uncached_input_tokens > 0 and prompt_rate > 0)
-        or (output_tokens > 0 and completion_rate > 0)
-        or (cached_read_tokens > 0 and cached_rate > 0)
-        or (cache_creation_5m_tokens > 0 and cache_creation_rate > 0)
-        or (cache_creation_1h_tokens > 0 and cache_creation_1h_rate > 0)
-    )
-    return max(cost, 1) if positive else 0
 
 
 def integer_body_field(
