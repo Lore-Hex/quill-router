@@ -67,6 +67,30 @@ if(catalogTable){
   });
  });
 }
+// "Newest models" scrolls sideways. Arrows appear only when there is more to see. Reaching an
+// end dims its arrow without disabling it, so keyboard focus stays put.
+const newestRow=$('#newest-models-row');
+if(newestRow){
+ const steps=$$('[data-newest-step]');
+ const ended=step=>step<0?newestRow.scrollLeft<4:newestRow.scrollLeft+newestRow.clientWidth>newestRow.scrollWidth-4;
+ const sync=()=>steps.forEach(button=>{
+  button.hidden=newestRow.scrollWidth<=newestRow.clientWidth;
+  button.setAttribute('aria-disabled',String(ended(Number(button.dataset.newestStep))));
+ });
+ steps.forEach(button=>button.addEventListener('click',()=>{
+  const step=Number(button.dataset.newestStep);
+  if(ended(step))return;
+  const card=$('li:last-child',newestRow).offsetWidth;
+  const smooth=!matchMedia('(prefers-reduced-motion:reduce)').matches;
+  newestRow.scrollBy({left:step*card*Math.max(1,Math.floor(newestRow.clientWidth/card)-1),behavior:smooth?'smooth':'auto'});
+ }));
+ // Once per page view, so the count is visitors who looked past the first cards.
+ let scrolled=false;
+ newestRow.addEventListener('scroll',()=>{sync();if(!scrolled&&newestRow.scrollLeft>40){scrolled=true;track('home.newest_models_scrolled');}},{passive:true});
+ newestRow.addEventListener('click',event=>{if(event.target.closest('[data-newest-model]'))track('home.newest_model_opened');});
+ addEventListener('resize',sync);
+ sync();
+}
 $$('[data-alias]').forEach(button=>button.addEventListener('click',async()=>{
  if(await copyText(button.dataset.alias,button)){
   feedback('Copied '+button.dataset.alias);

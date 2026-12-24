@@ -59,6 +59,44 @@ const scenarios = () => {
     await expect(signin.getByRole("button", { name: "Continue with MetaMask" })).toBeVisible();
   });
 
+  test("newest models scroll sideways inside their own row", async ({ page, isMobile }) => {
+    const events = [];
+    await page.route("**/analytics/events", (route) => {
+      events.push(route.request().postDataJSON().event);
+      return route.fulfill({ status: 204 });
+    });
+    await page.goto("/");
+    const section = page.locator("#newest-models");
+    // The picks leave 60 days after listing, so the section may be gone when this runs.
+    test.skip(await section.count() === 0, "no current picks");
+    const row = section.locator(".trn-row");
+    await row.scrollIntoViewIfNeeded();
+    expect(await row.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const next = section.getByRole("button", { name: "More models" });
+    const previous = section.getByRole("button", { name: "Previous models" });
+    if (isMobile) {
+      await expect(next).toBeHidden();
+      await row.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+    } else {
+      await expect(previous).toHaveAttribute("aria-disabled", "true");
+      for (let i = 0; i < 6 && await next.getAttribute("aria-disabled") !== "true"; i += 1) {
+        const before = await row.evaluate((el) => el.scrollLeft);
+        await next.click();
+        await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(before);
+        await page.waitForTimeout(600);
+      }
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await expect(next).toBeFocused();
+      await expect(previous).toHaveAttribute("aria-disabled", "false");
+    }
+    await expect(section.locator("li").last()).toBeInViewport({ ratio: 0.9 });
+    await expect.poll(() => events.filter((name) => name === "home.newest_models_scrolled").length).toBe(1);
+    await section.locator("[data-newest-model]").last().click();
+    await expect(page).toHaveURL(/\/models\//);
+    expect(events).toContain("home.newest_model_opened");
+  });
+
   test("responsive navigation and customer disclosure remain usable", async ({ page, isMobile }) => {
     await page.goto("/");
     const customer = page.locator(".customer-details");
