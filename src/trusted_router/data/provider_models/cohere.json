@@ -3,7 +3,7 @@
   "provider": "cohere",
   "source": "https://docs.cohere.com/docs/cohere-embed",
   "pricing_source": "https://cohere.com/pricing",
-  "generated_at": "2026-12-24T11:24:16Z",
+  "generated_at": "2026-12-24T13:48:07Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10,
   "models": [
