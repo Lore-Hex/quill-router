@@ -225,7 +225,8 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                 if not isinstance(entry, dict):
                     return UNREADABLE
                 link = entry.get("backendService")
-                weight = entry.get("weight")
+                # The API leaves a weight of 0 out of what it answers.
+                weight = entry.get("weight", 0)
                 if not isinstance(link, str) or not link or type(weight) is not int or weight < 0:
                     return UNREADABLE
                 total_weight += weight

@@ -1505,7 +1505,15 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
 ZONE_IG = "https://compute/projects/p/zones/{}/instanceGroups/tr-fastpath-17-edge"
 
 
-def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
+def _split_url_map(c1_weight: int, edge_weight: int, *, zero_left_out: bool = True) -> dict:
+    """As the live map is read, a weight of 0 is left out."""
+    weighted: list[dict[str, object]] = [
+        {"backendService": f"https://compute/projects/p/global/backendServices/{name}", "weight": weight}
+        for name, weight in (
+            ("trusted-router-control-terminal-c1-backend", c1_weight), ("tr-fastpath-edge-backend", edge_weight))
+    ]
+    if zero_left_out:
+        weighted = [{key: value for key, value in entry.items() if value != 0} for entry in weighted]
     return {
         "hostRules": [
             {"hosts": ["trustedrouter.com", "www.trustedrouter.com"], "pathMatcher": "trusted-router-service-surfaces"},
@@ -1517,18 +1525,16 @@ def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
              "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
             {"paths": ["/internal/gateway/settle"], "routeAction": {
                 "timeout": {"seconds": 24},
-                "weightedBackendServices": [
-                    {"backendService": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend", "weight": c1_weight},
-                    {"backendService": "https://compute/projects/p/global/backendServices/tr-fastpath-edge-backend", "weight": edge_weight},
-                ],
+                "weightedBackendServices": weighted,
             }},
         ]}],
     }
 
 
+@pytest.mark.parametrize("zero_left_out", [True, False], ids=["zero-left-out", "zero-written"])
 @pytest.mark.parametrize(("c1_weight", "edge_weight"), [(100, 0), (95, 5), (50, 50), (0, 100)])
 def test_live_split_settle_route_stays_conclusive_at_any_weight(
-    monkeypatch, capsys, c1_weight: int, edge_weight: int,
+    monkeypatch, capsys, c1_weight: int, edge_weight: int, zero_left_out: bool,
 ) -> None:
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
@@ -1536,7 +1542,7 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
         "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
         "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
     }
-    run = _gcloud(_split_url_map(c1_weight, edge_weight), backends)
+    run = _gcloud(_split_url_map(c1_weight, edge_weight, zero_left_out=zero_left_out), backends)
     routes = watchdog.load_routes(run)
     assert routes == watchdog.Routes(
         "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1",
@@ -1609,6 +1615,7 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "edge-describe-timeout",
     "zero-total-weight",
     "negative-weight",
+    "null-weight",
     "missing-weighted-services",
     "only-v1-rule",
 ])
@@ -1636,6 +1643,9 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         url_map = _split_url_map(0, 0)
     elif bad_case == "negative-weight":
         url_map = _split_url_map(101, -1)
+    elif bad_case == "null-weight":
+        weighted = url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]
+        weighted[0]["weight"] = None
     elif bad_case == "missing-weighted-services":
         url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
     elif bad_case == "only-v1-rule":
