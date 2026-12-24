@@ -2130,3 +2130,130 @@ def test_versioned_heartbeat_probe_uses_heartbeat_paths_own_rule(
         url_map_path=tf_map,
         edge_backend_path=HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf",
     ) is None
+
+
+@pytest.mark.parametrize("failure_kind", ["timeout", "error"])
+def test_versioned_settle_backend_failure_keeps_live_url_map_and_heartbeat_evidence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, failure_kind: str,
+) -> None:
+    """A failed or timed-out backend description for versioned settle keeps
+    what the live URL map already gave (including independent heartbeat
+    evidence), and Terraform fallback places a European versioned heartbeat
+    probe where the rule does."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "trusted-router-control-terminal-eu-backend": [NEG.format("europe-west4")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+    no_v1_hb = _split_settle_and_heartbeat_url_map(100, 0, 100, 0)
+    no_v1_hb["pathMatchers"][0]["pathRules"][1]["paths"].remove("/v1/internal/gateway/heartbeat")
+    base_run = _gcloud(no_v1_hb, backends)
+    c1_calls = 0
+
+    def failing_c1(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal c1_calls
+        if args[2] == "backend-services" and args[4] == "trusted-router-control-terminal-c1-backend":
+            c1_calls += 1
+            if failure_kind == "timeout":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
+            return subprocess.CompletedProcess(args, 1, "", "ERROR: backend describe failed")
+        return base_run(args, **kwargs)
+
+    # live_routes keeps the read URL map: versioned settle is unreadable, while
+    # versioned heartbeat keeps its regional fallback (None) and C1 is only
+    # described once.
+    live = watchdog.live_routes(failing_c1)
+    assert c1_calls == 1
+    assert live.terminal == watchdog.UNREADABLE
+    assert live.unversioned_settle == watchdog.UNREADABLE
+    assert live.unversioned_heartbeat == watchdog.UNREADABLE
+    assert live.versioned_heartbeat is None
+    assert live.hosts == frozenset({"trustedrouter.com", "www.trustedrouter.com"})
+
+    eu_v1_hb = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/heartbeat",
+    )
+    eu_v1_settle = _cp(
+        "down", "europe-west4", "gateway_settle",
+        target_url="https://trustedrouter.com/v1/internal/gateway/settle",
+    )
+    checks = [
+        _cp("up", "us-central1", "gateway_authorize"),
+        _cp("up", "europe-west4", "gateway_authorize"),
+        eu_v1_hb,
+    ]
+    assert watchdog.control_plane_region(eu_v1_hb, live, {"europe-west4"}) == "europe-west4"
+    assert watchdog.control_plane_region(eu_v1_settle, live, {"europe-west4"}) is None
+
+    # Against current infra/ (which still lists /v1 heartbeat on C1),
+    # load_routes must not discard the live URL map and blame us-central1.
+    loaded_disagree = watchdog.load_routes(failing_c1)
+    warn_disagree = capsys.readouterr().out
+    assert "live URL map unreadable" not in warn_disagree
+    assert loaded_disagree.terminal == watchdog.UNREADABLE
+    assert loaded_disagree.versioned_heartbeat == watchdog.UNREADABLE
+    assert watchdog.control_plane_region(eu_v1_hb, loaded_disagree, {"europe-west4"}) is None
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], loaded_disagree) == {
+        "us-central1": "up",
+        "europe-west4": "up",
+    }
+
+    # With a separate live rule for /v1/internal/gateway/heartbeat on an EU
+    # backend, C1 backend failure still preserves that EU route in live_routes.
+    separate_v1_hb = json.loads(json.dumps(no_v1_hb))
+    separate_v1_hb["pathMatchers"][0]["pathRules"].append({
+        "paths": ["/v1/internal/gateway/heartbeat"],
+        "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-eu-backend",
+    })
+    sep_base = _gcloud(separate_v1_hb, backends)
+
+    def failing_c1_sep(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[2] == "backend-services" and args[4] == "trusted-router-control-terminal-c1-backend":
+            if failure_kind == "timeout":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
+            return subprocess.CompletedProcess(args, 1, "", "ERROR: backend describe failed")
+        return sep_base(args, **kwargs)
+
+    sep_live = watchdog.live_routes(failing_c1_sep)
+    assert sep_live.terminal == watchdog.UNREADABLE
+    assert sep_live.versioned_heartbeat == "europe-west4"
+
+    # When infra/ matches the live removal of /v1/internal/gateway/heartbeat
+    # from the plain rule, both C1 backend failure (live kept) and a real URL
+    # map failure (Terraform fallback) place the European versioned heartbeat
+    # probe in europe-west4, not us-central1.
+    tf_map = tmp_path / "control_lb_url_map.tf"
+    tf_map.write_text(
+        _replace_changed(
+            (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
+            '"/v1/internal/gateway/heartbeat", ',
+            "",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(watchdog, "CONTROL_LB_URL_MAP_TF", tf_map)
+    watchdog._routes_cache.clear()
+    loaded_agree = watchdog.load_routes(failing_c1)
+    assert "live URL map unreadable" not in capsys.readouterr().out
+    assert loaded_agree.terminal == watchdog.UNREADABLE
+    assert loaded_agree.versioned_heartbeat is None
+    assert watchdog.control_plane_region(eu_v1_hb, loaded_agree, {"europe-west4"}) == "europe-west4"
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], loaded_agree) == {
+        "us-central1": "up",
+        "europe-west4": "down",
+    }
+
+    watchdog._routes_cache.clear()
+    tf_fallback = watchdog.load_routes(_gcloud(no_v1_hb, {}, fail=True))
+    assert "live URL map unreadable" in capsys.readouterr().out
+    assert tf_fallback.terminal == "us-central1"
+    assert tf_fallback.versioned_heartbeat is None
+    assert watchdog.control_plane_region(eu_v1_hb, tf_fallback, {"europe-west4"}) == "europe-west4"
+    assert watchdog.control_plane_region(eu_v1_settle, tf_fallback, {"europe-west4"}) == "us-central1"
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], tf_fallback) == {
+        "us-central1": "up",
+        "europe-west4": "down",
+    }

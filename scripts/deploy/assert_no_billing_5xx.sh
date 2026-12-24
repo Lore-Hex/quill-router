@@ -255,7 +255,19 @@ check_edge_billing_5xx() {
   if [ "${REGION}" != "us-central1" ] || [ "${SERVICE}" != "trusted-router" ]; then
     return 0
   fi
-  local edge_query edge_overlap_scope edge_cr_scope edge_attempt=0 edge_new_count edge_count edge_cr_cutoff latest_edge_end trace_clause edge_cr_chunk_count edge_overlap_count edge_report edge_status
+  local edge_query edge_overlap_scope edge_cr_scope pre_since edge_attempt=0 edge_new_count edge_count edge_cr_cutoff latest_edge_end trace_clause edge_cr_chunk_count edge_overlap_count edge_report edge_status
+  if ! pre_since="$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from billing_5xx_lease_headroom import format_timestamp_ns, parse_timestamp_ns
+since_ns = parse_timestamp_ns(sys.argv[2])
+if since_ns is None:
+    raise SystemExit(1)
+print(format_timestamp_ns(since_ns - int(sys.argv[3], 10) * 1_000_000_000))
+' "${SCRIPT_DIR}" "${SINCE}" "${EDGE_ROUTE_TIMEOUT_SECONDS}")"; then
+    echo "billing-path 5xx gate could not compute pre-window overlap start for ${REGION} before ${SINCE}; failing closed"
+    return 1
+  fi
   edge_query="resource.type=\"http_load_balancer\"
 timestamp>=\"${SINCE}\"
 timestamp<=\"${CUTOFF}\"
@@ -264,7 +276,6 @@ httpRequest.status<600
 httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$\"
 (resource.labels.backend_service_name=\"tr-fastpath-edge-backend\" OR resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\")"
   edge_overlap_scope="resource.type=\"http_load_balancer\"
-timestamp>\"${CUTOFF}\"
 httpRequest.status>=500
 httpRequest.status<600
 httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$\"
@@ -343,11 +354,37 @@ ${trace_clause}" \
         return 1
       fi
     done <"${work}/edge_traces.txt"
-    # Fetch post-cutoff overlapping load balancer 5xx by time overlap, not by
-    # trace, so an untraced direct C1 failure in the window is retrieved and
-    # keeps pairing ambiguous.
+    # Fetch overlapping load balancer 5xx before SINCE (by the route timeout)
+    # and after CUTOFF by time overlap, not by trace, so an untraced direct
+    # C1 failure overlapping an edge window keeps pairing ambiguous without
+    # adding pre-SINCE failures to the gate.
+    if [ -s "${work}/edge_traces.txt" ]; then
+      if ! gcloud logging read "${edge_overlap_scope}
+timestamp>=\"${pre_since}\"
+timestamp<\"${SINCE}\"" \
+        --project="${PROJECT_ID}" \
+        --limit="${LEASE_503_LIMIT}" \
+        --order=desc \
+        --format='json(insertId,timestamp,trace,resource.type,resource.labels.backend_service_name,httpRequest.requestUrl,httpRequest.status,httpRequest.latency,jsonPayload.statusDetails)' >"${work}/edge_overlap.new.json"; then
+        echo "billing-path 5xx gate could not read pre-window overlapping load balancer settle/heartbeat 5xx logs for ${REGION} before ${SINCE}; failing closed"
+        return 1
+      fi
+      if ! edge_overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/edge_overlap.new.json")"; then
+        echo "billing-path 5xx gate could not read pre-window overlapping load balancer settle/heartbeat 5xx logs for ${REGION} before ${SINCE}; failing closed"
+        return 1
+      fi
+      if [ "${edge_overlap_count}" -ge "${LEASE_503_LIMIT}" ]; then
+        echo "billing-path 5xx gate: ${edge_overlap_count} pre-window overlapping load balancer settle/heartbeat 5xx entries for ${REGION} before ${SINCE} reach the read limit; cannot pair edge logs"
+        return 1
+      fi
+      if ! keep_seen edge_overlap; then
+        echo "billing-path 5xx gate could not merge pre-window overlapping load balancer settle/heartbeat 5xx logs for ${REGION} before ${SINCE}; failing closed"
+        return 1
+      fi
+    fi
     if [ -s "${work}/edge_traces.txt" ] && [ "${latest_edge_end}" != "${CUTOFF}" ]; then
       if ! gcloud logging read "${edge_overlap_scope}
+timestamp>\"${CUTOFF}\"
 timestamp<=\"${latest_edge_end}\"" \
         --project="${PROJECT_ID}" \
         --limit="${LEASE_503_LIMIT}" \

@@ -1797,7 +1797,7 @@ case "$query" in
     if [ -f "$STUB_DIR/other.$n.txt" ]; then cat "$STUB_DIR/other.$n.txt"
     else cat "$STUB_DIR/other.txt"; fi
     if [ -f "$STUB_DIR/other.rc" ]; then exit "$(cat "$STUB_DIR/other.rc")"; fi ;;
-  *'resource.type="http_load_balancer"'*'timestamp>"'*)
+  *'resource.type="http_load_balancer"'*'timestamp>"'* | *'resource.type="http_load_balancer"'*'timestamp<"'*)
     printf '%s' "$query" >"$STUB_DIR/edge_overlap_query.txt"
     n="$(cat "$STUB_DIR/edge_overlap_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/edge_overlap_calls"

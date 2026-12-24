@@ -1053,7 +1053,14 @@ def test_gate_fails_on_edge_own_502_after_retries_and_handles_late_cloud_run_502
     )
     assert failed.returncode == 1
     assert "edge settle/heartbeat 5xx not matched by a Cloud Run request log" in failed.stdout
-    assert sum('resource.type="http_load_balancer"' in c for c in calls) == 3
+    assert sum(
+        'resource.type="http_load_balancer"' in c and 'timestamp<="' in c
+        for c in calls
+    ) == 3
+    assert sum(
+        'resource.type="http_load_balancer"' in c and 'timestamp<"' in c
+        for c in calls
+    ) == 3
 
     # A late Cloud Run 502 from an older revision excuses the edge 502 and passes.
     older_dir = tmp_path / "late_old_cr"
@@ -1347,7 +1354,7 @@ stub_dir = Path(os.environ["STUB_DIR"])
 if "NOT (httpRequest.status=503" in query:
     sys.exit(0)
 if 'resource.type="http_load_balancer"' in query:
-    if 'timestamp>"' in query:
+    if 'timestamp>"' in query or 'timestamp<"' in query:
         print("[]")
     else:
         print((stub_dir / "edge.json").read_text(encoding="utf-8"))
@@ -1555,10 +1562,12 @@ def _run_cutoff_relative_edge_gate(
     later_requests: list[tuple[int, dict[str, Any]]] | None = None,
     lines: list[tuple[int, dict[str, Any]]] = (),
     overlap: list[tuple[int, dict[str, Any]]] = (),
+    anchor: str = "cutoff",
+    since: str = "2026-11-13T13:00:00Z",
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run assert_no_billing_5xx.sh with timestamps anchored to the gate's own
-    cutoff (in integer nanoseconds), no real sleeps."""
+    cutoff or SINCE (in integer nanoseconds), no real sleeps."""
     import os
 
     from tests.test_billing_5xx_lease_headroom import BASH, GATE
@@ -1574,18 +1583,29 @@ from scripts.deploy.billing_5xx_lease_headroom import parse_timestamp_ns
 
 query = sys.argv[3]
 stub_dir = Path(os.environ["STUB_DIR"])
-upper_match = re.search(r'timestamp<="([^"]+)"', query)
-assert upper_match is not None, query
-bound_str = upper_match.group(1)
-bound_ns = parse_timestamp_ns(bound_str)
-assert bound_ns is not None, bound_str
+
+def parse_bounds(op: str) -> list[int]:
+    vals: list[int] = []
+    for raw in re.findall(rf'timestamp{re.escape(op)}"([^"]+)"', query):
+        ns = parse_timestamp_ns(raw)
+        assert ns is not None, raw
+        vals.append(ns)
+    return vals
+
+ge_bounds = parse_bounds(">=")
+gt_bounds = parse_bounds(">")
+le_bounds = parse_bounds("<=")
+lt_bounds = parse_bounds("<")
+assert le_bounds or lt_bounds, query
 
 if "NOT (httpRequest.status=503" in query:
-    (stub_dir / "cutoff.txt").write_text(bound_str, encoding="utf-8")
+    assert le_bounds and ge_bounds, query
+    (stub_dir / "cutoff.txt").write_text(str(le_bounds[0]), encoding="utf-8")
+    (stub_dir / "since.txt").write_text(str(ge_bounds[0]), encoding="utf-8")
     sys.exit(0)
 
-cutoff_ns = parse_timestamp_ns((stub_dir / "cutoff.txt").read_text(encoding="utf-8").strip())
-assert cutoff_ns is not None
+cutoff_ns = int((stub_dir / "cutoff.txt").read_text(encoding="utf-8").strip())
+since_ns = int((stub_dir / "since.txt").read_text(encoding="utf-8").strip())
 epoch = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 def fmt_ns(ns: int) -> str:
@@ -1594,6 +1614,7 @@ def fmt_ns(ns: int) -> str:
     return f"{stamp}.{rem // 1000:06d}Z" if rem % 1000 == 0 else f"{stamp}.{rem:09d}Z"
 
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
+base_ns = since_ns if spec["anchor"] == "since" else cutoff_ns
 
 def norm_trace(raw: object) -> str | None:
     if not isinstance(raw, str):
@@ -1605,35 +1626,62 @@ queried_traces = {
     norm_trace(t)
     for t in re.findall(r'trace="(projects/[^"/]+/traces/[0-9a-fA-F]{32})"', query)
 }
+url_patterns = [
+    re.compile(pat)
+    for pat in re.findall(r'httpRequest\.requestUrl=~"([^"]+)"', query)
+]
+queried_backends = set(
+    re.findall(r'resource\.labels\.backend_service_name="([^"]+)"', query)
+)
 
-def emit_items(items: list[list[object]], *, require_after_cutoff: bool = False) -> None:
+def matches_query(entry: dict[str, object], ts_ns: int) -> bool:
+    if any(ts_ns < b for b in ge_bounds):
+        return False
+    if any(ts_ns <= b for b in gt_bounds):
+        return False
+    if any(ts_ns > b for b in le_bounds):
+        return False
+    if any(ts_ns >= b for b in lt_bounds):
+        return False
+    if queried_traces and norm_trace(entry.get("trace")) not in queried_traces:
+        return False
+    if url_patterns:
+        http = entry.get("httpRequest")
+        url = http.get("requestUrl") if isinstance(http, dict) else None
+        if not isinstance(url, str) or not all(pat.search(url) for pat in url_patterns):
+            return False
+    if queried_backends:
+        resource = entry.get("resource")
+        labels = resource.get("labels") if isinstance(resource, dict) else None
+        backend = labels.get("backend_service_name") if isinstance(labels, dict) else None
+        if not isinstance(backend, str) or backend not in queried_backends:
+            return False
+    return True
+
+def emit_items(items: list[list[object]]) -> None:
     out = []
     for offset_ns, entry in items:
         assert isinstance(offset_ns, int) and isinstance(entry, dict)
-        ts_ns = cutoff_ns + offset_ns
-        if require_after_cutoff and ts_ns <= cutoff_ns:
-            continue
-        if queried_traces and norm_trace(entry.get("trace")) not in queried_traces:
-            continue
-        if ts_ns <= bound_ns:
+        ts_ns = base_ns + offset_ns
+        if matches_query(entry, ts_ns):
             out.append({**entry, "timestamp": fmt_ns(ts_ns)})
     print(json.dumps(out))
 
-def emit(key: str, *, require_after_cutoff: bool = False) -> None:
-    emit_items(spec[key], require_after_cutoff=require_after_cutoff)
+def emit(key: str) -> None:
+    emit_items(spec[key])
 
 if 'resource.type="http_load_balancer"' in query:
-    if 'timestamp>"' in query:
+    if 'timestamp>"' in query or 'timestamp<"' in query:
         with (stub_dir / "edge_overlap_queries.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(query) + "\n")
-        emit("edge_overlap", require_after_cutoff=True)
+        emit("edge_overlap")
     else:
         emit("edge")
 elif "billing.settle_frontdoor_failed" in query:
     emit("lines")
 elif "httpRequest.status=503" in query:
     if 'timestamp>"' in query:
-        emit("overlap", require_after_cutoff=True)
+        emit("overlap")
     else:
         counter = stub_dir / "req_calls"
         n = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
@@ -1653,6 +1701,7 @@ else:
     (stub / "sleep").chmod(0o755)
     (tmp_path / "spec.json").write_text(
         json.dumps({
+            "anchor": anchor,
             "edge": edge,
             "edge_cr": edge_cr,
             "edge_overlap": list(edge_overlap),
@@ -1664,7 +1713,7 @@ else:
         encoding="utf-8",
     )
     return subprocess.run(  # noqa: S603 - repo's own script with stubbed PATH
-        [BASH, str(GATE), "us-central1", "2026-11-13T13:00:00Z", "trusted-router-02000-new"],
+        [BASH, str(GATE), "us-central1", since, "trusted-router-02000-new"],
         capture_output=True, text=True, timeout=60,
         env={
             **os.environ,
@@ -2352,8 +2401,13 @@ def test_post_cutoff_untraced_direct_c1_502_blocks_edge_heartbeat_502(tmp_path: 
         json.loads(line)
         for line in (blocked_dir / "edge_overlap_queries.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(overlap_queries) == 1
-    assert 'trace="' not in overlap_queries[0]
+    assert len(overlap_queries) == 2
+    assert any('timestamp<"' in q for q in overlap_queries)
+    assert any('timestamp>"' in q for q in overlap_queries)
+    for query in overlap_queries:
+        assert 'trace="' not in query
+        assert "/internal/gateway/(settle|heartbeat)" in query
+        assert 'resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend"' in query
 
     # Control: when the untraced post-cutoff direct C1 502 does not contain the
     # Cloud Run 502 (or hits /internal/gateway/settle instead), pairing passes.
@@ -2381,3 +2435,124 @@ def test_post_cutoff_untraced_direct_c1_502_blocks_edge_heartbeat_502(tmp_path: 
         edge_overlap=[(1_000_000, untraced_c1_settle_502)],
     )
     assert other_path.returncode == 0, other_path.stdout + other_path.stderr
+
+
+def test_pre_since_untraced_direct_c1_502_blocks_edge_heartbeat_502(tmp_path: Path) -> None:
+    """The overlap read reaches back before SINCE by the route timeout (24 s)
+    so an untraced direct C1 502 starting before SINCE blocks pairing without
+    adding earlier failures to the gate."""
+    since = "2026-11-13T13:00:00Z"
+    edge_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        details="response_sent_by_backend", latency="0.089s",
+    )
+    untraced_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend", latency="0.090s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    old_cr_hb_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-01999-old", latency="0.050s",
+    )
+
+    # Finding's case: direct C1 spans SINCE - 10 ms to +80 ms, edge spans
+    # +1 ms to +90 ms, old-revision Cloud Run spans +10 ms to +60 ms.
+    blocked_dir = tmp_path / "blocked"
+    blocked_dir.mkdir()
+    blocked = _run_cutoff_relative_edge_gate(
+        blocked_dir,
+        edge=[(1_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(-10_000_000, untraced_c1_hb_502)],
+        anchor="since",
+        since=since,
+    )
+    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+    assert "edge own: 1" in blocked.stdout
+    overlap_queries = [
+        json.loads(line)
+        for line in (blocked_dir / "edge_overlap_queries.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(overlap_queries) == 1
+    assert 'timestamp>="2026-11-13T12:59:36.000000Z"' in overlap_queries[0]
+    assert f'timestamp<"{since}"' in overlap_queries[0]
+    assert 'trace="' not in overlap_queries[0]
+
+    # Exact 24 s lookback boundary: a request starting at SINCE - 24 s still
+    # joins ambiguity checking, while one starting 1 ms earlier does not.
+    long_c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend", latency="24.080s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    at_bound_dir = tmp_path / "at_bound"
+    at_bound_dir.mkdir()
+    at_bound = _run_cutoff_relative_edge_gate(
+        at_bound_dir,
+        edge=[(1_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(-24_000_000_000, long_c1_hb_502)],
+        anchor="since",
+        since=since,
+    )
+    assert at_bound.returncode == 1, at_bound.stdout + at_bound.stderr
+    assert "edge own: 1" in at_bound.stdout
+
+    past_bound_dir = tmp_path / "past_bound"
+    past_bound_dir.mkdir()
+    past_bound = _run_cutoff_relative_edge_gate(
+        past_bound_dir,
+        edge=[(1_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(-24_000_001_000, long_c1_hb_502)],
+        anchor="since",
+        since=since,
+    )
+    assert past_bound.returncode == 0, past_bound.stdout + past_bound.stderr
+
+    # Pre-SINCE balancer 504 and edge-own 502 that do not overlap the in-window
+    # Cloud Run entry are not added to the gate.
+    disjoint_pre_dir = tmp_path / "disjoint_pre"
+    disjoint_pre_dir.mkdir()
+    pre_balancer_504 = _edge_lb_log(
+        504, "/internal/gateway/heartbeat", trace=None,
+        details="backend_timeout", latency="0.100s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    pre_edge_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=None,
+        details="response_sent_by_backend", latency="0.100s",
+        backend="tr-fastpath-edge-backend",
+    )
+    disjoint_pre = _run_cutoff_relative_edge_gate(
+        disjoint_pre_dir,
+        edge=[(1_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[
+            (-5_000_000_000, pre_balancer_504),
+            (-4_000_000_000, pre_edge_502),
+        ],
+        anchor="since",
+        since=since,
+    )
+    assert disjoint_pre.returncode == 0, disjoint_pre.stdout + disjoint_pre.stderr
+
+    # Control: a pre-SINCE untraced direct C1 settle 502 does not block
+    # heartbeat pairing.
+    settle_pre_dir = tmp_path / "settle_pre"
+    settle_pre_dir.mkdir()
+    untraced_c1_settle_502 = _edge_lb_log(
+        502, "/internal/gateway/settle", trace=None,
+        details="response_sent_by_backend", latency="0.090s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    settle_pre = _run_cutoff_relative_edge_gate(
+        settle_pre_dir,
+        edge=[(1_000_000, edge_hb_502)],
+        edge_cr=[(10_000_000, old_cr_hb_502)],
+        edge_overlap=[(-10_000_000, untraced_c1_settle_502)],
+        anchor="since",
+        since=since,
+    )
+    assert settle_pre.returncode == 0, settle_pre.stdout + settle_pre.stderr

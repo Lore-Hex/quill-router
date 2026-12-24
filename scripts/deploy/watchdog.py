@@ -209,7 +209,12 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
     def describe_regions(link: str) -> set[str] | None:
         name = link.rsplit("/", 1)[-1]
         if name not in backend_cache:
-            backend_cache[name] = _backend_regions(describe("backend-services", "describe", name))
+            try:
+                backend_cache[name] = _backend_regions(describe("backend-services", "describe", name))
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+                # Keep the already read URL map so one backend failure only
+                # makes rules referencing that backend unreadable.
+                backend_cache[name] = None
         return backend_cache[name]
 
     def rule_region(rule: dict[str, Any]) -> str | None:
@@ -259,7 +264,10 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
     elif not v1_rules:
         v1_region = None
     else:
-        v1_region = rule_region(v1_rules[0])
+        try:
+            v1_region = rule_region(v1_rules[0])
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+            v1_region = UNREADABLE
 
     def path_rule_region(path: str) -> str | None:
         rules = [r for r in path_rules if path in r.get("paths", [])]
@@ -290,8 +298,10 @@ def load_routes(run: Any = subprocess.run) -> Routes:
     """Live URL map, cross-checked against infra/; cached for the process."""
     if _routes_cache:
         return _routes_cache[0]
-    tf_terminal, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat = _terraform_terminal_regions()
-    tf_hosts = terraform_lb_hosts()
+    tf_terminal, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat = _terraform_terminal_regions(
+        TERMINAL_BACKEND_TF, CONTROL_LB_URL_MAP_TF, FASTPATH_EDGE_BACKEND_TF, FASTPATH_TF,
+    )
+    tf_hosts = terraform_lb_hosts(CONTROL_LB_URL_MAP_TF)
     if os.environ.get("TR_WATCHDOG_LIVE_ROUTES") == "0":
         routes = Routes(tf_terminal, tf_hosts, tf_unv_settle, tf_unv_heartbeat, tf_v1_heartbeat)
     else:

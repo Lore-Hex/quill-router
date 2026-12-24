@@ -918,9 +918,9 @@ test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 10
 ```
 
 One that is not is read again in parts of the day, and the parts put together.
-Then run `comparison_day.py`, passing `--earlier N` for each earlier counted
-day's `compared` count (repeatable, up to seven; omit `--earlier` only on the
-first counted day when no earlier counted day exists):
+Then run `comparison_day.py`, passing `--earlier N` for each earlier day the
+comparison ran, counted or not: its `compared` count (repeatable, up to
+seven; omit `--earlier` only on the first day the comparison runs):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
@@ -2026,14 +2026,15 @@ failed read and must not be treated as whole.
 
 What the nodes said, from ten minutes before the day to ten minutes after it:
 each node's totals since its process started
-(`fastpath edge heartbeats total:`), and the line of each heartbeat that
+(`fastpath edge heartbeats total:`), its heartbeat pass totals start lines
+(`fastpath edge heartbeat pass total: `), and the line of each heartbeat that
 differs (`fastpath.heartbeat_differs`), each line carrying its node's name
 first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs")
+  AND (jsonPayload.MESSAGE:"metric=edge_heartbeats" OR jsonPayload.MESSAGE:"fastpath.heartbeat_differs" OR jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > heartbeats.log) || exit 1
@@ -2072,8 +2073,8 @@ test -s heartbeats.log && test "$(wc -l < heartbeats.log)" -lt 1000000 && test -
 
 One that is not is read again in parts of the day, and the parts put
 together. Then run `comparison_day.py`, passing `--earlier N` for each
-earlier counted day's `compared` count (repeatable, up to seven; omit
-`--earlier` only on the first counted day when no earlier counted day exists):
+earlier day the comparison ran, counted or not (repeatable, up to seven;
+omit `--earlier` only on the first day the comparison runs):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --start 2026-12-23T00:00:00Z \
@@ -2082,15 +2083,17 @@ python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --start 2026-12-2
 
 It exits 0 only if every heartbeat that arrived has its end, none differs,
 failed (`failed.*`), hit a parser gap (`gap.*`), answered, asked, or hit
-`passed.no_rules`, every node that served within the day reported within ten
-minutes of serving, and `compared` is at least `least` (the larger of 1,000
-and half the mean of the `--earlier` days). Owner refusals (`owner_refused`,
-by `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
+`passed.no_rules`, every process that ran in the day reported within ten
+minutes of its start, every ten minutes while running, and within ten minutes
+of its end, every sampled request is covered by the process that served it,
+and `compared` is at least `least` (the larger of 1,000 and half the mean of
+the `--earlier` days). Owner refusals (`owner_refused`, by
+`X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
 reconciled row races (`row_changed`), and `unanswered` are counted apart in
 `ends` and are not differences; no per-heartbeat apart lines are written. It
-names a process whose totals stop without `last=1`: see in the node's journal
-what ended it, and if that was no heartbeat's doing, say so with
-`--explained PROCESS`.
+names each process whose totals stop without `last=1` (or that served without
+reporting) as `NODE/PROCESS`: see in the node's journal what ended it, and if
+that was no heartbeat's doing, say so with `--explained NODE/PROCESS`.
 
 Advance to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
 `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only
@@ -2154,14 +2157,20 @@ That is all that is done in a hurry, and it leaves two things as they were:
 
 - **The policy still has `fastpath_edge_heartbeats`, which a release from
   before step 1 refuses.** Such a node keeps the policy that it holds and,
-  once that has expired, passes every request to Python. So before any node
-  is given such a release: set `TR_FASTPATH_EDGE_HEARTBEATS=false` in
-  `scripts/deploy/rollout.sh` and deploy every region, noting `DEPLOYED` as
-  when the last region's deploy ended. Wait at least 15 minutes after
-  `DEPLOYED` so a ten-minute window beginning at or after `DEPLOYED` ends at
-  least five minutes ago (settled samples), and run the same settled, positive
-  four-region `scripts/fastpath/instances_left.py` check used in "Stopping
-  heartbeat marks, and going back", step 5 (confirming every active
+  once that has expired, passes every request to Python. This procedure holds
+  only back to a release that keeps step 12's readers (`f2d71bb2e` or later).
+  Rolling back to any release below `f2d71bb2e` additionally requires the
+  lease census and fresh zero-open-row procedure in "Stopping heartbeat
+  marks, and going back" before pinning the older release. Before any node is
+  given an older release at or after `f2d71bb2e`: set
+  `TR_FASTPATH_EDGE_HEARTBEATS=false` in `scripts/deploy/rollout.sh` and
+  deploy every region, recording `DEPLOYED` as the actual UTC timestamp when
+  the last region's deploy ended. Wait at least 15 minutes after `DEPLOYED`
+  so a ten-minute window beginning at or after `DEPLOYED` ends at least five
+  minutes ago (settled samples), export `DEPLOYED` to that recorded timestamp
+  (the block refuses to run with `DEPLOYED` unset), and run the same settled,
+  positive four-region `scripts/fastpath/instances_left.py` check used in
+  "Stopping heartbeat marks, and going back", step 5 (confirming every active
   `trusted-router` revision carries `TR_FASTPATH_EDGE_HEARTBEATS=false` before
   and after the Monitoring read):
 
@@ -2170,7 +2179,7 @@ That is all that is done in a hurry, and it leaves two things as they were:
     umask 077
     work="$(mktemp -d)" || exit 1
     trap 'rm -rf "$work"' EXIT
-    DEPLOYED="${DEPLOYED:-2026-12-22T12:00:00Z}"
+    : "${DEPLOYED:?set DEPLOYED to the UTC time when the last region deploy ended}"
     read_serving() {
       local dest="$1" at rev flag
       : > "$dest" || return 1
@@ -2226,10 +2235,12 @@ That is all that is done in a hurry, and it leaves two things as they were:
   once the block above exits 0 and every node's journal has
   `fastpath edge policy: poll status=200 outcome=installed` with an
   `issued_at` later than the end of the last region's deploy. Only then pin
-  the older release ("Pinning a release"). The first node that takes it must
-  then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
-  means that the member is still published: stop there, with the other node
-  serving on the release it has.
+  the older release ("Pinning a release"), keeping the pin at `f2d71bb2e` or
+  later unless the lease census and fresh zero-open-row procedure in
+  "Stopping heartbeat marks, and going back" has already passed. The first
+  node that takes it must then log `outcome=installed` or
+  `outcome=unchanged`; `outcome=refused` means that the member is still
+  published: stop there, with the other node serving on the release it has.
 - **The route keeps its 24 s at weight 0**, for the heartbeats that go
   straight to Python too. The limit is the weighted rule's, so it goes only
   with the rule: a change of `infra/control_lb_url_map.tf` that puts

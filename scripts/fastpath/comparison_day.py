@@ -11,11 +11,18 @@ once a minute, and with last=1 once its last request has ended:
 The edge's totals line and Python's heartbeat_rules totals line may carry a
 second member after totals={...}, written " held_back={...}". For --of
 edge_heartbeat process must be 16 lowercase hex characters, held_back={} is
-mandatory, and fastpath.heartbeat_differs must carry its sequence and verdict
-fields as emitted by the pinned Go writer. For --of settle held_back is
+mandatory, counts and timestamps must stay within Go's int64 range, and
+fastpath.heartbeat_differs must carry its sequence and verdict fields as
+emitted by the pinned Go writer. For --of edge_heartbeat (and for --of settle
+when present), the edge's pass totals start lines give each process's node,
+process id, started_ms, and clean shutdown time:
+
+    <instance> ... fastpath edge heartbeat pass total: process=<hex> started_ms=<epoch> last=<0|1> at_ms=<epoch> totals={...}
+
+For --of settle held_back is
 optional; when present it must be a valid JSON object of known settle words
-with whole-number counts and is otherwise ignored. For --of heartbeat it is
-optional; when present it is validated strictly (valid JSON
+with whole-number counts in Go's int64 range and is otherwise ignored. For --of
+heartbeat it is optional; when present it is validated strictly (valid JSON
 with no duplicate keys, whole numbers of zero or more, keys of the form
 <same|differs>@YYYY-MM-DDTHH naming a valid non-future UTC admission hour, at
 most 28 distinct hours, never exceeding totals for any word cumulatively or in
@@ -68,31 +75,44 @@ What is checked:
   timestamp as the second word. A line missing these is a fault.
 - Every totals line is validated on its own: valid JSON with no duplicate keys,
   every key in the comparison's defined vocabulary, every count a whole number
-  of zero or more, no more ended than arrived, and any held_back field valid for
-  the comparison (empty {} for edge_heartbeat, valid settle counts for settle,
-  valid <same|differs>@YYYY-MM-DDTHH counts for heartbeat). A line that fails is
-  a fault and counts for nothing.
-- For every served request at time t on an instance within the day, some process
-  on that instance that counted arrivals in the day must have a valid totals
-  line (including one with last=1) at or after t and no later than ten minutes
-  after t, and either already have reported before t or carry positive arrived
-  on that line (skipping a same-millisecond flush with zero arrived). An idle or
+  of zero or more (within Go's int64 range for Go writers), no more ended than
+  arrived, and any held_back field valid for the comparison (empty {} for
+  edge_heartbeat, valid settle counts for settle, valid
+  <same|differs>@YYYY-MM-DDTHH counts for heartbeat). A line that fails is a
+  fault and counts for nothing.
+- For --of edge_heartbeat (and for --of settle when pass totals start lines are
+  present), each node's pass totals start lines define non-overlapping process
+  lifetimes on that node. Every reporting process and every sampled request in
+  --served is tied to the single lifetime that covers its time. A sampled
+  request counts only against that lifetime's own reporting process; a process
+  that ran in [start, end) without any report of its own counts as a forced
+  stop under "<instance>/<process>" and must be explained individually by that
+  node and process id, never by a bare node name. Every lifetime that ran in
+  [start, end) must report within ten minutes of its start (or of start), with
+  no gap above ten minutes between its reports, and within ten minutes of its
+  end (or of end). Across all processes, valid reports must cover all of
+  [start, end) with no gap above ten minutes.
+- Without start lines (heartbeat, and settle without pass totals), for every
+  served request at time t on an instance within the day, some process on that
+  instance that counted arrivals in the day must have a valid totals line
+  (including one with last=1) at or after t and no later than ten minutes after
+  t, and either already have reported before t or carry positive arrived on
+  that line (skipping a same-millisecond flush with zero arrived). An idle or
   replacement process reporting totals={} does not cover an earlier served
-  request. The --served file must name at least one request within [start, end); an empty or
-  out-of-window --served file is a fault. Missing coverage is reported once per
-  instance and ten minutes. An instance with served requests not covered by any
-  process's totals or by a known forced stop counts as a forced stop under its
-  instance word among the five ended by force; it may be explained by its
-  instance word. An instance with totals lines that is absent from --served is
-  not a fault (the served log is sampled), and its counts count.
+  request. The --served file must name at least one request within [start, end);
+  an empty or out-of-window --served file is a fault. Missing coverage is
+  reported once per instance and ten minutes. An instance with totals lines
+  that is absent from --served is not a fault (the served log is sampled), and
+  its counts count.
 - A process's day is the difference between its last line from strictly before
   the day (or zero for a process first seen within the day) and the first line
   from at or after the day's end by which everything that arrived had ended, or
   its line with last=1. Only what ended between two of its lines within the day
   counts towards the required minimum. Totals that go down, any totals line
-  after a process's line with last=1 (for every process read, wherever its lines
-  fall), gaps over ten minutes between a process's lines in the day, or requests
-  still open at a process's close are faults.
+  after a process's line with last=1, any last=1 line whose arrivals have not
+  all ended (for every process read, wherever its lines fall), gaps over ten
+  minutes between a process's lines in the day, or requests still open at a
+  process's close are faults.
 - A process whose lines stop before the day's end without last=1, or whose last
   line is before the day's start without last=1 while its instance served within
   the day or it had requests open at that line, was ended by force. At most five
@@ -158,6 +178,10 @@ SILENT = 600_000
 # heartbeat router's snapshot time (design sections 4.1 and 4.5).
 HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+INT64_MAX = (1 << 63) - 1
+INT64_MIN = -(1 << 63)
+GO_WRITERS = frozenset({"settle", "edge_heartbeat"})
+PASS_TOTAL_KEYS = frozenset({"passes", "aborted", "cut", "added", "status"})
 BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 COMPARED = ("same", "differs")
 HEARTBEAT_SERVED = ("heartbeat_marked",)
@@ -321,9 +345,33 @@ APART_TAG = {
     if name is not None
 }
 DIFF_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in DIFF_LINE.items()}
+PASS_TOTAL_PREFIX = {
+    "settle": "fastpath edge settle pass total: ",
+    "edge_heartbeat": "fastpath edge heartbeat pass total: ",
+}
+PASS_TOTAL_RE = {
+    of: re.compile(
+        rf"\b{re.escape(prefix)}process=([0-9a-f]+) started_ms=(\d+) last=([01]) at_ms=(\d+) totals=(\{{.*\}})\s*$"
+    )
+    for of, prefix in PASS_TOTAL_PREFIX.items()
+}
+PASS_TOTAL_TAG = {
+    of: re.compile(rf"\b{re.escape(prefix)}")
+    for of, prefix in PASS_TOTAL_PREFIX.items()
+}
 
 
 _EMPTY_COUNTS: Mapping[str, int] = types.MappingProxyType({})
+
+
+class StartLife(NamedTuple):
+    """A process lifetime read from the edge's pass totals start lines."""
+
+    instance: str
+    process: str
+    started_ms: int
+    last_at: int | None
+    seen_max_at: int
 
 
 class Line(NamedTuple):
@@ -349,6 +397,7 @@ class Parsed(NamedTuple):
     apart: dict[tuple[str, str], dict[int, str]]
     diffs: dict[str, set[tuple[int | None, str]]]
     faults: list[str]
+    starts: tuple[StartLife, ...] = ()
 
 
 def _parse_timestamp_token(token: str) -> int | None:
@@ -491,10 +540,16 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
 
 
 def _parse_counts(
-    raw: str, *, process: str, at: int, what: str, faults: set[str],
+    raw: str,
+    *,
+    process: str,
+    at: int,
+    what: str,
+    faults: set[str],
+    max_value: int | None = None,
 ) -> dict[str, int] | None:
-    """Parse one totals or held_back JSON object, rejecting duplicate keys and
-    non-whole or negative counts."""
+    """Parse one totals or held_back JSON object, rejecting duplicate keys,
+    non-whole or negative counts, and values above max_value."""
     duplicate = False
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -522,14 +577,62 @@ def _parse_counts(
                 f"count for {key!r} is not a whole number of zero or more"
             )
             return None
+        if max_value is not None and value > max_value:
+            faults.add(
+                f"process {process} has invalid {what} at {at}: "
+                f"count for {key!r} exceeds int64 range"
+            )
+            return None
         cleaned[key] = value
     return cleaned
 
 
+def _parse_pass_totals(raw: str, *, process: str, at: int, faults: set[str]) -> bool:
+    """Validate one pass totals JSON object emitted by pass_timing.go."""
+    duplicate = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate
+        out: dict[str, Any] = {}
+        for key, value in items:
+            if key in out:
+                duplicate = True
+            out[key] = value
+        return out
+
+    try:
+        loaded = json.loads(raw, object_pairs_hook=pairs)
+    except json.JSONDecodeError:
+        faults.add(f"process {process} has invalid pass totals at {at}: not valid JSON")
+        return False
+    if duplicate or not isinstance(loaded, dict):
+        faults.add(f"process {process} has invalid pass totals at {at}: duplicate keys")
+        return False
+    if set(loaded) != PASS_TOTAL_KEYS:
+        faults.add(f"process {process} has invalid pass totals at {at}: unexpected keys")
+        return False
+    for field in ("passes", "aborted", "cut"):
+        val = loaded[field]
+        if type(val) is not int or val < 0 or val > INT64_MAX:
+            faults.add(f"process {process} has invalid pass totals at {at}: bad {field} count")
+            return False
+    for field in ("added", "status"):
+        sub = loaded[field]
+        if not isinstance(sub, dict):
+            faults.add(f"process {process} has invalid pass totals at {at}: bad {field} map")
+            return False
+        for k, val in sub.items():
+            if type(k) is not str or not k or type(val) is not int or val < 0 or val > INT64_MAX:
+                faults.add(f"process {process} has invalid pass totals at {at}: bad {field} count")
+                return False
+    return True
+
+
 def read(lines: Iterable[str], of: str) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
-    each instance's differs lines, and any line-level faults."""
+    each instance's differs lines, any pass totals start lines, and line faults."""
     said_raw: dict[str, set[tuple[str, int, bool, str, str]]] = defaultdict(set)
+    pass_raw: dict[str, set[tuple[str, int, bool, int, str]]] = defaultdict(set)
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
@@ -538,6 +641,9 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     want_apart = APART_LINE[of]
     want_diff = DIFF_LINE[of]
     diff_re = EDGE_HEARTBEAT_DIFF if of == "edge_heartbeat" else ONE_DIFF
+    pass_re = PASS_TOTAL_RE.get(of)
+    pass_tag = PASS_TOTAL_TAG.get(of)
+    max_count = INT64_MAX if of in GO_WRITERS else None
 
     for raw in lines:
         text = raw.rstrip("\r\n")
@@ -583,6 +689,22 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             else:
                 faults.add(f"malformed {want_metric} totals line")
 
+        if pass_re is not None and pass_tag is not None:
+            m_pass = pass_re.search(rest) if instance else None
+            if m_pass:
+                p_proc, p_started_str, p_last, p_at_str, p_raw_totals = m_pass.groups()
+                pass_raw[p_proc].add((instance, int(p_started_str), p_last == "1", int(p_at_str), p_raw_totals))
+            elif pass_tag.search(text):
+                m_any_pass = pass_re.search(text)
+                if m_any_pass:
+                    faults.add(
+                        f"pass totals line for process {m_any_pass.group(1)} at {m_any_pass.group(4)} has no instance"
+                    )
+                elif instance:
+                    faults.add(f"malformed pass totals line on {instance}")
+                else:
+                    faults.add("malformed pass totals line")
+
         if want_apart is not None:
             m_apart = ONE_APART.search(rest) if instance else None
             if m_apart and m_apart.group(1) == want_apart:
@@ -624,7 +746,11 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
         m_diff = diff_re.search(rest) if instance else None
         if m_diff and m_diff.group(1) == want_diff:
-            if log_ts is None:
+            seq_bad = of == "edge_heartbeat" and not (INT64_MIN <= int(m_diff.group(3)) <= INT64_MAX)
+            if seq_bad:
+                faults.add(f"malformed {want_diff} line")
+                diffs[instance].add((None, text))
+            elif log_ts is None:
                 faults.add(f"line of {want_diff} on {instance} has no timestamp")
                 diffs[instance].add((None, text))
             else:
@@ -649,7 +775,14 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     "expected 16 lowercase hex characters"
                 )
                 bad = True
-            cleaned = _parse_counts(raw_totals, process=process, at=at, what="totals", faults=faults)
+            if of in GO_WRITERS and at > INT64_MAX:
+                faults.add(f"process {process} has invalid totals at {at}: at_ms exceeds int64 range")
+                bad = True
+            # Go's totals and heldBack maps store int64 counters
+            # (fastpath/internal/edge/heartbeat.go:328; settle.go:118,121).
+            cleaned = _parse_counts(
+                raw_totals, process=process, at=at, what="totals", faults=faults, max_value=max_count,
+            )
             if cleaned is None:
                 bad = True
             else:
@@ -674,7 +807,9 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                         bad = True
             cleaned_held: dict[str, int] = {}
             if raw_held_back:
-                parsed_held = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
+                parsed_held = _parse_counts(
+                    raw_held_back, process=process, at=at, what="held_back", faults=faults, max_value=max_count,
+                )
                 if parsed_held is None:
                     bad = True
                 elif of == "heartbeat":
@@ -769,13 +904,63 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             )
             valid_totals[process] = deduped
 
+    starts_list: list[StartLife] = []
+    for p_proc, found_pass in sorted(pass_raw.items()):
+        valid_pass: list[tuple[str, int, bool, int, str]] = []
+        for instance, started_ms, last, at, raw_pass in sorted(found_pass):
+            bad = False
+            if not EDGE_HEARTBEAT_PROCESS.fullmatch(p_proc):
+                faults.add(
+                    f"process {p_proc} has invalid pass totals process id at {at}: "
+                    "expected 16 lowercase hex characters"
+                )
+                bad = True
+            if started_ms > INT64_MAX or at > INT64_MAX:
+                faults.add(f"process {p_proc} has pass totals timestamp exceeding int64 range at {at}")
+                bad = True
+            elif at < started_ms:
+                faults.add(f"process {p_proc} has pass totals at {at} before started_ms {started_ms}")
+                bad = True
+            if not _parse_pass_totals(raw_pass, process=p_proc, at=at, faults=faults):
+                bad = True
+            if not bad:
+                valid_pass.append((instance, started_ms, last, at, raw_pass))
+        if not valid_pass:
+            continue
+        p_insts = {item[0] for item in valid_pass}
+        if len(p_insts) > 1:
+            faults.add(f"pass totals process {p_proc} appears on more than one instance: {', '.join(sorted(p_insts))}")
+        p_starts = {item[1] for item in valid_pass}
+        if len(p_starts) > 1:
+            faults.add(f"pass totals process {p_proc} reports conflicting started_ms values")
+        ordered_pass = sorted(
+            {(item[3], item[2], item[4]) for item in valid_pass},
+            key=lambda row: (row[0], row[1], row[2]),
+        )
+        for one_p, after_p in zip(ordered_pass, ordered_pass[1:], strict=False):
+            if one_p[1]:
+                faults.add(
+                    f"process {p_proc} has a pass totals line at {after_p[0]} after its last=1 line at {one_p[0]}"
+                )
+        last_ats = [row[0] for row in ordered_pass if row[1]]
+        starts_list.append(
+            StartLife(
+                instance=min(p_insts),
+                process=p_proc,
+                started_ms=min(p_starts),
+                last_at=last_ats[0] if last_ats else None,
+                seen_max_at=ordered_pass[-1][0],
+            )
+        )
+
     instances: dict[str, str] = {}
     for process, insts in sorted(proc_instances.items()):
         if len(insts) > 1:
             faults.add(f"process {process} appears on more than one instance: {', '.join(sorted(insts))}")
         instances[process] = min(insts)
 
-    return Parsed(valid_totals, instances, dict(apart), dict(diffs), sorted(faults))
+    starts_list.sort(key=lambda life: (life.instance, life.started_ms, life.process))
+    return Parsed(valid_totals, instances, dict(apart), dict(diffs), sorted(faults), tuple(starts_list))
 
 
 def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Line, bool]:
@@ -836,12 +1021,22 @@ def surely_within_held_back(
 
 
 def last_line_faults(process: str, lines: list[Line]) -> list[str]:
-    """Any totals line after a process's last=1 line, wherever its lines fall."""
-    return [
+    """Any totals line after a process's last=1 line, or any last=1 line whose
+    arrivals have not all ended, wherever its lines fall. The pinned Go writers
+    wait for every arrival to end before snapshotting last=1
+    (fastpath/internal/edge/heartbeat.go:328,607-609,646-647;
+    fastpath/internal/edge/settle.go:118,377-380)."""
+    found = [
+        f"process {process} has {one.open} open at its last=1 line at {one.at}"
+        for one in lines
+        if one.last and one.open
+    ]
+    found += [
         f"process {process} has a totals line at {after.at} after its last=1 line at {one.at}"
         for one, after in zip(lines, lines[1:], strict=False)
         if one.last
     ]
+    return found
 
 
 def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str = "heartbeat") -> list[str]:
@@ -943,7 +1138,78 @@ def day(
         for line in said:
             lines_by_instance[line.instance].append(line)
 
+    use_lifetimes = of == "edge_heartbeat" or bool(parsed.starts)
+    lives_by_instance: dict[str, list[StartLife]] = defaultdict(list)
+    life_starts: dict[str, list[int]] = {}
+    life_next_start: dict[tuple[str, str], int | None] = {}
+    for life in parsed.starts:
+        lives_by_instance[life.instance].append(life)
+    for inst, lives in sorted(lives_by_instance.items()):
+        lives.sort(key=lambda one: (one.started_ms, one.process))
+        life_starts[inst] = [one.started_ms for one in lives]
+        for idx, life in enumerate(lives):
+            nxt = lives[idx + 1] if idx + 1 < len(lives) else None
+            life_next_start[(inst, life.process)] = nxt.started_ms if nxt is not None else None
+            if nxt is not None and (life.started_ms == nxt.started_ms or life.seen_max_at >= nxt.started_ms):
+                faults.append(
+                    f"instance {inst} has overlapping process lifetimes: {life.process} and {nxt.process}"
+                )
+
+    def find_life(inst: str, at: int) -> StartLife | None:
+        lives = lives_by_instance.get(inst)
+        if not lives:
+            return None
+        idx = bisect.bisect_right(life_starts[inst], at) - 1
+        if idx < 0:
+            return None
+        life = lives[idx]
+        if life.last_at is not None and at > life.last_at:
+            return None
+        return life
+
+    proc_life: dict[str, StartLife] = {}
+    life_proc: dict[tuple[str, str], str] = {}
+    if use_lifetimes:
+        for process, said in sorted(totals.items()):
+            inst = instances[process]
+            inst_lives = lives_by_instance.get(inst, ())
+            by_id = next((one for one in inst_lives if one.process == process), None)
+            matched: StartLife | None = None
+            if by_id is not None:
+                nxt_start = life_next_start[(inst, by_id.process)]
+                if all(
+                    by_id.started_ms <= line.at
+                    and (by_id.last_at is None or line.at <= by_id.last_at)
+                    and (nxt_start is None or line.at < nxt_start)
+                    for line in said
+                ):
+                    matched = by_id
+            else:
+                cand = find_life(inst, said[0].at)
+                if cand is not None and all(find_life(inst, line.at) is cand for line in said):
+                    matched = cand
+            if matched is None:
+                faults.append(f"process {process} on instance {inst} has no matching start line")
+            else:
+                life_key = (inst, matched.process)
+                if life_key in life_proc:
+                    faults.append(
+                        f"instance {inst} has multiple reporting processes in lifetime {matched.process}"
+                    )
+                else:
+                    proc_life[process] = matched
+                    life_proc[life_key] = process
+
+    served_by_life: dict[tuple[str, str], list[int]] = defaultdict(list)
+    if use_lifetimes:
+        for inst, times in sorted(served_in_day.items()):
+            for t in times:
+                found_life = find_life(inst, t)
+                if found_life is not None:
+                    served_by_life[(inst, found_life.process)].append(t)
+
     active_procs_by_instance: dict[str, list[list[Line]]] = defaultdict(list)
+    proc_day_info: dict[str, tuple[list[Line], Line | None, Line, bool, int]] = {}
     within_differs_by_instance: Counter[str] = Counter()
     totals_differs_by_instance: Counter[str] = Counter()
     span_lo: dict[str, int] = {}
@@ -956,17 +1222,55 @@ def day(
 
         before_line, close, whole = of_the_day(said, start, end)
         had = before_line.totals if before_line is not None else {}
+        matched_life = proc_life.get(process) if use_lifetimes else None
+        forced_key = (
+            f"{inst}/{matched_life.process}"
+            if matched_life is not None
+            else (f"{inst}/{process}" if use_lifetimes else process)
+        )
 
         if close.at < start:
+            proc_day_info[process] = (said, before_line, close, whole, 0)
             if whole:
+                if (
+                    use_lifetimes
+                    and matched_life is not None
+                    and matched_life.seen_max_at >= start
+                    and min(matched_life.seen_max_at, end) - close.at > SILENT
+                ):
+                    faults.append(
+                        f"process {forced_key} went silent from {close.at} to {min(matched_life.seen_max_at, end)}"
+                    )
+                continue
+            if use_lifetimes and matched_life is not None:
+                nxt_start = life_next_start[(inst, matched_life.process)]
+                overlaps_day = (
+                    (matched_life.last_at is None or matched_life.last_at >= start)
+                    and (nxt_start is None or nxt_start > start)
+                )
+                life_served = served_by_life.get((inst, matched_life.process), ())
+                if not overlaps_day and not close.open:
+                    continue
+                if not (life_served or matched_life.seen_max_at >= start or close.open):
+                    continue
+                if close.open:
+                    faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
+                if not close.last:
+                    forced[forced_key] = close.at
+                    forced_by_instance[inst].append((forced_key, close.at))
+                if matched_life.seen_max_at >= start and min(matched_life.seen_max_at, end) - close.at > SILENT:
+                    faults.append(
+                        f"process {forced_key} went silent from {close.at} to {min(matched_life.seen_max_at, end)}"
+                    )
+                faults += faults_of(process, said, start, end, of=of)
                 continue
             if not (inst in served_in_day or close.open):
                 continue
             if close.open:
                 faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
             if not close.last:
-                forced[process] = close.at
-                forced_by_instance[inst].append((process, close.at))
+                forced[forced_key] = close.at
+                forced_by_instance[inst].append((forced_key, close.at))
             faults += faults_of(process, said, start, end, of=of)
             continue
 
@@ -980,9 +1284,31 @@ def day(
         if close.open:
             faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
         if not whole and close.at < end:
-            forced[process] = close.at
-            forced_by_instance[inst].append((process, close.at))
+            forced[forced_key] = close.at
+            forced_by_instance[inst].append((forced_key, close.at))
         faults += faults_of(process, said, start, end, of=of)
+        if use_lifetimes and matched_life is not None and matched_life.started_ms < end:
+            if matched_life.started_ms < start - SILENT and before_line is None:
+                faults.append(
+                    f"process {forced_key} started at {matched_life.started_ms} with no report before {start}"
+                )
+            eff_start = max(matched_life.started_ms, start)
+            first_from_start = next((line.at for line in said if line.at >= eff_start), None)
+            if first_from_start is None or first_from_start - eff_start > SILENT:
+                faults.append(f"process {forced_key} has no report within {SILENT} ms of {eff_start}")
+            elif before_line is None and first_from_start - matched_life.started_ms > SILENT:
+                faults.append(f"process {forced_key} has no report within {SILENT} ms of {matched_life.started_ms}")
+            if whole and close.last:
+                eff_end = min(
+                    max(matched_life.seen_max_at, matched_life.last_at if matched_life.last_at is not None else close.at),
+                    end,
+                )
+                if eff_end - close.at > SILENT:
+                    faults.append(f"process {forced_key} has no report within {SILENT} ms of {eff_end}")
+            elif not whole and close.at < end:
+                eff_end = min(matched_life.seen_max_at, end)
+                if eff_end - close.at > SILENT:
+                    faults.append(f"process {forced_key} went silent from {close.at} to {eff_end}")
         compared += surely_within(said, start, end)
         if size:
             size_served += surely_within(said, start, end, words=HEARTBEAT_SERVED)
@@ -999,6 +1325,7 @@ def day(
                     held_back_ends[word] += delta
         came = {word: n - had.get(word, 0) for word, n in close.totals.items() if n > had.get(word, 0)}
         day_arrived = came.pop("arrived", 0)
+        proc_day_info[process] = (said, before_line, close, whole, day_arrived)
         arrived += day_arrived
         if day_arrived > 0:
             by_inst: dict[str, list[Line]] = defaultdict(list)
@@ -1070,56 +1397,159 @@ def day(
                     f"but only {len(span_diffs)} {DIFF_LINE[of]} lines were logged in that span"
                 )
 
-    for inst, times in sorted(served_in_day.items()):
-        inst_procs = [
-            ([line.at for line in proc_lines], proc_lines)
-            for proc_lines in active_procs_by_instance.get(inst, ())
-        ]
-        known_stops = forced_by_instance.get(inst, ())
-        explained_stops = [at for process, at in known_stops if process in explained_set]
-        uncovered: dict[int, int] = {}
-        missing_process_times: list[int] = []
-        for t in times:
-            covered = False
-            for p_times, proc_lines in inst_procs:
+    if use_lifetimes:
+        # Lifetimes that ran in [start, end) with no reporting process of their
+        # own ended by force and must be explained individually by node and id.
+        for life in parsed.starts:
+            inst = life.instance
+            if (inst, life.process) in life_proc:
+                continue
+            nxt_start = life_next_start[(inst, life.process)]
+            ran_in_day = (
+                life.started_ms < end
+                and (life.last_at is None or life.last_at >= start)
+                and (nxt_start is None or nxt_start > start)
+            )
+            life_served = served_by_life.get((inst, life.process), ())
+            if not ran_in_day and not life_served:
+                continue
+            if life.started_ms < start and life.seen_max_at < start and not life_served:
+                continue
+            forced_key = f"{inst}/{life.process}"
+            forced[forced_key] = life_served[-1] if life_served else life.seen_max_at
+            eff_start = max(life.started_ms, start)
+            if life.started_ms < start - SILENT:
+                faults.append(f"process {forced_key} started at {life.started_ms} with no report before {start}")
+            observed_end = max(
+                life.seen_max_at,
+                life.last_at if life.last_at is not None else life.seen_max_at,
+                life_served[-1] if life_served else life.seen_max_at,
+            )
+            eff_end = min(observed_end, end)
+            if eff_end - eff_start > SILENT:
+                faults.append(f"process {forced_key} has no report within {SILENT} ms of {eff_start}")
+            missing_uncovered: dict[int, int] = {}
+            for t in life_served:
+                if t > eff_start + SILENT or forced_key not in explained_set:
+                    bucket = (t - start) // SILENT
+                    if bucket not in missing_uncovered:
+                        missing_uncovered[bucket] = t
+            for bucket in sorted(missing_uncovered):
+                faults.append(
+                    f"instance {inst} process {life.process} served at {missing_uncovered[bucket]} with no totals line"
+                )
+
+        for inst, times in sorted(served_in_day.items()):
+            no_life_uncovered: dict[int, int] = {}
+            proc_uncovered: dict[tuple[str, int], int] = {}
+            for t in times:
+                served_life = find_life(inst, t)
+                if served_life is None:
+                    bucket = (t - start) // SILENT
+                    if bucket not in no_life_uncovered:
+                        no_life_uncovered[bucket] = t
+                    continue
+                q = life_proc.get((inst, served_life.process))
+                if q is None:
+                    continue
+                said, _before_line, close, _whole, day_arrived = proc_day_info[q]
+                p_times = [line.at for line in said]
                 idx = bisect.bisect_left(p_times, t)
                 # A flush and a request in the same millisecond floor to the
                 # same timestamp, so skip same-millisecond zero-arrived lines.
                 while (
-                    idx < len(proc_lines)
-                    and proc_lines[idx].at == t
-                    and proc_lines[idx].totals.get("arrived", 0) == 0
+                    idx < len(said)
+                    and said[idx].at == t
+                    and said[idx].totals.get("arrived", 0) == 0
                 ):
                     idx += 1
                 if (
-                    idx < len(proc_lines)
-                    and proc_lines[idx].at <= t + SILENT
-                    and (
-                        proc_lines[idx].totals.get("arrived", 0) > 0
-                        # A process already reporting before t is not a
-                        # post-crash replacement and has positive day_arrived.
-                        or p_times[0] < t
-                    )
+                    day_arrived > 0
+                    and idx < len(said)
+                    and said[idx].at <= t + SILENT
+                    and (said[idx].totals.get("arrived", 0) > 0 or p_times[0] < t)
                 ):
-                    covered = True
-                    break
-            if covered:
-                continue
-            # An explained forced stop may have served requests after its last line
-            # within the ten-minute reporting window before it died.
-            if any(at < t <= at + SILENT for at in explained_stops):
-                continue
-            if not any(at < t <= at + SILENT for _process, at in known_stops):
-                missing_process_times.append(t)
-                if inst in explained_set:
                     continue
-            bucket = (t - start) // SILENT
-            if bucket not in uncovered:
-                uncovered[bucket] = t
-        if missing_process_times:
-            forced[inst] = missing_process_times[-1]
-        for bucket in sorted(uncovered):
-            faults.append(f"instance {inst} served at {uncovered[bucket]} with no totals line")
+                forced_key = f"{inst}/{served_life.process}"
+                if forced_key in forced and forced_key in explained_set and close.at < t <= close.at + SILENT:
+                    continue
+                bucket = (t - start) // SILENT
+                if (served_life.process, bucket) not in proc_uncovered:
+                    proc_uncovered[(served_life.process, bucket)] = t
+            for bucket in sorted(no_life_uncovered):
+                faults.append(f"instance {inst} served at {no_life_uncovered[bucket]} with no process start line")
+            for pid, bucket in sorted(proc_uncovered):
+                faults.append(
+                    f"instance {inst} process {pid} served at {proc_uncovered[(pid, bucket)]} with no totals line"
+                )
+    else:
+        for inst, times in sorted(served_in_day.items()):
+            inst_procs = [
+                ([line.at for line in proc_lines], proc_lines)
+                for proc_lines in active_procs_by_instance.get(inst, ())
+            ]
+            known_stops = forced_by_instance.get(inst, ())
+            explained_stops = [at for process, at in known_stops if process in explained_set]
+            uncovered: dict[int, int] = {}
+            missing_process_times: list[int] = []
+            for t in times:
+                covered = False
+                for p_times, proc_lines in inst_procs:
+                    idx = bisect.bisect_left(p_times, t)
+                    # A flush and a request in the same millisecond floor to the
+                    # same timestamp, so skip same-millisecond zero-arrived lines.
+                    while (
+                        idx < len(proc_lines)
+                        and proc_lines[idx].at == t
+                        and proc_lines[idx].totals.get("arrived", 0) == 0
+                    ):
+                        idx += 1
+                    if (
+                        idx < len(proc_lines)
+                        and proc_lines[idx].at <= t + SILENT
+                        and (
+                            proc_lines[idx].totals.get("arrived", 0) > 0
+                            # A process already reporting before t is not a
+                            # post-crash replacement and has positive day_arrived.
+                            or p_times[0] < t
+                        )
+                    ):
+                        covered = True
+                        break
+                if covered:
+                    continue
+                # An explained forced stop may have served requests after its last line
+                # within the ten-minute reporting window before it died.
+                if any(at < t <= at + SILENT for at in explained_stops):
+                    continue
+                if not any(at < t <= at + SILENT for _process, at in known_stops):
+                    missing_process_times.append(t)
+                    if inst in explained_set:
+                        continue
+                bucket = (t - start) // SILENT
+                if bucket not in uncovered:
+                    uncovered[bucket] = t
+            if missing_process_times:
+                forced[inst] = missing_process_times[-1]
+            for bucket in sorted(uncovered):
+                faults.append(f"instance {inst} served at {uncovered[bucket]} with no totals line")
+
+    process_silent_spans = [
+        (one.at, after.at)
+        for said in totals.values()
+        for one, after in zip(said, said[1:], strict=False)
+        if after.at - one.at > SILENT and after.at > start and one.at < end
+    ]
+    in_window_ts = sorted({line.at for said in totals.values() for line in said if start <= line.at < end})
+    if not in_window_ts:
+        if (end - start > SILENT or not totals) and not any(
+            lo <= start and end <= hi for lo, hi in process_silent_spans
+        ):
+            faults.append(f"no totals line reported from {start} to {end}")
+    else:
+        for a, b in zip([start, *in_window_ts], [*in_window_ts, end], strict=True):
+            if b - a > SILENT and not any(lo <= a and b <= hi for lo, hi in process_silent_spans):
+                faults.append(f"no totals line reported from {a} to {b}")
 
     for word in sorted(ends):
         if word == "arrived" or not _is_known_word(of, word):
