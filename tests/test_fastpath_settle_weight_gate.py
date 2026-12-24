@@ -3811,6 +3811,22 @@ def test_a_difference_is_read_by_its_own_line_alone(
         assert (code, report) == (2, None) and "does not parse" in err, other
 
 
+@pytest.mark.parametrize(("where", "until", "minutes"), [("journal", "J_END", 3), ("compare", "CMP_END", 7)])
+def test_a_read_ends_where_its_export_does(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str, until: str, minutes: int,
+) -> None:
+    """The runbook's export leaves out the instant it ends at, so the reader takes no line of
+    that instant: one that it counted would be in no export that anybody reads."""
+    assert f'AND timestamp<\\"${{{until}:-' in RUNBOOK.read_text(encoding="utf-8")
+    end = START_MS + 60 * MINUTE + minutes * MINUTE
+    for at, want in ((end - 1, 4), (end, 2)):
+        lines = {"journal": _steady_journal(), "compare": _steady_compare()}
+        lines[where] = [*lines[where], _differs_entry(NODES[0], at)]
+        code, report, err = _run_gate(tmp_path, capsys, scope="hour", **lines)
+        assert code == want, (at - end, err)
+        assert (report is None) == (want == 2) and ("outside allowed span" in err) == (want == 2)
+
+
 def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> None:
     """Step 5's URL map weight read, hourly LB read (recording backend and query intervals),
     journal read (including systemd starts), comparison read, and script block run end-to-end
@@ -10293,16 +10309,17 @@ def test_closing_read_journal_requires_compare_close_at_end_plus_5m(
         else:
             assert out_b is None and "E + 5 minutes" in err_b, (offset_ms, err_b)
 
-    # Lines up to exact E + 7 minutes are accepted on a closing read without
-    # --compare, and 1 ms past E + 7 minutes is refused; a periodic pass line
-    # at E + 6 minutes does not change wide pass totals.
+    # A closing read without --compare ends where its export does: a line of the
+    # last millisecond before E + 7 minutes is accepted, and one at E + 7 minutes
+    # is refused; a periodic pass line at E + 6 minutes does not change wide pass
+    # totals.
     p1_at_5m = _settle_entry(
         NODES[0], "p1", b1_p_ms + 5 * MINUTE, totals={"arrived": 350, "same": 350}
     )
     p1_pass_6m = _pass_entry(
         NODES[0], "p1", started, b1_p_ms + 6 * MINUTE, added={"le_5ms": 350, "gt_1s": 5}
     )
-    for tail_offset_ms, want_rc in ((0, 0), (1, 2)):
+    for tail_offset_ms, want_rc in ((-1, 0), (0, 2)):
         p1_tail = _settle_entry(
             NODES[0], "p1", b1_p_ms + 7 * MINUTE + tail_offset_ms, totals={"arrived": 355, "same": 355}
         )

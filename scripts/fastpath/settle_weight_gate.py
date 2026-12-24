@@ -1294,7 +1294,7 @@ def _parse_journal_envelope(
                 raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
             continue
 
-        if (min_ts_ns is not None and ts_ns < min_ts_ns) or (max_ts_ns is not None and ts_ns > max_ts_ns):
+        if (min_ts_ns is not None and ts_ns < min_ts_ns) or (max_ts_ns is not None and ts_ns >= max_ts_ns):
             raise Refused(f"{label} entry {idx} timestamp {ts_raw!r} is outside allowed span")
 
         payload = entry.get("jsonPayload")
