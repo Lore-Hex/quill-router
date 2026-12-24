@@ -52,7 +52,9 @@ def test_only_the_uncensored_guides_have_a_signup_button_in_the_header(client: T
         assert [button.get_text(strip=True) for button in buttons] == ['Start building'], path
         assert buttons[0]['data-action'] == 'open-signin' and buttons[0]['data-signin-mode'] == 'signup'
         assert buttons[0]['data-track-element'] == 'hero'
-    other = BeautifulSoup(client.get('/deepseek-api-privacy').text, 'html.parser').select_one('.page-header')
+    response = client.get('/deepseek-api-privacy')
+    assert response.status_code == 200
+    other = BeautifulSoup(response.text, 'html.parser').select_one('.page-header')
     assert other is not None and not other.select('button')
 
 
