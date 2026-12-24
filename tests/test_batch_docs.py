@@ -451,8 +451,10 @@ SEALED_CARDS = {
         "enclave sees them in the clear, and TrustedRouter may be able to see them through its "
         "account with that provider. For more protection, require confidential routes where the "
         'endpoint accepts provider preferences: set provider.min_privacy to "confidential" in each '
-        "request. Embedding batches reject provider preferences. So does an encrypted Pool order, "
-        "which always runs on confidential routes.",
+        "request. For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 "
+        "Flash. If a request leaves no other provider, its answer is an error with the code "
+        "sealed_route_unavailable, and nothing is charged for it. Embedding batches reject provider "
+        "preferences. So does an encrypted Pool order, which always runs on confidential routes.",
         "Details that stay visible include the batch id, the sealing key's id, a hash or tag that "
         "identifies the owning API key, the endpoint, the batch's status and timing, the number and "
         "size of its requests and which have answers, the model and fallback models, the provider "

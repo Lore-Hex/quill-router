@@ -194,7 +194,7 @@ with TrustedRouter(api_key=key) as client:
         <li><strong>The wait starts when the order is placed.</strong> <code>finish_within</code> counts from then, which can be up to an hour after the create.</li>
         <li><strong>Money works as for every Pool order.</strong> The hold, the price of the round, and the release when the order is final are described <a href="#pool-money">below</a>.</li>
         <li><strong>Who sees what.</strong> The provider that runs a request sees that request and its answer. It is always a confidential provider. The exchange, which matches the orders, never sees the requests. Besides what stays visible for every sealed batch, it sees the grade, your <code>max_price</code> and <code>finish_within</code>, and for each request the length of its body in bytes and its output cap.</li>
-        <li><strong>Maple and Privatemode get no encrypted request</strong> for now, although they are confidential providers. If only these two offer capacity in the time you give, nothing is run and nothing is charged.</li>
+        <li><strong>Privatemode gets no encrypted request</strong> for now, although it is a confidential provider. If no other provider offers capacity in the time you give, nothing is run and nothing is charged.</li>
         <li><strong>Disabling your API key does not cancel an order</strong> that was placed. That is so for every Pool order. Reading the results can then fail.</li>
         <li><strong>Finished results can be read for 25 days</strong> from the end time in the signed summary. That time can lie before you could first read the results, so save them early. Those of other sealed batches can be read for 28 days.</li>
       </ul>

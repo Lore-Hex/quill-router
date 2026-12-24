@@ -733,9 +733,8 @@ ENCRYPTED_ORDERS = [
     "a confidential provider. The exchange, which matches the orders, never sees the requests. "
     "Besides what stays visible for every sealed batch, it sees the grade, your max_price and "
     "finish_within, and for each request the length of its body in bytes and its output cap.",
-    "Maple and Privatemode get no encrypted request for now, although they are confidential "
-    "providers. If only these two offer capacity in the time you give, nothing is run and nothing "
-    "is charged.",
+    "Privatemode gets no encrypted request for now, although it is a confidential provider. If no "
+    "other provider offers capacity in the time you give, nothing is run and nothing is charged.",
     "Disabling your API key does not cancel an order that was placed. That is so for every Pool "
     "order. Reading the results can then fail.",
     "Finished results can be read for 25 days from the end time in the signed summary. That time can "
