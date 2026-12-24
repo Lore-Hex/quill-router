@@ -363,13 +363,27 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     import shlex
     import xml.etree.ElementTree as ET
 
-    from tests.conformance import fastpath_nodes
+    from scripts.ci import commit_scope
+    from tests.conformance import fastpath_nodes, test_fastpath_corpus_native
 
     faults = "tests/conformance/test_fastpath_faults_native.py"
+    corpus = "tests/conformance/test_fastpath_corpus_native.py"
     assert (ROOT / faults).is_file()
+    assert (ROOT / corpus).is_file()
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     job, native, go = jobs["fastpath-faults"], jobs["spanner-emulator"], jobs["fastpath-spanner"]
     assert job["needs"] == "scope" and job["if"] == "needs.scope.outputs.data_only != 'true'"
+    assert "fastpath-faults" not in commit_scope.PATH_SCOPED_JOBS
+    assert "fastpath-faults" not in commit_scope.SKIPPED_ON_PUSH
+    observed_only = [
+        ":100644 100644 0000000 1111111 M\ttests/terminal_corpus/observed_kinds.txt",
+    ]
+    assert not commit_scope.classify(observed_only)
+    assert commit_scope.summarize(
+        {"scope": {"result": "success"}, "fastpath-faults": {"result": "skipped"}},
+        "false",
+        "pull_request",
+    ) == ["fastpath-faults: skipped"]
     assert job["services"] == native["services"]
     assert job["env"] == {
         "GOTOOLCHAIN": "local", "SPANNER_EMULATOR_HOST": native["env"]["SPANNER_EMULATOR_HOST"],
@@ -388,7 +402,7 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     assert 'env["GOSUMDB"] = "off"' in nodes
     assert 'env["GOTOOLCHAIN"] = "local"' in nodes
 
-    # Offline build settings must override inherited environment variables.
+    # Offline build and Go test settings must override inherited environment variables.
     captured_env: dict[str, str] = {}
 
     def fake_run(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Any:
@@ -405,42 +419,76 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     assert captured_env["GOSUMDB"] == "off"
     assert captured_env["GOTOOLCHAIN"] == "local"
 
+    captured_corpus_env: dict[str, str] = {}
+
+    def fake_corpus_run(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Any:
+        captured_corpus_env.update(env)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("GOPROXY", "https://proxy.example.invalid")
+        mp.setenv("GOSUMDB", "sum.example.invalid")
+        mp.setenv("GOTOOLCHAIN", "auto")
+        mp.setattr(test_fastpath_corpus_native.shutil, "which", lambda _name: "/usr/bin/go")
+        mp.setattr(test_fastpath_corpus_native.subprocess, "run", fake_corpus_run)
+        test_fastpath_corpus_native._run_go_test("./internal/edge", "^TestSettleVectors$", vectors_path=None)
+    assert captured_corpus_env["GOPROXY"] == "off"
+    assert captured_corpus_env["GOSUMDB"] == "off"
+    assert captured_corpus_env["GOTOOLCHAIN"] == "local"
+
     tests = [i for i, run in enumerate(runs) if "uv run pytest" in run]
-    assert len(tests) == 1 and fetch < tests[0]
+    assert len(tests) == 2 and fetch < tests[0] < tests[1]
     assert shlex.split(runs[tests[0]]) == [
         "uv", "run", "pytest", "-q", "-rsx", faults, "-k", "spanner-emulator", "--junitxml=fastpath-faults.xml"]
-    after = runs[tests[0] + 1]
-    assert "from tests.conformance.fastpath_nodes import verify_fault_junit" in after
-    assert 'verify_fault_junit("fastpath-faults.xml")' in after
+    after_faults = runs[tests[0] + 1]
+    assert "from tests.conformance.fastpath_nodes import verify_fault_junit" in after_faults
+    assert 'verify_fault_junit("fastpath-faults.xml")' in after_faults
+    assert shlex.split(runs[tests[1]]) == [
+        "uv", "run", "pytest", "-q", "-rsx", corpus, "--junitxml=fastpath-corpus.xml"]
+    after_corpus = runs[tests[1] + 1]
+    assert "from tests.conformance.fastpath_nodes import verify_corpus_junit" in after_corpus
+    assert 'verify_corpus_junit("fastpath-corpus.xml")' in after_corpus
 
-    # The shared manifest matches the exact cases pytest collects for the job.
+    def collect_names(args: list[str]) -> list[str]:
+        collected: list[str] = []
+
+        class _Collector:
+            def pytest_collection_finish(self, session: pytest.Session) -> None:
+                collected.extend(item.name for item in session.items)
+
+        buf = io.StringIO()
+        with monkeypatch.context() as mp:
+            mp.chdir(ROOT)
+            mp.delenv("PYTEST_ADDOPTS", raising=False)
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = pytest.main(
+                    [
+                        "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}",
+                        "-c", str(ROOT / "pyproject.toml"),
+                        "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist",
+                        "-p", "no:split", "-p", "no:asyncio",
+                        *args,
+                    ],
+                    plugins=[_Collector()],
+                )
+        assert rc == pytest.ExitCode.OK, buf.getvalue()
+        return collected
+
+    # The shared manifests match the exact cases pytest collects for the job.
     required = fastpath_nodes.REQUIRED_FAULT_CASES
     assert len(required) == 15 and len(set(required)) == 15
-    collected: list[str] = []
+    assert collect_names([faults, "-k", "spanner-emulator"]) == list(required)
 
-    class _Collector:
-        def pytest_collection_finish(self, session: pytest.Session) -> None:
-            collected.extend(item.name for item in session.items)
+    required_corpus = fastpath_nodes.REQUIRED_CORPUS_CASES
+    assert len(required_corpus) == 5 and len(set(required_corpus)) == 5
+    assert collect_names([corpus]) == list(required_corpus)
 
-    buf = io.StringIO()
-    with monkeypatch.context() as mp:
-        mp.chdir(ROOT)
-        mp.delenv("PYTEST_ADDOPTS", raising=False)
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            rc = pytest.main(
-                [
-                    "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}",
-                    "-c", str(ROOT / "pyproject.toml"),
-                    "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist",
-                    "-p", "no:split", "-p", "no:asyncio",
-                    faults, "-k", "spanner-emulator",
-                ],
-                plugins=[_Collector()],
-            )
-    assert rc == pytest.ExitCode.OK, buf.getvalue()
-    assert collected == list(required)
-
-    def write_junit(path: Path, names: list[str], *, skip_index: int | None = None) -> Path:
+    def write_junit(
+        path: Path,
+        names: list[str],
+        *,
+        classname: str,
+        skip_index: int | None = None,
+    ) -> Path:
         root_el = ET.Element("testsuites")
         suite = ET.SubElement(
             root_el,
@@ -451,13 +499,15 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
             errors="0",
         )
         for idx, case_name in enumerate(names):
-            tc = ET.SubElement(suite, "testcase", classname=fastpath_nodes.FAULT_TEST_CLASSNAME, name=case_name)
+            tc = ET.SubElement(suite, "testcase", classname=classname, name=case_name)
             if idx == skip_index:
                 ET.SubElement(tc, "skipped")
         ET.ElementTree(root_el).write(path, encoding="utf-8", xml_declaration=True)
         return path
 
-    assert fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "ok.xml", list(required))) == list(required)
+    assert fastpath_nodes.verify_fault_junit(
+        write_junit(tmp_path / "ok.xml", list(required), classname=fastpath_nodes.FAULT_TEST_CLASSNAME)
+    ) == list(required)
     swapped = [
         "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving0]"
         if name == "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving]"
@@ -467,21 +517,46 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
         for name in required
     ]
     with pytest.raises(AssertionError, match="matrix mismatch"):
-        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "swapped.xml", swapped))
+        fastpath_nodes.verify_fault_junit(
+            write_junit(tmp_path / "swapped.xml", swapped, classname=fastpath_nodes.FAULT_TEST_CLASSNAME)
+        )
     with pytest.raises(AssertionError, match="skipped"):
-        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "skipped.xml", list(required), skip_index=0))
+        fastpath_nodes.verify_fault_junit(
+            write_junit(tmp_path / "skipped.xml", list(required), classname=fastpath_nodes.FAULT_TEST_CLASSNAME, skip_index=0)
+        )
     with pytest.raises(AssertionError, match="matrix mismatch"):
-        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "extra.xml", [*required, "test_extra[spanner-emulator]"]))
+        fastpath_nodes.verify_fault_junit(
+            write_junit(tmp_path / "extra.xml", [*required, "test_extra[spanner-emulator]"], classname=fastpath_nodes.FAULT_TEST_CLASSNAME)
+        )
 
-    # Every other job that could collect the file leaves it out or cannot reach
-    # the emulator that its tests need.
+    assert fastpath_nodes.verify_corpus_junit(
+        write_junit(tmp_path / "corpus_ok.xml", list(required_corpus), classname=fastpath_nodes.CORPUS_TEST_CLASSNAME)
+    ) == list(required_corpus)
+    with pytest.raises(AssertionError, match="skipped"):
+        fastpath_nodes.verify_corpus_junit(
+            write_junit(tmp_path / "corpus_skip.xml", list(required_corpus), classname=fastpath_nodes.CORPUS_TEST_CLASSNAME, skip_index=0)
+        )
+    with pytest.raises(AssertionError, match="matrix mismatch"):
+        fastpath_nodes.verify_corpus_junit(
+            write_junit(tmp_path / "corpus_drop.xml", list(required_corpus[:-1]), classname=fastpath_nodes.CORPUS_TEST_CLASSNAME)
+        )
+
+    # Every other job that could collect either file leaves it out or cannot
+    # reach the native environment that its tests require.
     conformance = [run for run in (step.get("run", "") for step in native["steps"]) if "tests/conformance -k" in run]
-    assert len(conformance) == 1 and f"--ignore={faults}" in shlex.split(conformance[0])
+    assert len(conformance) == 1
+    conformance_args = shlex.split(conformance[0])
+    assert f"--ignore={faults}" in conformance_args
+    assert f"--ignore={corpus}" in conformance_args
     for name, other in jobs.items():
         if name in ("fastpath-faults", "spanner-emulator"):
             continue
-        assert "SPANNER_EMULATOR_HOST" not in other.get("env", {}) or "uv run pytest" not in "\n".join(
-            step.get("run", "") for step in other.get("steps", [])), name
+        other_runs = "\n".join(step.get("run", "") for step in other.get("steps", []))
+        if "uv run pytest" not in other_runs:
+            continue
+        other_env = other.get("env", {})
+        assert "SPANNER_EMULATOR_HOST" not in other_env, name
+        assert "TR_CONFORMANCE_EMULATOR_SCHEMA" not in other_env, name
 
 
 def test_p5_object_budgets_run_in_a_fresh_package_only_session() -> None:

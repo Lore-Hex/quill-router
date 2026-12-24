@@ -47,9 +47,23 @@ REQUIRED_FAULT_CASES: tuple[str, ...] = (
 )
 
 
-def verify_fault_junit(xml_path: str | Path) -> list[str]:
-    """Verify a fastpath-faults JUnit report ran exactly REQUIRED_FAULT_CASES
-    with no skips, failures, or errors."""
+CORPUS_TEST_CLASSNAME = "tests.conformance.test_fastpath_corpus_native"
+REQUIRED_CORPUS_CASES: tuple[str, ...] = (
+    "test_corpus_cases_are_all_accounted_for",
+    "test_edge_settle_vectors_match_async_v1_corpus",
+    "test_asyncsettle_compose_and_auditor_match_async_v1_corpus",
+    "test_mutated_recorded_answer_fails_go_tests",
+    "test_checked_in_vectors_pass_without_env_var",
+)
+
+
+def _verify_junit(
+    xml_path: str | Path,
+    *,
+    label: str,
+    expected_classname: str,
+    required_cases: tuple[str, ...],
+) -> list[str]:
     root = ET.parse(xml_path).getroot()  # noqa: S314 - parses pytest's own local JUnit output.
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
     if not suites:
@@ -57,7 +71,7 @@ def verify_fault_junit(xml_path: str | Path) -> list[str]:
     for suite in suites:
         for attr in ("skipped", "failures", "errors"):
             if int(suite.get(attr, "0")) != 0:
-                raise AssertionError(f"fault testsuite reported {attr}={suite.get(attr)}")
+                raise AssertionError(f"{label} testsuite reported {attr}={suite.get(attr)}")
     cases = [case for suite in suites for case in suite.findall("testcase")]
     bad = [
         case.get("name", "")
@@ -67,24 +81,46 @@ def verify_fault_junit(xml_path: str | Path) -> list[str]:
         or case.find("error") is not None
     ]
     if bad:
-        raise AssertionError(f"fault tests did not all pass: {bad}")
+        raise AssertionError(f"{label} tests did not all pass: {bad}")
     wrong_class = [
         (case.get("classname"), case.get("name"))
         for case in cases
-        if case.get("classname") != FAULT_TEST_CLASSNAME
+        if case.get("classname") != expected_classname
     ]
     if wrong_class:
-        raise AssertionError(f"unexpected fault test classnames: {wrong_class}")
+        raise AssertionError(f"unexpected {label} test classnames: {wrong_class}")
     seen = [case.get("name", "") for case in cases]
-    expected = list(REQUIRED_FAULT_CASES)
+    expected = list(required_cases)
     if sorted(seen) != sorted(expected) or len(seen) != len(expected):
         missing = sorted(set(expected) - set(seen))
         extra = sorted(set(seen) - set(expected))
         raise AssertionError(
-            f"fault test matrix mismatch: count={len(seen)} expected={len(expected)} "
+            f"{label} test matrix mismatch: count={len(seen)} expected={len(expected)} "
             f"missing={missing} extra={extra}"
         )
     return seen
+
+
+def verify_fault_junit(xml_path: str | Path) -> list[str]:
+    """Verify a fastpath-faults JUnit report ran exactly REQUIRED_FAULT_CASES
+    with no skips, failures, or errors."""
+    return _verify_junit(
+        xml_path,
+        label="fault",
+        expected_classname=FAULT_TEST_CLASSNAME,
+        required_cases=REQUIRED_FAULT_CASES,
+    )
+
+
+def verify_corpus_junit(xml_path: str | Path) -> list[str]:
+    """Verify a fastpath-corpus JUnit report ran exactly REQUIRED_CORPUS_CASES
+    with no skips, failures, or errors."""
+    return _verify_junit(
+        xml_path,
+        label="corpus",
+        expected_classname=CORPUS_TEST_CLASSNAME,
+        required_cases=REQUIRED_CORPUS_CASES,
+    )
 
 
 def build_serve_binary(output_dir: Path) -> Path:

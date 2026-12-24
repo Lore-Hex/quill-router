@@ -156,8 +156,10 @@ type settleVectorRefusal struct {
 	StatusCode int    `json:"status_code"`
 }
 
-var loadedSettleVectors = sync.OnceValues(func() ([]settleVectorCase, error) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
+const settleVectorsEnv = "FASTPATH_EDGE_SETTLE_VECTORS"
+
+func decodeSettleVectors(path string) ([]settleVectorCase, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -168,9 +170,13 @@ var loadedSettleVectors = sync.OnceValues(func() ([]settleVectorCase, error) {
 		return nil, err
 	}
 	return cases, nil
+}
+
+var loadedSettleVectors = sync.OnceValues(func() ([]settleVectorCase, error) {
+	return decodeSettleVectors(filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
 })
 
-func settleVectors(t *testing.T) []settleVectorCase {
+func checkedInSettleVectors(t *testing.T) []settleVectorCase {
 	t.Helper()
 	cases, err := loadedSettleVectors()
 	if err != nil {
@@ -182,9 +188,24 @@ func settleVectors(t *testing.T) []settleVectorCase {
 	return cases
 }
 
+func settleVectors(t *testing.T) []settleVectorCase {
+	t.Helper()
+	if path := os.Getenv(settleVectorsEnv); path != "" {
+		cases, err := decodeSettleVectors(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cases) == 0 {
+			t.Fatalf("expected at least 1 settle vector in %s, got 0", path)
+		}
+		return cases
+	}
+	return checkedInSettleVectors(t)
+}
+
 func settleVectorNamed(t *testing.T, name string) settleVectorCase {
 	t.Helper()
-	for _, c := range settleVectors(t) {
+	for _, c := range checkedInSettleVectors(t) {
 		if c.Name == name {
 			return c
 		}
@@ -1240,7 +1261,10 @@ func TestSettleVectors(t *testing.T) {
 			})
 		})
 	}
-	if asks == 0 || refusals == 0 {
+	if asks+refusals != len(cases) {
+		t.Fatalf("asks=%d refusals=%d total=%d", asks, refusals, len(cases))
+	}
+	if os.Getenv(settleVectorsEnv) == "" && (asks == 0 || refusals == 0) {
 		t.Fatalf("asks=%d refusals=%d", asks, refusals)
 	}
 }

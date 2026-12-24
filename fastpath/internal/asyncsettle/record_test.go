@@ -117,9 +117,11 @@ type caseRefusal struct {
 	StatusCode int    `json:"status_code"`
 }
 
-func loadSettleCases(t *testing.T) []settleCase {
+const settleVectorsEnv = "FASTPATH_EDGE_SETTLE_VECTORS"
+
+func decodeSettleCases(t *testing.T, path string) []settleCase {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read fixture: %v", err)
 	}
@@ -129,10 +131,28 @@ func loadSettleCases(t *testing.T) []settleCase {
 	if err := dec.Decode(&cases); err != nil {
 		t.Fatalf("decode fixture: %v", err)
 	}
+	return cases
+}
+
+func loadCheckedInSettleCases(t *testing.T) []settleCase {
+	t.Helper()
+	cases := decodeSettleCases(t, filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
 	if len(cases) < 100 {
 		t.Fatalf("expected at least 100 cases, got %d", len(cases))
 	}
 	return cases
+}
+
+func loadSettleCases(t *testing.T) []settleCase {
+	t.Helper()
+	if path := os.Getenv(settleVectorsEnv); path != "" {
+		cases := decodeSettleCases(t, path)
+		if len(cases) == 0 {
+			t.Fatalf("expected at least 1 case in %s, got 0", path)
+		}
+		return cases
+	}
+	return loadCheckedInSettleCases(t)
 }
 
 func toNullString(s *string) spanner.NullString {
@@ -419,7 +439,10 @@ func TestComposeVectors(t *testing.T) {
 			}
 		})
 	}
-	if goodCount < 20 || refusedCount < 90 {
+	if goodCount+refusedCount != len(cases) {
+		t.Fatalf("unexpected counts: good=%d refused=%d total=%d", goodCount, refusedCount, len(cases))
+	}
+	if os.Getenv(settleVectorsEnv) == "" && (goodCount < 20 || refusedCount < 90) {
 		t.Fatalf("unexpected counts: good=%d refused=%d", goodCount, refusedCount)
 	}
 }
@@ -673,6 +696,9 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 			}
 		})
 	}
+	if os.Getenv(settleVectorsEnv) != "" {
+		return
+	}
 	if checked < 20 {
 		t.Fatalf("expected at least 20 good cases checked by auditor, got %d", checked)
 	}
@@ -706,7 +732,7 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 
 func firstGoodVector(t *testing.T) (Settle, store.SettleRow, string) {
 	t.Helper()
-	for _, c := range loadSettleCases(t) {
+	for _, c := range loadCheckedInSettleCases(t) {
 		if c.Expect.Ask != nil {
 			return c.Settle.toSettle(), c.Row.toSettleRow(t), c.ProviderName
 		}
