@@ -526,6 +526,7 @@ def test_console_credits_save_auto_refill_persists_settings() -> None:
         client.cookies.set("tr_session", raw_token)
         resp = client.post(
             "/console/credits/auto-refill",
+            headers={"Origin": "http://testserver"},
             data={"enabled": "1", "threshold": "10", "amount": "30"},
             follow_redirects=False,
         )
@@ -730,6 +731,7 @@ def test_console_credits_refuses_to_enable_without_payment_method() -> None:
         client.cookies.set("tr_session", raw_token)
         resp = client.post(
             "/console/credits/auto-refill",
+            headers={"Origin": "http://testserver"},
             data={"enabled": "1", "threshold": "10", "amount": "30"},
             follow_redirects=False,
         )
@@ -949,14 +951,14 @@ def test_turning_auto_refill_back_on_in_the_console_charges_at_once(
     ) as create:
         client.cookies.set("tr_session", raw_token)
         # Saving while it stays on runs no check: the stop holds.
-        assert client.post("/console/credits/auto-refill", data={**form, "enabled": "1"},
+        assert client.post("/console/credits/auto-refill", headers={"Origin": "http://testserver"}, data={**form, "enabled": "1"},
                            follow_redirects=False).status_code == 303
         assert create.call_count == 0
-        client.post("/console/credits/auto-refill", data=form, follow_redirects=False)
+        client.post("/console/credits/auto-refill", headers={"Origin": "http://testserver"}, data=form, follow_redirects=False)
         assert create.call_count == 0
         # Off, then on: the stop lifts and the check runs at once, inside the
         # five-minute wait after the last decline.
-        client.post("/console/credits/auto-refill", data={**form, "enabled": "1"}, follow_redirects=False)
+        client.post("/console/credits/auto-refill", headers={"Origin": "http://testserver"}, data={**form, "enabled": "1"}, follow_redirects=False)
     assert create.call_count == 1
 
 

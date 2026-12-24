@@ -483,7 +483,7 @@ def test_oauth_fund_configuration_error_still_500(test_settings: Settings, strip
 def _console_post(path: str, email: str, data: dict[str, str] | None = None) -> Any:
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
         _signed_in(client, email)
-        return client.post(path, data=data or {}, follow_redirects=False)
+        return client.post(path, headers={"Origin": "http://testserver"}, data=data or {}, follow_redirects=False)
 
 
 def _console_checkout(email: str) -> Any:
@@ -512,6 +512,7 @@ def test_console_checkout_refuses_a_disposable_email_before_stripe(
         _signed_in(client, VENDORED_DISPOSABLE_ADDRESS)
         response = client.post(
             "/console/credits/checkout",
+            headers={"Origin": "http://testserver"},
             data={"amount": "25", "payment_method": payment_method},
             follow_redirects=False,
         )

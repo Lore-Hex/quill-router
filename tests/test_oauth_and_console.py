@@ -1504,6 +1504,7 @@ def test_console_workspace_selector_persists_session_workspace(
 
     selected = client.post(
         "/console/workspaces/select",
+        headers={"Origin": "http://testserver"},
         data={"workspace_id": org.id, "next": "/console/byok"},
         follow_redirects=False,
     )
@@ -1555,6 +1556,7 @@ def test_console_workspace_selector_rejects_open_redirect(
 
     selected = client.post(
         "/console/workspaces/select",
+        headers={"Origin": "http://testserver"},
         data={"workspace_id": workspace.id, "next": "https://evil.example"},
         follow_redirects=False,
     )
@@ -1566,7 +1568,7 @@ def test_console_workspace_selector_rejects_open_redirect(
 def test_console_byok_rejects_environment_references(console_session: tuple[TestClient, str]) -> None:
     client, _ = console_session
     response = client.post(
-        "/console/byok", data={"provider": "mistral", "secret_ref": "env://TEST_OPERATOR"},
+        "/console/byok", headers={"Origin": "http://testserver"}, data={"provider": "mistral", "secret_ref": "env://TEST_OPERATOR"},
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -1579,6 +1581,7 @@ def test_console_byok_form_stores_only_secret_reference_and_hint(
     client, _ = console_session
     resp = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={
             "provider": "mistral",
             "api_key": "synthetic-mistral-test-key",
@@ -1605,6 +1608,7 @@ def test_console_byok_raw_key_is_envelope_encrypted(
     raw_key = "sk-ant-console-user-key-4321"
     resp = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "anthropic", "api_key": raw_key},
         follow_redirects=False,
     )
@@ -1730,6 +1734,7 @@ def test_console_checkout_post_does_not_404_in_local_mock_mode(
 
     resp = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "25", "payment_method": "auto"},
         follow_redirects=False,
     )
@@ -1754,6 +1759,7 @@ def test_console_checkout_exposes_and_enforces_paypal_minimum(
 
     too_small = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "19.99", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -1762,6 +1768,7 @@ def test_console_checkout_exposes_and_enforces_paypal_minimum(
 
     minimum = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "20", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -1835,6 +1842,7 @@ def test_console_checkout_redirects_to_stripe_stablecoin_session(monkeypatch) ->
 
     resp = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "25", "payment_method": "stablecoin"},
         follow_redirects=False,
     )
@@ -1860,6 +1868,7 @@ def test_console_add_payment_method_mock_saves_method(
 
     resp = client.post(
         "/console/credits/payment-methods/add",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -1915,6 +1924,7 @@ def test_console_add_payment_method_redirects_to_stripe_setup_session(monkeypatc
 
     resp = client.post(
         "/console/credits/payment-methods/add",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -1967,6 +1977,7 @@ def test_console_manage_payment_methods_redirects_to_stripe_portal(monkeypatch) 
 
     resp = client.post(
         "/console/credits/payment-methods/manage",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -2068,6 +2079,7 @@ def test_console_remove_payment_method_detaches_and_clears(monkeypatch) -> None:
 
     resp = client.post(
         "/console/credits/payment-methods/remove",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -2114,6 +2126,7 @@ def test_console_remove_payment_method_keeps_local_state_when_stripe_fails(monke
 
     resp = client.post(
         "/console/credits/payment-methods/remove",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
