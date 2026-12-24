@@ -437,7 +437,9 @@ def test_alert_documentation_states_lease_recorded_and_refund_scope() -> None:
 
     assert '"TR Gateway: settle unavailable surge" bounds the marked ones except reason=lease_recorded' in doc_5xx
     assert "bounds the marked ones;" not in doc_5xx
-    assert "Refund 503s and every settle 5xx other than a 503 still page here at once." in doc_5xx
+    assert "(an unversioned settle's or heartbeat's 503 that the load balancer makes itself pages here at once)" in doc_5xx
+    assert "unexpected" not in doc_5xx  # A refund's 5xx can be one that Python gives on purpose.
+    assert "Of what Cloud Run answers, refund 503s and every settle 5xx but a 501 or a 503 still page here at once." in doc_5xx
 
     assert "this is the only page for counted settle 503s" in doc_surge
     assert "this is the only page for them" not in doc_surge
@@ -639,6 +641,28 @@ def _edge_lb_log(
         (503, "/internal/gateway/settle", "failed_to_pick_backend", "trusted-router-control-terminal-c1-backend", True),
         (500, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/settle", None, "trusted-router-control-terminal-c1-backend", True),
+        # Every 5xx and nothing but, to both ends of it.
+        (499, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (507, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", True),
+        (599, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", True),
+        (600, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (499, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
+        (507, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", True),
+        (599, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", True),
+        (600, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
+        (499, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (507, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (599, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (600, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (499, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        (507, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (599, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (600, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", False),
+        # The balancer refuses no request before a hold, so a 501 of its own is read there. On the edge no 501 is.
+        (501, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (501, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (501, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (501, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
         (504, "/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/heartbeat?seq=2", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (502, "/internal/gateway/heartbeat", "failed_to_connect_to_backend", "trusted-router-control-terminal-c1-backend", True),
@@ -1200,7 +1224,7 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
     from tests.test_billing_5xx_lease_headroom import BASH, GATE, STUB_GCLOUD
 
     # The gate reads no Terraform when a deploy runs. Its timeouts are constants, held here to the
-    # routes' own in the URL map (and heartbeat route fixture) and to the URL map script.
+    # routes' own in the URL map and to the URL map script.
     gate_source = GATE.read_text(encoding="utf-8")
     said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", gate_source, re.MULTILINE)
     routes = re.findall(
@@ -1213,7 +1237,7 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
         r'paths\s*=\s*\["/internal/gateway/heartbeat"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
         re.sub(
             r"^\s*#.*$", "",
-            (ROOT / "tests" / "fixtures" / "heartbeat_route" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
+            (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
             flags=re.MULTILINE,
         ),
     )

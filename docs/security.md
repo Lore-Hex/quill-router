@@ -112,6 +112,13 @@ contract. AWS App Runner and direct Azure Container Apps cannot provide the
 same overwrite and must remain in `untrusted` mode unless their topology is
 changed.
 
+The production GCP combined service uses `ingress_edge_header`. Deployment
+checks the normal and terminal backends' client-IP overwrite and Cloud Armor
+policy before staging, and checks restricted Cloud Run ingress before traffic.
+Only the in-process ingress limiter uses the header in this mode. Other
+consumers still see the untrusted identity. A missing, duplicate, or invalid
+header shares the conservative fallback bucket; forwarded-for is never used.
+
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also

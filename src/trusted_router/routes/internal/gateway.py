@@ -590,6 +590,9 @@ def _register_gateway_boot_sync(
             declares_settle_outbox=bool(
                 body.capabilities is not None and body.capabilities.settle_outbox
             ),
+            declares_messages_heartbeat=bool(
+                body.capabilities is not None and body.capabilities.messages_heartbeat
+            ),
         )
         stored = STORE.observe_gateway_boot(record)
     except ValueError as exc:
@@ -4409,12 +4412,13 @@ def _api_key_for_gateway_lookup(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is not None and not getattr(api_key, "federated_home", ""):
         return api_key
-    if not api_key_lookup_hash:
-        # Nothing to re-resolve against. A federated record reached only by
-        # key hash cannot be refreshed, so it is served as-is; the lookup-hash
-        # path (which every enclave request uses) does the age check.
-        return api_key
-    return _federated_key_still_valid(api_key, api_key_lookup_hash)
+    lookup = api_key_lookup_hash or getattr(api_key, "lookup_hash", None)
+    if not lookup:
+        return None
+    resolved = _federated_key_still_valid(api_key, lookup)
+    if resolved is not None and api_key_hash and resolved.hash != api_key_hash:
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return resolved
 
 
 def _assert_gateway_key_scope(api_key: Any) -> None:
@@ -4515,10 +4519,12 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
     home = getattr(settings, "federation_home_base_url", "") or ""
     token = getattr(settings, "federation_home_token", "") or ""
     if not home or not token:
-        # Federation is off. There is nothing to refresh against, so expiring
-        # the record would take the plane down over a config change without
-        # making any revoked key one bit less usable.
-        return cached
+        if cached is None:
+            return None
+        raise api_error(
+            503, "Key directory is temporarily unavailable; retry shortly",
+            ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "5"},
+        )
 
     age = _federated_record_age_seconds(cached)
     if cached is not None and age < federation.SOFT_TTL_SECONDS:
@@ -4588,7 +4594,8 @@ def _federated_record_age_seconds(api_key: Any | None) -> float:
         return float("inf")
     if stamped.tzinfo is None:
         stamped = stamped.replace(tzinfo=dt.UTC)
-    return max(0.0, (dt.datetime.now(dt.UTC) - stamped).total_seconds())
+    age = (dt.datetime.now(dt.UTC) - stamped).total_seconds()
+    return float("inf") if age < -60 else max(0.0, age)
 
 
 @lru_cache(maxsize=4)
@@ -5188,11 +5195,28 @@ def _settle_gateway_authorization(
     # Adding cache counts on top would double-bill the prompt and let an owner
     # who reports cached_tokens == prompt_tokens double their revenue. Owner
     # prices have no cache tier, so the whole prompt bills at the prompt price.
+    # Fixed-fee and media routes validate the submitted usage, not the
+    # normalized token partitions (which can legitimately clamp to zero).
+    reported_cache = bool(
+        body.cache_read_count or body.cache_creation_count or body.cache_creation_1h_input_tokens
+    )
     uncached_input, total_input, cache_read, cache_creation = normalized_prompt_accounting(
         selected_endpoint.provider, body, model_id=selected_endpoint.model_id
     )
+    if (cache_read, cache_creation) != (body.cache_read_count, body.cache_creation_count):
+        logger.warning("gateway.settle cache counters clamped to inclusive input total")
+        body = body.model_copy(update={
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        })
+        # Activity and outbox replay use the sanitized dict captured before pricing.
+        settle_body["cache_read_input_tokens"] = cache_read
+        settle_body["cache_creation_input_tokens"] = cache_creation
+        settle_body.pop("cached_input_tokens", None)
+        settle_body.pop("cached_tokens", None)
     cache_creation_1h = body.cache_creation_1h_count
     if (body.cache_creation_1h_input_tokens or 0) > cache_creation:
+        settle_body["cache_creation_1h_input_tokens"] = cache_creation
         logger.warning("gateway.settle cache_creation_1h_input_tokens clamped to cache creation total")
     if user_model_pair is not None:
         uncached_input = total_input
@@ -5222,7 +5246,7 @@ def _settle_gateway_authorization(
     )
     video_cost = None
     if success and authorization.video_pricing_snapshot is not None:
-        if body.route_type != "videos" or total_input:
+        if body.route_type != "videos" or total_input or reported_cache:
             raise api_error(400, "Video settlement requires video output usage only", ErrorType.BAD_REQUEST)
         try:
             video_cost = video_cost_microdollars(
@@ -5351,7 +5375,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == design_billing.MODEL:
         job = STORE.design_purchases().owned(design_jobs.public_id(authorization.id), authorization.workspace_id, authorization.key_hash)
         if (not job or job.authorization_id != authorization.id or body.route_type != design_billing.ROUTE
-            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or cache_read or cache_creation
+            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or reported_cache
             or body.service_tier or body.usage_estimated or job.status != ("settle_due" if success else "refund_due")
             or (total_input, output_tokens) != (job.prompt_tokens, job.completion_tokens)):
             raise api_error(409, "Design settlement requires a matching terminal receipt", ErrorType.CONFLICT)
@@ -5365,7 +5389,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == FETCH_MODEL_ID:
         if additional_cost or (success and (
             body.route_type != FETCH_ROUTE_TYPE or total_input or output_tokens
-            or cache_read or cache_creation or body.service_tier
+            or reported_cache or body.service_tier
             or billing_snapshot is None
             or type(fetch_operator_cost) is not int or fetch_operator_cost <= 0
             or actual_cost <= 0
@@ -5383,13 +5407,13 @@ def _settle_gateway_authorization(
                 body.route_type != "audio.transcriptions" or additional_cost != 0
                 or not 0 < total_input <= TRANSCRIPTION_MAX_INPUT_TOKENS
                 or not 0 <= output_tokens <= TRANSCRIPTION_MAX_OUTPUT_TOKENS
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars
             ):
                 raise api_error(400, "Invalid transcription token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.transcriptions"
-            or total_input or output_tokens or cache_read or cache_creation
+            or total_input or output_tokens or reported_cache
             or body.service_tier
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
@@ -5408,12 +5432,12 @@ def _settle_gateway_authorization(
         if success and speech_spec.token_billed:
             if (body.route_type != "audio.speech" or additional_cost != 0
                 or not 0 < total_input <= 8192 or not 0 < output_tokens <= 16384
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars):
                 raise api_error(400, "Invalid speech token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.speech"
-            or total_input != 0 or output_tokens != 0
+            or total_input != 0 or output_tokens != 0 or reported_cache
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
         ):

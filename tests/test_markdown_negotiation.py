@@ -16,9 +16,35 @@ missed cache first is then served to everybody.
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 from fastapi.testclient import TestClient
 
-from trusted_router.markdown_negotiation import html_to_markdown, prefers_markdown
+from trusted_router.markdown_negotiation import (
+    MarkdownNegotiationMiddleware,
+    html_to_markdown,
+    prefers_markdown,
+)
+
+
+@pytest.mark.parametrize("vary", ["Origin, accept", "*"])
+def test_derived_page_preserves_cache_dimensions_without_reusing_html_etag(vary: str) -> None:
+    app = FastAPI()
+    app.add_middleware(MarkdownNegotiationMiddleware)
+
+    @app.get("/")
+    def page() -> HTMLResponse:
+        response = HTMLResponse("<main><p>Hello</p></main>", headers={"Vary": vary, "ETag": '"html"'})
+        response.headers.append("Vary", "Origin")
+        return response
+
+    browser = TestClient(app)
+    html = browser.get("/", headers={"Accept": "text/html"})
+    md = browser.get("/", headers={"Accept": "text/markdown"})
+    assert html.headers["vary"] == md.headers["vary"] == vary
+    assert html.headers["etag"] == '"html"'
+    assert "etag" not in md.headers
+    assert md.text == "Hello\n"
 
 
 @pytest.mark.parametrize(

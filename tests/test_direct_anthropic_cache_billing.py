@@ -1379,12 +1379,12 @@ def test_direct_inclusive_cached_exceeding_input_matches_gateway_settle(
         actual_output_tokens=1,
         cache_read_input_tokens=200,
     )
-    capped_cost = cost_microdollars(MODELS[model_id], 100, 1, cached_input_tokens=200)
-    assert gw_cost > capped_cost
+    capped_cost = cost_microdollars(MODELS[model_id], 100, 1, cached_input_tokens=100)
+    assert gw_cost == capped_cost
     assert direct_gen.total_cost_microdollars == gw_cost
     assert after_usage - before_usage == gw_cost
     assert direct_gen.tokens_prompt == gw_gen.tokens_prompt == 100
-    assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 200
+    assert direct_gen.cached_input_tokens == gw_gen.cached_input_tokens == 100
     assert direct_gen.tokens_completion == 1
 
 
@@ -1522,7 +1522,9 @@ def test_direct_falls_back_to_model_tariff_when_serving_endpoint_absent(
     )
     assert resp.status_code == 200, resp.text
     direct_gen = _latest_direct_generation("chatcmpl_no_ep_fallback")
-    assert direct_gen.total_cost_microdollars == 23
+    assert direct_gen.cached_input_tokens == direct_gen.tokens_prompt == 100
+    # ceil(100 * 0.1055) cached input + ceil(1 * 1.688) output.
+    assert direct_gen.total_cost_microdollars == 13
 
 
 @pytest.mark.parametrize("stream", [False, True])

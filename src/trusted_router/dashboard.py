@@ -2870,7 +2870,7 @@ _POOL_DOCS_PAGE = PublicPage(
     title="Pool: Batch Inference at Auction Prices",
     description=(
         "Send a batch with a capability grade, highest price and deadline. "
-        "Pool runs it when the minute auction meets your limit, or at once "
+        "Pool can run it when the minute auction meets your limit, or at once "
         "with Pool Instant."
     ),
 )
@@ -3866,7 +3866,8 @@ def _json_ld_graph(settings: Settings, *nodes: dict[str, object] | None) -> str:
     else:
         graph = [_organization_node(settings), *graph]
     payload = {"@context": "https://schema.org", "@graph": graph}
-    return json.dumps(payload, separators=(",", ":"))
+    # The HTML parser recognizes an end tag even inside a JSON string.
+    return json.dumps(payload, separators=(",", ":")).replace("<", "\\u003c")
 
 
 def _breadcrumb_node(settings: Settings, crumbs: Sequence[tuple[str, str]]) -> dict[str, object]:
@@ -4167,6 +4168,7 @@ def public_page_html(
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
+            else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
             else _green_tokens_context() if page_key == "green-tokens"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
@@ -5655,6 +5657,15 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     )
 
 
+def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
+    tier = endpoint_privacy_tier(endpoint)
+    if tier == PRIVACY_TIER_TRUSTED:
+        return "Trusted"
+    if tier >= PRIVACY_TIER_CONFIDENTIAL:
+        return "Confidential"
+    return "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
+
+
 def public_ultrafast_html(settings: Settings) -> str:
     from trusted_router.synthetic.long_output import (
         MIN_STREAM_MS,
@@ -5665,6 +5676,29 @@ def public_ultrafast_html(settings: Settings) -> str:
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
     rows = published_results()
+    # Some historical catalog labels omit the size or revision being compared.
+    labels = {
+        "cerebras/gpt-oss-120b": "GPT-OSS 120B",
+        "openai/gpt-oss-120b-ultra": "GPT-OSS 120B Ultra",
+        "google/gemma-4-31b-it-ultra": "Gemma 4 31B IT Ultra",
+        "deepseek/deepseek-v4.1-flash-1214-ultra-chat": "DeepSeek V4.1 Flash 1214 Ultra Chat",
+        "deepseek/deepseek-v4.1-flash-1214-ultra": "DeepSeek V4.1 Flash 1214 Ultra",
+        "deepseek/deepseek-v4.1-flash-1214-ultrafast": "DeepSeek V4.1 Flash 1214 Ultra-fast",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
+    }
+    for row in rows:
+        model = MODELS.get(row["model"])
+        name = _hero_model_name(model).removesuffix(" on Fireworks") if model else row["model"]
+        row["display_name"] = labels.get(row["model"], name)
+        # Historical measurements can outlive the exact Credits endpoint.
+        if model and row["href"]:
+            endpoint = next((
+                ep for ep in _credits_endpoints(endpoints_for_model(model.id))
+                if ep.provider == row["provider"] and ep.catalog_is_current()
+            ), None)
+            if endpoint:
+                row["privacy"] = _speed_route_privacy(endpoint)
+    ranked = [row for row in rows if row["stream_median"] is not None]
     samples = [sample for row in rows for sample in row["samples"]]
     days = sorted({sample["started"][:10] for sample in samples})
     description = (
@@ -5675,15 +5709,10 @@ def public_ultrafast_html(settings: Settings) -> str:
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
-        page_kind="ultrafast-leaderboard", rows=rows, days=days,
+        page_kind="ultrafast-leaderboard", rows=ranked, days=days,
+        unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
-        streams=sum(row["stream_count"] for row in rows),
-        ranked=sum(row["stream_median"] is not None for row in rows),
-        finished=sum(row["count"] for row in rows),
-        no_text=sum(s["outcome"] == "no_text" for s in samples),
-        limited=sum(s["outcome"] in {"capped", "no_text"} for s in samples),
-        short=sum(s["outcome"] == "short" for s in samples),
-        timed_out=sum(s["outcome"] == "timeout" for s in samples),
+        streams=sum(row["stream_count"] for row in ranked),
         json_ld_blob=_json_ld_graph(
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
@@ -6846,15 +6875,9 @@ def _latency_ranking(settings: Settings) -> dict[str, Any]:
                 or sample.get("sample_count", 0) < 10
             ):
                 continue
-            tier = endpoint_privacy_tier(endpoint)
-            privacy = (
-                "Trusted" if tier == PRIVACY_TIER_TRUSTED else
-                "Confidential" if tier >= PRIVACY_TIER_CONFIDENTIAL else
-                "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
-            )
             rows.append({
                 "id": model_id, "name": _hero_model_name(model), "slug": slug,
-                "provider": PROVIDERS[slug].name, "privacy": privacy,
+                "provider": PROVIDERS[slug].name, "privacy": _speed_route_privacy(endpoint),
                 "input": _short_dollars(endpoint.prompt_price_microdollars_per_million_tokens, digits=3),
                 "output": _short_dollars(endpoint.completion_price_microdollars_per_million_tokens, digits=3),
                 "ttft": ttft, "p95": sample.get("p95_ttft_ms"), "samples": sample["ttft_sample_count"],

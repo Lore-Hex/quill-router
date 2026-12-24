@@ -183,7 +183,7 @@ Per GCP region:
   - Every settle, refund, heartbeat and reap record is published before it is
     acknowledged.
   - Subscriptions keep unacknowledged messages for up to 31 days, Pub/Sub's
-    maximum, and an archive subscription copies every record to Cloud
+    maximum, and an archive subscription copies the records to Cloud
     Storage. The archive's lag bounds what a lost subscription can lose
     (§4.8).
 - **Lease auditor.** A consumer group on each region's settle log, and the
@@ -896,12 +896,12 @@ sets `TR_REAP_SNAPSHOT_BOOKING_ENABLED=true`; the code default is false.)
   same look at its drain-log rows as before a reap, so no hold outlives the
   life the authorization gave it while its lease is renewed.
 - **Once the lease is draining,** the auditor publishes ticks, each carrying
-  its time (§4.8). A hold with no terminal is reaped at the first tick past
-  its deadline, as of that point in the log, plus the grace.
-  - Ticks are published only after a deadline plus the grace, and the grace
-    is longer than twice the skew allowance.
-  - So a heartbeat acknowledged before its deadline is received before any
-    tick that could reap it, and a renewed stream is never reaped.
+  its time (§4.8). Once S is stored, a hold with no terminal is reaped when a
+  tick comes whose time has reached its deadline, as of that point in the log,
+  plus the grace. A terminal in the drain log by then wins.
+  - The grace is longer than twice the skew allowance. So a heartbeat
+    acknowledged before its deadline is received before any tick that could
+    reap it, and a renewed stream is never reaped.
 
 **Decision 70 stays.** When the snapshot wins, a later settle or refund
 charges nothing more.
@@ -1124,8 +1124,10 @@ synchronous holds, through `settle_atomic`.
   - While a lease is open, only its owner publishes terminals, and never two
     for one authorization. So the stored winners are needed only once the
     lease is draining, and are loaded then.
-- Only the member holding the lease publishes its ticks, numbered on from the
-  stored last tick. It skips a tick at or below that number.
+- Each auditor node's ticker publishes ticks for the draining leases of its
+  region, whichever member holds them, numbered by its clock's microseconds. A
+  tick at or below the last that a member applied does not change the lease's
+  progress. It can still set off what the drain has left to do.
 - A gap in an owner's sequence numbers stops the lease's processing and
   alerts. Numbers are given at decision (§4.2), so this is the backstop for
   the lease's order: a later record stored without an earlier one shows as
@@ -1214,31 +1216,31 @@ by the first-terminal rule.
   plus the skew allowance plus the owner's publish deadline. Every draining
   transaction stores it, the auditor's and the owner's alike (a final
   checkpoint or a forced exit), from the lease's last renewed expiry. So no
-  draining lease lacks F. F has one use: a fence tick, the auditor's or a
-  rebuild's, is published only once its publisher's clock passes F plus the
-  skew allowance.
+  draining lease lacks F. F has one use: the auditor publishes a fence
+  tick only once its clock reaches F plus the skew allowance.
 - **The owner boundary S.** When the auditor applies its fence tick, it first
   stores S, the highest owner sequence number it has applied, in the lease
   row, with T, the publish time Pub/Sub gave the tick as delivered. It does
   that before it appends any reap or decides any drain-log terminal.
-  - Whoever stores S, the auditor or a rebuild, stores it with T in the
+  - A member, or a refill (Retention, below), stores S with T in the
     per-lease commit that advances progress to S, carrying the bookings and
     winners of every record up to S. So whenever S is set, every owner
     record up to it is booked, and one that arrives later is a duplicate of
-    a record applied. Records after the auditor's fence tick are therefore
-    either above S, and ignored, or already booked.
-  - S is written once, conditional on being unset. A member that takes over,
-    or a rebuild, finds it set and uses the stored value. Its own commit of
+    a record applied. Owner records that come after the tick S was stored by
+    are therefore either above S, and ignored, or already booked.
+  - S is written once, conditional on being unset. A member that takes over
+    finds it set and uses the stored value. Its own commit of
     anything above S fails the commit-version guard, and it re-reads.
-- An owner record above S is ignored, whenever it arrives, in ordinary
-  processing and in a rebuild alike. A late terminal loses, and a late
+- An owner record above S is ignored, whenever it arrives. A late terminal loses, and a late
   heartbeat or checkpoint changes nothing; a remainder a late checkpoint
   returned is released at close anyway.
 - S follows the order Pub/Sub received the records in. Their publish times do
   not, since servers' clocks differ, so a stored boundary is the only rule
-  live processing and a rebuild can share. Owner sequence numbers are issued
-  in order, and a republish reuses its number, so a record received after the
-  tick is above S.
+  that every member can share. Owner sequence numbers are issued
+  in order, and a republish reuses its number, so a record that Pub/Sub delivers
+  after the tick is above S or a copy of one already booked. A refill reads an
+  archive that has no order, and may put S higher than the first fence tick
+  would have (Retention, below).
 - It reads drain-log rows up to its read timestamp, in commit-timestamp
   order. A row committed later has a later timestamp, so none is missed.
 - At a tick past a hold's deadline plus the grace, it reaps the hold by
@@ -1255,9 +1257,10 @@ by the first-terminal rule.
 **Close.**
 
 - The auditor closes a draining lease only after applying a tick that it
-  published once the drain's end condition held. Everything published before
-  that tick has then been applied, including terminals for holds the auditor
-  never saw.
+  published once the drain's end condition held. Every owner record up to S has
+  then been applied, and the drain log as far as the auditor has read it,
+  including terminals for holds the auditor never saw. A record that was lost
+  has not (Retention, below).
 - The close transaction also reads the lease's drain log beyond what the
   auditor has applied. If it finds a row, it aborts, and the auditor applies
   the row first. An append checks, in its own transaction, that the lease is
@@ -1272,64 +1275,99 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
 
 **Retention.**
 
-- A lease whose records cannot be read stays reserved, and nothing is
-  released from it. That covers a region whose Pub/Sub is down and a stopped
+- A lease with a record that waits undelivered does not close, and what is
+  reserved for its open holds stays so, for as long as Pub/Sub keeps the
+  record: 31 days. That covers a region whose Pub/Sub is down and a stopped
   auditor.
-- Unacknowledged records wait for up to 31 days. The archive subscription
-  copies every record to Cloud Storage on its own, so a stopped auditor
-  loses nothing.
-- A lease whose records expired unread by the auditor, or whose owner
-  sequence numbers show a gap, does not close by the ordinary path. It stays
-  reserved, and an operator rebuilds it from the archive.
-  - The archive keeps each record's publish time and message ID. It does not
-    keep the order between publishers, since Cloud Storage export does not
-    preserve it across files.
-  - A rebuild starts from the auditor's stored winners and progress, and never
-    decides an authorization that already has a winner.
-  - It needs no order between publishers. Owner records are ordered by their
-    sequence numbers, and those above the stored boundary S are ignored. A
-    draining lease's later terminals and reaps are in its drain log in
-    Spanner, in order, which does not expire.
-  - **Completeness first.** A rebuild decides nothing until the archive holds
-    every record received before a fence tick: the one stored with S, or,
-    when S was never stored, one the rebuild publishes under the lease
-    itself. The archive is complete once the archive subscription's oldest
-    unacknowledged message was published later than that tick's publish time
-    T plus a margin, or there is none in a sample taken after then: that
-    subscription acknowledges a message only after the object holding it is
-    finalized. Until then the lease stays pending.
-    - The margin assumes Pub/Sub's servers' clocks agree within seconds,
-      which is a different assumption from the nodes' skew allowance.
-    - The export writes Avro with message metadata, since the publish time
-      and the message ID are what the fence and the gap check read.
-    - The oldest-unacknowledged-message age is a sampled metric, minutes
-      behind, so the check allows that margin. One stuck message holds every
-      rebuild's check; rebuilds are rare enough for that wait.
-  - If S was stored, every owner sequence number up to S must be present. A
-    missing number is a true gap, and the lease stays reserved for an
-    operator.
-  - If S was never stored, nothing depends on it yet: no reap was appended and
-    no drain-log terminal decided. The rebuild publishes its tick as the
-    auditor would, once its clock passes F plus the skew allowance. Once the
-    archive is complete through that tick, it holds every owner record
-    received before it, which includes every publish the owner had
-    acknowledged. The rebuild stores S as the highest owner sequence number
-    with every number below it present, and T as its tick's publish time. It
-    then proceeds as the auditor would.
-  - The rebuild stores what it books as winners, so a later resumption of
-    the ordinary path agrees with it.
-- Records unreadable for longer than 31 days, in a regional outage that long,
-  are beyond recovery. Such a lease stays reserved until an operator closes
-  it.
-- **A lease the auditor never drained,** because it stopped while the lease
-  was open, is first marked draining by the rebuild, with the same
-  conditional transaction, once the expiry plus the skew has passed. That
-  stores F, and the rebuild then proceeds as above. Stored winners and the
-  commit-version guard apply throughout.
-  - If its owner is still renewing, the operator first revokes its renewal,
-    so the lease can expire. When the auditor was down longer than the
-    subscription's retention, the archive, not the subscription, is the
-    source.
+- The archive subscription copies the records to Cloud Storage on its own, so a
+  stopped auditor does not keep them from being there.
+- A lease whose owner sequence numbers show a gap does not close by the
+  ordinary path. It stays reserved, and an operator refills it from the
+  archive with `fastpathctl refill` (W2b).
+  - **A refill is a member that reads the archive.** It loads the lease as a
+    member does. It applies the owner's records from the archive, from the
+    number after `applied_seq` on, and then one of the auditor's own ticks from
+    the archive, all by the member's own rules. It commits them as a member
+    does, conditional on the version it read. It has no rules of its own for
+    who wins, what is charged or where S is.
+  - **S is stored as the gap is cleared.** While `gap_seq` is set, no other
+    member's commit, reap or close is taken. A refill's commits name the
+    `gap_seq` they read, and are taken only while it stands on a draining lease
+    without S. The last one stores S and T by the tick, as any member would,
+    and clears the gap in the same transaction. So no tick finds the lease
+    with some of the records applied and no gap, and a record that is stored
+    later is above S, and ignored, or already booked. Later ticks drive the
+    drain log, the reaps and the close by the ordinary path, once the members
+    that saw the gap have forgotten the lease.
+    - Nothing was decided by another boundary before: a gap is stored only
+      while S is not, and without S no reap is appended and no drain-log
+      terminal is decided. So a refill may take a record that was stored after
+      an earlier tick, and S is then higher than that tick would have put it.
+    - A refill that ends part way leaves the gap set. Run again, it goes on
+      from the stored `applied_seq`. Of two at once, the version lets one
+      commit, and the other reads the lease again.
+  - **Completeness first.** A refill writes nothing until all of these hold.
+    Otherwise it says which one does not, and the lease stays reserved.
+    - The lease is draining. The ticker drains a stopped lease as it does any
+      other, once its expiry and the skew allowance have passed. If its owner
+      is still renewing it, the operator revokes the renewal first and waits.
+    - Nothing of the lease can have expired unread. The lease row says when it
+      was granted (`granted_at`, Spanner's time, which W2b adds), and the
+      sample below was taken less than 31 days after that, by a margin. A lease
+      that is older, or that was granted before the column was there, is
+      refused.
+    - The archive has a tick of the lease that carries a time of F plus the
+      skew allowance or later. The archive holds every message published up to
+      a margin after T, the publish time that Pub/Sub gave that tick: in a
+      sample taken later, the archive subscription's oldest unacknowledged
+      message was published after that, or there is none. The subscription
+      acknowledges a message only after the object holding it is finalized. A
+      sample that is missing is no answer.
+    - Every number from `applied_seq` + 1 to the highest that the archive has
+      for the lease is there, and that is at least `gap_seq`. Copies of one
+      number have the same bytes. A number that is missing may still come, as a
+      publish that timed out can be stored later. If a later run finds it
+      missing too, a person decides.
+    - Every record under the lease's ordering key can be decoded. One that
+      cannot be may have the highest number, so the refill stops at it.
+  - **What a refill takes on trust.** It cannot see for itself that the archive
+    was left alone. A subscription that was made anew, sought, or wrote to
+    another bucket for a time looks like one that delivered everything here,
+    and an object that was deleted leaves no trace among the others. So a refill
+    first reads all that it needs, and before its first commit it asks the
+    operator to answer for two things. From the lease's grant to the sample,
+    nobody changed the settle log's topic or its archive subscription. From the
+    grant to the end of the reading, nobody deleted or replaced an object of the
+    archive. Nothing in the system does any of these by itself. An operator who
+    cannot establish it for all of that time, from the audit logs or otherwise,
+    says no, and the lease stays reserved.
+  - **What is read.** The archive's files are Avro with message metadata, named
+    by the time they were begun. A message is in a file that was begun at most
+    a file's longest duration before it was published, or at any time after,
+    and the files keep no order between messages. So a refill reads every file
+    whose name's time is from `granted_at`, less that duration and a margin, to
+    the sample, plus a margin, and stops at nothing sooner: the highest number
+    is known only when all of them are read. The margins here and above cover the
+    clocks of Pub/Sub's servers, and the whole seconds that the metric counts
+    in.
+  - A refill reads the archive's bucket and the subscription's metric. The
+    nodes' account can read neither, and gets no such right: an operator runs
+    it.
+- **The settle log's subscriptions keep a message 31 days,** the auditor's and
+  the archive's, as the record topic's do: Pub/Sub's most. (`infra/fastpath.tf`
+  had seven days until v45.)
+- **Two kinds of record are lost to the auditor:** one that waited longer
+  than 31 days, and one that it cannot decode, which it passes over with an
+  alert. If an owner's record with a higher number, that can be decoded, is
+  delivered before the fence tick, there is a gap, and the lease stops. If none
+  is, the lease looks like one whose owner wrote nothing more: S is stored
+  below the lost record, and the lease can close without its charge, though the
+  owner may have answered it as settled.
+  - The first kind has no alert of its own. The lag alerts are meant to come
+    long before. When a record may have expired unread, an operator looks at the
+    region's open and draining leases before an auditor runs there again.
+  - The second kind is why a new field takes two releases
+    (`docs/runbooks/fastpath-deploy.md`).
 
 **When an owner's region is lost.**
 
@@ -1340,7 +1378,8 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   Nothing is released from them meanwhile. The region's owners cannot publish,
   so they stop admitting.
 
-**What can be lost:** a request whose gateway could not get a settle or
+**What can be lost,** beside a record in the log that the auditor never reads
+(Retention, above): a request whose gateway could not get a settle or
 heartbeat into the log within its retry budget. That is what happens today
 when Python is unreachable: the first durable point is Python's
 `tr_settle_outbox`, written when the settle reaches Python.
@@ -1729,8 +1768,9 @@ which §4.11 now lists.
     accepted can still fail, visibly. A settle the owner takes is answered
     as settled once its publish is acknowledged before the owner's cutoff
     (§4.5): the lease's order then makes that record the winner, and the
-    auditor books it (`TerminalOrder` checks that what the owner told a
-    gateway is what gets booked, `AckedOwnerTerminalWins`). One acknowledged
+    auditor books it, unless the record is lost (§4.8, Retention)
+    (`TerminalOrder` checks that what the owner told a gateway is what gets
+    booked, `AckedOwnerTerminalWins`). One acknowledged
     later is answered `recorded`. The two never answer the same request. But
     async also adds `GET /v1/settlements/{id}`, read from Spanner's rows,
     and a fast-path authorization has none until the auditor books it. If
@@ -1991,7 +2031,9 @@ Each has a production check.
    is acknowledged.
    A draining lease keeps its reservation until the auditor has applied a
    tick published after every hold it could have admitted has ended. A lease
-   with unread or missing records never closes by the ordinary path.
+   whose records wait unread, or show a gap, does not close by the ordinary
+   path. A record at the end of its log that is lost to the auditor is the
+   exception (§4.8, Retention).
 5. **No charge invented.** Only boot-signed settles, and reaps at the last
    validated heartbeat's snapshot, charge.
 6. **No lease is reused after its owner stops.** A new owner gets a new lease.
@@ -2240,7 +2282,7 @@ What the table's short names hide:
     claim, an answer that brings a finished lease back must break the
     first sentence of Invariant 1, and a later process that publishes a
     lease's last record must break the reservation half of Invariant 4;
-  - the margin within which Pub/Sub's servers agree, on which a rebuild's
+  - the margin within which Pub/Sub's servers agree, on which a refill's
     completeness rests (§4.8). An archive reported complete while a record
     received before the tick is missing must break Invariant 4;
   - that a publish the owner issued before its cutoff is acknowledged only
@@ -3634,3 +3676,26 @@ record.
 
   §5.1 says what `AuditorCommit` and `KeyCapFence` show, the claims Codex's
   reviews added to `CreditDebt`, and the two assumptions the new specs add.
+- **v45.** W2b, the way back for a lease stopped at a gap, is smaller (§4.8).
+  Before, a rebuild was a program of its own, with two cases by whether S was
+  stored, a tick it published itself, and rules for deciding what a member
+  decides. No lease with S stored needs one: `StopForGap` refuses it, and S is
+  stored only with every owner record up to it applied. So a refill applies the
+  archive's records, and a tick from the archive, by the member's own code. The
+  gap keeps the others' commits, reaps and closes out until its last commit,
+  which stores S and clears the gap together.
+
+  Codex's reviews of the drafts found that a tick could come between the
+  cleared gap and S; that a subscription which had dropped messages looks like
+  one that had delivered them all; that the files' order says nothing about the
+  records', so the reading needs a bound of its own (`granted_at`); and that
+  the settle log's subscriptions kept messages for seven days where this
+  document says 31. They keep them 31 days from v45 on. This document also said
+  that a lease with unread records never closes. That holds while Pub/Sub keeps
+  them, and for records that the auditor can decode.
+
+  `AuditorCommit` gets the refill before the code is written: a member that
+  applies the log's records by number and then a tick, and clears the gap with
+  S. There S is at least the boundary that the first fence tick defines
+  (`BoundaryIsS` has them equal today), and nothing decided before disagrees
+  with it.

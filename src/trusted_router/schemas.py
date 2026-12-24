@@ -350,6 +350,9 @@ class GatewayBootCapabilities(BaseModel):
     # terminals and redelivers them until the control plane answers. Stored
     # and exposed on the authorize boot context; nothing gates on it yet.
     settle_outbox: StrictBool = False
+    # Step 15. The enclave implements the /v1/messages heartbeat and settlement
+    # contract. Stored only in increment 1; nothing gates on it yet.
+    messages_heartbeat: StrictBool = False
 
 
 class GatewayBootRegistrationRequest(_Strict):
@@ -491,6 +494,9 @@ class GatewayAuthorizeRequest(_Lenient):
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayAuthorizeRequest:
+        limits = (self.max_tokens, self.max_completion_tokens, self.max_output_tokens)
+        if len({limit for limit in limits if limit is not None}) > 1:
+            raise ValueError("output token limits must agree")
         if not self.api_key_hash and not self.api_key_lookup_hash:
             raise ValueError("api_key_hash or api_key_lookup_hash is required")
         self.model = canonical_router_model_id(self.model)

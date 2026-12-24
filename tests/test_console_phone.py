@@ -104,6 +104,7 @@ class TestVerifying:
     def test_a_code_can_be_requested_and_confirmed(self, client, carrier) -> None:
         started = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+1 (305) 951-1381", "channel": "voice", "sms_consent": "yes"},
         )
         assert started.status_code == 303, started.text
@@ -112,7 +113,7 @@ class TestVerifying:
         _channel, _to, spoken = carrier.sent[0]
         code = "".join(ch for ch in spoken.split("is")[1] if ch.isdigit())[:6]
 
-        confirmed = client.post("/console/settings/phone/confirm", data={"code": code})
+        confirmed = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
         assert confirmed.status_code == 303
 
         user = _user()
@@ -122,11 +123,12 @@ class TestVerifying:
     def test_the_page_then_shows_the_verified_number(self, client, carrier) -> None:
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
         _c, _t, spoken = carrier.sent[0]
         code = "".join(ch for ch in spoken.split("is")[1] if ch.isdigit())[:6]
-        client.post("/console/settings/phone/confirm", data={"code": code})
+        client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
 
         page = client.get("/console/settings")
 
@@ -136,6 +138,7 @@ class TestVerifying:
     def test_a_bad_number_never_reaches_a_carrier(self, client, carrier) -> None:
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "3059511381", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -146,6 +149,7 @@ class TestVerifying:
     def test_a_non_allowlisted_number_links_to_identity(self, client, carrier) -> None:
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+8801712345678", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -158,10 +162,11 @@ class TestVerifying:
     def test_a_wrong_code_does_not_verify(self, client, carrier) -> None:
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
 
-        response = client.post("/console/settings/phone/confirm", data={"code": "000000"})
+        response = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": "000000"})
 
         assert "error=mismatch" in response.headers["location"]
         assert not _user().phone_verified
@@ -170,9 +175,9 @@ class TestVerifying:
         # Otherwise this form rings a stranger's phone as fast as it can be
         # submitted.
         body = {"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"}
-        client.post("/console/settings/phone/start", data=body)
+        client.post("/console/settings/phone/start", headers={"Origin": "http://testserver"}, data=body)
 
-        second = client.post("/console/settings/phone/start", data=body)
+        second = client.post("/console/settings/phone/start", headers={"Origin": "http://testserver"}, data=body)
 
         assert "error=rate" in second.headers["location"]
         assert len(carrier.sent) == 1
@@ -182,11 +187,12 @@ class TestVerifying:
         # cancel, start, cancel, start would otherwise ring any number as fast
         # as the two forms can be submitted.
         body = {"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"}
-        client.post("/console/settings/phone/start", data=body)
-        client.post("/console/settings/phone/cancel")
+        client.post("/console/settings/phone/start", headers={"Origin": "http://testserver"}, data=body)
+        client.post("/console/settings/phone/cancel", headers={"Origin": "http://testserver"})
 
         again = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511382", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -199,6 +205,7 @@ class TestVerifying:
     def test_sms_is_defensively_delivered_as_voice_while_unavailable(self, client, carrier) -> None:
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "sms", "sms_consent": "yes"},
         )
 
@@ -212,6 +219,7 @@ class TestVerifying:
     def test_pending_voice_renders_call_again_after_the_floor(self, client, carrier) -> None:
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
         _user().phone_code_sent_at = "2000-01-01T00:00:00Z"
@@ -227,6 +235,7 @@ class TestVerifying:
     ) -> None:
         response = sms_client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "sms", "sms_consent": "yes"},
         )
         assert _user().phone_code_channel == "sms"
@@ -242,6 +251,7 @@ class TestVerifying:
     def test_pending_page_disables_resend_and_shows_the_wait(self, client, carrier) -> None:
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -255,6 +265,7 @@ class TestPostRedirectGet:
         # A refresh on a rendered POST would ring the phone again.
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -266,13 +277,14 @@ class TestRemoval:
     def test_a_number_can_be_removed(self, client, carrier) -> None:
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
         _c, _t, spoken = carrier.sent[0]
         code = "".join(ch for ch in spoken.split("is")[1] if ch.isdigit())[:6]
-        client.post("/console/settings/phone/confirm", data={"code": code})
+        client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
 
-        client.post("/console/settings/phone/remove")
+        client.post("/console/settings/phone/remove", headers={"Origin": "http://testserver"})
 
         user = _user()
         assert not user.phone_verified
@@ -289,7 +301,7 @@ class TestCancellation:
         assert status == "ok"
         STORE.begin_phone_verification(user.id, "+442071838750", "sms")
 
-        response = client.post("/console/settings/phone/cancel")
+        response = client.post("/console/settings/phone/cancel", headers={"Origin": "http://testserver"})
 
         assert response.status_code == 303
         user = _user()
@@ -312,9 +324,10 @@ class TestCancellation:
 
         client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
-        cancelled = client.post("/console/settings/phone/cancel")
+        cancelled = client.post("/console/settings/phone/cancel", headers={"Origin": "http://testserver"})
         assert cancelled.status_code == 303
         assert _user().pending_phone is None
 
@@ -322,6 +335,7 @@ class TestCancellation:
         monkeypatch.setattr(pv, "utcnow", lambda: later)
         restarted = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+442071838750", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -364,6 +378,7 @@ class TestSmsConsentIsRealAndVerifiable:
         # posts the form directly, exactly as anyone could.
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice"},
         )
 
@@ -375,6 +390,7 @@ class TestSmsConsentIsRealAndVerifiable:
             carrier.sent.clear()
             client.post(
                 "/console/settings/phone/start",
+                headers={"Origin": "http://testserver"},
                 data={"phone": "+13059511381", "channel": "voice", "sms_consent": value},
             )
             assert not carrier.sent, f"sms_consent={value!r} was treated as consent"
@@ -382,6 +398,7 @@ class TestSmsConsentIsRealAndVerifiable:
     def test_with_consent_the_code_is_sent(self, client, carrier) -> None:
         response = client.post(
             "/console/settings/phone/start",
+            headers={"Origin": "http://testserver"},
             data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
         )
 
@@ -435,6 +452,7 @@ def test_blocked_pending_can_cancel_or_replace_with_us_number(client, carrier) -
     assert 'name="sms_consent"' in page.text
     response = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
     )
     assert response.headers["location"].endswith("sent=voice")
@@ -448,7 +466,7 @@ def test_console_legacy_unicode_confirm_shows_number_error(client) -> None:
     user = _user()
     code = pv.begin(user, "+13059511381")
     user.pending_phone = "+1٨761234567"
-    response = client.post("/console/settings/phone/confirm", data={"code": code})
+    response = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
     assert "error=phone" in response.headers["location"]
     assert not user.phone_verified
 
@@ -461,6 +479,7 @@ def test_round3_refused_submit_preserves_live_pending_form(client, carrier, pend
 
     started = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": pending, "sms_consent": "yes"},
     )
     assert "sent=voice" in started.headers["location"]
@@ -468,6 +487,7 @@ def test_round3_refused_submit_preserves_live_pending_form(client, carrier, pend
     _user().phone_code_sent_at = (utcnow() - dt.timedelta(seconds=61)).isoformat()
     response = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18765550123", "sms_consent": "yes"},
     )
     assert "error=identity_required" in response.headers["location"]
@@ -480,7 +500,7 @@ def test_round3_refused_submit_preserves_live_pending_form(client, carrier, pend
     checklist = client.get("/console/account/verification?error=identity_required").text
     assert 'data-step="phone" data-step-state="incomplete"' in checklist
     code = "".join(ch for ch in carrier.sent[0][2].split("is")[1] if ch.isdigit())[:6]
-    confirmed = client.post("/console/settings/phone/confirm", data={"code": code})
+    confirmed = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
     assert "phone_saved=1" in confirmed.headers["location"]
 
 
@@ -503,6 +523,7 @@ def test_round3_approved_identity_ignores_stale_error(client, pending) -> None:
 def test_round3_first_refusal_has_one_notice_and_no_cancel(client, carrier) -> None:
     response = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18765550123", "sms_consent": "yes"},
     )
     page = client.get(response.headers["location"]).text
@@ -554,21 +575,23 @@ def test_round4_confirm_then_remove_renders_clean_state(client, carrier, page) -
 
     started = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+14165550123", "sms_consent": "yes"},
     )
     assert "sent=voice" in started.headers["location"]
     _user().phone_code_sent_at = (utcnow() - dt.timedelta(seconds=61)).isoformat()
     refused = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18765550123", "sms_consent": "yes"},
     )
     assert "error=identity_required" in refused.headers["location"]
     assert _user().phone_last_refused == "+18765550123"
     assert len(carrier.sent) == 1
     code = "".join(ch for ch in carrier.sent[0][2].split("is")[1] if ch.isdigit())[:6]
-    confirmed = client.post("/console/settings/phone/confirm", data={"code": code})
+    confirmed = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
     assert "phone_saved=1" in confirmed.headers["location"]
-    removed = client.post("/console/settings/phone/remove")
+    removed = client.post("/console/settings/phone/remove", headers={"Origin": "http://testserver"})
     assert removed.status_code == 303
     response = client.get(page)
     assert response.status_code == 200
@@ -584,7 +607,7 @@ def test_round4_phone_reset_clears_stored_refusal(client, action) -> None:
     user = _user()
     STORE.begin_phone_verification(user.id, "+14165550123", "voice")
     STORE.set_user_phone_last_refused(user.id, "+18765550123")
-    response = client.post(f"/console/settings/phone/{action}")
+    response = client.post(f"/console/settings/phone/{action}", headers={"Origin": "http://testserver"})
     assert response.status_code == 303
     reloaded = STORE.get_user(user.id)
     assert reloaded is not None

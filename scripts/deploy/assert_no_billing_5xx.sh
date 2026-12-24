@@ -53,11 +53,10 @@
 # Every other 5xx fails at once, and a designed-shape 503 with no line fails
 # after the line has had time to arrive.
 #
-# In us-central1 for trusted-router, unversioned /internal/gateway/settle
-# carries a 24 s route timeout across both tr-fastpath-edge-backend and
-# trusted-router-control-terminal-c1-backend, and unversioned
-# /internal/gateway/heartbeat will carry the same 24 s route timeout once its
-# weighted route is applied. An answer the edge or balancer makes itself (a 502
+# In us-central1 for trusted-router, unversioned /internal/gateway/settle and
+# unversioned /internal/gateway/heartbeat each carry a 24 s route timeout across
+# both tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend.
+# An answer the edge or balancer makes itself (a 502
 # when Cloud Run cannot be reached, a 504 balancer timeout, a balancer 503 when
 # no backend is healthy, or a future Go 5xx answer) is in no Cloud Run log.
 # After the candidate revision check passes, the gate also reads

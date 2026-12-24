@@ -127,7 +127,7 @@ def _authorize(client: TestClient, key_hash: str, key: str, **body: Any) -> Any:
             "api_key_hash": key_hash,
             "model": AUTO_MODEL_ID,
             "route_type": "chat.completions",
-            "max_output_tokens": 512,
+            **({} if {"max_tokens", "max_completion_tokens"} & body.keys() else {"max_output_tokens": 512}),
             "idempotency_key": key,
             **body,
         },

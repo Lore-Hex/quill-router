@@ -952,10 +952,11 @@ allowed_prefixes = (
 )
 by_backend = {}
 for item in weighted:
-    if not isinstance(item, dict) or set(item) != {"backendService", "weight"}:
+    # The API leaves a weight of 0 out of what it answers.
+    if not isinstance(item, dict) or set(item) | {"weight"} != {"backendService", "weight"}:
         raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
     raw_backend = item["backendService"]
-    weight = item["weight"]
+    weight = item.get("weight", 0)
     canonical = None
     if isinstance(raw_backend, str):
         for prefix in allowed_prefixes:
@@ -1843,7 +1844,7 @@ That is all that is done in a hurry, and it leaves two things as they were:
   accompanied in the same change by reversing the route assertions that pin
   that weighted rule: `tests/test_control_lb_deadlines.py`
   (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
-  `test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights`),
+  `test_each_weight_accepts_every_runbook_step_and_rejects_other_weights`),
   `tests/test_billing_settle_503.py`
   (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
   `tests/test_control_lb_url_map_parity.py`

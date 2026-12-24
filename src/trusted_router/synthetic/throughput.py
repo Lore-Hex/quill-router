@@ -57,6 +57,9 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("openai", "openai/gpt-6-luna"),
     ("anthropic", "anthropic/claude-haiku-5.5"),
     ("cerebras", "openai/gpt-oss-120b"),
+    ("fireworks", DEEPSEEK_FLASH_1214 + "-ultrafast"),
+    ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"),
+    ("fireworks", "z-ai/glm-5.3-flash-ultrafast"),
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (

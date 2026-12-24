@@ -1,0 +1,11 @@
+[
+  {"run": 6, "provider": "fireworks", "model": "z-ai/glm-5.3-flash-ultrafast", "started": "2026-12-24T13:34:02Z", "input": 5318, "output": 14994, "first_ms": null, "elapsed_ms": 25924, "outcome": "no_text"},
+  {"run": 6, "provider": "fireworks", "model": "moonshotai/kimi-k3.1-pro-ultrafast", "started": "2026-12-24T13:34:28Z", "input": 4103, "output": 15000, "first_ms": null, "elapsed_ms": 27847, "outcome": "no_text"},
+  {"run": 6, "provider": "fireworks", "model": "deepseek/deepseek-v4.1-flash-1214-ultrafast", "started": "2026-12-24T13:34:56Z", "input": 5318, "output": 14995, "first_ms": 10812, "elapsed_ms": 18595, "outcome": "capped", "stream_ms": 7624, "stream_tokens": 5966},
+  {"run": 7, "provider": "fireworks", "model": "deepseek/deepseek-v4.1-flash-1214-ultrafast", "started": "2026-12-24T13:35:15Z", "input": 4122, "output": 11933, "first_ms": 4981, "elapsed_ms": 15896, "outcome": "complete", "stream_ms": 10774, "stream_tokens": 8238},
+  {"run": 7, "provider": "fireworks", "model": "moonshotai/kimi-k3.1-pro-ultrafast", "started": "2026-12-24T13:35:31Z", "input": 4103, "output": 15000, "first_ms": null, "elapsed_ms": 26035, "outcome": "no_text"},
+  {"run": 7, "provider": "fireworks", "model": "z-ai/glm-5.3-flash-ultrafast", "started": "2026-12-24T13:35:57Z", "input": 5318, "output": 15000, "first_ms": null, "elapsed_ms": 21831, "outcome": "no_text"},
+  {"reasoning_effort": "none", "run": 8, "provider": "fireworks", "model": "z-ai/glm-5.3-flash-ultrafast", "started": "2026-12-24T13:39:02Z", "input": 0, "output": 0, "first_ms": null, "elapsed_ms": 668, "outcome": "error", "http_status": 400},
+  {"reasoning_effort": "none", "run": 8, "provider": "fireworks", "model": "moonshotai/kimi-k3.1-pro-ultrafast", "started": "2026-12-24T13:39:03Z", "input": 4103, "output": 9321, "first_ms": 1272, "elapsed_ms": 33932, "outcome": "complete", "stream_ms": 32493, "stream_tokens": 9305},
+  {"reasoning_effort": "none", "run": 9, "provider": "fireworks", "model": "moonshotai/kimi-k3.1-pro-ultrafast", "started": "2026-12-24T13:39:37Z", "input": 5318, "output": 14998, "first_ms": 944, "elapsed_ms": 32528, "outcome": "capped", "stream_ms": 31443, "stream_tokens": 10895}
+]

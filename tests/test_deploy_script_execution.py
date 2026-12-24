@@ -1202,6 +1202,32 @@ def _rollout_harness_with_live_primary(
     return DeployScriptHarness(tmp_path / "live-primary-rollout")
 
 
+@pytest.mark.parametrize("suffix", ["", "-terminal-c1"])
+def test_rollout_stops_before_staging_without_a_unique_client_ip_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    script = "scripts/deploy/rollout.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    backend = f"trusted-router-control{suffix}-backend"
+    drift = json.dumps({
+        "loadBalancingScheme": "EXTERNAL_MANAGED",
+        "securityPolicy": "global/securityPolicies/trusted-router-legacy-edge",
+        "customRequestHeaders": [
+            "X-TrustedRouter-Client-IP:{client_ip_address}",
+            "x-trustedrouter-client-ip:{client_ip_address}",
+        ],
+    })
+    monkeypatch.setitem(SCRIPT_FIXTURES, script, replace(fixture, responses=(
+        (rf"backend-services describe {backend} --global --format=json", drift),
+        *fixture.responses,
+    )))
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, _LIVE_PRIMARY_ENV)
+    run = isolated.run(script)
+    assert run.returncode != 0
+    assert f"cannot verify ingress limiter identity on {backend}" in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+
+
 def test_rollout_renders_no_bigtable_analytics_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
