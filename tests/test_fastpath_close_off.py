@@ -4092,6 +4092,8 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
         return code, cap.out, cap.err
 
     settle = {"a": la, "kind": "settle", "charge": 10, "work": _settle_work()}
+    adopted = {"a": "gwa-" + lease + _make_b64_id(b"rand-packs-00002"), "kind": "refund", "charge": 0,
+               "record_id": _drain_refund_id(), "work": _disp_work()}
     released = _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3")
     settled = _auth_row("row-1", "ws-packs", lease, env, eol, "open", None, expiry, None, "3")
 
@@ -4111,6 +4113,11 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
         # Each commit without a winner took a number of the owner's at least.
         ("a settle whose number the commits before it took", settled,
          [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o2"}], late)], 2, "must strictly increase"),
+        # The adopted refund's number is after those two, so it is 3 at least.
+        ("a settle whose number the winner before it in its pack took", settled,
+         [("1", [], early), ("2", [], early),
+          ("3", [adopted, {**settle, "record_id": "o3"}], late)],
+         2, "must strictly increase within a pack"),
     ]
     for name, auth, stored, want, said in cases:
         whole = run_case(auth, packs(auth, stored))
