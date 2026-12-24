@@ -54,6 +54,7 @@ class _StripeClient:
         self.refunds = [dict(row) for row in refunds]
         self.disputes = [dict(row) for row in disputes]
         self.events = [dict(row) for row in events]
+        self.disputes_retrieved: list[str] = []
         client = self
 
         def _in_range(created_value: int, window: dict[str, int] | None) -> bool:
@@ -107,6 +108,7 @@ class _StripeClient:
 
             @staticmethod
             def retrieve(dispute_id: str) -> dict[str, Any]:
+                client.disputes_retrieved.append(dispute_id)
                 return dict(next(row for row in client.disputes if row["id"] == dispute_id))
 
         class Event:
@@ -297,7 +299,7 @@ def test_dispute_without_evidence_deadline_is_refetched_until_provider_ends_it(
     capsys: pytest.CaptureFixture[str],
     nonreservation_stripe_payment: None,
 ) -> None:
-    store, _database, workspace_id, repository = _setup_workspace_with_markers()
+    store, database, workspace_id, repository = _setup_workspace_with_markers()
     session_at = HISTORY_START + timedelta(days=20)
     pi_at = session_at + timedelta(seconds=30)
     dispute_at = HISTORY_START + timedelta(days=25)
@@ -324,6 +326,7 @@ def test_dispute_without_evidence_deadline_is_refetched_until_provider_ends_it(
     assert code == 0, result
     assert alerts == []
     assert result["outstanding_count"] == 1
+    assert stripe.disputes_retrieved == ["dp_1"]
     assert result["marker"]["unmatched_count"] == 0
     assert result["marker"]["semantic_mismatch_count"] == 0
     assert result["watermark_advanced"] is True
@@ -355,4 +358,7 @@ def test_dispute_without_evidence_deadline_is_refetched_until_provider_ends_it(
     )
     assert code2 == 0, result2
     assert alerts2 == []
+    assert stripe.disputes_retrieved == ["dp_1", "dp_1"]
     assert repository.list_outstanding("stripe") == ()
+    stored = database.typed["tr_trust_event"][(workspace_id, "evt_dp_open:dp_1")]
+    assert stored["lifecycle_status"] == "won"
