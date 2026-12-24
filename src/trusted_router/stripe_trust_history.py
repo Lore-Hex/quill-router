@@ -306,6 +306,9 @@ def _payment_principal(payment_intent: dict[str, Any], provider: str) -> tuple[i
         settled = int(payment_intent.get("amount_received") or amount_cents) * MICRODOLLARS_PER_CENT
         principal = min(requested, settled)
         subtype = "x402"
+    elif metadata.get("kind") == "gift_card":
+        principal = int(metadata["gift_usd"]) * 100 * MICRODOLLARS_PER_CENT
+        subtype = "gift_card"
     elif metadata.get("auto_refill") == "true":
         principal = _auto_refill_credit_amount_microdollars(
             metadata=metadata,
@@ -343,7 +346,8 @@ def _payment_event(
       falls back to ``PaymentIntent.created`` only when none is resolvable --
       which the reconciliation then reports as a semantic mismatch rather than
       papering over.
-    * Auto-refill and x402 credits stamp ``PaymentIntent.created`` on both sides.
+    * Auto-refill, x402 and gift card credits stamp ``PaymentIntent.created`` on
+      both sides.
     """
 
     payment_intent_id = str(payment_intent.get("id") or "")
@@ -365,7 +369,10 @@ def _payment_event(
         occurred_raw = checkout_session["created"]
     return payment_or_grant_event(
         workspace_id,
-        f"trust-backfill:{provider}:payment:{payment_intent_id}",
+        # A gift's fact has one id on both sides (payment_or_grant_event).
+        f"gift_card:{payment_intent_id}"
+        if subtype == "gift_card"
+        else f"trust-backfill:{provider}:payment:{payment_intent_id}",
         credited,
         CreditProvenance(
             source=subtype,
@@ -396,6 +403,7 @@ def credit_evidence_ids(
     * card Checkout and auto-refill: the Stripe Event id of the crediting
       webhook, which is only knowable from Stripe's Events API (30-day
       retention) or an operator-attested list (``--credited-events``).
+    * gift card: ``gift_card:<payment_intent_id>`` and nothing else.
     * Stripe (non-x402): ``lifetime_backfill:stripe:<payment_intent_id>``
       records an applied lifetime paid-top-up total backfill for that PI.
       ``scripts/backfill_lifetime_topups.py`` says: "This script changes only
@@ -407,6 +415,9 @@ def credit_evidence_ids(
     payment_intent_id = str(payment_intent.get("id") or "")
     metadata_value = payment_intent.get("metadata")
     metadata = dict(metadata_value) if isinstance(metadata_value, Mapping) else {}
+    if metadata.get("kind") == "gift_card":
+        # The redemption credits it, not the checkout's Stripe Event.
+        return (f"gift_card:{payment_intent_id}",)
     candidates: list[str] = []
     if _provider_for_payment(payment_intent) == "x402":
         candidates.append(x402_event_id(payment_intent_id))
@@ -462,6 +473,37 @@ def _evidence_deadline(dispute: Mapping[str, Any]) -> datetime | None:
     return _timestamp(details["due_by"])
 
 
+def gift_recipients(events: Iterable[TrustEvent]) -> dict[str, str]:
+    """PaymentIntent id -> the workspace the ledger credited with that gift card.
+
+    A gift card's PaymentIntent names no workspace: anyone may redeem it, or no
+    one yet (services/gift_cards.py). Only the ledger knows who did.
+    """
+
+    return {
+        str(event.original_payment_ref): event.workspace_id
+        for event in events
+        if event.kind == "payment" and event.provider_subtype == "gift_card"
+    }
+
+
+def _with_gift_recipient(
+    payment_intent: dict[str, Any], recipients: Mapping[str, str]
+) -> dict[str, Any]:
+    """A redeemed gift card's PaymentIntent with its recipient as its workspace."""
+
+    recipient = recipients.get(str(payment_intent.get("id") or ""))
+    metadata = payment_intent.get("metadata")
+    if (
+        recipient
+        and isinstance(metadata, Mapping)
+        and metadata.get("kind") == "gift_card"
+        and not metadata.get("workspace_id")
+    ):
+        return {**payment_intent, "metadata": {**metadata, "workspace_id": recipient}}
+    return payment_intent
+
+
 def scan_stripe_responses(
     *,
     payment_intents: Iterable[Any],
@@ -471,12 +513,16 @@ def scan_stripe_responses(
     known_payment_intents: Iterable[Any] = (),
     checkout_sessions: Mapping[str, Any] | None = None,
     crediting_events: Mapping[str, Iterable[str]] | None = None,
+    recipients: Mapping[str, str] | None = None,
 ) -> StripeTrustScan:
     """Convert recorded list/retrieve responses without performing I/O.
 
     ``checkout_sessions`` maps PaymentIntent id -> Checkout Session object (for
     ``occurred_at`` parity and ACH evidence); ``crediting_events`` maps
     PaymentIntent id -> Stripe Event ids whose processing credited it.
+    ``recipients`` is ``gift_recipients`` of the ledger: with it a redeemed gift
+    card, and a refund or dispute of one, is a payment of the workspace that
+    redeemed it. One not redeemed credited no workspace and is out of scope.
 
     Adverse objects are out of scope only when a stored PaymentIntent has no
     workspace_id. Unknown PIs and unmodeled workspace payments stay unmatched.
@@ -486,8 +532,13 @@ def scan_stripe_responses(
         key: _mapping(value) for key, value in (checkout_sessions or {}).items()
     }
     crediting = {key: tuple(value) for key, value in (crediting_events or {}).items()}
-    payment_objects = [_mapping(row) for row in payment_intents]
-    all_payment_objects = [*payment_objects, *(_mapping(row) for row in known_payment_intents)]
+    payment_objects = [
+        _with_gift_recipient(_mapping(row), recipients or {}) for row in payment_intents
+    ]
+    all_payment_objects = [
+        *payment_objects,
+        *(_with_gift_recipient(_mapping(row), recipients or {}) for row in known_payment_intents),
+    ]
     payment_by_id = {
         str(row.get("id") or ""): row
         for row in all_payment_objects
@@ -749,6 +800,7 @@ def scan_created_range(
     recorded_at: datetime,
     include_event_watermarks: bool = True,
     credited_events: Mapping[str, Iterable[str]] | None = None,
+    recipients: Mapping[str, str] | None = None,
 ) -> StripeTrustScan:
     """List all trust object kinds by created range, resolving stored payments.
 
@@ -810,4 +862,5 @@ def scan_created_range(
         recorded_at=recorded_at,
         checkout_sessions=resolve_checkout_sessions(stripe_client, [*payment_intents, *known]),
         crediting_events=crediting,
+        recipients=recipients,
     )
