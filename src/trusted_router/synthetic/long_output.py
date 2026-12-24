@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
@@ -44,16 +44,21 @@ ROUTES = (
     ("wandb", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
 )
 
-# Only Kimi accepted this alternate configuration in the December 24 runs.
-# It is a separate experiment, never a retry of a capped request.
+# Fireworks GLM Flash is thinking-only. Low works; none returns HTTP 400.
 REASONING_OFF_ROUTE = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
+REASONING_LOW_ROUTE = ("fireworks", "z-ai/glm-5.3-flash-ultrafast")
+EFFORTS: dict[tuple[str, str], Literal["none", "low"]] = {
+    REASONING_OFF_ROUTE: "none", REASONING_LOW_ROUTE: "low",
+}
 
 
-def sustained_speed(sample: dict[str, Any]) -> float | None:
+def sustained_speed(sample: dict[str, Any], *, generation: bool = False) -> float | None:
     """Only receipt-verified streams with a meaningful text window compete."""
-    if sample["outcome"] not in {"complete", "short", "capped"}:
+    if sample["outcome"] not in {"complete", "short", "capped"} and not (generation and sample["outcome"] == "no_text"):
         return None
-    tokens, ms, first = sample.get("stream_tokens"), sample.get("stream_ms"), sample.get("first_ms")
+    prefix = "generated" if generation else "stream"
+    tokens, ms = sample.get(prefix + "_tokens"), sample.get(prefix + "_ms")
+    first = sample.get("first_generated_ms" if generation else "first_ms")
     if type(tokens) is not int or type(ms) is not int or type(first) is not int:
         return None
     if tokens < MIN_STREAM_TOKENS or ms < MIN_STREAM_MS or first < 1:
@@ -64,23 +69,32 @@ def sustained_speed(sample: dict[str, Any]) -> float | None:
     return 1000 * tokens / ms
 
 
-def published_results() -> list[dict[str, Any]]:
-    """A dated snapshot, independent of availability and short-probe samples."""
+def _archive() -> list[dict[str, Any]]:
+    data = Path(__file__).parents[1] / "data"
+    samples = []
+    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json", "ultrafast-2026-12-24.json"):
+        samples.extend(json.loads((data / snapshot).read_text(encoding="utf-8")))
+    return samples
+
+
+def published_results(
+    records: list[dict[str, Any]] | None = None, *, generation: bool = False,
+) -> list[dict[str, Any]]:
+    """One timing protocol per ranking. The archive has no generation clock."""
     from trusted_router.catalog import MODELS, PROVIDERS, is_publicly_listed
     from trusted_router.public_catalog_aliases import canonical_public_model_id
 
-    data = Path(__file__).parents[1] / "data"
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json", "ultrafast-2026-12-24.json"):
-        for sample in json.loads((data / snapshot).read_text(encoding="utf-8")):
-            route = sample["provider"], sample["model"]
-            if route not in ROUTES:
-                continue
-            if sample["outcome"] == "complete":
-                sample["speed"] = 1000 * sample["output"] / sample["elapsed_ms"]
-            if (rate := sustained_speed(sample)) is not None:
-                sample["stream_speed"] = rate
-            grouped.setdefault(route, []).append(sample)
+    for record in _archive() if records is None else records:
+        route = record["provider"], record["model"]
+        if route not in ROUTES or record["outcome"] == "pending":
+            continue
+        sample = dict(record)
+        if sample["outcome"] == "complete":
+            sample["speed"] = 1000 * sample["output"] / sample["elapsed_ms"]
+        if (rate := sustained_speed(sample, generation=generation)) is not None:
+            sample["stream_speed"] = rate
+        grouped.setdefault(route, []).append(sample)
     rows = []
     for (slug, model), samples in grouped.items():
         speeds = [s["speed"] for s in samples if "speed" in s]
@@ -95,6 +109,7 @@ def published_results() -> list[dict[str, Any]]:
             "median": median(speeds) if len(speeds) >= 2 else None,
             "stream_count": len(streams),
             "reasoning_off": bool(qualified) and all(s.get("reasoning_effort") == "none" for s in qualified),
+            "reasoning_low": bool(qualified) and all(s.get("reasoning_effort") == "low" for s in qualified),
             "stream_median": median(streams) if len(streams) >= 2 else None,
             "stream_min": min(streams, default=None), "stream_max": max(streams, default=None),
         })
@@ -167,11 +182,24 @@ class LongOutputSample(ProviderBenchmarkSample):
     stream_ms: int | None = None
     reasoning_tokens: int | None = None
     gateway_cap: bool = False
+    first_generated_ms: int | None = None
+    generated_ms: int | None = None
+    generated_tokens: int | None = None
+    reasoning_chunks: int = 0
+
+
+def _reasoning(delta: dict[str, Any]) -> str:
+    # The same text can be mirrored under all three names on the wire.
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: str,
                   edition: int, region: str, encoder: ReferenceEncoder,
-                  disable_reasoning: bool = False) -> LongOutputSample:
+                  effort: str | None = None) -> LongOutputSample:
     """Supply tiktoken.get_encoding("o200k_base") from the offline benchmark runner."""
     if encoder.name != "o200k_base":
         raise ValueError("The long-output benchmark requires o200k_base")
@@ -182,7 +210,7 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
     route = provider, model
     if (
         route not in ROUTES
-        or (disable_reasoning and route != REASONING_OFF_ROUTE)
+        or (effort is not None and EFFORTS.get(route) != effort)
         or not projected_cost(provider, model)
     ):
         sample.error_type = "ineligible"
@@ -193,8 +221,8 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         "stream": True, "stream_options": {"include_usage": True}, "max_tokens": CAP,
         "metadata": {"trustedrouter_synthetic": "true", "trustedrouter_probe": "long_output"},
     }
-    if disable_reasoning:
-        body["reasoning_effort"] = "none"
+    if effort:
+        body["reasoning_effort"] = effort
     headers = {"Authorization": "Bearer " + key, "X-OpenRouter-Metadata": "enabled"}
     started = time.perf_counter()
 
@@ -211,6 +239,8 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
     reasoning = None
     first_text = last_text = 0.0
     fragments: list[str] = []
+    first_generated = last_generated = 0.0
+    generated: list[str] = []
     gateway_stop = False
     try:
         async with asyncio.timeout(210), client.stream(
@@ -236,14 +266,30 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
                     sample.gateway_cap = True
                 elif event.get("tr_finish_reason"):
                     gateway_stop = True
-                for choice in event.get("choices") or []:
-                    content = (choice.get("delta") or {}).get("content")
-                    if isinstance(content, str) and content:
+                choices = event.get("choices") or []
+                if len(choices) > 1 or (choices and choices[0].get("index", 0) != 0):
+                    sample.error_type = "invalid_choice"
+                    return sample
+                for choice in choices:
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or ""
+                    thought = _reasoning(delta)
+                    if thought:
+                        sample.reasoning_chunks += 1
+                    if thought or content:
+                        now = time.perf_counter()
+                        if first_generated:
+                            last_generated = now
+                            generated.extend((thought, content))
+                        elif thought.strip() or content.strip():
+                            first_generated = now
+                            sample.first_generated_ms = max(1, round(1000 * (now - started)))
+                    if content:
                         if first_text:
-                            last_text = time.perf_counter()
+                            last_text = now
                             fragments.append(content)
                         elif content.strip():
-                            first_text = time.perf_counter()
+                            first_text = now
                             sample.first_token_milliseconds = max(1, round(1000 * (first_text - started)))
                     reason = choice.get("finish_reason")
                     if reason:
@@ -274,7 +320,7 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         sample.error_type = "incomplete"
     elif not expected.items() <= receipt.items():
         sample.error_type = "missing_receipt"
-    elif not sample.first_token_milliseconds or sample.input_tokens <= 0 or sample.output_tokens <= 0:
+    elif sample.input_tokens <= 0 or sample.output_tokens <= 0 or sample.total_cost_microdollars <= 0:
         sample.error_type = "missing_usage_or_content"
     elif sample.output_tokens > CAP or (reasoning is not None and (
         sample.reasoning_tokens is None or sample.reasoning_tokens > sample.output_tokens
@@ -282,10 +328,15 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         sample.error_type = "invalid_usage"
     else:
         # Count after timing, across chunk boundaries. Never retain text on the sample.
+        if generated and (duration := round(1000 * (last_generated - first_generated))) > 0:
+            sample.generated_tokens = len(encoder.encode_ordinary("".join(generated)))
+            sample.generated_ms = duration
         if fragments and (duration := round(1000 * (last_text - first_text))) > 0:
             sample.stream_tokens = len(encoder.encode_ordinary("".join(fragments)))
             sample.stream_ms = duration
-        if sample.finish_reason == "length":
+        if not sample.first_token_milliseconds:
+            sample.error_type = "missing_usage_or_content"
+        elif sample.finish_reason == "length":
             sample.error_type = "truncated"
         elif sample.output_tokens - (sample.reasoning_tokens or 0) < MIN_OUTPUT:
             sample.error_type = "short_output"

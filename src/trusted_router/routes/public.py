@@ -2562,15 +2562,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         )
 
     @public_html_route("/leaderboard/ultrafast")
-    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+    async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
+        metric = request.query_params.get("metric", "generation")
+        if metric not in {"generation", "answer", "archive"}:
+            metric = "generation"
         return await _cached_public_response(
             settings,
-            key="leaderboard:ultrafast:page",
+            key=f"leaderboard:ultrafast:{metric}",
             media_type="text/html",
             ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
             stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
             background_tasks=background_tasks,
-            build=lambda: public_ultrafast_html(settings).encode(),
+            build=lambda: public_ultrafast_html(settings, metric=metric).encode(),
         )
 
     @public_html_route("/leaderboard/video")

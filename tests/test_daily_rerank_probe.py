@@ -318,7 +318,7 @@ TR_MONITOR_API_KEY="$(gcloud secrets versions access latest \\
 def test_workflow_step_is_exactly_the_reviewed_one():
     text = Path(".github/workflows/daily-embeddings-probe.yml").read_text()
     workflow = yaml.safe_load(text)
-    assert list(workflow["jobs"]) == ["probe"]
+    assert list(workflow["jobs"]) == ["probe", "reserve", "long-output", "publish"]
     job = workflow["jobs"]["probe"]
     assert "continue-on-error" not in job
     steps = job["steps"]
@@ -332,6 +332,17 @@ def test_workflow_step_is_exactly_the_reviewed_one():
         "run": RERANK_RUN,
     }
     assert [s.get("name") for s in steps].count("Probe rerank on GCP") == 1
-    assert text.count("--secret=trustedrouter-synthetic-monitor-api-key") == 2
-    assert text.count("service_account:") == 1
-    assert "service_account: tr-ci-probe@quill-cloud-proxy.iam.gserviceaccount.com" in text
+    assert str(job).count("--secret=trustedrouter-synthetic-monitor-api-key") == 2
+    assert str(job).count("service_account") == 1
+    assert text.count("--secret=trustedrouter-synthetic-monitor-api-key") == 3
+    assert text.count("service_account:") == 2
+    assert text.count("service_account: tr-ci-probe@quill-cloud-proxy.iam.gserviceaccount.com") == 2
+    assert "github.event.schedule == '17 13 * * *'" in job["if"] and "!inputs.long_output" in job["if"]
+    jobs = workflow["jobs"]
+    assert "github.event.schedule == '31 */4 * * *'" in jobs["reserve"]["if"]
+    for name in ("reserve", "publish"):
+        assert jobs[name]["permissions"] == {"contents": "write"}
+        assert "service_account" not in str(jobs[name])
+        assert "--secret=" not in str(jobs[name])
+    assert jobs["long-output"]["permissions"] == {"contents": "read", "id-token": "write"}
+    assert "github.run_attempt == 1" in jobs["long-output"]["if"]

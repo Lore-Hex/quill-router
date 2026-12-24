@@ -5666,16 +5666,19 @@ def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
     return "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
 
 
-def public_ultrafast_html(settings: Settings) -> str:
+def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> str:
     from trusted_router.synthetic.long_output import (
         MIN_STREAM_MS,
         MIN_STREAM_TOKENS,
         published_results,
     )
+    from trusted_router.synthetic.long_rounds import TARGET, public_samples
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
-    rows = published_results()
+    recent = public_samples() if settings.environment == "production" and metric != "archive" else []
+    generation = bool(recent) and metric == "generation"
+    rows = published_results(recent or None, generation=generation)
     # Some historical catalog labels omit the size or revision being compared.
     labels = {
         "cerebras/gpt-oss-120b": "GPT-OSS 120B",
@@ -5710,9 +5713,10 @@ def public_ultrafast_html(settings: Settings) -> str:
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
+        metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
         unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
-        streams=sum(row["stream_count"] for row in ranked),
+        streams=sum(row["stream_count"] for row in rows),
         json_ld_blob=_json_ld_graph(
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
