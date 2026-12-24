@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-12-23T18:45:51Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "model_count": 14,
   "models": [
     {
@@ -422,11 +422,9 @@
       "input_token_price_per_m": 250000,
       "output_token_price_per_m": 1000000,
       "cached_input_token_price_per_m": 5000,
-      "unserved_prior_routable": true,
-      "routable": false,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-23T00:22:36Z",
-      "unserved_hold_count": 1
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-24T00:54:46Z"
     }
   ]
 }

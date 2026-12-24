@@ -578,7 +578,8 @@ def test_og_image_route_serves_png(client: TestClient) -> None:
     assert trust.status_code == 200
     assert trust.headers["content-type"].split(";")[0].strip() == "text/html"
     assert '<link rel="canonical" href="https://trustedrouter.com/trust">' in trust.text
-    assert "Trust boundary" in trust.text
+    assert "Verify which gateway is handling your requests." in trust.text
+    assert 'class="kicker"' not in trust.text.split('id="trust-title"')[0].rsplit("<section", 1)[-1]
     assert "gcp-release.json" in trust.text
     assert "https://github.com/Lore-Hex/quill-router" in trust.text
     assert "https://github.com/Lore-Hex/quill-cloud-proxy" in trust.text

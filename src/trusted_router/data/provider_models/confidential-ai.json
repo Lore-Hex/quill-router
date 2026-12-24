@@ -83,6 +83,8 @@
       "status": 1,
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "retirement_at": "2026-12-25T00:00:00Z",
+      "replacement_model_id": "deepseek/deepseek-v4.1-flash-1214",
       "routable": true,
       "input_token_price_per_m": 210000,
       "output_token_price_per_m": 1100000,
@@ -113,7 +115,7 @@
   ],
   "source": "https://api.confidential.ai/v1/models",
   "pricing_source": "https://confidential.ai/pricing",
-  "generated_at": "2026-12-23T18:45:51Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "price_scale": "microdollars_per_million",
   "model_count": 5
 }

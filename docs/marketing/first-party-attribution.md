@@ -68,7 +68,19 @@ agent; the user agent itself is never kept).
 labels: `click_section` (site_menu, header, body, footer), `click_kind`
 (sign_in, sign_in_returning, link, outside_link, same_page, copy, expand,
 button), and for links
-`destination_path` (exported as a page name) or `destination_host`. Never link
+`destination_path` (exported as a page name) or `destination_host`. Model page
+controls that would otherwise look alike also send `click_element`, from
+`data-track-element` in the template: hero, quickstart, closing (the three
+"Start building" buttons), provider_sort, provider_details (opening or closing a
+provider row, on its toggle or anywhere on the row) and code_tab. Clicks on bare
+provider rows were not recorded before this field existed, so compare
+provider_details only with later data. A row click that only selects text
+counts too. The three button names are for signed-out visitors: signed-in
+visitors get "Open console" links there, which log as plain links. Clicks from
+the hours around the first release can appear twice, once without a name, until
+the analytics worker is on the same version; start any baseline the day after. Adding a name means updating the lists in
+`dashboard.ts`, `routes/acquisition.py` and `scripts/axiom_growth/model.py`; a
+test keeps them equal. Never link
 text, queries or fragments. Clicks inside dialogs are skipped, and one page view
 sends at most 30 clicks.
 

@@ -398,3 +398,22 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 /* The sticky header always has the search box. Desktop also shows one beside the filters, as in the design;
    below 1120px the filter row has no room for it. Both boxes hold the same text. */
 @media (max-width:1119px){.models-filters .models-filter-search{display:none}}
+/* Privacy badges and the (i) markers are buttons that open one shared
+   definition popover (models.js). Badges keep their chip look. */
+button.models-badge{cursor:pointer;margin:0;appearance:none}
+button.models-badge:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:3px}
+.models-table th button.models-info{all:unset;box-sizing:border-box;display:inline-grid;place-items:center;width:14px;height:14px;margin-left:4px;border:1px solid currentColor;border-radius:50%;font:600 9px/1 var(--mt-sans);letter-spacing:0;text-transform:none;vertical-align:1px;cursor:pointer;position:relative}
+.models-table th button.models-info:hover{text-decoration:none}
+.models-table th button.models-info:focus-visible{outline:1px solid var(--tr-color-focus);outline-offset:3px}
+.models-table th button.models-info::after{content:"";position:absolute;inset:-15px}
+.models-help{position:absolute;z-index:40;box-sizing:border-box;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:14px 16px;border:1.5px solid var(--mt-ink);background:var(--mt-box);color:var(--mt-ink);box-shadow:var(--tr-shadow-tooltip, 0 12px 30px rgb(0 0 0 / 25%));font:400 14px/1.45 var(--mt-sans);text-align:left;white-space:normal;letter-spacing:normal;text-transform:none}
+.models-help[hidden]{display:none}
+.models-help p{margin:0}
+.models-help-title{font-weight:600;margin-bottom:4px!important}
+.models-help-link{display:inline-block;margin-top:10px;color:inherit;text-decoration:underline;text-underline-offset:4px}
+.models-privacy-levels{margin-top:48px}
+.models-privacy-levels>h2{margin:0 0 16px;font:600 20px/1.25 var(--mt-sans);color:var(--mt-ink)}
+.models-privacy-levels+.models-dev-notes{margin-top:32px}
+.models-help-link[hidden]{display:none}
+.models-privacy-levels{scroll-margin-top:120px}
+.models-help:focus{outline:none}

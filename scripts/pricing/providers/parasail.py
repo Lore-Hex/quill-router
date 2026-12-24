@@ -168,6 +168,7 @@ _NATIVE_TO_OR_ID = {
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
     "parasail-glm-53-flash": "z-ai/glm-5.3-flash",
     "zai-org/GLM-5.3": "z-ai/glm-5.3",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
     "zai-org/GLM-5.3-fast": "z-ai/glm-5.3-fast",
     "zai-org/GLM-5.3-Flash-fast": "z-ai/glm-5.3-flash-fast",
     "parasail-glm-53": "z-ai/glm-5.3",
@@ -215,7 +216,7 @@ _NATIVE_TO_OR_ID = {
     "ByteDance-Seed/UI-TARS-1.5-7B": "bytedance/ui-tars-1.5-7b",
 }
 UPSTREAM_ID_MAP = {or_id: native_id for native_id, or_id in _NATIVE_TO_OR_ID.items()}
-_NEW_TIERS = {DEEPSEEK_FLASH_1214, "z-ai/glm-5.3-fast", "z-ai/glm-5.3-flash-fast"}
+_NEW_TIERS = {DEEPSEEK_FLASH_1214, "z-ai/glm-5.3-fast", "z-ai/glm-5.3-flash-fast", "z-ai/glm-5.4"}
 _LIVE_MODEL_IDS: set[str] = set()
 
 # SKIPPED — not yet supported by TR's chat-completions path:
@@ -241,6 +242,7 @@ _DISPLAY_TO_OR_ID = {
     "GLM-5.3 Fast": "z-ai/glm-5.3-fast",
     "GLM-5.3 Flash Fast": "z-ai/glm-5.3-flash-fast",
     "GLM-5.3": "z-ai/glm-5.3",
+    "GLM-5.4": "z-ai/glm-5.4",
     "GLM-5.2": "z-ai/glm-5.2",
     "GLM-5.1": "z-ai/glm-5.1",
     "GLM-5": "z-ai/glm-5",
@@ -428,6 +430,8 @@ def fetch() -> ProviderPricingResult:
         if native_id == "parasail-skyfall-36b-v2-fp8":
             continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
+        if or_id == "z-ai/glm-5.4" and native_id != "zai-org/GLM-5.4":
+            continue
         if or_id is None:
             continue
         remember_upstream_id(UPSTREAM_ID_MAP, or_id, native_id)
@@ -507,6 +511,17 @@ _MANIFEST_ROW_TEMPLATES: dict[str, dict[str, Any]] = {
         "context_length": 1000000,
         "model_type": "chat",
         "features": ["reasoning", "function-calling", "serverless"],
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+    },
+    "z-ai/glm-5.4": {
+        "id": "z-ai/glm-5.4",
+        "upstream_id": "zai-org/GLM-5.4",
+        "display_name": "Parasail GLM 5.4",
+        "title": "z-ai/glm-5.4",
+        "model_type": "chat",
         "input_modalities": ["text"],
         "output_modalities": ["text"],
         "endpoints": ["chat/completions"],

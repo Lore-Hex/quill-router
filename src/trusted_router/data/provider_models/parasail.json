@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Parasail models live ahead of the shared snapshot. Prices refreshed hourly from the public pricing page (www.parasail.io/pricing); model liveness gated on api.parasail.io/v1/models.",
   "provider": "parasail",
   "source": "https://www.parasail.io/pricing",
-  "generated_at": "2026-12-23T18:45:51Z",
-  "model_count": 11,
+  "generated_at": "2026-12-24T02:49:31Z",
+  "model_count": 12,
   "models": [
     {
       "id": "minimax/minimax-m3.1-flash",
@@ -299,6 +299,26 @@
       "input_token_price_per_m": 550000,
       "output_token_price_per_m": 800000,
       "cached_input_token_price_per_m": 250000
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "display_name": "Parasail GLM 5.4",
+      "title": "z-ai/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     }
   ]
 }

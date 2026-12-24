@@ -1,7 +1,9 @@
 const { expect, test } = require("@playwright/test");
 
 test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
-  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  // Confidential.ai's 1017 route retires on 2026-12-25; Maple's managed
+  // 1214 route is the confidential row that stays.
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1214");
   const control = page.getByRole("radiogroup", { name: "Sort providers" });
   const privacy = control.getByRole("radio", { name: "Privacy" });
   const price = control.getByRole("radio", { name: "Input price" });
@@ -16,13 +18,13 @@ test("model providers default to privacy and keep details paired when sorted", a
   const initial = await read();
   expect(new Set(initial.map((r) => r.privacy)).size).toBeGreaterThan(1);
   expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
-  const selected = page.locator("#provider-confidential-ai");
+  const selected = page.locator("#provider-maple");
   await expect(selected).toHaveAttribute("data-sort-privacy", "3");
   await selected.locator(".md-toggle").click();
   await price.click();
   await expect(price).toBeChecked();
   expect(await read()).toEqual([...initial].sort((a, b) => a.input - b.input || a.price - b.price));
-  await expect(page.locator("#provider-confidential-ai + #provider-confidential-ai-details")).toBeVisible();
+  await expect(page.locator("#provider-maple + #provider-maple-details")).toBeVisible();
   await price.press("ArrowLeft");
   await expect(privacy).toBeChecked();
   expect(await read()).toEqual(initial);
@@ -158,6 +160,82 @@ test("model privacy is visible in the row and old filter links still work", asyn
   }
   await expect(page).toHaveURL(/privacy=confidential/);
   await expect(page).not.toHaveURL(/filter=/);
+});
+
+for (const width of [1280, 390]) {
+  test(`privacy badges and info markers open a definition popover at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/models");
+    const help = page.locator("#models-help");
+    await expect(help).toBeHidden();
+
+    const badge = page.locator("[data-model-card] button.models-badge:visible").first();
+    const card = badge.locator("xpath=ancestor::*[@data-model-card][1]");
+    const cardClassBefore = await card.getAttribute("class");
+    await badge.click();
+    await expect(help).toBeVisible();
+    await expect(badge).toHaveAttribute("aria-expanded", "true");
+    await expect(help).toBeFocused();
+    await expect(help.locator(".models-help-link")).toHaveAttribute("href", "#privacy-levels");
+    expect(await card.getAttribute("class")).toBe(cardClassBefore);
+    const box = await help.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+    await expect(badge).toBeFocused();
+    await expect(page.locator("#privacy-levels")).toBeVisible();
+  });
+}
+
+test("the Origin info marker opens with the keyboard and closes on an outside click", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const info = page.locator('button.models-info[data-models-help="origin"]').first();
+  await info.focus();
+  await page.keyboard.press("Enter");
+  const help = page.locator("#models-help");
+  await expect(help).toBeVisible();
+  await expect(help).toContainText("Origin");
+  await expect(help.locator(".models-help-link")).toBeHidden();
+  await page.mouse.click(5, 400);
+  await expect(help).toBeHidden();
+});
+
+test("filtering the catalog closes an open definition popover", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  await page.locator("[data-model-card] button.models-badge:visible").first().click();
+  await expect(help).toBeVisible();
+  // Dispatch the input event directly, so the popover closes because the rows
+  // changed rather than because focus left it.
+  await page.locator("[data-model-search]").first().evaluate((el) => {
+    el.value = "glm";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect(help).toBeHidden();
+});
+
+test("tabbing out of a definition popover continues from the control that opened it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  const info = page.locator('button.models-info[data-models-help="privacy"]').first();
+  await info.focus();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(help).toBeHidden();
+  await expect(info).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(help.locator(".models-help-link")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(help).toBeHidden();
+  const nextInTable = await page.evaluate(() => Boolean(document.activeElement.closest(".models-table")));
+  expect(nextInTable).toBe(true);
 });
 
 for (const width of [1440, 390, 320]) {

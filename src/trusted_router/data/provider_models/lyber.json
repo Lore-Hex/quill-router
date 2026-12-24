@@ -135,7 +135,8 @@
         "max_tokens"
       ],
       "routable": false,
-      "routable_reason": "price-unavailable"
+      "routable_reason": "price-unavailable",
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Qwen4 35B A3B Abliterated",
@@ -245,7 +246,7 @@
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-23T18:45:51Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "price_scale": "microdollars_per_million",
   "model_count": 9
 }
