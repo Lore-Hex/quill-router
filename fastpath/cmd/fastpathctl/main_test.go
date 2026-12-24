@@ -1257,8 +1257,12 @@ func TestStatusShowsKeptLeaseAndOpenRow(t *testing.T) {
 		t.Fatalf("mark draining: %v %v", ok, err)
 	}
 	zero := int64(0)
+	packAuth, err := store.NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	committed, _, err := s.Commit(ctx, []store.CommitRequest{{Ref: ref, Boundary: &store.Boundary{S: 0, T: time.Now()},
-		HoldsListedSeq: &zero}})
+		HoldsListedSeq: &zero, Winners: []store.Winner{{AuthorizationID: packAuth, Kind: "refund", RecordID: "o1"}}}})
 	if err != nil || len(committed) != 1 || committed[0].Refused != "" {
 		t.Fatalf("commit: %+v %v", committed, err)
 	}
