@@ -27,7 +27,9 @@ from tests.terminal_corpus.async_v1_fixtures import (
 )
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket
+from trusted_router.catalog import cache_token_prices_microdollars
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.pricing import PriceTier
 from trusted_router.services import async_settle_handler, edge_policy_publisher
 from trusted_router.stage_d import frozen_pricing_text
 from trusted_router.storage_models import GatewayAuthorization, generation_id_for_authorization
@@ -206,33 +208,93 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
     }
 
     req = case.authorization_requirement
-    live_models: dict[str, Model] | None = {} if req.endpoint_lifecycle == "retired" else None
-    live_endpoints: dict[str, ModelEndpoint]
+    live_endpoint: dict[str, Any]
     if req.endpoint_lifecycle == "retired":
-        live_endpoints = {}
+        live_endpoint = {"state": "retired"}
+    elif req.endpoint_lifecycle == "unchanged":
+        if selected is None:
+            live_endpoint = {"state": "unchanged"}
+        else:
+            live_endpoint = {
+                "state": "unchanged",
+                "id": selected.endpoint_id,
+                "model_id": selected.model_id,
+                "provider": selected.provider,
+                "rates": selected.rates.model_dump(),
+                "request_fee_micro": selected.request_fee_micro,
+                "tiers": [
+                    {
+                        "max_prompt_tokens": tier.max_prompt_tokens,
+                        "rates": tier.rates.model_dump(),
+                    }
+                    for tier in selected.tiers
+                ],
+            }
     elif req.endpoint_lifecycle == "repriced":
+        assert selected is not None
         assert req.repriced_prompt_price is not None
         assert req.repriced_completion_price is not None
-        live_endpoints = {
-            c.endpoint_id: edge_settle_vectors._endpoint(
-                c.model_id,
-                c.provider,
-                prompt_rate=req.repriced_prompt_price,
-                completion_rate=req.repriced_completion_price,
-            )
-            for c in parsed.snapshot.candidates
+        cached_rate, cache_creation_rate = cache_token_prices_microdollars(
+            selected.provider, req.repriced_prompt_price,
+        )
+        live_endpoint = {
+            "state": "repriced",
+            "id": selected.endpoint_id,
+            "model_id": selected.model_id,
+            "provider": selected.provider,
+            "rates": {
+                "input_micro_per_million": req.repriced_prompt_price,
+                "cached_input_micro_per_million": cached_rate,
+                "cache_creation_micro_per_million": cache_creation_rate,
+                "output_micro_per_million": req.repriced_completion_price,
+            },
+            "request_fee_micro": selected.request_fee_micro,
+            "tiers": [
+                {
+                    "max_prompt_tokens": tier.max_prompt_tokens,
+                    "rates": tier.rates.model_dump(),
+                }
+                for tier in selected.tiers
+            ],
         }
     else:
-        live_endpoints = {
-            c.endpoint_id: edge_settle_vectors._endpoint(
-                c.model_id,
-                c.provider,
-                prompt_rate=c.rates.input_micro_per_million,
-                completion_rate=c.rates.output_micro_per_million,
-                request_fee=c.request_fee_micro,
+        raise AssertionError(f"{case.tag}: unsupported endpoint_lifecycle {req.endpoint_lifecycle!r}")
+
+    live_models: dict[str, Model]
+    live_endpoints: dict[str, ModelEndpoint]
+    if "id" in live_endpoint:
+        rates = live_endpoint["rates"]
+        tiers = tuple(
+            PriceTier(
+                max_prompt_tokens=tier["max_prompt_tokens"],
+                prompt_price_microdollars_per_million_tokens=tier["rates"]["input_micro_per_million"],
+                completion_price_microdollars_per_million_tokens=tier["rates"]["output_micro_per_million"],
+                prompt_cached_price_microdollars_per_million_tokens=tier["rates"]["cached_input_micro_per_million"],
             )
-            for c in parsed.snapshot.candidates
+            for tier in live_endpoint["tiers"]
+        )
+        live_ep = ModelEndpoint(
+            id=live_endpoint["id"],
+            model_id=live_endpoint["model_id"],
+            provider=live_endpoint["provider"],
+            usage_type="Credits",
+            upstream_id=live_endpoint["model_id"].split("/")[-1],
+            supported_parameters=("max_tokens",),
+            prompt_price_microdollars_per_million_tokens=rates["input_micro_per_million"],
+            completion_price_microdollars_per_million_tokens=rates["output_micro_per_million"],
+            request_price_microdollars=live_endpoint["request_fee_micro"],
+            published_prompt_price_microdollars_per_million_tokens=rates["input_micro_per_million"],
+            published_completion_price_microdollars_per_million_tokens=rates["output_micro_per_million"],
+            price_tiers=tiers,
+            published_price_tiers=tiers,
+        )
+        live_endpoints = {live_ep.id: live_ep}
+        live_models = {
+            live_ep.model_id: edge_settle_vectors._model(live_ep.model_id, live_ep.provider),
         }
+    else:
+        live_endpoints = {}
+        live_models = {}
 
     def classify_refusal(
         name: str,
@@ -311,20 +373,7 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
         classify_refusal=classify_refusal,
     )
     vec["mode"] = case.mode
-    if req.endpoint_lifecycle == "unchanged":
-        vec["live_endpoint"] = {"state": "unchanged"}
-    elif req.endpoint_lifecycle == "retired":
-        vec["live_endpoint"] = {"state": "retired"}
-    elif req.endpoint_lifecycle == "repriced":
-        assert req.repriced_prompt_price is not None
-        assert req.repriced_completion_price is not None
-        vec["live_endpoint"] = {
-            "state": "repriced",
-            "prompt_price": req.repriced_prompt_price,
-            "completion_price": req.repriced_completion_price,
-        }
-    else:
-        raise AssertionError(f"{case.tag}: unsupported endpoint_lifecycle {req.endpoint_lifecycle!r}")
+    vec["live_endpoint"] = live_endpoint
     policy: dict[str, Any] = {"admission_enabled": cfg.async_settle_admission_enabled}
     policy.update(edge_policy_publisher.admission_workspaces(cfg))
     vec["policy"] = policy

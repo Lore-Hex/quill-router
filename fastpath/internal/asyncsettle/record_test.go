@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -42,9 +43,13 @@ type settleCase struct {
 }
 
 type caseLiveEndpoint struct {
-	State           string `json:"state"`
-	PromptPrice     *int64 `json:"prompt_price,omitempty"`
-	CompletionPrice *int64 `json:"completion_price,omitempty"`
+	State           string           `json:"state"`
+	ID              string           `json:"id,omitempty"`
+	ModelID         string           `json:"model_id,omitempty"`
+	Provider        string           `json:"provider,omitempty"`
+	Rates           *billingv1.Rates `json:"rates,omitempty"`
+	RequestFeeMicro *int64           `json:"request_fee_micro,omitempty"`
+	Tiers           []billingv1.Tier `json:"tiers,omitempty"`
 }
 
 type casePolicy struct {
@@ -127,11 +132,14 @@ type caseAskRow struct {
 }
 
 type caseRefusal struct {
-	Stage      string `json:"stage"`
-	Reason     string `json:"reason"`
-	PythonRule string `json:"python_rule"`
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body,omitempty"`
+	Stage           string `json:"stage"`
+	Reason          string `json:"reason"`
+	PythonRule      string `json:"python_rule"`
+	StatusCode      int    `json:"status_code"`
+	Body            string `json:"body,omitempty"`
+	Exclusion       string `json:"exclusion,omitempty"`
+	EvaluatedCharge *int64 `json:"evaluated_charge,omitempty"`
+	EvaluateError   string `json:"evaluate_error,omitempty"`
 }
 
 const settleVectorsEnv = "FASTPATH_EDGE_SETTLE_VECTORS"
@@ -336,12 +344,88 @@ func refusalStageKind(t *testing.T, stage string, want Reason) bool {
 	return false
 }
 
+// syncAskFieldDifferences lists the only ask fields that Python writes
+// differently for a synchronous marked settle than Compose writes for an
+// asynchronous one. Every other field of Ask.Settle is compared directly.
+var syncAskFieldDifferences = map[string]struct {
+	syncValue string
+	reason    string
+}{
+	"origin": {
+		syncValue: "sync",
+		reason:    "Python sends origin \"sync\" to the front door in sync mode, whereas Compose writes \"async_v1\".",
+	},
+	"won": {
+		syncValue: "fastpath_marked.finished",
+		reason:    "Python answers a sync settle with fastpath_marked.finished(auth, intent), whereas Compose writes the async acceptance body.",
+	},
+}
+
+// syncAcceptedReadRefusals lists every corpus sync case that Python accepts
+// while Go's async-only Read refuses it because sync mode bypasses the check.
+var syncAcceptedReadRefusals = map[string]struct {
+	reason Reason
+	why    string
+}{
+	"word:ticket:expired_sync": {
+		reason: ReasonExpired,
+		why:    "Sync mode reconciles expired tickets, whereas Read requires now < claims.exp.",
+	},
+	"word:route:decide:sync:decide_route_off": {
+		reason: ReasonDecideOff,
+		why:    "Sync mode accepts decide settles when async_settle_decide_route is false, whereas Read enforces Rules.Decide.",
+	},
+	"word:authority:stale_epoch_sync": {
+		reason: ReasonEpoch,
+		why:    "Sync mode skips fresh-ticket verify_ticket epoch checks, whereas Read requires claims.Epoch == Rules.Epoch.",
+	},
+	"word:authority:other_journal_region_sync": {
+		reason: ReasonJournalRegion,
+		why:    "Sync mode skips fresh-ticket verify_ticket journal region checks, whereas Read requires claims.JournalRegion == Rules.JournalRegion.",
+	},
+}
+
+// pythonExclusionToGo maps every exclusion word Python's billing.exclusion
+// returns to the error code Go's billingv1.RequireEligible returns.
+var pythonExclusionToGo = map[string]string{
+	"untyped":              "untyped",
+	"non_credits":          "non_credits",
+	"settlement_authority": "settlement_authority",
+	"unsupported_route":    "unsupported_route",
+	"service_tier":         "service_tier",
+	"app_markup":           "app_markup",
+	"custom_markup":        "custom_markup",
+	"receipt_fee":          "receipt_fee",
+	"request_fee":          "request_fee",
+	"custom_model":         "custom_model",
+	"user_model":           "user_model",
+	"tool_cost":            "tool_cost",
+	"search_cost":          "search_cost",
+	"image_cost":           "image_cost",
+	"video_cost":           "video_cost",
+	"partner":              "partner",
+	"liberty":              "liberty",
+	"native_batch":         "native_batch",
+	"fusion":               "fusion",
+	"polyphemus":           "polyphemus",
+	"private_tier_basis":   "private_tier_basis",
+}
+
+// pythonEvaluateErrorToGo maps every error word Python's billing.evaluate
+// raises to the error code Go's billingv1.Evaluate returns.
+var pythonEvaluateErrorToGo = map[string]string{
+	"unsupported_endpoint": "unsupported_endpoint",
+	"malformed_usage":      "malformed_usage",
+	"arithmetic_overflow":  "arithmetic_overflow",
+}
+
 func TestComposeVectors(t *testing.T) {
 	cases := loadSettleCases(t)
 	var goodCount, refusedCount, taken, ran int
+	seenSyncReadRefusals := map[string]bool{}
 	for _, c := range cases {
-		if c.Mode == "sync" || (c.Expect.Refusal != nil &&
-			(c.Expect.Refusal.Stage == "policy_disabled" || c.Expect.Refusal.Stage == "policy_not_taken")) {
+		if c.Expect.Refusal != nil &&
+			(c.Expect.Refusal.Stage == "policy_disabled" || c.Expect.Refusal.Stage == "policy_not_taken") {
 			continue
 		}
 		taken++
@@ -356,34 +440,50 @@ func TestComposeVectors(t *testing.T) {
 			s := c.Settle.toSettle()
 			read, readReason := Read([]byte(c.Body), c.Rules.toRules(), c.Now)
 
-			if c.Expect.GoPassReason != "" {
-				if readReason != ReasonNone || read == nil {
-					t.Fatalf("Read refused go-pass case: reason=%q", readReason)
-				}
-				if *read != s {
-					t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
-				}
-				provider := c.ProviderName
-				if c.LiveEndpoint != nil && c.LiveEndpoint.State == "retired" {
-					provider = ""
-				}
-				ask, reason := Compose(read, row, provider)
-				want := Reason(c.Expect.GoPassReason)
-				if ask != nil || reason != want {
-					t.Fatalf("Compose with provider=%q: got ask!=nil=%v reason=%q, want nil / %q",
-						provider, ask != nil, reason, want)
-				}
-				return
-			}
-
 			if c.Expect.Ask != nil {
-				if readReason != ReasonNone || read == nil {
-					t.Fatalf("Read refused good case: reason=%q", readReason)
+				composeInput := read
+				if c.Mode == "sync" {
+					if wantSyncRead, listed := syncAcceptedReadRefusals[c.Name]; listed {
+						seenSyncReadRefusals[c.Name] = true
+						if read != nil || readReason != wantSyncRead.reason {
+							t.Fatalf("sync case %q (%s): Read got settle!=nil=%v reason=%q, want nil / %q",
+								c.Name, wantSyncRead.why, read != nil, readReason, wantSyncRead.reason)
+						}
+						composeInput = &s
+					} else {
+						if readReason != ReasonNone || read == nil {
+							t.Fatalf("unlisted sync case %q refused by Read: reason=%q", c.Name, readReason)
+						}
+						if *read != s {
+							t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+						}
+					}
+				} else {
+					if _, listed := syncAcceptedReadRefusals[c.Name]; listed {
+						t.Fatalf("non-sync case %q must not appear in syncAcceptedReadRefusals", c.Name)
+					}
+					if readReason != ReasonNone || read == nil {
+						t.Fatalf("Read refused good case: reason=%q", readReason)
+					}
+					if *read != s {
+						t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+					}
 				}
-				if *read != s {
-					t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+
+				if c.Expect.GoPassReason != "" {
+					provider := c.ProviderName
+					if c.LiveEndpoint != nil && c.LiveEndpoint.State == "retired" {
+						provider = ""
+					}
+					passAsk, passReason := Compose(composeInput, row, provider)
+					want := Reason(c.Expect.GoPassReason)
+					if passAsk != nil || passReason != want {
+						t.Fatalf("Compose with provider=%q: got ask!=nil=%v reason=%q, want nil / %q",
+							provider, passAsk != nil, passReason, want)
+					}
 				}
-				ask, reason := Compose(read, row, c.ProviderName)
+
+				ask, reason := Compose(composeInput, row, c.ProviderName)
 				exp := c.Expect.Ask
 				if reason != "" || ask == nil {
 					t.Fatalf("expected Ask, got reason=%q ask=%v", reason, ask)
@@ -409,8 +509,15 @@ func TestComposeVectors(t *testing.T) {
 				if ask.Settle.Charge != exp.Charge {
 					t.Errorf("charge mismatch: got %d want %d", ask.Settle.Charge, exp.Charge)
 				}
-				if ask.Settle.Origin != exp.Origin {
-					t.Errorf("origin mismatch: got %q want %q", ask.Settle.Origin, exp.Origin)
+				wantOrigin := ask.Settle.Origin
+				if c.Mode == "sync" {
+					if ask.Settle.Origin != settleOriginAsyncV1 {
+						t.Errorf("compose origin mismatch: got %q want %q", ask.Settle.Origin, settleOriginAsyncV1)
+					}
+					wantOrigin = syncAskFieldDifferences["origin"].syncValue
+				}
+				if exp.Origin != wantOrigin {
+					t.Errorf("origin mismatch: got %q want %q", exp.Origin, wantOrigin)
 				}
 				if string(ask.Settle.Money) != exp.Money {
 					t.Errorf("money mismatch: got %s want %s", ask.Settle.Money, exp.Money)
@@ -422,12 +529,51 @@ func TestComposeVectors(t *testing.T) {
 				if gotHex := hex.EncodeToString(sum[:]); gotHex != exp.FullSHA256 {
 					t.Errorf("full sha256 mismatch: got %s want %s", gotHex, exp.FullSHA256)
 				}
-				if string(ask.Won) != exp.Won {
+				if c.Mode == "sync" {
+					if syncAskFieldDifferences["won"].syncValue != "fastpath_marked.finished" {
+						t.Fatalf("unexpected sync won rule: %+v", syncAskFieldDifferences["won"])
+					}
+					open, openReason := parseOpenMarkedRow(row)
+					if openReason != ReasonNone {
+						t.Fatalf("parseOpenMarkedRow failed: %q", openReason)
+					}
+					var region any
+					if open.hasRegion {
+						region = open.region
+					}
+					wantSyncWon, err := pyjson.Dumps(pyjson.Object{
+						{Key: "data", Value: pyjson.Object{
+							{Key: "authorization_id", Value: row.AuthorizationID},
+							{Key: "settled", Value: true},
+							{Key: "disposition", Value: "finalized"},
+							{Key: "finalization_outcome", Value: "settled"},
+							{Key: "generation_id", Value: composeInput.GenerationID},
+							{Key: "cost", Value: float64(composeInput.Charge) / 1_000_000},
+							{Key: "cost_microdollars", Value: composeInput.Charge},
+							{Key: "usage_type", Value: usageCredits},
+							{Key: "limit_usage_type", Value: row.UsageType},
+							{Key: "model", Value: composeInput.Model},
+							{Key: "endpoint_id", Value: composeInput.Endpoint},
+							{Key: "provider", Value: composeInput.Provider},
+							{Key: "region", Value: region},
+							{Key: "input_tokens", Value: composeInput.Usage.TotalPromptTokens},
+							{Key: "output_tokens", Value: composeInput.Usage.OutputTokens},
+							{Key: "reasoning_tokens", Value: composeInput.Usage.ReasoningTokens},
+							{Key: "cache_read_input_tokens", Value: composeInput.Usage.CacheReadTokens},
+						}},
+					}, pyjson.Options{SortKeys: false, EnsureASCII: false})
+					if err != nil {
+						t.Fatalf("encode sync won body: %v", err)
+					}
+					if string(wantSyncWon) != exp.Won {
+						t.Errorf("sync won body mismatch:\ngot:  %s\nwant: %s", wantSyncWon, exp.Won)
+					}
+				} else if string(ask.Won) != exp.Won {
 					t.Errorf("won body mismatch:\ngot:  %s\nwant: %s", ask.Won, exp.Won)
 				}
 
 				// Confirm Python's raw POST /v1/settle wire body unmarshals into the
-				// exact same frontdoor.SettleOf fields.
+				// exact same frontdoor.SettleOf fields (with mode-specific Origin).
 				var wire frontdoor.SettleOf
 				dec := json.NewDecoder(strings.NewReader(exp.FrontDoorBody))
 				dec.DisallowUnknownFields()
@@ -436,7 +582,7 @@ func TestComposeVectors(t *testing.T) {
 				}
 				if wire.Envelope != ask.Settle.Envelope ||
 					wire.Charge != ask.Settle.Charge ||
-					wire.Origin != ask.Settle.Origin ||
+					wire.Origin != wantOrigin ||
 					!bytes.Equal(wire.Full, ask.Settle.Full) ||
 					!bytes.Equal(wire.Money, ask.Settle.Money) ||
 					wire.Row == nil ||
@@ -452,39 +598,136 @@ func TestComposeVectors(t *testing.T) {
 			if c.Expect.Refusal == nil {
 				t.Fatalf("vector has neither ask nor refusal")
 			}
-			want := Reason(c.Expect.Refusal.Reason)
-			if refusalStageKind(t, c.Expect.Refusal.Stage, want) {
+			ref := c.Expect.Refusal
+			want := Reason(ref.Reason)
+			if refusalStageKind(t, ref.Stage, want) {
 				if read != nil {
-					t.Fatalf("expected nil Settle on Read refusal (%s), got %+v", c.Expect.Refusal.Stage, read)
+					t.Fatalf("expected nil Settle on Read refusal (%s), got %+v", ref.Stage, read)
 				}
 				if readReason != want {
 					t.Fatalf("Read reason mismatch for stage %q (%s): got %q want %q",
-						c.Expect.Refusal.Stage, c.Expect.Refusal.PythonRule, readReason, want)
+						ref.Stage, ref.PythonRule, readReason, want)
+				}
+				switch ref.Stage {
+				case "exclusion":
+					if ref.Exclusion == "" || ref.EvaluatedCharge != nil || ref.EvaluateError != "" {
+						t.Fatalf("exclusion refusal requires only exclusion detail: %+v", ref)
+					}
+					wantExclusion, ok := pythonExclusionToGo[ref.Exclusion]
+					if !ok {
+						t.Fatalf("unmapped Python exclusion %q", ref.Exclusion)
+					}
+					outer, ok := parseOuter([]byte(c.Body))
+					if !ok {
+						t.Fatalf("exclusion refusal body did not parse")
+					}
+					observed, err := billingv1.ParseEligibility(outer.observed)
+					if err != nil {
+						t.Fatalf("ParseEligibility: %v", err)
+					}
+					err = billingv1.RequireEligible(observed)
+					var typed *billingv1.Error
+					if !errors.As(err, &typed) {
+						t.Fatalf("RequireEligible returned %v, want *billingv1.Error", err)
+					}
+					if typed.Code != wantExclusion {
+						t.Fatalf("exclusion mismatch: Go=%q Python=%q (mapped %q)",
+							typed.Code, ref.Exclusion, wantExclusion)
+					}
+				case "price":
+					if ref.Exclusion != "" || (ref.EvaluatedCharge == nil) == (ref.EvaluateError == "") {
+						t.Fatalf("price refusal requires exactly one of evaluated_charge or evaluate_error: %+v", ref)
+					}
+					outer, ok := parseOuter([]byte(c.Body))
+					if !ok {
+						t.Fatalf("price refusal body did not parse")
+					}
+					snapshot, err := billingv1.ParseSnapshot(outer.snapshot)
+					if err != nil {
+						t.Fatalf("ParseSnapshot: %v", err)
+					}
+					terminal, err := billingv1.ParseEnvelope(outer.terminal)
+					if err != nil {
+						t.Fatalf("ParseEnvelope: %v", err)
+					}
+					rawUsage, err := billingv1.ParseRawUsage(outer.rawUsage)
+					if err != nil {
+						t.Fatalf("ParseRawUsage: %v", err)
+					}
+					observed, err := billingv1.ParseEligibility(outer.observed)
+					if err != nil {
+						t.Fatalf("ParseEligibility: %v", err)
+					}
+					result, err := billingv1.Evaluate(snapshot, terminal.SelectedEndpoint, rawUsage, observed)
+					if ref.EvaluatedCharge != nil {
+						if err != nil {
+							t.Fatalf("Go Evaluate failed with %v, want charge %d", err, *ref.EvaluatedCharge)
+						}
+						if result.ChargeMicro != *ref.EvaluatedCharge {
+							t.Fatalf("evaluated charge mismatch: Go=%d Python=%d",
+								result.ChargeMicro, *ref.EvaluatedCharge)
+						}
+						if want == ReasonPrice && result.ChargeMicro == terminal.ChargeMicro {
+							t.Fatalf("price refusal had matching charge %d", result.ChargeMicro)
+						}
+						if want == ReasonUsage && (result.ChargeMicro != terminal.ChargeMicro || result.Usage == terminal.Usage) {
+							t.Fatalf("usage refusal did not disagree on usage after matching charge: got=%+v term=%+v",
+								result, terminal)
+						}
+					} else {
+						wantErr, ok := pythonEvaluateErrorToGo[ref.EvaluateError]
+						if !ok {
+							t.Fatalf("unmapped Python evaluate error %q", ref.EvaluateError)
+						}
+						var typed *billingv1.Error
+						if !errors.As(err, &typed) {
+							t.Fatalf("Go Evaluate returned (%+v, %v), want *billingv1.Error %q", result, err, wantErr)
+						}
+						if typed.Code != wantErr {
+							t.Fatalf("evaluate error mismatch: Go=%q Python=%q (mapped %q)",
+								typed.Code, ref.EvaluateError, wantErr)
+						}
+					}
+				default:
+					if ref.Exclusion != "" || ref.EvaluatedCharge != nil || ref.EvaluateError != "" {
+						t.Fatalf("stage %q must not carry exclusion or price refusal detail: %+v", ref.Stage, ref)
+					}
 				}
 				return
+			}
+
+			if ref.Exclusion != "" || ref.EvaluatedCharge != nil || ref.EvaluateError != "" {
+				t.Fatalf("row-stage refusal %q must not carry exclusion or price refusal detail: %+v", ref.Stage, ref)
 			}
 
 			// Row-stage refusal: Read must succeed before Compose checks the row.
 			if readReason != ReasonNone || read == nil {
 				t.Fatalf("row-stage refusal (%s) was refused early by Read: reason=%q",
-					c.Expect.Refusal.Stage, readReason)
+					ref.Stage, readReason)
 			}
 			if *read != s {
 				t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 			}
 			ask, reason := Compose(read, row, c.ProviderName)
 			if ask != nil {
-				t.Errorf("expected nil Ask on refusal (%s), got non-nil Ask", c.Expect.Refusal.PythonRule)
+				t.Errorf("expected nil Ask on refusal (%s), got non-nil Ask", ref.PythonRule)
 			}
 			if reason != want {
 				t.Errorf("Compose reason mismatch for stage %q (%s): got %q want %q",
-					c.Expect.Refusal.Stage, c.Expect.Refusal.PythonRule, reason, want)
+					ref.Stage, ref.PythonRule, reason, want)
 			}
 		})
 	}
 	if os.Getenv(settleVectorsEnv) != "" {
 		if ran != taken {
 			t.Fatalf("ran %d of %d taken cases", ran, taken)
+		}
+		if len(cases) >= 100 && len(seenSyncReadRefusals) != len(syncAcceptedReadRefusals) {
+			for name := range syncAcceptedReadRefusals {
+				if !seenSyncReadRefusals[name] {
+					t.Errorf("syncAcceptedReadRefusals entry %q was not exercised", name)
+				}
+			}
 		}
 	} else if goodCount < 20 || refusedCount < 90 {
 		t.Fatalf("unexpected counts: good=%d refused=%d", goodCount, refusedCount)
@@ -568,7 +811,7 @@ func (f *fakeSettleRowStore) WriteSettles(_ context.Context, won []store.WonSett
 	}, nil
 }
 
-func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte) (store.WonSettle, []string) {
+func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte, origin string) (store.WonSettle, []string) {
 	t.Helper()
 	tree, err := pyjson.Decode([]byte(row.Payload.StringVal))
 	if err != nil {
@@ -589,7 +832,7 @@ func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte
 		"v":      1,
 		"digest": base64.StdEncoding.EncodeToString(digest[:]),
 		"est":    row.EstimatedMicrodollars,
-		"origin": ask.Settle.Origin,
+		"origin": origin,
 		"began":  pubAt.Format(time.RFC3339Nano),
 		"acked":  pubAt.Add(time.Millisecond).Format(time.RFC3339Nano),
 	})
@@ -643,8 +886,8 @@ func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte
 			Body:            full,
 			MessageID:       "msg-staged-1",
 			PublishTime:     pubAt,
-			Origin:          ask.Settle.Origin,
-			Origins:         []string{ask.Settle.Origin},
+			Origin:          origin,
+			Origins:         []string{origin},
 		}},
 	}
 	rowStore := &fakeSettleRowStore{
@@ -708,7 +951,7 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 	checked := 0
 	ran := 0
 	for _, c := range cases {
-		if c.Mode == "sync" || c.Expect.Ask == nil {
+		if c.Expect.Ask == nil {
 			continue
 		}
 		checked++
@@ -720,7 +963,14 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 			if reason != "" || ask == nil {
 				t.Fatalf("Compose failed: reason=%q", reason)
 			}
-			got, alerts := runAuditorOnRecord(t, row, ask, ask.Settle.Full)
+			if string(ask.Settle.Full) != c.Expect.Ask.Full {
+				t.Fatalf("full record mismatch:\ngot:  %s\nwant: %s", ask.Settle.Full, c.Expect.Ask.Full)
+			}
+			origin := c.Expect.Ask.Origin
+			if origin == "" {
+				origin = ask.Settle.Origin
+			}
+			got, alerts := runAuditorOnRecord(t, row, ask, ask.Settle.Full, origin)
 			if got.Unwritable != "" || got.Rows == nil {
 				t.Fatalf("auditor refused record: unwritable=%q alerts=%q", got.Unwritable, alerts)
 			}
@@ -769,7 +1019,7 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 		if bytes.Equal(tampered, ask.Settle.Full) {
 			t.Fatalf("failed to mutate test record")
 		}
-		got, alerts := runAuditorOnRecord(t, row, ask, tampered)
+		got, alerts := runAuditorOnRecord(t, row, ask, tampered, ask.Settle.Origin)
 		if got.Unwritable == "" || got.Rows != nil {
 			t.Fatalf("expected auditor to reject tampered record, got unwritable=%q rows=%v", got.Unwritable, got.Rows)
 		}
@@ -1159,7 +1409,7 @@ func TestFullRecordSizeEstimatorVectors(t *testing.T) {
 	checked := 0
 	ran := 0
 	for _, c := range cases {
-		if c.Mode == "sync" || c.Expect.Ask == nil {
+		if c.Expect.Ask == nil {
 			continue
 		}
 		checked++

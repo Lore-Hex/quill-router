@@ -51,6 +51,7 @@ CORPUS_TEST_CLASSNAME = "tests.conformance.test_fastpath_corpus_native"
 REQUIRED_CORPUS_CASES: tuple[str, ...] = (
     "test_corpus_cases_are_all_accounted_for",
     "test_corpus_vector_rows_match_seeded_helpers",
+    "test_corpus_live_endpoints_match_handler_catalog",
     "test_edge_settle_vectors_match_async_v1_corpus",
     "test_asyncsettle_compose_auditor_and_estimator_match_async_v1_corpus",
     "test_mutated_recorded_answer_fails_go_tests",

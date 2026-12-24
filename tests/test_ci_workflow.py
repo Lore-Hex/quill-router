@@ -479,7 +479,7 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     assert collect_names([faults, "-k", "spanner-emulator"]) == list(required)
 
     required_corpus = fastpath_nodes.REQUIRED_CORPUS_CASES
-    assert len(required_corpus) == 7 and len(set(required_corpus)) == 7
+    assert len(required_corpus) == 8 and len(set(required_corpus)) == 8
     assert collect_names([corpus]) == list(required_corpus)
 
     def write_junit(

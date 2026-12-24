@@ -67,9 +67,13 @@ type settleVectorCase struct {
 }
 
 type settleVectorLiveEndpoint struct {
-	State           string `json:"state"`
-	PromptPrice     *int64 `json:"prompt_price,omitempty"`
-	CompletionPrice *int64 `json:"completion_price,omitempty"`
+	State           string                 `json:"state"`
+	ID              string                 `json:"id,omitempty"`
+	ModelID         string                 `json:"model_id,omitempty"`
+	Provider        string                 `json:"provider,omitempty"`
+	Rates           *routingsnapshot.Rates `json:"rates,omitempty"`
+	RequestFeeMicro *int64                 `json:"request_fee_micro,omitempty"`
+	Tiers           []routingsnapshot.Tier `json:"tiers,omitempty"`
 }
 
 type settleVectorPolicy struct {
@@ -166,11 +170,14 @@ type settleVectorRowOf struct {
 }
 
 type settleVectorRefusal struct {
-	Stage      string `json:"stage"`
-	Reason     string `json:"reason"`
-	PythonRule string `json:"python_rule"`
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body,omitempty"`
+	Stage           string `json:"stage"`
+	Reason          string `json:"reason"`
+	PythonRule      string `json:"python_rule"`
+	StatusCode      int    `json:"status_code"`
+	Body            string `json:"body,omitempty"`
+	Exclusion       string `json:"exclusion,omitempty"`
+	EvaluatedCharge *int64 `json:"evaluated_charge,omitempty"`
+	EvaluateError   string `json:"evaluate_error,omitempty"`
 }
 
 const settleVectorsEnv = "FASTPATH_EDGE_SETTLE_VECTORS"
@@ -365,30 +372,58 @@ func buildSettlePolicy(t *testing.T, now int64, rules settleVectorRules,
 }
 
 // buildSettleSnapshot builds and validates a v3 Snapshot holding one endpoint
-// and provider display name, or none when endpointID is empty or live says the
-// endpoint is retired. When live says repriced, the snapshot carries those rates.
+// and provider display name, or none when endpointID is empty or live holds no
+// endpoint. When live is set, every endpoint field comes directly from live
+// with nothing derived in Go.
 func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerSlug, providerName string,
 	live *settleVectorLiveEndpoint) *routingsnapshot.Snapshot {
 	t.Helper()
 	var headline routingsnapshot.Headline
 	var rates routingsnapshot.Rates
+	var requestFee int64
+	tiers := []routingsnapshot.Tier{}
 	if live != nil {
 		switch live.State {
-		case "unchanged":
 		case "retired":
-			endpointID = ""
-		case "repriced":
-			if live.PromptPrice == nil || live.CompletionPrice == nil {
-				t.Fatalf("repriced live_endpoint requires prompt_price and completion_price")
+			if live.ID != "" || live.ModelID != "" || live.Provider != "" ||
+				live.Rates != nil || live.RequestFeeMicro != nil || len(live.Tiers) != 0 {
+				t.Fatalf("retired live_endpoint must carry no endpoint fields: %+v", live)
 			}
-			prompt := *live.PromptPrice
-			completion := *live.CompletionPrice
-			headline = routingsnapshot.Headline{Prompt: prompt, Completion: completion}
-			rates = routingsnapshot.Rates{
-				InputMicroPerMillion:         prompt,
-				CachedInputMicroPerMillion:   prompt / 2,
-				CacheCreationMicroPerMillion: (prompt * 5) / 4,
-				OutputMicroPerMillion:        completion,
+			endpointID = ""
+		case "unchanged", "repriced":
+			if live.ID == "" {
+				if live.State == "repriced" || live.ModelID != "" || live.Provider != "" ||
+					live.Rates != nil || live.RequestFeeMicro != nil || len(live.Tiers) != 0 {
+					t.Fatalf("%s live_endpoint missing endpoint fields: %+v", live.State, live)
+				}
+				endpointID = ""
+			} else {
+				if live.ModelID == "" || live.Provider == "" || live.Rates == nil || live.RequestFeeMicro == nil {
+					t.Fatalf("%s live_endpoint requires model_id, provider, rates, and request_fee_micro: %+v", live.State, live)
+				}
+				endpointID = live.ID
+				modelID = live.ModelID
+				providerSlug = live.Provider
+				rates = *live.Rates
+				headline = routingsnapshot.Headline{
+					Prompt:     rates.InputMicroPerMillion,
+					Completion: rates.OutputMicroPerMillion,
+				}
+				requestFee = *live.RequestFeeMicro
+				if len(live.Tiers) > 0 {
+					tiers = make([]routingsnapshot.Tier, len(live.Tiers))
+					for i, tier := range live.Tiers {
+						var bound *int64
+						if tier.MaxPromptTokens != nil {
+							v := *tier.MaxPromptTokens
+							bound = &v
+						}
+						tiers[i] = routingsnapshot.Tier{
+							MaxPromptTokens: bound,
+							Rates:           tier.Rates,
+						}
+					}
+				}
 			}
 		default:
 			t.Fatalf("unknown live_endpoint state %q", live.State)
@@ -429,7 +464,8 @@ func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerS
 					EndpointID:          endpointID,
 					PriceHistoryVersion: 1,
 					Rates:               rates,
-					Tiers:               []routingsnapshot.Tier{},
+					Tiers:               tiers,
+					RequestFeeMicro:     requestFee,
 					Rounding:            "half_up_per_million",
 				},
 			}},
@@ -1272,6 +1308,65 @@ func TestSettleVectors(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				h := newSettleHarness(t, c, nil, nil, nil)
+				if c.LiveEndpoint != nil {
+					snap := h.edge.heldSnapshot().snapshot
+					if c.LiveEndpoint.ID == "" {
+						if len(snap.Endpoints) != 0 {
+							t.Fatalf("snapshot has %d endpoints for %s live_endpoint, want 0", len(snap.Endpoints), c.LiveEndpoint.State)
+						}
+						if c.Settle.Endpoint != "" {
+							if _, ok := snap.Endpoint(c.Settle.Endpoint); ok {
+								t.Fatalf("snapshot unexpectedly holds endpoint %q for %s live_endpoint", c.Settle.Endpoint, c.LiveEndpoint.State)
+							}
+						}
+					} else {
+						if len(snap.Endpoints) != 1 {
+							t.Fatalf("snapshot has %d endpoints, want 1", len(snap.Endpoints))
+						}
+						ep, ok := snap.Endpoint(c.LiveEndpoint.ID)
+						if !ok {
+							t.Fatalf("snapshot missing live endpoint %q", c.LiveEndpoint.ID)
+						}
+						if ep.ID != c.LiveEndpoint.ID || ep.ModelID != c.LiveEndpoint.ModelID || ep.Provider != c.LiveEndpoint.Provider {
+							t.Fatalf("snapshot endpoint identity mismatch: got (%q,%q,%q) want (%q,%q,%q)",
+								ep.ID, ep.ModelID, ep.Provider, c.LiveEndpoint.ID, c.LiveEndpoint.ModelID, c.LiveEndpoint.Provider)
+						}
+						if ep.ProviderName != c.ProviderName {
+							t.Fatalf("snapshot provider name mismatch: got %q want %q", ep.ProviderName, c.ProviderName)
+						}
+						if len(ep.Epochs) != 1 {
+							t.Fatalf("snapshot endpoint epochs = %d, want 1", len(ep.Epochs))
+						}
+						epoch := ep.Epochs[0]
+						wantRates := *c.LiveEndpoint.Rates
+						if epoch.Headline.Prompt != wantRates.InputMicroPerMillion ||
+							epoch.Headline.Completion != wantRates.OutputMicroPerMillion {
+							t.Fatalf("snapshot headline mismatch: got %+v want prompt=%d completion=%d",
+								epoch.Headline, wantRates.InputMicroPerMillion, wantRates.OutputMicroPerMillion)
+						}
+						if epoch.Price.EndpointID != c.LiveEndpoint.ID {
+							t.Fatalf("snapshot price endpoint_id mismatch: got %q want %q", epoch.Price.EndpointID, c.LiveEndpoint.ID)
+						}
+						if epoch.Price.Rates != wantRates {
+							t.Fatalf("snapshot rates mismatch: got %+v want %+v", epoch.Price.Rates, wantRates)
+						}
+						if epoch.Price.RequestFeeMicro != *c.LiveEndpoint.RequestFeeMicro {
+							t.Fatalf("snapshot request_fee_micro mismatch: got %d want %d", epoch.Price.RequestFeeMicro, *c.LiveEndpoint.RequestFeeMicro)
+						}
+						if len(epoch.Price.Tiers) != len(c.LiveEndpoint.Tiers) {
+							t.Fatalf("snapshot tier count mismatch: got %d want %d", len(epoch.Price.Tiers), len(c.LiveEndpoint.Tiers))
+						}
+						for i, gotTier := range epoch.Price.Tiers {
+							wantTier := c.LiveEndpoint.Tiers[i]
+							sameBound := (gotTier.MaxPromptTokens == nil && wantTier.MaxPromptTokens == nil) ||
+								(gotTier.MaxPromptTokens != nil && wantTier.MaxPromptTokens != nil &&
+									*gotTier.MaxPromptTokens == *wantTier.MaxPromptTokens)
+							if !sameBound || gotTier.Rates != wantTier.Rates {
+								t.Fatalf("snapshot tier %d mismatch: got %+v want %+v", i, gotTier, wantTier)
+							}
+						}
+					}
+				}
 				if c.Mode == "sync" {
 					syncs++
 					wantStatus := http.StatusOK
@@ -1362,14 +1457,6 @@ func TestSettleVectors(t *testing.T) {
 
 				if c.Expect.Ask != nil {
 					asks++
-					if c.LiveEndpoint != nil && c.LiveEndpoint.State == "repriced" {
-						ep, ok := h.edge.heldSnapshot().snapshot.Endpoint(c.Settle.Endpoint)
-						if !ok || len(ep.Epochs) == 0 ||
-							ep.Epochs[0].Price.Rates.InputMicroPerMillion != *c.LiveEndpoint.PromptPrice ||
-							ep.Epochs[0].Price.Rates.OutputMicroPerMillion != *c.LiveEndpoint.CompletionPrice {
-							t.Fatalf("repriced snapshot did not carry repriced rates: ok=%v ep=%+v", ok, ep)
-						}
-					}
 					var gotDisp frontdoor.DispositionOf
 					orig := h.admitter.dispFn
 					h.admitter.dispFn = func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {

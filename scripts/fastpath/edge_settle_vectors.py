@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
+from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -602,6 +603,7 @@ def _patched_env(
     real_parse = async_settle_handler.parse
     real_verify = async_settle_handler.verify
     real_exclusion = billing.exclusion
+    real_evaluate = billing.evaluate
     real_price = async_settle_handler.price
     real_intent = async_settle_handler.intent
     real_verify_ticket = async_settle_handler.verify_ticket
@@ -636,6 +638,32 @@ def _patched_env(
         if excluded is not None and trace is not None:
             trace["excluded"] = excluded
         return excluded
+
+    def traced_evaluate(
+        snapshot: billing.BillingSnapshot,
+        selected_endpoint: str,
+        raw: billing.RawUsage,
+        observed: billing.Eligibility,
+    ) -> billing.Evaluation:
+        try:
+            result = real_evaluate(snapshot, selected_endpoint, raw, observed)
+        except Exception as exc:
+            if trace is not None and "evaluated_charge" not in trace and "evaluate_error" not in trace:
+                if isinstance(exc, ValidationError):
+                    errs = exc.errors()
+                    ctx = errs[0].get("ctx") if len(errs) == 1 else None
+                    inner = ctx.get("error") if isinstance(ctx, dict) else None
+                    if not isinstance(inner, Exception) or not str(inner):
+                        raise AssertionError(f"unexpected ValidationError from billing.evaluate: {exc!r}") from exc
+                    trace["evaluate_error"] = str(inner)
+                elif isinstance(exc, ValueError) and str(exc):
+                    trace["evaluate_error"] = str(exc)
+                else:
+                    raise AssertionError(f"unexpected error from billing.evaluate: {exc!r}") from exc
+            raise
+        if trace is not None and "evaluated_charge" not in trace and "evaluate_error" not in trace:
+            trace["evaluated_charge"] = result.charge_micro
+        return result
 
     def traced_price(value: async_settle_handler.Input) -> int:
         try:
@@ -773,6 +801,7 @@ def _patched_env(
         mock.patch.dict(catalog.MODEL_ENDPOINTS, endpoints, clear=True),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.object(billing, "exclusion", traced_exclusion),
+        mock.patch.object(billing, "evaluate", traced_evaluate),
         mock.patch.object(fastpath_marked, "settle", traced_marked_settle),
         mock.patch.object(fastpath_settle, "marked_record", traced_marked_record),
         mock.patch.multiple(
@@ -1067,6 +1096,20 @@ def _refusal_expect(
     }
     if resp_text is not None:
         refusal["body"] = resp_text
+    if observed_stage == "exclusion":
+        excluded = trace.get("excluded")
+        assert isinstance(excluded, str) and excluded, (name, trace)
+        refusal["exclusion"] = excluded
+    elif observed_stage == "price":
+        has_charge = "evaluated_charge" in trace
+        has_error = "evaluate_error" in trace
+        assert has_charge != has_error, (name, trace)
+        if has_charge:
+            refusal["evaluated_charge"] = int(trace["evaluated_charge"])
+        else:
+            err_word = trace["evaluate_error"]
+            assert isinstance(err_word, str) and err_word, (name, trace)
+            refusal["evaluate_error"] = err_word
     return {
         "ask": None,
         "refusal": refusal,

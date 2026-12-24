@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
 import os
 import re
@@ -19,7 +21,10 @@ from scripts.fastpath import edge_settle_vectors
 from tests.conformance.fastpath_nodes import FASTPATH_DIR, ROOT
 from tests.terminal_corpus import _async_v1_test_helpers as helpers
 from tests.terminal_corpus import async_v1, edge_settles
+from trusted_router import catalog
+from trusted_router.catalog import cache_token_prices_microdollars
 from trusted_router.services import async_settle_handler
+from trusted_router.stage_d import endpoint_pricing_candidate
 
 VECTORS_ENV = "FASTPATH_EDGE_SETTLE_VECTORS"
 CHECKED_IN_VECTORS = ROOT / "fastpath" / "testdata" / "edge_settles_v1.json"
@@ -148,22 +153,62 @@ def test_corpus_cases_are_all_accounted_for(
         assert vec["expect"]["refusal"]["stage"] == want_stage
         assert vec["expect"]["refusal"]["reason"] == want_reason
 
-    # Retired, repriced, and unchanged live endpoints are distinct in the vectors.
+    # Retired, repriced, unchanged, tiered, and custom-id live endpoints carry
+    # their full catalog fields in live_endpoint.
     retired = by_name["boundary:endpoint:retired"]
     repriced = by_name["boundary:endpoint:repriced"]
     hold_at = by_name["boundary:hold:at"]
+    tiers_64 = by_name["boundary:schema:tiers_64"]
+    endpoint_127 = by_name["boundary:intent_id:endpoint_127:async"]
     assert retired["live_endpoint"] == {"state": "retired"}
     assert retired["expect"]["ask"] is not None
     assert retired["expect"]["go_pass_reason"] == "no_provider_name"  # noqa: S105 - pass-through reason, not a password.
     assert repriced["live_endpoint"] == {
         "state": "repriced",
-        "prompt_price": 1_000_000,
-        "completion_price": 1_000_000,
+        "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
+        "model_id": "fixture-lab/billing-v1",
+        "provider": "fixture-provider",
+        "rates": {
+            "input_micro_per_million": 1_000_000,
+            "cached_input_micro_per_million": 1_000_000,
+            "cache_creation_micro_per_million": 1_250_000,
+            "output_micro_per_million": 1_000_000,
+        },
+        "request_fee_micro": 0,
+        "tiers": [],
     }
     assert repriced["expect"]["ask"] is not None
     assert "go_pass_reason" not in repriced["expect"]
-    assert hold_at["live_endpoint"] == {"state": "unchanged"}
+    assert hold_at["live_endpoint"] == {
+        "state": "unchanged",
+        "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
+        "model_id": "fixture-lab/billing-v1",
+        "provider": "fixture-provider",
+        "rates": {
+            "input_micro_per_million": 500_000,
+            "cached_input_micro_per_million": 500_000,
+            "cache_creation_micro_per_million": 625_000,
+            "output_micro_per_million": 500_000,
+        },
+        "request_fee_micro": 0,
+        "tiers": [],
+    }
     assert hold_at["expect"]["ask"] is not None
+    assert len(tiers_64["live_endpoint"]["tiers"]) == 64
+    assert len(endpoint_127["live_endpoint"]["id"]) == 127
+
+    # Exclusion and price refusals carry the exact exclusion, charge, or error Python observed.
+    amount_over_usage = by_name["counted_refused:precedence:amount_over_usage"]
+    assert amount_over_usage["expect"]["refusal"]["stage"] == "price"
+    assert amount_over_usage["expect"]["refusal"]["evaluated_charge"] == 75
+    assert "evaluate_error" not in amount_over_usage["expect"]["refusal"]
+    pair_markup = by_name["exclusion:pair:app_markup+custom_markup"]
+    assert pair_markup["expect"]["refusal"]["stage"] == "exclusion"
+    assert pair_markup["expect"]["refusal"]["exclusion"] == "app_markup"
+    unsupported_ep = by_name["counted_refused:unsupported_selected_endpoint"]
+    assert unsupported_ep["expect"]["refusal"]["stage"] == "price"
+    assert unsupported_ep["expect"]["refusal"]["evaluate_error"] == "unsupported_endpoint"
+    assert "evaluated_charge" not in unsupported_ep["expect"]["refusal"]
 
     # Every settle carries its own mode, and expired sync settles in sync mode.
     expired_sync = by_name["word:ticket:expired_sync"]
@@ -279,6 +324,128 @@ def test_corpus_vector_rows_match_seeded_helpers(
     assert seen_extra_fields == edge_settles.MARKED_ROW_EXTRA_FIELDS
 
 
+def test_corpus_live_endpoints_match_handler_catalog(
+    built_corpus: tuple[tuple[async_v1.AsyncV1Case, ...], edge_settles.CorpusEdgeSettles],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases, _built = built_corpus
+    cases_by_tag = {case.tag: case for case in cases}
+
+    real_handle = async_settle_handler.handle
+    observed_catalogs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    def capture_handle(*args: Any, **kwargs: Any) -> Any:
+        observed_catalogs.append((dict(catalog.MODEL_ENDPOINTS), dict(catalog.MODELS)))
+        return real_handle(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(async_settle_handler, "handle", capture_handle)
+        rebuilt = edge_settles.build_vectors(cases)
+
+    assert len(observed_catalogs) == len(rebuilt.vectors)
+    seen_states: set[str] = set()
+    max_tiers = 0
+    saw_custom_id = False
+
+    for vec, (obs_endpoints, obs_models) in zip(rebuilt.vectors, observed_catalogs, strict=True):
+        name = vec["name"]
+        case = cases_by_tag[name]
+        req = case.authorization_requirement
+        parsed = async_settle_handler.parse(case.wire_bytes())
+        selected = next(
+            (c for c in parsed.snapshot.candidates if c.endpoint_id == parsed.terminal.selected_endpoint),
+            None,
+        )
+        live = vec["live_endpoint"]
+        seen_states.add(live["state"])
+
+        # Hold live_endpoint itself to the case's frozen candidate and lifecycle requirement.
+        if req.endpoint_lifecycle == "retired":
+            want_live: dict[str, Any] = {"state": "retired"}
+        elif req.endpoint_lifecycle == "unchanged":
+            if selected is None:
+                want_live = {"state": "unchanged"}
+            else:
+                want_live = {
+                    "state": "unchanged",
+                    "id": selected.endpoint_id,
+                    "model_id": selected.model_id,
+                    "provider": selected.provider,
+                    "rates": selected.rates.model_dump(),
+                    "request_fee_micro": selected.request_fee_micro,
+                    "tiers": [
+                        {"max_prompt_tokens": tier.max_prompt_tokens, "rates": tier.rates.model_dump()}
+                        for tier in selected.tiers
+                    ],
+                }
+        else:
+            assert req.endpoint_lifecycle == "repriced" and selected is not None
+            assert req.repriced_prompt_price is not None and req.repriced_completion_price is not None
+            cached, created = cache_token_prices_microdollars(selected.provider, req.repriced_prompt_price)
+            want_live = {
+                "state": "repriced",
+                "id": selected.endpoint_id,
+                "model_id": selected.model_id,
+                "provider": selected.provider,
+                "rates": {
+                    "input_micro_per_million": req.repriced_prompt_price,
+                    "cached_input_micro_per_million": cached,
+                    "cache_creation_micro_per_million": created,
+                    "output_micro_per_million": req.repriced_completion_price,
+                },
+                "request_fee_micro": selected.request_fee_micro,
+                "tiers": [
+                    {"max_prompt_tokens": tier.max_prompt_tokens, "rates": tier.rates.model_dump()}
+                    for tier in selected.tiers
+                ],
+            }
+        assert live == want_live, name
+
+        # Compare the Python catalog entry the handler actually saw with live_endpoint.
+        if "id" not in live:
+            assert obs_endpoints == {}, (name, obs_endpoints)
+            assert obs_models == {}, (name, obs_models)
+            continue
+
+        assert list(obs_endpoints) == [live["id"]], (name, list(obs_endpoints), live["id"])
+        ep = obs_endpoints[live["id"]]
+        assert ep.id == live["id"], name
+        assert ep.model_id == live["model_id"], name
+        assert ep.provider == live["provider"], name
+        assert ep.usage_type == "Credits", name
+        assert ep.prompt_price_microdollars_per_million_tokens == live["rates"]["input_micro_per_million"], name
+        assert ep.completion_price_microdollars_per_million_tokens == live["rates"]["output_micro_per_million"], name
+        assert ep.published_prompt_price_microdollars_per_million_tokens == live["rates"]["input_micro_per_million"], name
+        assert ep.published_completion_price_microdollars_per_million_tokens == live["rates"]["output_micro_per_million"], name
+        assert ep.request_price_microdollars == live["request_fee_micro"], name
+        assert ep.published_price_tiers == ep.price_tiers, name
+        assert len(ep.price_tiers) == len(live["tiers"]), name
+        for pt, lt in zip(ep.price_tiers, live["tiers"], strict=True):
+            assert pt.max_prompt_tokens == lt["max_prompt_tokens"], name
+            assert pt.prompt_price_microdollars_per_million_tokens == lt["rates"]["input_micro_per_million"], name
+            assert pt.completion_price_microdollars_per_million_tokens == lt["rates"]["output_micro_per_million"], name
+            assert pt.prompt_cached_price_microdollars_per_million_tokens == lt["rates"]["cached_input_micro_per_million"], name
+
+        priced = endpoint_pricing_candidate(ep)
+        assert priced["endpoint_id"] == live["id"], name
+        assert priced["rates"] == live["rates"], name
+        assert priced["request_fee_micro"] == live["request_fee_micro"], name
+        assert priced["tiers"] == live["tiers"], name
+
+        assert list(obs_models) == [live["model_id"]], (name, list(obs_models), live["model_id"])
+        model = obs_models[live["model_id"]]
+        assert model.id == live["model_id"], name
+        assert model.provider == live["provider"], name
+
+        max_tiers = max(max_tiers, len(ep.price_tiers))
+        if ep.id != f"{ep.model_id}@{ep.provider}/prepaid":
+            saw_custom_id = True
+
+    assert seen_states == {"unchanged", "repriced", "retired"}
+    assert max_tiers == 64
+    assert saw_custom_id
+
+
 def test_edge_settle_vectors_match_async_v1_corpus(
     tmp_path: Path,
     built_corpus: tuple[tuple[async_v1.AsyncV1Case, ...], edge_settles.CorpusEdgeSettles],
@@ -308,8 +475,7 @@ def test_asyncsettle_compose_auditor_and_estimator_match_async_v1_corpus(
     compose_names = [
         vec["name"]
         for vec in built.vectors
-        if vec.get("mode") != "sync"
-        and not (
+        if not (
             vec["expect"]["refusal"] is not None
             and vec["expect"]["refusal"]["stage"] in edge_settles.EDGE_POLICY_REFUSAL_STAGES
         )
@@ -317,7 +483,7 @@ def test_asyncsettle_compose_auditor_and_estimator_match_async_v1_corpus(
     ask_names = [
         vec["name"]
         for vec in built.vectors
-        if vec.get("mode") != "sync" and vec["expect"]["ask"] is not None
+        if vec["expect"]["ask"] is not None
     ]
 
     result = _run_go_test(
@@ -365,6 +531,76 @@ def test_mutated_recorded_answer_fails_go_tests(
     )
     assert async_res.returncode != 0
     assert f"--- FAIL: TestComposeVectors/{good['name']}" in async_res.stdout + async_res.stderr
+
+    by_name = {vec["name"]: vec for vec in built.vectors}
+
+    # Changing one byte in full (with full_sha256 and frontdoor_body updated to
+    # agree) must fail TestComposeVectors for boundary:endpoint:retired and sync cases.
+    batch_full_and_refusals: list[dict[str, Any]] = []
+    for target_name in ("boundary:endpoint:retired", "word:mode:sync"):
+        mut = copy.deepcopy(by_name[target_name])
+        ask = mut["expect"]["ask"]
+        orig_full = ask["full"]
+        mut_full = orig_full.replace('"usage_type":"Credits"', '"usage_type":"credits"', 1)
+        assert len(mut_full) == len(orig_full)
+        assert sum(a != b for a, b in zip(orig_full, mut_full, strict=True)) == 1
+        ask["full"] = mut_full
+        ask["full_sha256"] = hashlib.sha256(mut_full.encode("utf-8")).hexdigest()
+        fd = json.loads(ask["frontdoor_body"])
+        fd["Full"] = base64.b64encode(mut_full.encode("utf-8")).decode("ascii")
+        ask["frontdoor_body"] = json.dumps(fd, separators=(",", ":"))
+        batch_full_and_refusals.append(mut)
+
+    # Changing evaluated_charge (76 for 75), exclusion (custom_markup for
+    # app_markup), or evaluate_error must each fail TestComposeVectors.
+    mut_charge = copy.deepcopy(by_name["counted_refused:precedence:amount_over_usage"])
+    assert mut_charge["expect"]["refusal"]["evaluated_charge"] == 75
+    mut_charge["expect"]["refusal"]["evaluated_charge"] = 76
+    batch_full_and_refusals.append(mut_charge)
+
+    mut_excl = copy.deepcopy(by_name["exclusion:pair:app_markup+custom_markup"])
+    assert mut_excl["expect"]["refusal"]["exclusion"] == "app_markup"
+    mut_excl["expect"]["refusal"]["exclusion"] = "custom_markup"
+    batch_full_and_refusals.append(mut_excl)
+
+    mut_err = copy.deepcopy(by_name["counted_refused:unsupported_selected_endpoint"])
+    assert mut_err["expect"]["refusal"]["evaluate_error"] == "unsupported_endpoint"
+    mut_err["expect"]["refusal"]["evaluate_error"] = "arithmetic_overflow"
+    batch_full_and_refusals.append(mut_err)
+
+    batch1_path = tmp_path / "mutated_full_and_refusals.json"
+    edge_settles.write_vectors(batch_full_and_refusals, batch1_path)
+    batch1_res = _run_go_test("./internal/asyncsettle", "^TestComposeVectors$", vectors_path=batch1_path)
+    assert batch1_res.returncode != 0
+    batch1_out = batch1_res.stdout + batch1_res.stderr
+    for vec in batch_full_and_refusals:
+        assert f"--- FAIL: TestComposeVectors/{vec['name']}" in batch1_out
+
+    # Changing one byte in money (with frontdoor_body updated to agree) must
+    # fail TestComposeVectors for boundary:endpoint:retired and sync cases.
+    batch_money: list[dict[str, Any]] = []
+    for target_name in ("boundary:endpoint:retired", "word:mode:sync"):
+        mut = copy.deepcopy(by_name[target_name])
+        ask = mut["expect"]["ask"]
+        orig_money = ask["money"]
+        assert orig_money.endswith("}") and orig_money[-2].isdigit()
+        bumped = str((int(orig_money[-2]) + 1) % 10)
+        mut_money = orig_money[:-2] + bumped + "}"
+        assert len(mut_money) == len(orig_money)
+        assert sum(a != b for a, b in zip(orig_money, mut_money, strict=True)) == 1
+        ask["money"] = mut_money
+        fd = json.loads(ask["frontdoor_body"])
+        fd["Money"] = base64.b64encode(mut_money.encode("utf-8")).decode("ascii")
+        ask["frontdoor_body"] = json.dumps(fd, separators=(",", ":"))
+        batch_money.append(mut)
+
+    batch2_path = tmp_path / "mutated_money.json"
+    edge_settles.write_vectors(batch_money, batch2_path)
+    batch2_res = _run_go_test("./internal/asyncsettle", "^TestComposeVectors$", vectors_path=batch2_path)
+    assert batch2_res.returncode != 0
+    batch2_out = batch2_res.stdout + batch2_res.stderr
+    for vec in batch_money:
+        assert f"--- FAIL: TestComposeVectors/{vec['name']}" in batch2_out
 
 
 def test_duplicated_vector_case_fails_name_check(
