@@ -1316,12 +1316,13 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
       sample below was taken less than 31 days after that, by a margin. A lease
       that is older, or that was granted before the column was there, is
       refused.
-    - The archive has a tick of the lease whose time is F plus the skew allowance
-      or later, and holds every message published up to a margin after that
-      tick: in a sample taken later, the archive subscription's oldest
-      unacknowledged message was published after that, or there is none. The
-      subscription acknowledges a message only after the object holding it is
-      finalized. A sample that is missing is no answer.
+    - The archive has a tick of the lease that carries a time of F plus the
+      skew allowance or later. The archive holds every message published up to
+      a margin after T, the publish time that Pub/Sub gave that tick: in a
+      sample taken later, the archive subscription's oldest unacknowledged
+      message was published after that, or there is none. The subscription
+      acknowledges a message only after the object holding it is finalized. A
+      sample that is missing is no answer.
     - Every number from `applied_seq` + 1 to the highest that the archive has
       for the lease is there, and that is at least `gap_seq`. Copies of one
       number have the same bytes. A number that is missing may still come, as a
@@ -1332,13 +1333,14 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   - **What a refill takes on trust.** It cannot see for itself that the archive
     was left alone. A subscription that was made anew, sought, or wrote to
     another bucket for a time looks like one that delivered everything here,
-    and an object that was deleted leaves no trace among the others. So the
-    operator who runs it answers for the time from the lease's grant to the
-    sample: that nobody changed the settle log's topic or its archive
-    subscription, and that nobody deleted or replaced an object of the archive.
-    Nothing in the system does any of these by itself. An operator who cannot
-    establish it for all of that time, from the audit logs or otherwise, does
-    not run the refill, and the lease stays reserved.
+    and an object that was deleted leaves no trace among the others. So a refill
+    first reads all that it needs, and before its first commit it asks the
+    operator to answer for two things. From the lease's grant to the sample,
+    nobody changed the settle log's topic or its archive subscription. From the
+    grant to the end of the reading, nobody deleted or replaced an object of the
+    archive. Nothing in the system does any of these by itself. An operator who
+    cannot establish it for all of that time, from the audit logs or otherwise,
+    says no, and the lease stays reserved.
   - **What is read.** The archive's files are Avro with message metadata, named
     by the time they were begun. A message is in a file that was begun at most
     a file's longest duration before it was published, or at any time after,

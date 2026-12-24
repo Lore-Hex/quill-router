@@ -1232,10 +1232,11 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
 ## Auditor lag, and the auditor acknowledging nothing
 
 The auditor is not keeping up, so records stop being checked and leases stop
-draining. A member acknowledges a live lease's records once they are
-committed, most of them in its round of commits, once a second, and a
-lease's records go to one member at a time: one member whose round is stuck
-holds every lease whose key it has, and, as streams move, takes more.
+draining. A member acknowledges the records of a live lease that it applied
+once they are committed, most of them in its round of commits, once a
+second, and a lease's records go to one member at a time: one member whose
+round is stuck holds every lease whose key it has, and, as streams move,
+takes more.
 
 1. Read the members' own lines (below) on each auditor node, newest first.
    A watchdog line followed by a restart means the watchdog did its job:
