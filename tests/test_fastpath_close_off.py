@@ -4106,10 +4106,10 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
         ] or [_pack_row(*head)]
 
     early, late = "2026-12-28T10:30:00Z", "2026-12-28T12:05:00Z"
-    cases: list[tuple[str, list[Any], list[tuple[str, list[dict[str, Any]], str]], int, str]] = [
-        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, '"closed_released": 1'),
+    cases: list[tuple[str, list[Any], list[tuple[str, list[dict[str, Any]], str]], int, Any]] = [
+        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, {"closed_released": 1, "winners": 0}),
         ("a settle after commits without one", settled,
-         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o3"}], late)], 0, '"winners": 1'),
+         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o3"}], late)], 0, {"closed_released": 0, "winners": 1}),
         # Each commit without a winner took a number of the owner's at least.
         ("a settle whose number the commits before it took", settled,
          [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o2"}], late)], 2, "must strictly increase"),
@@ -4124,16 +4124,43 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
         sparse = run_case(auth, packs(auth, [row for row in stored if row[1]]))
         assert whole == sparse, name
         code, out_text, err = whole
-        assert code == want and said in (err if want else out_text), (name, whole)
+        assert code == want, (name, whole)
+        assert said in err if want else said.items() <= json.loads(out_text).items(), (name, whole)
 
-    # Commits without a pack are counted, not listed: the number of an adopted
-    # winner after 2**62 of them, and one too many for the numbers there are.
-    for commits, code, said in ((2**62, 0, '"winners": 1'), (2**63 - 1, 2, "must strictly increase")):
-        lease_part = [*settled[-5:-1], str(commits)]
-        row = _pack_row("ws-packs", lease, *lease_part, "1", str(commits), "1",
-                        _pack_bytes([{**settle, "record_id": f"o{2**62}"}]), late)
-        got, out_text, err = run_case([*settled[:-1], str(commits)], [row])
-        assert got == code and said in (err if code else out_text), (commits, got, out_text, err)
+    # Commits without a pack are counted, not listed. The last number that there
+    # is can be adopted, and by one winner only.
+    last = 2**63 - 1
+    other = {**adopted, "a": "gwa-" + lease + _make_b64_id(b"rand-packs-00003")}
+    taking = {**settle, "record_id": _drain_settle_id()}
+    for commits, winners, refused in (
+        (2**62, [{**settle, "record_id": f"o{2**62}"}], None),
+        (last, [{**settle, "record_id": f"o{2**62}"}], "must strictly increase"),
+        (last, [taking], None),
+        (last, [taking, other], "exceed INT64 range"),
+    ):
+        # An adopted winner has its row in the drain log.
+        drained = [_drain_auth_row("ws-packs", lease, w["a"]) for w in winners if not w["record_id"].startswith("o")]
+        row = _pack_row("ws-packs", lease, *settled[-5:-1], str(commits), "1", str(commits), str(len(winners)),
+                        _pack_bytes(winners), late, drain_auth_count=str(len(drained)))
+        code, out_text, err = run_case([*settled[:-1], str(commits)], [row, *drained])
+        assert code == (2 if refused else 0), (commits, winners, out_text, err)
+        assert refused in err if refused else json.loads(out_text)["winners"] == 1, (commits, winners, out_text, err)
+
+    # A version that the lease has not reached is no commit of its, whoever asks.
+    a_file.write_text(_result_set(close_off.APART_AUTH_COLUMNS, [settled]), encoding="utf-8")
+    auths = close_off.read_apart_auths([("auths", a_file.read_text(encoding="utf-8"))])
+    for reached, code_ok in ((3, True), (2, False), (1, False)):
+        rows = packs(settled, [("3", [{**settle, "record_id": "o3"}], late)])
+        snaps, by_auth, drains = close_off.read_apart_winners(
+            [("winners", _result_set(close_off.APART_WINNER_COLUMNS, rows))])
+        snaps["ws-packs", lease]["lease_commit_version"] = reached
+        for row in auths.values():
+            row["lease_commit_version"] = reached
+        if code_ok:
+            assert close_off.close_heartbeat_apart(["row-1"], auths, snaps, by_auth, drains)["winners"] == 1
+            continue
+        with pytest.raises(close_off.Refused, match="outside its lease_commit_version bound"):
+            close_off.close_heartbeat_apart(["row-1"], auths, snaps, by_auth, drains)
 
     # The lease's own count says how many packs there are.
     for auth, stored in ((released, [("1", [], early)]), (settled, [("3", [{**settle, "record_id": "o3"}], late)])):

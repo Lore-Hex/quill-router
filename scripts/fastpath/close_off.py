@@ -1999,8 +1999,11 @@ def _empty_commits(
     if snapshot is None:
         return taken, trailing
     last = _expected_pack_count(snapshot)
+    versions = sorted(set(occupied))
+    if versions and not 1 <= versions[0] <= versions[-1] <= last:
+        raise Refused("a pack with commit_version outside its lease_commit_version bound")
     previous = 0
-    for version in sorted({*(v for v in occupied if v <= last), last + 1}):
+    for version in [*versions, last + 1]:
         first, end = previous + 1, version - 1
         previous = version
         if end < first:
