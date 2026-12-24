@@ -263,7 +263,9 @@ long-tail backend behind the edge.
    give to the nodes, and each retry to the same path under `/v1`, which it
    gives to the control plane (`around_nodes.go` in `quill-cloud-proxy`).
    The retry has the same body and idempotency key, and the boot signs it
-   for the path it is sent to. Python answers it: an authorize by today's
+   for the path it is sent to. A saved terminal that another boot signed
+   keeps its signature, so also its path; one that is sent again later
+   starts at the first path again. Python answers it: an authorize by today's
    path when no front door can be reached, a settle as it settles one that
    the edge passed on, and a heartbeat of a stream that it holds. A stream
    whose hold is the nodes' still ends without them, and its settle waits
