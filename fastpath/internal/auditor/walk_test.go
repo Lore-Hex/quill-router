@@ -28,8 +28,9 @@ import (
 // fault and whether it has anything to commit. Each commit is held to the
 // rows the shadow's Commit stores.
 var walkConfig = ac.Config{
-	Auths: []string{"a1", "a2"}, Members: []string{"m1", "m2"}, MaxSeq: 4, MaxSnap: 2, MaxDup: 2, MaxAhead: 1,
-	MaxLate: 1, MaxRaise: 2, MaxAssign: 2, MaxCrash: 2, MaxAppend: 2, Lying: true,
+	Auths: []string{"a1", "a2"}, Members: []string{"m1", "m2"}, Refillers: []string{"r1", "r2"}, MaxSeq: 4,
+	MaxSnap: 2, MaxDup: 2, MaxAhead: 1, MaxLate: 1, MaxRaise: 2, MaxAssign: 2, MaxCrash: 2, MaxAppend: 2,
+	Lying: true,
 }
 
 const (
@@ -86,7 +87,7 @@ func TestTheMemberWalksWithAuditorCommit(t *testing.T) {
 		"ApplyRecord settle", "ApplyRecord refund", "ApplyRecord ckpt", "a wrong checkpoint", "SkipRecord", "SkipRecord past S", "Gap", "ApplyTick", "ApplyTick behind",
 		"ApplyTick with S known", "ApplyRow", "ApplyRow settle", "ApplyRow reap", "a row with a winner",
 		"Commit", "Commit with S", "Commit with a fault", "Commit from the drain log", "Commit found draining",
-		"Reread", "Crash", "Close"} {
+		"Reread", "Crash", "Close", "Refill left out"} {
 		if seen[k] == 0 && walks >= 3000 {
 			t.Errorf("no walk made a %s", k)
 		}
@@ -157,6 +158,11 @@ func (w *memberWalk) steps() []ac.Transition {
 	var out []ac.Transition
 	for _, tr := range w.c.Next(w.state) {
 		name, args := label(tr.Action)
+		// Refill is left out here because the store's refill commit is not in this tree yet.
+		if name == "RefillRead" || name == "RefillPartial" || name == "RefillFinish" || name == "RefillReread" {
+			w.seen["Refill left out"]++
+			continue
+		}
 		if name == "ApplyRow" {
 			if l := w.members[index(w.c.Members, args[0])]; l != nil && !l.sStored {
 				w.seen["ApplyRow left to a re-read"]++

@@ -167,6 +167,9 @@ type CommitRequest struct {
 	AuditFault     *int64
 	DropChunks     bool
 	PutChunks      []Chunk
+	// Gap is the gap_seq that a refill's commit names. Nil is every ordinary
+	// commit.
+	Gap *int64
 }
 
 // Chunk is a hand-off chunk as tr_lease_handoff stores it: the owner
@@ -457,6 +460,9 @@ func (r CommitRequest) validate() error {
 		return LocalError{Err: fmt.Errorf("%w: S %d is stored with the progress it ends, not %d (§4.8)",
 			errInvalidCommit, r.Boundary.S, r.AppliedSeq)}
 	}
+	if r.Gap != nil && *r.Gap < 1 {
+		return LocalError{Err: fmt.Errorf("%w: a refill's gap %d is below 1", errInvalidCommit, *r.Gap)}
+	}
 	for _, op := range r.Money {
 		if op.Check && op.Book {
 			return LocalError{Err: fmt.Errorf("%w: a money operation cannot set both Check and Book", errInvalidCommit)}
@@ -565,15 +571,30 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 			if err != nil {
 				return err
 			}
-			switch {
-			case l.CommitVersion != r.ReadVersion:
-				out[i].Refused = RefusedVersion
-			case l.State == "closed":
-				out[i].Refused = RefusedClosed
-			case l.GapSeq.Valid:
-				out[i].Refused = RefusedGap
-			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
-				out[i].Refused = RefusedBoundary
+			if r.Gap == nil {
+				switch {
+				case l.CommitVersion != r.ReadVersion:
+					out[i].Refused = RefusedVersion
+				case l.State == "closed":
+					out[i].Refused = RefusedClosed
+				case l.GapSeq.Valid:
+					out[i].Refused = RefusedGap
+				case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
+					out[i].Refused = RefusedBoundary
+				}
+			} else {
+				switch {
+				case l.CommitVersion != r.ReadVersion:
+					out[i].Refused = RefusedVersion
+				case l.State == "closed":
+					out[i].Refused = RefusedClosed
+				case l.State != "draining":
+					out[i].Refused = RefusedNotDraining
+				case !l.GapSeq.Valid || l.GapSeq.Int64 != *r.Gap:
+					out[i].Refused = RefusedGap
+				case l.BoundarySeq.Valid:
+					out[i].Refused = RefusedBoundary
+				}
 			}
 			if out[i].Refused != "" {
 				continue
@@ -804,8 +825,9 @@ func commitLeaseStatement(r CommitRequest, after leaseMoney) spanner.Statement {
 		// renewal guard on every ordinary commit.
 		revoke = ", revoked = TRUE"
 	}
-	return spanner.Statement{
-		SQL: `UPDATE tr_lease
+	if r.Gap == nil {
+		return spanner.Statement{
+			SQL: `UPDATE tr_lease
 		         SET commit_version = commit_version + 1, applied_seq = @applied, last_tick = @tick, audit_osum = @osum,
 		             allocation = @allocation, consumed = @consumed, shortfall_total = @total, returned = @returned,
 		             fault_usage = @fault,
@@ -815,6 +837,26 @@ func commitLeaseStatement(r CommitRequest, after leaseMoney) spanner.Statement {
 		             audit_fault_seq = COALESCE(audit_fault_seq, @fault_seq)` + revoke + `
 		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'
 		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)
+		      THEN RETURN state, commit_version`,
+			Params: params,
+		}
+	}
+	params["gap"] = *r.Gap
+	clearGap := ""
+	if r.Boundary != nil {
+		clearGap = ", gap_seq = NULL"
+	}
+	return spanner.Statement{
+		SQL: `UPDATE tr_lease
+		         SET commit_version = commit_version + 1, applied_seq = @applied, last_tick = @tick, audit_osum = @osum,
+		             allocation = @allocation, consumed = @consumed, shortfall_total = @total, returned = @returned,
+		             fault_usage = @fault,
+		             boundary_seq = COALESCE(boundary_seq, @s),
+		             boundary_publish_time = COALESCE(boundary_publish_time, @t),
+		             holds_listed_seq = COALESCE(@listed, holds_listed_seq),
+		             audit_fault_seq = COALESCE(audit_fault_seq, @fault_seq)` + revoke + clearGap + `
+		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state = 'draining'
+		         AND gap_seq = @gap AND boundary_seq IS NULL
 		      THEN RETURN state, commit_version`,
 		Params: params,
 	}
@@ -889,4 +931,26 @@ func (s *Store) StopForGap(ctx context.Context, ref LeaseRef, readVersion, seq i
 		         AND boundary_seq IS NULL AND applied_seq < @seq - 1`,
 		Params: params,
 	})
+}
+
+// GrantedAt reads a lease's granted_at timestamp by primary key. It returns
+// (t, true, nil) when set, (time.Time{}, false, nil) when NULL, and ErrNoLease
+// when there is no row. It is separate from ReadLease and Load so a binary can
+// run before the column is added.
+func (s *Store) GrantedAt(ctx context.Context, ref LeaseRef) (time.Time, bool, error) {
+	ro := s.client.Single()
+	defer ro.Close()
+	row, err := ro.ReadRowWithOptions(ctx, "tr_lease", ref.key(), []string{"granted_at"},
+		&spanner.ReadOptions{RequestTag: tag("granted-at")})
+	if errors.Is(err, spanner.ErrRowNotFound) {
+		return time.Time{}, false, ErrNoLease
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var grantedAt spanner.NullTime
+	if err := row.Column(0, &grantedAt); err != nil {
+		return time.Time{}, false, err
+	}
+	return grantedAt.Time, grantedAt.Valid, nil
 }

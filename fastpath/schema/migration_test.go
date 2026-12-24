@@ -16,17 +16,19 @@ import (
 // (docs/design/fast-admission-production-rollout.md, W4).
 var migration = filepath.Join("..", "..", "scripts", "deploy", "migrate_fastpath.sh")
 
-// created names what a statement creates: a table, an index, or a column
-// a table gains after it was first applied.
-var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)`)
+// created names what a statement creates: a table, an index, a column a table
+// gains after it was first applied, or a default set on that column.
+var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)|^ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT `)
 
-// object is what a statement creates, and its kind: "table", "index" or
-// "column", a column named table.column.
+// object is what a statement creates, and its kind: "table", "index", "column"
+// (table.column), or "default" (table.column.default).
 func object(s string) (kind, name string, ok bool) {
 	m := created.FindStringSubmatch(s)
 	switch {
 	case m == nil:
 		return "", "", false
+	case m[5] != "":
+		return "default", m[5] + "." + m[6] + ".default", true
 	case m[3] != "":
 		return "column", m[3] + "." + m[4], true
 	case m[1] == "TABLE":
@@ -75,7 +77,7 @@ type database struct{ dir string }
 func newDatabase(t *testing.T, existing ...string) database {
 	t.Helper()
 	d := database{t.TempDir()}
-	for _, sub := range []string{"table", "index", "column", "waits"} {
+	for _, sub := range []string{"table", "index", "column", "default", "waits"} {
 		if err := os.Mkdir(filepath.Join(d.dir, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +88,11 @@ func newDatabase(t *testing.T, existing ...string) database {
 		if i < 0 {
 			t.Fatalf("%s is none of the service's objects", name)
 		}
-		d.set(t, filepath.Join(kinds[i], name), "")
+		file := name
+		if kinds[i] == "default" {
+			file = strings.TrimSuffix(name, ".default")
+		}
+		d.set(t, filepath.Join(kinds[i], file), "")
 	}
 	return d
 }
@@ -324,6 +330,45 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 			continue
 		}
 		columns++
+		missing := []int{i}
+		if def := slices.Index(names, name+".default"); def >= 0 {
+			missing = append(missing, def)
+		}
+		var present []string
+		for j, n := range names {
+			if !slices.Contains(missing, j) {
+				present = append(present, n)
+			}
+		}
+		var wantApplied []string
+		for _, j := range missing {
+			wantApplied = append(wantApplied, want[j])
+		}
+		d := newDatabase(t, present...)
+		if ok, out := migrate(t, d); !ok {
+			t.Fatalf("with every object but %s the run failed:\n%s", name, out)
+		}
+		if got := d.applied(t); !slices.Equal(got, wantApplied) {
+			t.Fatalf("with every object but %s the run applied %q, want %q", name, got, wantApplied)
+		}
+		if ok, out := migrate(t, d); !ok {
+			t.Fatalf("the rerun failed:\n%s", out)
+		}
+		if got := d.applied(t); len(got) != len(wantApplied) {
+			t.Fatalf("the rerun applied %q", got[len(wantApplied):])
+		}
+	}
+	if columns != 7 {
+		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease.admit_floor, "+
+			"tr_lease.granted_at, tr_lease_hold.ceiling, tr_lease_drain's origin, publish_began and publish_acked, "+
+			"and tr_lease_staged.origins", columns)
+	}
+	defaults := 0
+	for i, name := range names {
+		if kinds[i] != "default" {
+			continue
+		}
+		defaults++
 		d := newDatabase(t, slices.Delete(slices.Clone(names), i, i+1)...)
 		if ok, out := migrate(t, d); !ok {
 			t.Fatalf("with every object but %s the run failed:\n%s", name, out)
@@ -338,8 +383,7 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 			t.Fatalf("the rerun applied %q", got[1:])
 		}
 	}
-	if columns != 6 {
-		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease.admit_floor, "+
-			"tr_lease_hold.ceiling, tr_lease_drain's origin, publish_began and publish_acked, and tr_lease_staged.origins", columns)
+	if defaults != 1 {
+		t.Fatalf("fastpath.sql sets %d column defaults later, and the test expects tr_lease.granted_at.default", defaults)
 	}
 }

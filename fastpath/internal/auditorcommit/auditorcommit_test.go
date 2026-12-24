@@ -45,6 +45,11 @@ var (
 	twoByTwo = Config{
 		Auths: []string{"a1", "a2"}, Members: []string{"m1", "m2"}, MaxSeq: 1, MaxSnap: 1, MaxAssign: 1, Grant: 4,
 	}
+	// Two concurrent refillers, a record stored ahead and a late record.
+	refill = Config{
+		Auths: []string{"a1"}, Members: []string{"m1"}, Refillers: []string{"r1", "r2"}, MaxSeq: 2, MaxSnap: 1,
+		MaxAhead: 1, MaxLate: 1, Grant: 4,
+	}
 )
 
 // cfgInstances are the instances proofs/AuditorCommit*.cfg check, their
@@ -71,6 +76,10 @@ var cfgInstances = map[string]Config{
 	},
 	"AuditorCommit.two.cfg": {
 		Auths: []string{"a1", "a2"}, Members: []string{"m1"}, MaxSeq: 3, MaxSnap: 1, MaxLate: 1, Grant: 4,
+	},
+	"AuditorCommit.refill.cfg": {
+		Auths: []string{"a1"}, Members: []string{"m1"}, Refillers: []string{"r1", "r2"}, MaxSeq: 3, MaxSnap: 2,
+		MaxAhead: 1, MaxLate: 1, Grant: 4,
 	},
 }
 
@@ -105,6 +114,7 @@ func cfgText(c Config) string {
 CONSTANTS
     Members = {%s}
     Auths = {%s}
+    Refillers = {%s}
     MaxSeq = %d
     MaxSnap = %d
     MaxDup = %d
@@ -118,14 +128,15 @@ CONSTANTS
     Grant = %d
 INVARIANTS
     TypeOK
-`, strings.Join(members, ", "), strings.Join(c.Auths, ", "), c.MaxSeq, c.MaxSnap, c.MaxDup, c.MaxAhead,
-		c.MaxLate, c.MaxRaise, c.MaxAssign, c.MaxCrash, c.MaxAppend, strings.ToUpper(fmt.Sprint(c.Lying)), c.Grant)
+`, strings.Join(members, ", "), strings.Join(c.Auths, ", "), strings.Join(c.Refillers, ", "), c.MaxSeq, c.MaxSnap,
+		c.MaxDup, c.MaxAhead, c.MaxLate, c.MaxRaise, c.MaxAssign, c.MaxCrash, c.MaxAppend,
+		strings.ToUpper(fmt.Sprint(c.Lying)), c.Grant)
 }
 
 // specConstants are the constants AuditorCommit declares: a configuration of
 // it assigns them, and nothing else.
 var specConstants = []string{
-	"Auths", "Members", "MaxSeq", "MaxSnap", "MaxDup", "MaxAhead", "MaxLate", "MaxRaise", "MaxAssign",
+	"Auths", "Members", "Refillers", "MaxSeq", "MaxSnap", "MaxDup", "MaxAhead", "MaxLate", "MaxRaise", "MaxAssign",
 	"MaxCrash", "MaxAppend", "Lying", "Grant",
 }
 
@@ -145,11 +156,12 @@ func declares(c Config) string {
 	if c.Lying {
 		lying = "TRUE"
 	}
-	return fmt.Sprintf("Cardinality(Auths) = %d /\\ Cardinality(Members) = %d /\\ Auths \\cap Members = {} /\\ "+
+	return fmt.Sprintf("Cardinality(Auths) = %d /\\ Cardinality(Members) = %d /\\ Cardinality(Refillers) = %d /\\ "+
+		"Auths \\cap Members = {} /\\ Refillers \\cap Auths = {} /\\ Refillers \\cap Members = {} /\\ "+
 		"MaxSeq = %d /\\ MaxSnap = %d /\\ MaxDup = %d /\\ MaxAhead = %d /\\ MaxLate = %d /\\ MaxRaise = %d /\\ "+
 		"MaxAssign = %d /\\ MaxCrash = %d /\\ MaxAppend = %d /\\ Lying = %s /\\ Grant = %d",
-		len(c.Auths), len(c.Members), c.MaxSeq, c.MaxSnap, c.MaxDup, c.MaxAhead, c.MaxLate, c.MaxRaise,
-		c.MaxAssign, c.MaxCrash, c.MaxAppend, lying, c.Grant)
+		len(c.Auths), len(c.Members), len(c.Refillers), c.MaxSeq, c.MaxSnap, c.MaxDup, c.MaxAhead, c.MaxLate,
+		c.MaxRaise, c.MaxAssign, c.MaxCrash, c.MaxAppend, lying, c.Grant)
 }
 
 type step struct {
@@ -294,7 +306,8 @@ func fromTLC(c Config, r tlc.Record) (State, error) {
 	}
 	r = rec(r, "out", "nextSeq", "osnap", "ownerSum", "ownerDone", "log", "dups", "aheads", "ticked", "lates",
 		"st", "ver", "prog", "booked", "alloc", "holds", "win", "osum", "raised", "S", "drain", "appends",
-		"holder", "acked", "assigns", "mem", "pos", "dpos", "done", "crashes", "alert", "gap")
+		"holder", "acked", "assigns", "mem", "pos", "dpos", "done", "crashes", "ref", "gapSeq", "refillProg",
+		"refillTop", "alert", "gap")
 	s.OutLen = seq(r["out"], MaxOut, s.Out[:])
 	s.NextSeq = num(r["nextSeq"])
 	function(r["osnap"], c.Auths, "authorization", func(v tlc.Value, a int8) { s.Osnap[a] = num(v) })
@@ -339,7 +352,19 @@ func fromTLC(c Config, r tlc.Record) (State, error) {
 	function(r["pos"], c.Members, "member", func(v tlc.Value, m int8) { s.Pos[m] = num(v) })
 	function(r["dpos"], c.Members, "member", func(v tlc.Value, m int8) { s.Dpos[m] = num(v) })
 	function(r["done"], c.Members, "member", func(v tlc.Value, m int8) { s.Done[m] = num(v) })
-	s.Crashes, s.Alert, s.Gap = num(r["crashes"]), flag(r["alert"]), flag(r["gap"])
+	s.Crashes = num(r["crashes"])
+	function(r["ref"], c.Refillers, "refiller", func(v tlc.Value, i int8) {
+		x := rec(v, "active", "ver", "prog", "holds", "win", "osum", "top")
+		rf := Ref{
+			Active: flag(x["active"]), Ver: num(x["ver"]), Prog: num(x["prog"]), Osum: num(x["osum"]),
+			Top: num(x["top"]),
+		}
+		function(x["holds"], c.Auths, "authorization", func(v tlc.Value, a int8) { rf.Holds[a] = num(v) })
+		function(x["win"], c.Auths, "authorization", func(v tlc.Value, a int8) { rf.Win[a] = recOf(v) })
+		s.Ref[i] = rf
+	})
+	s.GapSeq, s.RefillProg, s.RefillTop = num(r["gapSeq"]), num(r["refillProg"]), num(r["refillTop"])
+	s.Alert, s.Gap = flag(r["alert"]), flag(r["gap"])
 	return s, err
 }
 
@@ -460,21 +485,39 @@ func TestMappingRefusesWhatAStateCannotHold(t *testing.T) {
 	if _, err := mapStates(c, twice); err == nil {
 		t.Error("two of TLC's states that read as one State are accepted")
 	}
+	rg := tlcGraph(t, refill)
+	rinit := rg.States[rg.Init[0]].(tlc.Record)
+	if _, err := fromTLC(refill, rinit); err != nil {
+		t.Fatalf("the refill initial state is refused: %v", err)
+	}
+	refExtra := copyOf(rinit)
+	var rf tlc.Func
+	for _, p := range rinit["ref"].(tlc.Func) {
+		m := copyOf(p.Val.(tlc.Record))
+		m["extra"] = false
+		rf = append(rf, tlc.Pair{Arg: p.Arg, Val: m})
+	}
+	refExtra["ref"] = rf
+	if _, err := fromTLC(refill, refExtra); err == nil {
+		t.Error("a refiller's memory with a field more is read")
+	}
 }
 
 // TestRandomWalksKeepTheInvariants walks an instance larger than any .cfg's:
-// two authorizations and two members, with every kind of mischief at once.
+// two authorizations, two members and two refillers, with every kind of
+// mischief at once.
 func TestRandomWalksKeepTheInvariants(t *testing.T) {
 	c := Config{
-		Auths: []string{"a1", "a2"}, Members: []string{"m1", "m2"}, MaxSeq: 4, MaxSnap: 2, MaxDup: 1,
-		MaxAhead: 1, MaxLate: 1, MaxRaise: 1, MaxAssign: 2, MaxCrash: 1, MaxAppend: 1, Lying: true, Grant: 6,
+		Auths: []string{"a1", "a2"}, Members: []string{"m1", "m2"}, Refillers: []string{"r1", "r2"}, MaxSeq: 4,
+		MaxSnap: 2, MaxDup: 1, MaxAhead: 1, MaxLate: 1, MaxRaise: 1, MaxAssign: 2, MaxCrash: 1, MaxAppend: 1,
+		Lying: true, Grant: 6,
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	rng := rand.New(rand.NewPCG(5, 6))
 	invariants := c.Invariants()
-	closed := 0
+	closed, refilled := 0, 0
 	for walk := range 2000 {
 		s := c.Init()
 		for range 300 {
@@ -496,9 +539,129 @@ func TestRandomWalksKeepTheInvariants(t *testing.T) {
 		if s.St == Closed {
 			closed++
 		}
+		if s.RefillTop != NoS {
+			refilled++
+		}
 	}
 	if closed == 0 {
 		t.Fatal("no walk closed its lease: the walks are too short to say much")
+	}
+	if refilled == 0 {
+		t.Fatal("no walk finished a refill: the walks are too short to exercise refill")
+	}
+}
+
+// TestRefillChecks holds the shadow's refill actions and updated claims to
+// partial commits, concurrent refill version guards, late records above
+// Bound, and incomplete archives.
+func TestRefillChecks(t *testing.T) {
+	c := Config{
+		Auths: []string{"a1"}, Members: []string{"m1"}, Refillers: []string{"r1", "r2"}, MaxSeq: 3, MaxSnap: 2,
+		MaxAhead: 1, MaxLate: 1, MaxAppend: 1, Lying: true, Grant: 4,
+	}
+	step := func(s State, fn func(State) (string, bool, State)) State {
+		t.Helper()
+		label, ok, to := fn(s)
+		if !ok {
+			t.Fatalf("%s was refused from %+v", label, s)
+		}
+		for _, inv := range c.Invariants() {
+			if !inv.Holds(to) {
+				t.Fatalf("%s broke %s in %+v", label, inv.Name, to)
+			}
+		}
+		if !c.AuditsEachCheckpoint(s, to) {
+			t.Fatalf("%s broke AuditsEachCheckpoint", label)
+		}
+		return to
+	}
+	// Build a gap on log = [2, 1, tick, 3] where 1 is hb(a1, 0), 2 is ckpt,
+	// and 3 is a late settle(a1, 2) above Bound = 2.
+	s := c.Init()
+	s = step(s, func(s State) (string, bool, State) { return c.IssueHeartbeat(s, 0) })
+	s = step(s, c.IssueCheckpoint)
+	s = step(s, func(s State) (string, bool, State) { return c.IssueTerminal(s, 0, KSettle) })
+	s = step(s, c.StoreAhead)
+	s = step(s, c.Store)
+	s = step(s, c.MarkDraining)
+	s = step(s, c.FenceTick)
+	s = step(s, func(s State) (string, bool, State) { return c.Load(s, 0) })
+	s = step(s, func(s State) (string, bool, State) { return c.Gap(s, 0) })
+	if !s.Gap || s.GapSeq != 2 {
+		t.Fatalf("expected gap at seq 2, got gap=%v gapSeq=%d", s.Gap, s.GapSeq)
+	}
+	// Late record 3 arrives before refill reads: both r1 and r2 read top = 3.
+	s = step(s, c.StoreLate)
+	s = step(s, func(s State) (string, bool, State) { return c.RefillRead(s, 0) })
+	s = step(s, func(s State) (string, bool, State) { return c.RefillRead(s, 1) })
+	if s.Ref[0].Top != 3 || s.Ref[1].Top != 3 {
+		t.Fatalf("expected both refillers at top 3, got %d and %d", s.Ref[0].Top, s.Ref[1].Top)
+	}
+	// r1 commits partially through seq 1, leaving gap set and S unset.
+	s = step(s, func(s State) (string, bool, State) { return c.RefillPartial(s, 0, 1) })
+	if !s.Gap || s.S != NoS || s.Prog != 1 {
+		t.Fatalf("partial commit: gap=%v S=%d prog=%d", s.Gap, s.S, s.Prog)
+	}
+	// r2 holds the old version and cannot commit; it must re-read.
+	if _, ok, _ := c.RefillFinish(s, 1); ok {
+		t.Fatal("stale refiller r2 finished without holding to the version")
+	}
+	if _, ok, _ := c.RefillPartial(s, 1, 2); ok {
+		t.Fatal("stale refiller r2 partially committed without holding to the version")
+	}
+	s = step(s, func(s State) (string, bool, State) { return c.RefillReread(s, 1) })
+	s = step(s, func(s State) (string, bool, State) { return c.RefillRead(s, 1) })
+	// r2 finishes with S = 3 (> Bound = 2) and clears the gap together.
+	s = step(s, func(s State) (string, bool, State) { return c.RefillFinish(s, 1) })
+	if s.Gap || s.GapSeq != 0 || s.S != 3 || s.RefillTop != 3 || c.Bound(&s) != 2 {
+		t.Fatalf("finish: gap=%v gapSeq=%d S=%d refillTop=%d bound=%d", s.Gap, s.GapSeq, s.S, s.RefillTop, c.Bound(&s))
+	}
+	// A refill that stored any other S breaks BoundaryIsS.
+	wrongS := s
+	wrongS.S = 2
+	if c.BoundaryIsS(wrongS) {
+		t.Error("BoundaryIsS accepted S=2 when refillTop=3")
+	}
+	// A refilled lease with S below Bound (incomplete archive) breaks BoundaryIsS.
+	belowBound := s
+	belowBound.S = 1
+	belowBound.RefillTop = 1
+	if c.BoundaryIsS(belowBound) {
+		t.Error("BoundaryIsS accepted S=1 below Bound=2")
+	}
+	// RefillRead refuses when a number below top is missing.
+	missing := c.Init()
+	missing = step(missing, func(s State) (string, bool, State) { return c.IssueHeartbeat(s, 0) })
+	missing = step(missing, c.IssueCheckpoint)
+	missing = step(missing, c.StoreAhead)
+	missing = step(missing, c.MarkDraining)
+	missing = step(missing, c.FenceTick)
+	missing = step(missing, func(s State) (string, bool, State) { return c.Load(s, 0) })
+	missing = step(missing, func(s State) (string, bool, State) { return c.Gap(s, 0) })
+	if _, ok, _ := c.RefillRead(missing, 0); ok {
+		t.Fatal("RefillRead accepted an archive missing seq 1")
+	}
+	// RefillFinish commits a late wrong checkpoint above Bound and raises alert.
+	wrong := c.Init()
+	wrong = step(wrong, c.IssueCheckpoint)
+	wrong = step(wrong, c.IssueCheckpoint)
+	wrong = step(wrong, c.IssueWrongCheckpoint)
+	wrong = step(wrong, c.StoreAhead)
+	wrong = step(wrong, c.Store)
+	wrong = step(wrong, c.MarkDraining)
+	wrong = step(wrong, c.FenceTick)
+	wrong = step(wrong, c.StoreLate)
+	wrong = step(wrong, func(s State) (string, bool, State) { return c.Load(s, 0) })
+	wrong = step(wrong, func(s State) (string, bool, State) { return c.Gap(s, 0) })
+	wrong = step(wrong, func(s State) (string, bool, State) { return c.RefillRead(s, 0) })
+	afterWrong := step(wrong, func(s State) (string, bool, State) { return c.RefillFinish(s, 0) })
+	if !afterWrong.Alert {
+		t.Fatal("RefillFinish did not raise alert on a late wrong checkpoint")
+	}
+	noAlert := afterWrong
+	noAlert.Alert = false
+	if c.AuditsEachCheckpoint(wrong, noAlert) {
+		t.Error("AuditsEachCheckpoint accepted a refill commit that hid a late wrong checkpoint")
 	}
 }
 
@@ -532,6 +695,16 @@ func TestValidateRefusesWhatAStateCannotHold(t *testing.T) {
 	bad.Members = nil
 	if bad.Validate() == nil {
 		t.Error("no members, which the spec assumes away, is accepted")
+	}
+	bad = moved
+	bad.Refillers = []string{"r1", "r2", "r3"}
+	if bad.Validate() == nil {
+		t.Error("more refillers than a State holds are accepted")
+	}
+	bad = moved
+	bad.Refillers = []string{"r1", "r1"}
+	if bad.Validate() == nil {
+		t.Error("one refiller named twice is accepted")
 	}
 	none := moved
 	none.Auths = nil

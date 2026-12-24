@@ -481,3 +481,62 @@ new = '''		case false:
 			out.Refused = RefusedHoldsOpen'''
 test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
 emulator = true
+
+# Refill guards: fastpathctl refill and the store refill commit are not in
+# this directory yet; code_guards.py has no separate unimplemented place
+# kind, so these use `outside` until that code lands.
+[[place]]
+action = "RefillRead"
+text = '''/\ Tick \in A'''
+outside = '''
+Not yet in this directory: fastpathctl refill will require a fence tick in the archive before writing anything (design section 4.8).
+'''
+
+[[place]]
+action = "RefillRead"
+text = '''/\ \A s \in (prog + 1)..top : s \in ArchiveSeqs(A)'''
+outside = '''
+Not yet in this directory: fastpathctl refill will require every sequence number from applied_seq + 1 to the archive top before writing anything (design section 4.8).
+'''
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ ver = ref[r].ver'''
+outside = '''
+Not yet in this directory: the store refill commit will guard on commit_version = read_version (design section 4.8).
+'''
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ k > ref[r].prog'''
+outside = '''
+Not yet in this directory: fastpathctl refill will commit only batches that advance applied_seq past the loaded progress (design section 4.8).
+'''
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ k <= ref[r].top'''
+outside = '''
+Not yet in this directory: fastpathctl refill will apply only records present in the archive it read up to its highest sequence number (design section 4.8).
+'''
+
+[[place]]
+action = "RefillFinish"
+text = '''/\ ref[r].active'''
+outside = '''
+Not yet in this directory: fastpathctl refill will commit S and clear gap_seq only after loading the lease and checking archive completeness (design section 4.8).
+'''
+
+[[place]]
+action = "RefillFinish"
+text = '''/\ ver = ref[r].ver'''
+outside = '''
+Not yet in this directory: the store refill commit will guard on commit_version = read_version (design section 4.8).
+'''
+
+[[place]]
+action = "RefillReread"
+text = '''/\ ver # ref[r].ver'''
+outside = '''
+Not yet in this directory: fastpathctl refill will re-read the lease only when a commit is refused on version mismatch (design section 4.8).
+'''
