@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -28,8 +30,7 @@ def test_authorize_route_has_an_explicit_deadline_above_billing_budget() -> None
     assert seconds < enclave_response_header_seconds
 
 
-SETTLE_WEIGHT_STEPS = frozenset({0, 1, 5, 50, 100})
-HEARTBEAT_FIXTURE_DIR = ROOT / "tests" / "fixtures" / "heartbeat_route"
+WEIGHT_STEPS = frozenset({0, 1, 5, 50, 100})
 
 
 def _weight_local(edge_backend_source: str, name: str) -> int:
@@ -53,9 +54,9 @@ def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices()
     matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
     matcher = matcher.split('\n  }\n', 1)[0]
     blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
-    assert len(blocks) == 8
-    # Existing rules stay at their original indices 0..6, with the new weighted
-    # settle rule appended at index 7.
+    assert len(blocks) == 9
+    # The rules from before stay at their original indices 0..6, with the weighted
+    # settle rule at index 7.
     assert '"/v1/internal/gateway/settle"' in blocks[4]
     assert '"/internal/gateway/settle"' not in blocks[4]
     assert 'paths = ["/internal/gateway/authorize"]' in blocks[5]
@@ -82,16 +83,17 @@ def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices()
         ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
     ]
     edge_backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
-    assert _settle_weight(edge_backend) in SETTLE_WEIGHT_STEPS
+    assert _settle_weight(edge_backend) in WEIGHT_STEPS
 
 
-def test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights() -> None:
+@pytest.mark.parametrize("name", ["fastpath_edge_settle_weight", "fastpath_edge_heartbeat_weight"])
+def test_each_weight_accepts_every_runbook_step_and_rejects_other_weights(name: str) -> None:
     source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
-    configured = _settle_weight(source)
-    assert configured in SETTLE_WEIGHT_STEPS
-    for step in sorted(SETTLE_WEIGHT_STEPS):
+    configured = _weight_local(source, name)
+    assert configured in WEIGHT_STEPS
+    for step in sorted(WEIGHT_STEPS):
         updated, count = re.subn(
-            rf"^(\s*fastpath_edge_settle_weight\s*=\s*){configured}(\s*)$",
+            rf"^(\s*{name}\s*=\s*){configured}(\s*)$",
             rf"\g<1>{step}\g<2>",
             source,
             flags=re.MULTILINE,
@@ -99,21 +101,21 @@ def test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights() ->
         assert count == 1
         if step != configured:
             assert updated != source
-        assert _settle_weight(updated) in SETTLE_WEIGHT_STEPS
+        assert _weight_local(updated, name) in WEIGHT_STEPS
     for invalid in (-1, 2, 10, 25, 101):
         updated, count = re.subn(
-            rf"^(\s*fastpath_edge_settle_weight\s*=\s*){configured}(\s*)$",
+            rf"^(\s*{name}\s*=\s*){configured}(\s*)$",
             rf"\g<1>{invalid}\g<2>",
             source,
             flags=re.MULTILINE,
         )
         assert count == 1
         assert updated != source
-        assert _settle_weight(updated) not in SETTLE_WEIGHT_STEPS
+        assert _weight_local(updated, name) not in WEIGHT_STEPS
 
 
-def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
-    source = (HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf").read_text(encoding="utf-8")
+def test_heartbeat_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
+    source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
     matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
     matcher = matcher.split('\n  }\n', 1)[0]
@@ -160,8 +162,8 @@ def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rul
     assert stopping_match is not None
     edge_stopping_seconds = int(stopping_match.group(1), 10)
 
-    fixture_edge = (HEARTBEAT_FIXTURE_DIR / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
-    backend_block = re.sub(r"^\s*#.*$", "", fixture_edge, flags=re.MULTILINE).split(
+    edge_backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    backend_block = re.sub(r"^\s*#.*$", "", edge_backend, flags=re.MULTILINE).split(
         'resource "google_compute_backend_service" "fastpath_edge"', 1
     )[1]
     edge_timeout_match = re.search(r"^\s*timeout_sec\s*=\s*(\d+)\s*$", backend_block, re.MULTILINE)
@@ -191,30 +193,23 @@ def test_heartbeat_route_fixture_has_an_explicit_deadline_and_keeps_existing_rul
         ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_heartbeat_weight"),
     ]
 
-    # The fixture keeps weight 0, and live infra/ does not split heartbeats yet
-    # (both heartbeat paths currently stay on plain control_terminal_c1 with no
-    # dedicated route timeout).
-    assert _heartbeat_weight(fixture_edge) == 0
-    live_url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
-    assert "fastpath_edge_heartbeat_weight" not in live_url_map
+    assert _heartbeat_weight(edge_backend) in WEIGHT_STEPS
 
-    # The fixture comment matches infra/control_terminal_backend.tf (timeout_sec
-    # does not apply to serverless NEGs) and the gate/alert docs describe the
-    # 24 s heartbeat route timeout as upcoming, not already deployed.
+    # The rule's comment matches infra/control_terminal_backend.tf (timeout_sec
+    # does not apply to serverless NEGs), and the gate and the alert say that the
+    # route has its 24 s.
     def _flat_comments(text: str) -> str:
         return " ".join(re.sub(r"^\s*#\s?", "", text, flags=re.MULTILINE).split())
 
-    fixture_doc = _flat_comments((HEARTBEAT_FIXTURE_DIR / "control_lb_url_map.tf").read_text(encoding="utf-8"))
-    assert "control_terminal_c1's 30 s default" not in fixture_doc
-    assert "timeout_sec does not apply" in fixture_doc
+    route_doc = _flat_comments((ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"))
+    assert "control_terminal_c1's 30 s default" not in route_doc
+    assert "timeout_sec does not apply" in route_doc
     gate_doc = _flat_comments((ROOT / "scripts" / "deploy" / "assert_no_billing_5xx.sh").read_text(encoding="utf-8"))
     alert_doc = _flat_comments(
         (ROOT / "scripts" / "deploy" / "gateway-alerts" / "billing-5xx.yaml").read_text(encoding="utf-8")
     )
-    assert "and /internal/gateway/heartbeat each carry a 24 s" not in gate_doc
-    assert "and /internal/gateway/heartbeat each carry a 24 s" not in alert_doc
-    assert "/internal/gateway/heartbeat will carry the same 24 s route timeout once its weighted route is applied" in gate_doc
-    assert "/internal/gateway/heartbeat will carry the same 24 s route timeout once its weighted route is applied" in alert_doc
+    assert "/internal/gateway/heartbeat each carry a 24 s" in gate_doc
+    assert "/internal/gateway/heartbeat each carry a 24 s" in alert_doc
 
 
 def test_authorize_rule_is_byte_for_byte_unchanged() -> None:

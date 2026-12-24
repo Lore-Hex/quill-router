@@ -1200,7 +1200,7 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
     from tests.test_billing_5xx_lease_headroom import BASH, GATE, STUB_GCLOUD
 
     # The gate reads no Terraform when a deploy runs. Its timeouts are constants, held here to the
-    # routes' own in the URL map (and heartbeat route fixture) and to the URL map script.
+    # routes' own in the URL map and to the URL map script.
     gate_source = GATE.read_text(encoding="utf-8")
     said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", gate_source, re.MULTILINE)
     routes = re.findall(
@@ -1213,7 +1213,7 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
         r'paths\s*=\s*\["/internal/gateway/heartbeat"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
         re.sub(
             r"^\s*#.*$", "",
-            (ROOT / "tests" / "fixtures" / "heartbeat_route" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
+            (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
             flags=re.MULTILINE,
         ),
     )

@@ -128,13 +128,14 @@ resource "google_compute_url_map" "control" {
     }
     # Enabled exact terminal paths beat both internal/* and gateway/* surface
     # cutovers. Disabled emits nothing, preserving their existing semantics.
-    # Unversioned /internal/gateway/settle has its own weighted rule below.
+    # Unversioned /internal/gateway/settle and /internal/gateway/heartbeat each
+    # have their own weighted rule below.
     # Disposition remains regional; see control-terminals-us-central1.md.
     dynamic "path_rule" {
       for_each = local.terminal_c1_route_enabled ? [1] : []
       content {
         paths = [
-          "/internal/gateway/heartbeat", "/internal/gateway/refund",
+          "/internal/gateway/refund",
           "/v1/internal/gateway/settle", "/v1/internal/gateway/heartbeat", "/v1/internal/gateway/refund",
         ]
         service = google_compute_backend_service.control_terminal_c1.id
@@ -214,6 +215,47 @@ resource "google_compute_url_map" "control" {
           weighted_backend_services {
             backend_service = google_compute_backend_service.fastpath_edge.id
             weight          = local.fastpath_edge_settle_weight
+          }
+        }
+      }
+    }
+
+    # Unversioned /internal/gateway/heartbeat (docs/design/fast-admission-terminals.md,
+    # section 5.2, step 13): weighted between control_terminal_c1 and the fast-path
+    # edge, never the multi-region control backend. While terminal_c1_route_enabled
+    # is false, no rule for heartbeats is emitted. Appended after the settle rule so
+    # every existing path_rule stays at its state index; Terraform plan removes
+    # /internal/gateway/heartbeat from rule 4 and adds this rule at index 8.
+    dynamic "path_rule" {
+      for_each = local.terminal_c1_route_enabled ? [1] : []
+      content {
+        paths = ["/internal/gateway/heartbeat"]
+        route_action {
+          # Python's heartbeat handler has a 20 s Spanner budget
+          # (_BILLING_PATH_SPANNER_BUDGET_SECONDS in routes/internal/gateway.py)
+          # plus 2 s rollback cleanup (_ROLLBACK_FLOOR_SECONDS in
+          # storage_gcp_io.py) and a 1.5 s front-door timeout
+          # (fastpath_front_door_timeout_seconds in config.py), totaling 23.5 s.
+          # The gateway's default per-heartbeat context is 5 s (fast-admission-
+          # streams.md section 3.2), while its shared transport waits 25 s for
+          # response headers (ResponseHeaderTimeout) and edge nodes drain for
+          # 25 s (defaultStopping in fastpath/internal/service/service.go).
+          # Today's infra gives neither heartbeat path a dedicated route timeout
+          # (control_terminal_c1 is a serverless NEG backend, where timeout_sec
+          # does not apply and the API default is left unset in
+          # infra/control_terminal_backend.tf); splitting only the unversioned
+          # path the gateway posts to sets 24 s explicitly so the edge backend's
+          # 8 s default cannot cut a slow Python heartbeat short even at weight 0.
+          timeout {
+            seconds = 24
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.control_terminal_c1.id
+            weight          = 100 - local.fastpath_edge_heartbeat_weight
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.fastpath_edge.id
+            weight          = local.fastpath_edge_heartbeat_weight
           }
         }
       }

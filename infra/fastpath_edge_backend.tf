@@ -50,6 +50,11 @@ locals {
   # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
   # never to the multi-region control backend. 0 is the way back.
   fastpath_edge_settle_weight = 50
+  # The share, in percent, of the enclave's unversioned /internal/gateway/heartbeat
+  # calls the control load balancer sends through the edge
+  # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
+  # never to the multi-region control backend. 0 is the way back.
+  fastpath_edge_heartbeat_weight = 0
   # Google's health checkers and the global external proxies, the only
   # sources outside the network the edge's port admits (the enclave's calls
   # arrive through them); the network's own default-allow-internal stays.
@@ -121,10 +126,10 @@ resource "google_compute_backend_service" "fastpath_edge" {
   protocol              = "HTTP"
   port_name             = "edge"
   # Applies only where no route timeout is set. The routes to this backend,
-  # /internal/gateway/authorize and /internal/gateway/settle, each set 24 s
-  # (control_lb_url_map.tf), which governs: billing's 20 s budget plus cleanup
-  # must finish before the balancer cuts the call off
-  # (docs/incidents/2026-10-22-authorize-edge-deadline.md).
+  # /internal/gateway/authorize, /internal/gateway/settle and
+  # /internal/gateway/heartbeat, each set 24 s (control_lb_url_map.tf), which
+  # governs: billing's 20 s budget plus cleanup must finish before the balancer
+  # cuts the call off (docs/incidents/2026-10-22-authorize-edge-deadline.md).
   timeout_sec     = 8
   health_checks   = [google_compute_health_check.fastpath_edge.id]
   security_policy = google_compute_security_policy.legacy_edge.id
