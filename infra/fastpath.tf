@@ -1173,7 +1173,7 @@ resource "google_pubsub_topic" "fastpath_records" {
 # the one the service's tests give it; the client extends it while a
 # message is in hand. It keeps an unacknowledged message 31 days, Pub/Sub's
 # most: a record that expired at the end of a lease's log would leave no gap,
-# and its charge would be lost unseen
+# and its charge could be lost unseen
 # (docs/design/fast-admission-and-batched-settlement.md section 4.8, Retention).
 resource "google_pubsub_subscription" "fastpath_auditor" {
   project                    = local.gcp_project_id

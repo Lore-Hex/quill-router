@@ -1311,17 +1311,18 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     - The lease is draining. The ticker drains a stopped lease as it does any
       other, once its expiry and the skew allowance have passed. If its owner
       is still renewing it, the operator revokes the renewal first and waits.
-    - The archive subscription is the one that was there when the lease was
-      granted, and was not detached, purged or sought since: the project's audit
-      log says so. A new one starts with no backlog, and looks like one that has
-      delivered everything.
+    - The archive subscription was there when the lease was granted, and nothing
+      was done to it since: the project's audit log has no creation, update,
+      detachment or seek of it from then to the sample. A new one starts with no
+      backlog, and one that wrote to another bucket for a time leaves none, so
+      each looks like one that has delivered everything to this bucket.
     - Nothing of the lease can have expired unread. The lease row says when it
       was granted (`granted_at`, Spanner's time, which W2b adds), and the
       sample below was taken less than 31 days after that, by a margin. A lease
       that is older, or that was granted before the column was there, is
       refused.
-    - The archive has a tick of the lease that was made after F plus the skew
-      allowance, and holds every message published up to a margin after that
+    - The archive has a tick of the lease whose time is F plus the skew allowance
+      or later, and holds every message published up to a margin after that
       tick: in a sample taken later, the archive subscription's oldest
       unacknowledged message was published after that, or there is none. The
       subscription acknowledges a message only after the object holding it is
@@ -1350,8 +1351,8 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   had seven days until v45.)
 - **Two kinds of record are lost to the auditor:** one that waited longer than
   31 days, and one that it cannot decode, which it passes over with an alert.
-  If a later record that can be decoded is delivered before the fence tick,
-  there is a gap, and the lease stops. If none is, the lease looks like one
+  If an owner's record with a higher number, that can be decoded, is delivered
+  before the fence tick, there is a gap, and the lease stops. If none is, the lease looks like one
   whose owner wrote nothing more: S is stored below the lost record, and the
   lease can close without its charge, though the owner may have answered it as
   settled.
