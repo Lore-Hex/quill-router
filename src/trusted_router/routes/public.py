@@ -39,6 +39,7 @@ from trusted_router.acquisition import (
     exchange_site_touch,
     log_browser_funnel_event,
     log_exchange_site_funnel_event,
+    request_visitor_fingerprint,
 )
 from trusted_router.apps import aggregate_apps
 from trusted_router.benchmark_reports import monthly_benchmark_report
@@ -142,6 +143,7 @@ from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.gift_catalog import gift_products
+from trusted_router.homepage import newest_models_shown
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -1413,6 +1415,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         if hostname == "eu.trustedrouter.com":
             return public_page_html(settings, "eu", site_url="https://eu.trustedrouter.com/")
+        # Every brand follows the split, because analysis cannot tell their homepages apart.
+        # /?show=newest-models always has the section, for previews and tests.
+        show_newest_models = request.query_params.get("show") == "newest-models" or newest_models_shown(
+            request_visitor_fingerprint(request)
+        )
         alternate_brand = {
             "uptimerouter.com": "UptimeRouter",
             "www.uptimerouter.com": "UptimeRouter",
@@ -1426,8 +1433,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 api_base_url=api_base_url,
                 brand_name=alternate_brand,
                 site_url=f"https://{canonical_host}/",
+                show_newest_models=show_newest_models,
             )
-        return dashboard_html(settings, api_base_url=api_base_url)
+        return dashboard_html(settings, api_base_url=api_base_url, show_newest_models=show_newest_models)
 
     @public_html_route("/trust")
     async def trust_page(request: Request) -> HTMLResponse:
