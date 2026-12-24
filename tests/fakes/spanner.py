@@ -2141,10 +2141,14 @@ class _FakeTransaction:
                 return 0
             self.pending_writes.append(("delete_typed", "tr_credit_movement", pk))
             return 1
-        if sql.startswith("UPDATE tr_key_limit SET usage = usage WHERE"):
+        if sql.startswith("UPDATE tr_key_limit SET usage = usage, "):
             # lock_key_row_statement: takes one key row exclusively for the
-            # Pool key hold or settle that reads and writes it next.
+            # Pool key hold or settle that reads and writes it next. It
+            # assigns each cell that write rewrites to itself, and nothing else.
             what = "pool-key-lock"
+            assigned = sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+            if assigned != _POOL_KEY_LOCK_ASSIGNMENTS:
+                raise AssertionError(f"{what}: unexpected assignments {assigned!r}")
             _require_pred(sql, "WHERE key_hash=@kh AND shard=@shard", what)
             if set(p) != {"kh", "shard"}:
                 raise AssertionError(f"{what}: unexpected parameters {sorted(p)}")
@@ -3573,6 +3577,15 @@ def _split_top_level(text: str, separator: str) -> list[str]:
         raise FakeInvalidArgument(f"unbalanced parentheses in SQL: {text!r}")
     parts.append(text[start:].strip())
     return parts
+
+
+# The Pool key lock's SET list (storage_gcp_counter_dml.lock_key_row_statement):
+# usage and the three windows' start and usage, each written back unchanged.
+_POOL_KEY_LOCK_ASSIGNMENTS = (
+    "usage = usage, day_start = day_start, day_usage = day_usage, "
+    "week_start = week_start, week_usage = week_usage, "
+    "month_start = month_start, month_usage = month_usage"
+)
 
 
 def _require_pred(sql: str, needle: str, what: str) -> None:

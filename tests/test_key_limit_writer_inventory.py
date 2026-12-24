@@ -211,9 +211,9 @@ LIMIT_COLUMN_EXCEPTIONS = {
     # Pool orders booked to the placing key's limits (pool_budget): usage and
     # window usage only, never reserved or a limit column.
     ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): (
-        "the Pool key hold's and settle's one-row lock: a hinted no-op UPDATE that assigns usage to itself, "
-        "returned to SpannerStore._pool_counters_tx, which runs it (escape) "
-        "(tests/test_key_limit_writer_exceptions.py::test_the_pool_key_lock_assigns_usage_only)"
+        "the Pool key hold's and settle's one-row lock: a hinted no-op UPDATE that assigns usage and the "
+        "window starts and usages to themselves, returned to SpannerStore._pool_counters_tx, which runs it "
+        "(escape) (tests/test_key_limit_writer_exceptions.py::test_the_pool_key_lock_assigns_each_cell_it_locks_to_itself)"
     ),
     ('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx'): (
         "runs lock_key_row_statement on each shard it reads, then reads limit_micro with the counters to "
@@ -256,7 +256,7 @@ REVIEWED_FINGERPRINTS = {
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",
     ('fastpath/testdata/marked_settle_v1.json', '<file>'): "d71d4b566a2cf7a642a976c87494424557aa9eadf998ec3e6afdcfe0cf9f5ce9",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
-    ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "38b37bb35cde2213ab871bb0d435d78e7fdd187d298bebbcd05a1cabaea6e7c6",
+    ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "f1eb9008b527b41f95c3949b3f4077d90def7320ec73a774c35b2477d3218cca",
     ('src/trusted_router/storage_gcp.py', 'SpannerStore._pool_counters_tx'): "69232933e4b351220994fe0263b84f6f04f13240a0e7b0e206119f8510571ea3",
 }
 

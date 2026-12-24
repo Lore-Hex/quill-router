@@ -760,9 +760,12 @@ class Settings(BaseSettings):
     auction_selling_providers: str = ""
     # Hold Pool orders against the placing API key's spend limits (lifetime
     # and daily/weekly/monthly) as well as the workspace balance, so keys
-    # with limits may place orders. Off until every running copy of the
-    # worker understands key holds (token_auction.book.key_hold_idempotency_key).
-    auction_key_budgets: bool = False
+    # with limits may place orders. Every running worker understands key
+    # holds (token_auction.book.key_hold_idempotency_key) whatever this says.
+    # Key holds also need the exchange database's release trigger (the schema
+    # job installs it); until it is there, keys with limits are still refused
+    # (403 pool_key_capped). TR_AUCTION_KEY_BUDGETS=false turns them off.
+    auction_key_budgets: bool = True
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
