@@ -2438,9 +2438,13 @@ one account and a right it lacked would stop both:
    The apply then gives it to the nodes beside the role they have.
 2. **See that it is enough, on an account that has nothing else.** A load run
    from the load generator's machine is given this role and no other of the
-   database (`fastpath-p1.md`, "Before a run", step 3), and its watch turns the
-   workspace on, reads it, and turns it off with it. Go on once one such run
-   has ended with exit 0.
+   database (`fastpath-p1.md`, "Before a run", step 3). A run that ends well
+   only reads: the workspace is turned on from a serving node, and stays on. So
+   make the run that its spend ceiling stops (`-max-spend 1`, among the stops
+   exercised there), since it writes: its watch turns the workspace off and
+   revokes its leases. Go on once that run has ended with exit 3 and an answer
+   with `turned_off_at`, and `fastpathctl status` on a serving node says that
+   the workspace is off.
 3. Remove `google_spanner_database_iam_member.fastpath_node_database` from
    `infra/fastpath.tf`. An apply refuses a plan that deletes, so an owner
    applies that one by hand. For ten minutes after it, watch both nodes'

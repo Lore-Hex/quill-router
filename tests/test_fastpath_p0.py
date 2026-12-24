@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests.test_fastpath_p1 import _active_terraform
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -71,7 +73,7 @@ def test_deploy_identity_edits_no_project_iam_for_the_nodes() -> None:
 def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
     """What the store does: sessions, transactions, reads and writes. The
     runbook's command that creates the role names the same permissions."""
-    tf = re.sub(r"^\s*#.*\n", "", (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), flags=re.M)
+    tf = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
     start = tf.index('resource "google_project_iam_custom_role" "fastpath_data" {')
     role = tf[start:tf.index("\n}\n", start)]
     listed = re.search(r"permissions = \[\n(.*?)\n  \]", role, re.S)
@@ -99,11 +101,22 @@ def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
 def test_the_store_asks_for_no_right_that_the_data_role_lacks() -> None:
     """The client calls that need another permission: partitioned statements
     and reads, a batch transaction, a list of the sessions, and the schema's
-    administration. What a comment says asks for nothing."""
-    asks = re.compile(r"\.(Partition\w*|BatchReadOnlyTransaction\w*|ListSessions)\(|\bDataBoostEnabled\b|"
-                      r'"cloud\.google\.com/go/spanner/admin/')
+    administration. A name is enough, called or not; what a comment says asks
+    for nothing."""
+    asks = re.compile(r"\.\s*(Partition(?:edUpdate|Read|Query)\w*|BatchReadOnlyTransaction\w*|ListSessions)\b|"
+                      r'\bDataBoostEnabled\b|"cloud\.google\.com/go/spanner/admin/')
+    for asking in ("client.PartitionedUpdate(ctx, s)", "list := api.ListSessions", "x // a word\n.ListSessions(ctx)"):
+        assert asks.search(_active_go(asking)), asking
+    for said in ("x() // client.PartitionedUpdate(ctx, s)", "/* api.ListSessions */ x()", "client.Apply(ctx, m)"):
+        assert not asks.search(_active_go(said)), said
     found = [f"{path.relative_to(ROOT)}: {m.group(0)}"
              for path in sorted((ROOT / "fastpath").rglob("*.go"))
              if not path.name.endswith("_test.go") and "storetest" not in path.parts
-             for m in asks.finditer(re.sub(r"^\s*//.*$", "", path.read_text(encoding="utf-8"), flags=re.M))]
+             for m in asks.finditer(_active_go(path.read_text(encoding="utf-8")))]
     assert not found, found
+
+
+def _active_go(text: str) -> str:
+    """The source without its comments. A comment's sign in a string or a rune is text."""
+    kept = r'"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\''
+    return re.sub(rf"(?P<kept>{kept})|/\*.*?\*/|//[^\n]*", lambda m: m["kept"] or "", text, flags=re.S)
