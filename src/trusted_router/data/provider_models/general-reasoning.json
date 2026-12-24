@@ -29,7 +29,7 @@
   ],
   "source": "https://api.gr.inc/v1/models",
   "pricing_source": "https://www.gr.inc/releases/relic",
-  "generated_at": "2026-12-24T02:49:31Z",
+  "generated_at": "2026-12-24T08:01:52Z",
   "price_scale": "microdollars_per_million",
   "model_count": 1
 }

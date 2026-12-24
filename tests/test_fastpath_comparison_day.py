@@ -852,6 +852,17 @@ def test_a_difference_within_ten_minutes_of_the_day_counts_against_it(of: str) -
             assert _day(far, of, explained=("b2",), served=served)["counts"], (lines, times, at)
 
 
+@pytest.mark.parametrize("members", ["-", "charge,shard"])
+def test_a_record_that_differs_is_counted_by_its_first_line_alone(members: str) -> None:
+    """The newer release says the members in a second line and the older in the first. A node
+    that stopped after it has neither its totals nor the second line to tell of it."""
+    lines = _served(of="settle")
+    diff = _diff("gwa-record", what="record", members=members)
+    assert _day(lines, "settle")["counts"]
+    found = _day([*lines, diff], "settle")
+    assert found["wrong"] == {"differs": 1} and not found["counts"]
+
+
 @pytest.mark.parametrize("name", ["settle_apart", "settle_differs"])
 def test_a_line_given_an_events_name_in_an_id_is_not_that_event(name: str) -> None:
     lines = _served(of="settle")

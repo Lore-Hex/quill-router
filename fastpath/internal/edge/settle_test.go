@@ -559,6 +559,10 @@ func (f *fakeSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdo
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }
 
+func (f *fakeSettleAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
+}
+
 func (f *fakeSettleAdmitter) Enabled(string) bool { return true }
 
 func (f *fakeSettleAdmitter) SettleByOwner(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {

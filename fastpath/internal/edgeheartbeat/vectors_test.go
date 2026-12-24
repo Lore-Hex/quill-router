@@ -1,6 +1,7 @@
 package edgeheartbeat
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"go/ast"
 	"go/constant"
@@ -19,17 +20,28 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
+type bodyReadTimeoutVector struct {
+	RequestHeaders  map[string]string `json:"request_headers"`
+	Status          int               `json:"status"`
+	ResponseBody    string            `json:"response_body"`
+	ResponseHeaders map[string]string `json:"response_headers"`
+}
+
 type vectorFile struct {
-	Generator    string        `json:"generator"`
-	HashCases    []hashCase    `json:"hash_cases"`
-	VerdictCases []verdictCase `json:"verdict_cases"`
-	PureCases    []pureCase    `json:"pure_cases"`
-	RowCases     []rowCase     `json:"row_cases"`
-	PassCases    []passCase    `json:"pass_cases"`
-	StreamCases  []streamCase  `json:"stream_cases"`
+	Generator              string                `json:"generator"`
+	MaxRequestBodyBytes    int                   `json:"max_request_body_bytes"`
+	OmittedResponseHeaders []string              `json:"omitted_response_headers"`
+	BodyReadTimeout        bodyReadTimeoutVector `json:"body_read_timeout"`
+	HashCases              []hashCase            `json:"hash_cases"`
+	VerdictCases           []verdictCase         `json:"verdict_cases"`
+	PureCases              []pureCase            `json:"pure_cases"`
+	RowCases               []rowCase             `json:"row_cases"`
+	PassCases              []passCase            `json:"pass_cases"`
+	StreamCases            []streamCase          `json:"stream_cases"`
 }
 
 type rowCase struct {
@@ -52,11 +64,13 @@ type passCase struct {
 }
 
 type streamStepVector struct {
-	Name        string        `json:"name"`
-	RequestBody string        `json:"request_body"`
-	Boot        bootVector    `json:"boot"`
-	Expect      verdictExpect `json:"expect"`
-	PreOwner    verdictExpect `json:"pre_owner"`
+	Name           string            `json:"name"`
+	RequestHeaders map[string]string `json:"request_headers"`
+	RequestBody    string            `json:"request_body"`
+	Boot           bootVector        `json:"boot"`
+	OwnerDeadline  string            `json:"owner_deadline"`
+	Expect         verdictExpect     `json:"expect"`
+	PreOwner       verdictExpect     `json:"pre_owner"`
 }
 
 type streamCase struct {
@@ -198,16 +212,40 @@ func (b bootVector) toBootCheck(t *testing.T) BootCheck {
 	}
 }
 
+type ownerAskRowVector struct {
+	Admission string `json:"Admission"`
+	Lease     string `json:"Lease"`
+	EndOfLife string `json:"EndOfLife"`
+}
+
+type ownerAskVector struct {
+	Envelope    string            `json:"envelope"`
+	Row         ownerAskRowVector `json:"row"`
+	GatewaySeq  int64             `json:"gateway_seq"`
+	HashHex     string            `json:"hash_hex"`
+	Usage       int64             `json:"usage"`
+	Running     int64             `json:"running"`
+	EchoGranted bool              `json:"echo_granted"`
+	Basis       string            `json:"basis"`
+	Counts      map[string]int64  `json:"counts"`
+	Endpoint    string            `json:"endpoint"`
+	Tell        bool              `json:"tell"`
+}
+
 type verdictExpect struct {
-	Accepted       bool        `json:"accepted"`
-	Status         int         `json:"status"`
-	Reason         string      `json:"reason"`
-	RefusalBy      string      `json:"refusal_by"`
-	CanonicalHash  string      `json:"canonical_hash"`
-	Seq            int64       `json:"seq"`
-	CapMicro       int64       `json:"cap_micro"`
-	RunningMicro   json.Number `json:"running_micro"`
-	ClampedRunning int64       `json:"clamped_running"`
+	Accepted        bool              `json:"accepted"`
+	Status          int               `json:"status"`
+	Reason          string            `json:"reason"`
+	RefusalBy       string            `json:"refusal_by"`
+	CanonicalHash   string            `json:"canonical_hash"`
+	Seq             int64             `json:"seq"`
+	ExpiresAtMS     int64             `json:"expires_at_ms"`
+	CapMicro        int64             `json:"cap_micro"`
+	RunningMicro    json.Number       `json:"running_micro"`
+	ClampedRunning  int64             `json:"clamped_running"`
+	ResponseBody    string            `json:"response_body"`
+	ResponseHeaders map[string]string `json:"response_headers"`
+	OwnerAsk        *ownerAskVector   `json:"owner_ask"`
 }
 
 type verdictCase struct {
@@ -217,8 +255,10 @@ type verdictCase struct {
 	TypedRecords     bool                    `json:"typed_records"`
 	RowFound         bool                    `json:"row_found"`
 	Row              *rowVector              `json:"row"`
+	RequestHeaders   map[string]string       `json:"request_headers"`
 	RequestBody      string                  `json:"request_body"`
 	Boot             bootVector              `json:"boot"`
+	OwnerDeadline    string                  `json:"owner_deadline"`
 	Expect           verdictExpect           `json:"expect"`
 }
 
@@ -332,6 +372,7 @@ func TestVerdictVectors(t *testing.T) {
 		t.Fatalf("expected at least 50 verdict cases, got %d", len(f.VerdictCases))
 	}
 	accepts, refuses := 0, 0
+	sawAboveHalfMS := false
 	for _, c := range f.VerdictCases {
 		t.Run(c.Name, func(t *testing.T) {
 			req, err := ParseRequest([]byte(c.RequestBody))
@@ -346,9 +387,9 @@ func TestVerdictVectors(t *testing.T) {
 				if c.Row == nil {
 					t.Fatal("row_found true with nil row")
 				}
-				parsed, status := ParseRow(c.Row.toSettleRow(t))
+				parsed, status := ParseRowForAnswer(c.Row.toSettleRow(t))
 				if status != RowOK || parsed == nil {
-					t.Fatalf("ParseRow status=%v row=%v, want RowOK", status, parsed)
+					t.Fatalf("ParseRowForAnswer status=%v row=%v, want RowOK", status, parsed)
 				}
 				row = parsed
 			}
@@ -373,6 +414,10 @@ func TestVerdictVectors(t *testing.T) {
 				t.Fatalf("verdict = {accepted:%v status:%d reason:%q}, want {accepted:%v status:%d reason:%q}",
 					got.Accepted, got.Status, got.Reason, c.Expect.Accepted, c.Expect.Status, c.Expect.Reason)
 			}
+			reqID, ok := EchoRequestID(c.RequestHeaders["X-Request-Id"])
+			if !ok {
+				t.Fatalf("vector X-Request-Id %q rejected by EchoRequestID", c.RequestHeaders["X-Request-Id"])
+			}
 			if c.Expect.Accepted {
 				wantRunning, ok := new(big.Int).SetString(c.Expect.RunningMicro.String(), 10)
 				if !ok {
@@ -385,6 +430,29 @@ func TestVerdictVectors(t *testing.T) {
 						got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
 						c.Expect.Seq, c.Expect.CapMicro, wantRunning, c.Expect.ClampedRunning)
 				}
+				ownerDeadline, err := time.Parse(time.RFC3339Nano, c.OwnerDeadline)
+				if err != nil {
+					t.Fatalf("parse owner_deadline %q: %v", c.OwnerDeadline, err)
+				}
+				if ownerDeadline.Nanosecond()%1_000_000 > 500_000 {
+					sawAboveHalfMS = true
+				}
+				rep, err := AcceptReply(got.Seq, ownerDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
+				if err != nil {
+					t.Fatalf("AcceptReply: %v", err)
+				}
+				assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, c.Expect)
+				hb, err := OwnerHeartbeat(req, row, got)
+				if err != nil {
+					t.Fatalf("OwnerHeartbeat: %v", err)
+				}
+				assertOwnerAskMatchesVector(t, hb, c.Expect.OwnerAsk)
+			} else {
+				rep, err := RefusalReply(got.Status, got.Reason, c.Expect.RefusalBy)
+				if err != nil {
+					t.Fatalf("RefusalReply: %v", err)
+				}
+				assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, c.Expect)
 			}
 		})
 		if c.Expect.Accepted {
@@ -395,6 +463,9 @@ func TestVerdictVectors(t *testing.T) {
 	}
 	if accepts == 0 || refuses == 0 {
 		t.Fatalf("expected both accepts (%d) and refuses (%d)", accepts, refuses)
+	}
+	if !sawAboveHalfMS {
+		t.Fatal("expected at least one accepted verdict vector with a deadline above the half millisecond")
 	}
 }
 
@@ -621,11 +692,13 @@ func TestStreamVectors(t *testing.T) {
 	if len(f.StreamCases) < 5 {
 		t.Fatalf("expected at least 5 stream cases, got %d", len(f.StreamCases))
 	}
+	sawAboveHalfMS := false
+	sawReplayDistinctDeadline := false
 	for _, sc := range f.StreamCases {
 		t.Run(sc.Name, func(t *testing.T) {
-			row, st := ParseRow(sc.Row.toSettleRow(t))
+			row, st := ParseRowForAnswer(sc.Row.toSettleRow(t))
 			if st != RowOK || row == nil || row.Settled {
-				t.Fatalf("ParseRow open stream row: st=%v row=%+v", st, row)
+				t.Fatalf("ParseRowForAnswer open stream row: st=%v row=%+v", st, row)
 			}
 			byID := make(map[string]catalogEndpointVector, len(sc.CatalogEndpoints))
 			for _, ep := range sc.CatalogEndpoints {
@@ -639,6 +712,11 @@ func TestStreamVectors(t *testing.T) {
 					return ep.Provider, ep.ModelID, ok
 				},
 			}
+			var (
+				heldSeq      int64
+				heldHash     string
+				heldDeadline time.Time
+			)
 			for _, step := range sc.Steps {
 				t.Run(step.Name, func(t *testing.T) {
 					req, err := ParseRequest([]byte(step.RequestBody))
@@ -656,6 +734,10 @@ func TestStreamVectors(t *testing.T) {
 						t.Fatalf("verdict = {accepted:%v status:%d reason:%q}, want {accepted:%v status:%d reason:%q}",
 							got.Accepted, got.Status, got.Reason, step.PreOwner.Accepted, step.PreOwner.Status, step.PreOwner.Reason)
 					}
+					reqID, ok := EchoRequestID(step.RequestHeaders["X-Request-Id"])
+					if !ok {
+						t.Fatalf("step X-Request-Id %q rejected by EchoRequestID", step.RequestHeaders["X-Request-Id"])
+					}
 					if step.PreOwner.Accepted {
 						wantRunning, ok := new(big.Int).SetString(step.PreOwner.RunningMicro.String(), 10)
 						if !ok {
@@ -668,10 +750,60 @@ func TestStreamVectors(t *testing.T) {
 								got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
 								step.PreOwner.Seq, step.PreOwner.CapMicro, wantRunning, step.PreOwner.ClampedRunning)
 						}
+						hb, err := OwnerHeartbeat(req, row, got)
+						if err != nil {
+							t.Fatalf("OwnerHeartbeat: %v", err)
+						}
+						assertOwnerAskMatchesVector(t, hb, step.Expect.OwnerAsk)
+						if step.Expect.Accepted {
+							candDeadline, err := time.Parse(time.RFC3339Nano, step.OwnerDeadline)
+							if err != nil {
+								t.Fatalf("parse owner_deadline %q: %v", step.OwnerDeadline, err)
+							}
+							effectiveDeadline := candDeadline
+							if heldSeq == step.Expect.Seq && heldHash == step.Expect.CanonicalHash {
+								if candDeadline.UnixMilli() == heldDeadline.UnixMilli() {
+									t.Fatalf("replay candidate deadline %s matches original %s",
+										step.OwnerDeadline, heldDeadline.Format(time.RFC3339Nano))
+								}
+								effectiveDeadline = heldDeadline
+								sawReplayDistinctDeadline = true
+							} else {
+								heldSeq = step.Expect.Seq
+								heldHash = step.Expect.CanonicalHash
+								heldDeadline = candDeadline
+								if candDeadline.Nanosecond()%1_000_000 > 500_000 {
+									sawAboveHalfMS = true
+								}
+							}
+							rep, err := AcceptReply(got.Seq, effectiveDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
+							if err != nil {
+								t.Fatalf("AcceptReply: %v", err)
+							}
+							assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
+						} else {
+							rep, err := RefusalReply(step.Expect.Status, step.Expect.Reason, step.Expect.RefusalBy)
+							if err != nil {
+								t.Fatalf("RefusalReply: %v", err)
+							}
+							assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
+						}
+					} else {
+						rep, err := RefusalReply(got.Status, got.Reason, step.Expect.RefusalBy)
+						if err != nil {
+							t.Fatalf("RefusalReply: %v", err)
+						}
+						assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
 					}
 				})
 			}
 		})
+	}
+	if !sawAboveHalfMS {
+		t.Fatal("expected at least one accepted stream step with a deadline above the half millisecond")
+	}
+	if !sawReplayDistinctDeadline {
+		t.Fatal("expected at least one replay stream step with a candidate deadline distinct from its original")
 	}
 }
 
@@ -1070,5 +1202,192 @@ func TestSignedReceiptPriceArbitraryPrecisionMaxInt64(t *testing.T) {
 	want, _ := new(big.Int).SetString("87425327363552473", 10)
 	if got.Sign() <= 0 || got.Cmp(want) != 0 {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestParseRowOmitsAnswerOnlyFields(t *testing.T) {
+	f := loadVectors(t)
+	var openVec *verdictCase
+	for i := range f.VerdictCases {
+		if f.VerdictCases[i].Name == "accept_under_cap_unclamped" {
+			openVec = &f.VerdictCases[i]
+			break
+		}
+	}
+	if openVec == nil || openVec.Row == nil {
+		t.Fatal("missing accept_under_cap_unclamped vector")
+	}
+	rawRow := openVec.Row.toSettleRow(t)
+	compareRow, st := ParseRow(rawRow)
+	if st != RowOK || compareRow == nil {
+		t.Fatalf("ParseRow status=%v row=%+v", st, compareRow)
+	}
+	if compareRow.Admission != "" {
+		t.Fatalf("ParseRow computed Admission %q on non-answering path", compareRow.Admission)
+	}
+	for _, cand := range compareRow.PricingSnapshot.Candidates {
+		if cand.Raw != nil {
+			t.Fatalf("ParseRow retained raw pricing object for %s on non-answering path", cand.EndpointID)
+		}
+	}
+	if _, err := Basis(compareRow, compareRow.EndpointID); err == nil {
+		t.Fatal("Basis unexpectedly succeeded without raw pricing object")
+	}
+	req, err := ParseRequest([]byte(openVec.RequestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict, pass := EvaluatePreOwner(req, compareRow, true, openVec.Boot.toBootCheck(t), Env{
+		HeartbeatEnabled: true, TypedRecords: true,
+	})
+	if pass != PassNone || !verdict.Accepted {
+		t.Fatalf("EvaluatePreOwner = %+v pass=%q", verdict, pass)
+	}
+	if _, err := OwnerHeartbeat(req, compareRow, verdict); err == nil {
+		t.Fatal("OwnerHeartbeat unexpectedly succeeded without Admission")
+	}
+
+	answerRow, st := ParseRowForAnswer(rawRow)
+	if st != RowOK || answerRow == nil {
+		t.Fatalf("ParseRowForAnswer status=%v row=%+v", st, answerRow)
+	}
+	if answerRow.Admission == "" {
+		t.Fatal("ParseRowForAnswer did not compute Admission")
+	}
+	for _, cand := range answerRow.PricingSnapshot.Candidates {
+		if cand.Raw == nil {
+			t.Fatalf("ParseRowForAnswer dropped raw pricing object for %s", cand.EndpointID)
+		}
+	}
+	if _, err := OwnerHeartbeat(req, answerRow, verdict); err != nil {
+		t.Fatalf("OwnerHeartbeat on ParseRowForAnswer row: %v", err)
+	}
+	noAdmission := *answerRow
+	noAdmission.Admission = ""
+	if _, err := OwnerHeartbeat(req, &noAdmission, verdict); err == nil {
+		t.Fatal("OwnerHeartbeat unexpectedly succeeded with only Admission cleared")
+	}
+}
+
+func TestBodyReadTimeoutVector(t *testing.T) {
+	f := loadVectors(t)
+	v := f.BodyReadTimeout
+	reqID, ok := EchoRequestID(v.RequestHeaders["X-Request-Id"])
+	if !ok {
+		t.Fatalf("vector X-Request-Id %q rejected by EchoRequestID", v.RequestHeaders["X-Request-Id"])
+	}
+	rep, err := ErrorReply(http.StatusRequestTimeout, "Request body timed out", badRequestType, true)
+	if err != nil {
+		t.Fatalf("ErrorReply: %v", err)
+	}
+	assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, verdictExpect{
+		Status:          v.Status,
+		ResponseBody:    v.ResponseBody,
+		ResponseHeaders: v.ResponseHeaders,
+	})
+}
+
+func TestEchoRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		wantID string
+		wantOK bool
+	}{
+		{"hb-42", "hb-42", true},
+		{" \t\r\nhb_42-ok\xa0 ", "hb_42-ok", true},
+		{strings.Repeat("a", 64), strings.Repeat("a", 64), true},
+		{strings.Repeat("a", 65), "", false},
+		{"", "", false},
+		{"   ", "", false},
+		{"hb 42", "", false},
+		{"hb/42", "", false},
+		{"hb:42", "", false},
+	} {
+		got, ok := EchoRequestID(tc.raw)
+		if got != tc.wantID || ok != tc.wantOK {
+			t.Errorf("EchoRequestID(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.wantID, tc.wantOK)
+		}
+	}
+}
+
+func assertReplyMatchesVector(t *testing.T, got Reply, requestID string, omitted []string, want verdictExpect) {
+	t.Helper()
+	if got.Status != want.Status {
+		t.Errorf("reply status = %d, want %d", got.Status, want.Status)
+	}
+	if string(got.Body) != want.ResponseBody {
+		t.Errorf("reply body =\n%s\nwant:\n%s", got.Body, want.ResponseBody)
+	}
+	hdr := http.Header{}
+	got.WriteHeaders(hdr, requestID)
+	skip := map[string]bool{}
+	for _, name := range omitted {
+		skip[strings.ToLower(name)] = true
+	}
+	gotHeaders := map[string]string{}
+	for k, vals := range hdr {
+		lower := strings.ToLower(k)
+		if skip[lower] {
+			continue
+		}
+		if len(vals) != 1 {
+			t.Errorf("reply header %s has %d values, want 1", k, len(vals))
+			continue
+		}
+		gotHeaders[lower] = vals[0]
+	}
+	if len(gotHeaders) != len(want.ResponseHeaders) {
+		t.Errorf("reply headers = %v, want %v", gotHeaders, want.ResponseHeaders)
+	}
+	for k, v := range want.ResponseHeaders {
+		if gotHeaders[k] != v {
+			t.Errorf("reply header %s = %q, want %q", k, gotHeaders[k], v)
+		}
+	}
+}
+
+func assertOwnerAskMatchesVector(t *testing.T, got frontdoor.HeartbeatOf, want *ownerAskVector) {
+	t.Helper()
+	if want == nil {
+		t.Fatal("missing owner_ask vector")
+	}
+	if got.Envelope != want.Envelope {
+		t.Errorf("Envelope = %q, want %q", got.Envelope, want.Envelope)
+	}
+	if got.Row == nil {
+		t.Fatal("Row is nil")
+	}
+	wantEOL, err := time.Parse(time.RFC3339Nano, want.Row.EndOfLife)
+	if err != nil {
+		t.Fatalf("parse EndOfLife %q: %v", want.Row.EndOfLife, err)
+	}
+	if got.Row.Admission != want.Row.Admission || got.Row.Lease != want.Row.Lease ||
+		!got.Row.EndOfLife.Equal(wantEOL) || got.Row.Unmarked {
+		t.Errorf("Row = %+v, want %+v", got.Row, want.Row)
+	}
+	if got.GatewaySeq != want.GatewaySeq || hex.EncodeToString(got.Hash) != want.HashHex ||
+		got.Usage != want.Usage || got.Running != want.Running ||
+		got.EchoGranted != want.EchoGranted || got.Endpoint != want.Endpoint ||
+		got.Tell != want.Tell || got.Check || !got.Echoed.IsZero() {
+		t.Errorf("owner heartbeat fields = %+v, want %+v", got, want)
+	}
+	if string(got.Basis) != want.Basis {
+		t.Errorf("Basis =\n%s\nwant:\n%s", got.Basis, want.Basis)
+	}
+	if got.Counts == nil {
+		t.Fatal("Counts is nil")
+	}
+	gotCounts := map[string]int64{
+		"input_tokens":                got.Counts.InputTokens,
+		"output_tokens":               got.Counts.OutputTokens,
+		"cache_read_input_tokens":     got.Counts.CacheReadInputTokens,
+		"cache_creation_input_tokens": got.Counts.CacheCreationInputTokens,
+		"price_tier_input_tokens":     got.Counts.PriceTierInputTokens,
+		"reasoning_tokens":            got.Counts.ReasoningTokens,
+	}
+	for k, v := range want.Counts {
+		if gotCounts[k] != v {
+			t.Errorf("Counts[%s] = %d, want %d", k, gotCounts[k], v)
+		}
 	}
 }

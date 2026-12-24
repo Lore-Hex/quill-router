@@ -155,7 +155,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/agent-setup": "Set the base URL for Claude Code, Codex, Cursor, and SDK agents.",
     "docs/migrate-from-openai": "Change the base URL and key. Keep the OpenAI SDK.",
     "free-llm-api": f"{STARTER_CREDIT_OFFER.capitalize()}. No card required.",
-    "docs/batch": "Submit inline batches and poll encrypted results by batch ID.",
+    "docs/batch": "Submit inline batches and poll their results by batch ID.",
     "docs/byok": "List, create, update, and delete upstream provider keys.",
     "docs/decide": "Typed boolean, choice, and score questions with probabilities.",
     "docs/evals": "Run repeatable model evaluations and compare providers and cost.",

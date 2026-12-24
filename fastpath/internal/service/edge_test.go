@@ -1073,6 +1073,9 @@ type serviceSettleAdmitter struct {
 func (a *serviceSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
 	return frontdoor.Authorized{Status: frontdoor.Busy}
 }
+func (a *serviceSettleAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}
+}
 func (a *serviceSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }
@@ -4697,6 +4700,9 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	var polOnce, snapOnce sync.Once
 	polReady := make(chan struct{})
 	snapReady := make(chan struct{})
+	// Each loop is held where it says that it installed, until both have and
+	// are told to end: neither asks again, so none is cut short as it reads.
+	ended := make(chan struct{})
 	holder := &edge.LateAdmitter{}
 	holder.Bind(door)
 	e, err := edge.New(edge.Config{
@@ -4718,9 +4724,11 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 			}
 			if strings.Contains(line, "fastpath edge policy: poll status=200 outcome=installed") {
 				polOnce.Do(func() { close(polReady) })
+				<-ended
 			}
 			if strings.Contains(line, "fastpath edge snapshot: poll status=200 outcome=installed") {
 				snapOnce.Do(func() { close(snapReady) })
+				<-ended
 			}
 		},
 	})
@@ -4742,8 +4750,8 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	})
 	<-polReady
 	<-snapReady
-	// Both are in force and the clock stands still: nothing is asked for again.
 	cancelRun()
+	close(ended)
 	<-runDone
 
 	postSettle := func(body []byte) {

@@ -60,8 +60,8 @@ policy opens an incident at `WARNING` and notifies no one:
   `fastpath.settle_differs` line to `fastpath_journal` (`fastpath.service`,
   `severity>=ERROR`, counted by log-based metric
   `logging.googleapis.com/user/fastpath_settle_differs`): the edge's settle
-  comparison (step 10, or in step 11 every settle that Python still answers)
-  disagreed with
+  comparison (step 10's, which goes on in step 11 for the reference hundredth
+  and for the workspaces that the edge does not answer yet) disagreed with
   Python's answer, charge, winner, or full record. See
   [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
 
