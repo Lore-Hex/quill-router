@@ -896,12 +896,12 @@ sets `TR_REAP_SNAPSHOT_BOOKING_ENABLED=true`; the code default is false.)
   same look at its drain-log rows as before a reap, so no hold outlives the
   life the authorization gave it while its lease is renewed.
 - **Once the lease is draining,** the auditor publishes ticks, each carrying
-  its time (§4.8). A hold with no terminal is reaped at the first tick past
-  its deadline, as of that point in the log, plus the grace.
-  - Ticks are published only after a deadline plus the grace, and the grace
-    is longer than twice the skew allowance.
-  - So a heartbeat acknowledged before its deadline is received before any
-    tick that could reap it, and a renewed stream is never reaped.
+  its time (§4.8). Once S is stored, a hold with no terminal is reaped when a
+  tick is applied whose time is past its deadline, as of that point in the log,
+  plus the grace. A terminal in the drain log by then wins.
+  - The grace is longer than twice the skew allowance. So a heartbeat
+    acknowledged before its deadline is received before any tick that could
+    reap it, and a renewed stream is never reaped.
 
 **Decision 70 stays.** When the snapshot wins, a later settle or refund
 charges nothing more.
@@ -1256,9 +1256,10 @@ by the first-terminal rule.
 **Close.**
 
 - The auditor closes a draining lease only after applying a tick that it
-  published once the drain's end condition held. Everything published before
-  that tick has then been applied, including terminals for holds the auditor
-  never saw, but for a record that was lost (Retention, below).
+  published once the drain's end condition held. Every owner record up to S has
+  then been applied, and the drain log as far as the auditor has read it,
+  including terminals for holds the auditor never saw. A record that was lost
+  has not (Retention, below).
 - The close transaction also reads the lease's drain log beyond what the
   auditor has applied. If it finds a row, it aborts, and the auditor applies
   the row first. An append checks, in its own transaction, that the lease is
@@ -1276,8 +1277,8 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
 - A lease whose records wait undelivered stays reserved, and nothing is
   released from it, for as long as Pub/Sub keeps the records: 31 days. That
   covers a region whose Pub/Sub is down and a stopped auditor.
-- The archive subscription copies every record to Cloud Storage on its own, so
-  what a stopped auditor has not read is there too.
+- The archive subscription copies the records to Cloud Storage on its own, so a
+  stopped auditor does not keep them from being there.
 - A lease whose owner sequence numbers show a gap does not close by the
   ordinary path. It stays reserved, and an operator refills it from the
   archive with `fastpathctl refill` (W2b).
@@ -1332,8 +1333,9 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     and the files keep no order between messages. So a refill reads every file
     whose name's time is from `granted_at`, less that duration and a margin, to
     the sample, plus a margin, and stops at nothing sooner: the highest number
-    is known only when all of them are read. The margins cover the clocks of
-    Pub/Sub's servers.
+    is known only when all of them are read. The margins here and above cover the
+    clocks of Pub/Sub's servers, and the whole seconds that the metric counts
+    in.
   - A refill reads the archive's bucket and the subscription's metric. The
     nodes' account can read neither, and gets no such right: an operator runs
     it.
@@ -1342,14 +1344,14 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   had seven days until v45.)
 - **Two kinds of record are lost to the auditor:** one that waited longer than
   31 days, and one that it cannot decode, which it passes over with an alert.
-  If a later record of the lease comes, there is a gap, and the lease stops. If
-  none does, the lease looks like one whose owner wrote nothing more: the next
-  tick stores S below the lost record, and the lease closes without its charge,
-  though the owner may have answered it as settled.
+  If a later record of the lease is delivered before S is stored, there is a
+  gap, and the lease stops. If none is, the lease looks like one whose owner
+  wrote nothing more: the fence tick stores S below the lost record, and the
+  lease closes without its charge, though the owner may have answered it as
+  settled.
   - The first kind has no alert of its own. The lag alerts are meant to come
-    long before. Once an auditor, or a region's Pub/Sub, has been down so long
-    that a record may have expired, an operator looks at the region's open and
-    draining leases before an auditor runs there again.
+    long before. When a record may have expired unread, an operator looks at the
+    region's open and draining leases before an auditor runs there again.
   - The second kind is why a new field takes two releases
     (`docs/runbooks/fastpath-deploy.md`).
 
