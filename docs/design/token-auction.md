@@ -1832,7 +1832,8 @@ the runs during that day are the signal, so a pause whose lines continue to
 the end of its day was not announced.
 
 `offer_paused` is true when the offer was paused for errors as the answer was
-built, whether this report did it or an earlier one. A grant that does not
+built, whether this report did it or an earlier one, and also when the offer
+is live but its provider is in a cooldown that another of its offers started. A grant that does not
 exist, that nobody has claimed or that was last claimed by another gateway
 is 404; the route checks only that the grant was last claimed by the
 reporting gateway, so a report for a grant the gateway has already settled,
@@ -1991,8 +1992,8 @@ gateway repository's design.
   connection pool, the index level a round clears against, and the
   minute tick (a round per grade, the sweep of lapsed grants, a pass of
   the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
-  entry points, which apply the schema and run one tick and the pause emails
-  still owed. `round_worker.py`: the process that does the latter every
+  entry points, which apply the schema and run one tick and, when they are on,
+  the pause emails still owed. `round_worker.py`: the process that does the latter every
   minute.
 - The gateway's side (see "The gateway contract"):
   `routes/internal/auction.py`, the eight internal routes;

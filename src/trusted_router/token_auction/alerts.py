@@ -16,8 +16,8 @@ during an upgrade) and every other stop say the offer was turned off.
 
 When Pool pauses an offer for errors, the error names what the gateways
 reported (``PauseCause``): the HTTP statuses, the newest one, and whether a
-report said the provider's own upstream account rejected the request (the
-gateway sends that when the account is out of credit).
+report said the provider's own upstream account rejected the request (out of
+credit, or its credential refused).
 
 These errors have their own budget in ``sentry_config`` (named by the
 fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
@@ -71,7 +71,7 @@ class PauseCause:
     ``status_codes`` are the distinct HTTP statuses counted in the window,
     ``last_status_code`` the newest, and ``account_reports`` how many reports
     said the provider's own upstream account rejected the request
-    (``provider_account:`` details; today the gateway sends only out of credit).
+    (``provider_account:`` details).
     """
 
     status_codes: tuple[int, ...]

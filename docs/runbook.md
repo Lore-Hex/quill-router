@@ -2818,7 +2818,7 @@ checks that the book has not been put back to an earlier moment ("The fence",
 below) and that the rounds are not paused ("Stopping"), and does nothing else
 when either is so or when it cannot tell. It clears each grade, then lapses
 grants and drains the exchange's ledger outbox inside a 40 second budget, and
-then spends up to about 20 seconds on pause emails that are still owed.
+then, when pause emails are on, spends up to about 20 seconds on those owed.
 
 - `trusted-router-pool-rounds` is the rounds worker, which runs the rounds:
   a Cloud Run service of one instance that is always up, that nothing calls

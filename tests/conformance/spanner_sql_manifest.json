@@ -5992,10 +5992,6 @@
       "fingerprint": "6f97ebcc2f128bb860b9c25dbdcc187583a7b45aa5c3b6de5993b854da14f0fb",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
-    "token_auction.cooldown:constants:1": {
-      "fingerprint": "92a3dfb374ee1ce25c6ccedb3ed1f60c41c9a40c7cd237748de19819c1262405",
-      "reason": "PostgreSQL exchange-book read of the pause row an alert explains, by offer and live period; the pause-alert tests exercise it, failing and unusable rows included."
-    },
     "token_auction.cooldown:has_timed_pause:1": {
       "fingerprint": "1ff4d659af2514c412d64c4ed120f9b6cac870829ba1431d5f69819918e66d58",
       "reason": "PostgreSQL exchange-book read of the current pause under the offer lock; the manual-override and legacy pause tests exercise it."

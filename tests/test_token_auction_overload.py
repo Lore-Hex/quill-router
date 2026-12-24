@@ -2765,82 +2765,33 @@ def test_pg_a_failing_log_handler_never_stops_the_pause(env: _OverloadEnv) -> No
     assert current is not None and current.status is OfferStatus.PAUSED
 
 
-def test_pg_a_failing_warning_about_the_cause_never_stops_the_pause(
-    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from trusted_router.token_auction import cooldown
-
-    monkeypatch.setattr(
-        cooldown,
-        "PAUSE_CAUSE_SQL",
-        "SELECT no_such_column FROM auction_overload_pauses WHERE offer_id = %s",
-    )
-    monkeypatch.setattr(
-        cooldown.log, "handlers", [*cooldown.log.handlers, _RaisingHandler(level=logging.WARNING)]
-    )
+def test_pg_the_pause_has_committed_before_anything_is_logged(env: _OverloadEnv) -> None:
+    """A log sink that hangs can hold up the answer, never the pause."""
     offer, grant = _make_live_offer_and_claimed_grant(env.book)
     watch = _make_watch(env, threshold=1)
+    seen: list[tuple[str, OfferStatus | None]] = []
 
-    assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
-    current = env.book.get_offer(offer.offer_id)
-    assert current is not None and current.status is OfferStatus.PAUSED
-    assert len(_fetch_pauses(env.pool, offer.offer_id)) == 1
+    class _Looks(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            # On another connection, so it sees only what has been committed.
+            current = env.book.get_offer(offer.offer_id)
+            seen.append((record.getMessage().split(" ")[0], current and current.status))
 
+    target = logging.getLogger("trusted_router.token_auction")
+    handler = _Looks(level=logging.INFO)
+    level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        assert watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=502
+        ).offer_paused
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(level)
 
-@pytest.mark.parametrize("broken", ["unparsable row", "status out of range", "failing read"])
-def test_pg_an_unreadable_cause_never_stops_the_pause(
-    env: _OverloadEnv,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    broken: str,
-) -> None:
-    from trusted_router.token_auction import alerts, cooldown
-
-    messages: list[str] = []
-
-    def capture(
-        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
-    ) -> bool:
-        messages.append(
-            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
-        )
-        return True
-
-    monkeypatch.setattr(alerts, "_send", capture)
-    if broken in ("unparsable row", "status out of range"):
-        # No check constrains status_codes, so a row the reader cannot use is possible.
-        codes = ("5o2",) if broken == "unparsable row" else (-1, 999)
-        monkeypatch.setattr(
-            OverloadWatch,
-            "_count_window_reports",
-            lambda self, conn, offer_id, resume_event_id: (1, codes, 502, 0),
-        )
-    else:
-        # An error inside the database: only the savepoint is rolled back.
-        monkeypatch.setattr(
-            cooldown,
-            "PAUSE_CAUSE_SQL",
-            "SELECT no_such_column FROM auction_overload_pauses WHERE offer_id = %s",
-        )
-    offer, grant = _make_live_offer_and_claimed_grant(env.book)
-    watch = _make_watch(env, threshold=1)
-
-    with caplog.at_level(logging.WARNING, logger=cooldown.log.name):
-        assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
-
-    current = env.book.get_offer(offer.offer_id)
-    assert current is not None and current.status is OfferStatus.PAUSED
-    assert len(_fetch_pauses(env.pool, offer.offer_id)) == 1
-    # The alert still goes out, without the cause it could not read.
-    assert messages == [
-        f"Pool offer turned off: {offer.provider} {offer.model} ({offer.grade}) "
-        "is paused by Pool after an upstream error"
-    ]
-    assert [
-        r.getMessage().split(" error_type=")[0]
-        for r in caplog.records
-        if r.name == cooldown.log.name
-    ] == [f"auction_cooldown.pause_cause_unreadable offer_id={offer.offer_id}"]
+    assert "auction_overload.report" in [line for line, _ in seen]
+    assert {status for _, status in seen} == {OfferStatus.PAUSED}
 
 
 def test_pg_pause_records_sorted_distinct_status_codes_and_last_status(
@@ -2992,11 +2943,11 @@ def test_pg_withdrawn_between_count_and_pause_returns_false_without_announcing(
     pause_attempts = 0
 
     def refuse_pause(
-        self: AuctionBook, offer_id: str, *, paused_for: str = "", only_if: Any = None
+        self: AuctionBook, offer_id: str, *, paused_for: str = "", only_if: Any = None, cause: Any = None
     ) -> Offer:
         nonlocal pause_attempts
         pause_attempts += 1
-        _ = only_if
+        _ = only_if, cause
         raise RuleError(f"withdrawn offer {offer_id!r} cannot be paused")
 
     monkeypatch.setattr(AuctionBook, "pause_offer", refuse_pause)
@@ -3473,6 +3424,7 @@ def test_pg_stale_pause_after_resume_interleaving_leaves_offer_live_with_one_pau
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal interleaved
             if not interleaved:
@@ -3492,6 +3444,7 @@ def test_pg_stale_pause_after_resume_interleaving_leaves_offer_live_with_one_pau
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _InterleavingBook(env.book)
@@ -3555,6 +3508,7 @@ def test_pg_pause_offer_failure_leaves_no_pause_row_and_next_report_pauses(
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal should_fail
             if should_fail:
@@ -3564,6 +3518,7 @@ def test_pg_pause_offer_failure_leaves_no_pause_row_and_next_report_pauses(
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _FailOnceBook(env.book)
@@ -4346,6 +4301,7 @@ def test_pg_provider_pause_or_withdraw_between_report_and_pause_leaves_no_pause_
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal pause_calls
             pause_calls += 1
@@ -4361,6 +4317,7 @@ def test_pg_provider_pause_or_withdraw_between_report_and_pause_leaves_no_pause_
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _ProviderActionBeforePauseBook(env.book)

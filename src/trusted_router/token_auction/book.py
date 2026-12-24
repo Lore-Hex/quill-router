@@ -72,7 +72,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from trusted_router.token_auction import cooldown
-from trusted_router.token_auction.alerts import report_offer_turned_off
+from trusted_router.token_auction.alerts import PauseCause, report_offer_turned_off
 from trusted_router.token_auction.clearing import Ask, Bid, Clearing, clear, clear_solo
 from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
@@ -1923,6 +1923,7 @@ class AuctionBook:
         *,
         paused_for: str = "",
         only_if: Callable[[psycopg.Connection[Any], Offer], bool] | None = None,
+        cause: Callable[[], PauseCause | None] | None = None,
     ) -> Offer:
         """Pause an offer (by provider with ``paused_for=''`` or exchange for overload errors).
 
@@ -1939,8 +1940,8 @@ class AuctionBook:
         pause commits (``alerts.report_offer_turned_off``). It calls an error
         pause a cooldown only when, inside this transaction, the offer has a
         dated pause for its current live period (``cooldown.has_timed_pause``,
-        written by the overload watch's ``only_if``), and names the HTTP
-        statuses that pause row records (``cooldown.pause_cause``).
+        written by the overload watch's ``only_if``). ``cause`` is asked after
+        the commit for what the error says the gateways reported.
         """
         _require_identifier(offer_id, "offer_id")
         _require_free_text(paused_for, "paused_for")
@@ -2004,12 +2005,9 @@ class AuctionBook:
             timed_cooldown = paused_for == OFFER_PAUSED_FOR_ERRORS and cooldown.has_timed_pause(
                 conn, offer_id
             )
-            cause = (
-                cooldown.pause_cause(conn, offer_id)
-                if paused_for == OFFER_PAUSED_FOR_ERRORS
-                else None
-            )
-        report_offer_turned_off(offer, paused, timed_cooldown=timed_cooldown, cause=cause)
+        report_offer_turned_off(
+            offer, paused, timed_cooldown=timed_cooldown, cause=cause() if cause else None
+        )
         return paused
 
     def suspend_offer(self, offer_id: str) -> Offer:
