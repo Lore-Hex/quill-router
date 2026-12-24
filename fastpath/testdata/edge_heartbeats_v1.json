@@ -1,4 +1,21 @@
 {
+ "body_read_timeout": {
+  "request_headers": {
+   "X-Request-Id": "hb-42"
+  },
+  "response_body": "{\"error\":{\"code\":408,\"message\":\"Request body timed out\",\"type\":\"bad_request\",\"source\":\"router\"}}",
+  "response_headers": {
+   "connection": "close",
+   "content-length": "96",
+   "content-type": "application/json",
+   "referrer-policy": "strict-origin-when-cross-origin",
+   "strict-transport-security": "max-age=63072000; includeSubDomains",
+   "x-content-type-options": "nosniff",
+   "x-frame-options": "SAMEORIGIN",
+   "x-trustedrouter-request-id": "hb-42"
+  },
+  "status": 408
+ },
  "generator": "scripts/fastpath/edge_heartbeat_vectors.py",
  "hash_cases": [
   {
@@ -2528,7 +2545,7 @@
       "canonical_hash": "8abe935c65015b9a823d5739c6a5fc80c985e920d7e279a308b3be3dc0d6ac31",
       "cap_micro": 10000,
       "clamped_running": 104,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -2555,7 +2572,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":104}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":104}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -2570,7 +2587,7 @@
       "status": 200
      },
      "name": "seq2_growing_under_estimate_unclamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "8abe935c65015b9a823d5739c6a5fc80c985e920d7e279a308b3be3dc0d6ac31",
@@ -2802,7 +2819,7 @@
       "canonical_hash": "b72a0bd5e371364be5eaa2149d235bd0b70cf2dd4103f62981dca1048f68eab1",
       "cap_micro": 200,
       "clamped_running": 200,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -2829,7 +2846,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":200,\"running_micro\":213}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":200,\"running_micro\":213}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -2844,7 +2861,7 @@
       "status": 200
      },
      "name": "seq2_overrun_clamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "b72a0bd5e371364be5eaa2149d235bd0b70cf2dd4103f62981dca1048f68eab1",
@@ -2954,7 +2971,7 @@
       "status": 409
      },
      "name": "seq4_exceeds_monetary_ceiling",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": false,
       "canonical_hash": "21e9996b3b320fa3dabfc3a47e5631967abe9e2c2bc1ed554ef9ba269cf51730",
@@ -3113,7 +3130,7 @@
       "canonical_hash": "3ff3ef3ad44d6d56fc29489d1eed5036c0787f478ad2bb17431e9a6ea7038a77",
       "cap_micro": 140,
       "clamped_running": 114,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -3140,7 +3157,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":140,\"running_micro\":114}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":140,\"running_micro\":114}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -3155,7 +3172,7 @@
       "status": 200
      },
      "name": "seq2_fallback_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "3ff3ef3ad44d6d56fc29489d1eed5036c0787f478ad2bb17431e9a6ea7038a77",
@@ -3420,7 +3437,7 @@
       "canonical_hash": "ea2a5648be6fbb66b3c5951c5a312eff410c6bb326bde481979a0c8d79dd8351",
       "cap_micro": 10000,
       "clamped_running": 144,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -3447,7 +3464,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":144}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":144}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -3462,7 +3479,7 @@
       "status": 200
      },
      "name": "seq2_step2_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "ea2a5648be6fbb66b3c5951c5a312eff410c6bb326bde481979a0c8d79dd8351",
@@ -3489,7 +3506,7 @@
       "canonical_hash": "8a90f4e45f862f2da8d66322f338143b8bb4e794f685ac69f81f8cb297236661",
       "cap_micro": 10000,
       "clamped_running": 224,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -3516,7 +3533,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":224}",
+      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":224}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -3531,7 +3548,7 @@
       "status": 200
      },
      "name": "seq4_step3_gap_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "8a90f4e45f862f2da8d66322f338143b8bb4e794f685ac69f81f8cb297236661",
@@ -3865,7 +3882,7 @@
       "canonical_hash": "c9fde3c88f64b5d3cdd861d5214f6b52b6fed134bf11381f9a31a9bb9e6631af",
       "cap_micro": 10000,
       "clamped_running": 104,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -3892,7 +3909,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":104}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":104}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -3907,7 +3924,7 @@
       "status": 200
      },
      "name": "seq2_initial",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "c9fde3c88f64b5d3cdd861d5214f6b52b6fed134bf11381f9a31a9bb9e6631af",
@@ -3934,7 +3951,7 @@
       "canonical_hash": "c9fde3c88f64b5d3cdd861d5214f6b52b6fed134bf11381f9a31a9bb9e6631af",
       "cap_micro": 10000,
       "clamped_running": 104,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -3961,7 +3978,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":104}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":104}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -3976,7 +3993,7 @@
       "status": 200
      },
      "name": "seq2_replay",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "c9fde3c88f64b5d3cdd861d5214f6b52b6fed134bf11381f9a31a9bb9e6631af",
@@ -4277,7 +4294,7 @@
       "canonical_hash": "fd5796c5e68fe55463638fcd6a021ee5db2832e76b8c3e73ad91768fd77b6399",
       "cap_micro": 10000,
       "clamped_running": 519,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -4304,7 +4321,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":519}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":519}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -4319,7 +4336,7 @@
       "status": 200
      },
      "name": "seq2_growing_under_estimate_unclamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "fd5796c5e68fe55463638fcd6a021ee5db2832e76b8c3e73ad91768fd77b6399",
@@ -4551,7 +4568,7 @@
       "canonical_hash": "4b9b153b3d183d471ba8eea6669d9839a0b7b839f0a0af06cdecaa7007eba441",
       "cap_micro": 1050,
       "clamped_running": 1050,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -4578,7 +4595,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":1050,\"running_micro\":1079}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":1050,\"running_micro\":1079}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -4593,7 +4610,7 @@
       "status": 200
      },
      "name": "seq2_overrun_clamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "4b9b153b3d183d471ba8eea6669d9839a0b7b839f0a0af06cdecaa7007eba441",
@@ -4703,7 +4720,7 @@
       "status": 409
      },
      "name": "seq4_exceeds_monetary_ceiling",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": false,
       "canonical_hash": "93998272fb19a14c2aa9814e5ce057888dc2878a07dc561b1f2cbfcb969d583d",
@@ -4862,7 +4879,7 @@
       "canonical_hash": "9babd60af2c89fec99899b1c430f2d286ba428e9ed3d79d64ab1b570ac7b2701",
       "cap_micro": 800,
       "clamped_running": 594,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -4889,7 +4906,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":800,\"running_micro\":594}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":800,\"running_micro\":594}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -4904,7 +4921,7 @@
       "status": 200
      },
      "name": "seq2_fallback_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9babd60af2c89fec99899b1c430f2d286ba428e9ed3d79d64ab1b570ac7b2701",
@@ -5169,7 +5186,7 @@
       "canonical_hash": "9393f8fb3b889b2bdcacd78f5947324989d58c76b753950cf6701da13056ce4d",
       "cap_micro": 10000,
       "clamped_running": 749,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -5196,7 +5213,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":749}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":749}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -5211,7 +5228,7 @@
       "status": 200
      },
      "name": "seq2_step2_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9393f8fb3b889b2bdcacd78f5947324989d58c76b753950cf6701da13056ce4d",
@@ -5238,7 +5255,7 @@
       "canonical_hash": "28cd54be8dfff802a54b18ca8ddf96950182663356e16217bc3570f0cbe0a44c",
       "cap_micro": 10000,
       "clamped_running": 1124,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -5265,7 +5282,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":1124}",
+      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":1124}",
       "response_headers": {
        "content-length": "94",
        "content-type": "application/json",
@@ -5280,7 +5297,7 @@
       "status": 200
      },
      "name": "seq4_step3_gap_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "28cd54be8dfff802a54b18ca8ddf96950182663356e16217bc3570f0cbe0a44c",
@@ -5614,7 +5631,7 @@
       "canonical_hash": "9f2459a40386f7dc2abce04e6f66539034d5491a49575b2959a019a14f496e52",
       "cap_micro": 10000,
       "clamped_running": 519,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -5641,7 +5658,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":519}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":519}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -5656,7 +5673,7 @@
       "status": 200
      },
      "name": "seq2_initial",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9f2459a40386f7dc2abce04e6f66539034d5491a49575b2959a019a14f496e52",
@@ -5683,7 +5700,7 @@
       "canonical_hash": "9f2459a40386f7dc2abce04e6f66539034d5491a49575b2959a019a14f496e52",
       "cap_micro": 10000,
       "clamped_running": 519,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -5710,7 +5727,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":519}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":519}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -5725,7 +5742,7 @@
       "status": 200
      },
      "name": "seq2_replay",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9f2459a40386f7dc2abce04e6f66539034d5491a49575b2959a019a14f496e52",
@@ -6026,7 +6043,7 @@
       "canonical_hash": "8c33989125f81c877b49ea89840466b874f0849b3c714366a1936937bdbb6ac7",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -6053,7 +6070,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -6068,7 +6085,7 @@
       "status": 200
      },
      "name": "seq2_growing_under_estimate_unclamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "8c33989125f81c877b49ea89840466b874f0849b3c714366a1936937bdbb6ac7",
@@ -6300,7 +6317,7 @@
       "canonical_hash": "e623ea4af5cba288e5a2a7f3eab581002960e45760f02fb4de76e17436bdd93f",
       "cap_micro": 1050,
       "clamped_running": 1050,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -6327,7 +6344,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":1050,\"running_micro\":1133}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":1050,\"running_micro\":1133}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -6342,7 +6359,7 @@
       "status": 200
      },
      "name": "seq2_overrun_clamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "e623ea4af5cba288e5a2a7f3eab581002960e45760f02fb4de76e17436bdd93f",
@@ -6452,7 +6469,7 @@
       "status": 409
      },
      "name": "seq4_exceeds_monetary_ceiling",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": false,
       "canonical_hash": "7f6d9b2163a10968138f67879aec280520f0ae6e7dc58c973bcf913b485e8612",
@@ -6611,7 +6628,7 @@
       "canonical_hash": "90089c65ba51f40a9a4c673ad72397706bacc012be750c23537e6e2a53182db7",
       "cap_micro": 800,
       "clamped_running": 634,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -6638,7 +6655,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":800,\"running_micro\":634}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":800,\"running_micro\":634}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -6653,7 +6670,7 @@
       "status": 200
      },
      "name": "seq2_fallback_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "90089c65ba51f40a9a4c673ad72397706bacc012be750c23537e6e2a53182db7",
@@ -6918,7 +6935,7 @@
       "canonical_hash": "5dac114b134c9419d9f6a22a9915a4a1430577eae8fcb051e48b887c29348364",
       "cap_micro": 10000,
       "clamped_running": 803,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -6945,7 +6962,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":803}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":803}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -6960,7 +6977,7 @@
       "status": 200
      },
      "name": "seq2_step2_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "5dac114b134c9419d9f6a22a9915a4a1430577eae8fcb051e48b887c29348364",
@@ -6987,7 +7004,7 @@
       "canonical_hash": "a301ebf2c15c87b52e2ba3d4caabadd9c015c61445816ba7a7206108ad0f74a6",
       "cap_micro": 10000,
       "clamped_running": 1178,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -7014,7 +7031,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":1178}",
+      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":1178}",
       "response_headers": {
        "content-length": "94",
        "content-type": "application/json",
@@ -7029,7 +7046,7 @@
       "status": 200
      },
      "name": "seq4_step3_gap_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "a301ebf2c15c87b52e2ba3d4caabadd9c015c61445816ba7a7206108ad0f74a6",
@@ -7363,7 +7380,7 @@
       "canonical_hash": "0f675163e92ce23a36b3256d0bd5d17fb766be401d7d78316b2ced3e52c294c3",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -7390,7 +7407,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -7405,7 +7422,7 @@
       "status": 200
      },
      "name": "seq2_initial",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "0f675163e92ce23a36b3256d0bd5d17fb766be401d7d78316b2ced3e52c294c3",
@@ -7432,7 +7449,7 @@
       "canonical_hash": "0f675163e92ce23a36b3256d0bd5d17fb766be401d7d78316b2ced3e52c294c3",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -7459,7 +7476,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -7474,7 +7491,7 @@
       "status": 200
      },
      "name": "seq2_replay",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "0f675163e92ce23a36b3256d0bd5d17fb766be401d7d78316b2ced3e52c294c3",
@@ -7775,7 +7792,7 @@
       "canonical_hash": "627cc094d9e0a3972a0710ba8e0ed93f031d91b47790ecd36c512d6ad605b4df",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -7802,7 +7819,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -7817,7 +7834,7 @@
       "status": 200
      },
      "name": "seq2_growing_under_estimate_unclamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "627cc094d9e0a3972a0710ba8e0ed93f031d91b47790ecd36c512d6ad605b4df",
@@ -8049,7 +8066,7 @@
       "canonical_hash": "292e86456cadc450dcdb33d73f8a9c2fb02133fbcefebe0b1af7dcc708dade3a",
       "cap_micro": 1050,
       "clamped_running": 1050,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -8076,7 +8093,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":1050,\"running_micro\":1133}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":1050,\"running_micro\":1133}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -8091,7 +8108,7 @@
       "status": 200
      },
      "name": "seq2_overrun_clamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "292e86456cadc450dcdb33d73f8a9c2fb02133fbcefebe0b1af7dcc708dade3a",
@@ -8201,7 +8218,7 @@
       "status": 409
      },
      "name": "seq4_exceeds_monetary_ceiling",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": false,
       "canonical_hash": "19b6f863ecf3eaabdd2eb43c1c519615a1e01df7dca172da65175d3a03968746",
@@ -8360,7 +8377,7 @@
       "canonical_hash": "9112992e58684d557008e5c08f410412f47f530fce38db3226b6b30edbda141c",
       "cap_micro": 800,
       "clamped_running": 634,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -8387,7 +8404,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":800,\"running_micro\":634}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":800,\"running_micro\":634}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -8402,7 +8419,7 @@
       "status": 200
      },
      "name": "seq2_fallback_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9112992e58684d557008e5c08f410412f47f530fce38db3226b6b30edbda141c",
@@ -8667,7 +8684,7 @@
       "canonical_hash": "88f6b7847737164bb27e88537bf5b50be95f31a64b5702c5a109a421b3bce990",
       "cap_micro": 10000,
       "clamped_running": 803,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -8694,7 +8711,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":803}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":803}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -8709,7 +8726,7 @@
       "status": 200
      },
      "name": "seq2_step2_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "88f6b7847737164bb27e88537bf5b50be95f31a64b5702c5a109a421b3bce990",
@@ -8736,7 +8753,7 @@
       "canonical_hash": "dc74ec3026c389b930b48ef0e603e4261b3294fa3c3723ba218d29a871645a74",
       "cap_micro": 10000,
       "clamped_running": 1178,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -8763,7 +8780,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":1178}",
+      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":1178}",
       "response_headers": {
        "content-length": "94",
        "content-type": "application/json",
@@ -8778,7 +8795,7 @@
       "status": 200
      },
      "name": "seq4_step3_gap_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "dc74ec3026c389b930b48ef0e603e4261b3294fa3c3723ba218d29a871645a74",
@@ -9112,7 +9129,7 @@
       "canonical_hash": "9f64b83fb7709a36a1214e22840b0d7ed5e47dfdf02d9f353769a2d1398325ee",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -9139,7 +9156,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -9154,7 +9171,7 @@
       "status": 200
      },
      "name": "seq2_initial",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9f64b83fb7709a36a1214e22840b0d7ed5e47dfdf02d9f353769a2d1398325ee",
@@ -9181,7 +9198,7 @@
       "canonical_hash": "9f64b83fb7709a36a1214e22840b0d7ed5e47dfdf02d9f353769a2d1398325ee",
       "cap_micro": 10000,
       "clamped_running": 559,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -9208,7 +9225,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":559}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":559}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -9223,7 +9240,7 @@
       "status": 200
      },
      "name": "seq2_replay",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "9f64b83fb7709a36a1214e22840b0d7ed5e47dfdf02d9f353769a2d1398325ee",
@@ -9524,7 +9541,7 @@
       "canonical_hash": "2bc54ffb4a9cd3d141f0fed19e95a23e9cd9c252b8e3dda1c2f3df792dcb241a",
       "cap_micro": 10000,
       "clamped_running": 525,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -9551,7 +9568,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":525}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":525}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -9566,7 +9583,7 @@
       "status": 200
      },
      "name": "seq2_growing_under_estimate_unclamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "2bc54ffb4a9cd3d141f0fed19e95a23e9cd9c252b8e3dda1c2f3df792dcb241a",
@@ -9798,7 +9815,7 @@
       "canonical_hash": "8040bea34f46e65bb7ae1b2b7c192aa4c890b0c6cb7794b1f0f6a9da78039baa",
       "cap_micro": 1050,
       "clamped_running": 1050,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -9825,7 +9842,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":1050,\"running_micro\":1088}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":1050,\"running_micro\":1088}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -9840,7 +9857,7 @@
       "status": 200
      },
      "name": "seq2_overrun_clamped",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "8040bea34f46e65bb7ae1b2b7c192aa4c890b0c6cb7794b1f0f6a9da78039baa",
@@ -9950,7 +9967,7 @@
       "status": 409
      },
      "name": "seq4_exceeds_monetary_ceiling",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": false,
       "canonical_hash": "8a4877ec1c12a67773b8fb339de5961061105735e7ba5b6650358d22c346983d",
@@ -10109,7 +10126,7 @@
       "canonical_hash": "1e1ee899736ca1dabf6432e16996f7660866a0135ab0d59910682f7c0ae25f5c",
       "cap_micro": 800,
       "clamped_running": 600,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -10136,7 +10153,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":800,\"running_micro\":600}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":800,\"running_micro\":600}",
       "response_headers": {
        "content-length": "91",
        "content-type": "application/json",
@@ -10151,7 +10168,7 @@
       "status": 200
      },
      "name": "seq2_fallback_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "1e1ee899736ca1dabf6432e16996f7660866a0135ab0d59910682f7c0ae25f5c",
@@ -10416,7 +10433,7 @@
       "canonical_hash": "d41d18bb0d15ff4c2c381d338694c5ffb036dc3c7106e2f74ce6119b50b1f7e2",
       "cap_micro": 10000,
       "clamped_running": 758,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -10443,7 +10460,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":758}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":758}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -10458,7 +10475,7 @@
       "status": 200
      },
      "name": "seq2_step2_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "d41d18bb0d15ff4c2c381d338694c5ffb036dc3c7106e2f74ce6119b50b1f7e2",
@@ -10485,7 +10502,7 @@
       "canonical_hash": "bc76ac07f83ffc52c3b606a6fd7b021b7cdbe87e931b54612d564fd6ba4d028f",
       "cap_micro": 10000,
       "clamped_running": 1133,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -10512,7 +10529,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":1133}",
+      "response_body": "{\"accepted\":true,\"seq\":4,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":1133}",
       "response_headers": {
        "content-length": "94",
        "content-type": "application/json",
@@ -10527,7 +10544,7 @@
       "status": 200
      },
      "name": "seq4_step3_gap_growing",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "bc76ac07f83ffc52c3b606a6fd7b021b7cdbe87e931b54612d564fd6ba4d028f",
@@ -10861,7 +10878,7 @@
       "canonical_hash": "75fc5448cf24445425b66ab0a41006d43e040c9a64d3e2d9f32e9a4a5a5ca2f3",
       "cap_micro": 10000,
       "clamped_running": 525,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -10888,7 +10905,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":525}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":525}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -10903,7 +10920,7 @@
       "status": 200
      },
      "name": "seq2_initial",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "75fc5448cf24445425b66ab0a41006d43e040c9a64d3e2d9f32e9a4a5a5ca2f3",
@@ -10930,7 +10947,7 @@
       "canonical_hash": "75fc5448cf24445425b66ab0a41006d43e040c9a64d3e2d9f32e9a4a5a5ca2f3",
       "cap_micro": 10000,
       "clamped_running": 525,
-      "expires_at_ms": 1791979500123,
+      "expires_at_ms": 1791979500456,
       "owner_ask": {
        "basis": "",
        "counts": {
@@ -10957,7 +10974,7 @@
       },
       "reason": "",
       "refusal_by": "",
-      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":525}",
+      "response_body": "{\"accepted\":true,\"seq\":2,\"expires_at_ms\":1791979500456,\"cap_micro\":10000,\"running_micro\":525}",
       "response_headers": {
        "content-length": "93",
        "content-type": "application/json",
@@ -10972,7 +10989,7 @@
       "status": 200
      },
      "name": "seq2_replay",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "75fc5448cf24445425b66ab0a41006d43e040c9a64d3e2d9f32e9a4a5a5ca2f3",
@@ -11242,7 +11259,7 @@
       "status": 409
      },
      "name": "seq2_first_heartbeat_gap",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "b0dfdc730eca29ba41fd68721ffcd4238ac00f4903a820886943cfea2b6fcbb2",
@@ -11443,7 +11460,7 @@
       "status": 409
      },
      "name": "seq2_usage_regression_owner_refusal",
-     "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+     "owner_deadline": "2026-10-14T12:05:00.456789123Z",
      "pre_owner": {
       "accepted": true,
       "canonical_hash": "2eeb8c1dfecf3ced2709e3b2c207ed20e18c2187ea3ecc6b78e991e26c48dd80",
@@ -17090,7 +17107,7 @@
     "canonical_hash": "5899737eb7f67d3da40e14e48d1b50ed875a6596ef8c556a257f8be336f1c718",
     "cap_micro": 1000,
     "clamped_running": 150,
-    "expires_at_ms": 1791979500123,
+    "expires_at_ms": 1791979500456,
     "owner_ask": {
      "basis": "{\"app_markup_basis_points\":0,\"authorization_id\":\"gwa-v-deadline-floor\",\"boot\":\"Ym9vdC1tYWRlLXVw\",\"endpoint_id\":\"openai/gpt-made-up@openai/prepaid\",\"estimate\":1000,\"key_hash\":\"key-made-up\",\"model_id\":\"openai/gpt-made-up\",\"price\":{\"endpoint_id\":\"openai/gpt-made-up@openai/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[]},\"pricing_snapshot_sha256\":\"7c54b5208b8e30bbc0a0a2bb55189ab3fd962565062ff496aab96684980c74c7\",\"provider\":\"openai\",\"receipt_fee_basis_points\":0,\"stage_d_max_output_tokens\":100,\"stage_d_prompt_tokens\":100,\"v\":1,\"workspace_id\":\"ws-made-up\"}",
      "counts": {
@@ -17117,7 +17134,7 @@
     },
     "reason": "",
     "refusal_by": "",
-    "response_body": "{\"accepted\":true,\"seq\":1,\"expires_at_ms\":1791979500123,\"cap_micro\":1000,\"running_micro\":150}",
+    "response_body": "{\"accepted\":true,\"seq\":1,\"expires_at_ms\":1791979500456,\"cap_micro\":1000,\"running_micro\":150}",
     "response_headers": {
      "content-length": "92",
      "content-type": "application/json",
@@ -17133,7 +17150,7 @@
    },
    "heartbeat_enabled": true,
    "name": "accept_deadline_above_half_millisecond",
-   "owner_deadline": "2026-10-14T12:05:00.123789456Z",
+   "owner_deadline": "2026-10-14T12:05:00.456789123Z",
    "request_body": "{\"authorization_id\":\"gwa-v-deadline-floor\",\"seq\":1,\"started_at_ms\":1791979200000,\"selected_endpoint_id\":\"openai/gpt-made-up@openai/prepaid\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25},\"elapsed_ms\":1000,\"stream\":true}",
    "request_headers": {
     "X-Request-Id": "hb-accept_deadline_above_half_millisecond"

@@ -309,10 +309,7 @@ func settleRowsEqual(a, b store.SettleRow) bool {
 		nullStringEqual(a.LeaseID, b.LeaseID)
 }
 
-// observeAnswerForCache reads Python's answer when the edge ends its own
-// verdict early so cache eviction on a finished stream or retry still runs.
-func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
-	a := h.waitAnswer(job)
+func (h *heartbeats) forgetRowFromAnswer(a heartbeatAnswer, authID string) {
 	if a.missing || !a.complete {
 		h.cache.forget(authID)
 		return
@@ -326,6 +323,12 @@ func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
 	if shouldForgetRow(a, py) {
 		h.cache.forget(authID)
 	}
+}
+
+// observeAnswerForCache reads Python's answer when the edge ends its own
+// verdict early so cache eviction on a finished stream or retry still runs.
+func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
+	h.forgetRowFromAnswer(h.waitAnswer(job), authID)
 }
 
 func (h *heartbeats) compare(job *heartbeatJob) {
@@ -402,7 +405,12 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 			Status: http.StatusServiceUnavailable,
 			Reason: edgeheartbeat.ReasonHeartbeatsDisabled,
 		}
-		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false, false)
+		heldBackWouldPass := false
+		if job.req.heldBack && (job.edge == nil || job.preRow == nil ||
+			!job.edge.mayAnswerHeartbeat(h.clock(), job.preRow.WorkspaceID, false, job.pol.AsyncSettle.TypedRecords)) {
+			heldBackWouldPass = true
+		}
+		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false, heldBackWouldPass)
 		return
 	}
 
@@ -493,17 +501,12 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	// held_back.same toward the rollout reference threshold.
 	heldBackWouldPass := false
 	if job.req.heldBack {
-		if (job.hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found) || !job.policy.freshAt(now) {
+		if (job.hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found) ||
+			!job.policy.freshAt(now) ||
+			(!verdict.Accepted && job.preRowFromCache && verdict.NeedsOpenRow) ||
+			job.edge == nil || row == nil ||
+			!job.edge.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
 			heldBackWouldPass = true
-		} else if !verdict.Accepted {
-			if job.preRowFromCache && verdict.NeedsOpenRow {
-				heldBackWouldPass = true
-			}
-		} else if job.edge != nil && row != nil {
-			cur := job.edge.heldPolicy()
-			if !cur.freshAt(now) || !cur.policy.AnswersHeartbeats(row.WorkspaceID) {
-				heldBackWouldPass = true
-			}
 		}
 	}
 

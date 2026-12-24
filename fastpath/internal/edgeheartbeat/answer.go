@@ -89,6 +89,9 @@ func (r Reply) WriteHeaders(hdr http.Header, requestID string) {
 	if r.RefusalBy != "" {
 		hdr.Set(RefusalByHeader, r.RefusalBy)
 	}
+	if r.Connection != "" {
+		hdr.Set("Connection", r.Connection)
+	}
 }
 
 // Reply is the HTTP status, extra headers, and JSON body that the edge writes
@@ -97,6 +100,7 @@ type Reply struct {
 	Status     int
 	RetryAfter string
 	RefusalBy  string
+	Connection string
 	Body       []byte
 }
 
@@ -210,6 +214,31 @@ func AcceptReply(seq, expiresAtMS, capMicro int64, runningMicro *big.Int) (Reply
 		return Reply{}, err
 	}
 	return Reply{Status: http.StatusOK, Body: body}, nil
+}
+
+// ErrorReply formats a standard router JSON error answer in Python's exact key
+// order (errors.py, error_body), optionally closing the HTTP/1 connection.
+func ErrorReply(status int, message, errorType string, closeConn bool) (Reply, error) {
+	body, err := pyjson.Dumps(pyjson.Object{
+		{Key: "error", Value: pyjson.Object{
+			{Key: "code", Value: int64(status)},
+			{Key: "message", Value: message},
+			{Key: "type", Value: errorType},
+			{Key: "source", Value: "router"},
+		}},
+	}, pyjson.Options{SortKeys: false, EnsureASCII: false})
+	if err != nil {
+		return Reply{}, err
+	}
+	conn := ""
+	if closeConn {
+		conn = "close"
+	}
+	return Reply{
+		Status:     status,
+		Connection: conn,
+		Body:       body,
+	}, nil
 }
 
 // RefusalReply formats the status, headers, and JSON error body for a refused

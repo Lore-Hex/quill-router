@@ -100,7 +100,7 @@ CREATED_AT = "2026-10-14T12:00:00Z"
 END_OF_LIFE = "2026-10-14T14:00:00Z"
 STARTED_AT_MS = 1791979200000
 DEADLINE = "2026-10-14T12:05:00.123456789Z"
-DEADLINE_ABOVE_HALF_MS = "2026-10-14T12:05:00.123789456Z"
+DEADLINE_ABOVE_HALF_MS = "2026-10-14T12:05:00.456789123Z"
 # Headers added per request by HTTP servers (not the ASGI app) that vary with wall clock.
 OMITTED_RESPONSE_HEADERS: tuple[str, ...] = ("date",)
 INTERNAL_TOKEN = "internal-token-made-up"  # noqa: S105 - synthetic test token
@@ -2448,11 +2448,88 @@ def _build_stream_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _build_body_read_timeout() -> dict[str, Any]:
+    """Drive Python's real HTTP middleware stack for a stalled upload 408 with
+    X-Request-Id, advancing the loop clock instead of waiting in real time."""
+    req_id = "hb-42"
+    app = _create_app(_settings())
+    timeout_seconds = float(Settings.model_fields["request_body_read_timeout_seconds"].default)
+
+    async def _drive() -> tuple[int, bytes, list[tuple[bytes, bytes]]]:
+        loop = asyncio.get_running_loop()
+        now = 100.0
+        calls = 0
+        status = 0
+        raw_headers: list[tuple[bytes, bytes]] = []
+        chunks: list[bytes] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal calls, now
+            calls += 1
+            if calls == 1:
+                now += timeout_seconds + 1.0
+                return {"type": "http.request", "body": b"{", "more_body": True}
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            nonlocal status, raw_headers
+            if message["type"] == "http.response.start":
+                status = int(message["status"])
+                raw_headers = list(message.get("headers") or ())
+            elif message["type"] == "http.response.body":
+                chunks.append(bytes(message.get("body") or b""))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/internal/gateway/heartbeat",
+            "raw_path": b"/internal/gateway/heartbeat",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"100"),
+                (b"x-trustedrouter-internal-token", INTERNAL_TOKEN.encode("ascii")),
+                (b"x-request-id", req_id.encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        }
+        with mock.patch.object(loop, "time", lambda: now):
+            await app(scope, receive, send)
+        return status, b"".join(chunks), raw_headers
+
+    status, raw_body, raw_headers = _App._loop.run_until_complete(_drive())
+    headers: dict[str, str] = {}
+    for raw_name, raw_value in raw_headers:
+        name = raw_name.decode("latin-1").lower()
+        if name in OMITTED_RESPONSE_HEADERS:
+            continue
+        assert name not in headers, f"duplicate response header {name}"
+        headers[name] = raw_value.decode("latin-1")
+    assert status == 408, (status, raw_body, headers)
+    assert headers.get("content-type") == "application/json", headers
+    assert int(headers["content-length"]) == len(raw_body), (headers, len(raw_body))
+    assert headers.get("connection") == "close", headers
+    assert headers.get("x-trustedrouter-request-id") == req_id, headers
+    return {
+        "request_headers": {"X-Request-Id": req_id},
+        "status": status,
+        "response_body": raw_body.decode("utf-8"),
+        "response_headers": dict(sorted(headers.items())),
+    }
+
+
 def render() -> str:
     payload = {
         "generator": GENERATOR,
         "max_request_body_bytes": int(_settings().max_request_body_bytes),
         "omitted_response_headers": list(OMITTED_RESPONSE_HEADERS),
+        "body_read_timeout": _build_body_read_timeout(),
         "hash_cases": _build_hash_cases(),
         "verdict_cases": _build_verdict_cases(),
         "pure_cases": _build_pure_cases(),

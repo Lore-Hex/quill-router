@@ -362,7 +362,17 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     data: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert data["generator"] == "scripts/fastpath/edge_heartbeat_vectors.py"
     assert data["omitted_response_headers"] == ["date"]
-    assert data["max_request_body_bytes"] == Settings(_env_file=None).max_request_body_bytes
+    assert data["max_request_body_bytes"] == Settings.model_fields["max_request_body_bytes"].default
+    timeout_vec = data["body_read_timeout"]
+    assert timeout_vec["status"] == 408
+    assert timeout_vec["request_headers"] == {"X-Request-Id": "hb-42"}
+    assert timeout_vec["response_body"] == (
+        '{"error":{"code":408,"message":"Request body timed out","type":"bad_request","source":"router"}}'
+    )
+    timeout_headers = timeout_vec["response_headers"]
+    assert timeout_headers["connection"] == "close"
+    assert timeout_headers["x-trustedrouter-request-id"] == "hb-42"
+    assert int(timeout_headers["content-length"]) == len(timeout_vec["response_body"].encode("utf-8"))
 
     hash_names = [c["name"] for c in data["hash_cases"]]
     verdict_names = [c["name"] for c in data["verdict_cases"]]
@@ -413,6 +423,7 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
         "x-frame-options",
         "x-trustedrouter-request-id",
     }
+    assert required_middleware_headers <= set(timeout_headers), timeout_headers
     saw_verdict_above_half_ms = False
     for vc in data["verdict_cases"]:
         exp = vc["expect"]
@@ -1017,7 +1028,9 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     }
     owner_reasons: set[str] = set()
     saw_stream_above_half_ms = False
+    saw_distinct_stream_deadlines = False
     for sc in stream_cases:
+        accepted_deadlines_ms: set[int] = set()
         for step in sc["steps"]:
             exp = step["expect"]
             assert isinstance(exp["response_body"], str) and exp["response_body"], (sc["name"], step["name"])
@@ -1028,14 +1041,20 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
             assert isinstance(step["owner_deadline"], str) and step["owner_deadline"], (sc["name"], step["name"])
             if exp["accepted"]:
                 parsed_dl = dt.datetime.fromisoformat(step["owner_deadline"][:26] + "+00:00")
+                floored_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+                assert exp["expires_at_ms"] == floored_ms, (sc["name"], step["name"], step["owner_deadline"], exp["expires_at_ms"])
+                accepted_deadlines_ms.add(exp["expires_at_ms"])
                 if parsed_dl.microsecond % 1000 > 500:
                     saw_stream_above_half_ms = True
             if exp["accepted"] or exp["refusal_by"] == "owner":
                 assert isinstance(exp.get("owner_ask"), dict), (sc["name"], step["name"])
             if exp["refusal_by"] == "owner":
                 owner_reasons.add(exp["reason"])
+        if len(accepted_deadlines_ms) >= 2:
+            saw_distinct_stream_deadlines = True
     assert owner_reasons == fastpath_frontdoor.HOLD_RULES, owner_reasons
     assert saw_stream_above_half_ms, "stream_cases must include an accepted deadline above the half millisecond"
+    assert saw_distinct_stream_deadlines, "stream_cases must include at least one stream with distinct accepted deadline milliseconds"
 
 
 def test_vector_generator_uses_no_real_wait_or_worker_thread(
@@ -1366,8 +1385,8 @@ def _eval_go_duration_seconds(expr: str) -> float:
 
 def test_go_heartbeat_body_limit_matches_python_default() -> None:
     """Pin the Go edge and publisher heartbeat body limits to Python's default."""
-    py_limit = Settings(_env_file=None).max_request_body_bytes
-    assert py_limit == Settings.model_fields["max_request_body_bytes"].default
+    py_limit = Settings.model_fields["max_request_body_bytes"].default
+    assert type(py_limit) is int
     assert edge_policy_publisher.EDGE_HEARTBEAT_MAX_BODY_BYTES == py_limit
 
     hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
@@ -1379,8 +1398,8 @@ def test_go_heartbeat_body_limit_matches_python_default() -> None:
 
 def test_go_heartbeat_body_read_timeout_matches_python_default() -> None:
     """Pin the Go edge and publisher upload deadlines to Python's default."""
-    py_timeout = Settings(_env_file=None).request_body_read_timeout_seconds
-    assert py_timeout == Settings.model_fields["request_body_read_timeout_seconds"].default
+    py_timeout = Settings.model_fields["request_body_read_timeout_seconds"].default
+    assert isinstance(py_timeout, (int, float))
     mw_default = inspect.signature(RequestBodyLimitMiddleware.__init__).parameters["read_timeout_seconds"].default
     assert mw_default == py_timeout
     assert edge_policy_publisher.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS == py_timeout
@@ -1390,3 +1409,12 @@ def test_go_heartbeat_body_read_timeout_matches_python_default() -> None:
     assert match is not None, "heartbeatBodyReadTimeout constant missing from fastpath/internal/edge/heartbeat.go"
     go_timeout = _eval_go_duration_seconds(match.group(1))
     assert go_timeout == py_timeout, (go_timeout, py_timeout)
+
+
+def test_default_limit_checks_ignore_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exported TR_* overrides must not fail the default vector and constant checks."""
+    monkeypatch.setenv("TR_MAX_REQUEST_BODY_BYTES", "1048576")
+    monkeypatch.setenv("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "60")
+    test_edge_heartbeat_vectors_cover_all_rules_and_reasons()
+    test_go_heartbeat_body_limit_matches_python_default()
+    test_go_heartbeat_body_read_timeout_matches_python_default()

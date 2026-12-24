@@ -1166,13 +1166,21 @@ func (e *Edge) handleHeartbeatAnswer(
 	if err != nil {
 		(*slot).release()
 		*slot = nil
-		req.finish("-", 0, "failed.body", "")
 		if timedOut {
-			w.Header().Set("Connection", "close")
-			answer(w, http.StatusRequestTimeout, "Request body timed out", "bad_request")
+			if rep, rerr := edgeheartbeat.ErrorReply(
+				http.StatusRequestTimeout, "Request body timed out", heartbeatBadRequestType, true,
+			); rerr == nil {
+				writeHeartbeatAnswer(w, r.Header, rep)
+			}
+			req.finish("-", 0, "failed.body", "")
 			return true
 		}
-		answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
+		if rep, rerr := edgeheartbeat.ErrorReply(
+			http.StatusBadRequest, "The request body could not be read", heartbeatBadRequestType, false,
+		); rerr == nil {
+			writeHeartbeatAnswer(w, r.Header, rep)
+		}
+		req.finish("-", 0, "failed.body", "")
 		return true
 	}
 	if len(body) > maxHeartbeatBody {
@@ -1282,7 +1290,13 @@ func (e *Edge) handleHeartbeatAnswer(
 		}
 		h.cache.forget(authID)
 		defer req.finish(authID, seq, end, "")
+		obsJob := &heartbeatJob{answer: make(chan heartbeatAnswer, 1)}
+		defer func() {
+			obsJob.deliver(heartbeatAnswer{missing: true})
+			h.forgetRowFromAnswer(<-obsJob.answer, authID)
+		}()
 		ctx := context.WithValue(r.Context(), verdictKey{}, seenVerdict)
+		ctx = context.WithValue(ctx, heartbeatJobKey{}, obsJob)
 		e.forwardHeartbeatBody(w, r, ctx, body, pass)
 		return true
 	}
@@ -1296,6 +1310,18 @@ func (e *Edge) handleHeartbeatAnswer(
 		parsed, true, row, rawRow, found, rowStatus, fromCache, readErr, preCanceled,
 	)
 	return true
+}
+
+// mayAnswerHeartbeat reports whether the policy installed at now still permits
+// answering a heartbeat for workspaceID under the switches that produced the
+// verdict.
+func (e *Edge) mayAnswerHeartbeat(now time.Time, workspaceID string, heartbeatEnabled, typedRecords bool) bool {
+	cur := e.heldPolicy()
+	return cur.freshAt(now) &&
+		cur.policy.AnswersHeartbeats(workspaceID) &&
+		cur.policy.StageD.HeartbeatEnabled == heartbeatEnabled &&
+		cur.policy.AsyncSettle != nil &&
+		cur.policy.AsyncSettle.TypedRecords == typedRecords
 }
 
 // answer evaluates a second-marked heartbeat on the request path and asks the
@@ -1330,6 +1356,9 @@ func (h *heartbeats) answer(
 	}()
 
 	if !pol.StageD.HeartbeatEnabled {
+		if !e.mayAnswerHeartbeat(e.cfg.Clock(), row.WorkspaceID, false, pol.AsyncSettle.TypedRecords) {
+			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
+		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusServiceUnavailable, edgeheartbeat.ReasonHeartbeatsDisabled, "")
 		if err != nil {
 			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic"
@@ -1385,6 +1414,10 @@ func (h *heartbeats) answer(
 		if fromCache && verdict.NeedsOpenRow {
 			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.cached_refusal"
 		}
+		now = e.cfg.Clock()
+		if !e.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
+			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
+		}
 		rep, err := edgeheartbeat.RefusalReply(verdict.Status, verdict.Reason, "python")
 		if err != nil {
 			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic"
@@ -1397,13 +1430,9 @@ func (h *heartbeats) answer(
 		return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic"
 	}
 	now = e.cfg.Clock()
-	if !hp.freshAt(now) {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
-	}
-	// Check the policy installed now so a withdrawal of answering permission
-	// takes effect before the edge asks the owner.
-	cur := e.heldPolicy()
-	if !cur.freshAt(now) || !cur.policy.AnswersHeartbeats(row.WorkspaceID) {
+	// Check the policy installed now so a withdrawal of answering permission or
+	// a switch change takes effect before the edge asks the owner.
+	if !e.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
 		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules"
 	}
 	ans := admitter.Heartbeat(ctx, hbReq)
@@ -1469,6 +1498,9 @@ func (h *heartbeats) answer(
 			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic"
 		}
 		return rep, true, seenVerdict, "answered.owner_" + ans.Hold.Rule
+	case frontdoor.Invalid:
+		h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
+		return edgeheartbeat.Reply{}, false, seenVerdict, "asked.invalid"
 	default:
 		why := cleanReasonToken(string(ans.Status))
 		if why == "" {

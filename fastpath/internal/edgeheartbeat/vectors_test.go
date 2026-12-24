@@ -24,16 +24,24 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
+type bodyReadTimeoutVector struct {
+	RequestHeaders  map[string]string `json:"request_headers"`
+	Status          int               `json:"status"`
+	ResponseBody    string            `json:"response_body"`
+	ResponseHeaders map[string]string `json:"response_headers"`
+}
+
 type vectorFile struct {
-	Generator              string        `json:"generator"`
-	MaxRequestBodyBytes    int           `json:"max_request_body_bytes"`
-	OmittedResponseHeaders []string      `json:"omitted_response_headers"`
-	HashCases              []hashCase    `json:"hash_cases"`
-	VerdictCases           []verdictCase `json:"verdict_cases"`
-	PureCases              []pureCase    `json:"pure_cases"`
-	RowCases               []rowCase     `json:"row_cases"`
-	PassCases              []passCase    `json:"pass_cases"`
-	StreamCases            []streamCase  `json:"stream_cases"`
+	Generator              string                `json:"generator"`
+	MaxRequestBodyBytes    int                   `json:"max_request_body_bytes"`
+	OmittedResponseHeaders []string              `json:"omitted_response_headers"`
+	BodyReadTimeout        bodyReadTimeoutVector `json:"body_read_timeout"`
+	HashCases              []hashCase            `json:"hash_cases"`
+	VerdictCases           []verdictCase         `json:"verdict_cases"`
+	PureCases              []pureCase            `json:"pure_cases"`
+	RowCases               []rowCase             `json:"row_cases"`
+	PassCases              []passCase            `json:"pass_cases"`
+	StreamCases            []streamCase          `json:"stream_cases"`
 }
 
 type rowCase struct {
@@ -1237,6 +1245,24 @@ func TestParseRowOmitsAnswerOnlyFields(t *testing.T) {
 	if _, err := OwnerHeartbeat(req, &noAdmission, verdict); err == nil {
 		t.Fatal("OwnerHeartbeat unexpectedly succeeded with only Admission cleared")
 	}
+}
+
+func TestBodyReadTimeoutVector(t *testing.T) {
+	f := loadVectors(t)
+	v := f.BodyReadTimeout
+	reqID, ok := EchoRequestID(v.RequestHeaders["X-Request-Id"])
+	if !ok {
+		t.Fatalf("vector X-Request-Id %q rejected by EchoRequestID", v.RequestHeaders["X-Request-Id"])
+	}
+	rep, err := ErrorReply(http.StatusRequestTimeout, "Request body timed out", badRequestType, true)
+	if err != nil {
+		t.Fatalf("ErrorReply: %v", err)
+	}
+	assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, verdictExpect{
+		Status:          v.Status,
+		ResponseBody:    v.ResponseBody,
+		ResponseHeaders: v.ResponseHeaders,
+	})
 }
 
 func TestEchoRequestID(t *testing.T) {
