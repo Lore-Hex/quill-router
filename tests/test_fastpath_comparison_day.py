@@ -1621,7 +1621,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         origin="older", acked="2026-12-23T00:59:59Z",
     )
     w_unm, r_unm, a_unm = _reconcile_settle_fixture(
-        "ws-made-up", "lease-1", "lease-auth-unmarked-1", "gwa-row-unmarked-1",
+        "ws-made-up", "lease-1", "lease-auth-unmarked-1", "row-3",
         origin="async_v1", acked="2026-12-23T00:59:59Z", mark=None,
     )
     w_late, r_late, a_late = _reconcile_settle_fixture(

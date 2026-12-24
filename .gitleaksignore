@@ -141,3 +141,6 @@ be20326937d12e019868a557f33bc4cbe3241604:tests/test_token_auction_book.py:generi
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1567
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1580
 a1125d69fa0d6a048deb6ebee086b1f56203beba:tests/test_core_api.py:generic-api-key:1588
+
+# PR #3870: a made-up row id in a test, renamed in the next commit.
+8e18862eba875de18eebaf8cccbaf8558974c5be:tests/test_fastpath_comparison_day.py:generic-api-key:1624
