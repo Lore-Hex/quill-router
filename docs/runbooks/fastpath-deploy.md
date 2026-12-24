@@ -1103,7 +1103,7 @@ in disjoint windows and pass all files to `--journal` if a long pool approaches
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-    AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
+    AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
     AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}") || exit 1
 ) || exit 1
@@ -1140,7 +1140,7 @@ disjoint windows and pass all files to `--compare` if a long pool approaches
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
     AND labels.\"unit\"=\"fastpath.service\"
-    AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")
+    AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")
     AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}") || exit 1
 ) || exit 1
@@ -1647,7 +1647,7 @@ carrying its node's name first and its log timestamp second:
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1693,8 +1693,9 @@ python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:
   --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 ```
 
-It exits 0 only if every settle that arrived has its end, none differs, failed,
-answered, asked, or hit `passed.no_rules`, each that was counted apart has its
+It exits 0 only if every settle that arrived has its end, none differs (from
+ten minutes before the day to ten minutes after it), failed, answered, asked,
+or hit `passed.no_rules`, each that was counted apart has its
 line, every node that served within the day reported within ten minutes of
 serving, and `compared` is at least `least` (the larger of 1,000 and half the
 mean of the `--earlier` days). `apart.txt` has the authorization of each settle
@@ -1710,6 +1711,11 @@ Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
   Python, before step 11 and after it, so the winners in the lease's books are
   not held against the edge's counts
   (`docs/design/fast-admission-terminals.md`, section 8, step 10);
+- every node ran, for the whole of that day, a release that says a differing
+  record's members in a line of their own (`fastpath.settle_record_members`).
+  One from before that, as a9ddb48ee is, writes the difference only after it has
+  looked for the other record, so one that stops meanwhile can leave no trace of
+  it;
 - `tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back"
   reads it, has no entry but those whose cause is mended and written down. No
   comparison and no audit sees that a key's usage went unbooked

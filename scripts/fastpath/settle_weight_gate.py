@@ -147,7 +147,7 @@ SETTLES_TOTAL_RE = re.compile(
     r"totals=(?P<totals>\{[^{}]*\})"
     r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
 )
-SETTLE_DIFFERS_RE = re.compile(r"\bfastpath\.settle_differs\b")
+SETTLE_DIFFERS_RE = re.compile(r"^fastpath\.settle_differs\b")
 SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service( - .*)?\.$")
 RELEASE_RE = re.compile(r"^[0-9a-f]{40}$")
 INVOCATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -1294,7 +1294,7 @@ def _parse_journal_envelope(
                 raise Refused(f"{label} entry {idx} node {node!r} is not in --nodes")
             continue
 
-        if (min_ts_ns is not None and ts_ns < min_ts_ns) or (max_ts_ns is not None and ts_ns > max_ts_ns):
+        if (min_ts_ns is not None and ts_ns < min_ts_ns) or (max_ts_ns is not None and ts_ns >= max_ts_ns):
             raise Refused(f"{label} entry {idx} timestamp {ts_raw!r} is outside allowed span")
 
         payload = entry.get("jsonPayload")

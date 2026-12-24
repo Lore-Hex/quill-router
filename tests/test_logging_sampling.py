@@ -481,12 +481,17 @@ EDGE_HEARTBEAT_PASS_TOTAL_LINE = journal(
 )
 FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
 RECORD_COMPARE_LINE = journal("2001/02/03 04:05:06 fastpath record compare: window_start=2001-02-03T03:40:00Z settles=3")
+EDGE_SETTLE_DIFFERS_LINE = journal(
+    "fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=cost",
+    severity="ERROR",
+)
 JOURNAL_READ = [
     fastpath_alert("gap", "lease l"),
     fastpath_alert("edge_decide_unavailable", "authorization a"),
     *COMMIT_BUDGET_ALERTS,
     FLEET_AUDIT_LINE,
     RECORD_COMPARE_LINE,
+    EDGE_SETTLE_DIFFERS_LINE,
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
     EDGE_PASS_TOTAL_LINE,

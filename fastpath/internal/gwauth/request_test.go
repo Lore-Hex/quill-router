@@ -461,7 +461,8 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 // edgeheartbeat, which work out what a marked row's lease is asked with and
 // check a second-marked stream's heartbeats, read the row by the same, and
 // name its generation as the request side does. So may the service's tests,
-// which lay down marked rows as they are admitted; its own code may not.
+// which lay down marked rows as they are admitted and sign tickets for them;
+// its own code may not.
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
@@ -487,10 +488,11 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 			return nil
 		}
 		dir := filepath.Dir(path)
-		reads := dir == auditorDir || dir == serviceDir && strings.HasSuffix(path, "_test.go")
+		serviceTest := dir == serviceDir && strings.HasSuffix(path, "_test.go")
+		reads := dir == auditorDir || serviceTest
 		edgeRowReader := dir == settleDir || dir == heartbeatDir
 		for _, name := range uses {
-			if !rows[name] && !(written[name] && (reads || edgeRowReader)) && !(name == "GenerationID" && edgeRowReader) {
+			if !rows[name] && !(written[name] && (reads || edgeRowReader)) && !(name == "GenerationID" && (edgeRowReader || serviceTest)) {
 				t.Errorf("%s uses gwauth.%s", path, name)
 			}
 		}

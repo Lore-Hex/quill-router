@@ -147,6 +147,7 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "environment": "test", "sentry_dsn": None, "internal_gateway_token": TOKEN,
         "edge_policy_publish_enabled": True,
+        "read_only": False,
         "routing_snapshot_private_key_file": str(path),
         "routing_snapshot_kid": KID,
         "routing_snapshot_public_key": public,
@@ -166,6 +167,8 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "request_body_read_timeout_seconds": publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         **overrides,
     }
+    if values["read_only"] is None:  # as the environment has it
+        del values["read_only"]
     return Settings(**values)
 
 
@@ -3123,7 +3126,7 @@ def test_edge_settles_workspaces_are_published_in_order() -> None:
     rt = VECTORS.ticket_runtime(signer=s1)
     named = [f"ws-{n:02}" for n in range(20)]
     settings = Settings(
-        _env_file=None, environment="test",
+        _env_file=None, environment="test", read_only=False,
         async_settle_enabled=True, async_settle_protection=True,
         fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
         fastpath_full_record=True, fastpath_marked_settles=True,
@@ -3132,6 +3135,51 @@ def test_edge_settles_workspaces_are_published_in_order() -> None:
     )
     published = publisher_module.edge_settles(settings, rt)
     assert published["fastpath_edge_settles"]["answer_workspaces"] == named
+
+
+def test_edge_settles_omits_answers_in_read_only_mode(key: Any) -> None:
+    """A read-only router refuses settles with 503, so it publishes no settle
+    answers while keeping the authority facts the edge needs for comparison."""
+    s1, k1 = VECTORS.ticket_key_pair(22, "key-ro")
+    rt = VECTORS.ticket_runtime(signer=s1, epoch=3, journal_region="us-east4")
+    base: dict[str, Any] = {
+        "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_settles": True, "async_settle_decide_route": True,
+    }
+    expected_compare = {
+        "decide_route": True,
+        "epoch": 3,
+        "journal_region": "us-east4",
+        "keys": [{"aud": k1.aud, "iss": k1.iss, "kid": k1.kid, "public_key": k1.public_key_b64url}],
+    }
+    writable = _settings(
+        key, **base, read_only=False,
+        fastpath_edge_settle_workspaces="ws-2,ws-1", fastpath_edge_settle_percent=10,
+    )
+    writable_body = _publisher(writable, Clock(T0), runtime=lambda: rt).current().body
+    assert json.loads(writable_body)["fastpath_edge_settles"] == {
+        "answer_percent": 10,
+        "answer_workspaces": ["ws-1", "ws-2"],
+        **expected_compare,
+    }
+    answers_off = _settings(
+        key, **base, fastpath_edge_settle_workspaces="", fastpath_edge_settle_percent=0,
+    )
+    off_body = _publisher(answers_off, Clock(T0), runtime=lambda: rt).current().body
+    for workspaces, percent in (("ws-2,ws-1", 10), ("ws-1", 0), ("", 10), ("", 0)):
+        ro = _settings(
+            key, **base, read_only=True,
+            fastpath_edge_settle_workspaces=workspaces, fastpath_edge_settle_percent=percent,
+        )
+        ro_body = _publisher(ro, Clock(T0), runtime=lambda: rt).current().body
+        assert json.loads(ro_body)["fastpath_edge_settles"] == expected_compare
+        assert ro_body == off_body, (workspaces, percent)
+        parsed = parse_edge_policy(ro_body)
+        assert parsed.fastpath_edge_settles is not None
+        assert parsed.fastpath_edge_settles.answer_workspaces is None
+        assert parsed.fastpath_edge_settles.answer_percent is None
 
 
 def test_edge_settles_four_keys_publish_and_five_keys_fail_at_start(key, tmp_path: Path) -> None:
@@ -3349,7 +3397,7 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
     # TR_READ_ONLY=1 from the environment produces the same empty member, and
     # with fastpath_edge_heartbeats off the member remains absent.
     monkeypatch.setenv("TR_READ_ONLY", "1")
-    env_settings = _settings(key, **base)
+    env_settings = _settings(key, **base, read_only=None)
     assert env_settings.read_only is True
     assert publisher_module.edge_heartbeats(env_settings) == {"fastpath_edge_heartbeats": {}}
     off_ro = _settings(
@@ -3359,6 +3407,7 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
             "fastpath_edge_heartbeats": False,
             "fastpath_edge_heartbeat_workspaces": "",
             "fastpath_edge_heartbeat_percent": 0,
+            "read_only": None,
         },
     )
     assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_ro, Clock(T0)).current().body)
