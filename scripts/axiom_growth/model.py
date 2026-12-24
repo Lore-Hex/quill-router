@@ -53,7 +53,7 @@ BROWSER_EVENTS = frozenset(
         "home.catalog_filter", "home.alias_copied", "home.migration_tab",
         "home.base_url_copied", "home.hero_agent_prompt_copied", "home.agent_prompt_copied",
         "home.code_copied", "home.faq_opened", "home.catalog_row_clicked",
-        "home.token_exchange_clicked",
+        "home.token_exchange_clicked", "home.newest_model_opened", "home.newest_models_scrolled",
         "exchange.landing_viewed", "exchange.landing_engaged",
         "nyte.cta_clicked", "nyte.video_played", "nyte.form_submitted", "nyte.outbound_clicked",
         "nyte.resale_listed", "nyte.resale_withdrawn",
