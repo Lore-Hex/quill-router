@@ -1621,9 +1621,9 @@ Request: `limit` (1 to 500, 400 beyond) and optionally `after_order_id` (1 to
 grants may be gone by the time the gateway claims them.
 
 The gateway asks this route all the time, so the control plane also uses it
-as a clock: at most once a minute in each process whose email service is
-enabled, a call retries the pause emails of grants/overload that could not
-be sent. The retry runs after the answer has been sent and never changes it.
+as a clock: at most once a minute in each process that has
+`TR_AUCTION_PAUSE_EMAILS` on (off by default) and an enabled email service, a
+call retries the pause emails of grants/overload that could not be sent. The retry runs after the answer has been sent and never changes it.
 
 ### grants/claim
 
@@ -2186,6 +2186,8 @@ Decided by the operator (2026-12-05):
   kept only as long as the exchange can keep it.
 - **Overload:** an offer that answers with overload errors is switched off,
   the provider is emailed, and only the provider switches it on again.
+  (Replaced: the offer pauses for 15 minutes and comes back on by itself, and
+  the email is off by default. See grants/overload.)
 - **Grades:** Advanced, Professional and Efficient at launch.
 - **Who sells:** the operator sells no inference in this market. Only
   admitted providers offer.

@@ -250,7 +250,7 @@ def test_an_error_pause_names_what_the_gateways_reported(
     assert event.message == message
     assert {k: v for k, v in event.tags.items() if k in _CAUSE_TAGS} == tags
     # Nothing else a gateway reported reaches Sentry's tags.
-    assert not {k for k in event.tags if k.startswith("pool_")} - {*_CAUSE_TAGS, *_OFFER_TAGS}
+    assert not set(event.tags) - {*_CAUSE_TAGS, *_OFFER_TAGS}
     offer = (
         f"offer_id=offer_abc provider=acme-gpu model=acme/model-1 grade=professional-open "
         f"status={after.status.value} paused_for={after.paused_for or chr(34) * 2} {logged}"

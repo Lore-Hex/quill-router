@@ -4,9 +4,9 @@ All eight routes sit under ``/internal/gateway/auction/`` behind the shared
 internal gateway credential. Heavy exchange modules (``service``, ``book``,
 ``gateway_desk``, ``overload``, and ``psycopg``) are imported lazily after the
 ``auction_enabled`` off-switch check so disabled deployments never load the
-exchange PostgreSQL driver. The ``orders/ready`` route also retries pause
-emails that could not be sent, after it has answered (a slow mail service
-must not slow the gateway's poll).
+exchange PostgreSQL driver. With ``auction_pause_emails`` on, the
+``orders/ready`` route also retries pause emails that could not be sent, after
+it has answered (a slow mail service must not slow the gateway's poll).
 """
 
 from __future__ import annotations

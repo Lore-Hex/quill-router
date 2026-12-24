@@ -3333,9 +3333,14 @@ Going live lets orders in. Two things come first:
 ### The pause email
 
 Off by default since December 2026: nothing is sent, and none of the lines
-below is logged, unless `TR_AUCTION_PAUSE_EMAILS` is true on the service, the
-worker and the round job. The pause ends by itself after 15 minutes, the
-portal shows it, and operators get the Sentry error. With the setting on:
+below is logged. The pause ends by itself after 15 minutes, the portal shows
+it, and operators get the Sentry error.
+
+`TR_AUCTION_PAUSE_EMAILS` turns the emails on, for each process by itself:
+the service, the worker and the round job. One of them with the setting on is
+enough to send emails and raise the alerts below, so to stop them it must be
+off on all three. Turning it on also sends what is owed for pauses of the past
+24 hours, including pauses that have already ended. With the setting on:
 
 When too many requests to a provider's offer fail, the exchange pauses the
 offer (the rule is under "grants/overload" in the
