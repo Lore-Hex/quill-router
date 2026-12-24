@@ -27,7 +27,7 @@ STUB_GCLOUD = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
 case "$*" in
   *"monitoring policies list"*"(enabled,validity"*) printf '%s' "$STUB_STATE" ;;
-  *"monitoring policies list"*) echo "projects/p/alertPolicies/1" ;;
+  *"monitoring policies list"*) [ "$STUB_MISSING" = 1 ] || echo "projects/p/alertPolicies/1" ;;
   *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
   *"compute instances list"*) echo 1 ;;
 esac
@@ -43,7 +43,7 @@ def _texts() -> dict[str, str]:
         for name, body in re.findall(
             r'^resource "google_monitoring_alert_policy" "(\w+)" \{\n(.*?)^\}', path.read_text(encoding="utf-8"), re.S | re.M
         ):
-            # The whole block, so an upper bound of its text.
+            # As it is written: what a ${...} in it stands for is not measured.
             block = re.search(r"^  documentation \{\n(.*?)^  \}", body, re.S | re.M)
             texts[f"{path.relative_to(ROOT)} {name}"] = block.group(1) if block else ""
     return texts
@@ -57,7 +57,7 @@ def test_every_alert_text_is_within_cloud_monitorings_limit() -> None:
     assert {name: len(text) for name, text in texts.items() if len(text) > TEXT_LIMIT} == {}
 
 
-def _run(tmp_path: Path, script: str, state: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(tmp_path: Path, script: str, state: str, missing: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "gcloud").write_text(STUB_GCLOUD, encoding="utf-8")
@@ -75,6 +75,7 @@ def _run(tmp_path: Path, script: str, state: str) -> tuple[subprocess.CompletedP
             "SCRIPT_DIR": str(DEPLOY),
             "TMPDIR": str(tmp_path),
             "STUB_LOG": str(log),
+            "STUB_MISSING": "1" if missing else "0",
             "STUB_STATE": state,
         },
     )
@@ -105,8 +106,11 @@ def test_a_policy_counts_as_on_only_when_enabled_and_valid(tmp_path: Path, state
 
 
 @pytest.mark.parametrize(("apply", "state"), [(1, "True,,\n"), (1, f"{OFF}\n"), (0, f"{OFF}\n")])
+@pytest.mark.parametrize("missing", [False, True], ids=["updated", "created"])
 @pytest.mark.parametrize("name", ["spanner", "clickhouse"])
-def test_the_other_scripts_stop_at_a_policy_that_is_off(tmp_path: Path, name: str, apply: int, state: str) -> None:
+def test_the_other_scripts_stop_at_a_policy_that_is_off(
+    tmp_path: Path, name: str, missing: bool, apply: int, state: str
+) -> None:
     """A dry run changes nothing, so it does not ask."""
     source = (DEPLOY / f"{name}_reliability.sh").read_text(encoding="utf-8")
     functions = [
@@ -125,13 +129,16 @@ def test_the_other_scripts_stop_at_a_policy_that_is_off(tmp_path: Path, name: st
             ]
         ),
         state,
+        missing,
     )
     policies = len(list((DEPLOY / f"{name}-alerts").glob("*.yaml")))
-    updates = [call for call in calls if "monitoring policies update" in call]
-    asked = [call for call in calls if "(enabled,validity" in call]
+    how = "create" if missing else "update"
+    done = [
+        "read" if "(enabled,validity" in call else "applied"
+        for call in calls if "(enabled,validity" in call or f"monitoring policies {how} " in call
+    ]
+    assert result.returncode == (1 if apply and state != "True,,\n" else 0), result.stderr
     if not apply:
-        assert (result.returncode, len(updates), len(asked)) == (0, 0, 0), result.stderr
-    elif state == "True,,\n":
-        assert (result.returncode, len(updates), len(asked)) == (0, policies, policies), result.stderr
+        assert done == []
     else:
-        assert (result.returncode != 0, len(updates), len(asked)) == (True, 1, 1), result.stderr
+        assert done == ["applied", "read"] * (policies if state == "True,,\n" else 1)

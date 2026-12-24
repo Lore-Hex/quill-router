@@ -3868,7 +3868,7 @@ exit 0
 def _run_reliability(
     tmp_path: Path, *, fail_metric: str = "none", missing_policy: str = "none", fail_policy: str = "none",
     metrics_exist: bool = False, new_metric: str = "none", not_ready: dict[str, int] | None = None,
-    create_lands: bool = False, retries: int | None = None, off_policy: str = "none",
+    create_lands: bool = False, retries: int | None = None, off_policy: str = "none", apply: bool = True,
 ) -> tuple[int, list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
@@ -3876,7 +3876,7 @@ def _run_reliability(
     (stub / "gcloud").chmod(0o755)
     log = tmp_path / "gcloud.log"
     result = subprocess.run(  # noqa: S603 - the repo's own script, fixed arguments
-        [BASH, str(RELIABILITY), "--apply"],
+        [BASH, str(RELIABILITY), *(["--apply"] if apply else [])],
         capture_output=True,
         text=True,
         timeout=60,
@@ -3900,15 +3900,54 @@ def _run_reliability(
     return result.returncode, log.read_text(encoding="utf-8").splitlines()
 
 
-def test_reliability_stops_at_a_policy_that_its_own_update_switched_off(tmp_path: Path) -> None:
+def _applied_and_read(calls: list[str]) -> list[str]:
+    """The writes of policies and the reads of whether one is on, in order."""
+    return [
+        "read" if "(enabled,validity" in call else call.split("--policy-from-file=")[1].split()[0].rsplit("/", 1)[1]
+        for call in calls if "(enabled,validity" in call or "--policy-from-file=" in call
+    ]
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["updated", "created"])
+@pytest.mark.parametrize(
+    ("policy", "file"),
+    [
+        ("TR Gateway: authorize 503 not lease headroom", "billing-authorize-503.yaml"),
+        ("TR Gateway: billing path 5xx", "billing-5xx.yaml"),
+    ],
+)
+def test_reliability_stops_at_a_policy_that_is_off_after_it_was_applied(
+    tmp_path: Path, policy: str, file: str, missing: bool,
+) -> None:
     """Cloud Monitoring answered success and left the policy off, on
     2026-12-24. The 5xx filter must not give up the authorize 503s to a policy
     that is off."""
-    status, calls = _run_reliability(tmp_path, off_policy="TR Gateway: authorize 503 not lease headroom")
+    status, calls = _run_reliability(tmp_path, off_policy=policy, missing_policy=policy if missing else "none")
     assert status == 1
-    applied = [call for call in calls if "monitoring policies update" in call]
-    assert "billing-authorize-503.yaml" in applied[-1]
-    assert not _applies(calls, "billing-5xx.yaml")
+    (applied,) = _applies(calls, file)
+    assert ("monitoring policies create" in applied) is missing
+    done = _applied_and_read(calls)
+    assert done[-2:] == [file, "read"]
+    # Each one before it was read once, after it was applied and before the next.
+    assert done[1::2] == ["read"] * (len(done) // 2) and "read" not in done[::2]
+
+
+def test_reliability_stops_at_a_policy_that_is_off_after_a_retry(tmp_path: Path) -> None:
+    raced = "TR Gateway: credit headroom raced"
+    status, calls = _run_reliability(
+        tmp_path, metrics_exist=True, new_metric=RACED_COUNTER, missing_policy=raced, off_policy=raced,
+        not_ready={"billing-headroom-raced.yaml": 2},
+    )
+    assert status == 1
+    # A refused write is not read back, and the one that was taken is, once.
+    assert _applied_and_read(calls)[-4:] == ["billing-headroom-raced.yaml"] * 3 + ["read"]
+
+
+def test_a_dry_run_asks_of_no_policy_whether_it_is_on(tmp_path: Path) -> None:
+    status, calls = _run_reliability(tmp_path, off_policy="TR Gateway: billing path 5xx", apply=False)
+    assert status == 0, calls
+    assert any("monitoring policies list" in call for call in calls)
+    assert _applied_and_read(calls) == []
 
 
 def test_reliability_applies_counters_then_the_policies_that_take_over_first(tmp_path: Path) -> None:

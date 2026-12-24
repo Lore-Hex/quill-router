@@ -6,28 +6,31 @@ documentation:
   content: |
     A customer-facing authorize, settle, or refund call returned an unexpected
     5xx, or a heartbeat got one from the edge or from the load balancer. Treat
-    this as immediate router-core impact. 501 is left out: it refuses a request
-    before any billing hold.
+    this as immediate router-core impact.
 
-    Authorize 503s are left out because
-    "TR Gateway: authorize 503 not lease headroom" pages on every one the app
-    did not mark as designed and retryable. The marked ones are lease headroom
-    (TR_FASTPATH_LEASE_HEADROOM_503) and those that "TR Gateway: credit
-    rebalance busy", "TR Gateway: strict budget busy" and "TR Gateway: credit
-    headroom raced" bound.
+    Left out, of what Cloud Run answers (a settle's or a heartbeat's 503 that
+    the load balancer makes itself pages here at once):
 
-    Settle 503s are left out because "TR Gateway: settle 503 not marked
-    retryable" pages on every one without its async_settle.unavailable line; a
-    marked one the gateway retries on the same settlement identity until the
-    outcome is confirmed. "TR Gateway: settle unavailable surge" bounds the
-    marked ones except reason=lease_recorded: there the lease's auditor books
-    the winning outcome in lease order; the submitted terminal's charge is not
-    guaranteed to win, as an earlier refund or reap can, and the outcome is
-    decided by the lease rather than lost. These policies must exist before
-    this filter is applied.
+    - 501, which refuses a request before any billing hold.
+    - Authorize 503s. "TR Gateway: authorize 503 not lease headroom" compares
+      their count over ten minutes with that of the lines that mark one as
+      designed and retryable, and pages when they have been more for three
+      minutes. Marked are lease headroom (TR_FASTPATH_LEASE_HEADROOM_503), and
+      those that
+      "TR Gateway: credit rebalance busy", "TR Gateway: strict budget busy" and
+      "TR Gateway: credit headroom raced" bound.
+    - Settle 503s. "TR Gateway: settle 503 not marked retryable" compares them
+      the same way with the async_settle.unavailable lines. A marked one the
+      gateway retries on the same settlement identity until the outcome is
+      confirmed. "TR Gateway: settle unavailable surge" bounds the marked ones
+      except reason=lease_recorded: there the lease's auditor books the winning
+      outcome in lease order; the submitted terminal's charge is not guaranteed
+      to win, as an earlier refund or reap can, and the outcome is decided by
+      the lease rather than lost.
 
-    Refund 503s and every settle 5xx
-    other than a 503 still page here at once. Because unversioned
+    These policies must exist before this filter is applied. Refund 503s, and
+    every settle 5xx but a 501
+    or a 503, still page here at once. Because unversioned
     /internal/gateway/settle carries a 24 s route timeout across both
     tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
     and unversioned /internal/gateway/heartbeat will carry the same 24 s route
@@ -38,7 +41,12 @@ documentation:
     (the edge's own 502, a 504, a 503 when no edge node is healthy) and leaves
     out a 503 that the edge passed on (jsonPayload.statusDetails =
     "response_sent_by_backend"). On trusted-router-control-terminal-c1-backend
-    it reads only the balancer's own 5xx, so that no answer pages twice.
+    it reads only the balancer's own 5xx.
+
+    All of it shares this one policy and its limit of one notification in 30
+    minutes. So a Cloud Run 5xx that the edge passed on notifies once, and a
+    failure within 30 minutes of another may notify nobody: read the logs until
+    it has stopped, not the mail.
 
     No policy reads a heartbeat's 503 without its
     billing.heartbeat_owner_retry line, or a 5xx that Cloud Run answered to a
