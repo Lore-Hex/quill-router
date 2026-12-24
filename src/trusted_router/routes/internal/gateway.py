@@ -4412,12 +4412,13 @@ def _api_key_for_gateway_lookup(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is not None and not getattr(api_key, "federated_home", ""):
         return api_key
-    if not api_key_lookup_hash:
-        # Nothing to re-resolve against. A federated record reached only by
-        # key hash cannot be refreshed, so it is served as-is; the lookup-hash
-        # path (which every enclave request uses) does the age check.
-        return api_key
-    return _federated_key_still_valid(api_key, api_key_lookup_hash)
+    lookup = api_key_lookup_hash or getattr(api_key, "lookup_hash", None)
+    if not lookup:
+        return None
+    resolved = _federated_key_still_valid(api_key, lookup)
+    if resolved is not None and api_key_hash and resolved.hash != api_key_hash:
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return resolved
 
 
 def _assert_gateway_key_scope(api_key: Any) -> None:
@@ -4518,10 +4519,12 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
     home = getattr(settings, "federation_home_base_url", "") or ""
     token = getattr(settings, "federation_home_token", "") or ""
     if not home or not token:
-        # Federation is off. There is nothing to refresh against, so expiring
-        # the record would take the plane down over a config change without
-        # making any revoked key one bit less usable.
-        return cached
+        if cached is None:
+            return None
+        raise api_error(
+            503, "Key directory is temporarily unavailable; retry shortly",
+            ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "5"},
+        )
 
     age = _federated_record_age_seconds(cached)
     if cached is not None and age < federation.SOFT_TTL_SECONDS:
@@ -4591,7 +4594,8 @@ def _federated_record_age_seconds(api_key: Any | None) -> float:
         return float("inf")
     if stamped.tzinfo is None:
         stamped = stamped.replace(tzinfo=dt.UTC)
-    return max(0.0, (dt.datetime.now(dt.UTC) - stamped).total_seconds())
+    age = (dt.datetime.now(dt.UTC) - stamped).total_seconds()
+    return float("inf") if age < -60 else max(0.0, age)
 
 
 @lru_cache(maxsize=4)

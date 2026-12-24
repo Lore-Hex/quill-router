@@ -264,7 +264,12 @@ def test_edge_settle_vectors_cover_good_and_refused_shapes() -> None:
     for case in refused:
         assert case["expect"]["ask"] is None
         assert case["expect"]["refusal"]["python_rule"]
-        assert case["expect"]["refusal"]["stage"]
+        stage = case["expect"]["refusal"]["stage"]
+        assert stage
+        if stage == "intent":
+            assert case["settle"] is None, case["name"]
+        else:
+            assert case["settle"] is not None, case["name"]
 
 
 def test_refusal_stage_comes_from_python_execution(vectors: Any) -> None:
@@ -296,7 +301,7 @@ def test_refusal_stage_comes_from_python_execution(vectors: Any) -> None:
     snap = vectors._billing_snapshot([vectors.BASE_ENDPOINT])
     cfg = vectors._settings()
     rt = vectors._runtime()
-    raw_bytes, _facts = vectors._signed_settle_request(
+    raw_bytes = vectors._signed_settle_request(
         ticket_auth=base,
         snapshot=snap,
         selected_endpoint=vectors.ENDPOINT_ID,
@@ -415,7 +420,7 @@ def test_oversized_marked_record_is_not_sent_to_front_door(vectors: Any) -> None
     snap = vectors._billing_snapshot([vectors.BASE_ENDPOINT])
     cfg = vectors._settings()
     rt = vectors._runtime()
-    raw_bytes, _facts = vectors._signed_settle_request(
+    raw_bytes = vectors._signed_settle_request(
         ticket_auth=huge_auth,
         snapshot=snap,
         selected_endpoint=vectors.ENDPOINT_ID,
@@ -643,10 +648,14 @@ def test_edge_settle_vectors_crossing_contents() -> None:
 
     # 11. Refusal isolation and boundary checks for endpoint/model/BYOK/settled cases.
     assert len(by_name["endpoint_at_128_chars"]["settle"]["endpoint"]) == 128
-    assert len(by_name["refuse_endpoint_over_128_chars"]["settle"]["endpoint"]) == 129
-    assert len(by_name["refuse_endpoint_over_128_chars"]["settle"]["model"]) <= 128
-    assert len(by_name["refuse_model_over_128_chars"]["settle"]["endpoint"]) <= 128
-    assert len(by_name["refuse_model_over_128_chars"]["settle"]["model"]) == 129
+    assert by_name["refuse_endpoint_over_128_chars"]["settle"] is None
+    long_ep_cand = json.loads(by_name["refuse_endpoint_over_128_chars"]["body"])["billing_snapshot"]["candidates"][0]
+    assert len(long_ep_cand["endpoint_id"]) == 129
+    assert len(long_ep_cand["model_id"]) <= 128
+    assert by_name["refuse_model_over_128_chars"]["settle"] is None
+    long_model_cand = json.loads(by_name["refuse_model_over_128_chars"]["body"])["billing_snapshot"]["candidates"][0]
+    assert len(long_model_cand["endpoint_id"]) <= 128
+    assert len(long_model_cand["model_id"]) == 129
 
     byok_payload = json.loads(by_name["refuse_candidate_endpoint_byok"]["row"]["payload"])
     assert len(byok_payload["candidate_endpoint_ids"]) == 2

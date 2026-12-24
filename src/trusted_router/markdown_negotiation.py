@@ -316,8 +316,7 @@ class MarkdownNegotiationMiddleware:
                     # claim a negotiation that does not happen here.
                     await send(message)
                     return
-                headers = [(k, v) for k, v in original if k.lower() != b"vary"]
-                headers.append((b"vary", MARKDOWN_VARY.encode()))
+                headers = _vary_on_accept(original)
                 if want_markdown:
                     # Hold the start: the new content-length is not known
                     # until the body has been converted.
@@ -334,7 +333,12 @@ class MarkdownNegotiationMiddleware:
                 headers = [
                     (k, v)
                     for k, v in held_start["headers"]
-                    if k.lower() not in {b"content-type", b"content-length"}
+                    # The HTML representation's validators and byte ranges
+                    # are not valid for the new Markdown payload.
+                    if k.lower() not in {
+                        b"content-type", b"content-length", b"etag", b"content-md5",
+                        b"content-digest", b"repr-digest", b"digest", b"accept-ranges",
+                    }
                 ]
                 headers.append((b"content-type", MARKDOWN_CONTENT_TYPE.encode()))
                 headers.append((b"content-length", str(len(payload)).encode()))
@@ -345,6 +349,20 @@ class MarkdownNegotiationMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
+
+
+def _vary_on_accept(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    # Cloud CDN honors Vary: Accept directly. Do not discard other cache
+    # dimensions (e.g. Origin) or turn a non-reusable Vary: * into a variant.
+    fields: dict[bytes, bytes] = {}
+    for name, value in headers:
+        if name.lower() == b"vary":
+            for token in value.split(b","):
+                if field := token.strip():
+                    fields.setdefault(field.lower(), field)
+    fields.setdefault(b"accept", MARKDOWN_VARY.encode())
+    vary = b"*" if b"*" in fields else b", ".join(fields.values())
+    return [(k, v) for k, v in headers if k.lower() != b"vary"] + [(b"vary", vary)]
 
 
 def _accept_header(scope: Any) -> str:

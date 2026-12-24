@@ -400,17 +400,19 @@ def test_misconfigured_axiom_campaign_redirects_to_tracked_article(
         "&utm_content=axios_blog_ad_v1&twclid=axios-click-123"
     )
 
-    redirect = client.get(f"/bedrock-group-buy?{query}", follow_redirects=False)
+    redirect = client.get(
+        f"/bedrock-group-buy?{query}", headers={"host": "unexpected.example"}, follow_redirects=False
+    )
 
     assert redirect.status_code == 307
     assert redirect.headers["location"] == (
-        f"http://testserver/blog/axios-tried-trustedrouter?{query}"
+        f"https://trustedrouter.com/blog/axios-tried-trustedrouter?{query}"
     )
 
     final = client.get(redirect.headers["location"])
     assert final.status_code == 200
     context = decode_attribution_cookie(
-        client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings
+        client.cookies.get(ATTRIBUTION_COOKIE_NAME, domain="trustedrouter.com"), client.app.state.settings
     )
     assert context is not None
     assert context.last_touch["utm_campaign"] == "axios_viral_landing_20260830"

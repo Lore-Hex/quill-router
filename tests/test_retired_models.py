@@ -123,7 +123,8 @@ def test_gateway_rejects_retired_ids_before_reserving(
 )
 @pytest.mark.parametrize("method", ["GET", "POST", "PATCH", "DELETE"])
 def test_retired_routes_are_unregistered(client, user_headers, path, method):
-    response = client.request(method, path, headers=user_headers, json={"model": IDS[0]})
+    headers = {**user_headers, "Origin": "http://testserver"} if path.startswith("/console/") else user_headers
+    response = client.request(method, path, headers=headers, json={"model": IDS[0]})
     assert response.status_code in {404, 405}, response.text
 
 

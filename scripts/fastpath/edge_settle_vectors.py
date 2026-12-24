@@ -26,7 +26,7 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
+from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -565,6 +566,7 @@ READ_STAGE_REASONS: dict[str, set[str]] = {
     "intent": {"body"},
     "ticket_expired": {"ticket_expired"},
     "verify_ticket": {"ticket_epoch", "journal_region", "ticket_audience"},
+    "policy_disabled": {"no_rules"},
 }
 
 # Refusal stages observed after the authorization row is read (Go Compose stage).
@@ -575,7 +577,19 @@ ROW_STAGE_REASONS: dict[str, set[str]] = {
     "let_in": {"not_let_in"},
     "settled": {"settled"},
     "record": {"unrecordable", "record_too_large"},
+    "policy_not_taken": {"not_taken"},
 }
+
+# Refusal stages where Python stopped before intent() returned a SettleOutboxRow.
+# Vectors at these stages carry settle=None instead of facts copied from the request.
+NO_INTENT_REFUSAL_STAGES: frozenset[str] = frozenset({
+    "parse",
+    "verify",
+    "exclusion",
+    "decide_off",
+    "price",
+    "intent",
+})
 
 
 @contextmanager
@@ -587,6 +601,7 @@ def _patched_env(
     models: dict[str, Model],
     endpoints: dict[str, ModelEndpoint],
     trace: dict[str, Any] | None = None,
+    now: int = NOW,
 ) -> Iterator[tuple[list[dict[str, Any]], _FakeOutbox]]:
     outbox = _FakeOutbox()
     client, sent = _make_client()
@@ -599,6 +614,7 @@ def _patched_env(
     real_parse = async_settle_handler.parse
     real_verify = async_settle_handler.verify
     real_exclusion = billing.exclusion
+    real_evaluate = billing.evaluate
     real_price = async_settle_handler.price
     real_intent = async_settle_handler.intent
     real_verify_ticket = async_settle_handler.verify_ticket
@@ -614,19 +630,25 @@ def _patched_env(
 
     def traced_parse(raw: bytes) -> async_settle_handler.Input:
         try:
-            return real_parse(raw)
+            value = real_parse(raw)
         except Exception:
             note_stage("parse")
             raise
+        if trace is not None:
+            trace["parsed"] = value
+        return value
 
     def traced_verify(
         value: async_settle_handler.Input, runtime: Runtime, kind: str, now: int,
     ) -> Any:
         try:
-            return real_verify(value, runtime, kind, now)
+            claims = real_verify(value, runtime, kind, now)
         except Exception:
             note_stage("verify")
             raise
+        if trace is not None:
+            trace["claims"] = claims
+        return claims
 
     def traced_exclusion(context: billing.Eligibility, *, allow_decide: bool = True) -> str | None:
         excluded = real_exclusion(context, allow_decide=allow_decide)
@@ -634,19 +656,51 @@ def _patched_env(
             trace["excluded"] = excluded
         return excluded
 
+    def traced_evaluate(
+        snapshot: billing.BillingSnapshot,
+        selected_endpoint: str,
+        raw: billing.RawUsage,
+        observed: billing.Eligibility,
+    ) -> billing.Evaluation:
+        try:
+            result = real_evaluate(snapshot, selected_endpoint, raw, observed)
+        except Exception as exc:
+            if trace is not None and "evaluated_charge" not in trace and "evaluate_error" not in trace:
+                if isinstance(exc, ValidationError):
+                    errs = exc.errors()
+                    ctx = errs[0].get("ctx") if len(errs) == 1 else None
+                    inner = ctx.get("error") if isinstance(ctx, dict) else None
+                    if not isinstance(inner, Exception) or not str(inner):
+                        raise AssertionError(f"unexpected ValidationError from billing.evaluate: {exc!r}") from exc
+                    trace["evaluate_error"] = str(inner)
+                elif isinstance(exc, ValueError) and str(exc):
+                    trace["evaluate_error"] = str(exc)
+                else:
+                    raise AssertionError(f"unexpected error from billing.evaluate: {exc!r}") from exc
+            raise
+        if trace is not None and "evaluated_charge" not in trace and "evaluate_error" not in trace:
+            trace["evaluated_charge"] = result.charge_micro
+        return result
+
     def traced_price(value: async_settle_handler.Input) -> int:
         try:
-            return real_price(value)
+            amount = real_price(value)
         except Exception:
             note_stage("price")
             raise
+        if trace is not None:
+            trace["priced_charge"] = amount
+        return amount
 
     def traced_intent(*args: Any, **kwargs: Any) -> SettleOutboxRow:
         try:
-            return real_intent(*args, **kwargs)
+            row = real_intent(*args, **kwargs)
         except Exception:
             note_stage("intent")
             raise
+        if trace is not None:
+            trace["intent"] = row
+        return row
 
     def traced_verify_ticket(*args: Any, **kwargs: Any) -> Any:
         try:
@@ -763,13 +817,14 @@ def _patched_env(
         typed_record_zero_reap_settle=lambda aid, **_kw: get_auth(aid),
         record_gateway_outcome=lambda *_a, **_kw: None,
     )
-    fake_time = SimpleNamespace(time=lambda: float(NOW), monotonic=lambda: 0.0)
+    fake_time = SimpleNamespace(time=lambda: float(now), monotonic=lambda: 0.0)
     with (
         mock.patch.dict(catalog.PROVIDERS, providers, clear=True),
         mock.patch.dict(catalog.MODELS, models, clear=True),
         mock.patch.dict(catalog.MODEL_ENDPOINTS, endpoints, clear=True),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.object(billing, "exclusion", traced_exclusion),
+        mock.patch.object(billing, "evaluate", traced_evaluate),
         mock.patch.object(fastpath_marked, "settle", traced_marked_settle),
         mock.patch.object(fastpath_settle, "marked_record", traced_marked_record),
         mock.patch.multiple(
@@ -834,7 +889,7 @@ def _signed_settle_request(
     streamed: bool,
     rt: Runtime,
     cfg: Settings,
-) -> tuple[bytes, dict[str, Any]]:
+) -> bytes:
     observed = billing.Eligibility(route_type=route_type, streamed=streamed)
     snapshot_hash = billing.canonical_hash(snapshot)
     _eligible, ticket, _status_url = sign_ticket(
@@ -851,7 +906,6 @@ def _signed_settle_request(
     )
     raw_model = billing.RawUsage.model_validate(raw_usage)
     evaluated = billing.evaluate(snapshot, selected_endpoint, raw_model, observed)
-    candidate = next(c for c in snapshot.candidates if c.endpoint_id == selected_endpoint)
     gen_id = generation_id_for_authorization(ticket_auth.id)
     terminal_dict = {
         "v": 1,
@@ -872,20 +926,6 @@ def _signed_settle_request(
         "usage": evaluated.usage.model_dump(),
         "charge_micro": evaluated.charge_micro,
     }
-    envelope = billing.parse_envelope(json.dumps(terminal_dict))
-    payload_hash = billing.canonical_hash(envelope)
-    claims = async_settle_handler.verify(
-        async_settle_handler.Input(
-            snapshot=snapshot,
-            terminal=envelope,
-            raw=raw_model,
-            observed=observed,
-            ticket=ticket,
-        ),
-        rt,
-        "settle",
-        NOW,
-    )
     body = {
         "billing_snapshot": snapshot.model_dump(mode="json"),
         "settlement_ticket": ticket,
@@ -893,25 +933,69 @@ def _signed_settle_request(
         "observed": observed.model_dump(),
         "terminal": terminal_dict,
     }
-    raw_bytes = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    settle_facts = {
-        "authorization_id": ticket_auth.id,
-        "generation_id": gen_id,
-        "workspace_id": ticket_auth.workspace_id,
-        "key_hash": ticket_auth.key_hash,
-        "reservation_id": ticket_auth.credit_reservation_id or "",
-        "invocation_nonce": ticket_auth.invocation_nonce or "",
-        "endpoint": candidate.endpoint_id,
-        "model": candidate.model_id,
+    return json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _observed_settle(name: str, trace: dict[str, Any]) -> dict[str, Any]:
+    """Build the vector's settle facts strictly from Python's price() and intent() outputs."""
+    assert "priced_charge" in trace and "intent" in trace, (name, sorted(trace))
+    assert "claims" in trace and "parsed" in trace, (name, sorted(trace))
+    priced_charge = int(trace["priced_charge"])
+    intent_row: SettleOutboxRow = trace["intent"]
+    claims = trace["claims"]
+    parsed_input: async_settle_handler.Input = trace["parsed"]
+    assert intent_row.actual_cost_micro == priced_charge, (
+        name, intent_row.actual_cost_micro, priced_charge,
+    )
+    assert intent_row.authorization_id == claims.authorization_id, (
+        name, intent_row.authorization_id, claims.authorization_id,
+    )
+    assert intent_row.workspace_id == claims.workspace_id, (
+        name, intent_row.workspace_id, claims.workspace_id,
+    )
+    assert intent_row.reservation_id == claims.reservation_id, (
+        name, intent_row.reservation_id, claims.reservation_id,
+    )
+    repair = json.loads(intent_row.settle_body)
+    assert repair["authorization_id"] == intent_row.authorization_id, (name, repair)
+    assert repair["selected_endpoint"] == intent_row.selected_endpoint_id, (name, repair)
+    candidate = next(
+        c for c in parsed_input.snapshot.candidates
+        if c.endpoint_id == intent_row.selected_endpoint_id
+    )
+    cache_read = int(repair["cache_read_input_tokens"])
+    cache_creation = int(repair["cache_creation_input_tokens"])
+    actual_input = int(repair["actual_input_tokens"])
+    if provider_input_excludes_cache(candidate.provider, intent_row.model_id):
+        uncached_input = actual_input
+        total_prompt = uncached_input + cache_read + cache_creation
+    else:
+        total_prompt = actual_input
+        uncached_input = total_prompt - cache_read - cache_creation
+    return {
+        "authorization_id": intent_row.authorization_id,
+        "generation_id": generation_id_for_authorization(intent_row.authorization_id),
+        "workspace_id": intent_row.workspace_id,
+        "key_hash": claims.key_id,
+        "reservation_id": intent_row.reservation_id or "",
+        "invocation_nonce": claims.invocation_nonce,
+        "endpoint": intent_row.selected_endpoint_id,
+        "model": intent_row.model_id,
         "provider": candidate.provider,
-        "route_type": route_type,
-        "streamed": streamed,
-        "usage": evaluated.usage.model_dump(),
-        "charge": evaluated.charge_micro,
-        "payload_hash": payload_hash,
+        "route_type": repair["route_type"],
+        "streamed": bool(repair["streamed"]),
+        "usage": {
+            "uncached_input_tokens": uncached_input,
+            "total_prompt_tokens": total_prompt,
+            "output_tokens": int(repair["actual_output_tokens"]),
+            "cache_read_tokens": cache_read,
+            "cache_creation_tokens": cache_creation,
+            "reasoning_tokens": int(repair["reasoning_tokens"]),
+        },
+        "charge": int(intent_row.actual_cost_micro),
+        "payload_hash": intent_row.payload_hash,
         "expires": int(claims.exp),
     }
-    return raw_bytes, settle_facts
 
 
 def _observed_refusal_stage(
@@ -919,6 +1003,9 @@ def _observed_refusal_stage(
     trace: dict[str, Any],
     status_code: int,
     resp_body: dict[str, Any] | None,
+    *,
+    cfg: Settings | None = None,
+    workspace_id: str | None = None,
 ) -> str:
     """Derive the stage where Python refused directly from what ran."""
     stage = trace.get("stage")
@@ -928,17 +1015,26 @@ def _observed_refusal_stage(
         return "unmarked"
     if (
         status_code == 200
-        and not trace.get("row_read")
         and isinstance(resp_body, dict)
         and isinstance(resp_body.get("data"), dict)
         and isinstance(resp_body["data"].get("acceptance"), dict)
         and resp_body["data"]["acceptance"].get("status") == "sync_required"
     ):
         reason = resp_body["data"].get("reason")
-        if reason == "ticket_expired":
-            return "ticket_expired"
-        if reason == "unsupported_cohort":
-            return "exclusion" if trace.get("excluded") is not None else "decide_off"
+        if not trace.get("row_read"):
+            if reason == "ticket_expired":
+                return "ticket_expired"
+            if reason == "unsupported_cohort":
+                return "exclusion" if trace.get("excluded") is not None else "decide_off"
+            if reason == "disabled" and cfg is not None and not cfg.async_settle_admission_enabled:
+                return "policy_disabled"
+        elif (
+            reason == "not_eligible"
+            and cfg is not None
+            and workspace_id is not None
+            and not cfg.async_settle_pilot_allows(workspace_id)
+        ):
+            return "policy_not_taken"
     raise AssertionError(
         f"{name}: could not observe Python refusal stage (status={status_code}, trace={trace})"
     )
@@ -986,14 +1082,100 @@ def _observed_refusal_rule_owner(
     raise AssertionError(f"{name}: cannot derive Python rule owner for stage {stage!r} (trace={trace})")
 
 
+def _ask_expect(name: str, resp: Any, sent: list[dict[str, Any]]) -> dict[str, Any]:
+    assert resp.status_code == 200, (name, resp.status_code, resp.body)
+    assert len(sent) == 1, (name, len(sent))
+    call = sent[0]
+    assert call["path"] == "/v1/settle", (name, call["path"])
+    req_body = call["body"]
+    full_bytes = base64.b64decode(req_body["Full"])
+    money_bytes = base64.b64decode(req_body["Money"])
+    return {
+        "ask": {
+            "frontdoor_body": call["raw"].decode("utf-8"),
+            "envelope": req_body["Envelope"],
+            "row": req_body["Row"],
+            "charge": int(req_body["Charge"]),
+            "full": full_bytes.decode("utf-8"),
+            "full_sha256": hashlib.sha256(full_bytes).hexdigest(),
+            "money": money_bytes.decode("utf-8"),
+            "origin": req_body["Origin"],
+            "won": bytes(resp.body).decode("utf-8"),
+        },
+        "refusal": None,
+    }
+
+
+def _refusal_expect(
+    name: str,
+    trace: dict[str, Any],
+    status_code: int,
+    resp_body: dict[str, Any] | None,
+    *,
+    expect_reason: str,
+    expect_rule: str,
+    cfg: Settings | None = None,
+    workspace_id: str | None = None,
+    resp_text: str | None = None,
+) -> dict[str, Any]:
+    observed_stage = _observed_refusal_stage(
+        name, trace, status_code, resp_body, cfg=cfg, workspace_id=workspace_id,
+    )
+    if observed_stage in READ_STAGE_REASONS:
+        assert not trace["row_read"], (name, observed_stage, trace)
+        assert expect_reason in READ_STAGE_REASONS[observed_stage], (
+            name, observed_stage, expect_reason,
+        )
+    elif observed_stage in ROW_STAGE_REASONS:
+        assert trace["row_read"], (name, observed_stage, trace)
+        assert expect_reason in ROW_STAGE_REASONS[observed_stage], (
+            name, observed_stage, expect_reason,
+        )
+    else:
+        raise AssertionError(f"{name}: unrecognized stage {observed_stage!r}")
+    observed_owner = _observed_refusal_rule_owner(name, trace, observed_stage)
+    rule_owner, sep, rule_detail = expect_rule.partition(":")
+    assert sep == ":" and rule_detail, (name, expect_rule)
+    assert rule_owner == observed_owner, (
+        f"{name}: expect_rule {expect_rule!r} names {rule_owner!r}, "
+        f"but Python failed first in {observed_owner!r} (trace={trace})"
+    )
+    refusal: dict[str, Any] = {
+        "stage": observed_stage,
+        "reason": expect_reason,
+        "python_rule": f"{observed_owner}:{rule_detail}",
+        "status_code": status_code,
+    }
+    if resp_text is not None:
+        refusal["body"] = resp_text
+    if observed_stage == "exclusion":
+        excluded = trace.get("excluded")
+        assert isinstance(excluded, str) and excluded, (name, trace)
+        refusal["exclusion"] = excluded
+    elif observed_stage == "price":
+        has_charge = "evaluated_charge" in trace
+        has_error = "evaluate_error" in trace
+        assert has_charge != has_error, (name, trace)
+        if has_charge:
+            refusal["evaluated_charge"] = int(trace["evaluated_charge"])
+        else:
+            err_word = trace["evaluate_error"]
+            assert isinstance(err_word, str) and err_word, (name, trace)
+            refusal["evaluate_error"] = err_word
+    return {
+        "ask": None,
+        "refusal": refusal,
+    }
+
+
 def _run_case(
     name: str,
     *,
     db_row: dict[str, Any],
-    ticket_auth: GatewayAuthorization,
     snapshot: billing.BillingSnapshot,
-    selected_endpoint: str,
-    raw_usage: dict[str, int],
+    ticket_auth: GatewayAuthorization | None = None,
+    selected_endpoint: str | None = None,
+    raw_usage: dict[str, int] | None = None,
     route_type: str = "chat.completions",
     streamed: bool = True,
     provider_names: dict[str, str] | None = None,
@@ -1002,19 +1184,38 @@ def _run_case(
     expect_reason: str | None = None,
     expect_rule: str | None = None,
     expect_status: int | None = None,
+    cfg: Settings | None = None,
+    rt: Runtime | None = None,
+    now: int = NOW,
+    raw_bytes: bytes | None = None,
+    selected_provider: str | None = None,
+    provider_display: str | None = None,
+    kind: str = "settle",
+    synchronous: bool = False,
+    record_refusal_body: bool = False,
+    classify_refusal: Callable[
+        [str, dict[str, Any], int, dict[str, Any] | None, HTTPException | None],
+        tuple[str, str],
+    ] | None = None,
 ) -> dict[str, Any]:
-    cfg = _settings()
-    rt = _runtime()
-    raw_bytes, settle_facts = _signed_settle_request(
-        ticket_auth=ticket_auth,
-        snapshot=snapshot,
-        selected_endpoint=selected_endpoint,
-        raw_usage=raw_usage,
-        route_type=route_type,
-        streamed=streamed,
-        rt=rt,
-        cfg=cfg,
-    )
+    cfg = _settings() if cfg is None else cfg
+    rt = _runtime() if rt is None else rt
+    if raw_bytes is None:
+        assert ticket_auth is not None and selected_endpoint is not None and raw_usage is not None
+        raw_bytes = _signed_settle_request(
+            ticket_auth=ticket_auth,
+            snapshot=snapshot,
+            selected_endpoint=selected_endpoint,
+            raw_usage=raw_usage,
+            route_type=route_type,
+            streamed=streamed,
+            rt=rt,
+            cfg=cfg,
+        )
+        if selected_provider is None:
+            selected_provider = next(
+                c.provider for c in snapshot.candidates if c.endpoint_id == selected_endpoint
+            )
     pnames = {
         PROVIDER_SLUG: PROVIDER_NAME,
         ALT_PROVIDER_SLUG: ALT_PROVIDER_NAME,
@@ -1023,8 +1224,9 @@ def _run_case(
     }
     if provider_names:
         pnames.update(provider_names)
-    selected_provider = settle_facts["provider"]
-    provider_display = pnames[selected_provider]
+    if provider_display is None:
+        assert selected_provider is not None, name
+        provider_display = pnames[selected_provider]
     providers = {slug: _provider(slug, display) for slug, display in pnames.items()}
     models = (
         {c.model_id: _model(c.model_id, c.provider) for c in snapshot.candidates}
@@ -1039,100 +1241,107 @@ def _run_case(
 
     trace: dict[str, Any] = {"row_read": False, "enqueued": False}
     with _patched_env(
-        db_row, cfg, providers=providers, models=models, endpoints=endpoints, trace=trace,
+        db_row, cfg, providers=providers, models=models, endpoints=endpoints, trace=trace, now=now,
     ) as (sent, _outbox):
-        if expect_reason is None:
+        if expect_reason is None and classify_refusal is None:
             resp = async_settle_handler.handle(
                 raw_bytes,
-                kind="settle",
+                kind=kind,
                 runtime=rt,
                 settings=cfg,
                 started=0.0,
-                synchronous=False,
+                synchronous=synchronous,
             )
-            assert resp.status_code == 200, (name, resp.status_code, resp.body)
-            assert len(sent) == 1, (name, len(sent))
-            call = sent[0]
-            assert call["path"] == "/v1/settle", (name, call["path"])
-            req_body = call["body"]
-            full_bytes = base64.b64decode(req_body["Full"])
-            money_bytes = base64.b64decode(req_body["Money"])
-            expect_obj: dict[str, Any] = {
-                "ask": {
-                    "frontdoor_body": call["raw"].decode("utf-8"),
-                    "envelope": req_body["Envelope"],
-                    "row": req_body["Row"],
-                    "charge": int(req_body["Charge"]),
-                    "full": full_bytes.decode("utf-8"),
-                    "full_sha256": hashlib.sha256(full_bytes).hexdigest(),
-                    "money": money_bytes.decode("utf-8"),
-                    "origin": req_body["Origin"],
-                    "won": bytes(resp.body).decode("utf-8"),
-                },
-                "refusal": None,
-            }
+            expect_obj = _ask_expect(name, resp, sent)
         else:
             status_code: int
             resp_body: dict[str, Any] | None = None
+            resp_text: str | None = None
+            caught_exc: HTTPException | None = None
+            resp_obj: Any = None
             try:
-                resp = async_settle_handler.handle(
+                resp_obj = async_settle_handler.handle(
                     raw_bytes,
-                    kind="settle",
+                    kind=kind,
                     runtime=rt,
                     settings=cfg,
                     started=0.0,
-                    synchronous=False,
+                    synchronous=synchronous,
                 )
-                status_code = resp.status_code
-                resp_body = json.loads(bytes(resp.body).decode("utf-8"))
+                status_code = resp_obj.status_code
+                resp_text = bytes(resp_obj.body).decode("utf-8")
+                resp_body = json.loads(resp_text)
             except HTTPException as exc:
+                caught_exc = exc
                 status_code = exc.status_code
-            assert len(sent) == 0, (name, "expected no /v1/settle call on refusal", sent)
-            assert expect_status is not None and status_code == expect_status, (name, status_code, expect_status)
-            assert expect_rule is not None
-            observed_stage = _observed_refusal_stage(name, trace, status_code, resp_body)
-            if observed_stage in READ_STAGE_REASONS:
-                assert not trace["row_read"], (name, observed_stage, trace)
-                assert expect_reason in READ_STAGE_REASONS[observed_stage], (
-                    name, observed_stage, expect_reason,
-                )
-            elif observed_stage in ROW_STAGE_REASONS:
-                assert trace["row_read"], (name, observed_stage, trace)
-                assert expect_reason in ROW_STAGE_REASONS[observed_stage], (
-                    name, observed_stage, expect_reason,
-                )
+                resp_text = json.dumps(exc.detail, separators=(",", ":"))
+            if expect_reason is None and caught_exc is None and len(sent) == 1:
+                expect_obj = _ask_expect(name, resp_obj, sent)
             else:
-                raise AssertionError(f"{name}: unrecognized stage {observed_stage!r}")
-            observed_owner = _observed_refusal_rule_owner(name, trace, observed_stage)
-            rule_owner, sep, rule_detail = expect_rule.partition(":")
-            assert sep == ":" and rule_detail, (name, expect_rule)
-            assert rule_owner == observed_owner, (
-                f"{name}: expect_rule {expect_rule!r} names {rule_owner!r}, "
-                f"but Python failed first in {observed_owner!r} (trace={trace})"
-            )
-            expect_obj = {
-                "ask": None,
-                "refusal": {
-                    "stage": observed_stage,
-                    "reason": expect_reason,
-                    "python_rule": f"{observed_owner}:{rule_detail}",
-                    "status_code": status_code,
-                },
-            }
+                assert len(sent) == 0, (name, "expected no /v1/settle call on refusal", sent)
+                if expect_reason is not None:
+                    assert expect_status is not None and status_code == expect_status, (
+                        name, status_code, expect_status,
+                    )
+                    assert expect_rule is not None
+                    reason, rule = expect_reason, expect_rule
+                else:
+                    assert classify_refusal is not None
+                    reason, rule = classify_refusal(name, trace, status_code, resp_body, caught_exc)
+                observed_workspace = (
+                    trace["intent"].workspace_id
+                    if "intent" in trace
+                    else trace["claims"].workspace_id
+                    if "claims" in trace
+                    else None
+                )
+                expect_obj = _refusal_expect(
+                    name,
+                    trace,
+                    status_code,
+                    resp_body,
+                    expect_reason=reason,
+                    expect_rule=rule,
+                    cfg=cfg,
+                    workspace_id=observed_workspace,
+                    resp_text=resp_text if record_refusal_body else None,
+                )
 
-    key = rt.ticket_keys[0]
+    observed_settle: dict[str, Any] | None
+    if expect_obj["ask"] is not None:
+        observed_settle = _observed_settle(name, trace)
+    else:
+        refusal_stage = expect_obj["refusal"]["stage"]
+        if refusal_stage in NO_INTENT_REFUSAL_STAGES:
+            assert "intent" not in trace, (name, refusal_stage, trace)
+            if refusal_stage == "intent":
+                assert "priced_charge" in trace, (name, refusal_stage, trace)
+            else:
+                assert "priced_charge" not in trace, (name, refusal_stage, trace)
+            observed_settle = None
+        else:
+            observed_settle = _observed_settle(name, trace)
+
     return {
         "name": name,
         "body": raw_bytes.decode("utf-8"),
         "rules": {
-            "keys": [{"kid": key.kid, "public_key": key.public_key_b64url, "issuer": key.iss, "audience": key.aud}],
+            "keys": [
+                {
+                    "kid": key.kid,
+                    "public_key": key.public_key_b64url,
+                    "issuer": key.iss,
+                    "audience": key.aud,
+                }
+                for key in rt.ticket_keys
+            ],
             "journal_region": rt.effective_journal_region,
             "epoch": rt.epoch,
             "decide": cfg.async_settle_decide_route,
         },
-        "now": NOW,
+        "now": now,
         "row": _export_row(db_row),
-        "settle": settle_facts,
+        "settle": observed_settle,
         "provider_name": provider_display,
         "expect": expect_obj,
     }

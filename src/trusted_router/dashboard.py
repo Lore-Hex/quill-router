@@ -3866,7 +3866,8 @@ def _json_ld_graph(settings: Settings, *nodes: dict[str, object] | None) -> str:
     else:
         graph = [_organization_node(settings), *graph]
     payload = {"@context": "https://schema.org", "@graph": graph}
-    return json.dumps(payload, separators=(",", ":"))
+    # The HTML parser recognizes an end tag even inside a JSON string.
+    return json.dumps(payload, separators=(",", ":")).replace("<", "\\u003c")
 
 
 def _breadcrumb_node(settings: Settings, crumbs: Sequence[tuple[str, str]]) -> dict[str, object]:
