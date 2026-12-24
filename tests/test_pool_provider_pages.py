@@ -344,7 +344,7 @@ def test_c8_offers_page_forms_csrf_ordering_statuses_paid_to_and_xss(
 
     # Every POST form has the exact hidden csrf_token and a submit button.
     post_forms = soup.select("main form[method='post']")
-    assert len(post_forms) >= 9
+    assert len(post_forms) == 8
     for form in post_forms:
         tok_input = form.find("input", attrs={"type": "hidden", "name": "csrf_token"})
         assert tok_input is not None
@@ -376,6 +376,7 @@ def test_c8_offers_page_forms_csrf_ordering_statuses_paid_to_and_xss(
 
     # Overload-paused offer owned by another workspace: hides other account's name & id!
     pro_text = articles[1].get_text(" ", strip=True)
+    assert articles[1].find("form") is None
     assert "Off: stopped after errors" in pro_text
     assert "an account you are not a member of" in pro_text
     assert "SECRET_OTHER_ORG" not in resp.text
