@@ -322,8 +322,12 @@ emulator = true
 action = "Commit"
 text = '''/\ ver = mem[m].ver'''
 file = "fastpath/internal/store/commit.go"
-old = ['''			case l.CommitVersion != r.ReadVersion:''', '''WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'''']
-new = ['''			case false:''', '''WHERE workspace_id = @w AND lease_id = @l AND state != 'closed'''']
+old = ['''			if r.Gap == nil {
+				switch {
+				case l.CommitVersion != r.ReadVersion:''', '''WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'''']
+new = ['''			if r.Gap == nil {
+				switch {
+				case false:''', '''WHERE workspace_id = @w AND lease_id = @l AND state != 'closed'''']
 test = "fastpath/internal/store TestAStaleMemberIsRefused"
 emulator = true
 
@@ -357,10 +361,14 @@ test = "fastpath/internal/auditor TestRuntimeReapGuardsAndUnwrap"
 action = "Reread"
 text = '''/\ ver # mem[m].ver'''
 file = "fastpath/internal/store/commit.go"
-old = '''			case l.CommitVersion != r.ReadVersion:
-				out[i].Refused = RefusedVersion'''
-new = '''			case true:
-				out[i].Refused = RefusedVersion'''
+old = '''			if r.Gap == nil {
+				switch {
+				case l.CommitVersion != r.ReadVersion:
+					out[i].Refused = RefusedVersion'''
+new = '''			if r.Gap == nil {
+				switch {
+				case true:
+					out[i].Refused = RefusedVersion'''
 test = "fastpath/internal/store TestACommitBooksAndAdvancesTheVersion"
 emulator = true
 
@@ -482,61 +490,167 @@ new = '''		case false:
 test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
 emulator = true
 
-# Refill guards: fastpathctl refill and the store refill commit are not in
-# this directory yet; code_guards.py has no separate unimplemented place
-# kind, so these use `outside` until that code lands.
+# Refill guards.
 [[place]]
 action = "RefillRead"
 text = '''/\ Tick \in A'''
-outside = '''
-Not yet in this directory: fastpathctl refill will require a fence tick in the archive before writing anything (design section 4.8).
-'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''	if chosenTick == nil {
+		return RefillResult{}, fmt.Errorf("%w: need TickAt >= %s and TickNumber > %d",
+			ErrRefillNoFenceTick, fenceCutoff.UTC().Format(time.RFC3339Nano), loaded.Lease.LastTick)
+	}'''
+new = '''	if chosenTick == nil {
+		chosenTick = &archivedTick{
+			rec:       record.Record{Version: record.Version, Lease: ref.LeaseID, Kind: record.Tick, TickNumber: loaded.Lease.LastTick + 1, TickAt: fenceCutoff},
+			published: fenceCutoff,
+		}
+	}'''
+test = "fastpath/internal/auditor TestRefillCompletenessChecksByItself/no_tick_in_archive"
+
+[[place]]
+action = "RefillRead"
+text = '''/\ Tick \in A'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''			if !r.TickAt.Before(fenceCutoff) && r.TickNumber > loaded.Lease.LastTick && !msg.Published.IsZero() {'''
+new = '''			if r.TickNumber > loaded.Lease.LastTick && !msg.Published.IsZero() {'''
+test = "fastpath/internal/auditor TestRefillCompletenessChecksByItself/tick_before_F_plus_skew"
 
 [[place]]
 action = "RefillRead"
 text = '''/\ \A s \in (prog + 1)..top : s \in ArchiveSeqs(A)'''
-outside = '''
-Not yet in this directory: fastpathctl refill will require every sequence number from applied_seq + 1 to the archive top before writing anything (design section 4.8).
-'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''	for seq := applied + 1; seq <= highest; seq++ {
+		if _, ok := bySeq[seq]; !ok {'''
+new = '''	for seq := applied + 1; seq <= highest; seq++ {
+		if _, ok := bySeq[seq]; !ok && false {'''
+test = "fastpath/internal/auditor TestRefillCompletenessChecksByItself/missing_sequence_between_applied_seq+1_and_highest"
 
 [[place]]
 action = "RefillPartial"
 text = '''/\ ver = ref[r].ver'''
-outside = '''
-Not yet in this directory: the store refill commit will guard on commit_version = read_version (design section 4.8).
-'''
+file = "fastpath/internal/store/commit.go"
+old = '''			} else {
+				switch {
+				case l.CommitVersion != r.ReadVersion:'''
+new = '''			} else {
+				switch {
+				case false:'''
+test = "fastpath/internal/store TestRefillCommitGuardsByItself/another_version"
+emulator = true
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ ver = ref[r].ver'''
+file = "fastpath/internal/store/commit.go"
+old = '''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state = 'draining'
+		         AND gap_seq = @gap AND boundary_seq IS NULL'''
+new = '''		       WHERE workspace_id = @w AND lease_id = @l AND state = 'draining'
+		         AND gap_seq = @gap AND boundary_seq IS NULL'''
+test = "fastpath/internal/store TestRefillCommitValidateAndSQLGuards"
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ ver = ref[r].ver'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''		if got.Refused != "" {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+new = '''		if false {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+test = "fastpath/internal/auditor TestRefillRefusedAndErrorCommitStopWithoutRetry/refused_commit"
 
 [[place]]
 action = "RefillPartial"
 text = '''/\ k > ref[r].prog'''
-outside = '''
-Not yet in this directory: fastpathctl refill will commit only batches that advance applied_seq past the loaded progress (design section 4.8).
-'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''	for seq := applied + 1; seq <= highest; {'''
+new = '''	for seq := applied; seq <= highest; {'''
+test = "fastpath/internal/auditor TestRefillSelectsEarliestPublishedTickAndIgnoresAtOrBelowApplied"
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ k > ref[r].prog'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if l.dirty && (commitBudget{bytes: l.commitBytes(), mutations: l.commitMutations()}).'''
+new = '''	if (commitBudget{bytes: l.commitBytes(), mutations: l.commitMutations()}).'''
+test = "fastpath/internal/auditor TestPreflightEveryKindBoundariesAndInvariants"
+
+[[place]]
+action = "RefillPartial"
+text = '''/\ k > ref[r].prog'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if c.packBytes > 0 && len(l.won) > 0 &&'''
+new = '''	if c.packBytes > 0 &&'''
+test = "fastpath/internal/auditor TestPreflightEveryKindBoundariesAndInvariants"
 
 [[place]]
 action = "RefillPartial"
 text = '''/\ k <= ref[r].top'''
-outside = '''
-Not yet in this directory: fastpathctl refill will apply only records present in the archive it read up to its highest sequence number (design section 4.8).
-'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''	for seq := applied + 1; seq <= highest; {'''
+new = '''	for seq := applied + 1; seq <= highest+1; {'''
+test = "fastpath/internal/auditor TestRefillSelectsEarliestPublishedTickAndIgnoresAtOrBelowApplied"
 
 [[place]]
 action = "RefillFinish"
 text = '''/\ ref[r].active'''
 outside = '''
-Not yet in this directory: fastpathctl refill will commit S and clear gap_seq only after loading the lease and checking archive completeness (design section 4.8).
+Refill in fastpath/internal/auditor/refill.go loads the lease, checks archive completeness, confirms, applies the owner records and fence tick, and commits S in one sequential function call with local state, so no idle refill can commit S without reading first.
 '''
 
 [[place]]
 action = "RefillFinish"
 text = '''/\ ver = ref[r].ver'''
-outside = '''
-Not yet in this directory: the store refill commit will guard on commit_version = read_version (design section 4.8).
-'''
+file = "fastpath/internal/store/commit.go"
+old = '''			} else {
+				switch {
+				case l.CommitVersion != r.ReadVersion:'''
+new = '''			} else {
+				switch {
+				case false:'''
+test = "fastpath/internal/store TestTwoRefillsAtSameVersionOneWinsOneRefused"
+emulator = true
+
+[[place]]
+action = "RefillFinish"
+text = '''/\ ver = ref[r].ver'''
+file = "fastpath/internal/store/commit.go"
+old = '''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state = 'draining'
+		         AND gap_seq = @gap AND boundary_seq IS NULL'''
+new = '''		       WHERE workspace_id = @w AND lease_id = @l AND state = 'draining'
+		         AND gap_seq = @gap AND boundary_seq IS NULL'''
+test = "fastpath/internal/store TestRefillCommitValidateAndSQLGuards"
+
+[[place]]
+action = "RefillFinish"
+text = '''/\ ver = ref[r].ver'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''		if got.Refused != "" {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+new = '''		if false {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+test = "fastpath/internal/auditor TestRefillRefusedAndErrorCommitStopWithoutRetry/refused_commit"
 
 [[place]]
 action = "RefillReread"
 text = '''/\ ver # ref[r].ver'''
-outside = '''
-Not yet in this directory: fastpathctl refill will re-read the lease only when a commit is refused on version mismatch (design section 4.8).
-'''
+file = "fastpath/internal/auditor/refill.go"
+old = '''		if got.Refused != "" {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+new = '''		if true {
+			return fmt.Errorf("%w (%s)", ErrRefillChanged, got.Refused)'''
+test = "fastpath/internal/auditor TestRefillSelectsEarliestPublishedTickAndIgnoresAtOrBelowApplied"
+
+[[place]]
+action = "RefillReread"
+text = '''/\ ver # ref[r].ver'''
+file = "fastpath/internal/store/commit.go"
+old = '''			} else {
+				switch {
+				case l.CommitVersion != r.ReadVersion:
+					out[i].Refused = RefusedVersion'''
+new = '''			} else {
+				switch {
+				case true:
+					out[i].Refused = RefusedVersion'''
+test = "fastpath/internal/store TestRefillCommitLeavesAndClearsGap"
+emulator = true
