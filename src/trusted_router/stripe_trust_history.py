@@ -15,7 +15,10 @@ from trusted_router.routes.internal.webhook import (
 )
 from trusted_router.services.x402_billing import x402_event_id
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance, TrustEvent
-from trusted_router.trust_reconciliation import OutstandingAdverse
+from trusted_router.trust_reconciliation import (
+    OBJECT_FALLBACK_WATERMARK_PREFIX,
+    OutstandingAdverse,
+)
 from trusted_router.trust_tiers import payment_or_grant_event
 
 #: Stripe Event types whose processing credits a workspace. Their ``id`` is the
@@ -105,11 +108,13 @@ class AdverseSourceEvent:
 def adverse_lifecycle_status(obj: Mapping[str, Any], *, kind: str) -> str:
     """Lifecycle status the live handler records for a Refund/Dispute object."""
 
-    return (
-        _refund_status(obj.get("status"))
-        if kind == "refund"
-        else _dispute_status(obj.get("status"))
-    )
+    if kind == "refund":
+        return _refund_status(obj.get("status"))
+    # The live webhook records charge.dispute.funds_reinstated as won even when
+    # the Dispute object's own status is lost.
+    if obj.get("_trust_event_type") == "charge.dispute.funds_reinstated":
+        return "won"
+    return _dispute_status(obj.get("status"))
 
 
 def event_adverse_status(
@@ -187,12 +192,22 @@ def latest_adverse_event(
         for raw in events:
             event = _mapping(raw)
             status = event_adverse_status(event, kind=kind, adverse_ref=adverse_ref)
-            if status is None or (lifecycle_status is not None and status != lifecycle_status):
+            resolved_type = str(event.get("type") or event_type)
+            if status is None:
+                continue
+            if (
+                lifecycle_status is not None
+                and status != lifecycle_status
+                and not (
+                    kind == "dispute"
+                    and resolved_type == "charge.dispute.funds_reinstated"
+                )
+            ):
                 continue
             candidate = AdverseSourceEvent(
                 int(event.get("created") or 0),
                 str(event.get("id") or ""),
-                str(event.get("type") or event_type),
+                resolved_type,
             )
             if latest is None or (candidate.created, candidate.event_id) > (
                 latest.created,
@@ -292,7 +307,7 @@ def _watermark(obj: Mapping[str, Any]) -> str:
     if isinstance(explicit, str) and explicit:
         return explicit
     created = int(obj.get("created") or 0)
-    return f"{created:020d}:{obj.get('id') or ''}"
+    return f"{OBJECT_FALLBACK_WATERMARK_PREFIX}{created:020d}:{obj.get('id') or ''}"
 
 
 def _payment_principal(payment_intent: dict[str, Any], provider: str) -> tuple[int, str]:
@@ -635,17 +650,13 @@ def scan_stripe_responses(
                 payment_by_id.get(payment_ref, {})
             )
             return
-        status = (
-            _refund_status(obj.get("status"))
-            if kind == "refund"
-            else _dispute_status(obj.get("status"))
-        )
+        status = adverse_lifecycle_status(obj, kind=kind)
         # Live adverse facts are stamped from the Stripe Event that delivered
         # them (webhook.py `_stripe_adverse_events`): occurred_at=Event.created,
         # provider_subtype=Event.type, watermark from the Event. Prefer the same
-        # Event here; the object's own fields are the fallback when no Event is
-        # resolvable (older than Stripe's retention), and the reconciliation
-        # then reports the difference rather than hiding it.
+        # Event here; when Stripe's Event retention has expired, fall back to
+        # the object's fields with a watermark that sorts below every Event so
+        # it never overwrites an Event-derived ledger row.
         occurred_at = _timestamp(obj.get("_trust_event_created") or obj.get("created"))
         event_type = obj.get("_trust_event_type")
         subtype = str(event_type) if isinstance(event_type, str) and event_type else str(

@@ -27,6 +27,9 @@ REFUND_HORIZON = timedelta(days=30)
 DISPUTE_HORIZON_AFTER_EVIDENCE = timedelta(days=90)
 TERMINAL_REFUND_STATUSES = frozenset({"succeeded", "failed", "reversed", "terminal_by_horizon"})
 TERMINAL_DISPUTE_STATUSES = frozenset({"won", "lost", "closed", "terminal_by_horizon"})
+# Leading "!" sorts below every digit and letter, so an object fallback
+# watermark can never sort above an Event-derived watermark.
+OBJECT_FALLBACK_WATERMARK_PREFIX = "!object:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +105,7 @@ class CanonicalTrustRecord:
     workspace_id: str
     occurred_at: datetime
     provider_ordering_watermark: str | None
+    amount_micro: int | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -236,6 +240,9 @@ def canonical_records_from_events(
                 workspace_id=row.workspace_id,
                 occurred_at=row.occurred_at,
                 provider_ordering_watermark=row.provider_ordering_watermark,
+                amount_micro=(
+                    None if row.kind == "payment" else int(row.amount_micro or 0)
+                ),
             )
         )
     return tuple(records)
@@ -256,7 +263,9 @@ class OutstandingAdverse:
         if self.kind == "refund":
             return self.occurred_at + REFUND_HORIZON
         if self.evidence_deadline is None:
-            raise ValueError("a dispute horizon requires its last evidence deadline")
+            # A dispute with no evidence deadline stays open for re-fetch
+            # until the provider ends it.
+            return datetime.max.replace(tzinfo=UTC)
         return self.evidence_deadline + DISPUTE_HORIZON_AFTER_EVIDENCE
 
 

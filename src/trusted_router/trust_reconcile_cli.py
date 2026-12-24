@@ -15,11 +15,13 @@ from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.storage import create_store
+from trusted_router.storage_models import AdverseTrustEvent, TrustEvent
 from trusted_router.storage_trust_reconciliation import trust_reconciliation_repository
 from trusted_router.stripe_trust_history import (
     adverse_lifecycle_status,
     gift_recipients,
     latest_adverse_event,
+    resolve_checkout_sessions,
     scan_created_range,
     scan_stripe_responses,
     stamp_adverse_source_event,
@@ -54,13 +56,13 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
-def refetch_stripe_adverse(
+def _refetch_stripe_adverse_with_payment(
     stripe_client: Any,
     row: OutstandingAdverse,
     observed_at: datetime,
     *,
     recipients: Mapping[str, str] | None = None,
-) -> tuple[Any, OutstandingAdverse]:
+) -> tuple[AdverseTrustEvent, OutstandingAdverse, TrustEvent]:
     obj = (
         stripe_client.Refund.retrieve(row.adverse_ref)
         if row.kind == "refund"
@@ -87,9 +89,10 @@ def refetch_stripe_adverse(
         disputes=(body,) if row.kind == "dispute" else (),
         known_payment_intents=(payment_intent,),
         recorded_at=observed_at,
+        checkout_sessions=resolve_checkout_sessions(stripe_client, (payment_intent,)),
         recipients=recipients,
     )
-    if len(scan.adverse) != 1 or len(scan.outstanding) > 1:
+    if len(scan.payments) != 1 or len(scan.adverse) != 1 or len(scan.outstanding) > 1:
         raise RuntimeError("Stripe retrieve did not yield exactly one canonical adverse object")
     event = scan.adverse[0]
     refreshed = (
@@ -103,6 +106,19 @@ def refetch_stripe_adverse(
             lifecycle_status=event.lifecycle_status,
             occurred_at=event.occurred_at,
         )
+    )
+    return event, refreshed, scan.payments[0]
+
+
+def refetch_stripe_adverse(
+    stripe_client: Any,
+    row: OutstandingAdverse,
+    observed_at: datetime,
+    *,
+    recipients: Mapping[str, str] | None = None,
+) -> tuple[Any, OutstandingAdverse]:
+    event, refreshed, _payment = _refetch_stripe_adverse_with_payment(
+        stripe_client, row, observed_at, recipients=recipients
     )
     return event, refreshed
 
@@ -175,7 +191,7 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
                     include_event_watermarks=True,
                     recipients=recipients,
                 ),
-                lambda row, observed: refetch_stripe_adverse(
+                lambda row, observed: _refetch_stripe_adverse_with_payment(
                     stripe_client, row, observed, recipients=recipients
                 ),
                 provider=provider,
