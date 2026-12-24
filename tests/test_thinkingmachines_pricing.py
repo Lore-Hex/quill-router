@@ -558,6 +558,41 @@ def test_manifest_writer_updates_integer_rates(tmp_path, monkeypatch) -> None:  
     assert rows["z-ai/glm-5.3"]["cached_input_token_price_per_m"] == 972_000
 
 
+def test_committed_live_rows_carry_chat_model_type_and_writer_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Live rows declare chat so a later unserved-route hold archives them for
+    # settlement, and the price writer keeps that field intact.
+    expected_chat = {
+        "thinkingmachines/inkling-small",
+        "thinkingmachines/inkling-2-mini",
+        "thinkingmachines/inkling-2-small",
+        "z-ai/glm-5.3",
+    }
+    committed = thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8")
+    rows = {row["id"]: row for row in json.loads(committed)["models"]}
+    for model_id in expected_chat:
+        assert rows[model_id].get("model_type") == "chat"
+    assert "model_type" not in rows["thinkingmachines/inkling"]
+
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(committed, encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(thinkingmachines, "fetch_json", _live_feeds().__getitem__)
+    for name in thinkingmachines.API_KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
+
+    thinkingmachines.write_provider_manifest(thinkingmachines.fetch())
+
+    written = {
+        row["id"]: row
+        for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]
+    }
+    for model_id in expected_chat:
+        assert written[model_id].get("model_type") == "chat"
+    assert "model_type" not in written["thinkingmachines/inkling"]
+
+
 @pytest.mark.provider_health
 def test_tinker_still_serves_glm_5_3() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
@@ -647,7 +682,8 @@ def test_tinker_inkling_2_routes_are_published_and_in_probe_rotation(
     for model_id, upstream_id in expected_live.items():
         row = rows[model_id]
         held_by_refresh = row_taken_down_by_refresh(row)
-        assert "routable" not in row or held_by_refresh
+        # An automatic hold lift writes an explicit routable: true.
+        assert row.get("routable", True) is True or held_by_refresh
         assert row.get("routable_reason") != thinkingmachines.ACCESS_HOLD_REASON
         if held_by_refresh:
             assert model_id not in initial_probed

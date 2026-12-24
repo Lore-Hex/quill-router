@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
@@ -45,6 +46,10 @@ from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.pricing import _flat_tier
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HELD_AT_FIELD,
+    UNSERVED_ROUTE_HOLD_REASON,
+)
 from trusted_router.routes.internal import gateway
 from trusted_router.stage_d import (
     billing_pricing_snapshot,
@@ -186,9 +191,11 @@ def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizat
         "provider": {"only": ["lyceum"], "allow_fallbacks": False},
     })
     assert refused.status_code in {400, 404, 503}, refused.text
-    # An idempotent replay rebuilds its candidates from the stored ids.
+    # An idempotent replay refuses when its stored route is on hold.
     stored = STORE.get_gateway_authorization(prior["authorization_id"])
-    assert gateway._authorization_endpoint_candidates(stored, []) == []
+    with pytest.raises(HTTPException) as replayed:
+        gateway._authorization_endpoint_candidates(stored, [])
+    assert replayed.value.status_code == 409
     before = _billing_state(inference_key, unrelated)
     for path in ("settle", "refund"):
         assert _terminal(client, unrelated, **ARGS, path=path).status_code == 400
@@ -268,6 +275,39 @@ def test_each_hold_with_a_full_tariff_is_kept_apart_from_delistings(
     dated = {} if since is None else {"missing_since": since}
     delisted, held = _parse(monkeypatch, tmp_path, routable_reason=reason, **dated)
     assert not delisted and set(held) == {LYCEUM_ENDPOINT}
+
+
+def test_held_inkling_2_rows_are_archived_for_settlement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    raw = json.loads(
+        (catalog_ingest._PROVIDER_MODELS_DIR / "thinkingmachines.json").read_text(encoding="utf-8")
+    )
+    target_ids = ("thinkingmachines/inkling-2-mini", "thinkingmachines/inkling-2-small")
+    held_rows = [
+        {
+            **row,
+            "routable": False,
+            "routable_reason": UNSERVED_ROUTE_HOLD_REASON,
+            UNSERVED_ROUTE_HELD_AT_FIELD: "2026-12-24T00:00:00Z",
+        }
+        for row in raw["models"]
+        if row["id"] in target_ids
+    ]
+    assert {row["id"] for row in held_rows} == set(target_ids)
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(json.dumps({**raw, "models": held_rows}), encoding="utf-8")
+
+    delisted: dict[str, Any] = {}
+    held: dict[str, Any] = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+        models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
+            delisted=delisted, held=held,
+        )
+    assert not models and not endpoints
+    assert not delisted
+    assert set(held) == {f"{model_id}@thinkingmachines/prepaid" for model_id in target_ids}
 
 
 def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
@@ -585,6 +625,62 @@ def test_a_credential_region_hold_lets_prior_requests_finish(
     assert not _unsettled(prior_settle)
     assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved_before
     assert STORE.credit_money[key.workspace_id].total_usage_microdollars == used_before + cost
+
+
+@pytest.mark.parametrize("region", ["eu-west-1", "uaenorth"])
+def test_a_replay_refuses_with_409_when_its_authorized_route_is_on_hold(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    region: str,
+) -> None:
+    model_id = "z-ai/glm-5.3"
+    endpoint_id = f"{model_id}@thinkingmachines/prepaid"
+    deepinfra_endpoint_id = f"{model_id}@deepinfra/prepaid"
+    serve_committed_route(monkeypatch, tmp_path / "thinkingmachines", endpoint_id)
+    serve_committed_route(monkeypatch, tmp_path / "deepinfra", deepinfra_endpoint_id)
+
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    reserved_before = money.reserved_microdollars if money else 0
+
+    payload = {
+        "api_key_lookup_hash": key.lookup_hash,
+        "idempotency_key": f"replay-held-{region}",
+        "model": model_id,
+        "estimated_input_tokens": 1_000,
+        "max_output_tokens": 200,
+        "provider": {"order": ["thinkingmachines", "deepinfra"], "allow_fallbacks": False},
+    }
+    with monkeypatch.context() as before_hold:
+        before_hold.delitem(
+            provider_contracts.CREDENTIAL_GATEWAY_REGIONS,
+            ("thinkingmachines", "Credits"),
+        )
+        first = client.post("/internal/gateway/authorize", json=payload)
+    assert first.status_code == 200, first.text
+    prior = first.json()["data"]
+    assert prior["endpoint_id"] == endpoint_id
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    assert stored.candidate_endpoint_ids == [endpoint_id]
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars > reserved_before
+
+    _apply_region_holds(monkeypatch, region)
+    assert endpoint_id not in catalog.MODEL_ENDPOINTS
+    assert deepinfra_endpoint_id in catalog.MODEL_ENDPOINTS
+
+    # Same request and idempotency key must refuse rather than fall back to DeepInfra.
+    replay = client.post("/internal/gateway/authorize", json=payload)
+    assert replay.status_code == 409, replay.text
+    assert "deepinfra" not in replay.text
+    assert "on hold" in replay.text
+    assert _unsettled(prior)
+
+    refund = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id, path="refund")
+    assert refund.status_code == 200, refund.text
+    assert refund.json()["data"]["cost_microdollars"] == 0
+    assert not _unsettled(prior)
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved_before
 
 
 def test_gateway_admission_holds_record_only_credential_held_chat_routes(
