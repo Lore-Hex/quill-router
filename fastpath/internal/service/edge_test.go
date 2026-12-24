@@ -4911,7 +4911,7 @@ func TestStoreBootsCopiesDeclaresMessagesHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := base64.RawURLEncoding.EncodeToString(public)
-	s, err := store.New(shared, config(listen(t)).Store)
+	s, err := store.New(shared, Defaults().Store)
 	if err != nil {
 		t.Fatal(err)
 	}

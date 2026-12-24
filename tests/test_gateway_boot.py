@@ -1006,26 +1006,23 @@ def _assert_first_registration_race_sql(statements: list[tuple[str, tuple[Any, .
     assert statements[2][0].endswith("FOR UPDATE")
 
 
-@pytest.mark.parametrize(
-    ("winner_verified", "incoming_verified"),
-    [
-        (False, True),
-        (True, False),
-    ],
-)
+@pytest.mark.parametrize("winner_verdicts", [(False, True), (True, False), (False, False)])
+@pytest.mark.parametrize("incoming_verdicts", [(False, True), (True, False)])
 def test_postgres_observe_gateway_boot_race_merges_upward(
-    winner_verified: bool,
-    incoming_verified: bool,
+    winner_verdicts: tuple[bool, bool],
+    incoming_verdicts: tuple[bool, bool],
 ) -> None:
     _private, base_boot, _raw_body, _auth = _boot_auth_fixture()
-    base_boot = dataclasses.replace(
+    winner = dataclasses.replace(
         base_boot,
+        approved=winner_verdicts[0],
+        verified=winner_verdicts[1],
+        registered_at="2026-10-19T00:00:00Z",
         declares_usage_heartbeat=True,
         declares_messages_heartbeat=True,
     )
-    winner = dataclasses.replace(base_boot, approved=winner_verified, verified=winner_verified)
     incoming = dataclasses.replace(
-        base_boot, approved=incoming_verified, verified=incoming_verified
+        winner, approved=incoming_verdicts[0], verified=incoming_verdicts[1], registered_at="2026-10-19T00:05:00Z",
     )
 
     raw_conn = sqlite_postgres_conn()
@@ -1037,7 +1034,11 @@ def test_postgres_observe_gateway_boot_race_merges_upward(
         racing_store = postgres_store_on(racing_conn)
         merged = racing_store.observe_gateway_boot(incoming)
 
-        expected = dataclasses.replace(base_boot, approved=True, verified=True)
+        expected = dataclasses.replace(
+            winner,
+            approved=winner_verdicts[0] or incoming_verdicts[0],
+            verified=winner_verdicts[1] or incoming_verdicts[1],
+        )
         assert merged == expected
         assert seed_store.get_gateway_boot(base_boot.kid) == expected
         _assert_first_registration_race_sql(racing_conn.statements)
