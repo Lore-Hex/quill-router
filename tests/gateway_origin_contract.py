@@ -143,6 +143,7 @@ MODEL_REGIONS = {
         "eu-west-1", "eu-west-3", "uaenorth", "australiaeast",
     }),
     ("google-cloud-speech", "google/chirp-3"): _GCP - {"europe-west4"},
+    ("near-ai", "levanto/sage2"): frozenset(),
 }
 
 
