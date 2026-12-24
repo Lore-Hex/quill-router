@@ -32,10 +32,10 @@ documentation:
     These policies must exist before this filter is applied. Of what Cloud Run
     answers, refund 503s and every settle 5xx but a 501 or a 503 still page here
     at once. Because
-    unversioned /internal/gateway/settle carries a 24 s route timeout across
-    both tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend,
-    and unversioned /internal/gateway/heartbeat will carry the same 24 s route
-    timeout once its weighted route is applied, this same policy also reads
+    unversioned /internal/gateway/settle and unversioned
+    /internal/gateway/heartbeat each carry a 24 s route timeout across both
+    tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend, this
+    same policy also reads
     both backends' http_load_balancer request logs for exact unversioned
     /internal/gateway/settle and /internal/gateway/heartbeat. On
     tr-fastpath-edge-backend it reads every 5xx but a 501 and but a 503 that the

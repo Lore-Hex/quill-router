@@ -364,8 +364,8 @@ def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probe
     url_map = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(), flags=re.MULTILINE)
     matcher = url_map.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
-    assert len(blocks) == 2
-    plain_block, settle_block = blocks
+    assert len(blocks) == 3
+    plain_block, settle_block, heartbeat_block = blocks
     for block in blocks:
         assert "for_each = local.terminal_c1_route_enabled ? [1] : []" in block
         # Authorize is not a terminal path: the probe's /v1 authorize falls to
@@ -375,10 +375,12 @@ def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probe
     assert '"/internal/gateway/settle"' not in plain_block
     assert '"/v1/internal/gateway/settle"' in plain_block
     for path in watchdog.TERMINAL_PATHS[1:]:
-        assert f'"{path}"' in plain_block and f'"/v1{path}"' in plain_block
-    assert 'paths = ["/internal/gateway/settle"]' in settle_block
-    assert "google_compute_backend_service.control_terminal_c1.id" in settle_block
-    assert "google_compute_backend_service.fastpath_edge.id" in settle_block
+        weighted = path == "/internal/gateway/heartbeat"
+        assert (f'"{path}"' in plain_block) is not weighted and f'"/v1{path}"' in plain_block
+    for block, path in ((settle_block, "/internal/gateway/settle"), (heartbeat_block, "/internal/gateway/heartbeat")):
+        assert f'paths = ["{path}"]' in block
+        assert "google_compute_backend_service.control_terminal_c1.id" in block
+        assert "google_compute_backend_service.fastpath_edge.id" in block
     probes = (ROOT / "src" / "trusted_router" / "synthetic" / "probes.py").read_text()
     assert 'f"{base}/v1/internal/gateway/authorize"' in probes
     assert 'f"{base}/v1/internal/gateway/settle"' in probes
@@ -1985,12 +1987,8 @@ def test_a_weighted_heartbeat_route_changes_nothing_that_the_watchdog_reads() ->
     watchdog = _load_watchdog()
     for source in (ROOT / "src" / "trusted_router" / "synthetic").rglob("*.py"):
         assert "gateway/heartbeat" not in source.read_text(encoding="utf-8"), source
-    then = ROOT / "tests" / "fixtures" / "heartbeat_route"
-    assert '"/internal/gateway/heartbeat"' in (then / "control_lb_url_map.tf").read_text(encoding="utf-8")
-    paths = {"url_map_path": then / "control_lb_url_map.tf", "edge_backend_path": then / "fastpath_edge_backend.tf"}
-    assert watchdog.terminal_route_region(**paths) == watchdog.terminal_route_region() == "us-central1"
-    assert watchdog.unversioned_settle_route_region(**paths) == watchdog.unversioned_settle_route_region() == "us-central1"
-    assert watchdog.terraform_lb_hosts(then / "control_lb_url_map.tf") == watchdog.terraform_lb_hosts()
+    assert 'paths = ["/internal/gateway/heartbeat"]' in (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    assert watchdog.terminal_route_region() == watchdog.unversioned_settle_route_region() == "us-central1"
 
     now = _split_url_map(95, 5)
     with_route = json.loads(json.dumps(now))
