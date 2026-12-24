@@ -66,3 +66,43 @@ def test_deploy_identity_edits_no_project_iam_for_the_nodes() -> None:
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-p0.md").read_text(encoding="utf-8")
     for role in ("roles/pubsub.admin", "roles/compute.instanceAdmin.v1", "roles/logging.logWriter"):
         assert role in runbook, role
+
+
+def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
+    """What the store does: sessions, transactions, reads and writes. The
+    runbook's command that creates the role names the same permissions."""
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    start = tf.index('resource "google_project_iam_custom_role" "fastpath_data" {')
+    role = tf[start:tf.index("\n}\n", start)]
+    listed = re.search(r"permissions = \[\n(.*?)\n  \]", role, re.S)
+    assert listed is not None
+    permissions = re.findall(r'"([^"]+)"', listed.group(1))
+    assert permissions == [
+        "spanner.databases.beginOrRollbackReadWriteTransaction",
+        "spanner.databases.beginReadOnlyTransaction",
+        "spanner.databases.read",
+        "spanner.databases.select",
+        "spanner.databases.write",
+        "spanner.sessions.create",
+        "spanner.sessions.delete",
+        "spanner.sessions.get",
+    ]
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    (created,) = re.findall(r"gcloud iam roles create trustedRouterFastpathData .*?--permissions=(\S+)", runbook)
+    assert created.split(",") == permissions
+    binding = tf[tf.index('resource "google_spanner_database_iam_member" "fastpath_node_data" {'):]
+    binding = binding[:binding.index("\n}\n")]
+    assert "google_project_iam_custom_role.fastpath_data.id" in binding
+    assert "google_service_account.fastpath_node.member" in binding
+
+
+def test_the_store_asks_for_no_right_that_the_data_role_lacks() -> None:
+    """The client calls that need another permission: partitioned statements
+    and reads, a batch transaction, and the schema's administration."""
+    asks = re.compile(r"PartitionedUpdate|PartitionQuery|PartitionRead|BatchReadOnlyTransaction|DataBoostEnabled|"
+                      r"admin/(database|instance)")
+    found = [f"{path.relative_to(ROOT)}: {m.group(0)}"
+             for path in sorted((ROOT / "fastpath").rglob("*.go"))
+             if not path.name.endswith("_test.go") and "storetest" not in path.parts
+             for m in asks.finditer(path.read_text(encoding="utf-8"))]
+    assert not found, found

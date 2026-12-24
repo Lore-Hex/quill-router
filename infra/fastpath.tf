@@ -1352,6 +1352,44 @@ resource "google_spanner_database_iam_member" "fastpath_node_database" {
   member   = google_service_account.fastpath_node.member
 }
 
+# What a node does with the database: sessions, reads and writes.
+# roles/spanner.databaseUser, above, also changes the schema, which no node
+# does; its binding goes once every node is seen to work with this one
+# (docs/runbooks/fastpath-deploy.md, "The nodes' database role"). It reaches
+# every table: naming tables takes database roles in Spanner.
+# Bootstrap: the deploy identity cannot create a custom role, so an owner
+# creates it once (the command is in the runbook), and it is imported here.
+import {
+  to = google_project_iam_custom_role.fastpath_data
+  id = "projects/quill-cloud-proxy/roles/trustedRouterFastpathData"
+}
+
+resource "google_project_iam_custom_role" "fastpath_data" {
+  project     = local.gcp_project_id
+  role_id     = "trustedRouterFastpathData"
+  title       = "TrustedRouter fast path data"
+  description = "Read and write rows of the database; no schema, no IAM, no backups."
+  stage       = "GA"
+  permissions = [
+    "spanner.databases.beginOrRollbackReadWriteTransaction",
+    "spanner.databases.beginReadOnlyTransaction",
+    "spanner.databases.read",
+    "spanner.databases.select",
+    "spanner.databases.write",
+    "spanner.sessions.create",
+    "spanner.sessions.delete",
+    "spanner.sessions.get",
+  ]
+}
+
+resource "google_spanner_database_iam_member" "fastpath_node_data" {
+  project  = local.gcp_project_id
+  instance = google_spanner_instance.trusted_router.name
+  database = "trusted-router"
+  role     = google_project_iam_custom_role.fastpath_data.id
+  member   = google_service_account.fastpath_node.member
+}
+
 # The nodes' project-level roles, roles/logging.logWriter and
 # roles/monitoring.metricWriter, are granted by hand (docs/runbooks/
 # fastpath-p0.md): the deploy identity that applies this does not edit the
