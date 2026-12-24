@@ -1582,12 +1582,30 @@ resource "google_compute_instance" "fastpath_node" {
 # not measure a generator beside the front door and owner it drives (P1's
 # results, "Next"). It runs no node unit and joins no membership: its script
 # only installs the pinned release's loadgen, fastpathwatch and load mix, and
-# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md).
-# It takes the nodes' service account for the release bucket and the
-# readiness read loadgen makes, and the default-allow-internal rule for the
-# front doors' port. Off is local.fastpath_loadgen = false, which removes it.
+# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md),
+# and reaches the front doors' port by the default-allow-internal rule.
+#
+# It has an account of its own, which reads the release bucket and nothing
+# else: what a run needs beyond that is granted for the run, with an end
+# (docs/runbooks/fastpath-p1.md, "Before a run"). It is stopped between
+# runs: local.fastpath_loadgen_running = true starts it, by a reviewed
+# change, and while it is false every apply stops a machine left on.
+# local.fastpath_loadgen = false removes it.
 locals {
-  fastpath_loadgen = true
+  fastpath_loadgen         = true
+  fastpath_loadgen_running = false
+}
+
+resource "google_service_account" "fastpath_loadgen" {
+  project      = local.gcp_project_id
+  account_id   = "tr-fastpath-loadgen"
+  display_name = "TrustedRouter fast path load generator"
+}
+
+resource "google_storage_bucket_iam_member" "fastpath_releases_loadgen_reader" {
+  bucket = google_storage_bucket.fastpath_releases.name
+  role   = "roles/storage.objectViewer"
+  member = google_service_account.fastpath_loadgen.member
 }
 
 resource "google_compute_instance" "fastpath_loadgen" {
@@ -1597,6 +1615,8 @@ resource "google_compute_instance" "fastpath_loadgen" {
   name         = "tr-fastpath-loadgen"
   zone         = "us-central1-c"
   machine_type = "e2-standard-8"
+
+  desired_status = local.fastpath_loadgen_running ? "RUNNING" : "TERMINATED"
 
   boot_disk {
     initialize_params {
@@ -1612,7 +1632,7 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   service_account {
-    email  = google_service_account.fastpath_node.email
+    email  = google_service_account.fastpath_loadgen.email
     scopes = ["cloud-platform"]
   }
 
@@ -1685,6 +1705,6 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   depends_on = [
-    google_storage_bucket_iam_member.fastpath_releases_reader,
+    google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,
   ]
 }

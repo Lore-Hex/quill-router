@@ -6,31 +6,34 @@
   <summary>
     <span class="ultra-id">
       <img src="{{ provider_logo_url(row.provider) }}" width="26" height="26" alt="{{ row.name }} logo" aria-hidden="true" loading="lazy">
-      <span>{{ row.display_name }}<small>{{ row.name }}{% if row.privacy %} <span data-tier="{{ row.privacy }}"{% if row.privacy == 'Open' %} title="No additional privacy requirement"{% endif %}>{{ row.privacy }}</span>{% endif %}{% if row.reasoning_off %} &middot; Reasoning off requested{% endif %}</small></span>
+      <span>{{ row.display_name }}<small>{{ row.name }}{% if row.privacy %} <span data-tier="{{ row.privacy }}"{% if row.privacy == 'Open' %} title="No additional privacy requirement"{% endif %}>{{ row.privacy }}</span>{% endif %}{% if row.reasoning_off %} &middot; Reasoning off requested{% elif row.reasoning_low %} &middot; Low reasoning{% endif %}</small></span>
     </span>
     {% if row.stream_median is not none %}
     <strong><span class="ultra-phone">Median tok/s</span>{{ "{:,.0f}".format(row.stream_median) }}</strong>
     <span><span class="ultra-phone">Range tok/s</span>{{ "{:,.0f}".format(row.stream_min) }}&ndash;{{ "{:,.0f}".format(row.stream_max) }}</span>
     <span><span class="ultra-phone">Samples</span>{{ row.stream_count }}</span>
     {% else %}
-    <span class="ultra-reason">{% if row.stream_count %}One sample at {{ "{:,.0f}".format(row.stream_min) }} tok/s{% else %}No qualifying stream{% endif %}</span>
+    <span class="ultra-reason">{% if row.inactive %}{{ row.inactive }}{% elif row.stream_count %}One sample at {{ "{:,.0f}".format(row.stream_min) }} tok/s{% else %}No qualifying stream{% endif %}</span>
     {% endif %}
   </summary>
   <div class="ultra-info">
     <p>{% if row.href %}<a href="{{ row.href }}">{% endif %}<code>{{ row.model }}</code>{% if row.href %}</a>{% endif %} &middot; <a href="/providers/{{ provider_page_slug(row.provider) }}">{{ row.name }}</a></p>
     {% for sample in row.samples %}
+    {% set ms = sample.generated_ms if generation else sample.stream_ms %}
+    {% set tokens = sample.generated_tokens if generation else sample.stream_tokens %}
     <div class="ultra-run">
-      <span>Run {{ sample.run }}<small><time datetime="{{ sample.started }}">{{ sample.started[5:10] }} {{ sample.started[11:19] }} UTC</time></small>{% if sample.reasoning_effort == 'none' %}<small>Reasoning off requested</small>{% endif %}</span>
+      <span>Run {{ sample.run }}<small><time datetime="{{ sample.started }}">{{ sample.started[5:10] }} {{ sample.started[11:19] }} UTC</time></small>{% if sample.reasoning_effort == 'none' %}<small>Reasoning off requested</small>{% elif sample.reasoning_effort == 'low' %}<small>Low reasoning</small>{% endif %}</span>
       <span>{% if sample.stream_speed %}{{ "{:,.0f}".format(sample.stream_speed) }} tok/s
-        {% elif sample.stream_ms %}Brief stream
+        {% elif ms %}Brief stream
         {% elif sample.outcome == 'timeout' %}Timeout
+        {% elif sample.outcome == 'no_text' and sample.reasoning_chunks %}Reasoning only
         {% elif sample.outcome == 'no_text' %}Token limit before text
         {% elif sample.http_status %}HTTP {{ sample.http_status }}
         {% elif sample.outcome == 'error' %}Unverified
         {% else %}Not timed{% endif %}
-        {% if sample.stream_ms %}<small>{{ "{:,}".format(sample.stream_tokens) }} tokens in {{ "%.2f"|format(sample.stream_ms / 1000) }} s</small>{% endif %}
+        {% if ms %}<small>{{ "{:,}".format(tokens) }} tokens in {{ "%.2f"|format(ms / 1000) }} s</small>{% endif %}
       </span>
-      <span>{{ "%.2f"|format(sample.elapsed_ms / 1000) }} s total<small>{% if sample.first_ms %}{{ "%.2f"|format(sample.first_ms / 1000) }} s to first text{% endif %}</small></span>
+      <span>{{ "%.2f"|format(sample.elapsed_ms / 1000) }} s total<small>{% if sample.first_ms %}{{ "%.2f"|format(sample.first_ms / 1000) }} s to first text{% elif generation and sample.reasoning_chunks %}Reasoning only{% endif %}</small></span>
       {% if sample.output %}<span>{{ "{:,}".format(sample.output) }} output tokens<small>{{ "{:,}".format(sample.input) }} input tokens</small></span>{% endif %}
     </div>
     {% endfor %}
@@ -41,22 +44,34 @@
 {% block body %}
 <section class="ultra-results" aria-labelledby="ultra-heading">
   <p><a href="/leaderboard">Leaderboard</a> / Long output &middot; <time>{{ days[0] }}</time> to <time>{{ days[-1] }}</time> UTC</p>
-  <h2 id="ultra-heading">Sustained text speed</h2>
-  <p>{{ rows|length }} routes ranked by median visible tokens per second across {{ streams }} qualifying streams. Each route needs at least two samples.</p>
+  <nav class="ultra-metrics" aria-label="Speed metric">
+    <a href="/leaderboard/ultrafast"{% if generation %} aria-current="page"{% endif %}>Generation</a>
+    <a href="/leaderboard/ultrafast?metric=answer"{% if scheduled and not generation %} aria-current="page"{% endif %}>Visible answer</a>
+    <a href="/leaderboard/ultrafast?metric=archive"{% if not scheduled %} aria-current="page"{% endif %}>Archive</a>
+  </nav>
+  <h2 id="ultra-heading">{% if generation %}Generation speed{% elif scheduled %}Visible answer speed{% else %}Archived answer speed{% endif %}</h2>
+  {% if not scheduled and metric != 'archive' %}<p>Current results unavailable. Showing the dated answer-only benchmark.</p>{% endif %}
+  <p>{{ streams }} qualifying stream{% if streams != 1 %}s{% endif %}. {{ rows|length }} route{% if rows|length != 1 %}s{% endif %} ranked by median tokens per second. {% if generation %}Includes streamed reasoning, even when no answer follows.{% else %}Only visible answer text counts.{% endif %}</p>
   <p><a href="#method">How speed is measured</a> &middot; <a href="/ultra-low-latency-llm-api">Compare time to first token</a></p>
   <div class="ultra-head" aria-hidden="true"><span>Model and provider</span><span>Median tok/s</span><span>Range tok/s</span><span>Samples</span></div>
   {% for row in rows %}{{ route_row(row) }}{% endfor %}
   {% if unranked %}
   <details class="ultra-unranked">
     <summary>Unranked routes ({{ unranked|length }})</summary>
-    <p>These routes have fewer than two qualifying streams. Missing measurements do not count as zero speed.</p>
+    <p>These routes have fewer than two qualifying streams or are outside the active ranking. Missing measurements do not count as zero speed.</p>
     {% for row in unranked %}{{ route_row(row) }}{% endfor %}
   </details>
   {% endif %}
   <h2 id="method">How speed is measured</h2>
-  <p>We count visible answer tokens after the first text chunk through the last, using o200k_base for every provider. A sample needs a verified route receipt, at least {{ "{:,}".format(min_tokens) }} tokens and at least {{ "%g"|format(min_seconds) }} second of streaming. The range shows the slowest and fastest qualifying samples.</p>
+  <p>We time {% if generation %}streamed reasoning and answer text{% else %}visible answer text{% endif %} from the first chunk through the last. We exclude the first chunk from the token count and use o200k_base for every provider. A sample needs a verified route receipt, at least {{ "{:,}".format(min_tokens) }} tokens and at least {{ "%g"|format(min_seconds) }} second of streaming. A rank requires two samples.</p>
   <p>Each request asked for 100 short handbook entries in a different order, with about 4,000 input tokens, a 15,000-token output limit and a 210-second timeout. We pinned each request to one provider on Credits with no fallback or retries.</p>
+  {% if scheduled %}
+  <p>We compare fast text routes and include Maple and Tinfoil for a private inference comparison. Those requests require Confidential on Maple or Trusted on Tinfoil, with data collection denied. We test each upstream deployment once per round, not once per alias.</p>
+  <p>New Fast and Ultra-fast routes and leaders in regular speed checks get three trials. To join the rotation they need at least two qualifying streams with a median of {{ min_rate }} tokens/s or more. The rotation has {{ rotation_limit }} slots, including one for trials. Past results stay available for comparison.</p>
+  <p>We test one route every two hours, targeting {{ target }} qualifying generation samples per route over 60 days. Answer-only counts can be lower. We count repeated reasoning fields once and never infer speed from billed totals. A stream can qualify even if it hits the output limit.</p>
+  {% else %}
   <p>Timing started with run 3. An answer that hits the token limit can still qualify if enough visible text arrived. Reasoning tokens and time to first text do not count toward speed. Reported output totals can include reasoning or estimated usage.</p>
   <p>On Fireworks, we requested reasoning off for Kimi K3.1 Pro in runs 8 and 9 and GLM 5.3 Flash in run 8. Only Kimi returned text with this setting. All other runs used the provider defaults.</p>
+  {% endif %}
 </section>
 {% endblock %}

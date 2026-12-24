@@ -14,13 +14,14 @@ class Encoder:
     name = "o200k_base"
 
     def encode_ordinary(self, text):
-        assert text == "second chunk"
+        assert text in {"second chunk", "samplesecond chunk", "analysis"}
         return [1] * 3200
 
 
 def test_paid_set_and_budget():
-    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 20
-    assert len({p for p, _ in bench.ROUTES}) == 9
+    assert len(bench.ARCHIVE_ROUTES) == 20
+    assert len(bench.ROUTES) == len(set(bench.ROUTES)) == 26
+    assert len({p for p, _ in bench.ROUTES}) == 11
     assert not any(p == "venice" for p, _ in bench.ROUTES)
     assert bench.CAP == 15_000
     assert bench.writing_task(1).count("\n") == 100
@@ -28,8 +29,39 @@ def test_paid_set_and_budget():
     assert bench.projected_cost("maple", "unknown") is None
 
 
+@pytest.mark.parametrize("provider,floor,count", [("maple", "confidential", 2), ("tinfoil", "trusted", 2)])
+@pytest.mark.asyncio
+async def test_private_text_streams_pin_tier_and_exclude_duplicates(provider, floor, count, monkeypatch):
+    from trusted_router import catalog
+
+    models = [m for p, m in bench.ROUTES if p == provider]
+    endpoints = [catalog.MODEL_ENDPOINTS[f"{m}@{provider}/prepaid"] for m in models]
+    assert len(models) == len({e.upstream_id for e in endpoints}) == count
+    assert all("max_tokens" in e.supported_parameters for e in endpoints)
+    seen = []
+
+    def respond(req):
+        payload = json.loads(req.content)
+        seen.append(payload["model"])
+        assert payload["provider"] == {
+            "only": [provider], "usage": "credits", "allow_fallbacks": False,
+            "min_privacy": floor, "data_collection": "deny",
+        }
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for model in models:
+            await bench.measure(client, provider=provider, model=model, key="fixture",
+                                edition=12, region="us", encoder=Encoder())
+        assert seen == models
+        monkeypatch.setattr(catalog, "endpoint_meets_privacy_requirement", lambda *_: False)
+        denied = await bench.measure(client, provider=provider, model=models[0], key="fixture",
+                                     edition=13, region="us", encoder=Encoder())
+        assert denied.error_type == "ineligible" and seen == models
+
+
 @pytest.mark.parametrize("case,expected", [
-    ("ok", None), ("reasoning_off", None), ("wrong", "wrong_route"), ("short", "short_output"),
+    ("ok", None), ("reasoning_off", None), ("low", None), ("wrong", "wrong_route"), ("short", "short_output"),
     ("limit", "truncated"), ("no_text", "missing_usage_or_content"),
     ("gateway", "truncated"), ("lost", "incomplete"), ("bad_usage", "invalid_usage"),
     ("no_done", "incomplete"), ("no_receipt", "missing_receipt"), ("503", "http_error"),
@@ -38,8 +70,10 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
     provider, model = bench.ROUTES[0]
     if case == "reasoning_off":
         provider, model = "fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"
+    if case == "low":
+        provider, model = "fireworks", "z-ai/glm-5.3-flash-ultrafast"
     monkeypatch.setattr(bench, "projected_cost", lambda *_: 5000)
-    times = iter([0.0, 0.1, 0.5, 2.1, 2.5])
+    times = iter([0.0, 0.05, 0.1, 0.5, 2.1, 2.5])
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: next(times)))
     requests = []
 
@@ -50,6 +84,8 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
         assert payload["model"] == model and payload["max_tokens"] == 15000
         if case == "reasoning_off":
             assert payload["reasoning_effort"] == "none"
+        elif case == "low":
+            assert payload["reasoning_effort"] == "low"
         else:
             assert "reasoning_effort" not in payload
         if case == "503":
@@ -61,7 +97,7 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
         }
         chunks = [] if case == "no_text" else ["sample", "second ", "chunk"]
         events = [
-            {"choices": [{"delta": {"reasoning_content": "internal"}}]},
+            {"choices": [{"delta": {"reasoning_content": "internal", "reasoning": "internal", "thinking": "internal"}}]},
             *({"choices": [{"delta": {"content": chunk}}]} for chunk in chunks),
             {"choices": [{"delta": {}, "finish_reason": "length" if case in {"limit", "gateway"} else "stop"}],
              "tr_finish_reason": {"lost": "heartbeat_lost", "gateway": "cap_reached"}.get(case)},
@@ -78,7 +114,7 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             return await bench.measure(
                 client, provider=provider, model=model, key="fixture", edition=1, region="test", encoder=Encoder(),
-                disable_reasoning=case == "reasoning_off",
+                effort={"reasoning_off": "none", "low": "low"}.get(case),
             )
 
     result = asyncio.run(run())
@@ -90,8 +126,9 @@ def test_long_output_stream_is_bounded_and_pinned(monkeypatch, case, expected):
     assert "sample" not in str(result)
     assert "second chunk" not in str(result) and "internal" not in str(result)
     assert result.gateway_cap == (case == "gateway")
-    if case in {"ok", "limit", "short", "gateway", "reasoning_off"}:
+    if case in {"ok", "limit", "short", "gateway", "reasoning_off", "low"}:
         assert (result.stream_tokens, result.stream_ms) == (3200, 2000)
+        assert (result.generated_tokens, result.generated_ms, result.reasoning_chunks) == (3200, 2050, 1)
     else:
         assert result.stream_tokens is result.stream_ms is None
 
@@ -107,7 +144,7 @@ def test_excluded_route_cannot_send_a_request(monkeypatch, provider, model, disa
         transport = httpx.MockTransport(lambda _: pytest.fail("excluded route sent a request"))
         async with httpx.AsyncClient(transport=transport) as client:
             return await bench.measure(
-                client, provider=provider, model=model, disable_reasoning=disable_reasoning,
+                client, provider=provider, model=model, effort="none" if disable_reasoning else None,
                 key="fixture", edition=1, region="test", encoder=Encoder(),
             )
 
@@ -126,7 +163,7 @@ def test_sustained_speed_rejects_bursts_and_unverified_samples(field, value):
 
 def test_published_results_separate_sustained_streams_from_finished_runs():
     rows = bench.published_results()
-    assert {(row["provider"], row["model"]) for row in rows} == set(bench.ROUTES)
+    assert {(row["provider"], row["model"]) for row in rows} == set(bench.ARCHIVE_ROUTES)
     glm = ("fireworks", "z-ai/glm-5.3-flash-ultrafast")
     kimi = ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast")
     deepseek = ("fireworks", "deepseek/deepseek-v4.1-flash-1214-ultrafast")
@@ -197,7 +234,9 @@ def test_benchmark_is_indexable_without_javascript(client):
     assert "Reasoning off requested" in kimi.summary.get_text() and "316" in kimi.summary.get_text()
     assert kimi.select_one('a[href="/providers/fireworks"]')
     assert "venice" not in str(soup.select_one(".ultra-results")).lower()
-    assert "33 qualifying streams" in soup.select_one(".ultra-results").get_text()
+    assert "35 qualifying streams" in soup.select_one(".ultra-results").get_text()
+    assert sum("One sample at" in row.summary.get_text() for row in unranked) == 2
+    assert sum(int(r.summary.select("span")[-2].get_text(strip=True).removeprefix("Samples")) for r in ranked) == 33
     assert "1,520" in soup.select_one(".ultra-row summary strong").get_text()
     assert "Brief stream" in soup.select_one(".ultra-results").get_text()
     assert "Token limit before text" in soup.select_one(".ultra-results").get_text()
