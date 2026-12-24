@@ -4,7 +4,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import traceback
 from collections import defaultdict, deque
 from heapq import nsmallest
 from urllib.parse import quote
@@ -17,7 +16,12 @@ from scripts.axiom_growth import checkpoint_index
 from scripts.axiom_growth import incremental_projection as incremental
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_store as ps
-from scripts.axiom_growth.runtime import MAX_COMPRESSED_BYTES, content_hash, unpack_checkpoint
+from scripts.axiom_growth.runtime import (
+    MAX_COMPRESSED_BYTES,
+    content_hash,
+    failed_at,
+    unpack_checkpoint,
+)
 
 PREFIX = 'partition-shadow-v1/'
 
@@ -282,13 +286,8 @@ def main():
 
 
 def failure(exc):
-    """What failed, as code positions. An error's text can hold row data; it is never logged."""
-    here = os.path.dirname(__file__)
-    ours = [(frame.f_code, line) for frame, line in traceback.walk_tb(exc.__traceback__)
-            if os.path.dirname(frame.f_code.co_filename) == here]
     return {'severity': 'ERROR', 'event': 'growth.partition_shadow_failed',
-            'error_type': type(exc).__name__,
-            'failed_at': [f'{os.path.basename(code.co_filename)}:{line} {code.co_name}' for code, line in ours[-3:]]}
+            'error_type': type(exc).__name__, 'failed_at': failed_at(exc)}
 
 
 if __name__ == '__main__':

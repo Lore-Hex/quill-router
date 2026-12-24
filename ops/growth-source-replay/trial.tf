@@ -92,7 +92,7 @@ resource "google_cloud_run_v2_job" "trial" {
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.writer_trial"]
         resources {
-          limits = { cpu = "1", memory = "2Gi" }
+          limits = { cpu = "2", memory = "8Gi" }
         }
         dynamic "env" {
           for_each = local.secrets
