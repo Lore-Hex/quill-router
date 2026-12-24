@@ -8,10 +8,10 @@
 {% macro privacy_chip(model) -%}
 {% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
 {%- endmacro %}
-{# Related providers: the same chip as the table rows. "Verified" is privacy
+{# Related providers: the same chip as the table rows. "Confidential" is privacy
    level 2, shown as Confidential; "Policy varies" stays plain text. #}
 {% macro provider_chip(privacy) -%}
-{% if privacy == "Verified" %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif privacy.startswith("ZDR") %}<span class="seo-chip seo-chip-zdr">{{ privacy }}</span>{% elif privacy == "Policy varies" %}<span class="seo-open">{{ privacy }}</span>{% else %}<span class="seo-chip">{{ privacy }}</span>{% endif %}
+{% if privacy == "Confidential" %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif privacy.startswith("ZDR") %}<span class="seo-chip seo-chip-zdr">{{ privacy }}</span>{% elif privacy == "Policy varies" %}<span class="seo-open">{{ privacy }}</span>{% else %}<span class="seo-chip">{{ privacy }}</span>{% endif %}
 {%- endmacro %}
 <section class="seo-evidence{% if stacked_rows %} seo-evidence-stacked{% endif %}" aria-labelledby="seo-evidence-heading">
   <div class="seo-evidence-head">
@@ -62,7 +62,7 @@
           <td>{{ model.prompt_price }}</td>
           <td>{{ model.completion_price }}</td>
           <td>
-            {% if stacked_rows %}{{ privacy_chip(model) }}{% elif model.has_confidential %}<span class="pill good">Verified</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
+            {% if stacked_rows %}{{ privacy_chip(model) }}{% elif model.has_confidential %}<span class="pill good">Confidential</span>{% elif model.has_zdr %}<span class="pill good">ZDR</span>{% elif model.has_e2e %}<span class="pill">Provider E2EE</span>{% else %}<span class="pill">varies</span>{% endif %}
             {% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}
           </td>
           {% if not compact_catalog_evidence %}<td>

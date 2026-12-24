@@ -147,7 +147,7 @@
     "card_version": 2,
     "model_count": 15,
     "name": "Chutes",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
@@ -588,7 +588,7 @@
     "card_version": 2,
     "model_count": 3,
     "name": "Maple",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "maple"
@@ -651,7 +651,7 @@
     "card_version": 2,
     "model_count": 2,
     "name": "NEAR AI",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "near-ai"
@@ -831,7 +831,7 @@
     "card_version": 2,
     "model_count": 7,
     "name": "Privatemode",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "privatemode"
@@ -1011,7 +1011,7 @@
     "card_version": 2,
     "model_count": 14,
     "name": "Tinfoil",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
@@ -1029,7 +1029,7 @@
     "card_version": 2,
     "model_count": 1,
     "name": "TrustedRouter",
-    "privacy": "Verified",
+    "privacy": "Confidential",
     "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "trustedrouter"

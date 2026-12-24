@@ -435,8 +435,8 @@
 
   // The strongest level any of a provider's routes meets, using the levels of the Privacy filter.
   const routeLevels = {
-    trusted: { rank: 3, label: "Trusted", title: "Verified route from an operator selected for physical security and reliability history." },
-    confidential: { rank: 2, label: "Verified", title: "Attested hardware, end-to-end encryption and zero retention." },
+    trusted: { rank: 3, label: "Trusted", title: "Confidential route from an operator selected for physical security and reliability history." },
+    confidential: { rank: 2, label: "Confidential", title: "Attested hardware, end-to-end encryption and zero retention." },
     zdr: { rank: 1, label: "ZDR", title: "Documented zero data retention." },
   };
 

@@ -196,7 +196,7 @@ def test_provider_hero_price_skips_embedding_models(client: TestClient) -> None:
     figures = dict(re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", hero))
     assert figures["Input / 1M from"] == "$0.16"
     assert figures["Zero retention"] == "All routes"
-    assert figures["Verified"] == "Attested"
+    assert figures["Confidential"] == "Attested"
 
 
 def test_gateway_provider_hero_shows_no_privacy_figures(client: TestClient) -> None:

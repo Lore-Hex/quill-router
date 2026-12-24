@@ -321,7 +321,7 @@ def _provider_row(
 ) -> dict[str, object]:
     provider = PROVIDERS[slug]
     if provider_confidential_inference(provider, prepaid=True):
-        privacy = "Verified"
+        privacy = "Confidential"
     elif provider.provider_zero_data_retention:
         privacy = "ZDR"
     elif provider.prepaid_zero_data_retention:

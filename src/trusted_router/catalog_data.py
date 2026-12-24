@@ -100,7 +100,7 @@ PRIVACY_TIER_LABELS: dict[int, str] = {
     PRIVACY_TIER_STANDARD: "Open",
     PRIVACY_TIER_NO_STORE: "No-store",
     PRIVACY_TIER_ZERO_RETENTION: "Zero retention",
-    PRIVACY_TIER_CONFIDENTIAL: "Verified",
+    PRIVACY_TIER_CONFIDENTIAL: "Confidential",
     PRIVACY_TIER_TRUSTED: "Trusted",
 }
 
@@ -2893,7 +2893,9 @@ E2E_MODEL_ID = "trustedrouter/e2e"
 
 CONFIDENTIAL_MODEL_ID = "trustedrouter/confidential"
 
-# "Verified" is the preferred public name for the e2e pool (2026-12-10);
+# The e2e pool was publicly "Verified" from 2026-12-10; the public label became
+# "Confidential" after OpenRouter launched "Verified ZDR" (2026-12-24). The
+# trustedrouter/verified alias stays for existing callers;
 # confidential and e2e stay as synonyms.
 VERIFIED_MODEL_ID = "trustedrouter/verified"
 
