@@ -161,6 +161,9 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "fastpath_edge_heartbeats": False,
         "fastpath_edge_heartbeat_workspaces": "",
         "fastpath_edge_heartbeat_percent": 0,
+        "rate_limit_enabled": False,
+        "max_request_body_bytes": publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES,
+        "request_body_read_timeout_seconds": publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         **overrides,
     }
     return Settings(**values)
@@ -3269,6 +3272,7 @@ def test_edge_heartbeats_published_with_and_without_answer_controls(key) -> None
     answering_settings = _settings(
         key, **base, fastpath_edge_heartbeats=True,
         fastpath_edge_heartbeat_workspaces="ws-2,ws-1", fastpath_edge_heartbeat_percent=10,
+        read_only=False, rate_limit_enabled=False,
     )
     answering_body = _publisher(answering_settings, Clock(T0)).current().body
     assert json.loads(answering_body)["fastpath_edge_heartbeats"] == {
@@ -3281,6 +3285,10 @@ def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     named = [f"ws-{n:02}" for n in range(20)]
     settings = Settings(
         _env_file=None, environment="test",
+        read_only=False,
+        rate_limit_enabled=False,
+        max_request_body_bytes=publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES,
+        request_body_read_timeout_seconds=publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
         fastpath_full_record=True, fastpath_marked_settles=True, fastpath_marked_heartbeats=True,
         fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
@@ -3289,6 +3297,214 @@ def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     )
     published = publisher_module.edge_heartbeats(settings)
     assert published["fastpath_edge_heartbeats"]["answer_workspaces"] == named
+
+
+def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
+    key, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While TR_READ_ONLY is set, the policy publishes no heartbeat answer
+    controls so the edge passes every heartbeat to Python's 503 maintenance
+    middleware instead of advancing an owner hold."""
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": "ws-2,ws-1",
+        "fastpath_edge_heartbeat_percent": 25,
+    }
+    writable = _settings(key, **base, read_only=False)
+    writable_body = json.loads(_publisher(writable, Clock(T0)).current().body)
+    assert writable_body["fastpath_edge_heartbeats"] == {
+        "answer_percent": 25,
+        "answer_workspaces": ["ws-1", "ws-2"],
+    }
+
+    ro_settings = _settings(key, **base, read_only=True)
+    ro_pub = _publisher(ro_settings, Clock(T0))
+    ro_raw = ro_pub.current().body
+    ro_body = json.loads(ro_raw)
+    assert ro_body["fastpath_edge_heartbeats"] == {}
+    parsed = parse_edge_policy(ro_raw)
+    assert parsed.fastpath_edge_heartbeats is not None
+    assert parsed.fastpath_edge_heartbeats.answer_workspaces is None
+    assert parsed.fastpath_edge_heartbeats.answer_percent is None
+
+    # Through the real app, GET edge-policy still serves the policy with no
+    # answer members while POST /internal/gateway/heartbeat returns 503.
+    client = TestClient(_app(ro_settings, ro_pub))
+    pol_resp = _get(client)
+    assert pol_resp.status_code == 200
+    served_body, _ = _verify(pol_resp, ro_settings, key[1], T0)
+    assert json.loads(served_body)["fastpath_edge_heartbeats"] == {}
+    hb_resp = client.post(
+        "/internal/gateway/heartbeat",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json={},
+    )
+    assert hb_resp.status_code == 503
+    assert hb_resp.headers.get("retry-after") == "1800"
+
+    # TR_READ_ONLY=1 from the environment produces the same empty member, and
+    # with fastpath_edge_heartbeats off the member remains absent.
+    monkeypatch.setenv("TR_READ_ONLY", "1")
+    env_settings = _settings(key, **base)
+    assert env_settings.read_only is True
+    assert publisher_module.edge_heartbeats(env_settings) == {"fastpath_edge_heartbeats": {}}
+    off_ro = _settings(
+        key,
+        **{
+            **base,
+            "fastpath_edge_heartbeats": False,
+            "fastpath_edge_heartbeat_workspaces": "",
+            "fastpath_edge_heartbeat_percent": 0,
+        },
+    )
+    assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_ro, Clock(T0)).current().body)
+
+
+def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
+    key, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Withhold heartbeat answer controls whenever rate limiting is enabled or
+    the router's body limit or upload deadline differs from the edge's defaults
+    (stricter or looser)."""
+    default_bytes = Settings.model_fields["max_request_body_bytes"].default
+    default_timeout = Settings.model_fields["request_body_read_timeout_seconds"].default
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": "ws-2,ws-1",
+        "fastpath_edge_heartbeat_percent": 25,
+    }
+    want_answers = {"answer_percent": 25, "answer_workspaces": ["ws-1", "ws-2"]}
+
+    # At the exact edge defaults with rate limiting off, answer controls are published.
+    cfg = _settings(
+        key,
+        **base,
+        read_only=False,
+        rate_limit_enabled=False,
+        max_request_body_bytes=default_bytes,
+        request_body_read_timeout_seconds=default_timeout,
+    )
+    published = json.loads(_publisher(cfg, Clock(T0)).current().body)
+    assert published["fastpath_edge_heartbeats"] == want_answers
+
+    # Rate limiting or any stricter or looser body limit or upload deadline
+    # withholds answer controls.
+    for overrides in (
+        {"rate_limit_enabled": True},
+        {"max_request_body_bytes": default_bytes - 1},
+        {"max_request_body_bytes": default_bytes + 1},
+        {"max_request_body_bytes": 1_048_576},
+        {"max_request_body_bytes": default_bytes * 2},
+        {"request_body_read_timeout_seconds": default_timeout - 0.5},
+        {"request_body_read_timeout_seconds": default_timeout + 5.0},
+        {"request_body_read_timeout_seconds": 10.0},
+        {"request_body_read_timeout_seconds": 60.0},
+        {"max_request_body_bytes": 1_048_576, "request_body_read_timeout_seconds": 10.0},
+        {"max_request_body_bytes": default_bytes + 1, "request_body_read_timeout_seconds": 60.0},
+    ):
+        cfg = _settings(key, **base, **{"read_only": False, "rate_limit_enabled": False, **overrides})
+        raw = _publisher(cfg, Clock(T0)).current().body
+        assert json.loads(raw)["fastpath_edge_heartbeats"] == {}, overrides
+        parsed = parse_edge_policy(raw)
+        assert parsed.fastpath_edge_heartbeats is not None
+        assert parsed.fastpath_edge_heartbeats.answer_workspaces is None
+        assert parsed.fastpath_edge_heartbeats.answer_percent is None
+
+    # Environment overrides follow the same rule (each tested with the other
+    # guards pinned so only the variable under test decides), and off still
+    # omits the member.
+    env_guards: dict[str, Any] = {
+        "read_only": False,
+        "rate_limit_enabled": False,
+        "max_request_body_bytes": default_bytes,
+        "request_body_read_timeout_seconds": default_timeout,
+    }
+    for env_name, env_val, field_name, expected_val in (
+        ("TR_RATE_LIMIT_ENABLED", "true", "rate_limit_enabled", True),
+        ("TR_RATE_LIMIT_ENABLED", "1", "rate_limit_enabled", True),
+        ("TR_MAX_REQUEST_BODY_BYTES", "1048576", "max_request_body_bytes", 1_048_576),
+        ("TR_MAX_REQUEST_BODY_BYTES", str(default_bytes + 1), "max_request_body_bytes", default_bytes + 1),
+        ("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "10", "request_body_read_timeout_seconds", 10.0),
+        ("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "60", "request_body_read_timeout_seconds", 60.0),
+    ):
+        monkeypatch.setenv(env_name, env_val)
+        pinned = {k: v for k, v in env_guards.items() if k != field_name}
+        env_cfg = Settings(_env_file=None, environment="test", **base, **pinned)
+        assert getattr(env_cfg, field_name) == expected_val, (env_name, env_val)
+        assert publisher_module.edge_heartbeats(env_cfg) == {"fastpath_edge_heartbeats": {}}, (
+            env_name,
+            env_val,
+        )
+        monkeypatch.delenv(env_name)
+
+    monkeypatch.setenv("TR_RATE_LIMIT_ENABLED", "false")
+    env_disabled = Settings(
+        _env_file=None,
+        environment="test",
+        **base,
+        read_only=False,
+        max_request_body_bytes=default_bytes,
+        request_body_read_timeout_seconds=default_timeout,
+    )
+    assert env_disabled.rate_limit_enabled is False
+    assert publisher_module.edge_heartbeats(env_disabled) == {"fastpath_edge_heartbeats": want_answers}
+    monkeypatch.delenv("TR_RATE_LIMIT_ENABLED")
+
+    off_diff = _settings(
+        key,
+        **{
+            **base,
+            "fastpath_edge_heartbeats": False,
+            "fastpath_edge_heartbeat_workspaces": "",
+            "fastpath_edge_heartbeat_percent": 0,
+            "rate_limit_enabled": True,
+            "max_request_body_bytes": 1_048_576,
+            "request_body_read_timeout_seconds": 60.0,
+        },
+    )
+    assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_diff, Clock(T0)).current().body)
+
+
+def test_edge_policy_fixtures_pin_body_limits_against_env(
+    key, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exported body-limit overrides must not alter _settings or the policy
+    vector generator."""
+    monkeypatch.setenv("TR_MAX_REQUEST_BODY_BYTES", "1048576")
+    monkeypatch.setenv("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("TR_RATE_LIMIT_ENABLED", "true")
+
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": "ws-2,ws-1",
+        "fastpath_edge_heartbeat_percent": 25,
+    }
+    writable = _settings(key, **base, read_only=False)
+    assert writable.max_request_body_bytes == publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES
+    assert writable.request_body_read_timeout_seconds == publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
+    assert writable.rate_limit_enabled is False
+    assert json.loads(_publisher(writable, Clock(T0)).current().body)["fastpath_edge_heartbeats"] == {
+        "answer_percent": 25,
+        "answer_workspaces": ["ws-1", "ws-2"],
+    }
+
+    vec_cfg = VECTORS.fixture_settings()
+    assert vec_cfg.max_request_body_bytes == publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES
+    assert vec_cfg.request_body_read_timeout_seconds == publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
+    assert vec_cfg.rate_limit_enabled is False
+    assert VECTORS.OUTPUT_HEARTBEATS.read_text() == VECTORS.render_heartbeats()
 
 
 def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:

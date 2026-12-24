@@ -92,7 +92,9 @@ What is checked:
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
   vocabulary; an unknown word is a fault and discards the line.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason>, and for --of settle, passed.no_rules.
+  failed.<reason>, for --of settle passed.no_rules, and for --of heartbeat
+  without --size heartbeat_marked (second marks may not exist before step 12's
+  sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - For --of heartbeat --size (with optional --end, defaulting to 24 hours after
@@ -159,7 +161,7 @@ METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
 DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
 WRONG_WORDS = {
-    "heartbeat": frozenset({"differs", "answered"}),
+    "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
 }
 WRONG_PREFIXES = frozenset({"failed", "asked"})
@@ -881,10 +883,11 @@ def day(
     if len(forced) > FORCED:
         faults.append(f"{len(forced)} processes were ended by force, more than {FORCED}")
     unexplained = {who: at for who, at in forced.items() if who not in explained_set}
+    wrong_words = WRONG_WORDS[of] - frozenset(HEARTBEAT_SERVED) if size else WRONG_WORDS[of]
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
+        if word in wrong_words or word.split(".")[0] in WRONG_PREFIXES
     }
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)

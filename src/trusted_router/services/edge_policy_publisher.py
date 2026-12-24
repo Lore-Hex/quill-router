@@ -347,13 +347,31 @@ def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
     }
 
 
+# Match fastpath/internal/edge/heartbeat.go (maxHeartbeatBody and
+# heartbeatBodyReadTimeout): withhold heartbeat answers whenever this process's
+# request body limit or upload deadline differs from the edge's.
+EDGE_HEARTBEAT_MAX_BODY_BYTES = 4 * 1024 * 1024
+EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS = 30.0
+
+
 def edge_heartbeats(settings: Settings) -> dict[str, Any]:
     """The policy's optional fastpath_edge_heartbeats member (docs/design/
     fast-admission-terminals.md section 5.2, steps 13 and 14): written only
     when fastpath_edge_heartbeats is on. Absent otherwise, so the default body
-    stays byte-identical and a node that predates the member is unaffected."""
+    stays byte-identical and a node that predates the member is unaffected.
+    While read_only or rate_limit_enabled is set, or the router's request body
+    limit or upload deadline differs from the edge's defaults (stricter or
+    looser), answer controls are omitted so the edge forwards every heartbeat
+    to Python."""
     if not settings.fastpath_edge_heartbeats:
         return {}
+    if (
+        settings.read_only
+        or settings.rate_limit_enabled
+        or settings.max_request_body_bytes != EDGE_HEARTBEAT_MAX_BODY_BYTES
+        or settings.request_body_read_timeout_seconds != EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
+    ):
+        return {"fastpath_edge_heartbeats": {}}
     named = sorted(settings.fastpath_edge_heartbeat_workspace_ids)
     return {
         "fastpath_edge_heartbeats": {
