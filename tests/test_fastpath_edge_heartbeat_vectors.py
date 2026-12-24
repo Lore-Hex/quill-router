@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import datetime as dt
 import hashlib
 import importlib
 import inspect
 import json
+import re
 import textwrap
 import threading
 import time
@@ -19,6 +21,7 @@ import pytest
 
 import trusted_router.catalog as catalog
 from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor, shape_counts
 from trusted_router.stage_d import (
@@ -153,6 +156,7 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
     "accept_actual_tokens_override_in_pricing",
     "accept_tiered_prompt_overrun_clamped",
     "refuse_tiered_prompt_overrun_exceeds_ceiling",
+    "accept_deadline_above_half_millisecond",
 })
 
 REQUIRED_PURE_CASES: frozenset[str] = frozenset({
@@ -356,6 +360,8 @@ def test_edge_heartbeat_vectors_match_generator(vectors: Any) -> None:
 def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     data: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert data["generator"] == "scripts/fastpath/edge_heartbeat_vectors.py"
+    assert data["omitted_response_headers"] == ["date"]
+    assert data["max_request_body_bytes"] == Settings(_env_file=None).max_request_body_bytes
 
     hash_names = [c["name"] for c in data["hash_cases"]]
     verdict_names = [c["name"] for c in data["verdict_cases"]]
@@ -397,15 +403,36 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     clamped = verdict_by_name["accept_prompt_overrun_clamped_to_cap"]["expect"]
     assert clamped["running_micro"] > clamped["cap_micro"]
     assert clamped["clamped_running"] == clamped["cap_micro"]
+    required_middleware_headers = {
+        "content-length",
+        "content-type",
+        "referrer-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-trustedrouter-request-id",
+    }
+    saw_verdict_above_half_ms = False
     for vc in data["verdict_cases"]:
         exp = vc["expect"]
         assert isinstance(exp["response_body"], str) and exp["response_body"], vc["name"]
-        assert isinstance(exp["response_headers"], dict), vc["name"]
+        headers = exp["response_headers"]
+        assert isinstance(headers, dict), vc["name"]
+        assert required_middleware_headers <= set(headers), (vc["name"], headers)
+        assert headers["x-trustedrouter-request-id"] == vc["request_headers"]["X-Request-Id"], vc["name"]
+        assert isinstance(vc["owner_deadline"], str) and vc["owner_deadline"], vc["name"]
         if exp["accepted"]:
             assert isinstance(exp["expires_at_ms"], int), vc["name"]
             assert isinstance(exp.get("owner_ask"), dict), vc["name"]
+            parsed_dl = dt.datetime.fromisoformat(vc["owner_deadline"][:26] + "+00:00")
+            sub_ms_us = parsed_dl.microsecond % 1000
+            floored_ms = int((parsed_dl - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
+            assert exp["expires_at_ms"] == floored_ms, (vc["name"], vc["owner_deadline"], exp["expires_at_ms"])
+            if sub_ms_us > 500:
+                saw_verdict_above_half_ms = True
         else:
             assert "owner_ask" not in exp, vc["name"]
+    assert saw_verdict_above_half_ms, "verdict_cases must include an accepted deadline above the half millisecond"
 
     # Every case or stream step whose label names a clamp, ceiling, budget, or
     # refusal boundary must match the actual computed values and refusal cause.
@@ -978,17 +1005,36 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
 
     # Every verdict case and stream step carries Python's exact response bytes and headers,
     # and every owner-asked case carries the unpacked POST /v1/heartbeat fields.
+    required_middleware_headers = {
+        "content-length",
+        "content-type",
+        "referrer-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-trustedrouter-request-id",
+    }
     owner_reasons: set[str] = set()
+    saw_stream_above_half_ms = False
     for sc in stream_cases:
         for step in sc["steps"]:
             exp = step["expect"]
             assert isinstance(exp["response_body"], str) and exp["response_body"], (sc["name"], step["name"])
-            assert isinstance(exp["response_headers"], dict), (sc["name"], step["name"])
+            headers = exp["response_headers"]
+            assert isinstance(headers, dict), (sc["name"], step["name"])
+            assert required_middleware_headers <= set(headers), (sc["name"], step["name"], headers)
+            assert headers["x-trustedrouter-request-id"] == step["request_headers"]["X-Request-Id"], (sc["name"], step["name"])
+            assert isinstance(step["owner_deadline"], str) and step["owner_deadline"], (sc["name"], step["name"])
+            if exp["accepted"]:
+                parsed_dl = dt.datetime.fromisoformat(step["owner_deadline"][:26] + "+00:00")
+                if parsed_dl.microsecond % 1000 > 500:
+                    saw_stream_above_half_ms = True
             if exp["accepted"] or exp["refusal_by"] == "owner":
                 assert isinstance(exp.get("owner_ask"), dict), (sc["name"], step["name"])
             if exp["refusal_by"] == "owner":
                 owner_reasons.add(exp["reason"])
     assert owner_reasons == fastpath_frontdoor.HOLD_RULES, owner_reasons
+    assert saw_stream_above_half_ms, "stream_cases must include an accepted deadline above the half millisecond"
 
 
 def test_vector_generator_uses_no_real_wait_or_worker_thread(
@@ -1279,3 +1325,35 @@ def test_vector_generator_ignores_real_monotonic_clock(vectors: Any, monkeypatch
     assert stream["steps"][0]["expect"]["status"] == 200
     assert len(seen_clocks) == 2
     assert all(c is not None and c is not time.monotonic for c in seen_clocks)
+
+
+def _eval_int_const(expr: str) -> int:
+    node = ast.parse(expr.strip(), mode="eval").body
+
+    def _walk(n: ast.AST) -> int:
+        if isinstance(n, ast.Constant) and type(n.value) is int:
+            return n.value
+        if isinstance(n, ast.BinOp):
+            left, right = _walk(n.left), _walk(n.right)
+            if isinstance(n.op, ast.LShift):
+                return left << right
+            if isinstance(n.op, ast.Mult):
+                return left * right
+            if isinstance(n.op, ast.Add):
+                return left + right
+        raise AssertionError(f"unsupported integer constant expression: {expr!r}")
+
+    return _walk(node)
+
+
+def test_go_heartbeat_body_limit_matches_python_default() -> None:
+    """Pin the Go edge heartbeat body limit to Python's default request body limit."""
+    py_limit = Settings(_env_file=None).max_request_body_bytes
+    assert py_limit == Settings.model_fields["max_request_body_bytes"].default
+
+    hb_source = (ROOT / "fastpath" / "internal" / "edge" / "heartbeat.go").read_text(encoding="utf-8")
+    match = re.search(r"^\s*maxHeartbeatBody\s*=\s*([^\n/]+)", hb_source, re.MULTILINE)
+    assert match is not None, "maxHeartbeatBody constant missing from fastpath/internal/edge/heartbeat.go"
+    go_limit = _eval_int_const(match.group(1))
+    assert go_limit == py_limit, (go_limit, py_limit)
+    assert "maxBody" not in hb_source, "heartbeat.go must use maxHeartbeatBody, not maxBody"

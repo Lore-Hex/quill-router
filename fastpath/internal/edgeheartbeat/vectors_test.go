@@ -25,13 +25,15 @@ import (
 )
 
 type vectorFile struct {
-	Generator    string        `json:"generator"`
-	HashCases    []hashCase    `json:"hash_cases"`
-	VerdictCases []verdictCase `json:"verdict_cases"`
-	PureCases    []pureCase    `json:"pure_cases"`
-	RowCases     []rowCase     `json:"row_cases"`
-	PassCases    []passCase    `json:"pass_cases"`
-	StreamCases  []streamCase  `json:"stream_cases"`
+	Generator              string        `json:"generator"`
+	MaxRequestBodyBytes    int           `json:"max_request_body_bytes"`
+	OmittedResponseHeaders []string      `json:"omitted_response_headers"`
+	HashCases              []hashCase    `json:"hash_cases"`
+	VerdictCases           []verdictCase `json:"verdict_cases"`
+	PureCases              []pureCase    `json:"pure_cases"`
+	RowCases               []rowCase     `json:"row_cases"`
+	PassCases              []passCase    `json:"pass_cases"`
+	StreamCases            []streamCase  `json:"stream_cases"`
 }
 
 type rowCase struct {
@@ -54,11 +56,13 @@ type passCase struct {
 }
 
 type streamStepVector struct {
-	Name        string        `json:"name"`
-	RequestBody string        `json:"request_body"`
-	Boot        bootVector    `json:"boot"`
-	Expect      verdictExpect `json:"expect"`
-	PreOwner    verdictExpect `json:"pre_owner"`
+	Name           string            `json:"name"`
+	RequestHeaders map[string]string `json:"request_headers"`
+	RequestBody    string            `json:"request_body"`
+	Boot           bootVector        `json:"boot"`
+	OwnerDeadline  string            `json:"owner_deadline"`
+	Expect         verdictExpect     `json:"expect"`
+	PreOwner       verdictExpect     `json:"pre_owner"`
 }
 
 type streamCase struct {
@@ -243,8 +247,10 @@ type verdictCase struct {
 	TypedRecords     bool                    `json:"typed_records"`
 	RowFound         bool                    `json:"row_found"`
 	Row              *rowVector              `json:"row"`
+	RequestHeaders   map[string]string       `json:"request_headers"`
 	RequestBody      string                  `json:"request_body"`
 	Boot             bootVector              `json:"boot"`
+	OwnerDeadline    string                  `json:"owner_deadline"`
 	Expect           verdictExpect           `json:"expect"`
 }
 
@@ -358,6 +364,7 @@ func TestVerdictVectors(t *testing.T) {
 		t.Fatalf("expected at least 50 verdict cases, got %d", len(f.VerdictCases))
 	}
 	accepts, refuses := 0, 0
+	sawAboveHalfMS := false
 	for _, c := range f.VerdictCases {
 		t.Run(c.Name, func(t *testing.T) {
 			req, err := ParseRequest([]byte(c.RequestBody))
@@ -372,9 +379,9 @@ func TestVerdictVectors(t *testing.T) {
 				if c.Row == nil {
 					t.Fatal("row_found true with nil row")
 				}
-				parsed, status := ParseRow(c.Row.toSettleRow(t))
+				parsed, status := ParseRowForAnswer(c.Row.toSettleRow(t))
 				if status != RowOK || parsed == nil {
-					t.Fatalf("ParseRow status=%v row=%v, want RowOK", status, parsed)
+					t.Fatalf("ParseRowForAnswer status=%v row=%v, want RowOK", status, parsed)
 				}
 				row = parsed
 			}
@@ -399,6 +406,10 @@ func TestVerdictVectors(t *testing.T) {
 				t.Fatalf("verdict = {accepted:%v status:%d reason:%q}, want {accepted:%v status:%d reason:%q}",
 					got.Accepted, got.Status, got.Reason, c.Expect.Accepted, c.Expect.Status, c.Expect.Reason)
 			}
+			reqID, ok := EchoRequestID(c.RequestHeaders["X-Request-Id"])
+			if !ok {
+				t.Fatalf("vector X-Request-Id %q rejected by EchoRequestID", c.RequestHeaders["X-Request-Id"])
+			}
 			if c.Expect.Accepted {
 				wantRunning, ok := new(big.Int).SetString(c.Expect.RunningMicro.String(), 10)
 				if !ok {
@@ -411,11 +422,18 @@ func TestVerdictVectors(t *testing.T) {
 						got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
 						c.Expect.Seq, c.Expect.CapMicro, wantRunning, c.Expect.ClampedRunning)
 				}
-				rep, err := AcceptReply(got.Seq, c.Expect.ExpiresAtMS, got.CapMicro, got.RunningMicro)
+				ownerDeadline, err := time.Parse(time.RFC3339Nano, c.OwnerDeadline)
+				if err != nil {
+					t.Fatalf("parse owner_deadline %q: %v", c.OwnerDeadline, err)
+				}
+				if ownerDeadline.Nanosecond()%1_000_000 > 500_000 {
+					sawAboveHalfMS = true
+				}
+				rep, err := AcceptReply(got.Seq, ownerDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
 				if err != nil {
 					t.Fatalf("AcceptReply: %v", err)
 				}
-				assertReplyMatchesVector(t, rep, c.Expect)
+				assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, c.Expect)
 				hb, err := OwnerHeartbeat(req, row, got)
 				if err != nil {
 					t.Fatalf("OwnerHeartbeat: %v", err)
@@ -426,7 +444,7 @@ func TestVerdictVectors(t *testing.T) {
 				if err != nil {
 					t.Fatalf("RefusalReply: %v", err)
 				}
-				assertReplyMatchesVector(t, rep, c.Expect)
+				assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, c.Expect)
 			}
 		})
 		if c.Expect.Accepted {
@@ -437,6 +455,9 @@ func TestVerdictVectors(t *testing.T) {
 	}
 	if accepts == 0 || refuses == 0 {
 		t.Fatalf("expected both accepts (%d) and refuses (%d)", accepts, refuses)
+	}
+	if !sawAboveHalfMS {
+		t.Fatal("expected at least one accepted verdict vector with a deadline above the half millisecond")
 	}
 }
 
@@ -663,11 +684,12 @@ func TestStreamVectors(t *testing.T) {
 	if len(f.StreamCases) < 5 {
 		t.Fatalf("expected at least 5 stream cases, got %d", len(f.StreamCases))
 	}
+	sawAboveHalfMS := false
 	for _, sc := range f.StreamCases {
 		t.Run(sc.Name, func(t *testing.T) {
-			row, st := ParseRow(sc.Row.toSettleRow(t))
+			row, st := ParseRowForAnswer(sc.Row.toSettleRow(t))
 			if st != RowOK || row == nil || row.Settled {
-				t.Fatalf("ParseRow open stream row: st=%v row=%+v", st, row)
+				t.Fatalf("ParseRowForAnswer open stream row: st=%v row=%+v", st, row)
 			}
 			byID := make(map[string]catalogEndpointVector, len(sc.CatalogEndpoints))
 			for _, ep := range sc.CatalogEndpoints {
@@ -698,6 +720,10 @@ func TestStreamVectors(t *testing.T) {
 						t.Fatalf("verdict = {accepted:%v status:%d reason:%q}, want {accepted:%v status:%d reason:%q}",
 							got.Accepted, got.Status, got.Reason, step.PreOwner.Accepted, step.PreOwner.Status, step.PreOwner.Reason)
 					}
+					reqID, ok := EchoRequestID(step.RequestHeaders["X-Request-Id"])
+					if !ok {
+						t.Fatalf("step X-Request-Id %q rejected by EchoRequestID", step.RequestHeaders["X-Request-Id"])
+					}
 					if step.PreOwner.Accepted {
 						wantRunning, ok := new(big.Int).SetString(step.PreOwner.RunningMicro.String(), 10)
 						if !ok {
@@ -716,28 +742,38 @@ func TestStreamVectors(t *testing.T) {
 						}
 						assertOwnerAskMatchesVector(t, hb, step.Expect.OwnerAsk)
 						if step.Expect.Accepted {
-							rep, err := AcceptReply(got.Seq, step.Expect.ExpiresAtMS, got.CapMicro, got.RunningMicro)
+							ownerDeadline, err := time.Parse(time.RFC3339Nano, step.OwnerDeadline)
+							if err != nil {
+								t.Fatalf("parse owner_deadline %q: %v", step.OwnerDeadline, err)
+							}
+							if ownerDeadline.Nanosecond()%1_000_000 > 500_000 {
+								sawAboveHalfMS = true
+							}
+							rep, err := AcceptReply(got.Seq, ownerDeadline.UnixMilli(), got.CapMicro, got.RunningMicro)
 							if err != nil {
 								t.Fatalf("AcceptReply: %v", err)
 							}
-							assertReplyMatchesVector(t, rep, step.Expect)
+							assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
 						} else {
 							rep, err := RefusalReply(step.Expect.Status, step.Expect.Reason, step.Expect.RefusalBy)
 							if err != nil {
 								t.Fatalf("RefusalReply: %v", err)
 							}
-							assertReplyMatchesVector(t, rep, step.Expect)
+							assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
 						}
 					} else {
 						rep, err := RefusalReply(got.Status, got.Reason, step.Expect.RefusalBy)
 						if err != nil {
 							t.Fatalf("RefusalReply: %v", err)
 						}
-						assertReplyMatchesVector(t, rep, step.Expect)
+						assertReplyMatchesVector(t, rep, reqID, f.OmittedResponseHeaders, step.Expect)
 					}
 				})
 			}
 		})
+	}
+	if !sawAboveHalfMS {
+		t.Fatal("expected at least one accepted stream step with a deadline above the half millisecond")
 	}
 }
 
@@ -1139,7 +1175,89 @@ func TestSignedReceiptPriceArbitraryPrecisionMaxInt64(t *testing.T) {
 	}
 }
 
-func assertReplyMatchesVector(t *testing.T, got Reply, want verdictExpect) {
+func TestParseRowOmitsAnswerOnlyFields(t *testing.T) {
+	f := loadVectors(t)
+	var openVec *verdictCase
+	for i := range f.VerdictCases {
+		if f.VerdictCases[i].Name == "accept_under_cap_unclamped" {
+			openVec = &f.VerdictCases[i]
+			break
+		}
+	}
+	if openVec == nil || openVec.Row == nil {
+		t.Fatal("missing accept_under_cap_unclamped vector")
+	}
+	rawRow := openVec.Row.toSettleRow(t)
+	compareRow, st := ParseRow(rawRow)
+	if st != RowOK || compareRow == nil {
+		t.Fatalf("ParseRow status=%v row=%+v", st, compareRow)
+	}
+	if compareRow.Admission != "" {
+		t.Fatalf("ParseRow computed Admission %q on non-answering path", compareRow.Admission)
+	}
+	for _, cand := range compareRow.PricingSnapshot.Candidates {
+		if cand.Raw != nil {
+			t.Fatalf("ParseRow retained raw pricing object for %s on non-answering path", cand.EndpointID)
+		}
+	}
+	if _, err := Basis(compareRow, compareRow.EndpointID); err == nil {
+		t.Fatal("Basis unexpectedly succeeded without raw pricing object")
+	}
+	req, err := ParseRequest([]byte(openVec.RequestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict, pass := EvaluatePreOwner(req, compareRow, true, openVec.Boot.toBootCheck(t), Env{
+		HeartbeatEnabled: true, TypedRecords: true,
+	})
+	if pass != PassNone || !verdict.Accepted {
+		t.Fatalf("EvaluatePreOwner = %+v pass=%q", verdict, pass)
+	}
+	if _, err := OwnerHeartbeat(req, compareRow, verdict); err == nil {
+		t.Fatal("OwnerHeartbeat unexpectedly succeeded without Admission")
+	}
+
+	answerRow, st := ParseRowForAnswer(rawRow)
+	if st != RowOK || answerRow == nil {
+		t.Fatalf("ParseRowForAnswer status=%v row=%+v", st, answerRow)
+	}
+	if answerRow.Admission == "" {
+		t.Fatal("ParseRowForAnswer did not compute Admission")
+	}
+	for _, cand := range answerRow.PricingSnapshot.Candidates {
+		if cand.Raw == nil {
+			t.Fatalf("ParseRowForAnswer dropped raw pricing object for %s", cand.EndpointID)
+		}
+	}
+	if _, err := OwnerHeartbeat(req, answerRow, verdict); err != nil {
+		t.Fatalf("OwnerHeartbeat on ParseRowForAnswer row: %v", err)
+	}
+}
+
+func TestEchoRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		wantID string
+		wantOK bool
+	}{
+		{"hb-42", "hb-42", true},
+		{" \t\r\nhb_42-ok\xa0 ", "hb_42-ok", true},
+		{strings.Repeat("a", 64), strings.Repeat("a", 64), true},
+		{strings.Repeat("a", 65), "", false},
+		{"", "", false},
+		{"   ", "", false},
+		{"hb 42", "", false},
+		{"hb/42", "", false},
+		{"hb:42", "", false},
+	} {
+		got, ok := EchoRequestID(tc.raw)
+		if got != tc.wantID || ok != tc.wantOK {
+			t.Errorf("EchoRequestID(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.wantID, tc.wantOK)
+		}
+	}
+}
+
+func assertReplyMatchesVector(t *testing.T, got Reply, requestID string, omitted []string, want verdictExpect) {
 	t.Helper()
 	if got.Status != want.Status {
 		t.Errorf("reply status = %d, want %d", got.Status, want.Status)
@@ -1147,12 +1265,23 @@ func assertReplyMatchesVector(t *testing.T, got Reply, want verdictExpect) {
 	if string(got.Body) != want.ResponseBody {
 		t.Errorf("reply body =\n%s\nwant:\n%s", got.Body, want.ResponseBody)
 	}
-	gotHeaders := map[string]string{}
-	if got.RetryAfter != "" {
-		gotHeaders["Retry-After"] = got.RetryAfter
+	hdr := http.Header{}
+	got.WriteHeaders(hdr, requestID)
+	skip := map[string]bool{}
+	for _, name := range omitted {
+		skip[strings.ToLower(name)] = true
 	}
-	if got.RefusalBy != "" {
-		gotHeaders["X-TR-Heartbeat-Refusal-By"] = got.RefusalBy
+	gotHeaders := map[string]string{}
+	for k, vals := range hdr {
+		lower := strings.ToLower(k)
+		if skip[lower] {
+			continue
+		}
+		if len(vals) != 1 {
+			t.Errorf("reply header %s has %d values, want 1", k, len(vals))
+			continue
+		}
+		gotHeaders[lower] = vals[0]
 	}
 	if len(gotHeaders) != len(want.ResponseHeaders) {
 		t.Errorf("reply headers = %v, want %v", gotHeaders, want.ResponseHeaders)

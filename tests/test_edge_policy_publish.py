@@ -3291,6 +3291,71 @@ def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     assert published["fastpath_edge_heartbeats"]["answer_workspaces"] == named
 
 
+def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
+    key, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While TR_READ_ONLY is set, the policy publishes no heartbeat answer
+    controls so the edge passes every heartbeat to Python's 503 maintenance
+    middleware instead of advancing an owner hold."""
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": "ws-2,ws-1",
+        "fastpath_edge_heartbeat_percent": 25,
+    }
+    writable = _settings(key, **base, read_only=False)
+    writable_body = json.loads(_publisher(writable, Clock(T0)).current().body)
+    assert writable_body["fastpath_edge_heartbeats"] == {
+        "answer_percent": 25,
+        "answer_workspaces": ["ws-1", "ws-2"],
+    }
+
+    ro_settings = _settings(key, **base, read_only=True)
+    ro_pub = _publisher(ro_settings, Clock(T0))
+    ro_raw = ro_pub.current().body
+    ro_body = json.loads(ro_raw)
+    assert ro_body["fastpath_edge_heartbeats"] == {}
+    parsed = parse_edge_policy(ro_raw)
+    assert parsed.fastpath_edge_heartbeats is not None
+    assert parsed.fastpath_edge_heartbeats.answer_workspaces is None
+    assert parsed.fastpath_edge_heartbeats.answer_percent is None
+
+    # Through the real app, GET edge-policy still serves the policy with no
+    # answer members while POST /internal/gateway/heartbeat returns 503.
+    client = TestClient(_app(ro_settings, ro_pub))
+    pol_resp = _get(client)
+    assert pol_resp.status_code == 200
+    served_body, _ = _verify(pol_resp, ro_settings, key[1], T0)
+    assert json.loads(served_body)["fastpath_edge_heartbeats"] == {}
+    hb_resp = client.post(
+        "/internal/gateway/heartbeat",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        json={},
+    )
+    assert hb_resp.status_code == 503
+    assert hb_resp.headers.get("retry-after") == "1800"
+
+    # TR_READ_ONLY=1 from the environment produces the same empty member, and
+    # with fastpath_edge_heartbeats off the member remains absent.
+    monkeypatch.setenv("TR_READ_ONLY", "1")
+    env_settings = _settings(key, **base)
+    assert env_settings.read_only is True
+    assert publisher_module.edge_heartbeats(env_settings) == {"fastpath_edge_heartbeats": {}}
+    off_ro = _settings(
+        key,
+        **{
+            **base,
+            "fastpath_edge_heartbeats": False,
+            "fastpath_edge_heartbeat_workspaces": "",
+            "fastpath_edge_heartbeat_percent": 0,
+        },
+    )
+    assert "fastpath_edge_heartbeats" not in json.loads(_publisher(off_ro, Clock(T0)).current().body)
+
+
 def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
     from trusted_router import edge_policy as edge_policy_module
     from trusted_router.edge_policy import EdgePolicyV1

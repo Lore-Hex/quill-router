@@ -351,9 +351,13 @@ def edge_heartbeats(settings: Settings) -> dict[str, Any]:
     """The policy's optional fastpath_edge_heartbeats member (docs/design/
     fast-admission-terminals.md section 5.2, steps 13 and 14): written only
     when fastpath_edge_heartbeats is on. Absent otherwise, so the default body
-    stays byte-identical and a node that predates the member is unaffected."""
+    stays byte-identical and a node that predates the member is unaffected.
+    While read_only is set, answer controls are omitted so the edge forwards
+    every heartbeat to Python's 503 maintenance middleware."""
     if not settings.fastpath_edge_heartbeats:
         return {}
+    if settings.read_only:
+        return {"fastpath_edge_heartbeats": {}}
     named = sorted(settings.fastpath_edge_heartbeat_workspace_ids)
     return {
         "fastpath_edge_heartbeats": {

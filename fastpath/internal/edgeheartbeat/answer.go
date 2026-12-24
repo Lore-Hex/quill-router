@@ -8,6 +8,8 @@ import (
 	"math/big"
 	"net/http"
 	"slices"
+	"strconv"
+	"unicode"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -23,7 +25,71 @@ const (
 	serviceUnavailType         = "service_unavailable"
 	badRequestType             = "bad_request"
 	heartbeatRejectedTyp       = "heartbeat_rejected"
+
+	// Security and correlation headers written by Python's HTTP middleware
+	// (src/trusted_router/middleware.py) on every JSON response.
+	RequestIDHeader         = "X-TrustedRouter-Request-Id"
+	RefusalByHeader         = "X-TR-Heartbeat-Refusal-By"
+	hstsHeaderValue         = "max-age=63072000; includeSubDomains"
+	contentTypeOptionsValue = "nosniff"
+	referrerPolicyValue     = "strict-origin-when-cross-origin"
+	frameOptionsValue       = "SAMEORIGIN"
+	maxRequestIDLen         = 64
 )
+
+var latin1Space = [256]bool{
+	'\t': true, '\n': true, '\v': true, '\f': true, '\r': true,
+	0x1c: true, 0x1d: true, 0x1e: true, 0x1f: true, ' ': true,
+	0x85: true, 0xa0: true,
+}
+
+// EchoRequestID trims Python Latin-1 whitespace from an X-Request-Id header
+// value and reports whether request_id_middleware echoes it in
+// X-TrustedRouter-Request-Id instead of minting a UUID.
+func EchoRequestID(raw string) (string, bool) {
+	start, end := 0, len(raw)
+	for start < end && latin1Space[raw[start]] {
+		start++
+	}
+	for end > start && latin1Space[raw[end-1]] {
+		end--
+	}
+	id := raw[start:end]
+	if len(id) == 0 || len(id) > maxRequestIDLen {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if b == '-' || b == '_' {
+			continue
+		}
+		r := rune(b)
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+// WriteHeaders writes the response headers Python's handler and HTTP
+// middleware set on a JSON heartbeat reply.
+func (r Reply) WriteHeaders(hdr http.Header, requestID string) {
+	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Content-Length", strconv.Itoa(len(r.Body)))
+	hdr.Set("Strict-Transport-Security", hstsHeaderValue)
+	hdr.Set("X-Content-Type-Options", contentTypeOptionsValue)
+	hdr.Set("Referrer-Policy", referrerPolicyValue)
+	hdr.Set("X-Frame-Options", frameOptionsValue)
+	if requestID != "" {
+		hdr.Set(RequestIDHeader, requestID)
+	}
+	if r.RetryAfter != "" {
+		hdr.Set("Retry-After", r.RetryAfter)
+	}
+	if r.RefusalBy != "" {
+		hdr.Set(RefusalByHeader, r.RefusalBy)
+	}
+}
 
 // Reply is the HTTP status, extra headers, and JSON body that the edge writes
 // when it answers a heartbeat itself, matching Python's FastAPI handler.
@@ -43,9 +109,11 @@ func Basis(row *Row, selectedEndpointID string) ([]byte, error) {
 	var price any
 	var snapSHA any
 	if row.PricingSnapshot != nil {
-		if cand, ok := row.PricingSnapshot.ByEndpoint[selectedEndpointID]; ok && cand.Raw != nil {
-			price = cand.Raw
+		cand, ok := row.PricingSnapshot.ByEndpoint[selectedEndpointID]
+		if !ok || cand.Raw == nil {
+			return nil, errors.New("edgeheartbeat: pricing candidate raw object missing")
 		}
+		price = cand.Raw
 		sum := sha256.Sum256([]byte(row.PricingSnapshotRaw))
 		snapSHA = hex.EncodeToString(sum[:])
 	}
@@ -82,6 +150,9 @@ func Basis(row *Row, selectedEndpointID string) ([]byte, error) {
 func OwnerHeartbeat(req *Request, row *Row, verdict Verdict) (frontdoor.HeartbeatOf, error) {
 	if req == nil || row == nil || !verdict.Accepted {
 		return frontdoor.HeartbeatOf{}, errors.New("edgeheartbeat: heartbeat is not accepted")
+	}
+	if row.Admission == "" {
+		return frontdoor.HeartbeatOf{}, errors.New("edgeheartbeat: row missing admission hash")
 	}
 	counts, fits := req.CanonicalCounts().Fit()
 	if !fits {

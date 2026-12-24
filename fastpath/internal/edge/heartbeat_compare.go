@@ -14,6 +14,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -160,7 +161,9 @@ func bootCheckOf(seen BootSeen) edgeheartbeat.BootCheck {
 	return edgeheartbeat.BootCheck{State: state, Kid: seen.Kid}
 }
 
-func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx context.Context) {
+func (h *heartbeats) runFlight(
+	authID string, flight *heartbeatFlight, flightCtx context.Context, wantAnswer func(workspaceID string) bool,
+) {
 	defer h.readWG.Done()
 	defer flight.cancel()
 	defer close(flight.done)
@@ -185,7 +188,15 @@ func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx
 		h.cache.finishFlight(authID, flight, nil, store.SettleRow{}, time.Time{})
 		return
 	}
-	parsed, rowStatus := edgeheartbeat.ParseRow(raw)
+	var (
+		parsed    *edgeheartbeat.Row
+		rowStatus edgeheartbeat.RowStatus
+	)
+	if wantAnswer != nil && !raw.Settled && wantAnswer(raw.WorkspaceID) && !marks.HeldBack(raw.AuthorizationID, marks.StepHeartbeatAnswers) {
+		parsed, rowStatus = edgeheartbeat.ParseRowForAnswer(raw)
+	} else {
+		parsed, rowStatus = edgeheartbeat.ParseRow(raw)
+	}
 	flight.raw = raw
 	flight.found = true
 	flight.rowStatus = rowStatus
@@ -200,26 +211,26 @@ func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx
 }
 
 func (h *heartbeats) loadRow(
-	ctx context.Context, authID string,
-) (row *edgeheartbeat.Row, raw store.SettleRow, found bool, status edgeheartbeat.RowStatus, err error) {
+	ctx context.Context, authID string, wantAnswer func(workspaceID string) bool,
+) (row *edgeheartbeat.Row, raw store.SettleRow, found bool, status edgeheartbeat.RowStatus, fromCache bool, err error) {
 	if ctx.Err() != nil {
-		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, ctx.Err()
+		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, false, ctx.Err()
 	}
 	// Read the clock right when looking up the cache so an expired row is never used.
 	cached, cachedRaw, hit, flight, flightCtx, owner := h.cache.lookupOrJoin(authID, h.clock(), h.cfg.ReadWithin)
 	if hit {
-		return cached, cachedRaw, true, edgeheartbeat.RowOK, nil
+		return cached, cachedRaw, true, edgeheartbeat.RowOK, true, nil
 	}
 	if owner {
 		h.readWG.Add(1)
-		go h.runFlight(authID, flight, flightCtx)
+		go h.runFlight(authID, flight, flightCtx, wantAnswer)
 	}
 	select {
 	case <-flight.done:
-		return flight.row, flight.raw, flight.found, flight.rowStatus, flight.err
+		return flight.row, flight.raw, flight.found, flight.rowStatus, !owner, flight.err
 	case <-ctx.Done():
 		h.cache.leaveFlight(authID, flight)
-		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, ctx.Err()
+		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, false, ctx.Err()
 	}
 }
 
@@ -413,7 +424,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	if job.preRowLoaded {
 		row, rawRow, found, rowStatus, readErr = job.preRow, job.preRawRow, job.preRowFound, job.preRowStatus, job.preRowErr
 	} else {
-		row, rawRow, found, rowStatus, readErr = h.loadRow(jobCtx, authID)
+		row, rawRow, found, rowStatus, _, readErr = h.loadRow(jobCtx, authID, nil)
 	}
 	if readErr != nil {
 		h.observeAnswerForCache(job, authID)
