@@ -238,7 +238,7 @@ def route_impact(retirement: _Retirement, model: str, *, now: datetime) -> Route
     privacy_losses = tuple(
         label
         for label, tier in (
-            ('Verified (provider.min_privacy="confidential")', PRIVACY_TIER_CONFIDENTIAL),
+            ('Confidential (provider.min_privacy="confidential")', PRIVACY_TIER_CONFIDENTIAL),
             ('ZDR (provider.min_privacy="zdr")', PRIVACY_TIER_ZERO_RETENTION),
         )
         if remaining

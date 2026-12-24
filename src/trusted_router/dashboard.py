@@ -1545,7 +1545,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "What do the privacy tiers mean?",
                 "Open allows any upstream provider. Zero data retention (ZDR) is a provider "
                 "commitment, not independent proof of how inference runs. For privacy, choose "
-                "Verified Confidential or Trusted. Both require verified confidential compute, "
+                "Confidential or Trusted. Both require verified confidential compute, "
                 "end-to-end encryption and ZDR on the same route. Trusted also restricts operators "
                 "to those reviewed for physical security and reliability.",
             ),
@@ -7731,7 +7731,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/zdr: zero-retention providers first.",
         "- trustedrouter/e2e: confidential and provider E2EE routes.",
         "- trustedrouter/confidential: alias for trustedrouter/e2e.",
-        "- trustedrouter/verified: preferred name for trustedrouter/e2e (Verified).",
+        "- trustedrouter/verified: alias for trustedrouter/e2e (Confidential).",
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",

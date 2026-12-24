@@ -621,7 +621,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
 
   await expect(picker.locator("#loadState")).toContainText("comparable models");
   await expect(picker.locator("#providerCount")).not.toHaveText("...");
-  await expect(picker.locator(".route-recommendation")).toContainText("Verified Confidential or Trusted");
+  await expect(picker.locator(".route-recommendation")).toContainText("Confidential or Trusted");
   await picker.getByRole("button", { name: /All tiers/ }).click();
   await picker.getByRole("button", { name: /Any/ }).click();
   await picker.locator("#privacy").selectOption("3");
@@ -633,7 +633,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await expect(picker.locator(".model-card", { hasText: "DeepSeek V4 Pro" })).toHaveCount(0);
   const routeLabels = await picker.locator(".provider-route").allTextContents();
   expect(routeLabels.length).toBeGreaterThan(0);
-  expect(routeLabels.every((label) => /· (Verified Confidential|Trusted)$/.test(label))).toBe(true);
+  expect(routeLabels.every((label) => /· (Confidential|Trusted)$/.test(label))).toBe(true);
 
   await picker.locator("#privacy").selectOption("4");
   await expect(picker.locator(".route-recommendation code").first()).toHaveText(
@@ -676,9 +676,9 @@ test("model picker shows each provider once with the quoted offer's privacy, not
   await expect(page.locator("#tooltip")).toContainText("Open");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
   await page.locator("#privacy").selectOption("3");
-  await expect(providers).toHaveText(["Example · Verified Confidential"]);
+  await expect(providers).toHaveText(["Example · Confidential"]);
   await expect(page.locator(".route-latency")).toContainText("500 ms TTFT");
-  await expect(page.locator(".privacy-badge")).toHaveText("Verified Confidential");
+  await expect(page.locator(".privacy-badge")).toHaveText("Confidential");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
 });
 

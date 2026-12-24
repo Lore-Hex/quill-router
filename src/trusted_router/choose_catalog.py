@@ -120,11 +120,11 @@ _ROUTE_DESCRIPTIONS = {
         "Preferred name for the same verified compute, provider-E2EE and explicit-ZDR route pool."
     ),
     CONFIDENTIAL_MODEL_ID: (
-        "Verified Confidential requires attested provider compute, end-to-end encryption "
+        "Confidential requires attested provider compute, end-to-end encryption "
         "and an explicit zero data retention commitment."
     ),
     TRUSTED_MODEL_ID: (
-        "Trusted limits Verified Confidential routes to operators reviewed for physical "
+        "Trusted limits Confidential routes to operators reviewed for physical "
         "security and reliability. Every fallback stays in this tier."
     ),
     SYNTH_MODEL_ID: (

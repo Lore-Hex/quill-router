@@ -145,7 +145,7 @@ Estimate cost and speed before making billable calls.</code></pre>
       handbook task. They use total response time and the charge for the entire panel,
       judge and synthesis. Height reflects the highest NYTE grade on the panel,
       not an independent grade for the combined model.</p>
-    <p>For privacy, choose <strong>Verified Confidential</strong> or <strong>Trusted</strong>.
+    <p>For privacy, choose <strong>Confidential</strong> or <strong>Trusted</strong>.
       Both require an attested Trusted Execution Environment (TEE), end-to-end encryption
       and a zero data retention commitment. Trusted also limits providers to operators
       reviewed for physical security and reliability. A retention policy alone cannot
@@ -164,8 +164,8 @@ model="trustedrouter/advanced"  # fixed advanced pool, ordered fallback, no priv
 model="trustedrouter/professional"  # fixed professional pool, ordered fallback, no privacy floor
 model="trustedrouter/efficient"  # fixed efficient pool, ordered fallback, no privacy floor
 model="trustedrouter/eu"       # EU-focused provider pool
-model="trustedrouter/confidential"  # Verified Confidential
-model="trustedrouter/trusted"       # Verified Confidential on reviewed operators
+model="trustedrouter/confidential"  # Confidential
+model="trustedrouter/trusted"       # Confidential on reviewed operators
 model="trustedrouter/synth"    # billable panel + judge + synthesizer; needs a preset or analysis_models
 model="trustedrouter/advisor"  # worker with billable advisors; needs worker_models and advisor_models</code></pre>
   </div>
