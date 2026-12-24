@@ -9,13 +9,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import UTC, datetime
+import re
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from trusted_router.catalog import MODELS
+from trusted_router.catalog import MODELS, PRIVACY_TIER_LABELS
+from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL
+from trusted_router.provider_branding import provider_logo_url
 
 if TYPE_CHECKING:
     from trusted_router.routes.catalog import _PublicCatalogPayload
@@ -36,6 +40,73 @@ _PUBLISHERS = {
     "minimax": "minimax",
     "qwen": "qwen",
 }
+
+# The model strip under the hero: each lab's current flagship, then two low-cost
+# models. The catalog has no release dates or flagship flag, so a person picks
+# the IDs; names come from the live catalog and unlisted models drop out.
+HERO_MODELS: tuple[str, ...] = (
+    "anthropic/claude-fable-5.2",
+    "openai/gpt-6.3-astra",
+    "google/gemini-4-argon",
+    "x-ai/grok-4.7",
+    "deepseek/deepseek-v4-pro-0813",
+    "z-ai/glm-5.4",
+    "moonshotai/kimi-k3.1-pro",
+    "minimax/minimax-m4",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+)
+
+
+@dataclass(frozen=True)
+class NewModelCard:
+    """One card in "Newest models". Name, price and privacy come from the live catalog."""
+
+    added: date  # when TrustedRouter first listed it, from data/model_changes.jsonl
+    blurb: str
+    model_id: str
+    logo: str = ""  # provider-logos slug, for makers without a homepage icon
+    sibling: tuple[str, str] | None = None  # (model ID, short name) sharing the card
+
+
+# People choose these models, their order and the one-line copy: the catalog has no
+# release dates, and most additions are variants or old models on a new provider.
+NEWEST_MODELS: tuple[NewModelCard, ...] = (
+    NewModelCard(
+        date(2026, 12, 14), "A popular open-weight model, now with computer use and parallel tool calls.",
+        "deepseek/deepseek-v4.1-flash-1214",
+    ),
+    NewModelCard(
+        date(2026, 12, 20), "A free, text-only preview from a stealth lab.", "stealth/eliza-quark", "stealth",
+    ),
+    NewModelCard(
+        date(2026, 12, 17), "Open-weight models for coding and agents, in preview. From France.",
+        "mistralai/mistral-5-flash", "mistral", ("mistralai/mistral-5-nano", "Nano"),
+    ),
+    NewModelCard(
+        date(2026, 12, 16), "An open model that helps agents make quick calls, like which tool to use.",
+        "nvidia/nemotron-3.5-decision-8b", "nvidia-nim",
+    ),
+    NewModelCard(
+        date(2026, 12, 21), "From Anthropic.", "anthropic/claude-opus-5.6",
+        sibling=("anthropic/claude-sonnet-5.6", "Sonnet 5.6"),
+    ),
+    NewModelCard(date(2026, 12, 23), "A tiny, nearly free model.", "hixtube/peanut", "hixtube"),
+)
+# An unattended list must not keep calling old models new: cards leave after this
+# long, and the section goes once too few are left to fill a row.
+NEWEST_MODEL_DAYS = 60
+NEWEST_MODELS_MIN_CARDS = 3
+
+
+def newest_models_shown(visitor_fingerprint: str | None) -> bool:
+    """Show the section to half of homepage visitors, so its effect can be measured.
+
+    The fingerprint is the anonymous one already logged with every acquisition event,
+    so analysis can tell the two halves apart with no new tracking: a first hex digit
+    of 0-7 sees the section. Visitors we do not measure always see it.
+    """
+    return visitor_fingerprint is None or visitor_fingerprint[0] in "01234567"
 
 
 @lru_cache(maxsize=1)
@@ -120,7 +191,69 @@ def homepage_assets_version() -> str:
     return digest.hexdigest()[:12]
 
 
-def homepage_context(api_base_url: str) -> dict[str, Any]:
+def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
+    from trusted_router.dashboard import _catalog_row_facts, _model_view, _short_dollars
+
+    icons = publisher_icons()
+    cards = []
+    for card in NEWEST_MODELS:
+        if today - card.added > timedelta(days=NEWEST_MODEL_DAYS):
+            continue
+        links: list[dict[str, Any]] = []
+        views: list[dict[str, Any]] = []
+        for model_id, short_name in ((card.model_id, ""), card.sibling or ("", "")):
+            if model_id not in public_ids or model_id not in MODELS:
+                continue
+            view = _model_view(MODELS[model_id], test_mode=True)
+            # Image models and routing aliases have no per-token price to show.
+            if not view["prepaid"] or view["prompt_price_sort"] is None:
+                continue
+            # Catalog names read "Lab: Model". The short name only works after the first model's.
+            name = str(view["name"]).split(": ", 1)[-1]
+            links.append({"name": short_name if short_name and links else name, "href": view["detail_href"]})
+            views.append(view)
+        if not links:
+            continue
+        inputs = {view["prompt_price_sort"] for view in views}
+        facts = [_catalog_row_facts(view) for view in views]
+        cards.append({
+            "links": links,
+            "blurb": card.blurb,
+            "icon": icons.get(card.model_id.split("/")[0]) or provider_logo_url(card.logo),
+            "price": _short_dollars(min(inputs), digits=2),  # as the homepage table below
+            "price_from": len(inputs) > 1 or any(" to " in str(view["prompt_price"]) for view in views),
+            # An unknown output price is None, which is not free.
+            "free": all(view["prompt_price_sort"] == 0 == view["completion_price_sort"] for view in views),
+            # Trusted routes meet the Verified level too, so both show the one badge.
+            "verified": all(fact["privacy_level"] in {"confidential", "trusted"} for fact in facts),
+        })
+    return cards if len(cards) >= NEWEST_MODELS_MIN_CARDS else []
+
+
+def _hero_model_name(name: str) -> str:
+    """Drop a leading "Lab: " and a trailing MMDD build date, which the strip has no room to explain."""
+    return re.sub(r" \d{4}$", "", name.split(": ", 1)[-1])
+
+
+def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
+    from trusted_router.dashboard import _BRAND_DISPLAY_NAMES
+
+    icons = publisher_icons()
+    models = []
+    for model_id in HERO_MODELS:
+        if model_id not in public_ids or model_id not in MODELS:
+            continue
+        publisher = model_id.split("/")[0]
+        models.append({
+            "id": model_id,
+            "lab": _BRAND_DISPLAY_NAMES.get(publisher, publisher),
+            "name": _hero_model_name(MODELS[model_id].name),
+            "icon": icons.get(publisher, "/static/homepage/mark.svg"),
+        })
+    return models
+
+
+def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
     from trusted_router.dashboard import (
@@ -193,6 +326,10 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     return {
         "homepage_version": homepage_assets_version(),
         "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
+        "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
+        # The product's own name for this level, so a rename in the catalog reaches the badge.
+        "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],
+        "hero_models": _hero_models(public_ids),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {
             "total": len(public_ids),

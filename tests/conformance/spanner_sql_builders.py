@@ -383,6 +383,18 @@ def builder_cases() -> list[SQLCase]:
                              window_floors=window_floors(NOW))
         for index, statement in enumerate(capture.statements):
             cases.append(SQLCase(f"release-key-{byok}-{index}", [statement]))
+    # The Pool key hold's point lock: it matches the one row it names, and
+    # nothing for a shard the key does not have.
+    seed_key_row = (
+        "INSERT INTO tr_key_limit (key_hash, shard, usage, byok_usage, reserved, include_byok) "
+        "VALUES (@kh, 0, 0, 0, 0, FALSE)",
+        {"kh": "acceptance-key"}, {"kh": pt.STRING},
+    )
+    for shard in (0, 1):
+        cases.append(SQLCase(
+            f"pool-key-lock-{shard}", [counters.lock_key_row_statement(pt, "acceptance-key", shard)],
+            seed=[seed_key_row], expected_counts=[int(shard == 0)],
+        ))
     for enforce in (False, True):
         capture = Capture()
         reserve_strict_key(capture, pt, "acceptance-key", 1, is_byok=False, enforce_windows=enforce)

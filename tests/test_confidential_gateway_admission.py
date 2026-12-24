@@ -1,11 +1,12 @@
 """An unmeasured fallback cannot poison a Confidential gateway authorization."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import timedelta
 
 import pytest
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from trusted_router import provider_lifecycle
 from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
@@ -20,12 +21,20 @@ from trusted_router.provider_contracts import provider_model_available_from_gate
 
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 REGION = "europe-west4"
+# Confidential.ai retires this route on 2026-12-25. The gateway admission
+# contract is checked on the near side of that cutover under every CI clock.
+_BEFORE_RETIREMENT = provider_lifecycle.CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT - timedelta(minutes=1)
+
+
+@pytest.fixture(autouse=True)
+def _before_confidential_ai_1017_retirement(monkeypatch):
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _BEFORE_RETIREMENT)
 
 
 def _resolve(model, provider, region=REGION):
     req = CandidateRequest("chat.completions", model, {"model": model, "provider": provider}, region)
     plan = plan_route(req, Settings(environment="test"), region=region)
-    return [e.id for _, e in resolve_candidates(plan, req, region=region, at=datetime.now(UTC)).candidates]
+    return [e.id for _, e in resolve_candidates(plan, req, region=region, at=_BEFORE_RETIREMENT).candidates]
 
 
 @pytest.mark.parametrize("region", [

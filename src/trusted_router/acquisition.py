@@ -1262,6 +1262,12 @@ def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
     return (eligible - now).total_seconds()
 
 
+def request_visitor_fingerprint(request: Request) -> str | None:
+    """The anonymous_fingerprint this visitor's events carry, or None when we do not track them."""
+    context = getattr(request.state, "acquisition_attribution", None)
+    return None if context is None else _fingerprint(context.anonymous_id)
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 

@@ -1248,40 +1248,128 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
-    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
-    # At 1 and 5 alone: latency and traffic read once over the step's pooled
-    # hours, each backend apart; an empty pool passes nothing; the step fails
-    # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
-    assert ("its `arrived` in its last such line before the end of the last hour read (the line's `at_ms` less "
-            "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
-            "at or after the step was applied") in flat_step5
-    assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
-            "apply (zero for a process with no line before it) to its first line at least five minutes after the "
-            "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
-    assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
-            "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
-            "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
-            "baselines included.") in flat_step5
-    assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
-    assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
-    assert "A totals object with no `arrived` counts zero" in flat_step5
-    assert ("Read the gates of each hour of the step once that hour has ended, the hours counted from the apply, "
-            "whatever the count is by then") in flat_step5
-    assert "and no sooner than 44 s after its end" in flat_step5
-    assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
-    assert "the step holds and the two are read again with its next hour added" in flat_step5
-    assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
-    assert "At `1` and `5` the edge's log keeps few quick settles" in flat_step5
-    assert "pool each backend's entries of all of the step's hours, each backend apart" in flat_step5
-    assert "The pool of every hour held at `50`, which `100` compares with, is read the same way." in flat_step5
-    assert "Neither gate passes on an empty pool" in flat_step5
-    assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
-            in flat_step5)
-    assert "At `50` and `100` both gates are read each hour." in flat_step5
-    assert "compare with the pool of every hour held at `50`" in flat_step5
-    assert "latency gate is not read at weight `0`" in flat_step5
-    assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
+    assert "only `hard`, configured weight, node health, and alerts are read" in flat_step5
+    assert "scripts/fastpath/settle_weight_gate.py" in flat_step5
+    assert "defaultSettleBeforeTerminal" in flat_step5
+    assert "Smaller differences are not what the gates are for." in flat_step5
+    assert "Money is held by the comparison (`differs` 0) and the hard gate." in flat_step5
+    assert "so no gate estimates a rate from samples." in flat_step5
+    for alert_name in (
+        "any policy whose name begins `TR Fast path`",
+        "`TR Gateway: settle unavailable surge`",
+        "`TR Gateway: billing path 5xx`",
+        "`TR Gateway: settle 503 not marked retryable`",
+    ):
+        assert flat_step5.count(alert_name) >= 2, alert_name
+    assert "none is open or opened during the span" in flat_step5
+    assert "no incident is open or opened during the span" in flat_step5
+    assert "the step's pool (`--scope pool --applied A0,A1 --end E`, from the apply through the latest completed hour's end `E`, once `E` is past `A1 + 5 minutes`)" in flat_step5
+    assert "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing. A closing pool read has a fixed end, so if it is neither met nor missed it exits `5` at once, held for a person to decide. Any pool read whose wide span goes past `72` hours after the step's start first judges the pool at that `72`-hour hold point, exiting `1` if missed or `5` if undecided there and judging the whole span only if it was met there." in flat_step5
+    assert "No rate gate or hourly statistical gate remains." in flat_step5
+    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
+    assert (
+        "That prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly "
+        "read likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex "
+        "release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the "
+        "commit that pinned it) on every `--start` pool read so the script verifies the "
+        "restart, and at weights `5`, `50`, and `100` (closing reads included) also pass "
+        "`--handoff` from `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at "
+        "weights `0` and `1`, since weight `0` sends the edge no settles) so the restart line "
+        "is verified to fall at or after `B1 + 5 minutes` when the weight was surely held."
+    ) in flat_step5
+    assert (
+        "Otherwise, each positive weight's pool is read by its own apply times (`--applied A0,A1`, "
+        "not an hour boundary), with overages from `A0` to `E` (or to `B1 + 5 minutes` on a closing "
+        "read) and minimum count and proportional allowances from `A1 + 5 minutes` to `E` (or to "
+        "`B0` on a closing read), so the five-minute propagation margin after an apply counts in "
+        "both pools' overages and in neither pool's count, and a first positive weight after weight "
+        "`0` is covered from its own apply. When raising from a positive weight (`1`, `5`, or `50`), "
+        "read the step before it once more as a closing pool read (`--scope pool --closing "
+        "--next-applied B0,B1`, with `--weight` set to the step it closes and `--configured-weight` "
+        "at the next weight now held), where its `added` must still be met (its `count` already is), "
+        "a miss is a failed read of the step it closes with the same way back from the weight now "
+        "held as any missed pool read (section 6), and an undecided closing read exits `5` at once "
+        "for a person to decide; passing that closing read's end (`B1 + 5 minutes`) as "
+        "`--previous-end` and its `next_weight` and `next_applied` (`next_weight,B0,B1`) as `--handoff` chains the next step's "
+        "pool while hourly `hard` and `comparison` reads continue without a gap across the handoff."
+    ) in flat_step5
+    assert "first hour boundary at least five minutes after its apply completed" not in flat_step5
+    assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
+            "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
+            "closing line (its first line at or after `E + 5 minutes` or its `last=1` line in `--compare` and in "
+            "`--journal` on a closing read without `--compare`, or its latest line in `--journal` otherwise).") in flat_step5
+    assert (
+        "through `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read without `--compare`"
+    ) in flat_step5
+    assert (
+        "Every restart within a pool, planned or not, starts the step again (on a `--scope pool` read, "
+        "closing reads included, any process of a node in `--nodes` whose `started_ms` or systemd start "
+        "line is within the read's span, at or after the read's start `S` and before the read's end (`B1 + 5 minutes` on "
+        "a closing read, `E` otherwise), refuses the read with exit `2`, while a process started at or "
+        "after the read's end, in the read's tail, does not refuse it; the coverage rules are "
+        "unchanged, so an old process that stopped before the end still leaves a gap that refuses the "
+        "read). When a restart within a closing read's span refuses it, take the way back (step 6) and "
+        "ramp again from weight `1`, since without that closing read's handoff no later weight can be "
+        "read. A process that stopped within the step without a `last=1` line leaves differences that "
+        "cannot be read: once why it stopped is known, the step starts again at the first hour "
+        "boundary at least five minutes after the systemd start line that replaced the stopped "
+        "process, the same rule as the timing release's, so the stopped process's lines fall before "
+        "the read's five-minute lookback, its hours, count and baselines included. A closing read that "
+        "can never complete, because a process ended in the closing tail without a `last=1` line before "
+        "writing the comparison close at or after `E + 5 minutes`, is recovered as a restart within its "
+        "span is: once why it stopped is known, take the way back (step 6) and ramp again from weight "
+        "`1`. When a restart "
+        "falls before the bound a `--start` pool requires (`R1 + 5 minutes` at weight `1`; the "
+        "handoff's `B1 + 5 minutes` at weights `5`, `50`, and `100`), restart that node once more by "
+        "\"Taking a pinned release\"'s leave and restart (the other node serving, the balancer saying "
+        "`HEALTHY` of it before and after) at or after the bound, then read the fresh `--start` pool "
+        "at the first hour boundary at least five minutes after that start, as for any prescribed "
+        "restart. When a node is replaced or added under a new name during a step, once the old "
+        "node has drained and is removed, restart a serving node once more by \"Taking a pinned "
+        "release\"'s leave and restart (the other node serving, the balancer saying `HEALTHY` of "
+        "it before and after) only once the retired node has written its last line, then read the "
+        "fresh `--start` pool at the first hour boundary at least five minutes after that start, "
+        "with `--nodes` naming only the nodes that serve, as for any prescribed restart. That "
+        "prescribed restart starts both continuity chains afresh: read the fresh pool "
+        "(`--start` at that hour boundary) without `--previous-end`, and read its first hourly read "
+        "likewise without `--previous-end` and with the pool's `--restart-journal`. Pass `--restart-journal "
+        "\"$HOME/.tr-settle-weight/restart_journal.json\"` and `--release COMMIT` (the 40-hex release "
+        "the roll took, read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned "
+        "it) on every `--start` pool read so the script verifies the restart, and at weights `5`, `50`, "
+        "and `100` (closing reads included) also pass `--handoff` from "
+        "`$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and `1`, since "
+        "weight `0` sends the edge no settles) so the restart line is verified to fall at or after "
+        "`B1 + 5 minutes` when the weight was surely held."
+    ) in flat_step5
+    assert (
+        "One account on one machine runs the rollout from the repository root (`cd` to the "
+        "repository root and invoke `scripts/fastpath/settle_weight_gate.py` by its repository "
+        "path), while `$HOME/.tr-settle-weight` holds only state"
+    ) in flat_step5
+    assert "from `$HOME/.tr-settle-weight`" not in flat_step5
+    edge_on = full_doc[full_doc.index("## Turning the edge on") : full_doc.index("## Raising the edge route weight")]
+    flat_edge_on = " ".join(edge_on.split())
+    assert (
+        "When a node is replaced or added under a new name during a settle-weight step "
+        "(\"Raising the settle route weight\", step 5), once the old node has drained and is "
+        "removed, restart a serving node once more by \"Taking a pinned release\"'s leave and "
+        "restart (the other node serving, the balancer saying `HEALTHY` of it before and after) "
+        "only once the retired node has written its last line, then read the fresh `--start` "
+        "pool at the first hour boundary at least five minutes after that start, with `--nodes` "
+        "naming only the nodes that serve, as for any prescribed restart."
+    ) in flat_edge_on
+    assert "read from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it" in flat_step5
+    assert "roll or replacement made by hand" not in flat_step5
+    assert "no sooner than five minutes after the hour's end" in flat_step5
+    assert (
+        "Wait at least five minutes after the read's end (the wide end on a pool or closing read) "
+        "before fetching load balancer logs for any read; each load balancer file records `fetched` "
+        "when its fetch began, and the script refuses any file without `fetched` or fetched earlier "
+        "than five minutes after the earlier of the file's end and the read's end."
+    ) in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -1301,94 +1389,64 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
             assert "(set -o pipefail;" in shell_part, block
 
-    # R2 + R13 + K2: hourly query checks truncation against 100,000, fails when
-    # truncated, and the split-window block uses a fresh mktemp -d directory
-    # per backend and hour and combines underlying quick-success latencies from
-    # that directory's windows only (not per-window medians).
-    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
-    split_block = next(b for b in step5_blocks if "window-*.json" in b)
-    assert "truncated: ($rows >= 100000)" in hourly_block
-    assert "not from the windows' individual medians" in flat_step5
+    # R2 + R13 + K2: the hourly LB read writes distinct files per hour and backend
+    # with a 30s overlap, and the script summarizes each backend's entries cleanly.
+    from scripts.fastpath import settle_weight_gate
+
+    weight_block = next(b for b in step5_blocks if "url-maps describe trusted-router-control-map" in b)
+    hourly_block = next(
+        b for b in step5_blocks if 'mv "$work/edge_out.json" "$HOME/.tr-settle-weight/edge_lb_${tag}.json"' in b
+    )
+    assert 'mv "$work/other_out.json" "$HOME/.tr-settle-weight/other_lb_${tag}.json"' in hourly_block
+    assert all("EDGE_LB_OUT" not in b and "OTHER_LB_OUT" not in b for b in step5_blocks)
+    assert "EDGE_LB_OUT" not in step5 and "OTHER_LB_OUT" not in step5
+    journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json" in b)
+    assert (
+        '((labels.\\"unit\\"=\\"fastpath.service\\" AND ('
+        'jsonPayload.MESSAGE:\\"fastpath edge settle pass total: \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
+        'OR jsonPayload.MESSAGE:\\"fastpath.settle_differs\\"'
+        ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
+    ) in journal_block
+    restart_block = next(
+        b for b in step5_blocks if '$HOME/.tr-settle-weight/restart_journal.json' in b and "logging read" in b
+    )
+    assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
+    compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
-    jq_dir = tmp_path / "hourly_ok"
-    jq_dir.mkdir()
-    jq_bin = jq_dir / "bin"
-    jq_bin.mkdir()
-    (jq_bin / "gcloud").write_text(
-        "#!/usr/bin/env bash\n"
-        'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
-        encoding="utf-8",
-    )
-    (jq_bin / "gcloud").chmod(0o755)
-    ok_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert ok_hour.returncode == 0, ok_hour.stderr
-    parsed_hour = json.loads(ok_hour.stdout)
-    assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
-
-    trunc_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_hour.returncode != 0
-
-    # K2 + R13: run two backends in the SAME working directory where the first
-    # needs 3 windows (with heavy slow outliers in window-3) and the second
-    # needs 2 windows whose per-window medians are 20 ms and 500 ms (avg 260 ms)
-    # while its combined quick-success latencies [10, 20, 30, 500] ms have
-    # median 30 ms and slow fraction 2/42. The second's figures must come from
-    # its own two windows only.
-    split_dir = tmp_path / "split_windows"
-    split_dir.mkdir()
-    split_tmp = tmp_path / "split_tmp"
-    split_tmp.mkdir()
-    split_bin = split_dir / "bin"
-    split_bin.mkdir()
     real_mktemp = shutil.which("mktemp")
     assert real_mktemp, "mktemp is required"
-    split_mktemp_log = tmp_path / "split_mktemp.log"
-    (split_bin / "mktemp").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
-        'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
-        'printf \'%s\\n\' "$d"\n',
-        encoding="utf-8",
-    )
-    (split_bin / "mktemp").chmod(0o755)
-    split_fixtures = {
-        ("tr-fastpath-edge-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:20:00Z"): [
+
+    lb_dir = tmp_path / "hourly_lb_reads"
+    lb_dir.mkdir()
+    lb_bin = lb_dir / "bin"
+    lb_bin.mkdir()
+    lb_fixtures = {
+        ("tr-fastpath-edge-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
-        ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:20:00Z", "2026-12-22T10:40:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:40:00Z", "2026-12-22T11:00:00Z"): [
+        ("tr-fastpath-edge-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             *({"httpRequest": {"status": 200, "latency": "0.900s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(5)),
             *({"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(10)),
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:30:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.030s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:30:00Z", "2026-12-22T11:00:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.200s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
     }
-    split_data_path = tmp_path / "split_fixtures.json"
-    split_data_path.write_text(
-        json.dumps({"|".join(k): v for k, v in split_fixtures.items()}),
+    lb_data_path = tmp_path / "lb_fixtures.json"
+    lb_data_path.write_text(
+        json.dumps({"|".join(k): v for k, v in lb_fixtures.items()}),
         encoding="utf-8",
     )
-    (split_bin / "gcloud").write_text(
+    (lb_bin / "gcloud").write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, re, sys\n"
         "query = sys.argv[3]\n"
@@ -1396,71 +1454,79 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
         "start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
         "end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
-        "fixtures = json.loads(open(os.environ['SPLIT_FIXTURES'], encoding='utf-8').read())\n"
+        "fixtures = json.loads(open(os.environ['LB_FIXTURES'], encoding='utf-8').read())\n"
         "print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n",
         encoding="utf-8",
     )
-    (split_bin / "gcloud").chmod(0o755)
-    split_base_env = {
+    (lb_bin / "gcloud").chmod(0o755)
+    lb_base_env = {
         **os.environ,
-        "PATH": f"{split_bin}:{os.environ['PATH']}",
-        "TMPDIR": str(split_tmp),
-        "MKTEMP_LOG": str(split_mktemp_log),
-        "SPLIT_FIXTURES": str(split_data_path),
+        "HOME": str(lb_dir),
+        "PATH": f"{lb_bin}:{os.environ['PATH']}",
+        "LB_FIXTURES": str(lb_data_path),
     }
 
-    b1_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "tr-fastpath-edge-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:20:00Z 2026-12-22T10:20:00Z,2026-12-22T10:40:00Z 2026-12-22T10:40:00Z,2026-12-22T11:00:00Z",
-        },
+    hour_bounds = [
+        ("2026-12-22T10:00:00Z", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"),
+        ("2026-12-22T11:00:00Z", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"),
+    ]
+    for hour_val, _, _ in hour_bounds:
+        h_res = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_block],
+            cwd=lb_dir,
+            env={**lb_base_env, "HOUR": hour_val},
+            capture_output=True, text=True, check=False,
+        )
+        assert h_res.returncode == 0, h_res.stdout + h_res.stderr
+    bad_hour_marker = lb_dir / "bad_hour_gcloud_called"
+    bad_lb_bin = lb_dir / "bad_bin"
+    bad_lb_bin.mkdir()
+    (bad_lb_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        f'touch "{bad_hour_marker}"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (bad_lb_bin / "gcloud").chmod(0o755)
+    frac_res = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block],
+        cwd=lb_dir,
+        env={**lb_base_env, "PATH": f"{bad_lb_bin}:{os.environ['PATH']}", "HOUR": "2026-12-22T11:00:00.000Z"},
         capture_output=True, text=True, check=False,
     )
-    assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
-    b1_out = json.loads(b1_res.stdout)
-    assert b1_out["rows"] == 17
-    assert b1_out["quick_median_ms"] == 900
+    assert frac_res.returncode == 2 and frac_res.stdout == "" and not bad_hour_marker.exists()
+    lb_state_dir = lb_dir / ".tr-settle-weight"
+    edge_entries = []
+    other_entries = []
+    for hour_val, exp_start, exp_end in hour_bounds:
+        tag = hour_val.replace(":", "")
+        exp_start_ns = settle_weight_gate.parse_utc_ns(exp_start)
+        exp_end_ns = settle_weight_gate.parse_utc_ns(exp_end)
+        for prefix in ("edge_lb", "other_lb"):
+            rec = json.loads((lb_state_dir / f"{prefix}_{tag}.json").read_text(encoding="utf-8"))
+            assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", rec.get("fetched", ""))
+        edge_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_state_dir / f"edge_lb_{tag}.json",
+                expected_backend=settle_weight_gate.EDGE_BACKEND,
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+        other_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_state_dir / f"other_lb_{tag}.json",
+                expected_backend=settle_weight_gate.OTHER_BACKEND,
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+    b1_out = settle_weight_gate.summarize_lb(edge_entries).to_dict()
     assert b1_out["slow"] == 10
-    assert b1_out["all"] == 80
-
-    b2_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
-    comb_out = json.loads(b2_res.stdout)
-    assert comb_out["rows"] == 6
-    assert comb_out["quick_median_ms"] == 30
+    assert "all" not in b1_out and "rows" not in b1_out and "quick_by_status" not in b1_out
+    comb_out = settle_weight_gate.summarize_lb(other_entries).to_dict()
     assert comb_out["slow"] == 2
-    assert comb_out["all"] == 42
-    assert [p.name for p in split_dir.iterdir()] == ["bin"]
-    assert list(split_tmp.iterdir()) == []
-    split_dirs_made = split_mktemp_log.read_text(encoding="utf-8").splitlines()
-    assert len(split_dirs_made) == 2 and len(set(split_dirs_made)) == 2
-    assert all(not Path(d).exists() for d in split_dirs_made)
-    assert "mktemp -d" in split_block
-
-    # Any individual window reaching the limit fails closed.
-    trunc_split = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block.replace(">= 100000", ">= 3")],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_split.returncode != 0
+    assert "all" not in comb_out and "rows" not in comb_out and "quick_by_status" not in comb_out
 
     counted_blocks = [textwrap.dedent(b) for b in _counted_day_blocks()]
     wires_block = counted_blocks[6]
@@ -1510,14 +1576,14 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "is_page2 = 'pageToken=tok-page-2' in args\n"
         "if 'instance_count' in args:\n"
         "    if not is_page2:\n"
-        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'executionErrors': [], 'unreachable': [], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
         "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
         "else:\n"
         "    if not is_page2:\n"
         "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
-        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}], 'executionErrors': []}))\n",
         encoding="utf-8",
     )
     (mon_bin / "curl").chmod(0o755)
@@ -1577,6 +1643,93 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "import json, sys\n"
                 "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
                 "    print('[]')\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_page1",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n",
+            ),
+            (
+                "execution_errors_full_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-east4', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1'}}]}]}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [{'code': 4, 'message': 'partial'}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': []}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [], 'unreachable': ['projects/x'], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [], 'unreachable': ['projects/x']}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_not_a_list",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'unreachable': False}))\n",
+            ),
+            (
+                "execution_errors_not_a_list_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': {}}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_null",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'executionErrors': None}))\n",
+            ),
+            (
+                "next_page_token_false",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': False}))\n",
+            ),
+            (
+                "next_page_token_number_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'nextPageToken': 5}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "time_series_false_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': False}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1200'}}]}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "execution_errors_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n"
                 "    sys.exit(0)\n"
                 "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
             ),
@@ -1654,7 +1807,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         res = subprocess.run(  # noqa: S603
             [bash, "-c", block],
             cwd=sub,
-            env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"},
+            env={**os.environ, "HOME": str(sub), "PATH": f"{sbin}:{os.environ['PATH']}"},
             capture_output=True, text=True, check=False,
         )
         assert res.returncode != 0, (name, res.stdout, res.stderr)
@@ -1684,6 +1837,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ),
     )
     _run_failing_read(
+        "configured_weight",
+        weight_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'{}\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
         "hourly_gate",
         hourly_block,
         gcloud_body=(
@@ -1693,11 +1855,29 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ),
     )
     _run_failing_read(
-        "split_window_gate",
-        split_block,
+        "journal_gate",
+        journal_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
-            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "restart_journal_gate",
+        restart_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "compare_journal_gate",
+        compare_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
             "exit 1\n"
         ),
     )
@@ -1770,7 +1950,110 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
 
     # R6 / Finding 16: rollback references only existing sections, documents
-    # revision instance counting, and names existing route tests.
+    # revision instance counting, names existing route tests, writes
+    # $HOME/.tr-settle-weight/way_back.txt, removes ramp.txt and handoff.txt,
+    # and unsets RAMP once weight 0 is confirmed.
+    assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in flat_step5
+    assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in flat_step5
+    assert "evidence from before a way back must not count toward a later ramp" in flat_step5
+    assert "before this record existed" in flat_step5
+    assert not re.search(r"\bPOOL_END\b", step5)
+    for removed_override in (
+        "WAY_BACK_OUT",
+        "RAMP_OUT",
+        "HANDOFF_OUT",
+        "LAST_HOUR_END_OUT",
+        "LAST_POOL_END_OUT",
+        "RESTART_JOURNAL_OUT",
+        "CONFIGURED_WEIGHT_OUT",
+    ):
+        assert removed_override not in step5 and removed_override not in step6, removed_override
+    assert "S - 5 minutes < T < S" in flat_step5
+    assert "starts on nodes not in `--nodes` are ignored" not in flat_step5
+    ramp_block = next(
+        b for b in step5_blocks if "$HOME/.tr-settle-weight/ramp.txt" in b and "--scope pool" not in b
+    )
+    pool_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope pool" in b]
+    hour_blocks = [b for b in step5_blocks if "settle_weight_gate.py" in b and "--scope hour" in b]
+    assert len(pool_blocks) == 2 and len(hour_blocks) == 1
+    for blk in [*pool_blocks, *hour_blocks]:
+        assert '--way-back "$HOME/.tr-settle-weight/way_back.txt"' in blk, blk
+        assert "--journal-start" not in blk, blk
+    for blk in pool_blocks:
+        assert '--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"' in blk, blk
+    non_closing_pool = next(b for b in pool_blocks if "--closing" not in b)
+    assert "$HOME/.tr-settle-weight/last_hour_end.txt" in non_closing_pool
+    assert not re.search(r"\bPOOL_END\b", non_closing_pool)
+    cleanup_block = next(
+        b for b in step6_blocks
+        if "$HOME/.tr-settle-weight/ramp.txt" in b and "$HOME/.tr-settle-weight/handoff.txt" in b
+    )
+    assert "$HOME/.tr-settle-weight/way_back.txt" in cleanup_block and "unset RAMP" in cleanup_block
+    assert "$HOME/.tr-settle-weight/configured_weight.txt" in cleanup_block
+    assert "$HOME/.tr-settle-weight/last_hour_end.txt" in cleanup_block
+    assert "$HOME/.tr-settle-weight/last_pool_end.txt" in cleanup_block
+    ramp_home = tmp_path / "ramp_lifecycle_home"
+    ramp_home.mkdir()
+    ramp_state = ramp_home / ".tr-settle-weight"
+    ramp_dir = tmp_path / "ramp_lifecycle_cwd1"
+    ramp_dir.mkdir()
+    ramp_dir2 = tmp_path / "ramp_lifecycle_cwd2"
+    ramp_dir2.mkdir()
+    ramp_env = {**os.environ, "HOME": str(ramp_home)}
+    res_ramp_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_write.returncode == 0, res_ramp_write.stdout + res_ramp_write.stderr
+    assert (ramp_state / "ramp.txt").read_text(encoding="utf-8").strip() == "2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"
+    (ramp_state / "handoff.txt").write_text("5,2026-12-22T10:20:00Z,2026-12-22T10:20:30Z\n", encoding="utf-8")
+    (ramp_state / "configured_weight.txt").write_text("50\n", encoding="utf-8")
+    (ramp_state / "last_hour_end.txt").write_text("2026-12-22T11:00:00Z\n", encoding="utf-8")
+    (ramp_state / "last_pool_end.txt").write_text("2026-12-22T10:25:30Z\n", encoding="utf-8")
+    res_ramp_cleanup = subprocess.run(  # noqa: S603
+        [bash, "-c", 'export RAMP="2026-12-22T09:20:00Z,2026-12-22T09:20:30Z"\n' + cleanup_block + '\nprintf "%s\\n" "${RAMP-UNSET}"\n'],
+        cwd=ramp_dir2,
+        env=ramp_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ramp_cleanup.returncode == 0, res_ramp_cleanup.stdout + res_ramp_cleanup.stderr
+    assert res_ramp_cleanup.stdout.strip() == "UNSET"
+    assert not (ramp_state / "ramp.txt").exists()
+    assert not (ramp_state / "handoff.txt").exists()
+    assert not (ramp_state / "configured_weight.txt").exists()
+    assert not (ramp_state / "last_hour_end.txt").exists()
+    assert not (ramp_state / "last_pool_end.txt").exists()
+    wb_ts = (ramp_state / "way_back.txt").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", wb_ts), wb_ts
+    res_stale_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": f"{wb_ts},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_stale_write.returncode != 0 and not (ramp_state / "ramp.txt").exists()
+    wb_next_s = (
+        dt.datetime.fromisoformat(wb_ts.replace("Z", "+00:00")) + dt.timedelta(seconds=1)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res_fresh_write = subprocess.run(  # noqa: S603
+        [bash, "-c", ramp_block],
+        cwd=ramp_dir,
+        env={**ramp_env, "RAMP": f"{wb_next_s},2099-01-01T00:00:00Z"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fresh_write.returncode == 0, res_fresh_write.stdout + res_fresh_write.stderr
+    assert (ramp_state / "ramp.txt").read_text(encoding="utf-8").strip() == f"{wb_next_s},2099-01-01T00:00:00Z"
+
     assert "Marking settles" not in step6
     assert "Stopping, and going back" not in step6
     headings = {m.group(1).strip() for m in re.finditer(r"^#{2,4}\s+(.+)$", full_doc, flags=re.M)}
@@ -1780,6 +2063,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "1. The old-writer wait",
     ):
         assert ref in step6 and ref in headings, ref
+    assert "Taking a pinned release" in flat_step5 and "Taking a pinned release" in headings
     assert "run.googleapis.com/container/instance_count" in step6
     assert "nextPageToken" in step6
     assert "(set -o pipefail;" in step6

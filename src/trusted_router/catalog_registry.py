@@ -2201,8 +2201,13 @@ if not provider_model_retired(
 ):
     MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
 
-# Rerank inference uses its dedicated authorization resolver.
-_RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
+# Rerank inference uses its dedicated authorization resolver. Rerank rows skip
+# the chat build's filters, so apply the scheduled retirements here too.
+_RERANK_MODELS = {
+    key: model for key, model in _rerank_models().items()
+    if key not in MODELS
+    and not provider_model_retired(model.provider, model.id, model.upstream_id, at=CATALOG_RESOLVED_AT)
+}
 if _RERANK_MODELS:
     _rerank_endpoints = _apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS))
     apply_gateway_admission_holds(_RERANK_MODELS, _rerank_endpoints)

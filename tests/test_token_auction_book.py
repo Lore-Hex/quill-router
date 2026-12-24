@@ -552,6 +552,17 @@ def test_every_bool_argument_of_every_public_method_is_validated_before_sql() ->
             lifetime_seconds=60,
             instant=v,
         ),
+        ("place_order", "key_limits"): lambda b, v: b.place_order(
+            order_id="o1",
+            grade="pro",
+            owner="buyer",
+            batch_id="b1",
+            limit_price=1,
+            quantity=1,
+            hold_microdollars=1,
+            lifetime_seconds=60,
+            key_limits=v,
+        ),
     }
 
     discovered: set[tuple[str, str]] = set()
