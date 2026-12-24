@@ -14,7 +14,6 @@
 {% block body %}
     <section class="public-hero trust-hero" aria-labelledby="trust-title">
       <div class="trust-hero-copy">
-        <div class="kicker">Trust boundary</div>
         <h1 id="trust-title">Verify which gateway is handling your requests.</h1>
         <p class="lead trust-lead-full"><code>{{ api_hostname }}</code> is the prompt path. Public TLS terminates inside the measured GCP Confidential Space workload. The TrustedRouter control plane does not serve production inference routes and does not receive prompt or output bodies.</p>
         <p class="lead trust-lead-short">Your prompts go to the measured gateway, not the control plane.</p>

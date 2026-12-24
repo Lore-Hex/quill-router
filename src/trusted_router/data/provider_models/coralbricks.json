@@ -449,10 +449,70 @@
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 1990000,
       "cached_input_token_price_per_m": 60000
+    },
+    {
+      "display_name": "glm-5.4-abliterated-value",
+      "title": "glm-5.4-abliterated-value",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/glm-5.4-abliterated-value",
+      "upstream_id": "glm-5.4-abliterated-value",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1260000,
+      "cached_input_token_price_per_m": 74000
+    },
+    {
+      "display_name": "glm-5.4-value",
+      "title": "glm-5.4-value",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/glm-5.4-value",
+      "upstream_id": "glm-5.4-value",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 280000,
+      "output_token_price_per_m": 880000,
+      "cached_input_token_price_per_m": 52000
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-23T13:21:24Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 15
+  "model_count": 17
 }

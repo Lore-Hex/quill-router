@@ -1976,7 +1976,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             "merchant": "TrustedRouter",
             "sales_enabled": settings.gift_card_sales_enabled,
             "products": gift_products(settings) if settings.gift_card_sales_enabled else [],
-            "purchase_requires": ["identity_verified", "saved_card"],
+            "purchase_requires": ["identity_verified", "saved_card_or_link"],
             "redeem_url": canonical_public_url(settings, "/console/gift-cards") + "#redeem",
         }, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60"})
 

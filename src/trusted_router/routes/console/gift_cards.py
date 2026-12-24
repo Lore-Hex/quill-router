@@ -37,9 +37,7 @@ def _guard(
     if workspace != ctx.workspace.id:
         raise HTTPException(409, "Workspace changed. Reload gift cards before continuing.")
     hit = STORE.hit_rate_limit(
-        namespace=f"gift_{action}", subject=ctx.user.id,
-        limit=5 if action == "purchase" else 20,
-        window_seconds=86400 if action == "purchase" else 600,
+        namespace=f"gift_{action}", subject=ctx.user.id, limit=20, window_seconds=600,
     )
     if not hit.allowed:
         raise HTTPException(429, "Too many gift card attempts. Try again later.")
@@ -83,7 +81,7 @@ def register(app: FastAPI) -> None:
             available=available, verified=verified, ready=ready,
             products=products, selected=int(amount) if amount in VALUE_STRINGS else 25,
             purchases=purchases, cursor=cursor, older=bool(after), history_error=history_error,
-            receipt=receipt, returned=bool(receipt), checkout_error=error == "checkout",
+            receipt=receipt, returned=bool(receipt), checkout_error=error,
         ), headers=_PRIVATE)
 
     @app.post("/console/gift-cards/checkout", include_in_schema=False)
@@ -91,7 +89,7 @@ def register(app: FastAPI) -> None:
         request: Request, ctx: ConsoleDep, settings: SettingsDep,
         workspace: str = Form(""), selection: str = Form(""),
     ) -> Response:
-        _guard(request, ctx, settings, workspace, "purchase")
+        _guard(request, ctx, settings, workspace, "checkout")
         amount, _, order = selection.partition(".")
         if amount not in VALUE_STRINGS:
             raise HTTPException(400, "Choose a gift card amount.")
@@ -100,6 +98,11 @@ def register(app: FastAPI) -> None:
                 settings, ctx.user.id, workspace, int(amount), order,
                 request_control_origin(request, settings),
             )
+        except (gifts.PaymentMethodRequired, gifts.CheckoutLimit) as exc:
+            if "text/html" not in request.headers.get("accept", ""):
+                raise
+            reason = "payment_method" if isinstance(exc, gifts.PaymentMethodRequired) else "limit"
+            url = f"{PATH}?amount={amount}&error={reason}"
         except (gifts.Unavailable, stripe.StripeError):
             url = PATH + "?error=checkout"
         return RedirectResponse(url, status_code=303, headers=_PRIVATE)

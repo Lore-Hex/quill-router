@@ -1390,9 +1390,71 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
         assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
 
 
+def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
+    """The edge's start lines have a StartStall of their own, and FailStop's
+    exit comes up to failStopLogWait late when its standard error does not
+    drain: the runbook's exit bounds say both."""
+    runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
+    normalized = " ".join(runbook.split())
+    assert (
+        "and exits with code 1 all the same, at most a second later (`service.failStopLogWait`) if that line "
+        "cannot be written, its standard error no longer draining."
+    ) in normalized
+    assert (
+        "The edge starts first among the parts, and the node takes its ring row only once its writes of the "
+        "edge's start lines have returned, and only if it comes to its ring join within a quarter of the parts' "
+        "`StartStall` (one `StartDeadline`), so the join and the two reads after it have the other three; the "
+        "edge's server also waits "
+        "for them, under a `StartStall` of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
+        "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
+    ) in normalized
+    assert "under six minutes" not in normalized
+    assert (
+        "A call deaf to its deadline trips a watchdog instead: a warming still under way past `WarmStall` fails "
+        "with `service: the Spanner client's session was not warm within its limit`, a parts' start past "
+        "`StartStall` with `service: the process had not started within its limit`, as does a node with an "
+        "edge that comes to its ring join at or after a quarter of it (`(15s, before the ring join)`), and either "
+        "exits within "
+        "`service.FailStop`, as above."
+    ) in normalized
+    stalled = normalized.split("### A start that stalls", 1)[1].split("### ", 1)[0]
+    assert (
+        "A node that restarts again and again with one of these Spanner lines points at Spanner from that node, "
+        "as above, all but `the process had not started within its limit`, which names a Spanner call's "
+        "deadline whatever held the start."
+    ) in stalled
+    assert (
+        "A journal that takes no writes stalls the start lines before the node takes its ring row, and gives "
+        "that same `the process had not started within its limit`"
+    ) in stalled
+    assert (
+        "So a node that restarts again and again with that line, or with no `service:` line of its own, may be "
+        "held by Spanner or by its journal: compare its Spanner lines with the other nodes', as above, and read "
+        "the journal's state:"
+    ) in stalled
+    assert "systemctl status fastpath --no-pager" in stalled and "systemctl status systemd-journald --no-pager" in stalled
+    assert (
+        "A write to a standard error whose reader has gone (`EPIPE`, as when the journal's end of the stream is "
+        "closed) ends the process by `SIGPIPE`, which systemd counts as a clean stop and does not restart "
+        "(`Restart=on-failure`): once the journal takes writes again, start it with "
+        "`sudo systemctl start fastpath`."
+    ) in stalled
+    assert (
+        "The edge's start lines, and every line the process writes, go to its standard error, which the journal "
+        "reads."
+    ) in stalled
+    assert "whose own line may then reach the journal late or not at all" in stalled
+    assert (
+        "A stop is bounded by systemd's stop timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with "
+        "`systemctl`, not with a signal sent by hand."
+    ) in normalized
+
+
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
-    """The runbook documents body_ms, started_ms, the pointer to
-    scripts/fastpath/settle_weight_gate.py and the three running totals lines,
+    """The runbook documents body_ms, started_ms, the settle route's weight
+    gate that reads the totals, the start lines' limit and the three running
+    totals lines,
     its gcloud logging read filters match only their own totals line with
     limits above one hour of multi-process output, and no Cloud Logging
     exclusion or Ops Agent rule drops any of them."""
@@ -1411,8 +1473,14 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     assert "written whole at once when the writer starts (`last=0`)" in normalized
     assert "whose docstring" not in normalized
     assert (
-        "The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818), "
-        "which implements the journal span bounds directly in code."
+        "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
+    ) in normalized
+    assert (
+        "The edge serves, and the node takes its ring row, only once its writes of the three start lines have "
+        "returned. A node whose lines never come fails at `StartStall`, and one that comes to its ring join at or "
+        "after a quarter of `StartStall` (15 s), its lines late or anything else, fails there; neither takes its "
+        "ring row, and it then exits as a stalled start does, whether or not its standard error still drains. A stop (`SIGTERM` or `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and the "
+        "node takes no ring row."
     ) in normalized
 
     totals_entries = [

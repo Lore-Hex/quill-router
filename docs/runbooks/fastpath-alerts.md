@@ -708,7 +708,15 @@ and the read of the request's headers fall outside every phase: a small
   each timer's running totals since the process started, written whole at once
   when the writer starts (`last=0`), every minute whether or not any pass came
   (`last=0`), and once more at shutdown (`last=1`), after which that timer
-  writes no totals line.
+  writes no totals line. The edge serves, and the node takes its ring
+  row, only once its writes of the three start lines have returned. A
+  node whose lines never come fails at `StartStall`, and one that comes to
+  its ring join at or after a quarter of `StartStall` (15 s), its lines late
+  or anything else, fails there; neither takes its ring row, and it then
+  exits as a stalled start does, whether or not its standard error still
+  drains. A stop (`SIGTERM` or
+  `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and
+  the node takes no ring row.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -786,8 +794,8 @@ and the read of the request's headers fall outside every phase: a small
     each answer whole, does not do; a failed write of the last means the
     caller has gone; the third needs another connection's close to stall
     under the pool's lock.
-  - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
-    which implements the journal span bounds directly in code.
+  - The totals are for the settle route's weight gate, which PR #3818 adds and
+    which is not merged yet.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so a request never waits for a timing or proxy
@@ -1198,7 +1206,9 @@ exited by then, another part wedged as well, it logs
 service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
-and exits with code 1 all the same. The Pub/Sub client also stops holding
+and exits with code 1 all the same, at most a second later
+(`service.failStopLogWait`) if that line cannot be written, its standard
+error no longer draining. The Pub/Sub client also stops holding
 a record after five minutes (`maxExtension` in
 `fastpath/internal/settlelog`), a backstop behind the watchdog: a record
 that lapses is delivered again, perhaps to the same member, and a member
@@ -1224,10 +1234,18 @@ creations, watched for 2 min 15 s (`service.WarmStall`). Then its parts
 start: the Spanner calls they make before they run (the ring row's join,
 the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
-has a minute (`service.StartStall`). A process whose start stalls
-anywhere exits within the sum of the four (the first budget, `WarmStall`,
-`StartStall` and `service.FailStop`): under six minutes for a node's two or
-three secret reads. Without these bounds a stalled read held the start
+has a minute (`service.StartStall`). The edge starts first among the
+parts, and the node takes its ring row only once its writes of the edge's
+start lines have returned, and only if it comes to its ring join within a
+quarter of the parts' `StartStall` (one `StartDeadline`), so the join and
+the two reads after it have the other three; the edge's server also waits for them, under a `StartStall` of its own from when it begins to wait. A
+process whose start stalls anywhere exits within the
+sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
+the edge's start lines' `StartStall` and `service.FailStop`, with a second
+more if its standard error does not drain): under seven minutes for a
+node's two or three secret reads. A stop is bounded by systemd's stop
+timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with
+`systemctl`, not with a signal sent by hand. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
@@ -1243,11 +1261,34 @@ five seconds later, with a Spanner client of its own. A call deaf to its
 deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
-the process had not started within its limit`, and either exits within
-`service.FailStop`, as above. A switch read that runs out
+the process had not started within its limit`, as does a node with an
+edge that comes to its ring join at or after a quarter of it (`(15s,
+before the ring join)`), and either exits within `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
-later read succeeds. A node that restarts again and again this way points
-at Spanner from that node, as above.
+later read succeeds. A node that restarts again and again with one of these
+Spanner lines points at Spanner from that node, as above, all but `the
+process had not started within its limit`, which names a Spanner call's
+deadline whatever held the start.
+
+The edge's start lines, and every line the process writes, go to its
+standard error, which the journal reads. A journal that takes no writes
+stalls the start lines before the node takes its ring row, and gives that
+same `the process had not started within its limit`, whose own line may
+then reach the journal late or not at all. So a node that restarts again
+and again with that line, or with no `service:` line of its own, may be
+held by Spanner or by its journal: compare its Spanner lines with the other
+nodes', as above, and read the journal's state:
+
+```bash
+systemctl status fastpath --no-pager
+systemctl status systemd-journald --no-pager
+```
+
+A write to a standard error whose reader has gone (`EPIPE`, as when the
+journal's end of the stream is closed) ends the process by `SIGPIPE`,
+which systemd counts as a clean stop and does not restart
+(`Restart=on-failure`): once the journal takes writes again, start it with
+`sudo systemctl start fastpath`.
 
 ### The auditor's own lines
 

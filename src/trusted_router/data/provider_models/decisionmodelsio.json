@@ -58,7 +58,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-2 (retirement postponed), s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
+        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -142,7 +142,8 @@
       "output_token_price_per_m": 0,
       "decision_contract_hold": "decision-fixed-questions-unsupported",
       "decision_image_input_price_per_m": null,
-      "pricing_valid_until": null
+      "pricing_valid_until": null,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Decision Models quyet-1-large (GLOBAL)",
@@ -197,7 +198,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 16 options per question. Billed at the s1-fast price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
+        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 26 options per question. Billed at the s1-fast price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-fast-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -245,13 +246,15 @@
       "decision_contract_hold": null,
       "decision_image_input_price_per_m": null,
       "pricing_valid_until": null,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 0,
       "settlement_prices": {
         "input_token_price_per_m": 80000,
         "output_token_price_per_m": 0
-      }
+      },
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Decision Models s1-vision-2 (GLOBAL)",
@@ -351,7 +354,8 @@
       "routable": false,
       "routable_reason": "decision-model-namespace-unsupported",
       "input_token_price_per_m": 80000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Decision Models reax-1-20261021 (GLOBAL)",
@@ -383,7 +387,8 @@
       "routable": false,
       "routable_reason": "decision-model-namespace-unsupported",
       "input_token_price_per_m": 80000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Decision Models reax-1.2 (GLOBAL)",
@@ -415,7 +420,8 @@
       "routable": false,
       "routable_reason": "decision-model-namespace-unsupported",
       "input_token_price_per_m": 80000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
     },
     {
       "display_name": "Decision Models reax-1.2-20261022 (GLOBAL)",
@@ -447,12 +453,13 @@
       "routable": false,
       "routable_reason": "decision-model-namespace-unsupported",
       "input_token_price_per_m": 80000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
     }
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-12-16T09:59:00Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

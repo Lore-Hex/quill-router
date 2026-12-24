@@ -37,6 +37,23 @@ def test_consolidation_preserves_legacy_routes_and_canonical_tariff() -> None:
     assert endpoints == before
 
 
+def test_glm54_preserves_byteplus_tariff_and_original_authorizations():
+    target, alias = "z-ai/glm-5.4", "bytedance/glm-5-4-261123"
+    models = {mid: Model(mid, mid, "zai", 1048576) for mid in (target, alias)}
+    dated = ModelEndpoint(
+        f"{alias}@byteplus/prepaid", alias, "byteplus", "Credits",
+        upstream_id="glm-5-4-261123", prompt_price_microdollars_per_million_tokens=1477000,
+        completion_price_microdollars_per_million_tokens=4642000,
+    )
+    endpoints = {dated.id: dated}
+    consolidate_model_routes(models, endpoints)
+    assert endpoints[dated.id] is dated
+    key = f"{target}@byteplus/prepaid"
+    assert endpoints[key] == replace(dated, id=key, model_id=target)
+    assert canonical_listing_id(alias, models) == target
+    assert canonical_listing_id(alias + "-fast", models) == alias + "-fast"
+
+
 def test_venice_1214_merges_only_the_exact_release():
     target = "deepseek/deepseek-v4.1-flash-1214"
     models = {target: object()}

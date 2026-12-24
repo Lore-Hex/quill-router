@@ -23,21 +23,71 @@ from scripts.pricing.parsers import siliconflow as parser
 from scripts.pricing.providers import siliconflow
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "pricing" / "siliconflow.html"
+_KEV_FIXTURE = Path(__file__).parent / "fixtures" / "pricing" / "siliconflow_kev_card_2026_12_23.html"
 
-_KEV_CARD = "<title>Kev-4B - Model Info</title>Input Price $ 0.042 / M Tokens Output Price $ / M Tokens"
+# Layout served since 2026-12-23; the parser whitelists exactly this block.
+_KEV_CARD = "<title>Kev-4B - Model Info</title><p>Max output:</p>Input: $ 0.042 / M Tokens Output: $ / M Tokens"
+_KEV_CARD_NEW = _KEV_CARD
+# Retired layout: must now fail closed rather than be guessed at.
+_KEV_CARD_OLD = "<title>Kev-4B - Model Info</title><p>Max output:</p>Input Price $ 0.042 / M Tokens Output Price $ / M Tokens"
 _KEV_SPEC = (
     "Call **Kev-4B** with `POST /systemone`. "
     "Token usage for this request. Input tokens are billed; output tokens are\n  currently free."
 )
 
 
+@pytest.mark.parametrize(
+    "card",
+    [
+        _KEV_CARD,
+        _KEV_CARD.replace("Output: $", "Output: $ 0.00"),
+        _KEV_FIXTURE,
+    ],
+    ids=["live-layout", "live-layout-zero-output", "live-2026-12-23"],
+)
+def test_kev_card_parses_live_tariff_layout(card: str | Path) -> None:
+    html = card.read_text(encoding="utf-8") if isinstance(card, Path) else card
+    row = siliconflow._kev_row(html, _KEV_SPEC, datetime.now(UTC))
+    assert row["input_token_price_per_m"] == 42_000
+    assert row["output_token_price_per_m"] == 0
+
+
 @pytest.mark.parametrize(("card", "spec"), [
     (_KEV_CARD, ""),
     (_KEV_CARD, _KEV_SPEC.replace("free", "billed")),
     (_KEV_CARD.replace("Kev", "Jev"), _KEV_SPEC),
-    (_KEV_CARD.replace("Output Price $", "Output Price $0.1"), _KEV_SPEC),
+    (_KEV_CARD_OLD, _KEV_SPEC),
+    (_KEV_CARD_OLD.replace("Output Price $", "Output Price $0.1"), _KEV_SPEC),
     (_KEV_CARD + _KEV_CARD.replace("0.042", "0.2"), _KEV_SPEC),
     (_KEV_CARD.replace("M Tokens", "K Tokens"), _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Output: $", "Output: $0.1"), _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Cached Input: $ 0.0042"), _KEV_SPEC),
+    (_KEV_CARD_NEW + " Cached Input: $ 0.0042 / M Tokens Output: $ / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output: $ 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD + " Output Price $ 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Cached&nbsp;Input: $ 0.0042"), _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Cached  Input: $ 0.0042"), _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output : $ 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " <span>Output</span>: $ 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " <span>Input</span>: $ 0.2 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042 / M Tokens", "Input (uncached): $ 0.042 / M Tokens Cached-Input: $ 0.0042 / M Tokens"), _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output price $ 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Batch discount: $ 0.01 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Cached-<span>Input:</span> $ 0.0042"), _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output (USD): 0.10 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Input: $ 0.0042") + " Uncached input (USD): 0.042 / 1M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output (USD): 0.10 / 1M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output: 0.10 per million tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output: \u20ac 0.10", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Output: 10 cents", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Input: $ 0.0042") + " Uncached input: 0.042/1M", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Input: $ 0.042", "Input: $ 0.05"), _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Output: $", "Output: $ 0.1"), _KEV_SPEC),
+    (_KEV_CARD_NEW + _KEV_CARD_NEW.replace("0.042", "0.2"), _KEV_SPEC),
+    (_KEV_CARD_NEW + " Input: $ 0.2 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW + " Input Price $ 0.2 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD + " Input: $ 0.2 / M Tokens", _KEV_SPEC),
+    (_KEV_CARD_NEW.replace("Output:", "Output Price"), _KEV_SPEC),
 ])
 def test_kev_blank_output_is_not_a_price(card, spec):
     with pytest.raises(ValueError):

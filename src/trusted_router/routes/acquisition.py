@@ -16,6 +16,7 @@ class PageClickDetails(BaseModel):
 
     section: Literal["site_menu", "header", "body", "footer"]
     kind: Literal["sign_in", "sign_in_returning", "link", "outside_link", "same_page", "copy", "expand", "button"]
+    element: Literal["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"] | None = None
     destination_path: str | None = Field(default=None, max_length=300, pattern=r"^/[A-Za-z0-9._~%/-]*$")
     destination_host: str | None = Field(
         default=None, max_length=253, pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$",
