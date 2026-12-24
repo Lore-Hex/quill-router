@@ -1730,7 +1730,10 @@ To stop routing settles through the edge at any point:
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
    `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
-   deploy through `.github/workflows/deploy-production.yml`.
+   deploy through `.github/workflows/deploy-production.yml`. If its billing gate
+   (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
+   edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
+   the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
    change, 0 to destroy` on `google_compute_url_map.control`). Because
@@ -3176,15 +3179,16 @@ settle of a workspace that the edge does not answer yet.
      rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
        --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
      said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; env={v["name"]: v.get("value", v.get("valueFrom")) for v in json.load(sys.stdin)["spec"]["containers"][0]["env"]}; print([env.get(n) for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
      echo "$region $rev $said"
    done) || exit 1
    ```
 
-   It exits 0, and each of the four regions prints `[None, 'true', None, None]`.
-   After a size's deploy, the last is the size's percent, as `'10'`, and the
+   It exits 0, and each of the four regions prints `[[], ['true'], [], []]`.
+   After a size's deploy, the last is the size's percent, as `['10']`, and the
    others are as they were. A setting that is read from a secret shows the
-   secret's name, and is to be taken out first.
+   secret's name, and one that is there twice, in capitals or not, shows both:
+   either is to be taken out first.
 
 **Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
@@ -3216,24 +3220,9 @@ any of these is so:
 
 1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
    settle route weight", step 5, with this day's times, and hold each to its
-   limit as there.
-2. Read them as a size:
-
-   ```bash
-   python3 scripts/fastpath/comparison_day.py --of settle --size \
-     --start 2026-12-26T14:00:00Z --end 2026-12-27T14:00:00Z \
-     --served served.txt --apart apart.txt settles.log
-   ```
-
-   with S and E in place of the times. It exits 0 only if every settle that
-   arrived has its end and every node reported, as in step 10; none differs,
-   failed or hit `passed.no_rules`; the edge answered a thousand or more
-   (`served`); and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
-   explained as in step 10. One that ended before its first totals is not in
-   that file at all, but wrote its passes' start line before it served
-   anything. So this, whose read begins ten minutes before S as that of
-   `settles.log` does, prints nothing and exits 0:
+   limit as there. Take what each process passed too. One that ended before its
+   first totals is in none of those, but wrote its passes' first line before it
+   served anything:
 
    ```bash
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
@@ -3242,15 +3231,23 @@ any of these is so:
      AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:00:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
    test "$(wc -l < passes.log)" -lt 1000000 || exit 1
-   awk 'FILENAME == ARGV[1] && !/metric=edge_settles / { next }
-     !match($0, / process=[0-9a-f]+ /) { print "a line names no process"; bad = 1; next }
-     { id = substr($0, RSTART, RLENGTH) }
-     FILENAME == ARGV[1] { told[id]; next }
-     { seen = 1; if (!(id in told) && !(id in said)) { said[id]; print "no totals of" id; bad = 1 } }
-     END { exit bad || !seen }' settles.log passes.log
    ```
 
-   A process that it names fails the day, one from just before S too.
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of settle --size \
+     --start 2026-12-26T14:00:00Z --end 2026-12-27T14:00:00Z \
+     --served served.txt --passes passes.log --apart apart.txt settles.log
+   ```
+
+   with S and E in place of the times. It exits 0 only if every settle that
+   arrived has its end and every node reported, as in step 10; none differs,
+   failed or hit `passed.no_rules`; the edge answered a thousand or more
+   (`served`); and ten or more of the hundredth were compared
+   (`held_back_compared`). A process whose totals stop without `last=1` is
+   explained as in step 10. One that passed settles and has no totals within ten
+   minutes of its start fails the day, one from just before S too.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
@@ -3264,10 +3261,13 @@ any of these is so:
    down.
 
 **To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
-region, until the look at the routers above prints `[None, 'true', None, '0']`
-of each: a list of workspaces, the third, would go on being answered. A stop is
+region, until the look at the routers above prints `[[], ['true'], [], ['0']]`
+of each: a list of workspaces, the third, would go on being answered. A deploy
+whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
+stop: then the route goes to weight `0` first ("The way back" of "Raising the
+settle route weight", step 1). A stop is
 never the size before: the workspaces of that one would still be answered by
-the edge. Python answers every settle again once every node has installed a
+the edge. Python answers every settle that arrives once every node has installed a
 policy from after the last region's deploy, as for S, or, for a node that does
 not say so, two minutes after that deploy, when the policy that it holds has
 expired. Nothing else moves: what the edge answered is won in the lease, its

@@ -2267,9 +2267,12 @@ def _settle_size(
     ]
 
 
-def _read_settle_size(lines: Sequence[str], explained: Sequence[str] = ()) -> dict[str, Any]:
+def _read_settle_size(
+    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, int] | None = None
+) -> dict[str, Any]:
     served = _served_for(lines, "settle")
-    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, explained, size=True)
+    found, _ = comparison_day.day(
+        lines, "settle", START, SETTLE_SIZE_END, served, explained, size=True, passes=passes)
     return dict(found)
 
 
@@ -2363,13 +2366,80 @@ def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, l
     assert _day([*_served("a1", "settle"), before], "settle", served={"inst-a1": [START]})["ended_by_force"] == {}
 
 
-@pytest.mark.parametrize("word", ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked."])
+@pytest.mark.parametrize(
+    "word",
+    ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
+     "differs.record", "same.record", "answered.late", "decided"],
+)
 def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> None:
     """A heartbeat's words have an hour: one here would be compared and never wrong."""
     lines = _settle_size(end_held={"same": 13, word: 10}, **{word: 10})
     found = _read_settle_size(lines)
     assert not found["whole"] and not found["counts"]
-    assert any("invalid settle word" in fault for fault in found["first_of_them"])
+    assert any(f"invalid settle word {word!r} in totals" in fault for fault in found["first_of_them"])
+
+
+@pytest.mark.parametrize("word", ["answered", "asked.refused", "arrived"])
+def test_a_settle_that_the_edge_held_back_it_neither_asked_about_nor_answered(word: str) -> None:
+    lines = _settle_size(end_held={"same": 13, word: 1}, **({} if word in ("answered", "arrived") else {word: 1}))
+    found = _read_settle_size(lines)
+    assert not found["whole"] and not found["counts"]
+    assert any(f"invalid settle word {word!r} in held_back" in fault for fault in found["first_of_them"])
+
+
+def test_every_end_that_the_edge_writes_of_a_settle_is_one_that_a_size_reads() -> None:
+    """The words of settle.go and settle_compare.go, a reason after a dot or not."""
+    edge = Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "edge"
+    source = "".join((edge / name).read_text(encoding="utf-8") for name in ("settle.go", "settle_compare.go"))
+    ended = re.findall(r'\.finish\((?:"-"|[\w.]+), "([a-z_.]+)"( ?\+)?', source)
+    answer = source.split("\nfunc (s *settles) answer(", 1)[1].split("\n}\n", 1)[0]
+    ended += re.findall(r'return (?:nil|ask\.Won), "([a-z_.]+)"( ?\+)?', answer)
+    words = {word + ("why" if more else "") for word, more in ended}
+    assert {"same", "answered", "asked.why", "passed.why", "failed.why", "gap.why", "failed.busy"} <= words
+    for word in words:
+        assert comparison_day.SETTLE_WORD.fullmatch(word), word
+        kept = comparison_day.SETTLE_HELD_BACK_WORD.fullmatch(word) is not None
+        assert kept is not (word == "answered" or word.startswith("asked.")), word
+
+
+@pytest.mark.parametrize(
+    ("began", "first", "whole"),
+    [
+        # It passed settles for the fifteen minutes before its first totals, or for ten.
+        (START + MINUTE, START + 16 * MINUTE, False),
+        (START + MINUTE, START + 11 * MINUTE, True),
+        (START + MINUTE, START + 11 * MINUTE + 1, False),
+        # One from long before has totals by the size's start.
+        (START - HOUR, START, True),
+        (START - HOUR, START + 1, False),
+        (START + MINUTE, None, False),
+    ],
+)
+def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
+    began: int, first: int | None, whole: bool
+) -> None:
+    """Of what it did before them, the balancer's sample may have nothing."""
+    lines = _settle_size()
+    if first is not None:
+        lines += [_line(first, "b2", of="settle", held_back={}, answered=5),
+                  _line(first + 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    found = _read_settle_size(lines, passes={"a1": START - HOUR, "b2": began})
+    assert found["whole"] is whole and found["counts"] is whole, found
+    if not whole:
+        assert any("process b2 passed settles and has no totals by" in fault for fault in found["first_of_them"])
+    assert _read_settle_size(lines)["whole"]
+
+
+@pytest.mark.parametrize(
+    "text", ["", "\n", "fastpath edge settle pass total: pro\n", "fastpath edge settle pass total: process=cc started_ms=1\n",
+             "fastpath edge heartbeat pass total: process=cc started_ms=1 last=0 at_ms=1 totals={}\n"],
+)
+def test_passes_that_name_no_process_are_no_evidence(text: str) -> None:
+    """A line that was cut off may be the only one of its process."""
+    good = "2026/12/26 14:00:00 fastpath edge settle pass total: process=a1 started_ms=17 last=0 at_ms=18 totals={}\n"
+    assert comparison_day.read_passes([good, "\n"]) == {"a1": 17}
+    with pytest.raises(ValueError, match="passes"):
+        comparison_day.read_passes([text] if not text.strip() else [good, text])
 
 
 def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2377,12 +2447,23 @@ def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys:
     log = tmp_path / "settles.log"
     log.write_text("".join(lines), encoding="utf-8")
     served = _write_served(tmp_path / "served.txt", _served_for(lines, "settle"))
-    assert comparison_day.main([
-        "--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END),
-        "--served", str(served), str(log),
-    ]) == 0
+    passes = tmp_path / "passes.log"
+    passes.write_text(
+        f"fastpath edge settle pass total: process=a1 started_ms={START - HOUR} last=0 at_ms={START} totals={{}}\n",
+        encoding="utf-8",
+    )
+    words = ["--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END),
+             "--served", str(served)]
+    assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 0
     found = json.loads(capsys.readouterr().out)
     assert found["size"] and (found["served"], found["held_back_compared"]) == (1000, 10)
+    passes.write_text(passes.read_text(encoding="utf-8").replace("=a1 ", "=b2 "), encoding="utf-8")
+    assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 1
+    capsys.readouterr()
+    for wrong in ([*words, str(log)], ["--of", "heartbeat", *words[2:], "--passes", str(passes), str(log)]):
+        with pytest.raises(SystemExit):
+            comparison_day.main(wrong)
+        assert "--passes" in capsys.readouterr().err
 
 
 def test_heartbeat_held_back_is_validated_strictly() -> None:

@@ -70,8 +70,12 @@ def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "") -> subpro
 @pytest.mark.parametrize(
     ("env", "shown"),
     [
-        ({}, "[None, 'true', None, None]"),
-        ({"TR_READ_ONLY": "on", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "10"}, "['on', 'true', None, '10']"),
+        ({}, "[[], ['true'], [], []]"),
+        ({"TR_READ_ONLY": "on", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "10"}, "[['on'], ['true'], [], ['10']]"),
+        # A router's settings read a name in any case.
+        ({"tr_fastpath_edge_settle_workspaces": "one"}, "[[], ['true'], ['one'], []]"),
+        ({"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "tr_fastpath_edge_settle_percent": "10"},
+         "[[], ['true'], [], ['0', '10']]"),
     ],
 )
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
@@ -141,6 +145,8 @@ def _a_day(
                 served.append(f"{instance} {_iso(at)}\n")
     (tmp_path / "settles.log").write_text("".join(lines), encoding="utf-8")
     (tmp_path / "served.txt").write_text("".join(served), encoding="utf-8")
+    passes = [_pass_total(process, start - 60 * MINUTE) for process in ("aa11", "bb22")]
+    (tmp_path / "passes.log").write_text("".join(passes), encoding="utf-8")
 
 
 def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
@@ -149,7 +155,7 @@ def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
     start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
     assert end - start == comparison_day.DAY_MS
     names = [word for word in words if word.endswith((".log", ".txt"))]
-    assert names == ["served.txt", "apart.txt", "settles.log"]
+    assert names == ["served.txt", "passes.log", "apart.txt", "settles.log"]
     done = subprocess.run(  # noqa: S603
         [sys.executable, str(READER), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
     return done.returncode, json.loads(done.stdout)
@@ -189,53 +195,48 @@ def test_a_size_fails_and_passes_on_what_the_text_says(
     assert got == code, found
 
 
-def _pass_total(process: str, *, last: int = 0) -> str:
+def _pass_total(process: str, started: int) -> str:
     return (
-        f"2026/12/26 14:00:00 fastpath edge settle pass total: process={process} started_ms=1798300000000 "
-        f'last={last} at_ms=1798300000000 totals={{"passes":0}}\n'
+        f"2026/12/26 14:00:00 fastpath edge settle pass total: process={process} started_ms={started} "
+        f'last=0 at_ms={started} totals={{"passes":0}}\n'
     )
 
 
-@pytest.mark.parametrize(
-    ("passes", "said", "code"),
-    [
-        ([_pass_total("aa11"), _pass_total("aa11"), _pass_total("bb22")], "", 0),
-        # One that ended before its first totals, whatever its node's next process says.
-        ([_pass_total("aa11"), _pass_total("cc33"), _pass_total("bb22")], "no totals of process=cc33", 1),
-        # A line that was cut off may be the only one of such a process.
-        (["fastpath edge settle pass total: pro\n", _pass_total("aa11")], "a line names no process", 1),
-        (["fastpath edge settle pass total: process=cc\n", _pass_total("aa11")], "a line names no process", 1),
-        # An export with no line is no evidence.
-        ([], "", 1),
-    ],
-)
-def test_a_process_that_ended_before_its_first_totals_is_named(
-    tmp_path: Path, passes: list[str], said: str, code: int
-) -> None:
-    block = _block("fastpath edge settle pass total: ")
-    awk = shlex.split(block[block.index("awk '") :])
-    assert awk[0] == "awk" and awk[2:] == ["settles.log", "passes.log"]
-    # An apart line has a process's id too, and is no totals line.
-    (tmp_path / "settles.log").write_text(
-        _settles(MINUTE, "aa11", NODES[0], answered=0, same=0)
-        + _settles(MINUTE, "bb22", NODES[1], answered=0, same=0)
-        + f"{NODES[0]}\t{_iso(MINUTE)}\t2026/12/26 14:00:00 fastpath.settle_apart process=cc33 end=lost number=1 authorization_id=gwa-1\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "passes.log").write_text("".join(passes), encoding="utf-8")
-    done = subprocess.run(awk, cwd=tmp_path, capture_output=True, text=True, check=False)  # noqa: S603
-    assert (done.returncode, " ".join(done.stdout.split())) == (code, said)
+def test_a_process_that_ended_before_its_first_totals_fails_the_size(tmp_path: Path) -> None:
+    """Its passes' first line is all that there is of it."""
+    start, end = _written_day()
+    _a_day(tmp_path, start, end)
+    with (tmp_path / "passes.log").open("a", encoding="utf-8") as passes:
+        passes.write(_pass_total("cc33", start + 20 * MINUTE))
+    code, found = _read_the_size(tmp_path)
+    assert code == 1
+    assert found["first_of_them"] == [
+        f"process cc33 passed settles and has no totals by {start + 30 * MINUTE}"
+    ]
 
 
-def test_the_processes_are_read_from_before_the_size_and_whole() -> None:
-    """One that served at S may have ended before its next line. A read that
-    reached its limit has only the newest of its lines."""
+def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(tmp_path: Path) -> None:
+    """From ten minutes before S, since one that served at S may have ended
+    before its next line. A read that failed, or that reached its limit and has
+    only the newest lines, stops the commands."""
     block = _block("fastpath edge settle pass total: ")
+    start, end = _written_day()
     [first] = re.findall(r'timestamp>="([^"]+)"', block)
+    [last] = re.findall(r'timestamp<"([^"]+)"', block)
+    assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (start - 10 * MINUTE, end)
+
     [limit] = re.findall(r"--limit=(\d+)", block)
-    start, _ = _written_day()
-    assert comparison_day.milliseconds(first) == start - 10 * MINUTE
-    assert f'test "$(wc -l < passes.log)" -lt {limit} || exit 1' in block
+    block = block.replace(limit, "3")
+    gcloud = tmp_path / "gcloud"
+
+    def run(lines: int, code: int) -> int:
+        gcloud.write_text(f"#!/bin/sh\nyes one | head -n {lines}\nexit {code}\n", encoding="utf-8")
+        gcloud.chmod(0o755)
+        path = os.pathsep.join([str(tmp_path), "/usr/bin", "/bin"])
+        return subprocess.run(  # noqa: S603
+            ["/bin/bash", "-c", block], cwd=tmp_path, env={"PATH": path}, check=False).returncode
+
+    assert (run(2, 0), run(3, 0), run(2, 1)) == (0, 1, 1)
 
 
 def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:

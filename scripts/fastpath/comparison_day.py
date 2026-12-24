@@ -46,7 +46,13 @@ What the operator must bring:
 2. A --served FILE from the platform's request log, where each non-blank line is
    "<instance> <time>" (RFC 3339 with a zone) recording that this instance served
    a request of the compared kind at that time.
-3. Optional --earlier N flags (repeatable, at most seven) giving how many requests
+3. For --of settle with --size, a --passes FILE of the lines that each of the
+   edge's processes writes of the settles it passes ("fastpath edge settle pass
+   total:"), the first as it starts, from ten minutes before the window to its
+   end. Every process in it must have a totals line within ten minutes of its
+   start, or by the window's start if it began before that: one that ended
+   before its first totals, or whose first totals were lost, is in no other file.
+4. Optional --earlier N flags (repeatable, at most seven) giving how many requests
    each earlier day compared, once the comparison has run a day.
 
 Example:
@@ -174,8 +180,12 @@ HEARTBEAT_TOTAL_WORDS = frozenset({
     "answered",
 })
 HEARTBEAT_HELD_BACK_KEY = re.compile(r"^(same|differs)@([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})$")
-# An end that the edge counts (settles.recordEnd, cleanReasonToken in settle.go).
-SETTLE_WORD = re.compile(r"[a-z_]+(?:\.[a-z0-9_-]+)?")
+# Every end that the edge counts of a settle (settles.recordEnd in settle.go), and
+# those of them that one held back can have: the edge neither asks nor answers it.
+SETTLE_HELD_BACK_WORD = re.compile(
+    r"same|differs|undecided|unanswered|lost|expired|no_verdict|(?:passed|failed|gap)\.[a-z0-9_-]+"
+)
+SETTLE_WORD = re.compile(rf"arrived|answered|asked\.[a-z0-9_-]+|{SETTLE_HELD_BACK_WORD.pattern}")
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 # A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
@@ -211,6 +221,9 @@ ONE_APART = re.compile(
 )
 ONE_DIFF = re.compile(
     r"(?<!\S)(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
+)
+PASSES = re.compile(
+    r"(?<!\S)fastpath edge settle pass total: process=([0-9a-f]+) started_ms=(\d+) last=[01] at_ms=\d+ "
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
 # A word of its own: another line can be given the name in an id.
@@ -361,6 +374,21 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
             raise ValueError(f"served line {number}: {exc}") from exc
         served[instance].append(at)
     return dict(served)
+
+
+def read_passes(lines: Iterable[str]) -> dict[str, int]:
+    """When each process of a --passes file started, by its own lines."""
+    began: dict[str, int] = {}
+    for number, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        said = PASSES.search(raw)
+        if said is None:
+            raise ValueError(f"passes line {number}: not a whole line of a process's settle passes")
+        began[said.group(1)] = int(said.group(2))
+    if not began:
+        raise ValueError("the passes file names no process")
+    return began
 
 
 def _parse_counts(
@@ -534,6 +562,10 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     continue
                 by_word = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
                 if by_word is None:
+                    continue
+                unknown = next((k for k in by_word if not SETTLE_HELD_BACK_WORD.fullmatch(k)), None)
+                if unknown is not None:
+                    faults.add(f"process {process} has invalid settle word {unknown!r} in held_back at {at}")
                     continue
                 if any(count > cleaned.get(word, 0) for word, count in by_word.items()):
                     faults.add(f"process {process} has impossible held_back at {at}: more than its totals")
@@ -751,6 +783,7 @@ def day(
     earlier: Sequence[int] = (),
     *,
     size: bool = False,
+    passes: Mapping[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
@@ -794,6 +827,11 @@ def day(
             served_in_day[inst] = in_day
     if not served_in_day:
         faults.append("served file has no requests within the window")
+
+    for process, began in sorted((passes or {}).items()):
+        due = max(began, start - SILENT) + SILENT
+        if not any(line.at <= due for line in totals.get(process, ())):
+            faults.append(f"process {process} passed settles and has no totals by {due}")
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
     for said in totals.values():
@@ -1008,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
+    parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
     parser.add_argument("--explained", action="append", default=[], metavar="PROCESS")
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
@@ -1019,6 +1058,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--end requires --size")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
+    if args.passes and args.of != "settle":
+        parser.error("--passes is for --of settle")
+    if args.size and args.of == "settle" and not args.passes:
+        parser.error("--size of --of settle requires --passes")
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
@@ -1027,6 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with args.served.open(encoding="utf-8") as handle:
             served = read_served(handle)
+        passes = None
+        if args.passes:
+            with args.passes.open(encoding="utf-8") as handle:
+                passes = read_passes(handle)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     with fileinput.input(args.logs, encoding="utf-8") as lines:
@@ -1039,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
             args.explained,
             args.earlier,
             size=args.size,
+            passes=passes,
         )
     if args.apart:
         args.apart.write_text("".join(f"{one}\n" for one in apart), encoding="utf-8")
