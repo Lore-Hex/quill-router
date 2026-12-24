@@ -122,7 +122,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
             _alert_late(due, at)
         rest = list(due)
         # Its turn for a row can come while it makes the check of another.
-        while (row := next((row for row in rest if row.turn <= queue.clock()), None)) is not None:
+        while (row := _whose_turn_has_come(rest, queue.clock())) is not None:
             rest.remove(row)
             try:
                 ended = _make(row, settings, queue, asked)
@@ -143,6 +143,11 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
     if failure is not None:
         raise failure
     return dict(counts)
+
+
+def _whose_turn_has_come(rows: Iterable[Due], now: datetime) -> Due | None:
+    """The first, all as of one moment."""
+    return next((row for row in rows if row.turn <= now), None)
 
 
 def _make(row: Due, settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> Ended | None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import itertools
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -78,6 +79,17 @@ def test_a_rows_turn_comes_to_a_few_workers_first_and_to_all_in_the_end(monkeypa
     again = [row.turn for worker in workers for row in worker.due(limit=50) if row.key == key]
     first = [{n for n, at in enumerate(turn) if at == min(turn)} for turn in (*turns.values(), again)]
     assert len({frozenset(of) for of in first}) == 3
+
+
+def test_rows_that_differ_in_any_of_their_key_have_other_workers_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As a batch's have, which are due since one moment."""
+    workers = _workers(monkeypatch, Table(Rows()), 1024)
+    keys = [
+        ("ws", "key", "daily", TODAY), ("ws-2", "key", "daily", TODAY), ("ws", "key-2", "daily", TODAY),
+        ("ws", "key", "weekly", TODAY), ("ws", "key", "daily", TOMORROW),
+    ]
+    first = {frozenset(n for n, worker in enumerate(workers) if worker._turn(key, NOW) == NOW) for key in keys}
+    assert len(first) == len(keys) and all(first)
 
 
 @pytest.mark.parametrize("count", [1, 44, 400])
@@ -1336,6 +1348,65 @@ def test_a_turn_that_comes_during_a_check_counts_at_the_next(
 
     monkeypatch.setattr(settle_followup_drain, "_make", takes_a_while)
     assert drain.run(worker) == {} and went == days
+
+
+def test_the_turns_of_all_the_rows_are_read_as_of_one_moment(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Or a worker that is held up between two of them goes for the later."""
+    table = drain.table
+    table.batch()
+    table.now += dt.timedelta(seconds=1)
+    table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    worker, turns = next(
+        (worker, turns) for worker in _workers(monkeypatch, table, 1024)
+        if table.now < (turns := [row.turn for row in worker.due(limit=50)])[0] < turns[1])
+    went: list[str] = []
+    monkeypatch.setattr(settle_followup_drain, "_make", lambda row, *_: went.append(row.key[2]))
+    orders = set()
+    # Neither turn has come before it is held up, and both have after, whichever of
+    # its readings of the clock that is between.
+    for held_up_after in range(20):
+        readings = itertools.count()
+        monkeypatch.setattr(worker, "clock", lambda after=held_up_after, readings=readings: (
+            table.now if next(readings) < after else turns[1]))
+        went.clear()
+        drain.run(worker)
+        orders.add(tuple(went))
+    assert orders == {(), ("", "daily")}
+
+
+def test_a_look_is_as_of_when_it_has_its_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Which can take a while: a row that is due by then is not left to the next look."""
+    table = Table(Rows())
+    table.batch()
+    table.now = NOW - dt.timedelta(seconds=1)
+    snapshot = table.database.snapshot
+
+    def slow() -> Any:
+        table.now = NOW
+        return snapshot()
+
+    assert not table.queue.due(limit=50)
+    monkeypatch.setattr(table.database, "snapshot", slow)
+    assert [row.due_at for row in table.queue.due(limit=50)] == [NOW]
+
+
+def test_a_refused_rows_turn_is_counted_from_its_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """However long ago it could be claimed, or each look would go for it at once."""
+    table = Table(Rows())
+    table.batch()
+    ((key, _row),) = table.rows().items()
+    table.now += dt.timedelta(hours=1)
+    worker = next(worker for worker in _workers(monkeypatch, table, 1024) if worker._turn(key, table.now) > table.now)
+    (before,) = worker.due(limit=50)
+    assert before.turn < table.now
+    with monkeypatch.context() as refuses:
+        refuses.setattr(worker, "_run", MagicMock(side_effect=ServiceUnavailable("no")))
+        with pytest.raises(ServiceUnavailable):
+            worker.claim(before.key, before.since)
+    (after,) = worker.due(limit=50)
+    assert after.since == before.since == NOW and after.turn == worker._turn(key, table.now) > table.now
+    # It is still the row that the look found.
+    assert worker.claim(after.key, after.since) is not None
 
 
 def test_a_row_that_is_late_is_told_of_by_a_worker_whose_turn_has_not_come(

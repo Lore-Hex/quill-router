@@ -187,10 +187,10 @@ class SpannerSettleFollowups:
         whether or not this worker's turn for them has come. One that the store refused
         this worker counts from when it did: one that it always refuses is then in the
         way of no other."""
-        now, found, refused = self.clock(), [], dict[Key, datetime]()
+        found, refused = [], dict[Key, datetime]()
         with self._database.snapshot() as snapshot:
             for *key, due_at, since in snapshot.execute_sql(
-                _DUE_SQL, params={"now": now, "limit": limit + len(self._refused)},
+                _DUE_SQL, params={"now": self.clock(), "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             ):
                 waited = since
