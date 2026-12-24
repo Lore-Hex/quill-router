@@ -1415,6 +1415,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         if hostname == "eu.trustedrouter.com":
             return public_page_html(settings, "eu", site_url="https://eu.trustedrouter.com/")
+        # Every brand follows the split, because analysis cannot tell their homepages apart.
+        # /?show=newest-models always has the section, for previews and tests.
+        show_newest_models = request.query_params.get("show") == "newest-models" or newest_models_shown(
+            request_visitor_fingerprint(request)
+        )
         alternate_brand = {
             "uptimerouter.com": "UptimeRouter",
             "www.uptimerouter.com": "UptimeRouter",
@@ -1428,11 +1433,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 api_base_url=api_base_url,
                 brand_name=alternate_brand,
                 site_url=f"https://{canonical_host}/",
+                show_newest_models=show_newest_models,
             )
-        # /?show=newest-models always has the section, for previews and tests.
-        show_newest_models = request.query_params.get("show") == "newest-models" or newest_models_shown(
-            request_visitor_fingerprint(request)
-        )
         return dashboard_html(settings, api_base_url=api_base_url, show_newest_models=show_newest_models)
 
     @public_html_route("/trust")

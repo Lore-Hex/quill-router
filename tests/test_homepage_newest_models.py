@@ -126,6 +126,7 @@ def test_half_of_tracked_visitors_see_the_section_and_keep_their_half(
         record = next(r for r in caplog.records if r.getMessage() == "acquisition.landing_viewed")
         assert homepage.newest_models_shown(record.anonymous_fingerprint) is shown
         assert ('id="newest-models"' in client.get("/").text) is shown, "same half on the next visit"
+        assert ('id="newest-models"' in client.get("/", headers={"Host": "uptimerouter.com"}).text) is shown
         assert 'id="newest-models"' in client.get("/?show=newest-models").text
         seen.add(shown)
     assert seen == {True, False}
