@@ -112,7 +112,7 @@
     {% elif provider.trusted_peanut %}
     <p><strong>Trusted on Hixtube Peanut only.</strong> Inference runs inside the attested GCP gateway. The separate Hixtube API never receives the text.</p>
     {% else %}
-    <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
+    <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Confidential requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
     {% endif %}
     <table{% if provider.id == 'byteplus' %} data-reference-table class="byteplus-facts"{% endif %}>

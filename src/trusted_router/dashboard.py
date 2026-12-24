@@ -1545,7 +1545,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "What do the privacy tiers mean?",
                 "Open allows any upstream provider. Zero data retention (ZDR) is a provider "
                 "commitment, not independent proof of how inference runs. For privacy, choose "
-                "Verified Confidential or Trusted. Both require verified confidential compute, "
+                "Confidential or Trusted. Both require verified confidential compute, "
                 "end-to-end encryption and ZDR on the same route. Trusted also restricts operators "
                 "to those reviewed for physical security and reliability.",
             ),
@@ -3363,7 +3363,7 @@ def _provider_hero_figures(
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
         if view.get("confidential_inference_verified") and not view.get("verified_route_model"):
-            figures.append(("Verified", "Attested"))
+            figures.append(("Confidential", "Attested"))
     return figures
 
 
@@ -5211,11 +5211,11 @@ _CATALOG_PRIVACY_OPTIONS: tuple[dict[str, str], ...] = (
         "id": "trusted",
         "label": "Trusted",
         "use": "For confidential work with selected operators.",
-        "detail": "Verified routes only from operators selected for physical security and reliability history.",
+        "detail": "Confidential routes only from operators selected for physical security and reliability history.",
     },
     {
         "id": "confidential",
-        "label": "Verified",
+        "label": "Confidential",
         "use": "For client material, regulated records and source code.",
         "detail": "Attested hardware, end-to-end encryption, zero retention.",
     },
@@ -7732,7 +7732,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/zdr: zero-retention providers first.",
         "- trustedrouter/e2e: confidential and provider E2EE routes.",
         "- trustedrouter/confidential: alias for trustedrouter/e2e.",
-        "- trustedrouter/verified: preferred name for trustedrouter/e2e (Verified).",
+        "- trustedrouter/verified: alias for trustedrouter/e2e (Confidential).",
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",
@@ -8233,7 +8233,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
         "privacy_tier": (
-            f"Verified (managed {verified_route_model} {route_kind} only)" if verified_route_model
+            f"Confidential (managed {verified_route_model} {route_kind} only)" if verified_route_model
             else _provider_privacy_tier(provider)
         ),
         "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
@@ -8359,7 +8359,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider_confidential_inference(provider, prepaid=True):
         if provider.slug in TRUSTED_PROVIDER_SLUGS:
             return "Trusted"
-        return "Verified"
+        return "Confidential"
     if provider.provider_zero_data_retention:
         return "ZDR"
     if provider.prepaid_zero_data_retention:

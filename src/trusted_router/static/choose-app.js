@@ -60,7 +60,7 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Verified Confidential routes from operators reviewed for physical security and reliability.",
+      body: "Confidential routes from operators reviewed for physical security and reliability.",
     },
     0: {
       title: "Open upstream routing",
@@ -71,7 +71,7 @@
       body: "These providers commit to zero retention. That alone does not verify how they run inference.",
     },
     3: {
-      title: "Verified Confidential",
+      title: "Confidential",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };
@@ -407,7 +407,7 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "Verified Confidential";
+    if (tier >= 3) return "Confidential";
     if (tier >= 2) return "ZDR policy";
     if (tier === 1) return "No-store";
     return "Open";
@@ -957,10 +957,10 @@
       "p",
       "",
       state.privacy === 2
-        ? "For more than a provider policy, use Verified Confidential or Trusted."
+        ? "For more than a provider policy, use Confidential or Trusted."
         : state.privacy
           ? "The gateway enforces your privacy floor on every attempt, including fallbacks."
-          : "These shortcuts have no upstream privacy floor. For privacy, choose Verified Confidential or Trusted.",
+          : "These shortcuts have no upstream privacy floor. For privacy, choose Confidential or Trusted.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);

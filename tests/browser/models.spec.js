@@ -152,7 +152,7 @@ test("expanded provider privacy shows both dimensions and never combines differe
 
 test("model privacy is visible in the row and old filter links still work", async ({ page }) => {
   await page.goto("/models?filter=e2e");
-  await expect(page.locator("[data-privacy-summary]")).toHaveText("Verified");
+  await expect(page.locator("[data-privacy-summary]")).toHaveText("Confidential");
   const cards = page.locator("[data-model-card]:visible");
   expect(await cards.count()).toBeGreaterThan(0);
   for (const card of await cards.all()) {
