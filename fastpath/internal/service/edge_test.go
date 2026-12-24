@@ -4742,6 +4742,9 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	})
 	<-polReady
 	<-snapReady
+	// Both are in force and the clock stands still: nothing is asked for again.
+	cancelRun()
+	<-runDone
 
 	postSettle := func(body []byte) {
 		t.Helper()
@@ -4763,8 +4766,6 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	}
 	postSettle(edgeBody)
 	postSettle(passBody)
-	cancelRun()
-	<-runDone
 	e.WaitSettles(ctx)
 	if pyHits.Load() != 1 {
 		t.Fatalf("upstream python hits = %d, want 1 (held-back settle only)", pyHits.Load())

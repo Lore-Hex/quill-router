@@ -89,8 +89,8 @@ What is checked:
   --apart). A difference counts against the day whether it ended strictly inside
   the window or between the lines on either side of a boundary (section 8.1):
   per instance, the day's differs is the untimestamped differs lines plus the
-  larger of its differs lines timestamped from ten minutes before the day to ten
-  minutes after it (a process ended by force says nothing of what it had in
+  larger of its differs lines timestamped from ten minutes before the day until
+  ten minutes after it, as the logs are read (a process ended by force says nothing of what it had in
   flight, so one so near is of both days) and the sum over its active processes
   of close.totals["differs"] - had["differs"]. Totals also
   check for lost differs lines both strictly within [start, end) and across the
@@ -852,7 +852,7 @@ def day(
         in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts < end]
         # A process ended by force may have written one just past an end of the
         # day, of a request within it, and no totals of it: so near, all count.
-        near = sum(ts is not None and start - SILENT <= ts <= end + SILENT for ts, _ in diff_entries)
+        near = sum(ts is not None and start - SILENT <= ts < end + SILENT for ts, _ in diff_entries)
         if not inst:
             if untimestamped or near:
                 ends["differs"] += len(untimestamped) + near

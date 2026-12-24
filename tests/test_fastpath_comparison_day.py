@@ -828,7 +828,7 @@ def test_a_difference_within_ten_minutes_of_the_day_counts_against_it(of: str) -
     """A process ended by force says nothing of what it had in flight, so whose day a
     difference so near is of cannot be told, whatever else is known of its instance."""
     whole = _served("a1", of, got=1200)
-    near = (START - comparison_day.SILENT, START - 1, END + 1, END + comparison_day.SILENT)
+    near = (START - comparison_day.SILENT, START - 1, END + 1, END + comparison_day.SILENT - 1)
     # A clean report, then an explained stop, with and without a sampled request after it;
     # one in the day whose request came before it; and a process that never reported, its
     # instance's next one having done so since.
@@ -847,7 +847,7 @@ def test_a_difference_within_ten_minutes_of_the_day_counts_against_it(of: str) -
         for at in near:
             found = _day([*whole, *lines, _diff("gwa-near", of, instance="inst-b2", at=at)], of, explained=("b2",), served=served)
             assert found["wrong"] == {"differs": 1} and not found["counts"], (lines, times, at)
-        for at in (START - comparison_day.SILENT - 1, END + comparison_day.SILENT + 1):
+        for at in (START - comparison_day.SILENT - 1, END + comparison_day.SILENT):
             far = [*whole, *lines, _diff("gwa-far", of, instance="inst-b2", at=at)]
             assert _day(far, of, explained=("b2",), served=served)["counts"], (lines, times, at)
 
@@ -1181,6 +1181,7 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
+    assert ten == dt.timedelta(milliseconds=comparison_day.SILENT)  # the first and the last that the tool counts
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
     assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
     assert f"--start {start.strftime(stamp)} " in DAY_LINES

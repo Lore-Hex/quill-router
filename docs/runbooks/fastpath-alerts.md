@@ -60,7 +60,8 @@ policy opens an incident at `WARNING` and notifies no one:
   `fastpath.settle_differs` line to `fastpath_journal` (`fastpath.service`,
   `severity>=ERROR`, counted by log-based metric
   `logging.googleapis.com/user/fastpath_settle_differs`): the edge's settle
-  comparison (step 10, or step 11's reference hundredth) disagreed with
+  comparison (step 10, or in step 11 every settle that Python still answers)
+  disagreed with
   Python's answer, charge, winner, or full record. See
   [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
 
@@ -545,9 +546,10 @@ many waited to be; a node that is killed first writes no such line. A release fr
 before that line (a9ddb48ee is one) writes the difference only after it has
 looked for the other record, with the members in it.
 
-Any difference in step 10 or in step 11's reference hundredth blocks the next
-size and restarts the hold (`docs/design/fast-admission-terminals.md` section
-8.1).
+Any difference, in step 10 or in step 11, blocks the next size and restarts the
+hold (`docs/design/fast-admission-terminals.md` section 8.1). In step 11 that
+is one of the reference hundredth or one of a workspace that the edge does not
+answer yet, which is compared all the same.
 Read the named authorization row and its lease record by primary key at low
 priority; if step 11 is answering settles and the cause is not immediately
 cleared, stop edge settle answers first by clearing
