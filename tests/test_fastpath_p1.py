@@ -194,7 +194,8 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
             named[path.name] = lines
     # Every line of infra/ that names the machine or its account, the switch's
     # value apart: a grant, or a local that holds the account for one, is a
-    # line more.
+    # line more. The nodes' firewall names the account as a caller and grants
+    # it nothing.
     switch = [line for line in named["fastpath.tf"] if re.fullmatch(r"fastpath_loadgen_running = (true|false)", line)]
     assert len(switch) == 1, switch
     named["fastpath.tf"].remove(switch[0])
@@ -211,7 +212,7 @@ def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
         "email = google_service_account.fastpath_loadgen.email",
         'echo "fastpath-loadgen: release $release failed verification: $1; nothing installed" | systemd-cat -t fastpath-loadgen -p err',
         "google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,",
-    ]}, named
+    ], "fastpath_door_firewall.tf": ["google_service_account.fastpath_loadgen.email,"]}, named
     tf = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 
     def block(kind: str, name: str) -> str:
