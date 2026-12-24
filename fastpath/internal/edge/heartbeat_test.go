@@ -1945,6 +1945,18 @@ func TestHeartbeatMinuteLineTotalsAndConfig(t *testing.T) {
 		if !strings.Contains(totals[1], `totals={"arrived":4,"differs":1,"owner_refused":1,"passed.body":1,"same":1}`) {
 			t.Fatalf("final totals unexpected: %s", totals[1])
 		}
+
+		// The passes' totals of the same edge name the same process.
+		h.edge.FlushPasses()
+		passes := h.logs.with(heartbeatTotalPrefix)
+		if len(passes) == 0 {
+			t.Fatal("no totals of the heartbeats' passes")
+		}
+		for _, line := range append(passes, totals...) {
+			if got := fields(t, line)["process"]; got != h.edge.process {
+				t.Fatalf("process=%q, want %q: %s", got, h.edge.process, line)
+			}
+		}
 	})
 
 	// Config validation checks.
