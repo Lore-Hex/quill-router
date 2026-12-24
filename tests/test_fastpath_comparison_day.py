@@ -31,7 +31,7 @@ MINUTE = 60_000
 HOUR = 60 * MINUTE
 START, DAY = 1_798_000_000_000, 86_400_000
 END = START + DAY
-METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
+METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 
 
 def _line(
@@ -85,6 +85,11 @@ def _diff(
     stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
         return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
+    if of == "edge_heartbeat":
+        return (
+            f"{prefix}{stamp}fastpath.heartbeat_differs authorization_id={who} seq={seq} what=seq edge_status=200 "
+            "edge_reason=accepted python_status=200 python_reason=accepted trace=-\n"
+        )
     return (
         f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
@@ -146,7 +151,7 @@ def _day(
     return comparison_day.day(lines, of, START, END, records, explained, earlier)[0]
 
 
-@pytest.mark.parametrize("of", ["heartbeat", "settle"])
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
 def test_a_whole_day(of: str) -> None:
     lines = [
         *_served("a1", of, had=70),
@@ -154,7 +159,7 @@ def test_a_whole_day(of: str) -> None:
         _line(START + MINUTE, "b2", of=of, same=5), _line(START + 2 * MINUTE, "b2", last=1, of=of, same=9),
         _line(START - MINUTE, "c3", last=1, of=of, same=400),
         # Another comparison's lines are nothing to this one.
-        _line(START + MINUTE, "d4", of="settle" if of == "heartbeat" else "heartbeat", differs=3),
+        *(_line(START + MINUTE, f"d{n}", of=other, differs=3) for n, other in enumerate(METRIC) if other != of),
     ]
     assert _day(lines, of) == {
         # 1200 and 9, of which the first of a1's, its last and the first five of b2's
@@ -330,6 +335,13 @@ def test_differs_line_formats_match_edge_and_router() -> None:
     router_source = (SCRIPT.parents[2] / "src" / "trusted_router" / "services" / "fastpath_heartbeat.py").read_text(encoding="utf-8")
     assert comparison_day.DIFF_LINE["settle"] + " authorization_id=" in edge_source
     assert comparison_day.DIFF_LINE["heartbeat"] + " authorization_id=" in router_source
+    heartbeats = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    assert comparison_day.DIFF_LINE["edge_heartbeat"] + " authorization_id=" in (
+        heartbeats / "heartbeat_compare.go"
+    ).read_text(encoding="utf-8")
+    assert f"metric={comparison_day.METRIC['edge_heartbeat']} " in (
+        heartbeats / "heartbeat.go"
+    ).read_text(encoding="utf-8")
 
 
 def test_served_option_is_required_and_validated(tmp_path: Path) -> None:
@@ -625,7 +637,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
     assert post_found["counts"] and post_found["wrong"] == {} and post_apart == []
 
 
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
 def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     base = _served("a1", of, got=1002)
     lines = [
@@ -997,6 +1009,39 @@ def test_settle_passed_no_rules_is_wrong() -> None:
     assert _day(before_only, "settle")["counts"]
 
 
+@pytest.mark.parametrize("end, wrong", [
+    ("passed.no_rules", True), ("gap.body", True), ("failed.busy", True), ("failed.panic", True),
+    # Of an edge that answers, as it does from step 14 on.
+    ("answered.accepted", True), ("asked.stale", True), ("unwritten", True), ("same.would_pass", True),
+    ("passed.not_marked", False), ("owner_refused", False), ("owner_retry", False), ("retry", False),
+    ("row_changed", False), ("unanswered", False),
+])
+def test_an_edge_heartbeats_ends_need_no_line_and_the_wrong_ones_are_told_of(end: str, wrong: bool) -> None:
+    lines = [line.replace('"the_end"', f'"{end}"') for line in _served(of="edge_heartbeat", the_end=1)]
+    found = _day(lines, "edge_heartbeat")
+    assert found["whole"] and found["ends"] == {"same": 1200, end: 1}
+    assert found["wrong"] == ({end: 1} if wrong else {}) and found["counts"] is not wrong
+
+
+def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> None:
+    """A new end is wrong or right by someone's choice, not by being unknown to the reader."""
+    edge = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
+    source = "".join((edge / one).read_text(encoding="utf-8") for one in ("heartbeat.go", "heartbeat_compare.go"))
+    ends = set(re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', source))
+    ends |= set(re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', source))
+    assert ends - {"passed.body", "passed.content_type"} == {
+        "same", "differs", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
+        "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "passed.no_snapshot",
+        "passed.not_marked", "passed.row_canceled", "passed.row_unread", "passed.row_unreadable",
+        "same.would_pass", "unwritten",
+    }
+    # Those that answering a heartbeat gives back, by what is before a dot.
+    given = re.findall(r'return [^\n]*, (?:true|false), seenVerdict, "([^".]*)', source)
+    assert set(given) == {"answered", "asked", "passed", "failed"}
+    # And those that it puts together from a reason ("owner." is a part of a line, and no end).
+    assert set(re.findall(r'"([a-z_]+)[.](?:[a-z_]+)?" ?[+]', source)) == {"answered", "asked", "passed", "owner"}
+
+
 def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     lines = _served(got=1502)
     assert _day(lines)["least"] == 1000 and _day(lines)["counts"]
@@ -1095,7 +1140,7 @@ DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 20
 def _settle_weight_section() -> str:
     text = RUNBOOK.read_text(encoding="utf-8")
     start = text.index("## Raising the settle route weight\n")
-    end = text.index("\n## Turning the edge policy and the decide shadow on\n", start)
+    end = text.index("\n## Raising the heartbeat route weight\n", start)
     return text[start:end]
 
 
@@ -1104,6 +1149,47 @@ def _counted_day_blocks() -> list[str]:
     section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
     day = section[section.index("The comparison's counted day is a day at `100`") :]
     return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
+
+
+@pytest.mark.parametrize(
+    ("written", "refused"),
+    [
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2"), ("20", "comparison", "b2")], []),
+        # As a release from before the passes' totals writes them, and one from before #3884.
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "comparison", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "a1"), ("20", "passes", "b2")], ["20"]),
+        ([("19", "passes", "a1"), ("19", "comparison", "c3"), ("20", "passes", "b2"), ("20", "comparison", "b2")], ["19"]),
+        # An id that is none, or that has more after it than an id has, and one that is not there.
+        ([("19", "passes", "a1X"), ("19", "comparison", "a1Y")], []),
+        ([("19", "passes", ""), ("19", "comparison", "")], []),
+        ([], None),
+    ],
+)
+def test_step_13_begins_with_both_totals_of_one_process_on_each_node(
+    written: list[tuple[str, str, str]], refused: list[str] | None
+) -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## Raising the heartbeat route weight") :]
+    block = section[section.index("  awk '!match($0, / process=") :]
+    words = shlex.split(block[: block.index(") || exit 1")])
+    said = {
+        "passes": "fastpath edge heartbeat pass total: ",
+        "comparison": "fastpath edge heartbeats total: metric=edge_heartbeats ",
+    }
+    lines = [
+        f"tr-fastpath-{node}\t2026/12/24 09:30:41 {said[kind]}process={process} last=0\n"
+        for node, kind, process in written
+    ]
+    done = subprocess.run(words, input="".join(lines * 2), capture_output=True, text=True, check=False)  # noqa: S603
+    named = [process for _, _, process in written]
+    unread = any(not re.fullmatch("[0-9a-f]+", process) for process in named)
+    assert done.returncode == (0 if refused == [] and not unread else 1), done
+    told = done.stdout.splitlines()
+    if unread:
+        assert told and all(line.endswith("a line names no process") for line in told)
+        return
+    assert len(told) == len({node for node, _, _ in written})
+    assert sorted(line.split()[0].removeprefix("tr-fastpath-") for line in told if "not both" in line) == (refused or [])
 
 
 def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:

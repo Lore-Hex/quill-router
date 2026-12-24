@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, get_args
 
@@ -49,7 +50,9 @@ from tests.test_billing_5xx_lease_headroom import (
     Promql,
     _alert_5xx_filter,
     _applies,
+    _heartbeat_503,
     _metric_filters,
+    _owner_retry_line_entry,
     _promql,
     _rendered_busy_line,
     _rendered_headroom_line,
@@ -598,44 +601,73 @@ def _edge_lb_log(
         (500, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
         (504, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
         (502, "/internal/gateway/settle?attempt=2", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (502, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (500, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (504, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (502, "/internal/gateway/heartbeat?seq=2", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
         # Balancer-generated 504 timeout, 502 connect failure, and 503 no-backend page at once.
         (504, "/internal/gateway/settle", "backend_timeout", "tr-fastpath-edge-backend", True),
         (502, "/internal/gateway/settle", "failed_to_connect_to_backend", "tr-fastpath-edge-backend", True),
         (503, "/internal/gateway/settle", "failed_to_pick_backend", "tr-fastpath-edge-backend", True),
         (503, "/internal/gateway/settle", None, "tr-fastpath-edge-backend", True),
-        # Edge backend-sent 503 stays set aside so designed Cloud Run settle 503s do not page here.
+        (504, "/internal/gateway/heartbeat", "backend_timeout", "tr-fastpath-edge-backend", True),
+        (502, "/internal/gateway/heartbeat", "failed_to_connect_to_backend", "tr-fastpath-edge-backend", True),
+        (503, "/internal/gateway/heartbeat", "failed_to_pick_backend", "tr-fastpath-edge-backend", True),
+        (503, "/internal/gateway/heartbeat", None, "tr-fastpath-edge-backend", True),
+        # Edge backend-sent 503 stays set aside so designed Cloud Run settle and heartbeat 503s do not page here.
         (503, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (503, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         # Intentional 501 compatibility rejection stays excluded.
         (501, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
-        # Non-5xx, other paths, and other backends do not match the edge settle branch.
+        (501, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        # Non-5xx, other paths, and other backends do not match the edge settle/heartbeat branch.
         (200, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (400, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (200, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (400, "/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (502, "/v1/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/v1/internal/gateway/heartbeat", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (502, "/internal/gateway/authorize", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (502, "/internal/gateway/refund", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (502, "/internal/gateway/settle/extra", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/heartbeat/extra", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
         (502, "/internal/gateway/settle-outbox/drain", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
-        # Balancer-generated 5xx on the direct terminal backend page at once for exact /internal/gateway/settle.
+        # Balancer-generated 5xx on the direct terminal backend page at once for exact /internal/gateway/settle and /internal/gateway/heartbeat.
         (504, "/internal/gateway/settle", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/settle?attempt=2", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (502, "/internal/gateway/settle", "failed_to_connect_to_backend", "trusted-router-control-terminal-c1-backend", True),
         (503, "/internal/gateway/settle", "failed_to_pick_backend", "trusted-router-control-terminal-c1-backend", True),
         (500, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/settle", None, "trusted-router-control-terminal-c1-backend", True),
+        (504, "/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
+        (504, "/internal/gateway/heartbeat?seq=2", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
+        (502, "/internal/gateway/heartbeat", "failed_to_connect_to_backend", "trusted-router-control-terminal-c1-backend", True),
+        (503, "/internal/gateway/heartbeat", "failed_to_pick_backend", "trusted-router-control-terminal-c1-backend", True),
+        (500, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (504, "/internal/gateway/heartbeat", None, "trusted-router-control-terminal-c1-backend", True),
         # Backend-sent responses on the direct terminal backend are Cloud Run's own and must not page twice.
         (500, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
         (501, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
         (502, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
         (503, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
         (504, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+        (500, "/internal/gateway/heartbeat", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+        (501, "/internal/gateway/heartbeat", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+        (502, "/internal/gateway/heartbeat", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+        (503, "/internal/gateway/heartbeat", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+        (504, "/internal/gateway/heartbeat", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
         # Other paths and non-5xx on the direct terminal backend do not match.
         (504, "/v1/internal/gateway/settle", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
+        (504, "/v1/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (504, "/internal/gateway/authorize", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (504, "/internal/gateway/refund", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (504, "/internal/gateway/settle/extra", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
+        (504, "/internal/gateway/heartbeat/extra", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (504, "/internal/gateway/settle-outbox/drain", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (200, "/internal/gateway/settle", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
         (400, "/internal/gateway/settle", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
+        (200, "/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
+        (400, "/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", False),
     ],
 )
 def test_billing_5xx_alert_reads_edge_settle_answers_and_keeps_designed_503s_aside(
@@ -943,14 +975,22 @@ def test_gate_passes_when_edge_settle_5xx_came_from_cloud_run(tmp_path: Path) ->
         edge_cr=[cr_503, old_cr_500],
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "edge settle 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
+    assert "edge settle/heartbeat 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
     edge_query = (tmp_path / "edge_query.txt").read_text(encoding="utf-8")
     assert matches(edge_query, _edge_lb_log(502, "/internal/gateway/settle"), allow_or=True)
+    assert matches(edge_query, _edge_lb_log(502, "/internal/gateway/heartbeat"), allow_or=True)
     assert not matches(edge_query, _edge_lb_log(502, "/internal/gateway/authorize"), allow_or=True)
     assert not matches(edge_query, _edge_lb_log(502, "/v1/internal/gateway/settle"), allow_or=True)
+    assert not matches(edge_query, _edge_lb_log(502, "/v1/internal/gateway/heartbeat"), allow_or=True)
     assert matches(
         edge_query,
         _edge_lb_log(502, "/internal/gateway/settle", details="response_sent_by_backend",
+                     backend="trusted-router-control-terminal-c1-backend"),
+        allow_or=True,
+    )
+    assert matches(
+        edge_query,
+        _edge_lb_log(502, "/internal/gateway/heartbeat", details="response_sent_by_backend",
                      backend="trusted-router-control-terminal-c1-backend"),
         allow_or=True,
     )
@@ -960,6 +1000,11 @@ def test_gate_passes_when_edge_settle_5xx_came_from_cloud_run(tmp_path: Path) ->
     assert matches(
         edge_cr_query,
         request_log(200, "/internal/gateway/settle", trace=TRACE),
+        allow_or=True,
+    )
+    assert matches(
+        edge_cr_query,
+        request_log(200, "/internal/gateway/heartbeat", trace=TRACE),
         allow_or=True,
     )
     assert matches(
@@ -1004,7 +1049,7 @@ def test_gate_fails_on_edge_own_502_after_retries_and_handles_late_cloud_run_502
         env={"TR_BILLING_5XX_LINE_RETRIES": "2"},
     )
     assert failed.returncode == 1
-    assert "edge settle 5xx not matched by a Cloud Run request log" in failed.stdout
+    assert "edge settle/heartbeat 5xx not matched by a Cloud Run request log" in failed.stdout
     assert sum('resource.type="http_load_balancer"' in c for c in calls) == 3
 
     # A late Cloud Run 502 from an older revision excuses the edge 502 and passes.
@@ -1114,7 +1159,7 @@ def test_gate_fails_at_once_on_balancer_timeout_504_without_retrying(tmp_path: P
             env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
         )
         assert result.returncode == 1, name
-        assert "balancer-generated settle 5xx" in result.stdout, name
+        assert "balancer-generated settle/heartbeat 5xx" in result.stdout, name
         assert sum('resource.type="http_load_balancer"' in c for c in calls) == 1, name
 
 
@@ -1154,15 +1199,26 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
     from scripts.deploy import service_surface_url_map as url_map
     from tests.test_billing_5xx_lease_headroom import BASH, GATE, STUB_GCLOUD
 
-    # The gate reads no Terraform when a deploy runs. Its timeout is a constant, held here to the
-    # route's own in the URL map and to the one the URL map script takes a live rule by.
-    said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", GATE.read_text(encoding="utf-8"), re.MULTILINE)
+    # The gate reads no Terraform when a deploy runs. Its timeouts are constants, held here to the
+    # routes' own in the URL map (and heartbeat route fixture) and to the URL map script.
+    gate_source = GATE.read_text(encoding="utf-8")
+    said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", gate_source, re.MULTILINE)
     routes = re.findall(
         r'paths\s*=\s*\["/internal/gateway/settle"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
         re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"), flags=re.MULTILINE),
     )
     assert said == routes == [str(url_map.SETTLE_ROUTE_TIMEOUT_SECONDS)] == ["24"], (said, routes)
-    tf_timeout = int(said[0])
+    hb_said = re.findall(r"^HEARTBEAT_ROUTE_TIMEOUT_SECONDS=(\d+)$", gate_source, re.MULTILINE)
+    hb_routes = re.findall(
+        r'paths\s*=\s*\["/internal/gateway/heartbeat"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
+        re.sub(
+            r"^\s*#.*$", "",
+            (ROOT / "tests" / "fixtures" / "heartbeat_route" / "control_lb_url_map.tf").read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        ),
+    )
+    assert hb_said == hb_routes == [str(url_map.HEARTBEAT_ROUTE_TIMEOUT_SECONDS)] == ["24"], (hb_said, hb_routes)
+    tf_timeout = max(int(said[0]), int(hb_said[0]))
 
     # Run the gate with TR_BILLING_5XX_LOG_GRACE_SECONDS unset and stubbed sleep.
     run_dir = tmp_path / "default_grace"
@@ -1361,7 +1417,7 @@ else:
         env={"TR_BILLING_5XX_LEASE_503_LIMIT": "2", "TR_BILLING_5XX_LINE_RETRIES": "0"},
     )
     assert truncated.returncode == 1
-    assert "Cloud Run settle entries for us-central1" in truncated.stdout
+    assert "Cloud Run settle/heartbeat entries for us-central1" in truncated.stdout
     assert "reach the read limit; cannot pair edge logs" in truncated.stdout
     # One fewer is a whole read, and the gate passes.
     whole_dir = tmp_path / "whole"
@@ -1408,7 +1464,7 @@ def test_gate_passes_on_two_sequential_nonoverlapping_designed_settle_retries(tm
         env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "edge settle 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
+    assert "edge settle/heartbeat 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
 
 
 def test_gate_preserves_candidate_evidence_across_attempts_and_unmatched_500s(tmp_path: Path) -> None:
@@ -1463,7 +1519,7 @@ def test_gate_preserves_candidate_evidence_across_attempts_and_unmatched_500s(tm
         env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
     )
     assert failed_500.returncode == 1
-    assert "Cloud Run settle 5xx on candidate revision" in failed_500.stdout
+    assert "Cloud Run settle/heartbeat 5xx on candidate revision" in failed_500.stdout
 
     # An earlier attempt's Cloud Run 200 inside edge_502's window is also kept
     # across attempts so a later read that omits it cannot excuse edge_502.
@@ -1506,12 +1562,13 @@ def _run_cutoff_relative_edge_gate(
 
     stub = tmp_path / "bin"
     stub.mkdir()
-    stub_gcloud = r"""#!/usr/bin/env python3
+    stub_gcloud = r"""
 import datetime as dt, json, os, re, sys
 from pathlib import Path
 
 sys.path.insert(0, os.environ["REPO_ROOT"])
 from scripts.deploy.billing_5xx_lease_headroom import parse_timestamp_ns
+from tests.test_logging_sampling import matches
 
 query = sys.argv[3]
 stub_dir = Path(os.environ["STUB_DIR"])
@@ -1537,6 +1594,10 @@ def fmt_ns(ns: int) -> str:
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
 
 def emit_items(items: list[list[object]], *, require_after_cutoff: bool = False) -> None:
+    if 'resource.type="http_load_balancer"' in query:
+        # What the read asks for is what it gets; its times are looked at below.
+        asked = "\n".join(line for line in query.splitlines() if not line.startswith("timestamp"))
+        items = [item for item in items if matches(asked, item[1])]
     out = []
     for offset_ns, entry in items:
         assert isinstance(offset_ns, int) and isinstance(entry, dict)
@@ -1573,7 +1634,7 @@ elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
 else:
     raise SystemExit(f"unexpected query: {query}")
 """
-    (stub / "gcloud").write_text(stub_gcloud, encoding="utf-8")
+    (stub / "gcloud").write_text(f"#!{sys.executable}\n{stub_gcloud}", encoding="utf-8")
     (stub / "gcloud").chmod(0o755)
     (stub / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     (stub / "sleep").chmod(0o755)
@@ -1947,3 +2008,254 @@ def test_unpromoted_post_cutoff_503_from_trace_read_keeps_mark_ambiguous(tmp_pat
         env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
     )
     assert old_rev.returncode == 0, old_rev.stdout + old_rev.stderr
+
+
+def test_edge_5xx_pairing_covers_heartbeat_and_isolates_paths() -> None:
+    """Unversioned /internal/gateway/heartbeat pairs with Cloud Run by trace
+    and path, keeps settle and heartbeat entries from excusing each other on a
+    shared trace, and still fails closed when any entry on the trace is unreadable."""
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    edge_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    cr_hb_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    edge_settle_502 = _edge_lb_log(
+        502, "/internal/gateway/settle", trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.205000Z", latency="0.100s",
+    )
+    cr_settle_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.215000Z", latency="0.080s",
+    )
+
+    # Trace extraction includes unversioned heartbeat and ignores /v1 heartbeat.
+    edge_v1_hb_502 = _edge_lb_log(
+        502, "/v1/internal/gateway/heartbeat", trace=OTHER_TRACE, details="response_sent_by_backend",
+    )
+    assert pairing.edge_trace_clauses([edge_hb_502, edge_v1_hb_502]) == [
+        f'(trace="projects/quill-cloud-proxy/traces/{TRACE}")',
+    ]
+
+    # Exact pairing on unversioned heartbeat succeeds; missing Cloud Run log fails.
+    assert pairing.pair_edge_5xx([edge_hb_502], [cr_hb_502]) == ([], [], 1)
+    assert pairing.pair_edge_5xx([edge_hb_502], []) == ([], [edge_hb_502], 0)
+
+    # A Cloud Run settle 502 on the same trace cannot excuse an edge heartbeat 502,
+    # and a Cloud Run heartbeat 502 cannot excuse an edge settle 502.
+    assert pairing.pair_edge_5xx([edge_hb_502], [cr_settle_502]) == ([], [edge_hb_502], 0)
+    assert pairing.pair_edge_5xx([edge_settle_502], [cr_hb_502]) == ([], [edge_settle_502], 0)
+
+    # Overlapping readable settle and heartbeat calls sharing one trace each pair
+    # with their own path's Cloud Run entry.
+    assert pairing.pair_edge_5xx([edge_hb_502, edge_settle_502], [cr_hb_502, cr_settle_502]) == ([], [], 2)
+
+    # Unreadable timing or status on any Cloud Run or load balancer entry on that
+    # trace (even on the other path) fails closed for heartbeat too.
+    bad_settle_cr = request_log(
+        200, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:16.500000Z", latency=None,
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502], [cr_hb_502, bad_settle_cr]) == ([], [edge_hb_502], 0)
+    bad_lb_url = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    bad_lb_url["httpRequest"]["requestUrl"] = "not-a-url"
+    assert pairing.pair_edge_5xx([edge_hb_502, bad_lb_url], [cr_hb_502]) == ([], [edge_hb_502], 0)
+
+    # Concurrent direct C1 heartbeat 502 containing the Cloud Run heartbeat blocks
+    # pairing on the edge heartbeat entry.
+    c1_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502, c1_hb_502], [cr_hb_502]) == ([], [edge_hb_502], 0)
+
+    # Versioned /v1 heartbeat never excuses unversioned heartbeat and fails closed
+    # if ever logged on the edge backend.
+    cr_v1_hb_502 = request_log(
+        502, "/v1/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    assert pairing.pair_edge_5xx([edge_hb_502], [cr_v1_hb_502]) == ([], [edge_hb_502], 0)
+    assert pairing.pair_edge_5xx([edge_v1_hb_502], [cr_v1_hb_502]) == ([], [edge_v1_hb_502], 0)
+
+    # Balancer timeout 504 on either backend for heartbeat fails as balancer failure.
+    for backend in ("tr-fastpath-edge-backend", "trusted-router-control-terminal-c1-backend"):
+        lb_504 = _edge_lb_log(
+            504, "/internal/gateway/heartbeat", trace=TRACE,
+            details="backend_timeout", latency="24.000s", backend=backend,
+        )
+        cr_504 = request_log(504, "/internal/gateway/heartbeat", trace=TRACE, latency="24.000s")
+        assert pairing.pair_edge_5xx([lb_504], [cr_504]) == ([lb_504], [], 0), backend
+
+
+def test_gate_counts_edge_heartbeat_5xx_end_to_end(tmp_path: Path) -> None:
+    """assert_no_billing_5xx.sh fails on edge-own and balancer heartbeat 5xx,
+    passes on a marked Cloud Run heartbeat owner-retry 503 passed on by the
+    edge, fails on an unmarked one, and promotes post-cutoff candidate heartbeat
+    503s that excused a pre-cutoff edge entry."""
+    edge_hb_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    own_dir = tmp_path / "edge_hb_own"
+    own_dir.mkdir()
+    own_fail, _calls = _run_gate(
+        own_dir,
+        edge=[edge_hb_502],
+        edge_cr=[],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert own_fail.returncode == 1
+    assert "edge settle/heartbeat 5xx not matched by a Cloud Run request log" in own_fail.stdout
+
+    # Marked Cloud Run heartbeat owner-retry 503 passed on by the edge passes.
+    edge_hb_503 = _edge_lb_log(
+        503, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    cr_hb_503 = _heartbeat_503(
+        TRACE, timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    cr_hb_503_with_res = {
+        **cr_hb_503,
+        "resource": {
+            "type": "cloud_run_revision",
+            "labels": {"revision_name": "trusted-router-02000-new"},
+        },
+    }
+    hb_mark = _owner_retry_line_entry(TRACE, timestamp="2026-11-13T13:04:15.240000Z")
+
+    ok_dir = tmp_path / "edge_hb_503_marked"
+    ok_dir.mkdir()
+    ok_res, _calls = _run_gate(
+        ok_dir,
+        requests=[cr_hb_503],
+        lines=[hb_mark],
+        edge=[edge_hb_503],
+        edge_cr=[cr_hb_503_with_res],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert "edge settle/heartbeat 5xx: 1, passed on from Cloud Run: 1, edge own: 0, balancer: 0" in ok_res.stdout
+
+    # Same edge heartbeat 503 with an unmarked candidate Cloud Run 503 fails.
+    unmarked_dir = tmp_path / "edge_hb_503_unmarked"
+    unmarked_dir.mkdir()
+    unmarked_res, _calls = _run_gate(
+        unmarked_dir,
+        requests=[],
+        lines=[],
+        edge=[edge_hb_503],
+        edge_cr=[cr_hb_503_with_res],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert unmarked_res.returncode == 1
+    assert "unpaired: 1" in unmarked_res.stdout
+
+    # Candidate Cloud Run heartbeat 502 revealed by edge_cr fails at once.
+    cand_hb_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-02000-new",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    cand_dir = tmp_path / "cand_hb_502"
+    cand_dir.mkdir()
+    cand_res, _calls = _run_gate(
+        cand_dir,
+        edge=[edge_hb_502],
+        edge_cr=[cand_hb_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert cand_res.returncode == 1
+    assert "Cloud Run settle/heartbeat 5xx on candidate revision" in cand_res.stdout
+
+    # Balancer 504 on heartbeat fails at once on both backends without retrying.
+    for name, backend in (
+        ("edge_hb_504", "tr-fastpath-edge-backend"),
+        ("c1_hb_504", "trusted-router-control-terminal-c1-backend"),
+    ):
+        sub = tmp_path / name
+        sub.mkdir()
+        lb_504 = _edge_lb_log(
+            504, "/internal/gateway/heartbeat", trace=TRACE,
+            details="backend_timeout", latency="24.000s", backend=backend,
+        )
+        res_504, calls_504 = _run_gate(
+            sub,
+            edge=[lb_504],
+            edge_cr=[],
+            env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+        )
+        assert res_504.returncode == 1, name
+        assert "balancer-generated settle/heartbeat 5xx" in res_504.stdout, name
+        assert sum('resource.type="http_load_balancer"' in c for c in calls_504) == 1, name
+
+    # Post-cutoff candidate heartbeat 503 excusing pre-cutoff edge heartbeat 503
+    # fails when unmarked and passes when marked with billing.heartbeat_owner_retry.
+    rel_edge = _edge_lb_log(
+        503, "/internal/gateway/heartbeat", trace=TRACE,
+        details="response_sent_by_backend", latency="0.100s",
+    )
+    rel_cr = request_log(
+        503, "/internal/gateway/heartbeat", trace=TRACE,
+        revision="trusted-router-02000-new", latency="0.050s",
+    )
+    rel_cr["insertId"] = "cand-hb-post"
+    rel_cr_norm = {k: v for k, v in rel_cr.items() if k != "resource"}
+
+    rel_unmarked_dir = tmp_path / "rel_hb_unmarked"
+    rel_unmarked_dir.mkdir()
+    rel_unmarked = _run_cutoff_relative_edge_gate(
+        rel_unmarked_dir,
+        edge=[(-10_000_000, rel_edge)],
+        edge_cr=[(10_000_000, rel_cr)],
+        overlap=[(10_000_000, rel_cr_norm)],
+    )
+    assert rel_unmarked.returncode == 1, rel_unmarked.stdout + rel_unmarked.stderr
+    assert "unpaired: 1" in rel_unmarked.stdout
+
+    rel_marked_dir = tmp_path / "rel_hb_marked"
+    rel_marked_dir.mkdir()
+    rel_marked = _run_cutoff_relative_edge_gate(
+        rel_marked_dir,
+        edge=[(-10_000_000, rel_edge)],
+        edge_cr=[(10_000_000, rel_cr)],
+        overlap=[(10_000_000, rel_cr_norm)],
+        lines=[(30_000_000, _owner_retry_line_entry(TRACE))],
+    )
+    assert rel_marked.returncode == 0, rel_marked.stdout + rel_marked.stderr
+
+    # A heartbeat that went straight to Cloud Run after the cutoff may be whose
+    # answer that is, so it does not excuse the edge's: alone it does.
+    edge_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend", latency="0.400s",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, revision="trusted-router-01999-old", latency="0.080s",
+    )
+    direct_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    for name, concurrent, code in (("alone", [], 0), ("beside_direct", [(50_000_000, direct_502)], 1)):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        done = _run_cutoff_relative_edge_gate(
+            case_dir, edge=[(-10_000_000, edge_502)], edge_cr=[(60_000_000, old_cr_502)], edge_overlap=concurrent,
+        )
+        assert done.returncode == code, (name, done.stdout + done.stderr)
+        assert ("edge own: 1" in done.stdout) == bool(code), (name, done.stdout)

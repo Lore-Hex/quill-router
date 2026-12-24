@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Evaluate the settle route weight gates from load balancer and journal reads
-(docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
+(docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5),
+or, with --route heartbeat, the same gates for the heartbeat route ("Raising
+the heartbeat route weight"), whose lines and requests are read in place of the
+settle route's.
 
-    settle_weight_gate.py --weight W --configured-weight N \\
+    settle_weight_gate.py [--route settle|heartbeat] \\
+        --weight W --configured-weight N \\
         (--start S --restart-journal FILE --release COMMIT | --applied A0,A1) \\
         (--end E | --closing --next-applied B0,B1) \\
         --scope hour|pool [--previous-end PREV] [--handoff WEIGHT,B0,B1] \\
@@ -125,29 +129,51 @@ UTC_ISO_NS_RE = re.compile(
     r"(?:\.(?P<frac>[0-9]{1,9}))?(?:Z|\+00:00)$"
 )
 CANONICAL_HOUR_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z$")
-SETTLE_URL_RE = re.compile(r"^https?://[^/?#]+/internal/gateway/settle(?:\?.*)?$")
 LATENCY_RE = re.compile(r"^(?P<whole>[0-9]+)(?:\.(?P<frac>[0-9]+))?s$")
 STATUS_CODE_RE = re.compile(r"^[0-9]{3}$")
 WHOLE_NUMBER_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
-PASS_TOTAL_RE = re.compile(
-    r"(?:^|\s)fastpath edge settle pass total: "
-    r"process=(?P<process>\S+) "
-    r"started_ms=(?P<started_ms>0|[1-9][0-9]*) "
-    r"last=(?P<last>[01]) "
-    r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
-    r"totals=(?P<totals>\{.*\})\s*$"
-)
-SETTLES_TOTAL_RE = re.compile(
-    r"(?:^|\s)fastpath edge settles total: "
-    r"metric=edge_settles "
-    r"process=(?P<process>\S+) "
-    r"(?:started_ms=(?P<started_ms>0|[1-9][0-9]*) )?"
-    r"last=(?P<last>[01]) "
-    r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
-    r"totals=(?P<totals>\{[^{}]*\})"
-    r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
-)
-SETTLE_DIFFERS_RE = re.compile(r"^fastpath\.settle_differs\b")
+
+
+@dataclass(frozen=True)
+class Route:
+    """What tells one route's requests and journal lines from another's."""
+
+    name: str
+    url: re.Pattern[str]
+    pass_total: re.Pattern[str]
+    compared_total: re.Pattern[str]
+    # A line's own name comes first: another line can be given it in an id.
+    differs: re.Pattern[str]
+
+
+def _route(name: str) -> Route:
+    return Route(
+        name=name,
+        url=re.compile(rf"^https?://[^/?#]+/internal/gateway/{name}(?:\?.*)?$"),
+        pass_total=re.compile(
+            rf"(?:^|\s)fastpath edge {name} pass total: "
+            r"process=(?P<process>\S+) "
+            r"started_ms=(?P<started_ms>0|[1-9][0-9]*) "
+            r"last=(?P<last>[01]) "
+            r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
+            r"totals=(?P<totals>\{.*\})\s*$"
+        ),
+        compared_total=re.compile(
+            rf"(?:^|\s)fastpath edge {name}s total: "
+            rf"metric=edge_{name}s "
+            r"process=(?P<process>\S+) "
+            r"(?:started_ms=(?P<started_ms>0|[1-9][0-9]*) )?"
+            r"last=(?P<last>[01]) "
+            r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
+            r"totals=(?P<totals>\{[^{}]*\})"
+            r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
+        ),
+        differs=re.compile(rf"^fastpath\.{name}_differs\b"),
+    )
+
+
+SETTLE = _route("settle")
+ROUTES = {route.name: route for route in (SETTLE, _route("heartbeat"))}
 SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service( - .*)?\.$")
 RELEASE_RE = re.compile(r"^[0-9a-f]{40}$")
 INVOCATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -607,6 +633,7 @@ def read_lb_windows(
     span_start_ms: int | None = None,
     span_end_ms: int | None = None,
     now_ns: int | None = None,
+    route: Route = SETTLE,
 ) -> list[dict[str, Any]]:
     """Validate each hourly LB file over [H - 30s, H + 1h) and select entries
     whose completion time (start plus latency, or start when untimed) lies in
@@ -667,8 +694,8 @@ def read_lb_windows(
             if not isinstance(req, dict):
                 raise Refused(f"{what} httpRequest is not an object")
             url = req.get("requestUrl")
-            if not isinstance(url, str) or not SETTLE_URL_RE.fullmatch(url):
-                raise Refused(f"{what} requestUrl {url!r} is not the settle route")
+            if not isinstance(url, str) or not route.url.fullmatch(url):
+                raise Refused(f"{what} requestUrl {url!r} is not the {route.name} route")
 
             status = req.get("status")
             if status is not None and (type(status) is not int or status < 0):
@@ -908,24 +935,24 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
     last = match.group("last") == "1"
     at_ms = int(match.group("at_ms"))
     if started_ms is not None and at_ms < started_ms:
-        raise Refused(f"process {process} settle total has at_ms {at_ms} before started_ms {started_ms}")
-    totals_raw = _loads_strict(match.group("totals"), f"process {process} settle totals")
+        raise Refused(f"process {process} comparison total has at_ms {at_ms} before started_ms {started_ms}")
+    totals_raw = _loads_strict(match.group("totals"), f"process {process} comparison totals")
     if not isinstance(totals_raw, dict):
-        raise Refused(f"process {process} settle totals must be a JSON object")
+        raise Refused(f"process {process} comparison totals must be a JSON object")
     totals: dict[str, int] = {}
     for key, val in totals_raw.items():
         if not isinstance(key, str) or not key:
-            raise Refused(f"process {process} settle totals has invalid key {key!r}")
-        totals[key] = _non_neg_int(val, f"process {process} settle totals.{key}")
+            raise Refused(f"process {process} comparison totals has invalid key {key!r}")
+        totals[key] = _non_neg_int(val, f"process {process} comparison totals.{key}")
     arrived = totals.get("arrived", 0)
     # Each arrived settle ends once under one mutually exclusive end word
     # (including differs), and WaitSettles waits for every inflight settle
     # before flush(true) writes last=1.
     ended = sum(v for k, v in totals.items() if k != "arrived")
     if ended > arrived:
-        raise Refused(f"process {process} settle totals has {ended} ended, more than {arrived} arrived")
+        raise Refused(f"process {process} comparison totals has {ended} ended, more than {arrived} arrived")
     if last and ended != arrived:
-        raise Refused(f"process {process} final settle total has {ended} ended for {arrived} arrived")
+        raise Refused(f"process {process} final comparison total has {ended} ended for {arrived} arrived")
     held_back_raw = match.group("held_back")
     if held_back_raw is not None:
         held_back = _loads_strict(held_back_raw, f"process {process} held_back")
@@ -993,22 +1020,22 @@ def _validate_pass_series(process: str, lines: list[PassLine]) -> list[PassLine]
 
 def _validate_settle_series(process: str, lines: list[SettleLine]) -> list[SettleLine]:
     if len({ln.node for ln in lines}) != 1:
-        raise Refused(f"process {process} settle totals appear on more than one node")
+        raise Refused(f"process {process} comparison totals appear on more than one node")
     if len({ln.invocation_id for ln in lines}) != 1:
-        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across settle totals")
+        raise Refused(f"process {process} changes _SYSTEMD_INVOCATION_ID across comparison totals")
     starts = {ln.started_ms for ln in lines if ln.started_ms is not None}
     if len(starts) > 1:
-        raise Refused(f"process {process} settle totals change started_ms across lines")
+        raise Refused(f"process {process} comparison totals change started_ms across lines")
     ordered = sorted(lines, key=lambda ln: (ln.at_ms, ln.last, ln.totals.get("arrived", 0), sum(ln.totals.values())))
     last_count = sum(1 for ln in ordered if ln.last)
     if last_count > 1:
-        raise Refused(f"process {process} settle totals wrote last=1 more than once")
+        raise Refused(f"process {process} comparison totals wrote last=1 more than once")
     if last_count == 1 and not ordered[-1].last:
-        raise Refused(f"process {process} settle totals wrote a line after last=1")
+        raise Refused(f"process {process} comparison totals wrote a line after last=1")
     for prev, cur in zip(ordered, ordered[1:], strict=False):
         for key, count in prev.totals.items():
             if cur.totals.get(key, 0) < count:
-                raise Refused(f"process {process} settle totals.{key} decreased at {cur.at_ms}")
+                raise Refused(f"process {process} comparison totals.{key} decreased at {cur.at_ms}")
     return ordered
 
 
@@ -1021,14 +1048,14 @@ def _validate_cross_stream_identity(
     pnode = plines[0].node
     pstart = plines[0].started_ms
     if slines[0].node != pnode:
-        raise Refused(f"process {proc} reports node {slines[0].node!r} in settle totals and {pnode!r} in pass totals")
+        raise Refused(f"process {proc} reports node {slines[0].node!r} in comparison totals and {pnode!r} in pass totals")
     if slines[0].invocation_id != plines[0].invocation_id:
-        raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between settle totals and pass totals")
+        raise Refused(f"process {proc} _SYSTEMD_INVOCATION_ID differs between comparison totals and pass totals")
     for sln in slines:
         if sln.started_ms is not None and sln.started_ms != pstart:
-            raise Refused(f"process {proc} started_ms differs between settle totals and pass totals")
+            raise Refused(f"process {proc} started_ms differs between comparison totals and pass totals")
         if sln.at_ms < pstart:
-            raise Refused(f"process {proc} settle total at_ms {sln.at_ms} is before started_ms {pstart}")
+            raise Refused(f"process {proc} comparison total at_ms {sln.at_ms} is before started_ms {pstart}")
 
 
 def _validate_cross_stream(
@@ -1049,18 +1076,18 @@ def _validate_cross_stream(
     if p_last is not None:
         if slines[-1].at_ms > p_last.at_ms:
             raise Refused(
-                f"process {proc} settle total at_ms {slines[-1].at_ms} is after final pass total at_ms {p_last.at_ms}"
+                f"process {proc} comparison total at_ms {slines[-1].at_ms} is after final pass total at_ms {p_last.at_ms}"
             )
         if s_last is None and p_last.at_ms >= start_ms:
-            raise Refused(f"process {proc} wrote final pass total without final settle total")
+            raise Refused(f"process {proc} wrote final pass total without final comparison total")
     if s_last is not None:
         for pln in plines:
             if not pln.last and pln.at_ms > s_last.at_ms:
                 raise Refused(
-                    f"process {proc} wrote non-final pass total at {pln.at_ms} after final settle total at {s_last.at_ms}"
+                    f"process {proc} wrote non-final pass total at {pln.at_ms} after final comparison total at {s_last.at_ms}"
                 )
         if p_last is None and s_last.at_ms < end_ms:
-            raise Refused(f"process {proc} wrote final settle total before E without final pass total")
+            raise Refused(f"process {proc} wrote final comparison total before E without final pass total")
 
 
 def _select_wide_pass_bounds(
@@ -1603,6 +1630,7 @@ def read_journal(
     reject_pool_restarts: bool = False,
     restart_systemd_starts: dict[str, SystemdStart] | None = None,
     release: str | None = None,
+    route: Route = SETTLE,
 ) -> tuple[
     SpanTotals,
     dict[str, list[PassLine]],
@@ -1636,14 +1664,14 @@ def read_journal(
         min_ts_ns=pre_start_floor_ns,
         max_ts_ns=max_ts_ns,
     ):
-        pass_match = PASS_TOTAL_RE.search(text)
+        pass_match = route.pass_total.search(text)
         if pass_match:
             inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
             line = _parse_pass_line(node, pass_match, inv_id)
             pass_raw[line.process].append(line)
             continue
 
-        settle_match = SETTLES_TOTAL_RE.search(text)
+        settle_match = route.compared_total.search(text)
         if settle_match:
             inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
             sline = _parse_settle_line(node, settle_match, inv_id)
@@ -1663,7 +1691,7 @@ def read_journal(
             )
             continue
 
-        if SETTLE_DIFFERS_RE.search(text):
+        if route.differs.search(text):
             inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"journal entry {idx}")
             differs_node_inv.append((node, inv_id))
             if ts_ns >= start_ns:
@@ -1671,8 +1699,8 @@ def read_journal(
             continue
 
         raise Refused(
-            f"journal entry {idx} does not parse as a settle total, pass total, "
-            f"systemd start, or settle_differs line: {text!r}"
+            f"journal entry {idx} does not parse as a {route.name} total, pass total, "
+            f"systemd start, or {route.name}_differs line: {text!r}"
         )
 
     all_starts_by_id: dict[str, SystemdStart] = dict(journal_starts_by_id)
@@ -1722,7 +1750,7 @@ def read_journal(
         known_node = node_by_inv_id.get(d_inv_id)
         if known_node is not None and known_node != d_node:
             raise Refused(
-                f"settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+                f"a difference line on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
             )
         node_by_inv_id[d_inv_id] = d_node
 
@@ -1881,7 +1909,7 @@ def read_journal(
         only_pass = sorted(active_pass_procs - active_settle_procs)
         only_settle = sorted(active_settle_procs - active_pass_procs)
         raise Refused(
-            f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
+            f"process sets differ over the span (only in pass totals: {only_pass}, only in comparison totals: {only_settle})"
         )
 
     # A start that qualifies the pool must have made a process that served in it:
@@ -1947,7 +1975,7 @@ def read_journal(
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
         base_differs = _settle_differs_baseline(
-            proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal settle-total"
+            proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal comparison-total"
         )
         if require_compare_close:
             last_at_ms = max(slines[-1].at_ms, pass_by_proc[proc][-1].at_ms)
@@ -1964,7 +1992,7 @@ def read_journal(
                 proc,
                 slines,
                 end_ms=end_ms,
-                label="journal settle-total",
+                label="journal comparison-total",
                 closing=closing or require_compare_close,
                 replaced_in_tail=replaced,
             )
@@ -2016,7 +2044,7 @@ def _reconcile_settle_reads(
                     if jln.last == cln.last or not (j_has_both and c_has_both):
                         if jln.totals != cln.totals:
                             raise Refused(
-                                f"process {proc} settle totals at {at_ms} differ between --journal and --compare"
+                                f"process {proc} comparison totals at {at_ms} differ between --journal and --compare"
                             )
 
 
@@ -2034,8 +2062,9 @@ def read_compare(
     systemd_start_ns_by_node: dict[str, list[int]] | None = None,
     journal_proc_by_inv_id: dict[str, str] | None = None,
     all_starts_by_id: dict[str, SystemdStart] | None = None,
+    route: Route = SETTLE,
 ) -> CompareSummary:
-    """Validate comparison journal lines, reconcile overlapping settle totals
+    """Validate comparison journal lines, reconcile overlapping comparison totals
     with --journal, and combine differs evidence from both reads through
     E + 5 minutes (or last=1)."""
     allowed_nodes = set(nodes)
@@ -2054,21 +2083,21 @@ def read_compare(
         min_ts_ns=min_ts_ns,
         max_ts_ns=max_ts_ns,
     ):
-        settle_match = SETTLES_TOTAL_RE.search(text)
+        settle_match = route.compared_total.search(text)
         if settle_match:
             inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"compare entry {idx}")
             sline = _parse_settle_line(node, settle_match, inv_id)
             settle_raw[sline.process].append(sline)
             continue
 
-        if SETTLE_DIFFERS_RE.search(text):
+        if route.differs.search(text):
             inv_id = _parse_invocation_id(payload, "_SYSTEMD_INVOCATION_ID", f"compare entry {idx}")
             compare_differs_node_inv.append((node, inv_id))
             if ts_ns >= start_ns:
                 compare_differs_ids.add(insert_id)
             continue
 
-        raise Refused(f"compare entry {idx} does not parse as a settle total or settle_differs line: {text!r}")
+        raise Refused(f"compare entry {idx} does not parse as a {route.name} total or {route.name}_differs line: {text!r}")
 
     settle_by_proc = {p: _validate_settle_series(p, lines) for p, lines in settle_raw.items()}
 
@@ -2101,7 +2130,7 @@ def read_compare(
         known_node = known_node_by_inv_id.get(d_inv_id)
         if known_node is not None and known_node != d_node:
             raise Refused(
-                f"compare settle_differs on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
+                f"a --compare difference line on node {d_node} shares invocation id {d_inv_id!r} with node {known_node}"
             )
         known_node_by_inv_id[d_inv_id] = d_node
 
@@ -2264,7 +2293,7 @@ def _evaluate_comparison(compare: CompareSummary) -> dict[str, Any]:
     if compare.differs_delta > 0:
         reasons.append(f"compare differs grew by {compare.differs_delta}")
     if compare.differs_lines > 0:
-        reasons.append(f"compare has {compare.differs_lines} fastpath.settle_differs lines in span")
+        reasons.append(f"compare has {compare.differs_lines} lines of a difference in span")
     return {
         "state": "stop" if reasons else "met",
         "reasons": reasons,
@@ -2469,6 +2498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description=(__doc__ or "").split("\n\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--route", choices=sorted(ROUTES), default=SETTLE.name)
     parser.add_argument("--weight", type=int, choices=VALID_WEIGHTS, required=True)
     parser.add_argument("--configured-weight", type=int, required=True)
     parser.add_argument("--start", default=None)
@@ -2791,6 +2821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ramp_min_restart_ms=ramp_min_restart_ms,
             )
 
+        route = ROUTES[args.route]
         now_ns = utc_now_ns()
         edge_ids: set[str] = set()
         other_ids: set[str] = set()
@@ -2805,6 +2836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             span_start_ms=wide_start_ms,
             span_end_ms=wide_end_ms,
             now_ns=now_ns,
+            route=route,
         )
         other_entries = read_lb_windows(
             other_windows,
@@ -2816,6 +2848,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             span_start_ms=wide_start_ms,
             span_end_ms=wide_end_ms,
             now_ns=now_ns,
+            route=route,
         )
         edge_lb = summarize_lb(edge_entries)
         other_lb = summarize_lb(other_entries)
@@ -2841,6 +2874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reject_pool_restarts=args.scope == "pool",
             restart_systemd_starts=restart_systemd_starts,
             release=args.release,
+            route=route,
         )
         hold_ms: int | None = None
         hold_narrow_end_ms: int | None = None
@@ -2875,6 +2909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 systemd_start_ns_by_node=systemd_start_ns_by_node,
                 journal_proc_by_inv_id=journal_proc_by_inv_id,
                 all_starts_by_id=all_starts_by_id,
+                route=route,
             )
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -2907,7 +2942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hold_at=format_utc_ms(hold_ms) if hold_ms is not None else None,
         hold_narrow_end=format_utc_ms(hold_narrow_end_ms) if hold_narrow_end_ms is not None else None,
     )
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps({"route": route.name, **report}, indent=2, sort_keys=True))
     return exit_code
 
 
