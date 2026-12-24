@@ -67,7 +67,8 @@ const scenarios = () => {
     });
     // Arrow clicks then jump at once, so nothing here waits on an animation.
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.goto("/");
+    // Half of visitors do not get the section; this link always shows it.
+    await page.goto("/?show=newest-models");
     const section = page.locator("#newest-models");
     // Picks leave 60 days after listing. With none left there is no section, and
     // with three or four the row fits a desktop screen and has nothing to scroll.

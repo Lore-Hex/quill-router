@@ -99,6 +99,16 @@ NEWEST_MODEL_DAYS = 60
 NEWEST_MODELS_MIN_CARDS = 3
 
 
+def newest_models_shown(visitor_fingerprint: str | None) -> bool:
+    """Show the section to half of homepage visitors, so its effect can be measured.
+
+    The fingerprint is the anonymous one already logged with every acquisition event,
+    so analysis can tell the two halves apart with no new tracking: a first hex digit
+    of 0-7 sees the section. Visitors we do not measure always see it.
+    """
+    return visitor_fingerprint is None or visitor_fingerprint[0] in "01234567"
+
+
 @lru_cache(maxsize=1)
 def _content() -> dict[str, Any]:
     return json.loads((_ROOT / "templates/homepage/content.json").read_text())
@@ -242,7 +252,7 @@ def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
     return models
 
 
-def homepage_context(api_base_url: str) -> dict[str, Any]:
+def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
     from trusted_router.dashboard import (
@@ -315,7 +325,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     return {
         "homepage_version": homepage_assets_version(),
         "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
-        "newest_models": _newest_models(public_ids, datetime.now(UTC).date()),
+        "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],
 

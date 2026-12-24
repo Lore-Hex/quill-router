@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
 
 from trusted_router import dashboard, homepage
 from trusted_router.config import Settings
@@ -106,3 +107,27 @@ def test_every_pick_has_a_logo_and_a_finished_line_of_copy() -> None:
         assert Path("src/trusted_router" + icon).is_file(), card.model_id
         assert not icon.endswith("favicon.svg"), card.model_id
         assert card.blurb.endswith("."), card.model_id
+
+
+def test_half_of_tracked_visitors_see_the_section_and_keep_their_half(
+    client: TestClient, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = {"links": [{"name": "One", "href": "/models/a/one"}], "blurb": "Copy.", "icon": "/static/homepage/mark.svg",
+            "price": "$1.00", "price_from": False, "free": False, "verified": False}
+    monkeypatch.setattr(homepage, "_newest_models", lambda *_: [card])
+    caplog.set_level("INFO")
+    seen = set()
+    for _ in range(40):
+        client.cookies.clear()
+        shown = 'id="newest-models"' in client.get("/").text
+        # Analysis splits visitors on the logged fingerprint, so it must agree with the page.
+        caplog.clear()
+        client.post("/analytics/events", json={"event": "landing_viewed"}, headers={"Referer": "http://testserver/"})
+        record = next(r for r in caplog.records if r.getMessage() == "acquisition.landing_viewed")
+        assert homepage.newest_models_shown(record.anonymous_fingerprint) is shown
+        assert ('id="newest-models"' in client.get("/").text) is shown, "same half on the next visit"
+        assert 'id="newest-models"' in client.get("/?show=newest-models").text
+        seen.add(shown)
+    assert seen == {True, False}
+    client.cookies.clear()
+    assert 'id="newest-models"' in client.get("/", headers={"Sec-GPC": "1"}).text
