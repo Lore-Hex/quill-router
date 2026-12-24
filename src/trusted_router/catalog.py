@@ -228,6 +228,7 @@ from trusted_router.catalog_registry import (  # noqa: F401 - built there, re-ex
     MODELS,
 )
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
+from trusted_router.gateway_confidential_routes import listing_provider, local_peanut_endpoint
 from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.managed_retention import provider_retention_notice
 from trusted_router.media_discovery import media_discovery, video_list_fields
@@ -1096,7 +1097,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     )
 
     tr_block: dict[str, object] = {
-        "provider": model.provider,
+        "provider": "hixtube" if len(endpoints) == 1 and local_peanut_endpoint(endpoints[0]) else model.provider,
         "prepaid_available": prepaid_available,
         "byok_available": byok_available,
         "attested_gateway": provider.attested_gateway,
@@ -1190,8 +1191,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         "endpoints": [
             {
                 "id": endpoint.id,
-                "provider": endpoint.provider,
-                "provider_name": PROVIDERS[endpoint.provider].name,
+                "provider": listing_provider(endpoint),
+                "provider_name": PROVIDERS[listing_provider(endpoint)].name,
                 "usage_type": endpoint.usage_type,
                 "upstream_id": endpoint.upstream_id,
                 "quantization": endpoint_quantization(endpoint),
@@ -1213,7 +1214,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
                 "provider_us_based": PROVIDERS[endpoint.provider].provider_headquarters_country
                 == PROVIDER_JURISDICTION_US,
                 "provider_eu_focused": endpoint.provider in EU_FOCUSED_PROVIDER_ORDER,
-                "inference_location": inference_location_metadata(endpoint.provider, endpoint.model_id),
+                "inference_location": inference_location_metadata(listing_provider(endpoint), endpoint.model_id),
                 "renewable_energy_inference": PROVIDERS[endpoint.provider].renewable_energy_inference,
                 "energy_policy_url": PROVIDERS[endpoint.provider].energy_policy_url,
                 "supported_parameters": list(
@@ -1391,7 +1392,7 @@ def provider_is_routable(provider: Provider) -> bool:
     """Return whether the public catalog currently exposes a route for a provider."""
     if provider.slug == "trustedrouter":
         return provider.supports_prepaid or provider.supports_byok
-    return any(endpoint.provider == provider.slug for endpoint in MODEL_ENDPOINTS.values())
+    return any(listing_provider(endpoint) == provider.slug for endpoint in MODEL_ENDPOINTS.values())
 
 
 def providers_for_display() -> tuple[Provider, ...]:

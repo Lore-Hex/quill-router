@@ -47,6 +47,9 @@ class Case:
     native: str
     cutoff: datetime
     replacement: str | None
+    # Further replacements the notice quotes after the first; the manifest
+    # row carries only the first.
+    alternates: tuple[str, ...] = ()
 
 
 _CASES = [
@@ -80,6 +83,9 @@ _CASES = [
          datetime(2026, 11, 23, tzinfo=UTC), "deepseek/deepseek-v4.1-flash-1017"),
     Case("anthropic", "anthropic/claude-sonnet-4.5", "claude-sonnet-4-5-20250929",
          datetime(2026, 11, 30, 17, tzinfo=UTC), "anthropic/claude-sonnet-5.5"),
+    Case("anthropic", "anthropic/claude-opus-4.5", "claude-opus-4-5-20251101",
+         datetime(2027, 1, 22, 20, tzinfo=UTC), "anthropic/claude-opus-5.6",
+         ("anthropic/claude-opus-5.5",)),
     Case("google-ai-studio", "google/gemini-2.5-flash", "gemini-2.5-flash",
          datetime(2026, 12, 1, tzinfo=UTC), "google/gemini-3.5-flash-lite"),
     Case("friendli", "z-ai/glm-5.1", "zai-org/GLM-5.1",
@@ -333,7 +339,7 @@ def test_replacement_is_quoted_and_manifest_annotated(case: Case) -> None:
         and entry.effective_at == case.cutoff
     ]
     assert len(entries) == 1
-    expected = () if case.replacement is None else (case.replacement,)
+    expected = () if case.replacement is None else (case.replacement, *case.alternates)
     assert entries[0].replacement_model_ids == expected
     rows = {row["id"]: row for row in json.loads(_MANIFESTS[case.provider].read_text())["models"]}
     assert rows[case.model]["upstream_id"] == case.native

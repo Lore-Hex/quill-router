@@ -42,6 +42,7 @@ from trusted_router.routes.console._shared import (
     require_manager,
 )
 from trusted_router.schemas import CheckoutRequest
+from trusted_router.services import gift_cards
 from trusted_router.services.adyen_billing import (
     ADYEN_WEB_CSS_SRI,
     ADYEN_WEB_JS_SRI,
@@ -85,6 +86,7 @@ from trusted_router.services.stripe_billing import (
     remove_saved_payment_method,
 )
 from trusted_router.services.stripe_fees import scale_processing_fee_cents
+from trusted_router.services.stripe_radar import CARD_COOLDOWN, CARD_COOLDOWN_MESSAGE
 from trusted_router.services.topup_failure_notice import get_active_topup_failure_notice
 from trusted_router.signup_gate import (
     CHECKOUT_GUARD_DISPOSABLE_EMAIL,
@@ -137,6 +139,7 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     GUARD_CODE_UNAVAILABLE: PAYPAL_UNAVAILABLE_MESSAGE,
     GUARD_CODE_FIRST_TOPUP: PAYPAL_FIRST_TOPUP_MESSAGE,
     CHECKOUT_GUARD_BILLING_PAUSED: BILLING_PAUSED_MESSAGE,
+    CARD_COOLDOWN: CARD_COOLDOWN_MESSAGE,
     CHECKOUT_GUARD_DISPOSABLE_EMAIL: DISPOSABLE_EMAIL_BILLING_MESSAGE,
 }
 
@@ -197,6 +200,7 @@ def register(app: FastAPI) -> None:
     ) -> Response:
         summary = live_credit_summary(ctx.workspace.id)
         balance: dict[str, Any] = {
+            "gift_cards_enabled": gift_cards.enabled(settings),
             "credits_balance": money(
                 summary["total_credits"] - summary["total_usage"] if summary else 0
             ),

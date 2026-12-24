@@ -25,9 +25,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 60000,
+      "input_token_price_per_m": 125000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 30000,
       "limits_source": "api"
     },
     {
@@ -616,9 +616,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 130000,
       "limits_source": "api"
     },
     {
@@ -646,9 +646,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 50000,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 25000,
       "limits_source": "api"
     },
     {
@@ -745,9 +745,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 330000,
-      "output_token_price_per_m": 1300000,
-      "cached_input_token_price_per_m": 33000,
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 16500,
       "limits_source": "api"
     },
     {
@@ -826,9 +826,9 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000,
       "limits_source": "api"
     },
     {
@@ -914,14 +914,120 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 330000,
-      "output_token_price_per_m": 1300000,
-      "cached_input_token_price_per_m": 33000
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 16500
+    },
+    {
+      "display_name": "deepseek/deepseek-flash-latest",
+      "title": "deepseek/deepseek-flash-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-flash-latest",
+      "upstream_id": "deepseek/deepseek-flash-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "moonshotai/kimi-pro-latest",
+      "title": "moonshotai/kimi-pro-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-pro-latest",
+      "upstream_id": "moonshotai/kimi-pro-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "z-ai/glm-flash-latest",
+      "title": "z-ai/glm-flash-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-flash-latest",
+      "upstream_id": "z-ai/glm-flash-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "z-ai/glm-latest",
+      "title": "z-ai/glm-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-latest",
+      "upstream_id": "z-ai/glm-latest",
+      "routable": false,
+      "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "GLM-5.4",
+      "title": "z-ai/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "z-ai/glm-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "limits_source": "api",
+      "supported_features": [
+        "tools",
+        "streaming",
+        "prompt_caching"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 150000
     }
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-22T11:00:04Z",
+  "generated_at": "2026-12-24T02:49:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 37
+  "model_count": 42
 }

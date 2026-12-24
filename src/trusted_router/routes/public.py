@@ -141,6 +141,7 @@ from trusted_router.domains import (
 from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
+from trusted_router.gift_catalog import gift_products
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -1958,6 +1959,26 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/llm-provider-latency-benchmarks")
     def seo_llm_provider_latency_benchmarks() -> str:
         return public_page_html(settings, "llm-provider-latency-benchmarks")
+
+    @public_html_route("/gift-cards")
+    def gift_cards() -> str:
+        return public_page_html(settings, "gift-cards")
+
+    @app.api_route("/gift-cards/catalog.json", methods=["GET", "HEAD"])
+    def gift_catalog() -> JSONResponse:
+        """List available gift cards for referral sites.
+
+        Each product includes its SKU, face_usd in workspace credits, fee_cents,
+        total_cents, public url and purchase_url. Products are empty when sales
+        are paused. Only the TrustedRouter console issues and redeems codes.
+        """
+        return JSONResponse({
+            "merchant": "TrustedRouter",
+            "sales_enabled": settings.gift_card_sales_enabled,
+            "products": gift_products(settings) if settings.gift_card_sales_enabled else [],
+            "purchase_requires": ["identity_verified", "saved_card_or_link"],
+            "redeem_url": canonical_public_url(settings, "/console/gift-cards") + "#redeem",
+        }, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60"})
 
     @public_html_route("/pricing")
     def pricing() -> str:

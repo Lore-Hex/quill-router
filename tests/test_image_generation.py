@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.lifecycle_clock import catalog_predates
 from trusted_router.catalog import endpoints_for_model
 from trusted_router.catalog_data import Model
 from trusted_router.catalog_registry import MODELS
@@ -17,6 +18,7 @@ from trusted_router.image_generation import (
 )
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import ATLAS_IMAGES, FAL_JPEG_IMAGES
+from trusted_router.provider_lifecycle import DECART_LUCY_IMAGE_2_RETIREMENT_AT
 from trusted_router.storage import STORE
 
 # Image routes the tests below ride, priced as their hosts publish them today.
@@ -38,7 +40,11 @@ _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "recraft/recraftv4_1": ("recraft", {"upstream_id": "recraftv4_1"}),
     "recraft/recraftv4_1_pro": ("recraft", {"upstream_id": "recraftv4_1_pro"}),
-    "decart/lucy-image-2": ("decart", {"upstream_id": "lucy-image-2"}),
+    **(
+        {"decart/lucy-image-2": ("decart", {"upstream_id": "lucy-image-2"})}
+        if catalog_predates(DECART_LUCY_IMAGE_2_RETIREMENT_AT)
+        else {}
+    ),
     "black-forest-labs/flux-2-klein-4b": ("bfl", {"upstream_id": "flux-2-klein-4b"}),
     "black-forest-labs/flux-3-image-klein": ("bfl", {"upstream_id": "flux-3-image-klein"}),
     "black-forest-labs/flux-3-image": ("bfl", {"upstream_id": "flux-3-image"}),
@@ -136,25 +142,33 @@ def test_image_catalog_is_machine_readable_and_matches_general_filter(
         "values": ["2K"],
         "default": "2K",
     }
-    decart = by_id["decart/lucy-image-2"]
-    assert decart["architecture"]["input_modalities"] == ["text", "image"]
-    assert decart["supported_parameters"]["input_references"] == {
-        "type": "range",
-        "min": 1,
-        "max": 2,
-    }
-    assert decart["supported_parameters"]["resolution"] == {
-        "type": "enum",
-        "values": ["480p", "720p"],
-        "default": "720p",
-    }
-    assert decart["pricing"]["image"] == "0.01055"
-    assert decart["pricing"]["image_max"] == "0.0211"
+    if catalog_predates(DECART_LUCY_IMAGE_2_RETIREMENT_AT):
+        decart = by_id["decart/lucy-image-2"]
+        assert decart["architecture"]["input_modalities"] == ["text", "image"]
+        assert decart["supported_parameters"]["input_references"] == {
+            "type": "range",
+            "min": 1,
+            "max": 2,
+        }
+        assert decart["supported_parameters"]["resolution"] == {
+            "type": "enum",
+            "values": ["480p", "720p"],
+            "default": "720p",
+        }
+        assert decart["pricing"]["image"] == "0.01055"
+        assert decart["pricing"]["image_max"] == "0.0211"
+    else:
+        assert "decart/lucy-image-2" not in by_id
     assert by_id["recraft/recraftv4_1"]["architecture"]["modality"] == "text->image"
 
     general = client.get("/v1/models")
     assert general.status_code == 200, general.text
     general_by_id = {model["id"]: model for model in general.json()["data"]}
+    if catalog_predates(DECART_LUCY_IMAGE_2_RETIREMENT_AT):
+        assert general_by_id["decart/lucy-image-2"]["pricing"]["image"] == "0.01055"
+        assert general_by_id["decart/lucy-image-2"]["pricing"]["image_max"] == "0.0211"
+    else:
+        assert "decart/lucy-image-2" not in general_by_id
     assert general_by_id["black-forest-labs/flux-2-klein-4b"]["pricing"]["image"] == "0.01477"
 
     filtered = client.get("/v1/models", params={"output_modalities": "image"})

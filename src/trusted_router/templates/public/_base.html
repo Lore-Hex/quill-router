@@ -43,7 +43,9 @@
   <link rel="stylesheet" href="/static/site-chrome.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/site-search.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/content-layout.css?v={{ static_version|default('local') }}">
-  {% if guide_page %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}">{% endif %}
+  {# Guide pages use the comparison pages' kit; so does a page whose live catalog table stacks on phones. #}
+  {% set stacked_catalog = catalog_evidence and (guide_page or compact_catalog_evidence|default(false)) %}
+  {% if guide_page or stacked_catalog %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}">{% endif %}
   {% block head_extra %}{% endblock %}
   {% if json_ld_blob %}<script type="application/ld+json" nonce="{{ csp_nonce() }}">{{ json_ld_blob|safe }}</script>{% endif %}
 {% if brand_theme() == "nyte" %}<script src="/static/nyte-page.js?v={{ static_version|default('local') }}"></script><link rel="stylesheet" href="/static/nyte-theme.css?v={{ static_version|default('local') }}">{% endif %}</head>
@@ -104,7 +106,11 @@
     {# A page may place the live catalog table inside its own body instead. #}
     {% block catalog_evidence_slot %}{% if catalog_evidence %}{% include "public/_catalog_evidence.html" %}{% endif %}{% endblock %}
     {% block faq %}
-    {% if faq_items %}
+    {% if faq_items and guide_page %}
+    {# Guide pages: the comparison pages' question list. #}
+    {% import "public/_compare_kit.html" as faq_kit %}
+    {{ faq_kit.questions(faq_items, open_first=false) }}
+    {% elif faq_items %}
     <section class="panel faq-panel" aria-label="Frequently asked questions">
       <div class="panel-head"><h2>Questions</h2></div>
       <div class="panel-body">
@@ -132,6 +138,8 @@
   <script defer src="/static/site-chrome.js?v={{ static_version|default('local') }}"></script>
   <script defer src="/static/homepage/status.js?v={{ static_version|default('local') }}"></script>
   <script defer src="/static/content-layout.js?v={{ static_version|default('local') }}"></script>
+  {# The live catalog table's stacked rows and copy buttons. #}
+  {% if stacked_catalog %}<script defer src="/static/seo-evidence.js?v={{ static_version|default('local') }}"></script><script defer src="/static/copy-prompt.js"></script>{% endif %}
   {% block body_scripts %}{% endblock %}
 </body>
 </html>

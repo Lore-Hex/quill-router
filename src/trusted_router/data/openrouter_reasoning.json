@@ -359,6 +359,18 @@
       ],
       "default_effort": "medium"
     },
+    "anthropic/claude-opus-5.6:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "anthropic/claude-opus-5:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -440,6 +452,18 @@
       "default_effort": "high"
     },
     "anthropic/claude-sonnet-5.6": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "anthropic/claude-sonnet-5.6:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -1119,6 +1143,16 @@
       ],
       "default_effort": "minimal"
     },
+    "google/gemini-nano-banana-3:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
     "google/gemini-omni-1.1-flash": {
       "mandatory": true,
       "default_enabled": false,
@@ -1182,12 +1216,6 @@
         "none"
       ],
       "default_effort": "high"
-    },
-    "inclusionai/ling-3.0-flash": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
     },
     "inclusionai/ling-3.1-flash": {
       "mandatory": false,
@@ -1561,18 +1589,6 @@
       "default_effort": null
     },
     "nex-agi/nex-ic": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "nousresearch/hermes-4-405b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "nvidia/nemotron-3-nano-30b-a3b": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2531,6 +2547,20 @@
       "default_effort": null
     },
     "particle-ai/particle-1": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "particle-ai/particle-1:free": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

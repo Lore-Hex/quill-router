@@ -27,11 +27,14 @@ FIELDS = {
     "TR_FASTPATH_ENABLER_INCLUDE": "fastpath_enabler_include",
     "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "fastpath_settle_mark_workspaces",
     "TR_FASTPATH_SETTLE_MARK_PERCENT": "fastpath_settle_mark_percent",
+    "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "fastpath_heartbeat_mark_workspaces",
+    "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "fastpath_heartbeat_mark_percent",
 }
 # Every script that sources the lists, and the variables each renders.
 SOURCING = {
     ROLLOUT: ("TR_FASTPATH_PILOT_WORKSPACES", "TR_FASTPATH_PILOT_EXCLUDE",
-              "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"),
+              "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT",
+              "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT"),
     JOB: ("TR_FASTPATH_PILOT_EXCLUDE", "TR_FASTPATH_ENABLER_INCLUDE"),
 }
 ASSIGNMENT = re.compile(r'^([A-Z][A-Z0-9_]*)="([^"$`\\]*)"$')
@@ -148,10 +151,21 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     deployed = _every_region()
     lists = _assignments()
     # Each list reaches a router as it is written, and so does whom async settle shadows.
-    for name in ("TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"):
+    for name in (
+        "TR_FASTPATH_SETTLE_MARK_WORKSPACES",
+        "TR_FASTPATH_SETTLE_MARK_PERCENT",
+        "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
+    ):
         assert deployed[name] == lists[name], name
     assert SHADOWED in deployed
-    for name in ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS"):
+    for name in (
+        "TR_FASTPATH_FULL_RECORD",
+        "TR_FASTPATH_MARKED_SETTLES",
+        "TR_FASTPATH_SETTLE_FOLLOWUPS",
+        "TR_FASTPATH_HEARTBEAT_RULES",
+        "TR_FASTPATH_MARKED_HEARTBEATS",
+    ):
         assert deployed[name] == "true", name
     # Step 10: the edge prices marked settles beside Python, and answers none
     # until step 11 names whose.
@@ -191,15 +205,21 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         monkeypatch.setenv(name, value)
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
+    assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
     assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
     assert settings.fastpath_settle_mark_workspace_ids == frozenset(
         part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
+    assert str(settings.fastpath_heartbeat_mark_percent) == lists["TR_FASTPATH_HEARTBEAT_MARK_PERCENT"]
+    assert settings.fastpath_heartbeat_mark_workspace_ids == frozenset(
+        part.strip() for part in lists["TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES"].split(",") if part.strip())
     assert settings.async_settle_shadow_workspace_ids == frozenset(
         part.strip() for part in deployed[SHADOWED].split(",") if part.strip())
     for workspace in settings.fastpath_settle_mark_workspace_ids:
         assert settings.fastpath_covers(workspace)
+    for workspace in settings.fastpath_heartbeat_mark_workspace_ids:
+        assert settings.fastpath_covers(workspace) and settings.fastpath_marks_settles_of(workspace)
 
 
 def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:
@@ -208,14 +228,20 @@ def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> 
     (scripts/deploy/settle_drain_config.py). The router's Settings takes more:
     a space after a comma, a comma at the end. A list written so would deploy
     the routers and then stop the worker's deploy, with the routers marking by
-    a list that the worker does not count by: it fails here instead."""
+    a list that the worker does not count by: it fails here instead. Step 12's
+    heartbeat mark settings are held to the same one accepted spelling."""
     forms = runpy.run_path(str(ROOT / "scripts" / "deploy" / "settle_drain_config.py"))["OPTIONAL_COPIED_MARKS"]
     assert set(forms) == {"TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"}
     lists = _assignments()
-    for name, (form, _nobody) in forms.items():
-        assert re.fullmatch(form, lists[name]), (name, lists[name])
-    # The spellings that Settings takes and the worker's copy refuses.
     workspaces, percent = (forms[name][0] for name in sorted(forms, reverse=True))
+    for name, form in (
+        ("TR_FASTPATH_SETTLE_MARK_WORKSPACES", workspaces),
+        ("TR_FASTPATH_SETTLE_MARK_PERCENT", percent),
+        ("TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", workspaces),
+        ("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", percent),
+    ):
+        assert re.fullmatch(form, lists[name]), (name, lists[name])
+    # The spellings that Settings takes and the canonical form refuses.
     assert re.fullmatch(workspaces, "a,b") and re.fullmatch(percent, "10")
     for loose in ("a, b", "a,b,", ",a", "a,,b", " a", "a "):
         assert not re.fullmatch(workspaces, loose), loose

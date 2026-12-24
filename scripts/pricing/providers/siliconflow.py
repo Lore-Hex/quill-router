@@ -62,23 +62,49 @@ _VERSIONED_PRICE_FAMILIES = {
 }
 
 
+# Human-approved Kev-4B input tariff (USD micro-dollars per million tokens).
+# The hourly refresh only RENEWS this price; it never adopts a different one.
+# Card text is too loosely structured to trust a changed number on its own
+# (cached/uncached footnotes, abbreviated units), so a change fails closed,
+# alerts, and needs a reviewed commit updating this constant.
+KEV_APPROVED_INPUT_PRICE_PER_M = 42_000
+
+
 def _kev_row(card: str, spec: str, now: datetime) -> dict[str, Any]:
     # The blank output cell is NOT evidence of free output. Check the
     # System One usage schema independently on every renewal.
     page = BeautifulSoup(card, "html.parser")
-    body = " ".join(page.stripped_strings)
+    # Collapse every Unicode space (NBSP included) so labels compare exactly.
+    body = " ".join(" ".join(page.stripped_strings).split())
     meter = " ".join(spec.split())
     if (not page.title or not page.title.get_text(strip=True).startswith(f"{KEV_NATIVE} - ")
             or "Call **Kev-4B** with `POST /systemone`" not in meter
             or "Token usage for this request. Input tokens are billed; output tokens are currently free." not in meter):
         raise ValueError("siliconflow: cannot confirm Kev-4B input-only meter")
-    matches = re.findall(
-        r"Input Price \$\s*([0-9]+(?:\.[0-9]{1,6})?) / M Tokens Output Price \$\s*(?:0(?:\.0+)?)? / M Tokens",
-        body,
+    # Whitelist the card's exact tariff block, as served since 2026-12-23:
+    # "Max output: Input: $ 0.042 / M Tokens Output: $ / M Tokens". Any other
+    # layout fails closed (the hourly refresh then alerts and keeps the
+    # committed price until it expires), so a redesign needs a human look.
+    tariff = re.compile(
+        r"Max output: Input: \$ (?P<rate>[0-9]+(?:\.[0-9]{1,6})?) / M Tokens"
+        r" Output: \$ (?:0(?:\.0+)? )?/ M Tokens"
     )
-    if not matches or len(set(matches)) != 1 or len(matches) != body.count("Input Price"):
+    matches = tariff.findall(body)
+    # The block must be the card's only price: exactly its two "$" fields and
+    # two per-token units; any other priced field anywhere fails closed:
+    # any currency symbol or code, and any "/ <unit> tokens" or
+    # "per <unit> tokens" rate, however the unit is written.
+    if (len(matches) != 1
+            or len(re.findall(r"[$\u00a2-\u00a5\u20a0-\u20cf]", body)) != 2
+            or re.search(r"(?i)\b(?:usd|cny|rmb|eur|gbp|cents?|dollars?)\b", body)
+            or len(re.findall(r"(?i)(?:/|\bper\b)\s*(?:\S+\s*){0,2}?tokens?\b", body)) != 2):
         raise ValueError("siliconflow: missing or ambiguous Kev-4B tariff")
     rate = int(Decimal(matches[0]) * 1_000_000)
+    if rate != KEV_APPROVED_INPUT_PRICE_PER_M:
+        raise ValueError(
+            f"siliconflow: Kev-4B card shows {rate} per M, approved price is "
+            f"{KEV_APPROVED_INPUT_PRICE_PER_M}; needs price review"
+        )
     if rate <= 0:
         raise ValueError("siliconflow: invalid Kev-4B input price")
     # Same 12-24 hour bound as Drex, without aging out unrelated chat models.

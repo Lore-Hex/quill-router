@@ -38,8 +38,8 @@ source "${SCRIPT_DIR}/deploy_mutex.sh"
 # shellcheck source=scripts/deploy/_cloud_run_revision_probe.sh
 source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
 # The fast path's workspace lists (TR_FASTPATH_PILOT_WORKSPACES, empty in all
-# mode, TR_FASTPATH_PILOT_EXCLUDE, and whose settles are marked), shared with
-# the enabler job's script.
+# mode, TR_FASTPATH_PILOT_EXCLUDE, and whose settles and heartbeats are
+# marked), shared with the enabler job's script.
 # shellcheck source=scripts/deploy/fastpath_lists.sh
 source "${SCRIPT_DIR}/fastpath_lists.sh"
 # Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
@@ -163,6 +163,9 @@ SECRET_ENVS=(
   "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
+  # Existing codes must stay readable even when new purchases are paused.
+  # Pin the keyring across all issuing regions; see docs/gift-cards.md.
+  "TR_GIFT_CARD_SECRET=trustedrouter-gift-card-keyring:1"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
   # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
   # are added by hand, and presence is checked before the mutex above.
@@ -541,6 +544,7 @@ ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_GIFT_CARD_SALES_ENABLED=true"
   "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
   # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in
@@ -924,9 +928,11 @@ ENV_VARS=(
   # (fastpath_front_door_timeout_seconds, 1.5 s). It needs
   # TR_FASTPATH_HEARTBEAT_FIELDS above. On once every node and the load
   # generator run 0be5c34b0 (#3717) or later, which take both members: an older
-  # node refuses them. Way back: false here and in
-  # tests/test_fastpath_streams_cohort.py together, deployed in every region,
-  # before any node goes back below 0be5c34b0.
+  # node refuses them. Way back: TR_FASTPATH_MARKED_HEARTBEATS below goes off
+  # first (a router refuses to start with it on and this off); then false here
+  # and in the tests that hold it (tests/test_fastpath_streams_cohort.py,
+  # tests/test_fastpath_lists.py) together, deployed in every region, before
+  # any node goes back below 0be5c34b0.
   "TR_FASTPATH_HEARTBEAT_RULES=true"
   # A leased settle sends its full record and where it came from, which the
   # record comparer holds to the rows Python writes (step 7 of
@@ -949,6 +955,27 @@ ENV_VARS=(
   "TR_FASTPATH_SETTLE_FOLLOWUPS=true"
   "TR_FASTPATH_SETTLE_MARK_WORKSPACES=${TR_FASTPATH_SETTLE_MARK_WORKSPACES}"
   "TR_FASTPATH_SETTLE_MARK_PERCENT=${TR_FASTPATH_SETTLE_MARK_PERCENT}"
+  # Step 12 of the same design: leased streams of the workspaces that the
+  # heartbeat mark lists name carry the second mark at admission, but for the
+  # hundredth held back at step 12 (and step 8's own held-back hundredth,
+  # which has neither mark), so their heartbeats live in the lease instead of
+  # the row; Python sends X-TR-Heartbeat-Refusal-By on heartbeat
+  # refusals, and second-marked reservations expire past the longest stream.
+  # On before anything is second-marked, and marks nobody itself. It waits for every
+  # node and the load generator to run the release with step 12's readers
+  # (fastpath_heartbeat_mark_workspaces and fastpath_heartbeat_mark_percent in
+  # the edge policy, and SettleOf.Endpoint on /v1/settle; f2d71bb2e, #3802, or
+  # later), for TR_FASTPATH_HEARTBEAT_RULES above, and for
+  # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
+  # settings. Way back: empty the second-mark list and set the percent to 0
+  # first, wait for every live second-marked stream to finish (up to 2 h 20
+  # min), then set this literal to false here and in the tests that hold it
+  # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
+  # together, and deploy every region before any node goes back below that
+  # release. While nobody has been second-marked, the wait is none.
+  "TR_FASTPATH_MARKED_HEARTBEATS=true"
+  "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
+  "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
   # and compares the two. It answers none: TR_FASTPATH_EDGE_SETTLE_WORKSPACES and

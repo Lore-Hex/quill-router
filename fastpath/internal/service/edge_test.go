@@ -7,12 +7,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -904,10 +906,11 @@ func TestAProcessStopsWhileTheDecideShadowFollowsARequest(t *testing.T) {
 }
 
 type servicePipeListener struct {
-	addr   net.Addr
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
+	addr    net.Addr
+	conns   chan net.Conn
+	closed  chan struct{}
+	once    sync.Once
+	accepts atomic.Int64
 }
 
 func newServicePipeListener(port int) *servicePipeListener {
@@ -919,6 +922,7 @@ func newServicePipeListener(port int) *servicePipeListener {
 }
 
 func (l *servicePipeListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
 	select {
 	case c := <-l.conns:
 		return c, nil
@@ -2348,5 +2352,1809 @@ func TestServiceShutdownHeartbeatOrderAndZeroDrainBudget(t *testing.T) {
 			t.Fatalf("settleDrainBound(FailStop, FailStop) = %v, want 0", got)
 		}
 		runCase(t, FailStop, 19113)
+	})
+}
+
+type serviceHeldFinalWriteConn struct {
+	net.Conn
+	delay          time.Duration
+	preFinalWrites *atomic.Int32
+	heldCount      *atomic.Int32
+}
+
+func (c *serviceHeldFinalWriteConn) Write(p []byte) (int, error) {
+	if bytes.HasSuffix(p, []byte("0\r\n\r\n")) {
+		c.heldCount.Add(1)
+		time.Sleep(c.delay)
+	} else {
+		c.preFinalWrites.Add(1)
+	}
+	return c.Conn.Write(p)
+}
+
+func TestServiceEdgeTransportTimesFinalFlushAndDisablesHTTP2(t *testing.T) {
+	t.Run("held_final_flush_lands_in_added_not_python", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upLn := newServicePipeListener(19121)
+			upSrv := &httptest.Server{
+				Listener: upLn,
+				Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					time.Sleep(20 * time.Millisecond)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				})},
+			}
+			upSrv.Start()
+			t.Cleanup(upSrv.Close)
+
+			var preFinalWrites, heldCount atomic.Int32
+			edgeLn := newServicePipeListener(19122)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: upSrv.URL,
+				Token:    "token-1",
+			}
+			cfg.edgeDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := upLn.dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &serviceHeldFinalWriteConn{
+					Conn:           c,
+					delay:          80 * time.Millisecond,
+					preFinalWrites: &preFinalWrites,
+					heldCount:      &heldCount,
+				}, nil
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Logf = func(string, ...any) {}
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+			p := <-started
+			<-p.armed
+			e := <-made
+			synctest.Wait()
+
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Send a body over 4 KB chunked so earlier bytes flush before
+			// WroteRequest and the terminating 0\r\n\r\n flushes after it.
+			largeBody := `{"pad":"` + strings.Repeat("a", 5000) + `"}`
+			for _, path := range []string{"/internal/gateway/settle", "/internal/gateway/heartbeat"} {
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+path,
+					io.NopCloser(strings.NewReader(largeBody)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.ContentLength = -1
+				req.Header.Set(edge.TokenHeader, "token-1")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+			synctest.Wait()
+
+			if preFinalWrites.Load() < 2 || heldCount.Load() != 2 {
+				t.Fatalf("writes before final=%d held final=%d, want >=2 and 2",
+					preFinalWrites.Load(), heldCount.Load())
+			}
+			if c := e.SettlePassCounts(); c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("settle counts with held final flush: %+v, want le_100ms=1", c)
+			}
+			if c := e.HeartbeatPassCounts(); c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("heartbeat counts with held final flush: %+v, want le_100ms=1", c)
+			}
+		})
+	})
+
+	t.Run("default_service_transport_disables_http2", func(t *testing.T) {
+		offeredCh := make(chan []string, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.EnableHTTP2 = true
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.TLS = &tls.Config{
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				select {
+				case offeredCh <- slices.Clone(hello.SupportedProtos):
+				default:
+				}
+				return nil, errors.New("stop after ClientHello")
+			},
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		edgeLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured := make(chan *http.Transport, 1)
+		oldNew := newEdge
+		t.Cleanup(func() { newEdge = oldNew })
+		newEdge = func(c edge.Config) (*edge.Edge, error) {
+			tr, ok := c.Transport.(*http.Transport)
+			if !ok {
+				return nil, fmt.Errorf("service edge transport is %T, want *http.Transport", c.Transport)
+			}
+			captured <- tr
+			return nil, errors.New("stop after capturing transport")
+		}
+
+		cfg := Defaults()
+		cfg.Edge = EdgeConfig{
+			Address:  edgeLn.Addr().String(),
+			Listener: edgeLn,
+			Upstream: srv.URL,
+			Token:    "token-1",
+		}
+		p := &parts{}
+		_ = p.edge(cfg, &store.Store{})
+
+		tr := <-captured
+		defer tr.CloseIdleConnections()
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		select {
+		case offered := <-offeredCh:
+			if slices.Contains(offered, "h2") {
+				t.Fatalf("service edge transport offered h2 in TLS ALPN: %v", offered)
+			}
+		default:
+			t.Fatalf("TLS server saw no ClientHello (RoundTrip err=%v)", err)
+		}
+		if tr.TLSNextProto["h2"] != nil {
+			t.Fatalf("service edge transport registered h2 in TLSNextProto after RoundTrip")
+		}
+	})
+}
+
+func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *testing.T) {
+	const (
+		authTotalPrefix   = "fastpath edge pass total: "
+		settleTotalPrefix = "fastpath edge settle pass total: "
+		hbTotalPrefix     = "fastpath edge heartbeat pass total: "
+	)
+	zeroTotals := `{"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+		`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
+
+	t.Run("queued_settle_with_refused_dial_waits_for_all_zero_start_lines", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			now := startedAt
+			getClock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setClock := func(ts time.Time) {
+				clockMu.Lock()
+				now = ts
+				clockMu.Unlock()
+			}
+
+			prefixes := []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix}
+			entered := make([]chan struct{}, len(prefixes))
+			release := make([]chan struct{}, len(prefixes))
+			unblock := make([]func(), len(prefixes))
+			blockOnce := make([]sync.Once, len(prefixes))
+			for i := range prefixes {
+				entered[i] = make(chan struct{})
+				release[i] = make(chan struct{})
+				ch := release[i]
+				unblock[i] = sync.OnceFunc(func() { close(ch) })
+			}
+			unblockAll := func() {
+				for _, fn := range unblock {
+					fn()
+				}
+			}
+			defer unblockAll()
+
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				line := fmt.Sprintf(format, args...)
+				for i, prefix := range prefixes {
+					if strings.HasPrefix(line, prefix) && strings.Contains(line, " last=0 ") {
+						blockOnce[i].Do(func() {
+							close(entered[i])
+							<-release[i]
+						})
+						break
+					}
+				}
+				logMu.Lock()
+				lines = append(lines, line)
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19131)
+			cfg := Defaults()
+			// Leave SnapshotURL and PolicyURL empty so Settles and Heartbeats
+			// configs are both nil.
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = getClock
+			cfg.edgeDial = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockAll()
+				cancel()
+				_ = edgeLn.Close()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			e := <-made
+			<-entered[0]
+
+			// Queue a settle request on edgeLn while the start lines are still
+			// blocked. Release each timer's start write one by one and verify
+			// the server does not accept or serve until the last is written.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
+			go func() {
+				defer close(reqDone)
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
+
+			var releasedAt time.Time
+			for i, prefix := range prefixes {
+				<-entered[i]
+				synctest.Wait()
+				if n := edgeLn.accepts.Load(); n != 0 {
+					t.Fatalf("edge listener accepted %d times while %q start write was still blocked", n, prefix)
+				}
+				select {
+				case code := <-settleStatus:
+					t.Fatalf("queued settle completed with status %d while %q start write was still blocked", code, prefix)
+				case err := <-settleErr:
+					t.Fatalf("queued settle errored while %q start write was still blocked: %v", prefix, err)
+				default:
+				}
+				if c := e.SettlePassCounts(); c.Passes != 0 {
+					t.Fatalf("settle pass ran while %q start write was still blocked: %+v", prefix, c)
+				}
+				if i == len(prefixes)-1 {
+					setClock(time.UnixMilli(1_788_307_141_000).UTC())
+					releasedAt = time.Now()
+				}
+				unblock[i]()
+			}
+
+			select {
+			case code := <-settleStatus:
+				if code != http.StatusBadGateway {
+					t.Fatalf("queued settle status = %d, want 502", code)
+				}
+			case err := <-settleErr:
+				t.Fatalf("queued settle error: %v", err)
+			}
+			<-reqDone
+			if waited := time.Since(releasedAt); waited != 0 {
+				t.Fatalf("serving waited %v after releasing final start write, want 0", waited)
+			}
+
+			setClock(time.UnixMilli(1_788_307_142_000).UTC())
+			cancel()
+			<-done
+			if runErr != nil {
+				t.Fatalf("service lifecycle error = %v, want nil", runErr)
+			}
+
+			for _, prefix := range prefixes {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line = %s, want all-zero start line at 1788307140000", prefix, got[0])
+				}
+				if !strings.Contains(got[1], " last=1 ") {
+					t.Fatalf("%q final line = %s, want last=1", prefix, got[1])
+				}
+			}
+			settleLines := linesWith(settleTotalPrefix)
+			if !strings.Contains(settleLines[1], `"passes":1,"aborted":0,"cut":1,`) ||
+				!strings.Contains(settleLines[1], `"status":{"none":1}}`) {
+				t.Fatalf("settle final line = %s, want passes=1 cut=1 status none=1", settleLines[1])
+			}
+		})
+	})
+
+	t.Run("cancelled_before_start_still_writes_all_zero_start_lines_without_serving", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				logMu.Lock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19132)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			// Queue a settle request before lifecycle starts so any Accept
+			// call on edgeLn is observed.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
+			go func() {
+				defer close(reqDone)
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
+			synctest.Wait()
+
+			// Cancel the lifecycle context before p.edge starts its workers.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := lifecycle(ctx, func(p *parts) {
+				p.failStop = FailStop
+				if err := p.edge(cfg, &store.Store{}); err != nil {
+					p.startFailed(ctx, err)
+				}
+			})
+			if err != nil {
+				t.Fatalf("cancelled lifecycle error = %v, want nil", err)
+			}
+			<-reqDone
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times on early cancel, want 0", n)
+			}
+			select {
+			case code := <-settleStatus:
+				t.Fatalf("queued settle was served with status %d on early cancel", code)
+			case reqErr := <-settleErr:
+				if !errors.Is(reqErr, net.ErrClosed) {
+					t.Fatalf("queued settle error = %v, want net.ErrClosed", reqErr)
+				}
+			}
+
+			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines on early cancel = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line on early cancel = %s, want all-zero start line", prefix, got[0])
+				}
+				if !strings.Contains(got[1], "started_ms=1788307140000 last=1 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q final line on early cancel = %s, want all-zero last=1 line", prefix, got[1])
+				}
+			}
+		})
+	})
+
+	// A start line whose write never returns holds the edge from serving, so
+	// it fails the process under StartStall. The edge's lines go to the
+	// process's standard error, as the exit's own line does, so the write is
+	// held there: once it stops draining, nothing written to it returns, and
+	// the exit FailStop arms still comes, failStopLogWait after it.
+	t.Run("a_start_line_write_that_never_returns_fails_the_process", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			edgeLn := newServicePipeListener(19134)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				300*time.Millisecond
+
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			started := make(chan *parts, 1)
+			began := time.Now()
+			go func() {
+				defer close(finished)
+				done <- lifecycle(context.Background(), func(p *parts) {
+					p.exit, p.failStop = cfg.Exit, cfg.failStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(p.caller, err)
+					}
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				stderr.open()
+				_ = edgeLn.Close()
+				<-finished
+			})
+			p := <-started
+			failed := func() error {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.err
+			}
+
+			time.Sleep(300*time.Millisecond - 1)
+			synctest.Wait()
+			if err := failed(); err != nil {
+				t.Fatalf("failed after %v, before its StartStall: %v", time.Since(began), err)
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			if err := failed(); !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("after its StartStall, the process's failure is %v, want ErrStartStalled", err)
+			}
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+
+			const exitAt = 400*time.Millisecond + failStopLogWait
+			time.Sleep(exitAt - time.Since(began) - 1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				t.Fatalf("exited early with %d after %v, want %v", code, time.Since(began), exitAt)
+			default:
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				if code != 1 || time.Since(began) != exitAt {
+					t.Fatalf("exited with %d after %v, want 1 after %v", code, time.Since(began), exitAt)
+				}
+			default:
+				t.Fatal("the process did not exit while its standard error did not drain")
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times before its start lines were written", n)
+			}
+			stderr.open()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrStartStalled) {
+					t.Fatalf("a start line that never returned: %v, want ErrStartStalled", err)
+				}
+			default:
+				t.Fatal("the process did not finish after its standard error drained")
+			}
+		})
+	})
+
+	// A process that systemd begins stopping stops waiting for its start
+	// lines at once, and is not failed for one still being written, however
+	// long the hand-off keeps its parts running.
+	t.Run("leaving_while_a_start_line_is_written_does_not_fail_the_process", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			inStartWrite := make(chan struct{})
+			var blockOnce sync.Once
+			releaseStart := make(chan struct{})
+			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+			defer unblockStart()
+			inHandoff := make(chan struct{})
+			releaseHandoff := make(chan struct{})
+			unblockHandoff := sync.OnceFunc(func() { close(releaseHandoff) })
+			defer unblockHandoff()
+
+			logf := func(format string, args ...any) {
+				if strings.HasPrefix(fmt.Sprintf(format, args...), authTotalPrefix) {
+					blockOnce.Do(func() {
+						close(inStartWrite)
+						<-releaseStart
+					})
+				}
+			}
+			edgeLn := newServicePipeListener(19135)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				300*time.Millisecond
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.exit, p.failStop = cfg.Exit, cfg.failStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					p.whenLeaving(func() {
+						close(inHandoff)
+						<-releaseHandoff
+					})
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockStart()
+				unblockHandoff()
+				cancel()
+				_ = edgeLn.Close()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			<-inStartWrite
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+			<-inHandoff
+			synctest.Wait()
+			if p.ctx.Err() != nil {
+				t.Fatalf("parts context ended before the hand-off finished: %v", p.ctx.Err())
+			}
+			select {
+			case <-edgeLn.closed:
+			default:
+				t.Fatal("the edge still waited for its start lines once systemd began stopping it")
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a process leaving while a start line was written failed: %v", err)
+			}
+			select {
+			case code := <-exited:
+				t.Fatalf("a process leaving while a start line was written exited with %d", code)
+			default:
+			}
+			unblockStart()
+			unblockHandoff()
+			<-done
+			if runErr != nil {
+				t.Fatalf("lifecycle = %v, want nil", runErr)
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times while leaving", n)
+			}
+		})
+	})
+
+	t.Run("cancelled_during_handoff_before_start_lines_finish_never_accepts", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			inStartWrite := make(chan struct{})
+			var blockOnce sync.Once
+			releaseStart := make(chan struct{})
+			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+			defer unblockStart()
+
+			inHandoff := make(chan struct{})
+			releaseHandoff := make(chan struct{})
+			unblockHandoff := sync.OnceFunc(func() { close(releaseHandoff) })
+			defer unblockHandoff()
+
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				line := fmt.Sprintf(format, args...)
+				if strings.HasPrefix(line, authTotalPrefix) && strings.Contains(line, " last=0 ") {
+					blockOnce.Do(func() {
+						close(inStartWrite)
+						<-releaseStart
+					})
+				}
+				logMu.Lock()
+				lines = append(lines, line)
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19133)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.edgeDial = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					p.whenLeaving(func() {
+						close(inHandoff)
+						<-releaseHandoff
+					})
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockStart()
+				unblockHandoff()
+				cancel()
+				_ = edgeLn.Close()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			e := <-made
+			<-inStartWrite
+
+			// Queue a settle request while the start write is blocked.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
+			go func() {
+				defer close(reqDone)
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
+			synctest.Wait()
+
+			// Cancel lifecycle's caller and wait until leaving handoff holds
+			// p.ctx live while p.caller is already done.
+			cancel()
+			<-inHandoff
+			if p.caller.Err() == nil {
+				t.Fatal("lifecycle caller context is still live during handoff")
+			}
+			if p.ctx.Err() != nil {
+				t.Fatalf("parts context ended before handoff finished: %v", p.ctx.Err())
+			}
+
+			// Release the blocked start write during handoff. The edge must not
+			// call Serve or accept the queued settle.
+			unblockStart()
+			synctest.Wait()
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times after caller cancellation during handoff, want 0", n)
+			}
+			select {
+			case code := <-settleStatus:
+				t.Fatalf("queued settle was served with status %d after caller cancellation during handoff", code)
+			case reqErr := <-settleErr:
+				if !errors.Is(reqErr, net.ErrClosed) {
+					t.Fatalf("queued settle error = %v, want net.ErrClosed", reqErr)
+				}
+			}
+			<-reqDone
+			if c := e.SettlePassCounts(); c.Passes != 0 {
+				t.Fatalf("settle pass ran after caller cancellation during handoff: %+v", c)
+			}
+
+			unblockHandoff()
+			<-done
+			if runErr != nil {
+				t.Fatalf("service lifecycle error = %v, want nil", runErr)
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times in total, want 0", n)
+			}
+
+			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line = %s, want all-zero start line", prefix, got[0])
+				}
+				if !strings.Contains(got[1], "started_ms=1788307140000 last=1 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q final line = %s, want all-zero last=1 line", prefix, got[1])
+				}
+			}
+		})
+	})
+}
+
+// stuckLog stands for a process's standard error that stops draining once
+// a start line reaches it: that write and every one after it wait until it
+// is opened.
+type stuckLog struct {
+	mu      sync.Mutex
+	stuck   bool
+	written int
+	release chan struct{}
+	opened  sync.Once
+}
+
+func (w *stuckLog) Write(b []byte) (int, error) {
+	isTotal := strings.Contains(string(b), " pass total: ")
+	w.mu.Lock()
+	if isTotal {
+		w.stuck = true
+	}
+	stuck := w.stuck
+	w.mu.Unlock()
+	if stuck {
+		<-w.release
+	}
+	if isTotal {
+		w.mu.Lock()
+		w.written++
+		w.mu.Unlock()
+	}
+	return len(b), nil
+}
+
+func (w *stuckLog) isStuck() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stuck
+}
+
+func (w *stuckLog) writtenCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written
+}
+
+func (w *stuckLog) open() { w.opened.Do(func() { close(w.release) }) }
+
+// recordingRing is the ring's store for start-line ordering tests: it records
+// each joined row, runs an optional hook on Join, and holds Members until its
+// context ends so start stops cleanly once the join is checked.
+type recordingRing struct {
+	mu     sync.Mutex
+	rows   map[string][]string
+	joined chan string
+	onJoin func(address string)
+}
+
+func (r *recordingRing) Join(_ context.Context, address string, roles []string) (int64, time.Time, error) {
+	if r.onJoin != nil {
+		r.onJoin(address)
+	}
+	r.mu.Lock()
+	if r.rows == nil {
+		r.rows = map[string][]string{}
+	}
+	r.rows[address] = slices.Clone(roles)
+	r.mu.Unlock()
+	if r.joined != nil {
+		select {
+		case r.joined <- address:
+		default:
+		}
+	}
+	return 1, time.Now(), nil
+}
+
+func (r *recordingRing) Heartbeat(context.Context, string, int64, string) (bool, time.Time, error) {
+	return true, time.Now(), nil
+}
+
+func (r *recordingRing) Members(ctx context.Context) ([]store.Member, time.Time, error) {
+	<-ctx.Done()
+	return nil, time.Time{}, ctx.Err()
+}
+
+func (r *recordingRing) hasRow(address string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.rows[address]
+	return ok
+}
+
+// TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing: start waits for the
+// edge's pass totals start lines before admission takes the node's ring row,
+// a node with an edge that comes to its ring join only after a quarter of the
+// parts' StartStall fails there, and the wait ends without joining or failing
+// when systemd stops the process.
+func TestStartWaitsForTheEdgesStartLinesBeforeJoiningTheRing(t *testing.T) {
+	t.Run("start_line_write_that_never_returns_takes_no_ring_row_and_fails", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19136)
+			edgeLn := newServicePipeListener(19137)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			// Making the edge takes 100 ms, so the parts' StartStall, armed
+			// before it, ends 100 ms before the edge's own: the failure at
+			// 1200 ms is the parts' watchdog's.
+			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				1200*time.Millisecond
+
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			started := make(chan *parts, 1)
+			began := time.Now()
+			go func() {
+				defer close(finished)
+				done <- lifecycle(context.Background(), func(p *parts) {
+					started <- p
+					p.start(p.caller, cfg, Clients{}, &store.Store{}, nil, nil)
+				})
+			}()
+			t.Cleanup(func() {
+				stderr.open()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-finished
+			})
+			p := <-started
+			failed := func() error {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.err
+			}
+
+			time.Sleep(1200*time.Millisecond - 1)
+			synctest.Wait()
+			if err := failed(); err != nil {
+				t.Fatalf("failed after %v, before its StartStall: %v", time.Since(began), err)
+			}
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row before its start lines were written")
+			}
+			select {
+			case <-p.armed:
+				t.Fatal("start returned before its start lines were written or StartStall fired")
+			default:
+			}
+
+			time.Sleep(1)
+			synctest.Wait()
+			if err := failed(); !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("after its StartStall, the process's failure is %v, want ErrStartStalled", err)
+			}
+			select {
+			case <-p.armed:
+			default:
+				t.Fatal("start stayed blocked after StartStall ended the parts context")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after StartStall fired")
+			}
+
+			const exitAt = 1300*time.Millisecond + failStopLogWait
+			time.Sleep(exitAt - time.Since(began) - 1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				t.Fatalf("exited early with %d after %v, want %v", code, time.Since(began), exitAt)
+			default:
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			select {
+			case code := <-exited:
+				if code != 1 || time.Since(began) != exitAt {
+					t.Fatalf("exited with %d after %v, want 1 after %v", code, time.Since(began), exitAt)
+				}
+			default:
+				t.Fatal("the process did not exit while its standard error did not drain")
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times before its start lines were written", n)
+			}
+
+			stderr.open()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrStartStalled) {
+					t.Fatalf("a start line that never returned: %v, want ErrStartStalled", err)
+				}
+			default:
+				t.Fatal("the process did not finish after its standard error drained")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after its standard error drained")
+			}
+		})
+	})
+
+	t.Run("ring_row_is_taken_only_after_the_start_lines_are_written", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19138)
+			edgeLn := newServicePipeListener(19139)
+			var (
+				edgeStarted        <-chan struct{}
+				joinedAfterStarted bool
+				joinedAfterLines   int
+			)
+			ring := &recordingRing{
+				joined: make(chan string, 1),
+				onJoin: func(string) {
+					joinedAfterLines = stderr.writtenCount()
+					select {
+					case <-edgeStarted:
+						joinedAfterStarted = true
+					default:
+					}
+				},
+			}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.edgeMade = func(e *edge.Edge) { edgeStarted = e.PassTotalsStarted() }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			cfg.startStall = 1200 * time.Millisecond
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			started := make(chan *parts, 1)
+			go func() {
+				defer close(finished)
+				done <- lifecycle(ctx, func(p *parts) {
+					started <- p
+					p.start(p.caller, cfg, Clients{}, &store.Store{}, nil, nil)
+				})
+			}()
+			t.Cleanup(func() {
+				stderr.open()
+				cancel()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-finished
+			})
+			<-started
+
+			synctest.Wait()
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row while the first start line was still held")
+			}
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row before the first start line was released")
+			}
+			select {
+			case addr := <-ring.joined:
+				t.Fatalf("the node joined as %s while the first start line was held", addr)
+			default:
+			}
+
+			releasedAt := time.Now()
+			stderr.open()
+			synctest.Wait()
+			select {
+			case addr := <-ring.joined:
+				if addr != cfg.Address {
+					t.Fatalf("joined as %q, want %q", addr, cfg.Address)
+				}
+			default:
+				t.Fatal("the node did not take its ring row after the start lines were written")
+			}
+			if took := time.Since(releasedAt); took != 0 {
+				t.Fatalf("joining waited %v after the start lines were released, want 0", took)
+			}
+			if !ring.hasRow(cfg.Address) {
+				t.Fatal("the node's ring row is missing after joining")
+			}
+			if !joinedAfterStarted {
+				t.Fatal("the node joined before PassTotalsStarted closed")
+			}
+			if joinedAfterLines != 3 {
+				t.Fatalf("the node joined after %d start lines, want 3", joinedAfterLines)
+			}
+
+			cancel()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("lifecycle = %v, want nil", err)
+				}
+			default:
+				t.Fatal("the process did not stop after cancellation")
+			}
+		})
+	})
+
+	t.Run("systemd_stop_while_start_lines_are_held_fails_nothing_and_takes_no_ring_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19140)
+			edgeLn := newServicePipeListener(19141)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			exited := make(chan int, 2)
+			cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+				1200*time.Millisecond
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			started := make(chan *parts, 1)
+			go func() {
+				defer close(finished)
+				done <- lifecycle(ctx, func(p *parts) {
+					started <- p
+					p.start(p.caller, cfg, Clients{}, &store.Store{}, nil, nil)
+				})
+			}()
+			t.Cleanup(func() {
+				stderr.open()
+				cancel()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-finished
+			})
+			p := <-started
+
+			synctest.Wait()
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row while the start lines were held")
+			}
+
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+			synctest.Wait()
+			if p.ctx.Err() == nil {
+				t.Fatal("the parts context stayed live after systemd stopped the process")
+			}
+			select {
+			case <-edgeLn.closed:
+			default:
+				t.Fatal("the edge kept waiting for its start lines after systemd stopped the process")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after systemd stopped the process")
+			}
+
+			// Past the lines' limit and the parts' StartStall.
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("stopping while start lines were held failed the process: %v", err)
+			}
+			select {
+			case code := <-exited:
+				t.Fatalf("stopping while start lines were held exited with %d", code)
+			default:
+			}
+
+			stderr.open()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("lifecycle = %v, want nil", err)
+				}
+			default:
+				t.Fatal("the process did not stop after its standard error drained")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after its standard error drained")
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times while stopping", n)
+			}
+		})
+	})
+
+	t.Run("caller_stopped_with_live_parts_context_takes_no_ring_row_and_fails_nothing", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19142)
+			edgeLn := newServicePipeListener(19143)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			p := &parts{caller: callerCtx, armed: make(chan struct{})}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+			waitOnce := sync.OnceFunc(p.wait)
+
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				stderr.open()
+				p.cancel()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-startDone
+				waitOnce()
+			})
+
+			// The caller ends while a start-line write is held, the parts'
+			// context still live.
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+			select {
+			case <-startDone:
+				t.Fatal("start returned before its start lines were written or the caller ended")
+			default:
+			}
+			stoppedAt := time.Now()
+			cancelCaller()
+			synctest.Wait()
+			select {
+			case <-startDone:
+			default:
+				t.Fatal("start kept waiting for its start lines after the caller ended")
+			}
+			if took := time.Since(stoppedAt); took != 0 {
+				t.Fatalf("start returned %v after the caller ended, want 0", took)
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row though the caller had ended")
+			}
+
+			// Past the lines' limit and the parts' StartStall: the watchdog
+			// was stopped as start returned, so it neither failed the process
+			// nor ended its parts.
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("start failed a process whose caller had ended: %v", err)
+			}
+			if p.ctx.Err() != nil {
+				t.Fatal("the parts' StartStall ended the parts after start had returned")
+			}
+
+			stderr.open()
+			p.cancel()
+			waitOnce()
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after its standard error drained")
+			}
+		})
+	})
+
+	t.Run("lines_that_come_late_take_no_ring_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19148)
+			edgeLn := newServicePipeListener(19149)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			// Lines that come at 301 ms, past a quarter of the parts'
+			// StartStall, leave the node late for its ring join (the exact
+			// quarter is the join subtests'); the parts' watchdog is not due
+			// until 1200 ms, nor the edge's own wait until 1300 ms, so what
+			// fails the process then is start.
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+			cfg.edgeMade = func(*edge.Edge) { time.Sleep(100 * time.Millisecond) }
+
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			p := &parts{caller: callerCtx, armed: make(chan struct{})}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				stderr.open()
+				p.cancel()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-startDone
+				p.wait()
+			})
+
+			time.Sleep(301 * time.Millisecond)
+			stderr.open()
+			synctest.Wait()
+			select {
+			case <-startDone:
+			default:
+				t.Fatal("start did not return once it was late for its ring join")
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row with lines that came late")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("start's failure is %v, want ErrStartStalled", err)
+			}
+		})
+	})
+
+	// startWithLinesWritten runs start with its start lines written at once,
+	// waited run as start's wait for them ends (given the caller's cancel)
+	// and listening, when set, in admission's listen, and returns the ring,
+	// the parts, the config and start's end.
+	startWithLinesWritten := func(t *testing.T, ids [2]int, waited func(cancel context.CancelFunc), listening func()) (*recordingRing, *parts, Config, <-chan struct{}) {
+		saved := log.Writer()
+		log.SetOutput(io.Discard)
+		t.Cleanup(func() { log.SetOutput(saved) })
+		admLn := newServicePipeListener(ids[0])
+		edgeLn := newServicePipeListener(ids[1])
+		ring := &recordingRing{}
+		cfg := Defaults()
+		cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+		cfg.Edge = EdgeConfig{
+			Address:  edgeLn.Addr().String(),
+			Listener: edgeLn,
+			Upstream: "http://python.internal",
+			Token:    "token-1",
+		}
+		cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
+		cfg.warm = func() error { return nil }
+		cfg.ringStore = ring
+		cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+		callerCtx, cancelCaller := context.WithCancel(context.Background())
+		cfg.edgeLinesWaited = func() { waited(cancelCaller) }
+		if listening != nil {
+			cfg.Listener = nil
+			cfg.listen = func(string, string) (net.Listener, error) {
+				listening()
+				return admLn, nil
+			}
+		}
+		p := &parts{caller: callerCtx, armed: make(chan struct{})}
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+		startDone := make(chan struct{})
+		go func() {
+			defer close(startDone)
+			p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+		}()
+		t.Cleanup(func() {
+			cancelCaller()
+			p.cancel()
+			_ = edgeLn.Close()
+			_ = admLn.Close()
+			<-startDone
+			p.wait()
+		})
+		return ring, p, cfg, startDone
+	}
+
+	t.Run("a_stop_as_the_start_lines_are_written_takes_no_ring_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19144, 19145}, func(cancel context.CancelFunc) { cancel() }, nil)
+			<-done
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row though the caller ended as its start lines were written")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a stop as the start lines were written failed the process: %v", err)
+			}
+		})
+	})
+
+	t.Run("a_node_late_for_its_ring_join_takes_no_ring_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			// Held in admission's listen, after its lines are written, past a
+			// quarter of the parts' StartStall (300 ms of 1200 ms), the node
+			// fails before its join rather than taking its row. Making the
+			// edge takes a little fake time, so the hold is to an instant,
+			// 300 ms after start began.
+			began := time.Now()
+			joinBy := began.Add(300 * time.Millisecond)
+			ring, p, cfg, done := startWithLinesWritten(t, [2]int{19150, 19151}, func(context.CancelFunc) {}, func() {
+				time.Sleep(time.Until(joinBy))
+			})
+			time.Sleep(time.Until(joinBy))
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Fatal("start did not return once it was late for its ring join")
+			}
+			if took := time.Since(began); took != 300*time.Millisecond {
+				t.Fatalf("start returned after %v, want 300ms", took)
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row though it was late for its join")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("start's failure is %v, want ErrStartStalled", err)
+			}
+		})
+	})
+
+	t.Run("a_node_in_time_for_its_ring_join_takes_its_row", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			justInTime := time.Now().Add(300*time.Millisecond - 1)
+			ring, p, cfg, _ := startWithLinesWritten(t, [2]int{19152, 19153}, func(context.CancelFunc) {}, func() {
+				time.Sleep(time.Until(justInTime))
+			})
+			// The test ring's read of the members waits for its context, so
+			// the start goes no further; the join is what is looked at.
+			time.Sleep(time.Until(justInTime))
+			synctest.Wait()
+			if !ring.hasRow(cfg.Address) {
+				t.Fatal("the node took no ring row though it reached its join in time")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a node in time for its join failed: %v", err)
+			}
+		})
+	})
+
+	t.Run("an_admission_node_without_an_edge_has_no_join_limit", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			// A node with no edge waits for no lines, so a listen that takes
+			// half its StartStall (600 ms of 1200 ms) leaves it time to join.
+			saved := log.Writer()
+			log.SetOutput(io.Discard)
+			t.Cleanup(func() { log.SetOutput(saved) })
+			admLn := newServicePipeListener(19156)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address = true, false, admLn.Addr().String()
+			cfg.listen = func(string, string) (net.Listener, error) {
+				time.Sleep(600 * time.Millisecond)
+				return admLn, nil
+			}
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			p := &parts{caller: callerCtx, armed: make(chan struct{})}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				p.cancel()
+				_ = admLn.Close()
+				<-startDone
+				p.wait()
+			})
+			// The test ring's read of the members waits for its context, so
+			// the start goes no further; the join is what is looked at.
+			time.Sleep(600 * time.Millisecond)
+			synctest.Wait()
+			if !ring.hasRow(cfg.Address) {
+				t.Fatal("a node with no edge took no ring row after a slow listen")
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if err != nil {
+				t.Fatalf("a node with no edge failed after a slow listen: %v", err)
+			}
+		})
+	})
+
+	t.Run("another_parts_failure_while_the_lines_are_held_ends_the_start", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			stderr := &stuckLog{release: make(chan struct{})}
+			saved := log.Writer()
+			log.SetOutput(stderr)
+			t.Cleanup(func() { log.SetOutput(saved) })
+
+			admLn := newServicePipeListener(19154)
+			edgeLn := newServicePipeListener(19155)
+			ring := &recordingRing{}
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor, cfg.Address, cfg.Listener = true, false, admLn.Addr().String(), admLn
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return time.UnixMilli(1_788_307_140_000).UTC() }
+			cfg.warm = func() error { return nil }
+			cfg.ringStore = ring
+			cfg.failStop, cfg.startStall = 100*time.Millisecond, 1200*time.Millisecond
+
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			p := &parts{caller: callerCtx, armed: make(chan struct{})}
+			p.ctx, p.cancel = context.WithCancel(context.Background())
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				p.start(callerCtx, cfg, Clients{}, &store.Store{}, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				stderr.open()
+				p.cancel()
+				_ = edgeLn.Close()
+				_ = admLn.Close()
+				<-startDone
+				p.wait()
+			})
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			if !stderr.isStuck() {
+				t.Fatal("no start line reached the process's standard error")
+			}
+			errOther := errors.New("another part failed")
+			failedAt := time.Now()
+			p.fail(errOther)
+			synctest.Wait()
+			select {
+			case <-startDone:
+			default:
+				t.Fatal("start kept waiting for its start lines after another part failed")
+			}
+			if took := time.Since(failedAt); took != 0 {
+				t.Fatalf("start returned %v after another part failed, want 0", took)
+			}
+			p.mu.Lock()
+			err := p.err
+			p.mu.Unlock()
+			if !errors.Is(err, errOther) {
+				t.Fatalf("the process's failure is %v, want the other part's", err)
+			}
+			if ring.hasRow(cfg.Address) {
+				t.Fatal("the node took its ring row after another part failed")
+			}
+		})
+	})
+}
+
+// Lines written by the time the start lines' limit runs out count as
+// written, whichever of the two the wait sees first: the limit is read where
+// the wait is, so a process whose lines are written is never failed for
+// them.
+func TestStartLinesWrittenAsTheirLimitRunsOutCount(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		written := make(chan struct{})
+		close(written)
+		ctx, cancel := context.WithCancel(context.Background())
+		err := lifecycle(ctx, func(p *parts) {
+			defer cancel()
+			for i := range 200 {
+				if !p.startLinesWritten(p.ctx, written, 0) {
+					t.Fatalf("lines written as their limit ran out did not count, try %d", i)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("lines written as their limit ran out failed the process: %v", err)
+		}
+	})
+}
+
+// A process that systemd is stopping as the start lines' limit runs out is
+// not failed for them, whichever of the two the wait sees first.
+func TestStartLinesStoppedAsTheirLimitRunsOutFailNothing(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		unwritten := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		err := lifecycle(ctx, func(p *parts) {
+			cancel()
+			for i := range 200 {
+				if p.startLinesWritten(context.Background(), unwritten, 0) {
+					t.Fatalf("unwritten lines counted as written, try %d", i)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("a process stopped as its start lines' limit ran out failed: %v", err)
+		}
 	})
 }

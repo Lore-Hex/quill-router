@@ -8,11 +8,11 @@ const dashboard = fs.readFileSync(path.join(root, 'src/trusted_router/static/das
 const tracker = dashboard.slice(dashboard.indexOf('const CLICKABLE'), dashboard.indexOf('function trackEngagedLanding()'));
 
 // A fake element sits inside the selectors it lists; closest() answers from that list.
-function element(inside, {tag = 'BUTTON', href, label = null, text = '', attributes = []} = {}) {
+function element(inside, {tag = 'BUTTON', href, label = null, text = '', attributes = [], track = null} = {}) {
  const node = href === undefined ? {} : new Anchor(href);
  node.tagName = tag;
  node.textContent = text;
- node.getAttribute = name => name === 'aria-label' ? label : null;
+ node.getAttribute = name => ({'aria-label': label, 'data-track-element': track})[name] ?? null;
  node.getAttributeNames = () => [...attributes, ...(label === null ? [] : ['aria-label'])];
  node.closest = selector => selector.split(',').some(part => inside.includes(part.trim())) ? node : null;
  return node;
@@ -77,4 +77,19 @@ test('dialogs, plain text and clicks past the per-page cap send nothing', () => 
  assert.equal(sent.length, 0);
  for (let index = 0; index < 40; index += 1) click(element(['button', 'main']));
  assert.equal(sent.length, 30);
+});
+
+test('named model page controls send their name, and only a name from the fixed list', () => {
+ const {sent, click} = setup();
+ const named = '[data-track-element]';
+ click(element(['button', 'main', '[data-action="open-signin"]', named], {track: 'closing'}));
+ click(element([named, 'main'], {tag: 'TR', track: 'provider_details'}));
+ click(element(['button', 'main', named], {track: 'someone@example.com'}));
+ click(element([CLICKABLE, 'main', named], {tag: 'A', href: '/pricing', track: 'provider_details'}));
+ assert.deepEqual(sent.map(({click}) => click), [
+  {section: 'body', kind: 'sign_in', element: 'closing'},
+  {section: 'body', kind: 'button', element: 'provider_details'},
+  {section: 'body', kind: 'button'},
+  {section: 'body', kind: 'link', destination_path: '/pricing'},
+ ]);
 });

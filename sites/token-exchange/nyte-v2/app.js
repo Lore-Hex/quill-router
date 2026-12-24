@@ -27,11 +27,11 @@ nav.querySelectorAll('a').forEach(a=>{if(a.getAttribute('href')===active){a.setA
 // Footer columns mark the current page too; sell pages are listed only there.
 document.querySelectorAll('.footer-links a').forEach(a=>{if(a.getAttribute('href')===active)a.setAttribute('aria-current','page');});
 // Products menu: copy the agent setup prompt. Mirrors the quick start on /confidential#start.
-const AGENT_PROMPT='Add the New York Token Exchange confidential API to this project. Use the OpenAI SDK with base_url https://api.confidential.nytokenexchange.com/v1 and model nyte/auto. Read the key from the TR_API_KEY environment variable; if it is missing, ask me to create one at https://trustedrouter.com/console/api-keys. Require confidential routing on every request with extra_body={"provider": {"min_privacy": "confidential"}}. Setup guide: https://trustedrouter.com/docs/agent-setup. Then send one test request and show me the reply.';
+const AGENT_PROMPT='Add the TrustedRouter confidential API, offered on the New York Token Exchange, to this project. Use the OpenAI SDK with base_url https://api.confidential.trustedrouter.com/v1 and model trustedrouter/auto. Read the key from the TR_API_KEY environment variable; if it is missing, ask me to create one at https://trustedrouter.com/console/api-keys. Require confidential routing on every request with extra_body={"provider": {"min_privacy": "confidential"}}. Setup guide: https://trustedrouter.com/docs/agent-setup. Then send one test request and show me the reply.';
 nav.querySelectorAll('.nav-prompt').forEach(button=>button.addEventListener('click',async()=>{
  const status=button.parentElement.querySelector('.nav-prompt-status');
  try{await navigator.clipboard.writeText(AGENT_PROMPT);status.textContent='Setup prompt copied. Paste it into your agent.';}
- catch{status.textContent='Copy unavailable here. The prompt is in the quick start on the Confidential API page.';}
+ catch{status.textContent='Copy unavailable here. The prompt is in the quick start on the TrustedRouter page.';}
  setTimeout(()=>{status.textContent='';},4000);
 }));
 const updateNew=()=>{

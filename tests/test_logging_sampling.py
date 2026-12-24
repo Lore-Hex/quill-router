@@ -450,7 +450,35 @@ EDGE_REPORT_LINES = [
             "distinct_keys_since=981173106"),
 ]
 EDGE_PASS_LINE = journal(
-    "2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={} conn_wait={} slow=0")
+    '2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
+EDGE_PASS_TOTAL_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=0 at_ms=981173106000 '
+    'totals={"passes":12,"aborted":0,"cut":0,"added":{"le_5ms":12,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
+    '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":12}}'
+)
+EDGE_SETTLE_PASS_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge settle pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
+EDGE_SETTLE_PASS_TOTAL_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge settle pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=1 at_ms=981173106000 '
+    'totals={"passes":12,"aborted":1,"cut":1,"added":{"le_5ms":10,"le_10ms":1,"le_25ms":0,"le_50ms":0,'
+    '"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},"status":{"200":10,"202":1,"none":1}}'
+)
+EDGE_HEARTBEAT_PASS_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge heartbeat pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
+EDGE_HEARTBEAT_PASS_TOTAL_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge heartbeat pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=0 at_ms=981173106000 '
+    'totals={"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
+    '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}'
+)
 FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
 RECORD_COMPARE_LINE = journal("2001/02/03 04:05:06 fastpath record compare: window_start=2001-02-03T03:40:00Z settles=3")
 JOURNAL_READ = [
@@ -461,7 +489,15 @@ JOURNAL_READ = [
     RECORD_COMPARE_LINE,
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
-    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234"),
+    EDGE_PASS_TOTAL_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
+    EDGE_SETTLE_PASS_LINE,
+    EDGE_SETTLE_PASS_TOTAL_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge settle pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
+    EDGE_HEARTBEAT_PASS_LINE,
+    EDGE_HEARTBEAT_PASS_TOTAL_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge heartbeat pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
+    journal("2001/02/03 04:05:06 fastpath edge proxy error: dropped=1"),
     journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
     journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
 ]
@@ -1341,9 +1377,143 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
         for exclusion in EXCLUSIONS:
             assert not matches_either_way(_filter(exclusion), entry), (entry, exclusion)
     # The report reads the decide path's and the shadow's lines, not the
-    # pass timer's, nor the agent's warning about one of them.
-    for entry in (EDGE_PASS_LINE, SAMPLED[AGENT_WARNINGS][0]):
+    # pass timers', nor the agent's warning about one of them.
+    for entry in (
+        EDGE_PASS_LINE,
+        EDGE_PASS_TOTAL_LINE,
+        EDGE_SETTLE_PASS_LINE,
+        EDGE_SETTLE_PASS_TOTAL_LINE,
+        EDGE_HEARTBEAT_PASS_LINE,
+        EDGE_HEARTBEAT_PASS_TOTAL_LINE,
+        SAMPLED[AGENT_WARNINGS][0],
+    ):
         assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
+
+
+def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
+    """The edge's start lines have a StartStall of their own, and FailStop's
+    exit comes up to failStopLogWait late when its standard error does not
+    drain: the runbook's exit bounds say both."""
+    runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
+    normalized = " ".join(runbook.split())
+    assert (
+        "and exits with code 1 all the same, at most a second later (`service.failStopLogWait`) if that line "
+        "cannot be written, its standard error no longer draining."
+    ) in normalized
+    assert (
+        "The edge starts first among the parts, and the node takes its ring row only once its writes of the "
+        "edge's start lines have returned, and only if it comes to its ring join within a quarter of the parts' "
+        "`StartStall` (one `StartDeadline`), so the join and the two reads after it have the other three; the "
+        "edge's server also waits "
+        "for them, under a `StartStall` of its own from when it begins to wait. A process whose start stalls anywhere exits within the sum of the five (the first "
+        "budget, `WarmStall`, the parts' `StartStall`, the edge's start lines' `StartStall` and "
+        "`service.FailStop`, with a second more if its standard error does not drain): under seven minutes"
+    ) in normalized
+    assert "under six minutes" not in normalized
+    assert (
+        "A call deaf to its deadline trips a watchdog instead: a warming still under way past `WarmStall` fails "
+        "with `service: the Spanner client's session was not warm within its limit`, a parts' start past "
+        "`StartStall` with `service: the process had not started within its limit`, as does a node with an "
+        "edge that comes to its ring join at or after a quarter of it (`(15s, before the ring join)`), and either "
+        "exits within "
+        "`service.FailStop`, as above."
+    ) in normalized
+    stalled = normalized.split("### A start that stalls", 1)[1].split("### ", 1)[0]
+    assert (
+        "A node that restarts again and again with one of these Spanner lines points at Spanner from that node, "
+        "as above, all but `the process had not started within its limit`, which names a Spanner call's "
+        "deadline whatever held the start."
+    ) in stalled
+    assert (
+        "A journal that takes no writes stalls the start lines before the node takes its ring row, and gives "
+        "that same `the process had not started within its limit`"
+    ) in stalled
+    assert (
+        "So a node that restarts again and again with that line, or with no `service:` line of its own, may be "
+        "held by Spanner or by its journal: compare its Spanner lines with the other nodes', as above, and read "
+        "the journal's state:"
+    ) in stalled
+    assert "systemctl status fastpath --no-pager" in stalled and "systemctl status systemd-journald --no-pager" in stalled
+    assert (
+        "A write to a standard error whose reader has gone (`EPIPE`, as when the journal's end of the stream is "
+        "closed) ends the process by `SIGPIPE`, which systemd counts as a clean stop and does not restart "
+        "(`Restart=on-failure`): once the journal takes writes again, start it with "
+        "`sudo systemctl start fastpath`."
+    ) in stalled
+    assert (
+        "The edge's start lines, and every line the process writes, go to its standard error, which the journal "
+        "reads."
+    ) in stalled
+    assert "whose own line may then reach the journal late or not at all" in stalled
+    assert (
+        "A stop is bounded by systemd's stop timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with "
+        "`systemctl`, not with a signal sent by hand."
+    ) in normalized
+
+
+def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
+    """The runbook documents body_ms, started_ms, the settle route's weight
+    gate that reads the totals, the start lines' limit and the three running
+    totals lines,
+    its gcloud logging read filters match only their own totals line with
+    limits above one hour of multi-process output, and no Cloud Logging
+    exclusion or Ops Agent rule drops any of them."""
+    runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
+    normalized = " ".join(runbook.split())
+    assert "`body_ms`" in runbook
+    assert "it sits inside `edge_ms` or `write_ms`" not in normalized
+    assert "whichever phase runs beside it" in normalized
+    assert "`added` subtracts `body_ms` once" in normalized
+    assert "a lost line costs nothing" not in runbook
+    assert "One line closes a span and opens the next" not in normalized
+    assert "last line before the end" not in normalized
+    assert "last line before the start" not in normalized
+    assert "`cut=true`" in runbook
+    assert '{"passes":N,"aborted":N,"cut":N,"added":' in runbook
+    assert "written whole at once when the writer starts (`last=0`)" in normalized
+    assert "whose docstring" not in normalized
+    assert (
+        "The totals are for the settle route's weight gate, which PR #3818 adds and which is not merged yet."
+    ) in normalized
+    assert (
+        "The edge serves, and the node takes its ring row, only once its writes of the three start lines have "
+        "returned. A node whose lines never come fails at `StartStall`, and one that comes to its ring join at or "
+        "after a quarter of `StartStall` (15 s), its lines late or anything else, fails there; neither takes its "
+        "ring row, and it then exits as a stalled start does, whether or not its standard error still drains. A stop (`SIGTERM` or `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and the "
+        "node takes no ring row."
+    ) in normalized
+
+    totals_entries = [
+        ("fastpath edge pass total: ", EDGE_PASS_TOTAL_LINE),
+        ("fastpath edge settle pass total: ", EDGE_SETTLE_PASS_TOTAL_LINE),
+        ("fastpath edge heartbeat pass total: ", EDGE_HEARTBEAT_PASS_TOTAL_LINE),
+    ]
+    commands = re.findall(r"gcloud logging read '([^']+)'[^\n]*\n([^\n]+)", runbook)
+    for prefix, entry in totals_entries:
+        assert f"`{prefix}process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={{...}}`" in runbook
+        msg = entry["jsonPayload"]["MESSAGE"]
+        assert re.search(
+            rf"{re.escape(prefix)}process=[0-9a-f]{{16}} started_ms=\d+ last=[01] at_ms=\d+ "
+            r'totals=\{"passes":\d+,"aborted":\d+,"cut":\d+,"added":\{',
+            msg,
+        ), msg
+        matching = [(q, flags) for q, flags in commands if f'jsonPayload.MESSAGE:"{prefix}"' in q]
+        assert len(matching) == 1, (prefix, matching)
+        query, flags = matching[0]
+        limit_match = re.search(r"--limit=(\d+)", flags)
+        assert limit_match is None or int(limit_match.group(1)) >= 1000, (prefix, flags)
+        assert matches(query, entry), (query, entry)
+        for other_prefix, other_entry in totals_entries:
+            if other_prefix != prefix:
+                assert not matches(query, other_entry), (query, other_entry)
+        for period_entry in (EDGE_PASS_LINE, EDGE_SETTLE_PASS_LINE, EDGE_HEARTBEAT_PASS_LINE):
+            assert not matches(query, period_entry), (query, period_entry)
+        for severity in ("INFO", "DEFAULT", None):
+            variant = {**entry, "severity": severity}
+            for exclusion in EXCLUSIONS:
+                assert not matches_either_way(_filter(exclusion), variant), (prefix, exclusion, severity)
+            if severity is not None:
+                assert not matches(_agent_rule(), _as_the_agent_reads_it(variant)), (prefix, severity)
 
 
 # --- Pins on each exclusion --------------------------------------------------

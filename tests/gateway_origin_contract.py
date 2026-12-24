@@ -132,6 +132,7 @@ _GCP_ROUTES = {
     ("tinfoil", "thinkingmachines/inkling-2-small"),
     ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
+    ("trustedrouter", "hixtube/peanut"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
 }
@@ -142,6 +143,7 @@ MODEL_REGIONS = {
         "eu-west-1", "eu-west-3", "uaenorth", "australiaeast",
     }),
     ("google-cloud-speech", "google/chirp-3"): _GCP - {"europe-west4"},
+    ("near-ai", "levanto/sage2"): frozenset(),
 }
 
 

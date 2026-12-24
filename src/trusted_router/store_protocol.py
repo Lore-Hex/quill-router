@@ -863,6 +863,9 @@ class Store(Protocol):
 
     # Credit ledger -----------------------------------------------------------
     def get_credit_account(self, workspace_id: str) -> CreditAccount | None: ...
+    def credit_event_recorded(self, event_id: str) -> bool:
+        """Display only. Actual credits must still use the transactional insert."""
+        ...
     def credit_workspace_typed_direct(
         self,
         workspace_id: str,

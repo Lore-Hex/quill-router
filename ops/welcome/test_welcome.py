@@ -1,0 +1,557 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import mailing
+import reporting
+import worker
+from source import Account, Reader, valid
+from worker import DAY, HOUR, due, enroll, fingerprint, ledger, tick
+
+T = 1_800_000_000
+A = Account("test-user", "ws-test", "person@sample.invalidmail", T, None, None, None)
+RUN = {"cursor": T + 40 * DAY, "start": T, "allow_new": False}
+
+
+@pytest.fixture(autouse=True)
+def preview_address(monkeypatch):
+    for module in (worker, mailing, reporting):
+        monkeypatch.setattr(module, "TEST_TO", "preview@nytex.com")
+
+
+class Missing(Exception):
+    pass
+
+
+class FakeSES:
+    exceptions = SimpleNamespace(NotFoundException=Missing)
+    blocked = False
+    events = ()
+    enabled = False
+
+    def __init__(self):
+        self.contact = {}
+        self.sent = []
+
+    def get_suppressed_destination(self, **kw):
+        if self.blocked:
+            return {}
+        raise Missing
+
+    def get_contact(self, **kw):
+        assert kw["ContactListName"] == mailing.LIST
+        if self.contact is None:
+            raise Missing
+        return self.contact
+
+    def put_configuration_set_sending_options(self, ConfigurationSetName, SendingEnabled):
+        assert ConfigurationSetName == mailing.CONFIG
+        self.enabled = SendingEnabled
+
+    def get_configuration_set(self, **kw):
+        return {"SendingOptions": {"SendingEnabled": self.enabled}}
+
+    def send_email(self, Destination, **message):
+        assert self.enabled
+        assert len(Destination["ToAddresses"]) == 1
+        self.sent.append((Destination["ToAddresses"][0], message))
+        return {"MessageId": "mid-" + str(len(self.sent))}
+
+    def get_message_insights(self, **kw):
+        return {
+            "Insights": [
+                {"Destination": mailing.TEST_TO, "Events": [{"Type": e} for e in self.events]}
+            ]
+        }
+
+
+def sample(step, test=False):
+    title, n = mailing.FILES[step][1:]
+    links = '<a href="https://trustedrouter.com/docs">Read</a>' * n
+    return mailing.render(
+        f"<title>{title}</title><body><p>{links}Test fixture</p>"
+        '<p><a href="{unsubscribe_url}">Unsubscribe</a> {postal_address}</p></body>',
+        step,
+        test=test,
+    )
+
+
+@pytest.fixture
+def ctx(monkeypatch):
+    db = ledger(":memory:")
+    monkeypatch.setattr(worker.secrets, "randbits", lambda n: 1)
+    enroll(db, A, T)
+    reader = SimpleNamespace(accounts=lambda ws: [A] if A.workspace in ws else [])
+    return db, reader, FakeSES(), {n: sample(n) for n in mailing.FILES}
+
+
+@pytest.mark.parametrize("step", [1, 2, 3, 4])
+def test_multipart_tracking(step):
+    msg = sample(step, True)
+    assert msg["ReplyToAddresses"] == ["replies@trustedrouter.com"]
+    assert msg["FromEmailAddress"].endswith("<joseph@welcome.trustedrouter.com>")
+    assert msg["ListManagementOptions"] == {"ContactListName": "trustedrouter-marketing"}
+    for block in msg["Content"]["Simple"]["Body"].values():
+        text = block["Data"]
+        assert text.count(mailing.UNSUB) == 1 and mailing.POSTAL in text
+        assert text.count(f"utm_campaign=welcome-v1-test-{step}") == mailing.FILES[step][2]
+        assert "Unsubscribe from all" in text
+    assert "ses:no-track" in msg["Content"]["Simple"]["Body"]["Html"]["Data"]
+
+
+def test_all_production_templates_include_postal_address_and_unsubscribe_once():
+    messages = mailing.messages(False)
+    assert set(messages) == {1, 2, 3, 4}
+    for message in messages.values():
+        body = message["Content"]["Simple"]["Body"]
+        assert set(body) == {"Html", "Text"}
+        for part in body.values():
+            assert part["Data"].count("Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131") == 1
+            assert part["Data"].count(mailing.UNSUB) == 1
+
+
+def test_pinned_welcome_and_reject_unreviewed_links():
+    src = (mailing.BASE / "templates" / mailing.FILES[1][0]).read_text()
+    assert "utm_campaign=welcome-v1-treatment-1" in str(mailing.render(src, 1, test=False))
+    for changed in [
+        src.replace("youtu.be", "trustedrouter.com.other.org"),
+        src.replace("{postal_address}", ""),
+        src + '<img src="external">',
+    ]:
+        with pytest.raises(RuntimeError):
+            mailing.render(changed, 1, test=True)
+
+
+def test_preview_idempotence_and_test_recipient(ctx, monkeypatch):
+    db, reader, ses, _batch = ctx
+    reader.blocked = lambda email: False
+    monkeypatch.setattr(worker, "preflight", lambda client: None)
+    for _ in range(2):
+        worker.preview(db, ses, reader, [1])
+    assert [e for e, _ in ses.sent] == ["preview@nytex.com"] and not ses.enabled
+    with pytest.raises(RuntimeError):
+        worker.send_once(db, ses, "preview", 2, A.address, sample(2, True), T)
+    with pytest.raises(RuntimeError):
+        worker.send_once(db, ses, fingerprint(A.uid), 2, A.address, sample(2, True), T)
+
+
+def test_no_staff_address_no_preview_but_customer_metrics_continue(ctx, monkeypatch):
+    db, reader, ses, batch = ctx
+    monkeypatch.setattr(worker, "TEST_TO", "")
+    monkeypatch.setattr(reporting, "TEST_TO", "")
+    with pytest.raises(RuntimeError, match="no internal preview"):
+        worker.preview(db, ses, reader, [1])
+    db.execute("INSERT INTO delivery VALUES('preview',1,?,'accepted','staff','digest')", (T,))
+    assert tick(db, reader, ses, RUN, batch, T + 900) == 1
+    ses.events = ["DELIVERY"]
+    reporting.refresh(db, ses, T + 1000)
+    assert [tuple(r) for r in db.execute("SELECT * FROM events")] == [("mid-1", "DELIVERY")]
+
+
+def test_fresh_checkout_cannot_start_local_customer_sender(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(worker, "STATE", tmp_path)
+    monkeypatch.setenv("WELCOME_LIVE", mailing.EXPERIMENT)
+    monkeypatch.setattr(worker, "connect", Mock(side_effect=AssertionError))
+    monkeypatch.setattr("sys.argv", ["worker.py", "run"])
+    worker.main()
+    assert "disabled" in capsys.readouterr().out
+    assert not (tmp_path / "welcome.sqlite").exists()
+
+
+def test_signup_cutoff_replay_and_distribution(ctx):
+    db, reader, ses, _batch = ctx
+    db.execute("DELETE FROM members")
+    db.execute("INSERT INTO run VALUES(1,?,?,?,0)", (T, T, "x"))
+    accounts = [
+        replace(A, uid=str(i), workspace=str(i), address=f"p{i}@sample.invalidmail", signup=T + i)
+        for i in range(-1, 101)
+    ]
+    reader.recent = lambda lo, hi: [a.workspace for a in accounts]
+    reader.accounts = lambda ws: accounts
+    for i in range(2):
+        worker.discover(db, reader, ses, {"start": T, "cursor": T, "allow_new": False}, T + 700)
+    assert db.execute("SELECT cursor FROM run").fetchone()[0] == T + 100
+    assert dict(db.execute("SELECT arm,count(*) FROM members GROUP BY arm")) == {
+        "control": 50,
+        "treatment": 50,
+    }
+    assert db.execute("SELECT min(signup) FROM members").fetchone()[0] == T
+    enroll(db, replace(accounts[1], uid="duplicate", workspace="copy"), T)
+    assert db.execute("SELECT count(*) FROM members").fetchone()[0] == 100
+
+
+@pytest.mark.parametrize(
+    "age,changes,history,reply,expected",
+    [
+        (15 * 60 - 1, {}, {}, False, None),
+        (15 * 60, {}, {}, False, 1),
+        (15 * 60, {"activated": T + 14 * 60}, {}, False, None),
+        (15 * 60, {"paid": T + 14 * 60}, {}, False, 4),
+        (2 * HOUR - 1, {}, {}, False, 1),
+        (2 * HOUR, {}, {}, False, 1),
+        (6 * HOUR, {}, {}, False, None),
+        (2 * HOUR, {"activated": T + 10}, {}, False, None),
+        (2 * HOUR, {"paid": T + 10}, {}, False, 4),
+        (2 * DAY, {}, {1: T + 2 * HOUR}, False, 2),
+        (2 * DAY, {}, {}, True, None),
+        (6 * DAY, {}, {2: T + 2 * DAY}, True, 3),
+        (7 * DAY, {}, {}, False, None),
+        (6 * DAY, {"paid": T + 6 * DAY}, {}, False, 4),
+        (6 * DAY, {"paid": T + 6 * DAY}, {4: T + 6 * DAY}, False, None),
+        (9 * DAY, {"paid": T + 7 * DAY}, {}, False, None),
+        (31 * DAY, {"paid": T + 31 * DAY}, {}, False, None),
+    ],
+)
+def test_schedule(age, changes, history, reply, expected):
+    assert due(replace(A, **changes), T + age, history, reply) == expected
+
+
+def test_first_due_priority_and_unsubscribe(ctx):
+    db, reader, ses, batch = ctx
+    assert tick(db, reader, ses, RUN, batch, T + 10 * 60) == 0
+    assert tick(db, reader, ses, RUN, batch, T + 15 * 60 - 1) == 0
+    assert tick(db, reader, ses, RUN, batch, T + 15 * 60) == 1
+    assert ses.sent == [(A.address, batch[1])]
+    assert tick(db, reader, ses, RUN, batch, T + 15 * 60) == 0
+    for hours in [1.9, 2, 2.1, 4]:
+        assert tick(db, reader, ses, RUN, batch, T + int(hours * HOUR)) == 0
+    assert len(ses.sent) == 1 and not ses.enabled
+    ses.contact = {"UnsubscribeAll": True}
+    for days in (2, 6):
+        assert tick(db, reader, ses, RUN, batch, T + days * DAY, lambda *args: False) == 0
+    reader.accounts = lambda ws: [replace(A, paid=T + 7 * DAY)]
+    assert tick(db, reader, ses, RUN, batch, T + 7 * DAY) == 0
+    assert len(ses.sent) == 1
+
+
+def test_control_never_sent_but_counted(ctx):
+    db, reader, ses, batch = ctx
+    db.execute("UPDATE members SET arm='control'")
+    reader.accounts = lambda ws: [replace(A, activated=T + HOUR, paid=T + 2 * HOUR)]
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR) == 0
+    with pytest.raises(RuntimeError):
+        worker.send_once(db, ses, fingerprint(A.uid), 4, A.address, batch[4], T)
+    metrics = reporting.summary(db, T + 8 * DAY)["outcomes"]["control"]
+    assert metrics["activated_24h"]["pct"] == metrics["purchased_7d"]["pct"] == 100
+    assert metrics["retained_days_7_14"]["pct"] is None
+
+
+def test_day_two_fails_closed_on_outage_or_reply(ctx):
+    db, reader, ses, batch = ctx
+    assert not tick(db, reader, ses, RUN, batch, T + 2 * DAY, Mock(side_effect=TimeoutError))
+    assert not tick(db, reader, ses, RUN, batch, T + 2 * DAY + HOUR, lambda *args: True)
+    assert not tick(db, reader, ses, RUN, batch, T + 2 * DAY + 2 * HOUR, lambda *args: False)
+    assert db.execute("SELECT replied FROM members").fetchone()[0] == 1
+    assert tick(db, reader, ses, RUN, batch, T + 6 * DAY) == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["normal", "control", "unsubscribe", "suppressed", "hold", "expired"]
+)
+def test_day_two_without_reader_still_protects_audience(ctx, case):
+    db, reader, ses, batch = ctx
+    run = {**RUN, "digest": worker.digest(batch), "allow_new": 1}
+    db.execute("INSERT INTO run VALUES(1,?,?,?,1)", (T, run["cursor"], run["digest"]))
+    db.execute("INSERT INTO day_two_without_reader VALUES(1,?,?,?)", (T, run["digest"], T))
+    if case == "control":
+        db.execute("UPDATE members SET arm='control'")
+    if case == "unsubscribe":
+        ses.contact = {"UnsubscribeAll": True}
+    if case == "suppressed":
+        ses.blocked = True
+    if case == "hold":
+        db.execute("INSERT INTO holds VALUES(2)")
+    reply = Mock(side_effect=AssertionError("no inbox lookup expected"))
+    when = T + (3 if case == "expired" else 2) * DAY
+    assert not tick(db, reader, ses, run, batch, T + 2 * DAY - 60, reply)
+    assert tick(db, reader, ses, run, batch, when, reply) == int(case == "normal")
+    assert not tick(db, reader, ses, run, batch, when + HOUR, reply)
+    assert ses.sent == ([(A.address, batch[2])] if case == "normal" else [])
+    reply.assert_not_called()
+    assert not ses.enabled
+
+
+def test_late_activation_and_closed_account(ctx):
+    db, reader, ses, batch = ctx
+    reader.accounts = Mock(side_effect=[[A], [replace(A, activated=T + 2 * HOUR)], []])
+    assert not tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert not tick(db, reader, ses, RUN, batch, T + 3 * HOUR)
+    assert db.execute("SELECT ws FROM members").fetchone()[0] is None
+
+
+def test_unknown_send_result_holds_instead_of_resending(ctx):
+    db, reader, ses, batch = ctx
+    ses.send_email = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert not ses.enabled
+    assert db.execute("SELECT status FROM delivery").fetchone()[0] == "pending"
+    assert not tick(db, reader, ses, RUN, batch, T + 3 * HOUR)
+    assert ses.send_email.call_count == 1
+
+
+def test_suppression_and_absent_optin():
+    s = FakeSES()
+    s.contact = None
+    assert not mailing.eligible(s, A.address)
+    assert mailing.eligible(s, A.address, allow_new=True)
+    s.contact = {"TopicPreferences": [{"SubscriptionStatus": "OPT_OUT"}]}
+    assert not mailing.eligible(s, A.address, allow_new=True)
+    s.contact = {}
+    s.blocked = True
+    assert not mailing.eligible(s, A.address, allow_new=True)
+
+
+def test_metrics_dedup_and_preview_separation(ctx):
+    db, _reader, ses, _batch = ctx
+    worker.send_once(db, ses, "preview", 1, mailing.TEST_TO, sample(1, True), T)
+    ses.events = ["DELIVERY", "CLICK", "CLICK", "OPEN", "SUBSCRIPTION"]
+    ses.contact = {"UnsubscribeAll": True}
+    for ts in [T, T + DAY]:
+        reporting.refresh(db, ses, ts)
+    results = reporting.summary(db, T + DAY)
+    assert not results["treatment"]
+    assert results["preview"][1]["click_pct"] == 100
+    assert results["preview"][1]["unsubscribed"] == 1
+
+
+def test_safe_defaults_and_window_limit(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(worker, "STATE", tmp_path / "state")
+    monkeypatch.delenv("WELCOME_LIVE", raising=False)
+    monkeypatch.setattr(worker, "connect", Mock(side_effect=AssertionError))
+    monkeypatch.setattr("sys.argv", ["worker.py", "run"])
+    worker.main()
+    assert "disabled" in capsys.readouterr().out
+    reader = Reader()
+    reader.read = Mock(return_value=[()] * 257)
+    with pytest.raises(RuntimeError):
+        reader.recent(T, T + 100)
+    assert not valid("preview@nytex.com")
+    assert not valid("admin@example.com")
+    assert not valid("a@b.c.")
+
+
+def test_held_step_never_sent_even_after_restart(ctx):
+    db, reader, ses, batch = ctx
+    db.execute("INSERT INTO holds VALUES (2)")
+    reply = Mock(return_value=False)
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR, reply) == 1
+    assert not tick(db, reader, ses, RUN, batch, T + 2 * DAY, reply)
+    reply.assert_not_called()
+    with pytest.raises(RuntimeError, match="on hold"):
+        worker.send_once(db, ses, fingerprint(A.uid), 2, A.address, batch[2], T + 2 * DAY)
+    assert tick(db, reader, ses, RUN, batch, T + 6 * DAY, reply) == 1
+    assert len(ses.sent) == 2
+
+
+@pytest.mark.parametrize("case", ["missing", "changed", "bounce", "no_approval", "ready", "hold"])
+def test_activation_gate_requires_exact_successful_tests(case, monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "STATE", tmp_path / "state")
+    monkeypatch.setenv("WELCOME_LIVE", mailing.EXPERIMENT)
+    monkeypatch.delenv("WELCOME_SIGNUP_CONSENT", raising=False)
+    monkeypatch.setattr("sys.argv", ["worker.py", "start"])
+    if case == "hold":
+        monkeypatch.setattr("sys.argv", ["worker.py", "start", "--hold-day-two"])
+    ses = FakeSES()
+    monkeypatch.setattr(worker, "connect", lambda: ses)
+    monkeypatch.setattr(
+        worker, "messages", lambda test: {n: sample(n, test) for n in mailing.FILES}
+    )
+    monkeypatch.setattr(worker, "preflight", lambda s: None)
+    monkeypatch.setattr(worker, "reputation_gate", lambda: None)
+    reply = Mock(return_value=False)
+    monkeypatch.setattr(worker, "has_reply", reply)
+    monkeypatch.setenv(
+        "WELCOME_APPROVED", "" if case == "no_approval" else worker.digest(worker.messages(False))
+    )
+    worker.STATE.mkdir(mode=0o700)
+    db = ledger(worker.STATE / "welcome.sqlite")
+    for n, msg in worker.messages(True).items():
+        worker.send_once(db, ses, "preview", n, mailing.TEST_TO, msg, T)
+        if n == 4 and case == "missing":
+            continue
+        db.execute("INSERT INTO events VALUES(?, 'DELIVERY')", (f"mid-{n}",))
+    if case == "changed":
+        db.execute("UPDATE delivery SET digest='old' WHERE step=3")
+    if case == "bounce":
+        db.execute("INSERT INTO events VALUES('mid-3','BOUNCE')")
+    db.commit()
+    if case == "ready":
+        worker.main()
+        assert db.execute("SELECT allow_new FROM run").fetchone()[0] == 0
+        reply.assert_called_once()
+    elif case == "hold":
+        worker.main()
+        reply.assert_not_called()
+        assert db.execute("SELECT step FROM holds").fetchone()[0] == 2
+        monkeypatch.setattr("sys.argv", ["worker.py", "enable-reply-step"])
+        with pytest.raises(RuntimeError, match="stays on hold"):
+            worker.main()
+        assert db.execute("SELECT step FROM holds").fetchone()[0] == 2
+        reply.return_value = True
+        worker.main()
+        assert not db.execute("SELECT step FROM holds").fetchone()
+    else:
+        with pytest.raises(RuntimeError):
+            worker.main()
+        assert not db.execute("SELECT 1 FROM run").fetchone()
+        reply.assert_not_called()
+    assert len(ses.sent) == 4 and all(a == mailing.TEST_TO for a, _ in ses.sent)
+    assert not db.execute("SELECT 1 FROM members").fetchone()
+
+
+def test_day_two_activation_scoped_to_approved_run(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(worker, "STATE", root)
+    monkeypatch.setenv("WELCOME_LIVE", mailing.EXPERIMENT)
+    monkeypatch.setattr("sys.argv", ["worker.py", "enable-day-two-without-reader"])
+    ses = FakeSES()
+    monkeypatch.setattr(worker, "connect", lambda: ses)
+    monkeypatch.setattr(worker, "preflight", lambda s: None)
+    monkeypatch.setattr(worker, "reputation_gate", lambda: None)
+    monkeypatch.setattr(
+        worker, "messages", lambda test: {n: sample(n, test) for n in mailing.FILES}
+    )
+    db = ledger(root / "welcome.sqlite")
+    digest = worker.digest(worker.messages(False))
+    db.execute("INSERT INTO run VALUES(1,?,?,?,1)", (T, T + HOUR, digest))
+    db.execute("INSERT INTO holds VALUES(2)")
+    for n, msg in worker.messages(True).items():
+        worker.send_once(db, ses, "preview", n, mailing.TEST_TO, msg, T)
+        db.execute("INSERT INTO events VALUES(?, 'DELIVERY')", (f"mid-{n}",))
+    db.commit()
+    monkeypatch.setenv("WELCOME_APPROVED", "stale")
+    with pytest.raises(RuntimeError, match="approve exact"):
+        worker.main()
+    assert worker.day_two_mode(db) == "held"
+    monkeypatch.setenv("WELCOME_APPROVED", digest)
+    worker.main()
+    assert worker.day_two_mode(db) == "without-reader"
+    assert tuple(db.execute("SELECT * FROM run").fetchone()) == (1, T, T + HOUR, digest, 1)
+    assert len(ses.sent) == 4
+    db.execute("UPDATE run SET digest='other'")
+    assert worker.day_two_mode(db) == "check-replies"
+    db.rollback()
+    monkeypatch.setattr(worker, "has_reply", lambda *args: True)
+    worker.verify_reply_route(db, T + HOUR)
+    assert worker.day_two_mode(db) == "check-replies"
+    with pytest.raises(RuntimeError, match="only a held step"):
+        worker.main()
+
+
+def test_inbox_only_fetches_presence(monkeypatch, tmp_path):
+    path = tmp_path / "reader"
+    path.touch(mode=0o600)
+    monkeypatch.setenv("WELCOME_REPLY_CREDENTIAL_FILE", str(path))
+    monkeypatch.setenv("WELCOME_REPLY_INBOX", "inbox@sample.invalidmail")
+    creds = SimpleNamespace(scopes=["https://www.googleapis.com/auth/gmail.readonly"])
+    monkeypatch.setattr(worker.Credentials, "from_authorized_user_file", lambda p: creds)
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    get = session.return_value.__enter__.return_value.get
+    get.side_effect = [
+        SimpleNamespace(status_code=200, json=lambda: {"emailAddress": "inbox@sample.invalidmail"}),
+        SimpleNamespace(status_code=200, json=lambda: {"messages": [{"id": "x"}]}),
+    ]
+    monkeypatch.setattr(worker, "AuthorizedSession", session)
+    assert worker.has_reply(A.address, T)
+    params = get.call_args.kwargs["params"]
+    assert params["fields"] == "messages/id,resultSizeEstimate" and params["maxResults"] == 1
+    assert params["includeSpamTrash"] == "true"
+    assert f"to:{mailing.REPLY}" in params["q"]
+    get.side_effect = [
+        SimpleNamespace(status_code=200, json=lambda: {"emailAddress": "inbox@sample.invalidmail"}),
+        SimpleNamespace(status_code=200, json=lambda: {"resultSizeEstimate": 0}),
+    ]
+    assert worker.has_reply(A.address, T) is False
+    get.side_effect = [
+        SimpleNamespace(status_code=200, json=lambda: {"emailAddress": "inbox@sample.invalidmail"}),
+        SimpleNamespace(status_code=200, json=dict),
+    ]
+    with pytest.raises(RuntimeError, match="unconfirmed empty"):
+        worker.has_reply(A.address, T)
+
+
+def test_consent_applies_to_new_addresses_but_never_overrides_a_block(ctx):
+    db, reader, ses, batch = ctx
+    db.execute("DELETE FROM members")
+    db.execute("INSERT INTO run VALUES(1,?,?,?,1)", (T, T, "x"))
+    rows = [
+        replace(A, uid=str(i), workspace=str(i), address=f"p{i}@sample.invalidmail", signup=T + i)
+        for i in range(-1, 4)
+    ]
+    reader.recent = lambda lo, hi: [a.workspace for a in rows]
+    reader.accounts = lambda keys: [a for a in rows if a.workspace in keys]
+
+    def contact(**kw):
+        if kw["EmailAddress"] == rows[-1].address:
+            return {"UnsubscribeAll": True}
+        raise Missing
+
+    def suppression(**kw):
+        if kw["EmailAddress"] == rows[-2].address:
+            return {}
+        raise Missing
+
+    ses.get_contact = contact
+    ses.get_suppressed_destination = suppression
+    run = db.execute("SELECT * FROM run").fetchone()
+    worker.discover(db, reader, ses, run, T + 900)
+    assert dict(db.execute("SELECT arm,count(*) FROM members GROUP BY arm")) == {
+        "control": 1,
+        "treatment": 1,
+    }
+    assert {r[0] for r in db.execute("SELECT ws FROM members")} == {"0", "1"}
+    assert tick(db, reader, ses, {**RUN, "allow_new": 1}, batch, T + 2 * HOUR + 300) == 1
+
+
+def test_reply_signal_required_after_delivery(ctx, monkeypatch):
+    db, _reader, ses, _batch = ctx
+    db.execute("INSERT INTO holds VALUES(2)")
+    worker.send_once(db, ses, "preview", 1, mailing.TEST_TO, sample(1, True), T)
+    check = Mock(return_value=True)
+    monkeypatch.setattr(worker, "has_reply", check)
+    with pytest.raises(RuntimeError, match="delivered preview required"):
+        worker.verify_reply_route(db, T + 600)
+    check.assert_not_called()
+    db.execute("INSERT INTO events VALUES('mid-1','DELIVERY')")
+    worker.verify_reply_route(db, T + 600)
+    check.assert_called_once_with(mailing.TEST_TO, T)
+    assert not db.execute("SELECT * FROM holds").fetchone()
+
+
+@pytest.mark.parametrize("mode", ["wrong_account", "waiting", "received"])
+def test_reply_setup_keeps_hold_until_real_signal(tmp_path, monkeypatch, mode):
+    import connect_replies as link
+
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(worker, "STATE", root)
+    monkeypatch.setattr(link, "STATE", root)
+    monkeypatch.setattr(
+        "sys.argv", ["connect_replies.py", "inbox@sample.invalidmail", "desktop.json"]
+    )
+    monkeypatch.setattr(link, "authorize", lambda *_: {"account": "inbox@sample.invalidmail"})
+    db = ledger(root / "welcome.sqlite")
+    db.execute("INSERT INTO holds VALUES(2)")
+    worker.send_once(db, FakeSES(), "preview", 1, mailing.TEST_TO, sample(1, True), T)
+    db.execute("INSERT INTO events VALUES('mid-1','DELIVERY')")
+    db.commit()
+    mock = Mock(return_value=mode == "received")
+    monkeypatch.setattr(link, "has_reply", mock)
+    monkeypatch.setattr(worker, "has_reply", mock)
+    path = root / "reply-reader.json"
+    if mode == "wrong_account":
+        mock.side_effect = RuntimeError("unexpected reply mailbox")
+        with pytest.raises(RuntimeError, match="unexpected reply mailbox"):
+            link.main()
+        assert not path.exists()
+    else:
+        link.main()
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert bool(db.execute("SELECT step FROM holds").fetchone()) == (mode != "received")

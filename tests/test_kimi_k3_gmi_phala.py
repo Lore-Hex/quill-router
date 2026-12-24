@@ -262,6 +262,26 @@ def test_gmi_kimi_k3_is_a_verified_prepaid_route(
     assert endpoint.completion_price_microdollars_per_million_tokens == 15_825_000
 
 
+def test_gmi_glm54_verified_prepaid_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    mid = "z-ai/glm-5.4"
+    native = "zai-org/GLM-5.4"
+    assert mid in gmi._VERIFIED_PREPAID_MODELS
+    assert gmi.UPSTREAM_ID_MAP[mid] == native
+    serve_manifest_rows(monkeypatch, tmp_path, "gmi", [{
+        "id": mid, "upstream_id": native, "display_name": "ZAI: GLM-5.4",
+        "model_type": "chat", "endpoints": ["chat/completions"],
+        "context_length": 1_048_576, "input_modalities": ["text"], "output_modalities": ["text"],
+        "input_token_price_per_m": 1_400_000, "output_token_price_per_m": 4_400_000,
+        "cached_input_token_price_per_m": 260_000, "status": 1,
+    }])
+    endpoint = MODEL_ENDPOINTS[f"{mid}@gmi/prepaid"]
+    assert endpoint.upstream_id == native == MODEL_ENDPOINTS[f"{mid}@gmi/byok"].upstream_id
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 1_477_000
+    assert endpoint.completion_price_microdollars_per_million_tokens == 4_642_000
+
+
 def test_gmi_hy4_preview_is_a_verified_prepaid_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

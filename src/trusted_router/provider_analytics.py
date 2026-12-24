@@ -19,6 +19,7 @@ from trusted_router.clickhouse_endpoints import (
     request_timeout,
     send_with_failover_async,
 )
+from trusted_router.provider_contracts import PEANUT_ID
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_PROVIDER_EXPORT_DAYS = 60
@@ -128,10 +129,16 @@ class ProviderAnalyticsClient:
     async def summary(self, provider: str, *, days: int = 7) -> dict[str, Any]:
         days = _validated_days(days)
         table = self.qualified_table
-        where = (
-            "provider = {provider:String} "
-            "AND created_at >= now() - toIntervalDay({days:UInt8})"
-        )
+        # The gateway records the operator on Peanut receipts. Attribute only
+        # its aggregate metrics to the Hixtube listing, never raw CSV access.
+        match = "provider = {provider:String}"
+        if provider in {"hixtube", "trustedrouter"}:
+            local = (
+                f"(provider = 'trustedrouter' AND model = '{PEANUT_ID}' AND usage_type = 'Credits' "
+                "AND region IN ('us-central1','us-west1','us-east4','europe-west4'))"
+            )
+            match = f"({match} OR {local})" if provider == "hixtube" else f"({match} AND NOT {local})"
+        where = match + " AND created_at >= now() - toIntervalDay({days:UInt8})"
         totals_query = f"""  # noqa: S608 - identifiers are validated; values are bound.
 SELECT
   count() AS attempts,
@@ -153,27 +160,27 @@ FORMAT JSON
         models_query = f"""  # noqa: S608 - identifiers are validated; values are bound.
 SELECT
   model,
-  countIf(provider = {{provider:String}}) AS attempts,
-  countIf(provider = {{provider:String}} AND status = 'success') AS completed,
-  countIf(provider = {{provider:String}} AND status != 'success') AS failed,
-  countIf(provider = {{provider:String}} AND source = 'organic') AS provider_organic_requests,
+  countIf({match}) AS attempts,
+  countIf({match} AND status = 'success') AS completed,
+  countIf({match} AND status != 'success') AS failed,
+  countIf({match} AND source = 'organic') AS provider_organic_requests,
   countIf(source = 'organic') AS model_organic_requests,
   countIf(
-    provider = {{provider:String}} AND source = 'organic' AND status = 'success'
+    {match} AND source = 'organic' AND status = 'success'
   ) AS provider_completed_organic_requests,
   countIf(source = 'organic' AND status = 'success') AS model_completed_organic_requests,
   uniqExactIf(provider, source = 'organic') AS active_organic_providers,
   quantileTDigestIf(0.50)(
     first_token_milliseconds,
-    provider = {{provider:String}} AND first_token_milliseconds IS NOT NULL
+    {match} AND first_token_milliseconds IS NOT NULL
   ) AS p50_ttft_ms,
   quantileTDigestIf(0.95)(
     first_token_milliseconds,
-    provider = {{provider:String}} AND first_token_milliseconds IS NOT NULL
+    {match} AND first_token_milliseconds IS NOT NULL
   ) AS p95_ttft_ms,
   quantileTDigestIf(0.50)(
     speed_tokens_per_second,
-    provider = {{provider:String}} AND speed_tokens_per_second IS NOT NULL
+    {match} AND speed_tokens_per_second IS NOT NULL
   ) AS p50_tokens_per_second
 FROM {table} FINAL
 WHERE created_at >= now() - toIntervalDay({{days:UInt8}})

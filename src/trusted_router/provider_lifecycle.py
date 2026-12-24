@@ -80,6 +80,8 @@ NEBIUS_NOVEMBER_9_RETIREMENT_AT = datetime(2026, 11, 9, 0, 0, tzinfo=UTC)
 DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT = datetime(2026, 11, 30, 23, 0, tzinfo=UTC)
 # Anthropic retires claude-sonnet-4-5 on 30 Nov 2026 at 9AM PT (PST, UTC-8).
 ANTHROPIC_SONNET_45_RETIREMENT_AT = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
+# Anthropic retires claude-opus-4-5 on 22 Jan 2027 at 12PM PT (PST, UTC-8).
+ANTHROPIC_OPUS_45_RETIREMENT_AT = datetime(2027, 1, 22, 20, 0, tzinfo=UTC)
 MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
@@ -157,6 +159,12 @@ DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
 # 2026 (its public model list: deprecated 1798122140, 20 seconds later) and
 # then redirects it to the different model thinkingmachines/Inkling-2-Small.
 DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UTC)
+# Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
+# aliases) with no replacement image-editing model; POST
+# /v1/generate/lucy-image-2 returns HTTP 410 Gone. The hourly refresh still
+# saw the image row at 2026-12-10 14:28 UTC and first logged it missing at
+# 16:26 UTC; cut over conservatively at 14:29 UTC.
+DECART_LUCY_IMAGE_2_RETIREMENT_AT = datetime(2026, 12, 10, 14, 29, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -1540,6 +1548,18 @@ _RETIREMENTS = (
         effective_at=ANTHROPIC_SONNET_45_RETIREMENT_AT,
         replacement_model_ids=("anthropic/claude-sonnet-5.5",),
     ),
+    # Anthropic's December 22 reminder: Claude Opus 4.5 retires on the Claude
+    # API, Claude Platform on AWS and Claude Models on Google Cloud (Anthropic
+    # managed); recommended replacement Claude Opus 5.6, or Opus 5.5 where the
+    # 5.6 data-retention requirement can't be met. Provider-scoped to the
+    # native route; Google's Vertex AI route and resellers are not covered.
+    _Retirement(
+        provider="anthropic",
+        model_ids=frozenset({"anthropic/claude-opus-4.5"}),
+        upstream_ids=frozenset({"claude-opus-4-5-20251101", "claude-opus-4-5"}),
+        effective_at=ANTHROPIC_OPUS_45_RETIREMENT_AT,
+        replacement_model_ids=("anthropic/claude-opus-5.6", "anthropic/claude-opus-5.5"),
+    ),
     # Mistral's October 30 notice retires Mistral Medium 3.5 from the
     # serverless API on 30 April 2027 (date-only, so 00:00 UTC); recommended
     # replacement Mistral Large 4.
@@ -1962,6 +1982,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"thinkingmachines/Inkling-Small"}),
         effective_at=DEEPINFRA_INKLING_SMALL_RETIREMENT_AT,
         replacement_model_ids=("thinkingmachines/inkling-2-small",),
+    ),
+    # Decart's December 2026 changelog (https://docs.platform.decart.ai/changelog)
+    # retires Lucy Image 2 (lucy-image-2 and aliases lucy-image-latest,
+    # lucy-pro-i2i, lucy_pro_i2i): requests return HTTP 410 Gone, Decart no
+    # longer offers an image-editing model, and no replacement is named. Only
+    # Decart's image route retires; its video routes (lucy-2.5, lucy-vton-3.5,
+    # lucy-restyle-2) stay live.
+    _Retirement(
+        provider="decart",
+        model_ids=frozenset({"decart/lucy-image-2"}),
+        upstream_ids=frozenset({"lucy-image-2"}),
+        effective_at=DECART_LUCY_IMAGE_2_RETIREMENT_AT,
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3

@@ -655,6 +655,7 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 		}
 	}
 	h.edge = e
+	t.Cleanup(e.FlushPasses)
 	if opts.startRun {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.cancel = cancel

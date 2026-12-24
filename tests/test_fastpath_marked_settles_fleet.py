@@ -142,12 +142,18 @@ def _assert_one_field_takes_each(source: str, of: str) -> None:
         assert row.count(name.lower()) == 1, f"{of}: RowOf has another field that takes {name}"
 
 
+def _rollout_literal_bool(rollout: str, name: str) -> bool:
+    """Whether a boolean setting in rollout.sh is a single literal true or false,
+    the same in every region. Anything else is refused."""
+    values = re.findall(rf'^ *"{re.escape(name)}=([^"]*)"$', rollout, re.MULTILINE)
+    assert len(values) == 1 and values[0] in ("true", "false"), values
+    return values[0] == "true"
+
+
 def _routers_name_rows(rollout: str) -> bool:
     """Whether the routers name rows: the setting's one line, a literal, the
     same in every region. Anything but true or false is neither."""
-    values = re.findall(r'^ *"TR_FASTPATH_MARKED_SETTLES=([^"]*)"$', rollout, re.MULTILINE)
-    assert len(values) == 1 and values[0] in ("true", "false"), values
-    return values[0] == "true"
+    return _rollout_literal_bool(rollout, "TR_FASTPATH_MARKED_SETTLES")
 
 
 def _asked() -> bool:

@@ -86,9 +86,10 @@ FIRST_FIELDS = ("first_utm_source", "first_utm_medium", "first_utm_campaign", "f
 EVIDENCE_FIELDS = ("customer_domain", "customer_domain_verified", "customer_domain_basis",
                    "domain_observed_at", "first_referrer_domain", "first_purchase_at",
                    "identity_link_status", "payment_method", "first_touch_basis")
-CLICK_FIELDS = ("click_section", "click_kind", "destination_path")
+CLICK_FIELDS = ("click_section", "click_kind", "click_element", "destination_path")
 CLICK_SECTIONS = frozenset({"site_menu", "header", "body", "footer"})
 CLICK_KINDS = frozenset({"sign_in", "sign_in_returning", "link", "outside_link", "same_page", "copy", "expand", "button"})
+CLICK_ELEMENTS = frozenset({"hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"})
 CATALOG_FIELDS = ("catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort")
 FIELDS = (*CATALOG_FIELDS, *CLICK_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
           "market", "exchange_market", "exchange_visitor_fingerprint", "page_path", "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade", "device_category", "reward_placement", "reward_action", "observation_id",
@@ -222,6 +223,8 @@ def project_event(
     if event == "acquisition.page.clicked":
         output["click_section"] = row["click_section"] if row.get("click_section") in CLICK_SECTIONS else "(unknown)"
         output["click_kind"] = row["click_kind"] if row.get("click_kind") in CLICK_KINDS else "(unknown)"
+        if row.get("click_element") in CLICK_ELEMENTS:
+            output["click_element"] = row["click_element"]
         if row.get("destination_path"):
             output["destination_path"] = safe_path(row["destination_path"])
         if row.get("destination_host"):
@@ -393,7 +396,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'leaderboard/ultrafast', 'api/reference', 'fusion', 'synth',
     'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
     'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
-    'encrypted-ai/models', 'app-rankings', 'app-rankings/models',
+    'encrypted-ai/models', 'app-rankings', 'app-rankings/models', 'gift-cards',
     'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',

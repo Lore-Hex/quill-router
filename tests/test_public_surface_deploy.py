@@ -35,6 +35,7 @@ IMAGE = (
 BASE_ENV = {
     "TR_ENVIRONMENT": "production",
     "TR_SERVICE_SURFACE": "public",
+    "TR_GIFT_CARD_SALES_ENABLED": "false",
     "TR_JUICE_DESIGNS_ENABLED": "0",
     "TR_AUCTION_DOCS_ENABLED": "false",
     "TR_FASTPATH_SETTLE_FOLLOWUPS": "false",
@@ -97,6 +98,7 @@ HARNESS_SECRET_VALUES = {
     "TR_ATTRIBUTION_COOKIE_KEY": "aDMnBV9nDwwAD1tr4MpooFMj7i8Kv6lB5Q9LTmrjTfc=",
 }
 FORBIDDEN_SECRET_FRAGMENTS = {
+    "gift-card-keyring",
     "gateway",
     "stripe",
     "paypal",
@@ -249,6 +251,7 @@ def test_exact_emitted_public_settings_validate_and_reject_control_secrets(
         assert settings.synthetic_monitor_api_key is None
         for forbidden_name, forbidden_value in (
             ("internal_gateway_token", "gateway-" + "g" * 32),
+            ("gift_card_secret", "ab" * 32),
             ("stripe_secret_key", "sk_live_forbidden"),
             ("observer_internal_token", "observer-" + "o" * 32),
         ):
@@ -368,6 +371,8 @@ def test_pool_pages_are_up_exactly_while_the_control_plane_runs_pool(
             revision["spec"]["containers"][0]["env"] += [
                 {"name": "TR_AUCTION_ENABLED", "value": control_value},
                 {"name": "TR_AUCTION_DATABASE_URL", "value": "postgresql://not-for-this-service"},
+                {"name": "TR_GIFT_CARD_SALES_ENABLED", "value": control_value},
+                {"name": "TR_GIFT_CARD_SECRET", "value": "not-for-this-service"},
             ]
             response = json.dumps(revision, separators=(",", ":"))
         responses.append((pattern, response))
@@ -384,6 +389,9 @@ def test_pool_pages_are_up_exactly_while_the_control_plane_runs_pool(
         (env,) = [arg for arg in call if "TR_SERVICE_SURFACE=public" in arg]
         pool = [item for item in env.split("|") if item.startswith("TR_AUCTION_")]
         assert pool == [f"TR_AUCTION_DOCS_ENABLED={control_value}"]
+        gifts = [item for item in env.split("|") if item.startswith("TR_GIFT_CARD_")]
+        assert gifts == [f"TR_GIFT_CARD_SALES_ENABLED={control_value}"]
+        assert _serialized_mapping(call, "--set-secrets", ",") == EXPECTED_SECRETS
 
 
 @pytest.mark.parametrize("control_value", ["true", "false"])
@@ -403,6 +411,9 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
                 {"name": "TR_FASTPATH_SETTLE_FOLLOWUPS", "value": control_value},
                 {"name": "TR_FASTPATH_MARKED_SETTLES", "value": "true"},
                 {"name": "TR_FASTPATH_SETTLE_MARK_PERCENT", "value": "10"},
+                {"name": "TR_FASTPATH_MARKED_HEARTBEATS", "value": "true"},
+                {"name": "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "value": "ws-one"},
+                {"name": "TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "value": "10"},
             ]
             response = json.dumps(revision, separators=(",", ":"))
         responses.append((pattern, response))
@@ -425,6 +436,7 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
         assert settings.service_surface == "public"
         assert settings.fastpath_settle_followups is (control_value == "true")
         assert settings.stripe_secret_key is None and not settings.fastpath_marked_settles
+        assert not settings.fastpath_marked_heartbeats and settings.fastpath_heartbeat_mark_percent == 0
 
 
 def _traffic_calls(run) -> list[list[str]]:

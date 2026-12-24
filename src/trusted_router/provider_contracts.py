@@ -1,5 +1,9 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+PEANUT_ID = "hixtube/peanut"
+PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
+PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
+
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
 MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
@@ -371,6 +375,9 @@ DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
+NEAR_SAGE2 = "levanto/sage2"
+# Populate only after verifying the System One gateway image on each fleet.
+NEAR_SAGE2_REGIONS: frozenset[str] = frozenset()
 FIREWORKS_NATIVE_PROTOCOLS = {
     "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
     "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),
@@ -385,6 +392,7 @@ SYSTEM_ONE_ROUTES = {
     **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
+    NEAR_SAGE2: ("near-ai", NEAR_SAGE2),
 }
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 DEEPINFRA_TTS_NATIVE = {
@@ -541,6 +549,7 @@ USAGE_TRAILER_ROUTES = frozenset(
     (provider, "deepseek/deepseek-v4.1-flash-1017") for provider in ("cloudflare-workers-ai", "neurometric")
 )
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    ("trustedrouter", PEANUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
@@ -586,6 +595,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
+    ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
@@ -616,10 +626,11 @@ def provider_model_operator_held(
     # Maple now maps the old ID to a different checkpoint. Never substitute it.
     if provider_slug == "maple" and (model_id == MAPLE_MODEL_ID or native_id == MAPLE_NATIVE_ID):
         return True
-    if provider_slug == "near-ai" and (
-        model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL
-    ):
-        return True
+    if provider_slug == "near-ai":
+        if model_id == NEAR_SAGE2 and native_id == NEAR_SAGE2:
+            return not NEAR_SAGE2_REGIONS
+        if model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL:
+            return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug == "stealth":

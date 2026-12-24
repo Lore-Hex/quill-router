@@ -323,8 +323,38 @@
       "cached_input_token_price_per_m": 260000,
       "missing_since": "2026-12-18",
       "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214 Fast",
+      "title": "DeepSeek V4.1 Flash 1214 Fast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214-fast",
+      "upstream_id": "databricks-deepseek-v4-1-flash-1214-fast",
+      "context_length": 1048576,
+      "supported_features": [
+        "chat",
+        "completion",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "routable": false,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 10000,
+      "routable_reason": "provider-access-unavailable"
     }
   ],
-  "generated_at": "2026-12-22T11:00:04Z",
-  "model_count": 11
+  "generated_at": "2026-12-24T02:49:31Z",
+  "model_count": 12
 }

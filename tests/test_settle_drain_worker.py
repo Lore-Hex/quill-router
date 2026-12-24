@@ -97,12 +97,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
-    # The original /encrypted-ai remains in the frozen baseline. Pin the four
+    # The original /encrypted-ai remains in the frozen baseline. Pin the
     # new GET/HEAD routes and their slash aliases to public surfaces only.
     for path, handler in (
         ("/apps/{slug}", "app_profile"),
         ("/app-rankings", "app_rankings"),
         ("/app-rankings/models", "app_rankings"),
+        ("/gift-cards", "gift_cards"),
         ("/encrypted-ai/models", "app_rankings"),
     ):
         for suffix in ("", "/"):
@@ -111,6 +112,23 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             assert routes.count(entry) == int(published)
             if published:
                 routes.remove(entry)
+    catalog = ["/gift-cards/catalog.json", ["GET", "HEAD"], "register_public_routes.<locals>.gift_catalog"]
+    published = evidence_surface in {"combined", "public", "observer"}
+    assert routes.count(catalog) == int(published)
+    if published:
+        routes.remove(catalog)
+    # The public listing never grants access to private payment or bearer-code handlers.
+    for suffix, method, handler in (
+        ("", "GET", "gift_page"),
+        ("/checkout", "POST", "buy_gift"),
+        ("/reveal", "POST", "reveal_gift"),
+        ("/redeem", "POST", "redeem_gift"),
+    ):
+        gift = ["/console/gift-cards" + suffix, [method], f"register.<locals>.{handler}"]
+        private = evidence_surface in {"combined", "control"}
+        assert routes.count(gift) == int(private)
+        if private:
+            routes.remove(gift)
     # Pin both latency ranking paths to the public surfaces only.
     for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
         ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
@@ -862,6 +880,52 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
                     and "register_exchange_not_found(app)" in [ast.unparse(b) for b in s.body]]
     relay, = [s for s in public_only.body if ast.unparse(s) == "register_exchange_not_found(app)"]
     public_only.body.remove(relay)
+    # And the retirement-notice loop's hourly passes (#3828): only its import
+    # and the timing of its loop differ from main's daily sleep.
+    notices_loop, = [s for s in node.body if isinstance(s, ast.If) and ast.unparse(s.test)
+                     == "surface in {'combined', 'control'} and settings.retirement_notices_mode != 'off'"]
+    notices_started, = notices_loop.body
+    assert ast.unparse(notices_started.body[3]) == (
+        "from trusted_router.services.retirement_notices import "
+        "PASS_OFFSET_SECONDS, pass_now, run_retirement_notice_pass, seconds_to_next_pass")
+    notices_started.body[3] = ast.parse(
+        "from trusted_router.services.retirement_notices import run_retirement_notice_pass").body[0]
+    loop_body = notices_started.body[4].body
+    assert len(loop_body) == 3
+    assert ast.unparse(loop_body[1]) == "offset = _random.uniform(*PASS_OFFSET_SECONDS)"
+    del loop_body[1]
+    forever = loop_body[1]
+    assert isinstance(forever, ast.While) and len(forever.body) == 3
+    assert ast.unparse(forever.body[0]) == "started = pass_now()"
+    assert isinstance(forever.body[1], ast.Try)
+    assert ast.unparse(forever.body[2]) == (
+        "await _asyncio.sleep(seconds_to_next_pass(started, pass_now(), offset))")
+    daily, = ast.parse("async def loop():\n    await _asyncio.sleep(24 * 60 * 60)\n").body[0].body
+    forever.body = [forever.body[1], daily]
+    # And the authorize refusal log: the two exception handlers note a 400 for
+    # the line written if it is the answer sent; nothing else in them moved.
+    http_handler, = [s for s in node.body if isinstance(s, ast.AsyncFunctionDef)
+                     and s.name == "http_exception_handler"]
+    at = [ast.unparse(s) for s in http_handler.body].index("detail = exc.detail")
+    assert [ast.unparse(s) for s in http_handler.body[at:at + 3]] == [
+        "detail = exc.detail",
+        "enveloped = isinstance(detail, dict) and 'error' in detail",
+        "error = detail.get('error') if isinstance(detail, dict) else None",
+    ]
+    assert ast.unparse(http_handler.body[at + 3]) == (
+        "note_refusal(request, exc.status_code, (error.get('type') if isinstance(error, dict) else None) "
+        "if enveloped else ErrorType.HTTP_ERROR, lambda: raise_site(exc))")
+    enveloped = http_handler.body[at + 4]
+    assert isinstance(enveloped, ast.If) and ast.unparse(enveloped.test) == "enveloped"
+    enveloped.test = ast.parse("isinstance(exc.detail, dict) and 'error' in exc.detail").body[0].value
+    del http_handler.body[at:at + 4]
+    validation, = [s for s in node.body if isinstance(s, ast.AsyncFunctionDef)
+                   and s.name == "validation_exception_handler"]
+    assert validation.args.args[0].arg == "request"
+    validation.args.args[0].arg = "_request"
+    noted, = [s for s in validation.body if ast.unparse(s)
+              == "note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))"]
+    validation.body.remove(noted)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

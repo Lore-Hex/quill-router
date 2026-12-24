@@ -120,7 +120,7 @@ page names does not change.
 | `settle_quarantined` | The pending work (`-write-settles`, step 8) kept a settle that its lease says won in `tr_lease_quarantine`, with its record, for a person: it did not write the settle's rows, or (`usage_unbooked`) wrote all but its key's usage. The lease's own books have its charge all the same. Its authorization may be missing, settled or open, whatever the reason says: it is read by its key. The table's key is the lease's id for the authorization. The subject is the authorization's id and `lease_auth=<id>`, that key; or the key alone, when no row is proven to be this winner's by the envelope sealed on it. Then `reason=`, and, where the writer names what was wrong, `diff=` with names of it, as `record_compare_diff` has them, never a value: the first 16 where there are more, and then how many more. A reason is the writer's name for the check that the settle did not pass: `row_missing`, `row_settled_otherwise`, `record_not_its_rows`, `reservation_not_open`, `record_unreadable` or `usage_unbooked`. What each check asks, and every case that ends in its name, is the code's (`settlerows.go` and `compare_record.go` in `fastpath/internal/auditor`, and `fastpath/internal/store/settlewrite.go`, with their tests): the name says which check and `diff=` names fields, not always all of them, and neither says how the rows are, so they are read. Of one, this text says what it is: `usage_unbooked`, the key has no row of counters, and the charge is above zero. Each node's writer tells of at most 500 in each 30 seconds, counted from the first one that it told, and its `settle rows:` line counts the others as `untold`. An alert tells of a writer's result that names a reason, and not of an entry: the result of the writer that wrote the entry, or of another that found the entry there. A writer that stopped before it told leaves no alert of its own and nothing in `untold`. So an entry can have no alert, or more than one. | It is money and a customer's record: take one at a time. Read the entry of `tr_lease_quarantine`, the authorization and its reservation by primary key. `row_settled_otherwise`: the lease's charge is the one that moved credit, so the row or the lease is wrong, and nothing is to be booked twice. `usage_unbooked`: the rows are right and the customer was charged; the key's counters lacked the entry's `winner.charge` when it was kept, so find why: every writer of the key's counter rows is listed in `tests/test_key_limit_writer_inventory.py`. No follow-up of the key's windows was made with it, since its usage was not booked on the key. The entry stays whatever is booked later, and does not say that the usage is still owed. Several at once with one reason, or `envelope` names after a key was rotated ([fastpath-key-rotation.md](fastpath-key-rotation.md)), point at a release or a setting: stop marking new authorizations before anything else. To find all there are, and not only those told of, read the table a page at a time by its key, which holds nothing while all is well. Nothing is mended by hand from this text: a mend is a change of its own ("Mending a kept settle" below). An entry that does not say `usage_unbooked` can go, or come to say another reason, with no mend: so one that is gone does not say that its settle is written. |
 | `fleet_audit_fault` | The fleet audit found a workspace whose rows do not keep one of `fastpathctl audit`'s checks: the subject is the workspace, the message the check (`identity`, `winners`, `booked_usage` or `sums`) and its first three problems. See [The fleet audit](#the-fleet-audit). | Money may be wrong: turn the workspace off (`fastpath-turn-off.md`) and run `fastpathctl audit` on it for every problem. `identity` is a credit shard's reservation that its live leases and synchronous holds do not sum to, a lease its donors do not sum to, or debt marks that disagree; `winners` an authorization decided twice, or a lease's packs charging other than it booked; `booked_usage` a shard's usage below what its retained leases booked on it; `sums` sums past int64. Credit rows that are not shards 0 to n-1 fail the `identity` and `booked_usage` checks. The `identity` problem `a row is negative and the rows are not marked`, on a workspace `fastpathctl audit` shows never had a lease, is not the fast path's: it is a shard a synchronous settle overran before the debt rules (2026-10-07), which stays negative until money comes into the workspace or a later settle squares its rows (two such workspaces were enabled on 2026-11-21 when the join balance came down, and faulted at the next pass). The enabler now leaves such a workspace out and turns an enabled one off (`debt_rules` in its report's `excluded` and `would_disable`), so a new fault of this kind on a workspace that has had leases is a writer breaking the rules. To repair one, `scripts/settle_negative_shards.py` (a dry run first; `--apply` is a write to customer credit rows, the owner's to run) covers the negative shard from the workspace's other shards, lowest first, moving `total_credits` alone; then `fastpathctl release WS` takes the `disable`'s hold off and the enabler enables it at its next run. |
 | `fleet_audit_stale` | A workspace with a lease open or draining that the fleet audit has not audited for three hours: each pass its checks failed (read the owner's `auditor: fleet audit:` lines) or the pass ran out of its hour before reaching it (its summary's `leased_audited` below `leased_due`). The policy of the same name with "no summary" is the audit itself silent: no line at all, neither a pass's start, its progress every 30 minutes nor its summary, for 90 minutes. | Read the summaries and the failure lines on the node that owns the key. A Spanner failure class repeated points at Spanner from that node; passes that never reach every leased workspace mean the fleet outgrew five workspaces a second. Until it is audited, run `fastpathctl audit` on the workspace by hand. |
-| `edge_would_admit_python_refused` | The edge's decide shadow (`-edge-decide-shadow`) would have answered an authorize Python refused (a 4xx or its pause 503); the subject names the routing snapshot and edge policy digests, the message the class (`would_admit_python_refused.<status>.<type>`). Nothing was answered: the shadow only observes. Python's credit refusal (402 `insufficient_credits`) has two causes its body cannot tell apart: a workspace whose available credit no longer covers the request's hold (Go has no balance check of its own: the front door's reservation under a lease holds what Go answers, and with no lease room the owner is Busy and the request passes), or a workspace marked in debt, which Go's `workspace.in_debt` gate should have refused within the facts' 15 s age (decision 17). The shadow tells them apart itself: after such a refusal of a request it would have answered, it reads the workspace's credit rows (strong, low priority, begun after the refusal, within its own limiter of five reads a second) and compares them with the hold its decision takes. A refusal that finds no token of the limiter waits up to two seconds for one, holding none of the shadow's jobs or bytes, and the workspace's refusals that come before that read begins share it, so a burst of one workspace's refusals is settled by a handful of reads; workspaces take turns at the tokens (the 2026-12-06 22:36Z pages, `funding=limiter`, were a burst of one workspace out of credit, before a refusal waited). No row marked, and neither a row's available credit nor their sum at or above the hold: the balance ran out, and the class is `funding_unchecked.402.insufficient_credits`, counted and never paged (the 2026-11-15 05:21Z and 2026-11-16 00:42Z pages were both this, each a single request of a workspace nearly out of credit, before the read existed). Anything else stays `would_admit_python_refused.402.insufficient_credits` and pages, the message ending `funding=<why>`, with a `fastpath edge decide shadow funding: class=... funding=<why> hold=... rows=... sum=... most=...` line on the node (`most` is the largest row). `funding=marked`: a row carried the debt mark when the shadow read. The shadow then re-reads the rows as they stood when Go read the facts it decided on. Unmarked then is the lag of decision 17, `funding_lag.402.insufficient_credits`, counted and never paged. Otherwise it pages, the message ending `funding=marked lag=<why>`, the funding line adding `lag=` and, after a re-read, `lag_at=<its instant> reread_rows=... reread_sum=... reread_most=...`. `lag=reread_marked`: marked then too, so Go's gate missed it; `fastpathctl decide off` the workspace and find why. `facts_aged`: Go's facts were over 15 s old by the time it had decided (a request body that came slowly, refreshes that fail), or their read has no known time, or one after the decision (neither should happen), so it made no re-read. `limiter` or `unread`: no re-read, as for `race=` below, but a workspace's waiting marked refusals share theirs. Check those by hand. The quickest sign of no miss is the workspace's next request on the same node passed as `workspace.in_debt` (its per-minute `fastpath edge decide:` line): that settled the 2026-12-07 01:43Z page as the lag, a retry one second later. Otherwise find Python's `billing.insufficient_credits` line at the alert's second (Cloud Run logs, `trusted_router.routes.internal.gateway`) for its `workspace_id`, then read the workspace's credit rows by key as they were 15 s before the alert, a stale read, which works only within the one-day version retention (make it within 24 h of the alert, or Spanner refuses it with FAILED_PRECONDITION): `gcloud spanner databases execute-sql ... --read-timestamp=T --sql="SELECT shard, total_credits - total_usage - reserved AS available, COALESCE(in_debt, FALSE) FROM tr_credit_balance WHERE workspace_id='WS' ORDER BY shard"`. Unmarked then: the expected 15 s lag of decision 17. Marked then too: Go's gate missed it; `fastpathctl decide off` the workspace and find why. `funding=covered`: unmarked, and a row or the sum covered the hold when the shadow read, moments after Python refused. Python's internal 402 names a read of the credit rows its refusal stands on (`X-TR-Credit-Refusal-Read`, `docs/design/fast-admission-e2-decide.md` §11): `read=remembered`, the snapshot that refused a workspace the process remembers as exhausted; `headroom`, the snapshot that proved several rows exhausted; `heal`, the debt-mark snapshot after a one-row workspace's refused transaction, which is not the read that decided (the conditional UPDATE decided at its own instant and reads nothing) but a read after it, before the answer; each with its `read_at`; or `rebalance`, the rebalance's locked read, which has none and reads no debt mark. With it come the hold it was held to and the rows' count, sum and largest row. The later lease read of `fastpath_lease_headroom_503` is never the one named. The shadow settles the refusal by it: Python's read counting the rows the shadow's read found, held to the same hold, neither a row nor the sum reaching it, and, for a snapshot, the same rows re-read at exactly its `read_at` as many, unmarked and short too, is a hold released or credit added between the two reads, `funding_race.402.insufficient_credits`, counted and never paged (the 2026-11-18 07:42Z page was this: 32 rows, a hold of 82,074, the shadow's sum 87,331, while the workspace's other requests' settles swung its sum by tens of thousands of microdollars a second; `edge_funding_race` watches their rate). Anything else still pages, the message ending `funding=covered race=<why>`, the funding line adding `race=`, `python=<read> python_at=... python_hold=... python_rows=... python_sum=... python_most=...` and, after a re-read, `reread_rows=... reread_sum=... reread_most=...`. `race=none`: the 402 named no read, a Python deploy without the header, a refusal no read followed (one retried after a stale debt mark was healed), or a snapshot whose read timestamp the client did not keep. `malformed`: not in Python's form, a read of a name Python does not write, or a locked read with a `read_at`. `read_at_none`: a snapshot named without its `read_at`, which Python never writes. `rows`: Python's read, or the re-read at its `read_at`, counted other rows than the shadow's read found; Python's `headroom` and `rebalance` reads cover only shards 0 to n-1 of the count it holds, so a cached count behind the rows, or rows left past it, shows here: compare `python_rows` with `rows` and read the workspace's rows and its credit account's `shard_count`. `hold`: Python held its read to another hold than Go's decision; compare `python_hold` with Python's `reserved_microdollars`, a parity difference in the reservation. `python_covers`: Python's own read reached the hold and it refused all the same; for `heal`, a hold released between the transaction and its snapshot, otherwise Python's first refusal of a workspace with several rows (it goes by their signed sum, so one row can cover the hold beside one that owes) or a Python-side refusal to investigate there. `reread_covers` or `reread_marked`: the rows at Python's own `read_at` are not what its figures say, a Python-side defect to investigate. `limiter` or `unread`: no re-read. `unread`: it failed, was late or panicked. `limiter`: it had not begun within two seconds of the refusal, or the node was stopping. The re-read takes a token of the same limiter, and since each refusal's is at its own `read_at`, none is shared, so a burst of more than about ten covered refusals still reaches `race=limiter`, and pages; so does a covered refusal whose first read outlasts the two seconds. `race=limiter` at a node's restart or deploy is the stop: look at the workspace's other refusals. Read the rows at the alert's second with the same statement, and Python's line's `reserved_microdollars`, the request's own hold (not a balance; the line logs none). Not Go's gate. `funding=unread`, `limiter` or `no_reader`: the shadow made no read (`unread`: a failed or late one, or one that panicked; `limiter`: its read had not begun within two seconds of the refusal, since about ten others were ahead of it, or the node already held 4,096 unsettled refusals or 512 of the one workspace's, or the node was stopping; `no_reader`: a node started without the reader); triage by hand as for `marked`, at the alert's second and 15 s before it. A 402 of another type, and one whose body the shadow did not read (`.402.unread`), are never read against the rows and page as before. Python's per-key in-flight 429 (`rate_limited`, "Too many concurrent requests for this API key" at the policy's `gateway_authorize_max_in_flight_per_key`, or "Too many concurrent reserves for this API key" while a reserve of the key runs around its workspace queue and Python narrows that limit to 2: one Python process's count of one key's authorizes), read through, is never this alert (one whose body the shadow did not read is never matched as this gate: it is `would_admit_python_refused.429.unread` and pages unless it is for an enforcing windowed key with no window verdict, which is `window_unchecked.429.unread`, or a window or cap pass supersedes it as `passed.<reason>`): for a comparison that would otherwise admit (after the pipeline, key window and key cap checks; a pipeline pass stays `passed.<reason>` or `stale.<reason>`, and a shadow key window pass `passed.key_window.*` or key cap pass `passed.key_cap.*`, with key cap also superseding key window, runs before `inFlightAgreed` and supersedes it even with the refusal read through), it is `passed.inflight.key` to a request the decide path passed at its own in-flight limit, and `inflight_unchecked.<pass>` (`inflight_unchecked.not_decided` with no decide path) to any other (passed at another step: after the gate, such as `owner.*`, `budget.spent`, a window or `insert.*`; before it, such as `decide.off`, or `workspace.not_enabled` when the node's copy of the switch turns the workspace off; or not decided), both counted and never paged, since Go answered nothing and holds a slot only while it decides a request, so the key's requests it passed were in Python's count and never in Go's (`docs/design/fast-admission-e2-decide.md` decision 14, §11; the 2026-12-13 00:55 UTC pages, 140 lines in three minutes, were the narrowed gate during one key's burst, before the shadow knew its message). Many of them are one hot key against busy Python instances, decision 14's per-process count; Python's `billing.authorize_admission_limited` and `billing.authorize_reserve_backpressure` lines by Cloud Run instance show which. A spend-window 429 (`key_window_limit_exceeded`) of a key whose rows the shadow read and would admit is a race candidate when the 429 names a window whose limit Go holds, with that limit, and a `RateLimit-Remaining` below what Go's rows leave there. That alone proves nothing, so the shadow re-reads the key's rows at Python's own read timestamp (`X-TR-Key-Window-Read-Timestamp`) after Python's answer. Only if Go's re-read at that timestamp leaves exactly Python's remaining is the race confirmed (a settle landed between Go's first read and Python's): `window_race.429.key_window_limit_exceeded`, counted and never paged here (`edge_window_race` watches its rate). Any other remaining, whether above or below Python's, refutes it (Go's reading or arithmetic differs from Python's on the same rows): this alert (`race.refuted`). If no re-read settles it (a missing or malformed read timestamp, the limiter, a failed or late re-read, rows that do not give the window, or a window reset at or before Python's read or now), it is `window_race_unconfirmed.429.key_window_limit_exceeded`, and it pages here too, since it cannot be told from a defect. Each candidate is traced on its own line (`fastpath edge decide shadow window race: class=... key=<first 8 of the key hash> window=... go=<first remaining> reread=<re-read remaining, -1 for none> python=... gap=...`). The message carries the window counts (`windows=`, `race.confirmed`, `race.refuted`, `race.unconfirmed.<why>`). | Before I2 this blocks turning decide on. A window refusal that pages, with `race.refuted` or the same inputs as Go, more remaining, another limit or a window Go holds none for, is a parity bug in the window check (`docs/design/fast-admission-e2-key-windows.md` §4.4, §8.3); set `fastpath_pilot_key_windows` back to off if it is `enforce`. With `race.unconfirmed.<why>`, read the race line and the window counts: `limiter` or `unread` repeated means the shadow's reads are starved or failing, and `reset` is a window boundary between the reads, which explains itself. A refusal for a key or workspace changed within the facts' 15 s age is the expected revocation lag (decision 17); otherwise find which gate Go missed (`docs/design/fast-admission-e2-decide.md` §3, §11) and, if any workspace decides already, `fastpathctl decide off` it. |
+| `edge_would_admit_python_refused` | The edge's decide shadow (`-edge-decide-shadow`) would have answered an authorize Python refused (a 4xx or its pause 503); the subject names the routing snapshot and edge policy digests, the message the class (`would_admit_python_refused.<status>.<type>`). Nothing was answered: the shadow only observes. For a 400, Python's `gateway.authorize_refused status=400 type=<type> at=<where>` line at the alert's second (Cloud Run logs, `trusted_router.authorize_refusal_log`) names the check that refused: `at=` is the file and line that raised it (the module and line for a refusal raised outside the package, such as FastAPI's for a body it cannot parse), or `schema:<field>:<pydantic error type>` for the request schema; it carries no value from the request, and is written only when a 400 is the answer sent. Python's credit refusal (402 `insufficient_credits`) has two causes its body cannot tell apart: a workspace whose available credit no longer covers the request's hold (Go has no balance check of its own: the front door's reservation under a lease holds what Go answers, and with no lease room the owner is Busy and the request passes), or a workspace marked in debt, which Go's `workspace.in_debt` gate should have refused within the facts' 15 s age (decision 17). The shadow tells them apart itself: after such a refusal of a request it would have answered, it reads the workspace's credit rows (strong, low priority, begun after the refusal, within its own limiter of five reads a second) and compares them with the hold its decision takes. A refusal that finds no token of the limiter waits up to two seconds for one, holding none of the shadow's jobs or bytes, and the workspace's refusals that come before that read begins share it, so a burst of one workspace's refusals is settled by a handful of reads; workspaces take turns at the tokens (the 2026-12-06 22:36Z pages, `funding=limiter`, were a burst of one workspace out of credit, before a refusal waited). No row marked, and neither a row's available credit nor their sum at or above the hold: the balance ran out, and the class is `funding_unchecked.402.insufficient_credits`, counted and never paged (the 2026-11-15 05:21Z and 2026-11-16 00:42Z pages were both this, each a single request of a workspace nearly out of credit, before the read existed). Anything else stays `would_admit_python_refused.402.insufficient_credits` and pages, the message ending `funding=<why>`, with a `fastpath edge decide shadow funding: class=... funding=<why> hold=... rows=... sum=... most=...` line on the node (`most` is the largest row). `funding=marked`: a row carried the debt mark when the shadow read. The shadow then re-reads the rows as they stood when Go read the facts it decided on. Unmarked then is the lag of decision 17, `funding_lag.402.insufficient_credits`, counted and never paged. Otherwise it pages, the message ending `funding=marked lag=<why>`, the funding line adding `lag=` and, after a re-read, `lag_at=<its instant> reread_rows=... reread_sum=... reread_most=...`. `lag=reread_marked`: marked then too, so Go's gate missed it; `fastpathctl decide off` the workspace and find why. `facts_aged`: Go's facts were over 15 s old by the time it had decided (a request body that came slowly, refreshes that fail), or their read has no known time, or one after the decision (neither should happen), so it made no re-read. `limiter` or `unread`: no re-read, as for `race=` below, but a workspace's waiting marked refusals share theirs. Check those by hand. The quickest sign of no miss is the workspace's next request on the same node passed as `workspace.in_debt` (its per-minute `fastpath edge decide:` line): that settled the 2026-12-07 01:43Z page as the lag, a retry one second later. Otherwise find Python's `billing.insufficient_credits` line at the alert's second (Cloud Run logs, `trusted_router.routes.internal.gateway`) for its `workspace_id`, then read the workspace's credit rows by key as they were 15 s before the alert, a stale read, which works only within the one-day version retention (make it within 24 h of the alert, or Spanner refuses it with FAILED_PRECONDITION): `gcloud spanner databases execute-sql ... --read-timestamp=T --sql="SELECT shard, total_credits - total_usage - reserved AS available, COALESCE(in_debt, FALSE) FROM tr_credit_balance WHERE workspace_id='WS' ORDER BY shard"`. Unmarked then: the expected 15 s lag of decision 17. Marked then too: Go's gate missed it; `fastpathctl decide off` the workspace and find why. `funding=covered`: unmarked, and a row or the sum covered the hold when the shadow read, moments after Python refused. Python's internal 402 names a read of the credit rows its refusal stands on (`X-TR-Credit-Refusal-Read`, `docs/design/fast-admission-e2-decide.md` §11): `read=remembered`, the snapshot that refused a workspace the process remembers as exhausted; `headroom`, the snapshot that proved several rows exhausted; `heal`, the debt-mark snapshot after a one-row workspace's refused transaction, which is not the read that decided (the conditional UPDATE decided at its own instant and reads nothing) but a read after it, before the answer; each with its `read_at`; or `rebalance`, the rebalance's locked read, which has none and reads no debt mark. With it come the hold it was held to and the rows' count, sum and largest row. The later lease read of `fastpath_lease_headroom_503` is never the one named. The shadow settles the refusal by it: Python's read counting the rows the shadow's read found, held to the same hold, neither a row nor the sum reaching it, and, for a snapshot, the same rows re-read at exactly its `read_at` as many, unmarked and short too, is a hold released or credit added between the two reads, `funding_race.402.insufficient_credits`, counted and never paged (the 2026-11-18 07:42Z page was this: 32 rows, a hold of 82,074, the shadow's sum 87,331, while the workspace's other requests' settles swung its sum by tens of thousands of microdollars a second; `edge_funding_race` watches their rate). Anything else still pages, the message ending `funding=covered race=<why>`, the funding line adding `race=`, `python=<read> python_at=... python_hold=... python_rows=... python_sum=... python_most=...` and, after a re-read, `reread_rows=... reread_sum=... reread_most=...`. `race=none`: the 402 named no read, a Python deploy without the header, a refusal no read followed (one retried after a stale debt mark was healed), or a snapshot whose read timestamp the client did not keep. `malformed`: not in Python's form, a read of a name Python does not write, or a locked read with a `read_at`. `read_at_none`: a snapshot named without its `read_at`, which Python never writes. `rows`: Python's read, or the re-read at its `read_at`, counted other rows than the shadow's read found; Python's `headroom` and `rebalance` reads cover only shards 0 to n-1 of the count it holds, so a cached count behind the rows, or rows left past it, shows here: compare `python_rows` with `rows` and read the workspace's rows and its credit account's `shard_count`. `hold`: Python held its read to another hold than Go's decision; compare `python_hold` with Python's `reserved_microdollars`, a parity difference in the reservation. `python_covers`: Python's own read reached the hold and it refused all the same; for `heal`, a hold released between the transaction and its snapshot, otherwise Python's first refusal of a workspace with several rows (it goes by their signed sum, so one row can cover the hold beside one that owes) or a Python-side refusal to investigate there. `reread_covers` or `reread_marked`: the rows at Python's own `read_at` are not what its figures say, a Python-side defect to investigate. `limiter` or `unread`: no re-read. `unread`: it failed, was late or panicked. `limiter`: it had not begun within two seconds of the refusal, or the node was stopping. The re-read takes a token of the same limiter, and since each refusal's is at its own `read_at`, none is shared, so a burst of more than about ten covered refusals still reaches `race=limiter`, and pages; so does a covered refusal whose first read outlasts the two seconds. `race=limiter` at a node's restart or deploy is the stop: look at the workspace's other refusals. Read the rows at the alert's second with the same statement, and Python's line's `reserved_microdollars`, the request's own hold (not a balance; the line logs none). Not Go's gate. `funding=unread`, `limiter` or `no_reader`: the shadow made no read (`unread`: a failed or late one, or one that panicked; `limiter`: its read had not begun within two seconds of the refusal, since about ten others were ahead of it, or the node already held 4,096 unsettled refusals or 512 of the one workspace's, or the node was stopping; `no_reader`: a node started without the reader); triage by hand as for `marked`, at the alert's second and 15 s before it. A 402 of another type, and one whose body the shadow did not read (`.402.unread`), are never read against the rows and page as before. Python's per-key in-flight 429 (`rate_limited`, "Too many concurrent requests for this API key" at the policy's `gateway_authorize_max_in_flight_per_key`, or "Too many concurrent reserves for this API key" while a reserve of the key runs around its workspace queue and Python narrows that limit to 2: one Python process's count of one key's authorizes), read through, is never this alert (one whose body the shadow did not read is never matched as this gate: it is `would_admit_python_refused.429.unread` and pages unless it is for an enforcing windowed key with no window verdict, which is `window_unchecked.429.unread`, or a window or cap pass supersedes it as `passed.<reason>`): for a comparison that would otherwise admit (after the pipeline, key window and key cap checks; a pipeline pass stays `passed.<reason>` or `stale.<reason>`, and a shadow key window pass `passed.key_window.*` or key cap pass `passed.key_cap.*`, with key cap also superseding key window, runs before `inFlightAgreed` and supersedes it even with the refusal read through), it is `passed.inflight.key` to a request the decide path passed at its own in-flight limit, and `inflight_unchecked.<pass>` (`inflight_unchecked.not_decided` with no decide path) to any other (passed at another step: after the gate, such as `owner.*`, `budget.spent`, a window or `insert.*`; before it, such as `decide.off`, or `workspace.not_enabled` when the node's copy of the switch turns the workspace off; or not decided), both counted and never paged, since Go answered nothing and holds a slot only while it decides a request, so the key's requests it passed were in Python's count and never in Go's (`docs/design/fast-admission-e2-decide.md` decision 14, §11; the 2026-12-13 00:55 UTC pages, 140 lines in three minutes, were the narrowed gate during one key's burst, before the shadow knew its message). Many of them are one hot key against busy Python instances, decision 14's per-process count; Python's `billing.authorize_admission_limited` and `billing.authorize_reserve_backpressure` lines by Cloud Run instance show which. A spend-window 429 (`key_window_limit_exceeded`) of a key whose rows the shadow read and would admit is a race candidate when the 429 names a window whose limit Go holds, with that limit, and a `RateLimit-Remaining` below what Go's rows leave there. That alone proves nothing, so the shadow re-reads the key's rows at Python's own read timestamp (`X-TR-Key-Window-Read-Timestamp`) after Python's answer. Only if Go's re-read at that timestamp leaves exactly Python's remaining is the race confirmed (a settle landed between Go's first read and Python's): `window_race.429.key_window_limit_exceeded`, counted and never paged here (`edge_window_race` watches its rate). Any other remaining, whether above or below Python's, refutes it (Go's reading or arithmetic differs from Python's on the same rows): this alert (`race.refuted`). If no re-read settles it (a missing or malformed read timestamp, the limiter, a failed or late re-read, rows that do not give the window, or a window reset at or before Python's read or now), it is `window_race_unconfirmed.429.key_window_limit_exceeded`, and it pages here too, since it cannot be told from a defect. Each candidate is traced on its own line (`fastpath edge decide shadow window race: class=... key=<first 8 of the key hash> window=... go=<first remaining> reread=<re-read remaining, -1 for none> python=... gap=...`). The message carries the window counts (`windows=`, `race.confirmed`, `race.refuted`, `race.unconfirmed.<why>`). | Before I2 this blocks turning decide on. A window refusal that pages, with `race.refuted` or the same inputs as Go, more remaining, another limit or a window Go holds none for, is a parity bug in the window check (`docs/design/fast-admission-e2-key-windows.md` §4.4, §8.3); set `fastpath_pilot_key_windows` back to off if it is `enforce`. With `race.unconfirmed.<why>`, read the race line and the window counts: `limiter` or `unread` repeated means the shadow's reads are starved or failing, and `reset` is a window boundary between the reads, which explains itself. A refusal for a key or workspace changed within the facts' 15 s age is the expected revocation lag (decision 17); otherwise find which gate Go missed (`docs/design/fast-admission-e2-decide.md` §3, §11) and, if any workspace decides already, `fastpathctl decide off` it. |
 | `edge_decide_unavailable` | In the last period (a minute) the edge's decide path (`-edge-decide`) answered an authorize with decision 1's 503: its insert's outcome not known, its hold kept. The message counts them by the insert's gRPC code. | Read the codes as the transaction's errors, not causes (`fastpath/internal/store/gatewayauth.go`, `ClassifyInsert`): an unavailable answer is one whose read-back did not find our row, and the commit may or may not have applied; the enclave's retry finds the row through Python's replay if it did. `failed_precondition` can follow a re-sent commit Spanner no longer remembers, one that applied included, and does not establish clock skew: the reservation's `created_at` is the commit's timestamp, so a node clock ahead does not by itself fail the insert (`docs/design/fast-admission-e2-decide.md` §8.4). `deadline_exceeded` can be the local 1.5 s deadline or a deadline error the transaction returned; failures the client retries can exhaust the local deadline. Several nodes at once point at what they share, Spanner among it, without proving it. For sustained answers (`edge_decide_unavailable_sustained`), `fastpathctl decide off` the deciding workspaces, then find the cause. Its policy opens an incident, at `WARNING`, and notifies no one (`fastpath_alert_kinds_unnotified` in `infra/fastpath_alerts.tf`): each such answer is Python's retryable 503 with the hold kept, as Python answers its own, and the sustained kind notifies. One period alone needs no response. Seen so far: Spanner calls stalling for one to fifteen seconds, the switch reads of the same seconds timing out (`service: reading the fast path's switch: ... DeadlineExceeded`). On one node with the other node and Spanner's own latency (`spanner.googleapis.com/api/request_latencies`) normal (2026-11-21, 2026-11-30: the insert's read-back right after it found no row in tens of milliseconds), or on both nodes at once, a stall they share (2026-11-26, where the node with less traffic that minute answered none unavailable). Each was one period, the next clean, and the enclave's retry was answered. Stall hardening does not add a second insert attempt (per `docs/design/fast-admission-e2-decide.md` decision 1, an unknown outcome stays a retryable 503 with the hold kept), so the first insert that lands on a newly stalled Spanner connection can still time out at `1.5 s` and raise this alert. Lowering the Spanner client's keepalive ACK timeout (`-spanner-keepalive-timeout`, default `5s`, paired with Spanner's `120s` ping interval; on Linux gRPC also sets `TCP_USER_TIMEOUT` to this value instead of `20s`) closes a TCP-blackholed connection in about `5s` instead of `20s`, cutting the window in which later inserts land on the same dead connection and trigger `edge_decide_unavailable` or `edge_decide_unavailable_sustained`. (Keepalive does not help a single hung stream on a live transport, or an HTTP/2-silent connection where TCP still ACKs before the `120s` ping interval.) Because the switch read now bounds its first try with `-switch-attempt` (default `500ms`) and retries once inside its `1s` budget, single-connection stalls are far less likely to log switch-read `DeadlineExceeded` lines beside this alert; the absence of switch-read timeouts no longer rules out a single-connection stall. To turn each part off, start the node with `-spanner-keepalive-timeout 0` (leaves `spanner.NewClient` at its defaults) and `-switch-attempt 0` (tries each switch read once up to `1s`). |
 | `edge_decide_unavailable_sustained` | Unavailable answers in three periods with no 200 between them (a period that answered nothing neither adds to the run nor ends it, so a fault under sparse traffic is seen): a cause that persists, not one lost commit. | `fastpathctl decide off` the workspaces deciding (or `decide-off-all`, `fastpath-turn-off.md`) at once, then find the cause by code as for `edge_decide_unavailable`. Their requests pass to Python while it lasts. |
 | `edge_decide_pass_slow` | A request the decide path passed spent over 1 s at the edge before it was forwarded (`at_edge`), or Python's answer to it, or the edge's failure to reach Python, came over 25 s after it arrived (`in_all`); decision 12's budgets. A pass slow at the edge only by its body's read (that read its longest phase, and what followed it no more than 1 s) raises it only beside another `at_edge.body` pass on the same node within ten periods (`SlowBodyPeriods`: the period (a minute) and the nine before); one alone is counted in the decide line and pages nothing. A pass slow at the edge only by its boot phase (from the end of the body's read to the end of the boot check, as its longest phase, with its time outside that phase no more than 1 s) raises it only beside another `at_edge.boot` pass on the same node within ten periods (`SlowBootPeriods`: the period and the nine before); one alone is counted in the decide line and pages nothing. A lone `at_edge.body` or `at_edge.boot` count in a period still pages at once when that pass's time outside the phase was over 1 s (it is then the edge's own, for example a 1.1 s body followed by a 2 s boot timeout, counted under `at_edge.boot`), or when `in_all` is set. Every page appends two recent counts (`at_edge.body in the last 10 periods` and `at_edge.boot in the last 10 periods`). They tell whether the pairing rule qualified, not always which rule or request caused the page: `slowOwn` is not logged (`fastpath/internal/edge/decide_path.go:316,519-528`), and `in_all` is recorded when Python answers or cannot be reached so it can land in a later period than its `at_edge` (`fastpath/internal/edge/decide_path.go:1056-1059`). When a phase count is 1 and its recent count for that phase is 1, that phase's pairing did not qualify, so the page came from time outside the phase (`slowOwn`), `in_all`, or another count in the same period (`at_edge.decide`, `at_edge.admit`, or the other phase pairing); when a phase count is at least 1 and its recent count is 2 or more, pairing qualified (though `slowOwn` or `in_all` may also have fired in the same period), whereas a recent count of 2 or more with a current-period phase count of 0 does not pair on its own. Both ten-period windows (`bodySlow` and `bootSlow` in `fastpath/internal/edge/decide_path.go:299-302`) are per node, and body and boot passes do not pair with each other: slow passes on different nodes do not pair with each other (a single slow boot pass on each of two nodes shows only in the decide lines and `fastpathwatch edge`), though any one node with two of its own within ten periods still pages. Lone ones of either phase at least ten periods apart never page, however often they recur (for each phase separately on a node, at most six an hour on average over a sustained run, and up to seven in a rolling hour; events 9 minutes and 1 second apart can occupy periods ten apart and fail to pair); they show only in the decide lines and `fastpathwatch edge`. A recurring single-node fault whose slow boot reads come ten or more periods apart pages nothing through this alert (the positive boot cache lasts ten minutes, so that cadence is plausible), and shows in the decide lines and `fastpathwatch edge`. | `at_edge` is the total; each such pass is counted again under the phase of its time at the edge it spent the most time in (the longest phase, not the one in which it crossed 1 s; `slowPhase` in `fastpath/internal/edge/decide_path.go`), so the phase counts add up to `at_edge`. `at_edge.body`: reading the request's body from the balancer, which waits on the caller and the path from it; a slow caller, a path that stalls, or a congested node, and on one node only, that node. It pages when another `at_edge.body` came within ten periods on the same node, when what followed the body's read was over 1 s (the edge's own), or when `in_all` is set. To place one, find the call in the balancer's request log (`resource.type="http_load_balancer"`, backend service `tr-fastpath-edge-backend`): `latency`, `remoteIp` and its region, and `serverIp`, the node. The log keeps every call of 1 s or more and every failure, and 10% of the faster successes (`infra/logging_sampling.tf`, `sample-edge-lb-request-successes`), so the slow call is always there and the node's other calls of the same seconds are that sample. That `latency` includes the edge's own time, so it places nothing by itself. The stall was outside the edge either when the node's CPU was low that minute and the log shows the node answering its other calls of the same seconds at their usual latency, or when the same caller stalled through the other node too; when neither can be shown, take it for the node's. A lone one whose time after the read was no more than 1 s (and without `in_all`) pages nothing and needs no response; if a lone `at_edge.body` appears in a page and `at_edge.body in the last 10 periods` is 1, `at_edge.body` pairing did not qualify, so something else raised the page (time after the read over 1 s, `in_all`, which can belong to a pass whose `at_edge` was recorded in an earlier period, or another count or pairing in the same period; `slowOwn` is not logged, so counts alone do not always pick out the request); inspect the rest of the pass rather than dismissing it. At a rollout gate it is placed this way, or counts against the gate. 2026-11-05, outside the edge: a 4.2 s authorize from a europe-west4 enclave, while the node (CPU about 2%) answered a us-central1 caller in 0.18 s two seconds into it, and another europe-west4 enclave's call through the node that started with it took 0.59 s. `at_edge.boot`: measures from the end of the body's read to the end of the boot check (`read` to `checked` in `fastpath/internal/edge/edge.go:485-513`, `{SlowPhaseBoot, m.read, m.checked}` in `fastpath/internal/edge/decide_path.go:431-442`). That covers `verdictOf` and `boot` (`fastpath/internal/edge/edge.go:710-785`): the path check, boot header parsing, the boot cache lookup under `e.mu`, the Ed25519 signature check, any scheduling or GC delay, and, on a cache miss, the Spanner read (`ReadBoot`, request tag `fastpath-read-boot`, `fastpath/internal/store/boot.go:48-55`), bounded by `BootWait` (`-edge-boot-wait`, 2 s, `fastpath/internal/edge/edge.go:238-243`) and kept `BootTTL` (10 min; a boot not found a tenth of that, `fastpath/internal/edge/edge.go:235-237`), so even a cache hit can qualify and each cached boot is read again after ten minutes on each node. On a cache miss, the boot read now bounds its first try to `-edge-boot-attempt` (default `500ms`, `fastpath/internal/edge/edge.go:752-762`) and retries once under the rest of `BootWait` if the first try times out (a fresh `client.Single()` advances the 4-channel pool round-robin, so the retry normally goes to another connection). When the first try stalls on a bad connection and the retry answers at normal latency (tens of milliseconds), the boot check finishes around `530ms`, under `SlowAtEdge` (1 s) and with about `970ms` of `DecideBudget` (1.5 s) left, so the request is neither counted `boot.unread` nor counted under `at_edge.boot` toward `edge_decide_pass_slow`. Lowering `-spanner-keepalive-timeout` (default `5s`, paired with Spanner's `120s` ping interval; also Linux `TCP_USER_TIMEOUT`) also closes a TCP-blackholed connection in about `5s` instead of `20s`, shortening the window in which cold boot reads hit a dead channel. If both tries time out (a Spanner-wide stall, or concurrent calls advancing the round-robin back onto the stalled channel), the read still ends at `BootWait` (2 s), leaving decision 12's budgets intact, and still counts under `at_edge.boot`. To turn each part off, start the node with `-edge-boot-attempt 0` (tries each boot read once up to `BootWait`, as before) and `-spanner-keepalive-timeout 0` (leaves `spanner.NewClient` at its defaults). A slow `at_edge.boot` pass is most likely the Spanner read on a miss, not always. A lone `at_edge.boot` whose time outside that phase was no more than 1 s (and without `in_all`) is counted in the decide line, pages nothing, and needs no action (the request goes to Python, so nothing is admitted unchecked). If a lone `at_edge.boot` appears in a page and `at_edge.boot in the last 10 periods` is 1, `at_edge.boot` pairing did not qualify, so something else raised the page (time outside the phase over 1 s, counted as the edge's own by `ownSlow` in `fastpath/internal/edge/decide_path.go:450-459`, `in_all`, which can belong to a pass whose `at_edge` was recorded in an earlier period, or another count or pairing in the same period; `slowOwn` is not logged, so counts alone do not always pick out the request); do not dismiss it. Two `at_edge.boot` passes on the same node within ten periods page; the windows are per node (and body and boot passes do not pair), so slow boot passes on different nodes do not pair with each other and stay only in the decide lines and `fastpathwatch edge` while each node has at most one in ten periods, though any one node with two of its own still pages. For either a paired page on one node or repeated `at_edge.boot` counts seen across nodes in the logs, check Spanner first as the most likely cause: `ReadBoot` (`fastpath/internal/store/boot.go:48-55`) calls `ReadRowWithOptions` (a read, not a query), so Spanner's query statistics do not show it. Inspect `SPANNER_SYS.READ_STATS_TOP_MINUTE` (and the 10-minute and hour tables, `SPANNER_SYS.READ_STATS_TOP_10MINUTE` and `SPANNER_SYS.READ_STATS_TOP_HOUR`) by request tag `fastpath-read-boot`; those tables report CPU and wait components, not end-to-end latency. No log gives the boot read's own latency: the decide line counts passes, not durations, and `boot.unread` counts boot reads that failed, immediate errors and 2 s timeouts alike (`fastpath/internal/edge/edge.go:718-721`), so it is evidence of a failing read, not a measure of one. For elapsed time read the node's slow-pass timing lines (`fastpath edge pass slow`, below), whose `edge_ms` is the pass's whole time at the edge, not the boot read's, and look for a Spanner incident. `at_edge.decide`: the decide pipeline, which reads only what the node holds in memory; one is CPU starvation or a GC pause, and several mean the node is overloaded (read its CPU). `at_edge.admit`: the admission after the decision, where the owner's admit or the insert ran to its budget (or an enforcing windowed key's window read, or a capped key's cap read); the decide line's `passed` counts of the same minute (for example `budget.spent`, `insert.*`, `owner.*`, `key_window.unread`, `key_cap.unread`) say which. A pass with none of those reasons beside it is slow in its body, its boot or the pipeline, which the phase names. Lines from before the phase counts carry `at_edge` alone. `in_all`: the enclave had already given up the attempt; with `at_edge` beside it, `fastpathctl decide off` until the edge's time is found. Alone, look at the period before too: `in_all` is counted when Python answers or cannot be reached, so a pass that spent its time at the edge just before a period's end shows `at_edge` in that period and `in_all` alone in the next. Then read the pass's slow-pass timing line (below): `conn_ms` and `write_ms` are the edge's connection to Python and its write of the request, and only `python_ms` is the wait for Python's response headers. Python was slow only when `python_ms` holds the time; a stalled write can fail after 25 s with `status=unreached` and `python_ms=0`, and any `unreached` pass needs its connection and write read before anyone is blamed. The shadow alone gives no baseline for this kind: only the decide path (`-edge-decide`) counts passes, so it first fires at I2. |
@@ -520,7 +520,7 @@ textPayload:"ERROR trusted_router.fastpath fastpath.<event> "'`.
 
 | Kind | What happened | What to do |
 |---|---|---|
-| `heartbeat_divergence` | An owner refused a leased stream's heartbeat the control plane's transaction had accepted (`status=rejected`), or a front door could not open its envelope (`status=invalid`). The enclave was told `out_of_cohort` and stopped the stream, which settles what it delivered. | Gate P (§8.3) needs none. Read the authorization's heartbeat lines and the owner's records: a `rejected` means the two validations disagree, a defect to fix before streams move on; an `invalid` means the envelope's key is no longer accepted (`fastpath-key-rotation.md`: the old key must stay accepted for a hold's life). A marked row's `invalid` can also mean that its envelope is not its own (see `fastpath marked row's envelope is not its own` in its settle's lines): its settles are not taken either, and the row is to be read by a person. Set `fastpath_pilot_streams` off until it is explained. |
+| `heartbeat_divergence` | An owner refused a leased stream's heartbeat the control plane's transaction had accepted (`status=rejected`), a front door could not open its envelope (`status=invalid`), or in heartbeat-rule comparison (step 9 or step 12's hundredth reference) the owner's verdict or accepted snapshot disagreed with the row's (`fastpath.heartbeat_rules_differ`). The same metric and alert policy match both `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ`. On `heartbeat_divergence`, the enclave was told `out_of_cohort` and stopped the stream, which settles what it delivered. On a second-marked stream (`lease_mark = 'settle,hb'`, step 12), Python skips the row's transaction and the owner enforces `stale_seq`, `endpoint_mismatch`, and `usage_regression` directly, so a `rejected` answer carrying one of those rules is an expected refusal and does not log this line; `invalid`, or `rejected` with no hold rule, still does. | Gate P (§8.3) and step 12's reference (§8.1) need none. Read the authorization's heartbeat lines and the owner's records: a `rejected` on a row-checked stream or a `fastpath.heartbeat_rules_differ` line means the two validations or snapshots disagree, a defect to fix before streams move on (and blocks or restarts step 12's size); an `invalid` means the envelope's key is no longer accepted (`fastpath-key-rotation.md`: the old key must stay accepted for a hold's life). A marked row's `invalid` can also mean that its envelope is not its own (see `fastpath marked row's envelope is not its own` in its settle's lines): its settles are not taken either, and the row is to be read by a person. Set `fastpath_pilot_streams` off (or empty `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` and set `TR_FASTPATH_HEARTBEAT_MARK_PERCENT="0"` when the fault is confined to second-marked streams) until it is explained. |
 | `settled_without_intent` | The background leased pass found a leased row expired (a stream or not, our own monitor's included), and the lease answered that a settle won, but no intent, a settle's or a refund's, was left pending or dead to write the settle's records: the charge is booked, its generation record is missing. The row is left, its expiry pushed out, so the line repeats whenever a later pass reaches the row again. | Find the settle in the lease's records (`tr_lease_record` for the authorization, or the record topic's export) and the settle route's lines for it. Write the records by hand only once the cause is known; money is not at risk, the record is. |
 | `leased_reap_overdue` | The background leased pass found a leased row expired, and the lease still gave no disposition it can record (pending, a failed, malformed or unserved read, no front door, an envelope the front door refused (`status=invalid`), or a settled answer it cannot record (`status=settled`): an outcome this router does not know, a reap with no `SnapshotSeq` from an older front door, or a sequence above 0 with no snapshot) though the hold's end of life plus 2 hours 40 minutes has passed (every leased row uses this single allowance because `started_at` is the control plane's own commit and does not show whether the lease ever learned of the hold, and an owner that stopped without listing its holds leaves the auditor to close its lease only past a hold's maximum life plus grace). The row is left, its expiry pushed out, so the line repeats whenever a later pass reaches the row again. | Read the lease's state and drain (`drain_overdue` and `pending_work_overdue` on the same lease) and the reconcile's lines for the authorization. `fastpath leased reap disposition unanswered` clears once it answers for connection failures only; with `why=/v1/disposition: malformed answer` it is a contradictory answer and does not clear by itself: compare the front door's release with the router's. `fastpath leased reap envelope refused` waits on the key. `fastpath leased reap disposition not recordable` with `outcome=reaped_snapshot` is an answer with no `SnapshotSeq` and clears once every front door answers one; any other outcome, or `fastpath leased reap without a snapshot` (sequence above 0), does not clear by waiting and needs the lease's records read and the row recorded by hand once the cause is known. Money is not at risk: Python books nothing for the row. |
 
@@ -581,23 +581,61 @@ gates or for an incident's minutes.
 The decide path's slow passes (`at_edge.*`) end at the forwarding. The rest
 of an authorize's way, to Python and back, is timed for every authorize the
 edge passes with the internal token, with or without `-edge-decide`
-(`fastpath/internal/edge/pass_timing.go`). The timing starts when the
-handler runs, so the balancer's connection to the edge, the accept queue and
-the read of the request's headers fall outside every phase: a small
+(`fastpath/internal/edge/pass_timing.go`). Every settle (`POST
+/internal/gateway/settle`) and every stream heartbeat (`POST
+/internal/gateway/heartbeat`) the edge passes to Python with the internal
+token is timed the same way, each on its own timer. The timing starts when
+the handler runs, so the balancer's connection to the edge, the accept queue
+and the read of the request's headers fall outside every phase: a small
 `edge_ms` does not clear the edge's front door.
 
-- `fastpath edge pass slow: ...`: one line for each pass over 500 ms in
-  all, at most 30 in each counts period (so up to 60 can fall in one minute
-  across a period's end).
+- `fastpath edge pass slow: ...`: one line for each authorize pass over
+  500 ms in all, at most 30 in each counts period (so up to 60 can fall in
+  one minute across a period's end).
   - `status` is Python's (`unreached` when no answer came). `aborted=true`
     means the proxy's copy of the answer broke off: the caller hung up, or
-    Python's answer stopped short. The caller did not get it whole.
+    Python's answer stopped short. The caller did not get it whole. `cut=true`
+    means the pass was aborted or ended with no status from Python while the
+    caller had not gone when the pass's outcome was first known (as `cut` in
+    the totals, below).
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
-    `python_ms` (request written to Python's final response headers; a 1xx
-    does not end it) and `response_ms` (those headers to the answer written
-    back, or to the abort). A phase whose end never came takes the rest.
+    `python_ms` (request written to Python's final response headers, less
+    the time the edge spent forwarding a 1xx answer to the caller meanwhile;
+    when Go's transport retried a request, the earlier attempt's time is in
+    `conn_ms`, Python's own work before it closed the connection included,
+    since the edge cannot tell whether Python saw it, so `added` may
+    overstate such a pass but never understates it)
+    and `response_ms` (the final headers to the answer written back, or to
+    the abort, plus that 1xx forwarding; only the first 16 interim answers'
+    forwarding is kept, and any later one's counts in `python_ms`, so `added`
+    may understate such a pass but never overstates it). A phase whose end
+    never came takes
+    the rest. So a pass whose caller's request is cancelled while it waits
+    for Python's final headers keeps the rest in `python_ms`, Go's transport
+    closing its connection to Python included (a TLS close can take a second
+    or more): once the caller has gone, nothing more is added to its request,
+    so none of that time counts in `added`, and the pass is not `cut`. Go's
+    transport can report a failure of Python's answer (headers it cannot
+    read, or a body that breaks off) after it has closed that connection or
+    while it is closing it, and the pass takes the caller's state and
+    Python's end when Go reports it: a caller that leaves during a close
+    done before the report is read as gone and the pass is not `cut`, while
+    one that leaves during a close still running after it can read as
+    present. A close before the headers counts in `python_ms`;
+    a failed read of the answer's body, close included, counts in
+    `response_ms` and so in the added time, since the edge cannot tell it
+    from its own: it can overstate the added time, never understate it.
+    That needs Python's answer to fail and the close to be slow (a TLS close
+    notification is a small write the kernel normally takes at once).
     `phase` names the longest.
+  - `body_ms` is the time spent inside reads of the incoming request's body,
+    whether the edge read it before forwarding (the settle and heartbeat
+    branches, the boot check) or the transport read it while writing to
+    Python. A pending incoming read counts in `body_ms` for as long as it is
+    pending, up to the pass's end, whichever phase runs beside it (the five
+    phases still add up to `total_ms`), and `added` subtracts `body_ms` once
+    (clamped at zero).
   - `connection` is `idle` (taken from the pool, with `idle_ms`), `handed`
     (no idle one was free: the pass waited until another put one back,
     freed or freshly dialed), `new` (its own dial) or `none`.
@@ -609,9 +647,9 @@ the read of the request's headers fall outside every phase: a small
   - `dns_errors`, `connect_errors`, `tls_errors` and `write_errors` count
     failed attempts. A dial over several addresses can fail on one and
     connect on the next, so an error does not mean the pass failed.
-- `fastpath edge pass: ...`: the counts since the last such line. The line
-  is written by the first pass after a minute has passed, and the last one
-  when the service stops, so a quiet node writes none.
+- `fastpath edge pass: ...`: the authorize pass counts since the last such
+  line. The line is written by the first pass after a minute has passed, and
+  the last one when the service stops, so a quiet node writes none.
   - `seconds` is the span covered.
   - `connection` counts passes by connection kind, and `aborted` the
     aborted ones.
@@ -620,19 +658,183 @@ the read of the request's headers fall outside every phase: a small
     is resent after a second, then again two seconds later, so lost SYNs
     show up as `le_2s` and `gt_2s`.
   - `slow_by_phase` counts slow passes by `phase`. `unlogged` counts slow
-    passes past the 30 lines. `dropped` counts lines the writer's queue
+    passes past the 30 lines. `dropped` counts slow lines the writer's queue
     could not take: the lines go through one writer goroutine, so a slow
-    log never holds a pass.
+    log never holds a pass. If a counts line cannot be queued, that period's
+    tally is kept and merged into the next period's (with `seconds` spanning
+    both) so no pass is lost from the counts.
+  - `added` buckets each pass's time in all less its `python` phase and
+    less its `body_ms` (what the edge, the connection, the write outside
+    caller body reads and the copy back added), in `le_5ms`, `le_10ms`,
+    `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`, `le_1s` and `gt_1s`.
+    Every pass of the period is counted in one bucket.
+    The `python` phase begins at the later of the transport's `WroteRequest`
+    report and the return of the last `Write` on that connection before
+    Python's final response headers. The edge's and service's HTTP/1.1 transport
+    (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
+    when each `Write` returns, so a blocked final buffer flush lands in `write`
+    and `added` rather than `python`. A request whose write failed, whether
+    `WroteRequest` or a `Write` on its connection told of it, has no `python`
+    phase: its time after the failure is the write's, and it counts once in
+    `write_errors`. It forwards `CloseWrite` where the
+    connection has it, so an upgraded connection half-closes as on main. It
+    offers in TLS the protocols its config names less `h2`, and none when the
+    config names none or the request is a WebSocket upgrade, as main's
+    transport does.
+- `fastpath edge settle pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each settle passed to Python with the
+  internal token that took over 1 s in all, at most 30 in each counts period.
+  A settle the edge answers itself is not a pass and is not timed, and a
+  settle passed without the internal token is not timed.
+- `fastpath edge settle pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting settles apart from
+  authorizes and heartbeats each period, written by the first settle pass
+  after a minute has passed and when the service stops. Its writer goroutine
+  and queue are its own, so timing never holds a settle.
+- `fastpath edge heartbeat pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each stream heartbeat passed to Python
+  with the internal token that took over 1 s in all, at most 30 in each
+  counts period. A heartbeat the edge answers itself is not a pass and is
+  not timed, and a heartbeat passed without the internal token is not timed.
+- `fastpath edge heartbeat pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting stream heartbeats
+  apart from authorizes and settles each period, written by the first
+  heartbeat pass after a minute has passed and when the service stops. Its
+  writer goroutine and queue are its own, so timing never holds a heartbeat.
+- `fastpath edge pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`,
+  `fastpath edge settle pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`
+  and
+  `fastpath edge heartbeat pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`:
+  each timer's running totals since the process started, written whole at once
+  when the writer starts (`last=0`), every minute whether or not any pass came
+  (`last=0`), and once more at shutdown (`last=1`), after which that timer
+  writes no totals line. The edge serves, and the node takes its ring
+  row, only once its writes of the three start lines have returned. A
+  node whose lines never come fails at `StartStall`, and one that comes to
+  its ring join at or after a quarter of `StartStall` (15 s), its lines late
+  or anything else, fails there; neither takes its ring row, and it then
+  exits as a stalled start does, whether or not its standard error still
+  drains. A stop (`SIGTERM` or
+  `SIGINT`; a `SIGUSR1` leave does not count) ends the wait at once, and
+  the node takes no ring row.
+  - `process` is the same process id the settles' totals line uses.
+  - `started_ms` (Unix milliseconds) is the time the process's edge was
+    created, from the edge's clock. A reader uses it to tell a process that
+    started within a span from one whose earlier lines were lost.
+  - `at_ms` (Unix milliseconds) and `totals` are taken under the one lock
+    that counts each pass, so a line holds exactly what was counted by its
+    time. All three timers' snapshots are captured before writing any of them,
+    so a blocked write on one timer does not delay another timer's snapshot.
+  - `totals` is
+    `{"passes":N,"aborted":N,"cut":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
+    every `added` bucket is written in bucket order, zeros included, and
+    `status` counts Python's answer status as the proxy received it, or
+    `none` when no answer came, keys sorted. A status Go's server cannot
+    write (below 100 or above 999) counts as `none`: the caller gets no
+    answer. `cut` counts the passes that were
+    aborted or ended with `none` while the caller had not gone (its request's
+    context not done and no write to it failed) when the pass's outcome was
+    first known: when the call to Python failed (when a read of the
+    caller's request body or a write of the request to Python failed, for
+    a request Python never answered), when Python
+    answered with a
+    status that cannot be written or a 101 the proxy will not switch to, when
+    a read of Python's answer failed, when the proxy dropped Python's answer,
+    or else when the pass ended. A caller that hangs up partway through its
+    body can fail that read before its request's context is done; it then
+    reads as present and, if Python never answered, the pass counts as
+    `cut`: the count can overstate cuts there, never understate them.
+    `knowCaller` in
+    `fastpath/internal/edge/pass_timing.go` says how those readings are
+    ordered. Each outcome reads the caller as soon as Go reports it, not at
+    the failure's own instant, which no reading can reach: a caller that
+    leaves in the moment between (a few instructions, unless that goroutine
+    is paused there) reads as gone, so a failure on Python's side and the
+    caller's leaving at nearly the same moment can count as the caller's.
+    A reading taken before each read or write instead would count every
+    caller that hangs up mid-answer as a cut. A 101 answer's
+    tunnel, which Go's proxy copies itself, counts the pass aborted when a
+    read, a write or a half-close on it fails: on Python's side as a failed
+    read of Python's answer, on the caller's side as a failed write to the
+    caller. A side's end, a half-close the side cannot do, or a failure after
+    the proxy closed that side, is not a failure. A failure on Python's side
+    reads the caller by its request's context alone, since the two sides are
+    copied on their own goroutines and a failed write to the caller cannot be
+    ordered against it: a tunnel that breaks on both sides counts as `cut`
+    (it can overstate cuts, and a failure on the caller's side never hides
+    the edge's). Go's proxy returns as soon
+    as either side's copy reports an error (a half-close it cannot do
+    included), without waiting for the other, and closes Python's side as it
+    returns, so a failure on Python's side whose copier has not begun its
+    reading of the caller (which marks the failure) by the time the pass's
+    end begins its own reading is not counted, nor is a failed write to the
+    caller that the pass's end has not seen when it reads the caller. The gateway's settles never
+    ask for a tunnel. A 101 the proxy does not
+    switch to (an `Upgrade` other than the one asked for) or cannot complete
+    (a failed hijack, or a 101 it cannot write to the caller) counts the pass
+    aborted with Python's status. The proxy answers the first two with its
+    own 502; after a failed 101 write the caller gets no answer, or part of
+    the 101.
+    Every pass counted in `passes` is in
+    one `added` bucket and one `status`. A caller that holds back the end of
+    its body after Python has answered (an early 413) is waited for by Go's
+    server outside the timed body, and that wait counts in `added`.
+    What a pass does not time, all of it Go's own work rather than the
+    edge's: the terminating chunk of a chunked answer, which Go's server
+    writes after the handler returns, so a caller that stops reading just
+    before it is not seen; the automatic 100 Continue, which Go's server
+    writes inside the first read of the caller's body, so it counts in
+    `body_ms`; and Go's transport returning a connection to its idle pool
+    before it hands over an empty answer's headers, which counts in
+    `python`; and the headers of an answer with no body, which Go's server
+    writes after the handler returns unless the proxy's own immediate flush
+    comes first, as on main, so a blocked or failed write of them by the
+    server is not seen. The first two, and a blocked write of the
+    last, wait on a caller that is not reading, which the gateway, reading
+    each answer whole, does not do; a failed write of the last means the
+    caller has gone; the third needs another connection's close to stall
+    under the pool's lock.
+  - The totals are for the settle route's weight gate, which PR #3818 adds and
+    which is not merged yet.
+- `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
+  also writes through a bounded queue and the pass timing logger, separate
+  from Go's standard logger, so a request never waits for a timing or proxy
+  error line; lines that do not fit are dropped and counted in this line when
+  the queue drains or at shutdown. Every line, Go's own included, still goes
+  to standard error, which takes one write at a time. When it cannot take
+  more bytes, a line Go's transport logs while holding a connection's lock
+  (an unsolicited response on an idle connection) waits, as on main.
 
 No line carries a body, an id, a key, a path or an address. The slow lines
 of a span, and the counts:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass slow"' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass: seconds"' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=1000 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
@@ -690,9 +892,12 @@ through a gap until a nonviolating sample arrives or `auto_close` expires
 long the backlog has lasted.
 
 Both subscriptions read the `records` topic. What depends on them differs
-today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
+between a settle that is not marked and a marked one, Stage A
+(`docs/design/fast-admission-terminals.md` section 4.3). Step 8 marks a tenth
+of all workspaces by a hash of the id (`TR_FASTPATH_SETTLE_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` says who), so both kinds run:
 
-- **Today:** the router itself writes the finalized authorization, generation
+- **A settle that is not marked:** the router itself writes the finalized authorization, generation
   record, activity row, benchmark sample and key usage in
   `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
   the settle record published to `records` (`full_record` in
@@ -719,12 +924,12 @@ today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
     `record` and `outcome`) to Avro files in Cloud Storage; lag on
     `records-archive` alone delays those archive files without stalling
     `stager`, pending packs or lease retirement.
-  So today, `stager` lag holds up only pending packs (`pending_work_overdue`)
+  So for these, `stager` lag holds up only pending packs (`pending_work_overdue`)
   that contain a `settle` or `reap` winner waiting on an unretired lease's
   full record (blocking their `tr_lease_record` stand-in writes, outcome
   publishes and lease retirement), while production generation records and
   key usage are still written by the router.
-- **Once Stage A's marked settles run (step 8, off today):** the router
+- **A marked settle (step 8):** the router
   stops writing those production rows inline for marked settles and publishes
   the full record carrying the finalized authorization, generation, activity,
   benchmark and key usage to `records`. `stager` stages that full record into
@@ -834,18 +1039,21 @@ their own; see the one-hour section above and `pending_work_overdue` in
     pending work match by authorization and digest, so losing one message
     strands a pack only when no other matching copy survives (already staged
     or delivered on another message).
-    - **Today:** the router writes production generation records and key
+    - **A settle that is not marked:** the router writes production generation records and key
       usage itself in `typed_finalize_leased_result`
       (`src/trusted_router/storage_gcp.py`), and `full_record`
       (`src/trusted_router/services/fastpath_settle.py`) does not carry the
       full generation or key-usage payload, or carries it (`full_record_v1`,
       `TR_FASTPATH_FULL_RECORD`) for the record comparer alone. Losing that winning full record
       from `stager` with no surviving matching copy does not lose production
-      generation records or key usage, but leaves that winner's pending pack
-      stuck (no outcome records published for the pack, no `tr_lease_record`
-      `generation` and `activity` stand-in rows written by
-      `fastpath/internal/store/records.go`, and its lease unable to retire).
-    - **Once Stage A's marked settles run (step 8, off today):** the
+      generation records or key usage, but holds up that winner: its outcome
+      record and its `tr_lease_record` `generation` and `activity` stand-in
+      rows (`fastpath/internal/store/records.go`) are not written, and its
+      pack is not done, so its lease cannot retire. On a node with
+      `-write-settles` the pack's other winners are written as each one's
+      record is staged (`Pending.Do` in `fastpath/internal/auditor/pending.go`),
+      so they are not held up by it.
+    - **A marked settle (step 8):** the
       router stops writing production rows inline for marked settles, and the
       auditor writes each confirmed marked settle's finalized authorization,
       generation record, activity row, benchmark sample and key usage from
@@ -998,7 +1206,9 @@ exited by then, another part wedged as well, it logs
 service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
-and exits with code 1 all the same. The Pub/Sub client also stops holding
+and exits with code 1 all the same, at most a second later
+(`service.failStopLogWait`) if that line cannot be written, its standard
+error no longer draining. The Pub/Sub client also stops holding
 a record after five minutes (`maxExtension` in
 `fastpath/internal/settlelog`), a backstop behind the watchdog: a record
 that lapses is delivered again, perhaps to the same member, and a member
@@ -1024,10 +1234,18 @@ creations, watched for 2 min 15 s (`service.WarmStall`). Then its parts
 start: the Spanner calls they make before they run (the ring row's join,
 the first read of the members, the first read of the switch) each have a
 15 s deadline (`service.StartDeadline`), and the parts' start as a whole
-has a minute (`service.StartStall`). A process whose start stalls
-anywhere exits within the sum of the four (the first budget, `WarmStall`,
-`StartStall` and `service.FailStop`): under six minutes for a node's two or
-three secret reads. Without these bounds a stalled read held the start
+has a minute (`service.StartStall`). The edge starts first among the
+parts, and the node takes its ring row only once its writes of the edge's
+start lines have returned, and only if it comes to its ring join within a
+quarter of the parts' `StartStall` (one `StartDeadline`), so the join and
+the two reads after it have the other three; the edge's server also waits for them, under a `StartStall` of its own from when it begins to wait. A
+process whose start stalls anywhere exits within the
+sum of the five (the first budget, `WarmStall`, the parts' `StartStall`,
+the edge's start lines' `StartStall` and `service.FailStop`, with a second
+more if its standard error does not drain): under seven minutes for a
+node's two or three secret reads. A stop is bounded by systemd's stop
+timeout (`TimeoutStopSec`, 60 s, then `SIGKILL`): stop a node with
+`systemctl`, not with a signal sent by hand. Without these bounds a stalled read held the start
 for good: the auditor never started, and the edge, which serves before
 the node's other parts, answered the balancer serving all the while. A
 join or a read of the members that runs out of time fails the process,
@@ -1043,11 +1261,34 @@ five seconds later, with a Spanner client of its own. A call deaf to its
 deadline trips a watchdog instead: a warming still under way past
 `WarmStall` fails with `service: the Spanner client's session was not
 warm within its limit`, a parts' start past `StartStall` with `service:
-the process had not started within its limit`, and either exits within
-`service.FailStop`, as above. A switch read that runs out
+the process had not started within its limit`, as does a node with an
+edge that comes to its ring join at or after a quarter of it (`(15s,
+before the ring join)`), and either exits within `service.FailStop`, as above. A switch read that runs out
 of time is logged and the node starts, admitting for no workspace until a
-later read succeeds. A node that restarts again and again this way points
-at Spanner from that node, as above.
+later read succeeds. A node that restarts again and again with one of these
+Spanner lines points at Spanner from that node, as above, all but `the
+process had not started within its limit`, which names a Spanner call's
+deadline whatever held the start.
+
+The edge's start lines, and every line the process writes, go to its
+standard error, which the journal reads. A journal that takes no writes
+stalls the start lines before the node takes its ring row, and gives that
+same `the process had not started within its limit`, whose own line may
+then reach the journal late or not at all. So a node that restarts again
+and again with that line, or with no `service:` line of its own, may be
+held by Spanner or by its journal: compare its Spanner lines with the other
+nodes', as above, and read the journal's state:
+
+```bash
+systemctl status fastpath --no-pager
+systemctl status systemd-journald --no-pager
+```
+
+A write to a standard error whose reader has gone (`EPIPE`, as when the
+journal's end of the stream is closed) ends the process by `SIGPIPE`,
+which systemd counts as a clean stop and does not restart
+(`Restart=on-failure`): once the journal takes writes again, start it with
+`sudo systemctl start fastpath`.
 
 ### The auditor's own lines
 
@@ -1230,7 +1471,10 @@ owner's minute line (`fastpath owner:`): `settle_seq_0`, `settle_seq_1`,
 before the hold is dropped. A settle whose record was stored but whose
 acknowledgement the owner never saw before its lease ended is counted on
 neither line, so the two lines together can be short of the winners and are
-never over.
+never over. For second-marked streams (`lease_mark = 'settle,hb'`, step 12),
+`leased_wire` records `seq=lease` because heartbeats are not written to the
+row, so `fastpath owner:` and `fastpath drain_settle_seq:` are the sole
+heartbeat sequence counts for those streams.
 
 ### A goroutine dump of a hung node
 

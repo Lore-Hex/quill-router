@@ -61,6 +61,7 @@ from trusted_router.authorize_candidates import (
 from trusted_router.authorize_candidates import (
     CandidateRequest,
     NamedChainRefusal,
+    available_from_gateway,
     finish_candidates,
     openai_priority_applies,
     plan_route,
@@ -838,8 +839,9 @@ def _heartbeat_gateway_sync(
     if fastpath_marks.marks_heartbeats(authorization.lease_mark):
         # A second-marked stream's heartbeats live in the lease (section 5.2,
         # step 12): skip the row transaction, run Python's pure checks, and ask
-        # the owner directly.
-        compared.came_to("heartbeat_marked")
+        # the owner directly. Only an actual owner verdict counts as
+        # heartbeat_marked; a Python refusal before asking the owner ends as
+        # not_asked so pure-check refusals never pass a size count.
         pure_result = evaluate_heartbeat_pure(
             authorization,
             seq=body.seq,
@@ -848,6 +850,9 @@ def _heartbeat_gateway_sync(
             stream=body.stream,
         )
         if not pure_result.accepted or pure_result.running_micro is None or pure_result.cap_micro is None:
+            from trusted_router.services import fastpath_heartbeat
+
+            fastpath_heartbeat.ended(compared, "not_asked", authorization.id, seq=int(body.seq))
             raise _heartbeat_rejection(
                 str(pure_result.reason), send_refusal_header=send_refusal_header
             )
@@ -873,6 +878,9 @@ def _heartbeat_gateway_sync(
             "cap_micro": cap_micro,
             "running_micro": running_micro,
         }
+    held_back_hour = fastpath_marks.heartbeat_held_back_hour(settings, authorization)
+    if held_back_hour is not None:
+        compared.mark_held_back(held_back_hour)
     result = heartbeat(
         authorization_id=body.authorization_id,
         seq=body.seq,
@@ -1002,14 +1010,90 @@ def _forward_leased_heartbeat(
         fastpath_heartbeat.record_owner_rules(
             compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
         )
+    req_seq = int(body.seq)
     if forwarded.deadline is not None:
+        if owner_enforced:
+            answer = forwarded.answer
+            hold = answer.hold if answer is not None else None
+            # Second-marked requests always send counts, endpoint, and Tell.
+            # Validate the accepted snapshot and prior sequence against the
+            # request (fastpath/internal/owner/requests.go) without changing
+            # the client response.
+            if (
+                answer is not None
+                and hold is not None
+                and hold.rule is None
+                and (0 if req_seq == 1 else 1) <= hold.before <= req_seq
+                and hold.counts == counts
+                and hold.endpoint == body.selected_endpoint_id
+            ):
+                compared.came_to("heartbeat_marked")
+            elif compared.came_to("differs"):
+                fastpath_heartbeat.say(
+                    logging.ERROR,
+                    "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
+                    "row_before=marked owner_before=%s row=marked owner=%s",
+                    authorization.id,
+                    req_seq,
+                    hold.before if hold is not None else "unsaid",
+                    answer.status if answer is not None else "none",
+                )
         return fastpath_heartbeat.epoch_millis(forwarded.deadline), forwarded.replay
     if forwarded.reason is not None:
+        if owner_enforced:
+            # Classify second-marked rejections by the underlying front-door
+            # status under section 8: only owner verdicts on an open hold with
+            # a possible prior sequence and no snapshot fields earn
+            # heartbeat_marked; decided and deadline_passed are counted apart;
+            # invalid and impossible refusals are differs.
+            answer = forwarded.answer
+            status = answer.status if answer is not None else None
+            hold = answer.hold if answer is not None else None
+            valid_refusal = (
+                hold is not None
+                and hold.counts is None
+                and hold.endpoint is None
+                and (
+                    (status == _fastpath.STALE and hold.rule == "stale_seq" and hold.before >= max(1, req_seq))
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "endpoint_mismatch"
+                        and req_seq > 1
+                        and hold.before < req_seq
+                    )
+                    or (
+                        status == _fastpath.REJECTED
+                        and hold.rule == "usage_regression"
+                        and 1 <= hold.before < req_seq
+                    )
+                )
+            )
+            if valid_refusal:
+                compared.came_to("heartbeat_marked")
+            elif status == _fastpath.DECIDED:
+                fastpath_heartbeat.ended(compared, "decided", authorization.id, seq=req_seq)
+            elif status == _fastpath.DEADLINE_PASSED:
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
+            elif status in {_fastpath.INVALID, _fastpath.STALE, _fastpath.REJECTED}:
+                if compared.came_to("differs"):
+                    fastpath_heartbeat.say(
+                        logging.ERROR,
+                        "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
+                        "row_before=marked owner_before=%s row=marked owner=%s",
+                        authorization.id,
+                        req_seq,
+                        hold.before if hold is not None else "unsaid",
+                        hold.rule if hold is not None and hold.rule is not None else status,
+                    )
+            else:
+                fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=req_seq)
         raise _heartbeat_rejection(
             forwarded.reason,
             by="owner",
             send_refusal_header=settings.fastpath_marked_heartbeats,
         )
+    if owner_enforced:
+        fastpath_heartbeat.ended(compared, "no_verdict", authorization.id, seq=int(body.seq))
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
     if forwarded.owner_retry:
@@ -1697,6 +1781,12 @@ def _authorize_gateway_sync_impl(
             # The selector has no upstream idempotency contract. Never repeat
             # selection (including concurrent replays) on an existing hold.
             raise api_error(409, "Polyphemus request already admitted; use a new idempotency key for a new request", ErrorType.BAD_REQUEST)
+        # A batch item can go on in another region than the one that its routes
+        # were chosen for.
+        moved_batch_item = existing_authorization.region != body.region and _batch_item_replay_matches(
+            existing_authorization, workspace.id, api_key.hash,
+            fingerprint_body, request_idempotency_key,
+        )
         # Build the replay response from the STORED authorization (NOT current
         # routing), so a replay across catalog/pricing/BYOK drift advertises
         # the endpoint that was actually authorized (codex 3e route review #1).
@@ -1714,6 +1804,10 @@ def _authorize_gateway_sync_impl(
                 # routing preferences exist, just like its privacy decision.
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
+            ),
+            available=(
+                functools.partial(available_from_gateway, body_region=body.region, region=region)
+                if moved_batch_item else None
             ),
         )
         _workspace_origin_candidates(workspace, api_key, settings, existing_candidates, replay=True)
@@ -1789,6 +1883,10 @@ def _authorize_gateway_sync_impl(
             if (
                 existing_authorization.idempotency_fingerprint != request_fingerprint
                 and not _video_cross_region_replay_matches(
+                    existing_authorization, workspace.id, api_key.hash,
+                    fingerprint_body, request_idempotency_key,
+                )
+                and not _batch_item_replay_matches(
                     existing_authorization, workspace.id, api_key.hash,
                     fingerprint_body, request_idempotency_key,
                 )
@@ -2441,23 +2539,33 @@ def _authorize_gateway_sync_impl(
         if (
             outcome == AuthorizeOutcome.IDEMPOTENCY_MISMATCH
             or outcome.startswith(AuthorizeOutcome.KEY_WINDOW_LIMIT_EXCEEDED)
-        ) and is_video_request and body.request_fingerprint and request_idempotency_key:
-            # Only a rejected video retry pays this indexed read. A window
-            # precheck can reject before the atomic idempotency check when the
-            # original job consumed its budget. Recover only that exact hold;
-            # neither path admitted a new reservation or provider call.
+        ) and request_idempotency_key and (
+            (is_video_request and body.request_fingerprint)
+            or _is_batch_item(fingerprint_body, request_idempotency_key)
+        ):
+            # Only a rejected video or batch item pays this lookup: a read of
+            # the reservation by its key, and one of the authorization that it
+            # names, or two when the typed table does not hold that one. A
+            # window precheck can reject before the atomic idempotency check
+            # when the original job consumed its budget. Recover only that
+            # exact hold; neither path made a provider call.
             try:
                 existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
                     workspace.id, api_key.hash, request_idempotency_key,
                 )
-            except LeasedOutcomeUnknown as exc:
-                # Neither outcome wrote an authorization row, so release any
-                # fresh lease hold before asking the caller to retry.
+            except BaseException as exc:
+                # Neither outcome wrote an authorization row, so a hold that a
+                # lease granted this attempt has nobody else to release it.
                 release_after_error()
-                raise api_error(
-                    503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
-                ) from exc
+                if isinstance(exc, LeasedOutcomeUnknown):
+                    raise api_error(
+                        503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+                    ) from exc
+                raise
             if _video_cross_region_replay_matches(
+                existing_authorization, workspace.id, api_key.hash,
+                fingerprint_body, request_idempotency_key,
+            ) or _batch_item_replay_matches(
                 existing_authorization, workspace.id, api_key.hash,
                 fingerprint_body, request_idempotency_key,
             ):
@@ -2835,7 +2943,13 @@ def _authorize_gateway_sync_impl(
                     "billing.replay_credit_refund_failed",
                     credit_reservation.amount_microdollars,
                 )
-            if authorization.idempotency_fingerprint != request_fingerprint:
+            if (
+                authorization.idempotency_fingerprint != request_fingerprint
+                and not _batch_item_replay_matches(
+                    authorization, workspace.id, api_key.hash,
+                    fingerprint_body, request_idempotency_key,
+                )
+            ):
                 raise api_error(
                     409,
                     "Idempotency key was already used for a different gateway request",
@@ -3540,6 +3654,58 @@ def _video_cross_region_replay_matches(
     return False
 
 
+#: The key of one item of a batch job: the job's id and the item's index. It
+#: is compared as every key is stored, without white space around it.
+_BATCH_ITEM_IDEMPOTENCY_KEY = re.compile(r"tr-batch:batch_[0-9a-f]{32}:(?:0|[1-9][0-9]{0,8})")
+
+
+def _is_batch_item(body: dict[str, Any], idempotency_key: str | None) -> bool:
+    """Whether the request can be a batch item: it has the key of one, and is
+    no video, which has a rule of its own."""
+    return (
+        _BATCH_ITEM_IDEMPOTENCY_KEY.fullmatch(idempotency_key or "") is not None
+        and body.get("route_type") != "videos"
+    )
+
+
+def _batch_item_replay_matches(
+    authorization: Any,
+    workspace_id: str,
+    key_hash: str,
+    body: dict[str, Any],
+    idempotency_key: str | None,
+) -> bool:
+    """Recover a batch item's original hold from another gateway region.
+
+    When the gateway that runs a batch job stops, another one goes on with it,
+    maybe in another region, and authorizes the items that have no stored
+    answer again. The region says where an item runs, not what was asked for.
+    So of the fields that a fingerprint covers it alone may differ: this
+    request, from the region of the original, must have the fingerprint that
+    is stored. Stored fingerprints do not change.
+
+    This decides nothing about where a model may run. Where a request's routes
+    are chosen before its key is looked for, an item whose model the new region
+    cannot serve is refused there, as every request is. Of the routes the item
+    was authorized for it is offered only those that the regional rules for a
+    new request allow there (available_from_gateway), and no other one
+    (_authorization_endpoint_candidates). When none is left its hold stays for
+    an attempt that may have one.
+    """
+    if (
+        authorization is None
+        or not _is_batch_item(body, idempotency_key)
+        or authorization.workspace_id != workspace_id
+        or authorization.key_hash != key_hash
+        or authorization.idempotency_key != idempotency_key
+    ):
+        return False
+    return authorization.idempotency_fingerprint == _gateway_authorize_fingerprint(
+        workspace_id=workspace_id, key_hash=key_hash,
+        body={**body, "region": authorization.region}, idempotency_key=idempotency_key,
+    )
+
+
 def _new_gateway_authorization_id() -> str:
     """One fresh authorization id (same shape the typed store mints)."""
     return f"gwa-{uuid.uuid4().hex}"
@@ -3553,6 +3719,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
     if user_model_pair is not None:
@@ -3588,6 +3755,10 @@ def _authorization_endpoint_candidates(
             continue
         if endpoint is None:
             continue
+        # A retired id can stand for a route with an id of its own. The
+        # authorization does not hold that one.
+        if available is not None and not (endpoint.id == endpoint_id and available(endpoint)):
+            continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
         if (measured_privacy_pool and not gateway_supports_floor(endpoint, privacy_requirements)) or not all(
@@ -3618,6 +3789,16 @@ def _authorization_endpoint_candidates(
             "This authorization's routes no longer meet the requested privacy floor; "
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
+        )
+    if not candidates and available is not None:
+        # An item from another region gets no route in place of its own, also
+        # when the catalog has dropped them all: settlement takes only routes
+        # that the authorization holds. The hold stays for an attempt that may
+        # have one of them.
+        raise api_error(
+            400,
+            "This authorization's routes are not available from this gateway's region",
+            ErrorType.PROVIDER_NOT_SUPPORTED,
         )
     return candidates or fallback
 

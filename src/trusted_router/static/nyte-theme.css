@@ -2140,12 +2140,12 @@
    unboxed, every body button as a plain link, and one sign-up in the closing
    band (_compare_kit.closing_band, styled by compare.css). */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
-  padding-bottom: 64px;
+  padding-bottom: 28px;
 }
 
+/* No Band, as on the comparison header: the content starts sooner. */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
-  height: 48px;
-  background-size: 100% 60px;
+  display: none;
 }
 
 /* The free-tokens line lives in the closing band, under the page's only
@@ -2212,14 +2212,20 @@
   padding: 28px;
 }
 
+/* No rule under a section heading; the body follows 20px below it. */
 :root main.guide-page > .panel > .panel-head {
-  padding: 0 0 20px;
+  padding: 0;
+  border-bottom: 0;
+}
+
+/* The side box in the opening block: same, inside its own inset. */
+:root main.guide-page > .marketing-split > .panel > .panel-head {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
 :root main.guide-page > .panel > .panel-head h2 {
   margin: 0;
-  font-size: 30px;
-  line-height: 1.12;
 }
 
 :root main.guide-page > .panel > .panel-head > a {
@@ -2241,6 +2247,20 @@
 
 :root main.guide-page > .panel > .panel-body > :last-child {
   margin-bottom: 0;
+}
+
+/* Questions: the comparison pages' list, at the width of the boxes above it.
+   The closing band brings its own space. */
+:root main.guide-page > .compare-section {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  padding-bottom: 0;
+}
+
+/* Small section labels carry no dash on guide pages. */
+:root[data-brand="nyte"] main.guide-page .eyebrow::before {
+  display: none;
 }
 
 /* Link lists: rows divided by rules inside the panel, not boxes in a box. */
@@ -2302,28 +2322,6 @@
   margin-top: 6px;
 }
 
-/* Questions: one rule between questions, room to tap. */
-:root main.guide-page > .faq-panel details {
-  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
-}
-
-:root main.guide-page > .faq-panel details:first-of-type {
-  border-top: 0;
-}
-
-:root main.guide-page > .faq-panel summary {
-  padding: 14px 0;
-  font-size: 17px;
-}
-
-:root main.guide-page > .faq-panel details:first-of-type > summary {
-  padding-top: 0;
-}
-
-:root main.guide-page > .faq-panel details:last-of-type:not([open]) > summary {
-  padding-bottom: 0;
-}
-
 /* Three-up cards: a white box like its neighbours, columns split by rules. */
 :root main.guide-page > .marketing-grid {
   border: 1px solid var(--nyte-stone, #DEDAD0);
@@ -2357,6 +2355,7 @@
    and the same gap above it as every other section, without loose rules. */
 :root main.guide-page > .seo-evidence {
   margin-top: 0;
+  margin-bottom: 0;
   padding: 0;
   border: 0;
 }
@@ -2368,27 +2367,6 @@
 :root main.guide-page .seo-evidence-head > p {
   max-width: 760px;
   margin: 12px 0 0;
-}
-
-/* dashboard.css lays the stats out for six cells; guides show five, which
-   left an empty cell. Wide screens: one row of equal cells. Narrower: the
-   last cell fills the rest of its row. */
-@media (min-width: 1041px) {
-  :root main.guide-page .seo-evidence-stats {
-    grid-template-columns: none;
-    grid-auto-columns: minmax(0, 1fr);
-    grid-auto-flow: column;
-  }
-}
-
-@media (max-width: 1040px) {
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 2) {
-    grid-column: span 2;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 1) {
-    grid-column: span 3;
-  }
 }
 
 :root main.guide-page .seo-evidence-stats strong {
@@ -2424,14 +2402,408 @@
   margin-top: 20px;
 }
 
+/* Guide pages: one heading scale inside the boxed sections. A guide is
+   assembled from several shared blocks, each with its own sizes; the id keeps
+   these rules above every block's own. */
+:root #main.guide-page > section:not(.public-hero, .compare-band) h2 {
+  font-size: 30px;
+  font-weight: 300;
+  line-height: 1.12;
+}
+
+:root #main.guide-page > section:not(.public-hero, .compare-band) h3 {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+/* The opening block's two boxes are styled alike: same heading size and the
+   same inset as every other box, side by side or stacked. */
+:root #main.guide-page > .marketing-split > .panel > .panel-head {
+  padding: 28px 28px 0;
+}
+
+:root #main.guide-page > .marketing-split > .panel > .panel-body {
+  padding: 20px 28px 28px;
+}
+
+:root #main.guide-page > .marketing-split > .marketing-copy > h2:first-child {
+  margin-top: 0;
+}
+
 @media (max-width: 760px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
-    padding-bottom: 40px;
+  :root #main.guide-page > .marketing-split > .marketing-copy {
+    padding: 20px;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
-    height: 32px;
-    background-size: 100% 40px;
+  :root #main.guide-page > .marketing-split > .panel > .panel-head {
+    padding: 20px 20px 0;
+  }
+
+  :root #main.guide-page > .marketing-split > .panel > .panel-body {
+    padding: 16px 20px 20px;
+  }
+}
+
+/* Phones: a 28px light section heading, a 17px bold sub-heading, 16px body.
+   A heading sits closer to the text it introduces than to what precedes it. */
+@media (max-width: 760px) {
+  :root #main.guide-page > section:not(.public-hero, .compare-band) h2 {
+    font-size: 28px;
+  }
+
+  :root #main.guide-page > section:not(.public-hero, .compare-band) h3 {
+    margin: 28px 0 4px;
+    font-size: 17px;
+    font-weight: 650;
+    line-height: 1.35;
+    text-wrap: wrap;
+  }
+
+  :root #main.guide-page > section:not(.public-hero, .compare-band) h3:first-child {
+    margin-top: 0;
+  }
+
+  :root #main.guide-page > section:not(.public-hero, .compare-band) h3 + p {
+    margin-top: 0;
+  }
+}
+
+/* Card labels start at the same left edge as the card's heading and copy. */
+:root #main.guide-page > .marketing-grid .card-label {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+:root #main.guide-page > .marketing-grid > .marketing-card > .card-label + h3 {
+  margin-top: 8px;
+}
+
+/* Live catalog table where it stacks (guide pages and /openrouter-alternative). One privacy chip per row, the strongest
+   level: a rectangle in caps, colours as on the model page's Providers table.
+   "Open" is plain text. */
+:root main .seo-evidence-stacked .seo-chip {
+  display: inline-block;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  color: var(--tr-color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+:root main .seo-evidence-stacked .seo-chip-confidential {
+  border-color: var(--tr-color-privacy-verified-border);
+  background: var(--tr-color-privacy-verified-bg);
+  color: var(--tr-color-privacy-verified-text);
+}
+
+/* ZDR is purple on every page, whatever the page's own lead colour. */
+:root main .seo-evidence-stacked .seo-chip-zdr {
+  border-color: transparent;
+  background: var(--nyte-deep-purple);
+  color: var(--nyte-cream);
+}
+
+:root main .seo-evidence-stacked .seo-open {
+  color: var(--tr-color-text-primary);
+  font-size: 15px;
+}
+
+:root main .seo-evidence-stacked .seo-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Desktop keeps the full table: the stacked-row parts stay out of it. */
+:root main .seo-evidence-stacked .seo-rows :is(.seo-row-meta, .seo-col-toggle, .seo-toggle-cell, .seo-row-detail) {
+  display: none;
+}
+
+/* Under 900px the table becomes stacked rows that expand: name and the
+   toggle on top, then the privacy chip and the prices. Rows, not cards: one
+   1.5px rule between them, inset to the text edge; an open row is shaded edge
+   to edge. */
+@media (max-width: 899px) {
+  :root main .seo-evidence-stacked .seo-evidence-table-wrap:has(> .seo-rows) {
+    overflow: visible;
+    margin-inline: -20px;
+    border: 0;
+    background: var(--seo-rule-top);
+  }
+
+  /* Rules stop at the text edge; an open row's shading runs to the screen
+     edges. */
+  :root main .seo-evidence-stacked {
+    --seo-rule-line: linear-gradient(var(--tr-legacy-1e2621, var(--line)), var(--tr-legacy-1e2621, var(--line)));
+    --seo-rule-top: var(--seo-rule-line) 20px 0 / calc(100% - 40px) 1.5px no-repeat;
+    --seo-rule-bottom: var(--seo-rule-line) 20px 100% / calc(100% - 40px) 1.5px no-repeat;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows,
+  :root main .seo-evidence-stacked .seo-rows tbody {
+    display: block;
+    min-width: 0;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows thead {
+    display: none;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0 16px;
+    padding: 16px 20px;
+    border: 0;
+    background: var(--seo-rule-bottom);
+  }
+
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row {
+    cursor: pointer;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td {
+    display: none;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  /* The first cell's parts sit straight on the row's grid. */
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child {
+    display: contents;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row > td.seo-toggle-cell {
+    display: block;
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > * {
+    grid-column: 1 / -1;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > a {
+    grid-column: 1;
+    grid-row: 1;
+    color: var(--tr-color-text-primary);
+    font-size: 17px;
+    line-height: 1.3;
+    text-decoration: none;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child a strong {
+    color: inherit;
+    font-size: inherit;
+    font-weight: 600;
+  }
+
+  /* The ID and the benchmark link are in the opened row. */
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > :is(code, .table-note) {
+    display: none;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-top: 10px;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row-price {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 2px 14px;
+    margin-left: auto;
+    font-family: var(--tr-font-family-mono);
+    font-size: 15px;
+    font-weight: 450;
+    text-align: right;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-price {
+    white-space: nowrap;
+  }
+
+  /* The unit in the text face, quieter than the figure. */
+  :root main .seo-evidence-stacked .seo-rows .seo-price-unit {
+    color: var(--muted);
+    font-family: var(--tr-font-family-sans, inherit);
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-toggle {
+    display: block;
+    min-width: 24px;
+    min-height: 28px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 26px;
+    font-weight: 500;
+    line-height: 22px;
+    text-align: right;
+    cursor: pointer;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-chev::before {
+    content: "+";
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-toggle[aria-expanded="true"] .seo-chev::before {
+    content: "\2212";
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row-detail {
+    display: block;
+    background: var(--seo-rule-bottom);
+  }
+
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row:not(.is-open) + .seo-row-detail {
+    display: none;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row-detail > td {
+    display: block;
+    padding: 4px 20px 18px;
+    border: 0;
+    background: transparent;
+  }
+
+  /* Open: the row and its detail read as one shaded block. */
+  :root main .seo-evidence-stacked .seo-rows:not(.seo-js) .seo-row {
+    background: transparent;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open,
+  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open + .seo-row-detail {
+    background: var(--nyte-gray);
+  }
+
+  :root main .seo-evidence-stacked .seo-row-details {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px 28px;
+    font-size: 16px;
+    line-height: 1.6;
+  }
+
+  :root main .seo-evidence-stacked .seo-row-details p {
+    margin: 0 0 6px;
+    font-size: 16px;
+    overflow-wrap: anywhere;
+  }
+
+  :root main .seo-evidence-stacked .seo-row-details :is(code, .table-note, .table-note a) {
+    font-size: 15px;
+  }
+
+  /* The model ID with the shared copy button (compare.css). */
+  :root main .seo-evidence-stacked .seo-row-details .compare-id code {
+    color: inherit;
+  }
+
+  /* Logos stay beside provider names. */
+  :root main .seo-evidence-stacked .seo-row-details .seo-detail-provider a {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  :root main .seo-evidence-stacked .seo-row-details .table-note {
+    display: block;
+    margin: 0 0 6px;
+  }
+
+  :root main .seo-evidence-stacked .seo-row-details .seo-detail-label {
+    margin: 0 0 4px;
+    font-family: var(--tr-font-family-mono);
+    font-size: 13px;
+    font-weight: 450;
+    letter-spacing: 0.08em;
+    line-height: 1.3;
+    text-transform: uppercase;
+  }
+
+  /* Related providers: flat rows with the same rule, no boxes. */
+  :root main .seo-evidence-stacked .seo-provider-strip {
+    grid-template-columns: minmax(0, 1fr);
+    margin-inline: -20px;
+    border: 0;
+    border-radius: 0;
+    background: var(--seo-rule-top);
+  }
+
+  :root main .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
+    gap: 10px;
+    padding: 16px 20px;
+    border: 0;
+    background: var(--seo-rule-bottom);
+  }
+}
+
+/* Desktop: the provider boxes share each row's full width, so no empty
+   strip is left beside them. */
+@media (min-width: 900px) {
+  :root main.guide-page .seo-evidence-stacked .seo-provider-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1px;
+    background: var(--line);
+  }
+
+  :root main.guide-page .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
+    flex: 1 1 260px;
+    border: 0;
+  }
+}
+
+/* Related providers: name, then one privacy chip with the model count
+   opposite it, as in the table rows. */
+:root main .seo-evidence-stacked .seo-provider-row .provider-identity-copy strong {
+  overflow: visible;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: normal;
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta > span:last-child {
+  font-size: 15px;
+}
+
+@media (min-width: 600px) and (max-width: 899px) {
+  :root main .seo-evidence-stacked .seo-row-details {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+    padding-bottom: 24px;
   }
 
   :root main.guide-page > .compare-band {
@@ -2444,35 +2816,59 @@
     padding: 20px;
   }
 
-  :root main.guide-page > .panel > .panel-head h2 {
-    font-size: 26px;
-  }
-
-  :root main.guide-page .seo-evidence-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  :root main.guide-page .seo-evidence-stats > div {
-    border-right: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:nth-child(2n),
-  :root main.guide-page .seo-evidence-stats > div:last-child {
-    border-right: 0;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child,
-  :root main.guide-page .seo-evidence-stats > div:nth-last-child(2):nth-child(odd) {
-    border-bottom: 0;
-  }
-
   :root main.guide-page .seo-evidence-stats strong {
     font-size: 20px;
+  }
+}
+
+/* Catalog facts: a cell is never narrower than its figure. Cells that do not
+   fit move to the next row and the row's cells share its width, so a figure
+   cannot meet the box edge at any screen width. */
+:root #main.guide-page .seo-evidence-stats {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
+  background: var(--line);
+}
+
+:root #main.guide-page .seo-evidence-stats > div {
+  flex: 1 1 270px;
+  min-width: min-content;
+  padding: 16px 20px;
+  border: 0;
+}
+
+/* Wide screens: all five in one row. */
+@media (min-width: 1100px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    flex-basis: 180px;
+  }
+}
+
+/* One cell per row: figure on the left, its label on the right. On the
+   narrowest screens the label wraps inside its own half. */
+@container (max-width: 540px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    display: flex;
+    padding: 14px 20px;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 20px;
+  }
+
+  :root #main.guide-page .seo-evidence-stats > div > span {
+    min-width: 0;
+    margin-top: 0;
+    text-align: right;
+  }
+}
+
+/* The narrowest phones: a little less padding so both halves still fit. */
+@container (max-width: 300px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    gap: 12px;
+    padding: 14px 16px;
   }
 }
 

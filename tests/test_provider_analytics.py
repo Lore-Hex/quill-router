@@ -7,6 +7,30 @@ from trusted_router.provider_analytics import ProviderAnalyticsClient
 
 
 @pytest.mark.anyio
+async def test_peanut_only_in_hixtube_aggregates_not_raw_export() -> None:
+    queries: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        queries.append(request.content.decode())
+        return httpx.Response(200, json={"data": []})
+
+    client = ProviderAnalyticsClient(base_url="http://clickhouse.internal:8123", user="reader",
+                                     password="", transport=httpx.MockTransport(record))
+    await client.summary("hixtube")
+    assert len(queries) == 4
+    for sql in queries:
+        assert "provider = {provider:String} OR (provider = 'trustedrouter' AND model = 'hixtube/peanut'" in sql
+        assert "usage_type = 'Credits' AND region IN" in sql
+    queries.clear()
+    await client.summary("trustedrouter")
+    assert all("AND NOT (provider = 'trustedrouter' AND model = 'hixtube/peanut'" in sql for sql in queries)
+    export = await client.open_csv_export("hixtube")
+    async for _ in export.chunks():
+        pass
+    assert "hixtube/peanut" not in queries[-1] and "WHERE provider = {provider:String}" in queries[-1]
+
+
+@pytest.mark.anyio
 async def test_summary_uses_fixed_parameterized_provider_queries() -> None:
     seen: list[httpx.Request] = []
 
