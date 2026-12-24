@@ -2228,6 +2228,9 @@ inspects, it never applies.) Then:
   argument and workspace-resolution errors. So read the printed `BLOCKED:` lines
   rather than the exit code alone — a `wait for drain` reason on a key line is
   just as retriable as one on the credit line, despite the different code.
+  So is `Pool orders booked to this key are still open`: it clears once the
+  key's Pool orders end and the ledger worker applies their releases
+  (`docs/design/token-auction.md`, key budgets).
 - **`at_target=True` but `ready=False`** → the transition DID land and
   verification found something else wrong. Re-running `prepare` will not help;
   it re-inspects and returns the same unready status. Read the `BLOCKED:` lines

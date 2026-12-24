@@ -86,7 +86,8 @@ _COMPLETE_RESERVATION_RETENTION_GUARDED_SQL = (
 # to write, and every release of those rows carries the hint: release_credit,
 # release_key_statement in each of its window forms, and, for the folded
 # batch, lock_credit_release_statement in front of
-# release_credit_no_debt_statement. Without it, simultaneous settles of one
+# release_credit_no_debt_statement. A Pool key hold or settle takes each
+# key row it reads with lock_key_row_statement first. Without it, simultaneous settles of one
 # row each held the shared lock and aborted each other on the upgrade (the
 # 2026-11-21 bursts: several aborts for each settle commit while the hinted
 # reserves of the same row queued with few).
@@ -458,6 +459,24 @@ def release_credit(
         if int(debited) != 1:
             raise RuntimeError("released credit could not satisfy recovery debt")
     return count
+
+
+def lock_key_row_statement(param_types: Any, key_hash: str, shard: int) -> DmlStatement:
+    """Take the exclusive lock of one key counter row before reading it.
+
+    A Pool key hold or settle (``pool_budget``) reads a key's rows and writes
+    back the ones its order is booked to. Reading them under a shared lock and
+    writing later would abort another such transaction on the upgrade, as the
+    unhinted releases did. This statement does only the locking: it scans its
+    one row under the exclusive lock and writes ``usage`` back unchanged. One
+    row, one table, no subquery.
+    """
+    return (
+        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET usage = usage "
+        "WHERE key_hash=@kh AND shard=@shard",
+        {"kh": key_hash, "shard": int(shard)},
+        {"kh": param_types.STRING, "shard": param_types.INT64},
+    )
 
 
 def lock_credit_release_statement(

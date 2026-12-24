@@ -890,6 +890,12 @@ class Store(Protocol):
     ) -> tuple[TrustInboxRow, ...]: ...
 
     # Earnings & movement primitives -----------------------------------------
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        """Finalize the key side of a guarded Pool debit once, even on a full fill."""
+        ...
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -900,6 +906,7 @@ class Store(Protocol):
         custom_model_id: str | None = ...,
         authorization_id: str | None = ...,
         remember_refusal: bool = ...,
+        pool_key_hash: str | None = ...,
     ) -> str:
         """Conditionally debit a workspace once per ``event_id``.
 
@@ -919,8 +926,16 @@ class Store(Protocol):
           available balance (credits minus usage minus reserved; no credit
           account counts as short) was short and the refusal was recorded under
           ``event_id`` in the same transaction as that balance read, with no
-          money moved and no credit movement written; or ``event_id`` was
-          previously remembered as refused.
+          money moved and no credit movement written; or, with
+          ``pool_key_hash``, the key could not take the debit
+          (``pool_budget.reserve``): the debit was rolled back and the refusal
+          recorded in a second transaction, unless the id had an answer by
+          then; or ``event_id`` was previously remembered as refused.
+
+        With ``pool_key_hash`` (a Pool hold only: ``kind="auction_hold"`` and
+        ``remember_refusal=True``), an accepted debit also books the amount to
+        that key's spend counters in the same transaction, and the marker
+        remembers the booking for ``settle_pool_key``.
 
         Once refused, every later valid call with that ``event_id`` returns
         ``"refused"`` and moves nothing regardless of balance,

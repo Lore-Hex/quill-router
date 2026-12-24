@@ -184,6 +184,14 @@ ORDER BY order_id
 FOR NO KEY UPDATE
 """
 
+_RELEASE_GUARD_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = to_regclass('auction_ledger_outbox')
+      AND tgname = 'auction_ledger_outbox_release_names_its_hold'
+      AND tgenabled IN ('O', 'A')
+)
+"""
 _INSTANT_COLUMN_SQL = """
 SELECT EXISTS (
     SELECT 1 FROM pg_attribute
@@ -226,9 +234,42 @@ MAX_FREE_TEXT_BYTES = 1_000
 # that stores an event id holds 160 characters. A UTF-8 byte bound is also a
 # character bound.
 MAX_ORDER_ID_BYTES = 128
-# The lookup hash of the API key that placed an order: stored, never read by
-# the auction's rules.
+# The hash of the API key that placed an order (ApiKey.hash, the key's store
+# id, not its lookup hash). No matching rule reads it; the ledger worker holds
+# a key-hold order against that key's limits.
 MAX_API_KEY_HASH_BYTES = 128
+
+
+def key_hold_idempotency_key(order_id: str) -> str:
+    """The hold instruction's name for an order held against its API key's
+    spend limits as well as its workspace (``AuctionBook(key_budgets=True)``).
+
+    The name is part of the immutable instruction, so the worker decides from
+    it, not from live settings, whether the hold and release touch the key.
+    A worker that predates key holds refuses the name and leaves it pending.
+    """
+    return f"key-hold:{order_id}"
+
+
+def key_release_idempotency_key(order_id: str) -> str:
+    """The release instruction's name for an order whose hold is a key hold.
+
+    Like the hold's, the name keeps a worker that predates key holds from
+    applying the release: it would return the money without closing the key
+    side. The book names the release after the order's hold row
+    (``_RELEASE_NAME_SQL``), never after live settings.
+    """
+    return f"key-release:{order_id}"
+
+
+# The release's name, decided by the order's hold row: a key hold gets a key
+# release. Reads the unique idempotency index; binds the order id twice.
+_RELEASE_NAME_SQL = (
+    "CASE WHEN EXISTS (SELECT 1 FROM auction_ledger_outbox h"
+    " WHERE h.idempotency_key = 'key-hold:' || {oid})"
+    " THEN 'key-release:' ELSE 'release:' END || {oid}"
+)
+
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SCHEMA_SQL = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
@@ -255,6 +296,12 @@ class NotFoundError(AuctionError):
 
 class RuleError(AuctionError):
     """The request violates an exchange rule, bound, or lifecycle transition."""
+
+
+class KeyHoldUnavailable(AuctionError):
+    """An order that must be held against its key's limits (``place_order``
+    with ``key_limits``) cannot be: key budgets are off, or the exchange
+    database lacks the trigger key holds need. Nothing is placed."""
 
 
 class ConflictError(AuctionError):
@@ -872,21 +919,20 @@ def _insert_release(
     created_at: datetime | None = None,
 ) -> None:
     release_amount = hold_microdollars - charged_microdollars
+    name = _RELEASE_NAME_SQL.format(oid="%(order_id)s")
+    params = {"order_id": order_id, "amount": release_amount, "at": created_at}
     if created_at is None:
         conn.execute(
-            """
-            INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key)
-            VALUES ('release', %s, %s, %s)
-            """,
-            [order_id, release_amount, f"release:{order_id}"],
+            "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "  # noqa: S608
+            f"SELECT 'release', %(order_id)s, %(amount)s, {name}",
+            params,
         )
     else:
         conn.execute(
-            """
-            INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
-            VALUES ('release', %s, %s, %s, %s)
-            """,
-            [order_id, release_amount, f"release:{order_id}", created_at],
+            "INSERT INTO auction_ledger_outbox "  # noqa: S608
+            "(kind, order_id, amount_microdollars, idempotency_key, created_at) "
+            f"SELECT 'release', %(order_id)s, %(amount)s, {name}, %(at)s",
+            params,
         )
 
 
@@ -1110,7 +1156,9 @@ def _expire_orders(
         conn.execute(
             """
             INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
-            SELECT 'release', v.order_id, v.amount, 'release:' || v.order_id, v.at
+            SELECT 'release', v.order_id, v.amount, """  # noqa: S608
+            + _RELEASE_NAME_SQL.format(oid="v.order_id")
+            + """, v.at
             FROM unnest(%s::text[], %s::bigint[], %s::timestamptz[]) WITH ORDINALITY
                 AS v(order_id, amount, at, ord)
             ORDER BY v.ord
@@ -1532,6 +1580,7 @@ class AuctionBook:
         *,
         max_round_total: int = MAX_ROUND_TOTAL,
         offerable_now: Callable[[], Collection[tuple[str, str, str]]] | None = None,
+        key_budgets: bool = False,
     ) -> None:
         """``offerable_now``, when given, returns the ``(grade, provider, model)``
         triples that may be sold right now (``token_auction.offerable``). A live
@@ -1542,6 +1591,7 @@ class AuctionBook:
         self._pool = pool
         self._max_round_total = max_round_total
         self._offerable_now = offerable_now
+        self._key_budgets = key_budgets
         self._instant_column_seen = False
 
     def _matchable(self, live_offers: dict[str, Offer]) -> dict[str, Offer]:
@@ -1576,6 +1626,41 @@ class AuctionBook:
         if row is not None and bool(row[0]):
             self._instant_column_seen = True
         return self._instant_column_seen
+
+    def key_holds_ready(self) -> bool:
+        """Whether orders are held against their keys: ``key_budgets`` is on
+        and the exchange database has the guard that keeps a book predating
+        key holds from releasing such an order (``_has_release_guard``)."""
+        if not self._key_budgets:
+            return False
+        with self._pool.connection() as conn:
+            return self._has_release_guard(conn)
+
+    def _has_release_guard(self, conn: psycopg.Connection[Any], *, hold_lock: bool = False) -> bool:
+        """Whether the outbox has its ``auction_ledger_outbox_release_names_its_hold``
+        trigger, firing for ordinary sessions (enabled, or enabled always; not
+        disabled, nor kept for replication sessions only).
+
+        The schema job installs it; releases do not run that job. Without it
+        an older book could write a plain release for a keyed order, which an
+        older worker would apply without closing the key side, so without it
+        the book holds every order against the workspace only (and the control
+        plane refuses keys with limits, as with the setting off). Asked on
+        every keyed order, in its transaction: a trigger disabled later stops
+        new key holds at once. It must stay enabled while keyed orders are
+        open, since it guards their releases.
+
+        With ``hold_lock`` (placement) the outbox's ROW EXCLUSIVE lock, which
+        the hold's insert takes anyway, is taken first: changing a trigger
+        needs a lock that conflicts with it, so no trigger change can commit
+        between this check and the insert; one already waiting goes first."""
+        if hold_lock:
+            conn.execute("LOCK TABLE auction_ledger_outbox IN ROW EXCLUSIVE MODE")
+        row = conn.execute(_RELEASE_GUARD_SQL).fetchone()
+        if row is not None and bool(row[0]):
+            return True
+        logger.error("auction_book.key_holds_waiting_for_schema")
+        return False
 
     # 1. Schema and grades ----------------------------------------------------
 
@@ -2094,6 +2179,7 @@ class AuctionBook:
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
         instant: bool = False,
+        key_limits: bool = False,
     ) -> Order:
         """Place a new order in ``pending_new`` and enqueue its hold instruction.
 
@@ -2102,11 +2188,18 @@ class AuctionBook:
         ``order_id`` is at most ``MAX_ORDER_ID_BYTES`` UTF-8 bytes, so that the
         ledger event ids built from it fit the ledger's id columns.
 
-        ``api_key_hash`` is the lookup hash of the API key that placed the
-        order (``""`` when there is none): text of at most
+        ``api_key_hash`` is the hash of the API key that placed the order
+        (``ApiKey.hash``, not its lookup hash; ``""`` when there is none): text of at most
         ``MAX_API_KEY_HASH_BYTES`` UTF-8 bytes, stored on the order and returned
         with it. No rule of the auction reads it, but it is one of the order's
         parameters: a replay with a different value is a conflict.
+
+        ``key_limits`` says the key has spend limits, so the hold must count
+        against them (``key-hold:``). If it cannot, because key budgets are off
+        or the trigger key holds need is not firing in this transaction, the
+        placement is rolled back with ``KeyHoldUnavailable``; without
+        ``key_limits`` such an order is held against the workspace only. A
+        replay of an order already placed is not checked again.
 
         ``instant`` marks a Pool Instant order, which does not wait in the book:
         the Instant floor does not count it as a waiting bid, and any solo step
@@ -2149,6 +2242,7 @@ class AuctionBook:
         if not isinstance(on_deadline, OnDeadline):
             raise RuleError("on_deadline must be an OnDeadline member")
         _require_bool(instant, "instant")
+        _require_bool(key_limits, "key_limits")
 
         with self._pool.connection() as conn, conn.transaction():
             _require_running(conn)
@@ -2222,12 +2316,25 @@ class AuctionBook:
                 raise ConflictError(f"batch {batch_id!r} already has an order")
 
             order = _order_from_row(row)
+            keyed = bool(
+                self._key_budgets and api_key_hash and self._has_release_guard(conn, hold_lock=True)
+            )
+            if key_limits and not keyed:
+                # Raised inside the transaction: the order row goes with it.
+                raise KeyHoldUnavailable("this order cannot be held against its key's limits")
             conn.execute(
                 """
                 INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
                 VALUES ('hold', %s, %s, %s, %s)
                 """,
-                [order_id, hold_microdollars, f"hold:{order_id}", order_now],
+                # The name belongs to the immutable instruction, not live key
+                # settings (key_hold_idempotency_key).
+                [
+                    order_id,
+                    hold_microdollars,
+                    key_hold_idempotency_key(order_id) if keyed else f"hold:{order_id}",
+                    order_now,
+                ],
             )
             _append_event(
                 conn,

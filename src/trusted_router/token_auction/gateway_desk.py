@@ -27,6 +27,7 @@ from trusted_router.token_auction.book import (
     ConflictError,
     Grant,
     InstantResult,
+    KeyHoldUnavailable,
     NotFoundError,
     Offer,
     Order,
@@ -127,9 +128,12 @@ class DeskBook(Protocol):
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
         instant: bool = False,
+        key_limits: bool = False,
     ) -> Order: ...
 
     def cancel_order(self, order_id: str) -> Order: ...
+
+    def key_holds_ready(self) -> bool: ...
 
     def fill_instant(
         self,
@@ -310,6 +314,11 @@ class GatewayDesk:
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
 
+    def key_holds_ready(self) -> bool:
+        """Whether orders are held against their keys' limits
+        (``AuctionBook.key_holds_ready``)."""
+        return self._book.key_holds_ready()
+
     def _apply_ledger_now(self, order_id: str) -> None:
         """Apply pending ledger instructions for ``order_id`` without failing the call.
 
@@ -380,8 +389,12 @@ class GatewayDesk:
         on_deadline: OnDeadline | str,
         requests: Iterable[tuple[int, int]],
         instant: bool = False,
+        key_limits: bool = False,
     ) -> RegisteredOrder:
         """Place an order (or replay an existing one) and attempt its hold at once.
+
+        ``key_limits`` says the placing key has spend limits the hold must
+        count against (``AuctionBook.place_order``).
 
         On a replay, the replayed request list is sized at the ceiling the
         order was originally placed with and checked by ``book.place_order``
@@ -436,11 +449,12 @@ class GatewayDesk:
                     on_deadline=deadline_rule,
                     api_key_hash=api_key_hash,
                     instant=instant,
+                    key_limits=key_limits,
                 )
             except NotFoundError as exc:
                 raise RuleError(str(exc)) from exc
-            except RuleError:
-                raise
+            except (RuleError, KeyHoldUnavailable):
+                raise  # KeyHoldUnavailable: rolled back, nothing placed
             except ConflictError:
                 try:
                     raced = self._book.get_order(order_id)

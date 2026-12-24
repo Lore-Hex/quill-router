@@ -32,7 +32,7 @@ from psycopg.adapt import Loader
 from psycopg.types.numeric import Int8
 from psycopg_pool import ConnectionPool
 
-from trusted_router import credit_transfer
+from trusted_router import credit_transfer, pool_budget
 from trusted_router.creator_identity import validate_creator_username
 from trusted_router.credit_transfer import (
     CreditTransferConflict,
@@ -5796,6 +5796,74 @@ class PostgresStore(OperationalAnalyticsReads):
             prepare=False,
         )
 
+    @staticmethod
+    def _pool_counters_tx(
+        conn: Any, workspace_id: str, key_hash: str, shards: list[int],
+    ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, and read the key's counter rows ``shards``."""
+        rows = conn.execute(
+            "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+            "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+            "FROM tr_key_limit WHERE workspace_id = %s AND key_hash = %s "
+            "AND shard = ANY(%s) ORDER BY shard FOR UPDATE",
+            (workspace_id, key_hash, shards),
+        ).fetchall()
+        return [pool_budget.Counter.from_row(row) for row in rows]
+
+    @staticmethod
+    def _write_pool_counters_tx(
+        conn: Any, workspace_id: str, key_hash: str,
+        rows: list[pool_budget.Counter], shards: set[int],
+    ) -> None:
+        """Write back usage and window usage only: a Pool order is booked as
+        usage, never as ``reserved`` (pool_budget)."""
+        for row in rows:
+            if row.shard not in shards:
+                continue
+            windows: list[Any] = []
+            for name in pool_budget.WINDOWS:
+                start, used = row.windows[name]
+                windows.extend((start, _int8_param(used)))
+            if conn.execute(
+                "UPDATE tr_key_limit SET usage = %s, day_start = %s, day_usage = %s, "
+                "week_start = %s, week_usage = %s, month_start = %s, month_usage = %s, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE workspace_id = %s AND key_hash = %s AND shard = %s",
+                (_int8_param(row.usage), *windows, workspace_id, key_hash, row.shard),
+                prepare=False,
+            ).rowcount != 1:
+                raise RuntimeError("lost Pool key counter")
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        def finish(conn: Any) -> None:
+            # Decoded once, as stored, without the coercion _read_entity_tx
+            # applies: a damaged body (a number, a list, a JSON string) must
+            # reach pending, which names it.
+            row = conn.execute(
+                "SELECT body::text FROM tr_entities WHERE kind = %s AND id = %s FOR UPDATE",
+                ("stripe_event", event_id),
+            ).fetchone()
+            marker: Any = None if row is None else json.loads(row[0])
+            budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            # Postgres deletes the typed rows with the key. Never recreate them:
+            # a missing row is logged and skipped by settle.
+            shards = pool_budget.settle_shards(
+                self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True),
+                budget, held, actual,
+            )
+            if shards:
+                rows = self._pool_counters_tx(conn, workspace_id, key_hash, shards)
+                changed = pool_budget.settle(rows, budget, held, actual)
+                self._write_pool_counters_tx(conn, workspace_id, key_hash, rows, changed)
+            budget["actual"] = actual
+            self._write_entity_tx(conn, "stripe_event", event_id, marker)
+
+        self._run_transaction(finish)
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -5806,8 +5874,11 @@ class PostgresStore(OperationalAnalyticsReads):
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
         if remember_refusal:
             require_remembered_refusal_id(event_id, kind)
 
@@ -5851,6 +5922,12 @@ class PostgresStore(OperationalAnalyticsReads):
                     return "refused"
                 self._delete_entity_tx(conn, "stripe_event", event_id)
                 return "insufficient"
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                budget = self._hold_pool_key_tx(conn, workspace_id, pool_key_hash, amount)
+                self._write_entity_tx(conn, "stripe_event", event_id, {
+                    "created_at": created_at, "workspace_id": workspace_id, "pool_budget": budget,
+                })
             self._insert_credit_movement_tx(
                 conn,
                 CreditMovement(
@@ -5864,7 +5941,49 @@ class PostgresStore(OperationalAnalyticsReads):
             )
             return "accepted"
 
-        return self._run_transaction(debit)
+        try:
+            return str(self._run_transaction(debit))
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_transaction(
+                lambda conn: self._remember_refusal_tx(conn, workspace_id, event_id)
+            ))
+
+    def _hold_pool_key_tx(
+        self, conn: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Book a Pool order to its key in the debit's transaction.
+
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back.
+        """
+        key = self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = (
+            self._pool_counters_tx(conn, workspace_id, key_hash, list(range(needed)))
+            if needed else []
+        )
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(
+            conn, workspace_id, key_hash, rows, set(pool_budget.part_shards(budget)),
+        )
+        return budget
+
+    def _remember_refusal_tx(self, conn: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        if self._insert_entity_once_tx(
+            conn,
+            "stripe_event",
+            event_id,
+            {"created_at": iso_now(), "workspace_id": workspace_id, "outcome": "refused"},
+        ):
+            return "refused"
+        existing = self._read_entity_tx(conn, "stripe_event", event_id, dict)
+        if existing is None:  # pragma: no cover - database invariant
+            raise StoreConflict("guarded debit lost the marker it conflicted with")
+        return "refused" if existing.get("outcome") == "refused" else "duplicate"
 
     def credit_user_earnings(
         self,
