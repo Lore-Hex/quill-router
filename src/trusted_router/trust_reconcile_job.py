@@ -13,9 +13,7 @@ from trusted_router.storage_trust_reconciliation import TrustReconciliationRepos
 from trusted_router.stripe_trust_history import StripeTrustScan
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.trust_reconciliation import (
-    OBJECT_FALLBACK_WATERMARK_PREFIX,
     BackfillMarker,
-    CanonicalTrustRecord,
     OutstandingAdverse,
     _derived_targets,
     canonical_mapping,
@@ -26,7 +24,6 @@ from trusted_router.trust_reconciliation import (
 )
 
 log = logging.getLogger(__name__)
-_FALLBACK_OCCURRED_AT = datetime.min.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,34 +41,6 @@ class TrustReconcileResult:
     out_of_scope_ids: tuple[str, ...] = ()
 
 
-def _event_canonical_key(row: TrustEvent) -> tuple[str, str, str] | None:
-    if row.kind not in {"payment", "refund", "dispute"}:
-        return None
-    canonical_id = row.original_payment_ref if row.kind == "payment" else row.adverse_ref
-    if not canonical_id:
-        return None
-    return (row.provider, row.kind, canonical_id)
-
-
-def _mask_fallback_stamps(
-    records: tuple[CanonicalTrustRecord, ...],
-    fallback_keys: set[tuple[str, str, str]],
-) -> tuple[CanonicalTrustRecord, ...]:
-    if not fallback_keys:
-        return records
-    return tuple(
-        dataclasses.replace(
-            record,
-            occurred_at=_FALLBACK_OCCURRED_AT,
-            provider_subtype=None,
-            provider_ordering_watermark=None,
-        )
-        if record.key in fallback_keys
-        else record
-        for record in records
-    )
-
-
 def _provider_mapping(
     scan: StripeTrustScan,
     *,
@@ -85,16 +54,7 @@ def _provider_mapping(
         for record in canonical_records_from_events(scan.source_events)
         if record.provider == provider
     )
-    fallback_keys = {
-        record.key
-        for record in source_records
-        if record.kind in {"refund", "dispute"}
-        and (record.provider_ordering_watermark or "").startswith(
-            OBJECT_FALLBACK_WATERMARK_PREFIX
-        )
-    }
-    source = canonical_mapping(_mask_fallback_stamps(source_records, fallback_keys))
-    source_keys = set(source)
+    source = canonical_mapping(source_records)
     # Payments are listed by both PaymentIntent.created and Checkout Session.created,
     # so a local payment inside the window must appear in the source even when
     # those clocks cross its boundary. Adverse facts use Event.created and the
@@ -104,35 +64,15 @@ def _provider_mapping(
     # completeness is proven the other way (every in-scope refund/dispute needs
     # a local key; non-terminal ones are re-fetched), so local adverse facts
     # join the diff only when the source lists them (P1 review, finding 9).
-    # Filter local adverse rows before deriving targets so both sides derive
-    # recovery targets from the same set of claims.
-    local_all = repository.list_provider_events(provider)
-    selected_adverse_payments = {
-        row.original_payment_ref
-        for row in local_all
-        if row.kind in {"refund", "dispute"}
-        and _event_canonical_key(row) in source_keys
-        and row.original_payment_ref
-    }
-    local_events = tuple(
-        row
-        for row in local_all
-        if _event_canonical_key(row) in source_keys
-        or (
-            row.kind == "payment"
-            and (
-                range_start <= row.occurred_at < range_end
-                or row.original_payment_ref in selected_adverse_payments
-            )
-        )
-    )
     local_records = tuple(
         record
-        for record in canonical_records_from_events(local_events)
-        if record.key in source_keys
+        for record in canonical_records_from_events(
+            repository.list_provider_events(provider)
+        )
+        if record.key in source
         or (record.kind == "payment" and range_start <= record.occurred_at < range_end)
     )
-    return source, canonical_mapping(_mask_fallback_stamps(local_records, fallback_keys))
+    return source, canonical_mapping(local_records)
 
 
 def _alert_uncredited_payment(payment: TrustEvent, *, provider: str) -> None:
@@ -441,18 +381,12 @@ def plan_historical_backfill(
         for row in scan.source_events
         if row.kind != "payment" and row.adverse_ref
     }
-    projected_adverse: dict[str, dict[str, TrustEvent]] = {}
-    for row in local_events:
-        if row.kind != "payment" and row.original_payment_ref and row.adverse_ref:
-            projected_adverse.setdefault(row.original_payment_ref, {})[row.adverse_ref] = row
-    projected_target: dict[str, int] = {}
     for adverse in sorted(scan.adverse, key=lambda row: (row.occurred_at, row.event_id)):
         if adverse.provider != provider:
             continue
-        payment_ref = adverse.original_payment_ref
-        paid: TrustEvent | None = local_payments.get(payment_ref) or source_payments.get(
-            payment_ref
-        )
+        paid: TrustEvent | None = local_payments.get(
+            adverse.original_payment_ref
+        ) or source_payments.get(adverse.original_payment_ref)
         existing_adverse = local_adverse.get(adverse.adverse_ref)
         if paid is None:
             action = "inbox"
@@ -466,29 +400,20 @@ def plan_historical_backfill(
         target = 0
         debit = 0
         if paid is not None:
-            claims = projected_adverse.setdefault(payment_ref, {})
-            if payment_ref not in projected_target:
-                projected_target[payment_ref] = int(
-                    paid.recovery_target
-                    if paid.recovery_target is not None
-                    else (paid.recovered_micro or 0)
-                )
+            siblings = [
+                row
+                for row in local_events
+                if row.kind != "payment"
+                and row.original_payment_ref == adverse.original_payment_ref
+                and row.adverse_ref != adverse.adverse_ref
+            ]
             projected = source_adverse.get(adverse.adverse_ref)
-            if action == "apply" and projected is not None:
-                if (
-                    existing_adverse is not None
-                    and existing_adverse.recovery_target is not None
-                ):
-                    projected = dataclasses.replace(
-                        projected, recovery_target=existing_adverse.recovery_target
-                    )
-                claims[adverse.adverse_ref] = projected
-            target = _derived_targets([paid, *claims.values()]).get(
-                (provider, payment_ref), 0
+            rows = [paid, *siblings, *([projected] if projected is not None else [])]
+            target = _derived_targets(rows).get(
+                (provider, str(adverse.original_payment_ref)), 0
             )
-            if action == "apply":
-                debit = max(0, target - projected_target[payment_ref])
-                projected_target[payment_ref] = target
+            recovered = int(paid.recovered_micro or 0)
+            debit = max(0, target - recovered) if action == "apply" else 0
         adverse_plans.append(
             AdversePlan(
                 provider=provider,
@@ -521,8 +446,7 @@ def plan_historical_backfill(
 
 RefetchAdverse = Callable[
     [OutstandingAdverse, datetime],
-    tuple[AdverseTrustEvent, OutstandingAdverse]
-    | tuple[AdverseTrustEvent, OutstandingAdverse, TrustEvent],
+    tuple[AdverseTrustEvent, OutstandingAdverse],
 ]
 AlertHorizon = Callable[[OutstandingAdverse], None]
 
@@ -569,63 +493,14 @@ def run_recurring_reconciliation(
     failed_refetches = 0
     refetch_semantic_mismatches = 0
     outstanding = repository.list_outstanding(provider)
-    merged_source: dict[tuple[str, str, str], TrustEvent] = {}
-    unkeyed_source: list[TrustEvent] = []
-    if outstanding:
-        for item in scan.source_events:
-            key = _event_canonical_key(item)
-            if key is None:
-                unkeyed_source.append(item)
-            else:
-                merged_source[key] = item
-    # The ledger as the re-fetch finds it, by canonical key.
-    ledger = {
-        key: item
-        for item in (repository.list_provider_events(provider) if outstanding else ())
-        if (key := _event_canonical_key(item)) is not None
-    }
-    refetched_any = False
     for row in outstanding:
         try:
-            fetched = refetch_adverse(row, now)
-            refetched_payment: TrustEvent | None
-            if len(fetched) == 3:
-                event, refreshed, refetched_payment = fetched
-            else:
-                event, refreshed = fetched
-                refetched_payment = None
-            if (
-                event.provider != row.provider
-                or event.adverse_ref != row.adverse_ref
-                or event.kind != row.kind
-                or event.original_payment_ref != row.original_payment_ref
-            ):
+            event, refreshed = refetch_adverse(row, now)
+            if event.adverse_ref != row.adverse_ref or event.kind != row.kind:
                 refetch_semantic_mismatches += 1
                 continue
-            if refetched_payment is not None and (
-                refetched_payment.kind != "payment"
-                or refetched_payment.provider != row.provider
-                or refetched_payment.original_payment_ref != row.original_payment_ref
-            ):
-                refetch_semantic_mismatches += 1
-                continue
-            pre_horizon_status = event.lifecycle_status
             if outstanding_is_beyond_horizon(refreshed, now=now):
                 alert_horizon(refreshed)
-                # The horizon ends the fact as the ledger has it: it is no Event
-                # of the provider, whose own may be gone by now. So it sorts
-                # after the ledger's last Event and keeps that one's stamps.
-                known = ledger.get((row.provider, row.kind, row.adverse_ref))
-                if known is not None and (
-                    str(known.provider_ordering_watermark or "")
-                    > event.provider_ordering_watermark
-                ):
-                    event = dataclasses.replace(
-                        event,
-                        occurred_at=known.occurred_at,
-                        provider_subtype=str(known.provider_subtype or ""),
-                        provider_ordering_watermark=str(known.provider_ordering_watermark),
-                    )
                 event = dataclasses.replace(
                     event,
                     lifecycle_status="terminal_by_horizon",
@@ -636,64 +511,8 @@ def run_recurring_reconciliation(
             outcome = repository.write_adverse_fact(event)
             if outcome == "inbox":
                 failed_refetches += 1
-                continue
-            if outcome in {"illegal", "stale"}:
+            elif outcome in {"illegal", "stale"}:
                 refetch_semantic_mismatches += 1
-            payment_event = refetched_payment
-            if payment_event is None:
-                payment_event = ledger.get((row.provider, "payment", event.original_payment_ref))
-            if payment_event is not None:
-                payment_key = _event_canonical_key(payment_event)
-                if payment_key is not None:
-                    existing_payment = merged_source.get(payment_key)
-                    if existing_payment is None:
-                        merged_source[payment_key] = payment_event
-                    elif refetched_payment is not None and (
-                        existing_payment.workspace_id != payment_event.workspace_id
-                        or existing_payment.payment_amount_micro
-                        != payment_event.payment_amount_micro
-                        or existing_payment.credited_micro != payment_event.credited_micro
-                        or existing_payment.currency != payment_event.currency
-                        or existing_payment.occurred_at != payment_event.occurred_at
-                        or existing_payment.provider_subtype != payment_event.provider_subtype
-                        or existing_payment.lifecycle_status != payment_event.lifecycle_status
-                    ):
-                        refetch_semantic_mismatches += 1
-                preserved_target = (
-                    payment_event.credited_micro
-                    if (
-                        event.lifecycle_status == "terminal_by_horizon"
-                        and event.kind == "dispute"
-                        and pre_horizon_status in {"succeeded", "lost"}
-                    )
-                    else None
-                )
-                source_adverse = TrustEvent(
-                    workspace_id=payment_event.workspace_id,
-                    event_id=event.event_id,
-                    kind=event.kind,
-                    provider=event.provider,
-                    amount_micro=event.amount_micro,
-                    original_payment_ref=event.original_payment_ref,
-                    adverse_ref=event.adverse_ref,
-                    occurred_at=event.occurred_at,
-                    recorded_at=now,
-                    payment_amount_micro=payment_event.payment_amount_micro,
-                    currency=payment_event.currency,
-                    credited_micro=payment_event.credited_micro,
-                    recovered_micro=None,
-                    provider_subtype=event.provider_subtype,
-                    lifecycle_status=event.lifecycle_status,
-                    cumulative_refunded=None,
-                    recovery_target=preserved_target,
-                    debit_status=None,
-                    unrecovered_micro=None,
-                    provider_ordering_watermark=event.provider_ordering_watermark,
-                )
-                adverse_key = _event_canonical_key(source_adverse)
-                if adverse_key is not None:
-                    merged_source[adverse_key] = source_adverse
-                    refetched_any = True
         except Exception:
             log.exception(
                 "trust adverse re-fetch failed provider=%s adverse_ref=%s",
@@ -701,11 +520,6 @@ def run_recurring_reconciliation(
                 row.adverse_ref,
             )
             failed_refetches += 1
-    if refetched_any:
-        scan = dataclasses.replace(
-            scan,
-            source_events=(*unkeyed_source, *merged_source.values()),
-        )
     return reconcile_scan(
         repository,
         scan,
