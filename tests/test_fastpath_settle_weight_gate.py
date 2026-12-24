@@ -5122,9 +5122,8 @@ def test_unclean_stop_restart_rule_clears_lookback(
         "the read's five-minute lookback, its hours, count and baselines included. A closing "
         "read that can never complete, because a process ended in the closing tail without a "
         "`last=1` line before writing the comparison close at or after `E + 5 minutes`, is "
-        "recovered as an in-span restart is: once why it stopped is known, restart the step "
-        "from a fresh `--start` pool at the first hour boundary at least five minutes after "
-        "the last start, by the same procedure. When a restart "
+        "recovered as a restart within its span is: once why it stopped is known, take the way "
+        "back (step 6) and ramp again from weight `1`. When a restart "
         "falls before the bound a `--start` pool requires (`R1 + 5 minutes` at weight `1`; the "
         "handoff's `B1 + 5 minutes` at weights `5`, `50`, and `100`), restart that node once more by "
         "\"Taking a pinned release\"'s leave and restart (the other node serving, the balancer saying "
@@ -16235,13 +16234,13 @@ def test_node_replacement_waits_for_retiring_starts_to_age_out_of_restart_window
     assert rc_12_ok == 0 and out_12_ok is not None, err_12_ok
 
 
-def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
+def test_closing_tail_unclean_death_names_the_way_back(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """When a process writes its pass close at 11:25:45 after a 11:25:30 closing
     end and dies at 11:26 without last=1 before its 11:30:30 comparison close,
-    the closing read refuses naming the fresh --start pool recovery, matching
-    the runbook's recovery text."""
+    the closing read refuses and names the way back, as the runbook does: with
+    no handoff from that read, no later weight can be read."""
     a0_iso = "2026-12-22T10:20:00Z"
     a1_iso = "2026-12-22T10:20:30Z"
     a_spec = f"{a0_iso},{a1_iso}"
@@ -16317,9 +16316,7 @@ def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
         "E + 5 minutes",
         "last=1",
         "closing read can never complete",
-        "recover as an in-span restart",
-        "fresh --start pool",
-        "first hour boundary at least five minutes after the last start",
+        "once why it stopped is known, take the way back, runbook step 6, and ramp again from weight 1",
     ):
         assert phrase in err_rep, (phrase, err_rep)
 
@@ -16352,7 +16349,7 @@ def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
     assert rc_cmp_rep == 2 and out_cmp_rep is None
     assert NODES[0] in err_cmp_rep and "p1 ended in the closing tail" in err_cmp_rep
     assert "closing read can never complete" in err_cmp_rep
-    assert "fresh --start pool" in err_cmp_rep
+    assert "take the way back, runbook step 6, and ramp again from weight 1" in err_cmp_rep
 
     # Case 2: p1 died at 11:26 without last=1 and no replacement process has
     # logged yet. Closing read still refuses naming the recovery.
@@ -16375,7 +16372,7 @@ def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
     )
     assert rc_unrep == 2 and out_unrep is None
     assert "closing read can never complete" in err_unrep
-    assert "fresh --start pool" in err_unrep
+    assert "take the way back, runbook step 6, and ramp again from weight 1" in err_unrep
 
     # Case 3 (control): a clean stop with last=1 at 11:26:00 before the tail
     # restart completes the closing read with exit 0.
@@ -16405,14 +16402,13 @@ def test_closing_tail_unclean_death_names_fresh_start_pool_recovery(
     assert rc_clean == 0 and out_clean is not None, err_clean
 
     # Case 4: the runbook's step 5 recovery text covers permanent closing-tail
-    # incompleteness and names restarting from a fresh --start pool.
+    # incompleteness and names the way back.
     doc = RUNBOOK.read_text(encoding="utf-8")
     step5 = doc[doc.index("### 5. Steps of the weight") : doc.index("### 6. The way back")]
     flat5 = " ".join(step5.split())
     assert (
         "A closing read that can never complete, because a process ended in the closing tail "
         "without a `last=1` line before writing the comparison close at or after `E + 5 minutes`, "
-        "is recovered as an in-span restart is: once why it stopped is known, restart the step "
-        "from a fresh `--start` pool at the first hour boundary at least five minutes after the "
-        "last start, by the same procedure."
+        "is recovered as a restart within its span is: once why it stopped is known, take the way "
+        "back (step 6) and ramp again from weight `1`."
     ) in flat5

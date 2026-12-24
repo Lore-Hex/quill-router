@@ -1396,8 +1396,8 @@ def _select_compare_close_line(
     if last_line is not None:
         return last_line
     recovery = (
-        "recover as an in-span restart: restart the step from a fresh --start pool "
-        "at the first hour boundary at least five minutes after the last start"
+        "once why it stopped is known, take the way back, runbook step 6, "
+        "and ramp again from weight 1"
     )
     if closing and replaced_in_tail:
         raise Refused(

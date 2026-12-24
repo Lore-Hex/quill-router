@@ -1432,10 +1432,9 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   lines fall before the read's five-minute lookback, its hours, count and
   baselines included. A closing read that can never complete, because a process
   ended in the closing tail without a `last=1` line before writing the
-  comparison close at or after `E + 5 minutes`, is recovered as an in-span
-  restart is: once why it stopped is known, restart the step from a fresh
-  `--start` pool at the first hour boundary at least five minutes after the
-  last start, by the same procedure. When a restart falls before the bound a `--start` pool
+  comparison close at or after `E + 5 minutes`, is recovered as a restart
+  within its span is: once why it stopped is known, take the way back (step 6)
+  and ramp again from weight `1`. When a restart falls before the bound a `--start` pool
   requires (`R1 + 5 minutes` at weight `1`; the handoff's `B1 + 5 minutes` at
   weights `5`, `50`, and `100`), restart that node once more by "Taking a
   pinned release"'s leave and restart (the other node serving, the balancer
