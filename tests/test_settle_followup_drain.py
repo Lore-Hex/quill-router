@@ -47,52 +47,57 @@ def test_the_claims_hold(case: Callable[[Table], None]) -> None:
     case(Table(Rows()))
 
 
-def _workers(table: Table, count: int, **options: Any) -> list[SpannerSettleFollowups]:
-    return [SpannerSettleFollowups(table.database, param_types, clock=lambda: table.now, worker=f"w-{n}", **options)
-            for n in range(count)]
+def _workers(monkeypatch: pytest.MonkeyPatch, table: Table, count: int) -> list[SpannerSettleFollowups]:
+    """As every process makes its own, but for the ids that they draw."""
+    ids = (f"w-{n}" for n in range(count))
+    with monkeypatch.context() as drawn:
+        drawn.setattr(storage_gcp_settle_followups.secrets, "token_hex", lambda _nbytes: next(ids))
+        return [SpannerSettleFollowups(table.database, param_types, clock=lambda: table.now) for _ in range(count)]
 
 
-def test_a_rows_turn_comes_to_a_few_workers_first_and_to_all_in_the_end() -> None:
+def test_a_rows_turn_comes_to_a_few_workers_first_and_to_all_in_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
     table = Table(Rows())
-    table.batch()
-    (key,) = table.rows()
-    workers = _workers(table, 4096)
-    had: set[int] = set()
-    for second in range(TURN_SECONDS + 1):
-        table.now = NOW + dt.timedelta(seconds=second)
-        have = {n for n, worker in enumerate(workers) if [row.key for row in worker.due(limit=50)] == [key]}
-        share = 4096 >> (TURN_SECONDS - second)
-        # A turn that came stays, and twice as many have it a second later.
-        assert had <= have and share / 2 < len(have) < share * 2, (second, len(have))
-        had = have
-    assert len(had) == 4096
-    # Another row, and the same one the next time, is another order.
-    since = NOW + dt.timedelta(hours=1)
-    first = [min(range(4096), key=lambda n: workers[n]._turn(key, at)) for at in (NOW, since)]
-    other = min(range(4096), key=lambda n: workers[n]._turn((*key[:3], TODAY), NOW))
-    assert len({*first, other}) == 3
+    table.batch(windows={("daily", TODAY): 1})
+    workers = _workers(monkeypatch, table, 4096)
+    turns = {key: [row.turn for worker in workers for row in worker.due(limit=50) if row.key == key]
+             for key in table.rows()}
+    for turn in turns.values():
+        assert len(turn) == 4096 and NOW == min(turn) and max(turn) <= NOW + dt.timedelta(seconds=TURN_SECONDS)
+        for second in range(TURN_SECONDS + 1):
+            have, share = sum(at <= NOW + dt.timedelta(seconds=second) for at in turn), 4096 >> (TURN_SECONDS - second)
+            assert share / 2 < have < share * 2, (second, have)
+    # They are the same at the next look, and of another order for another row, or for
+    # the same one the next time that it is asked for.
+    table.now += dt.timedelta(seconds=1)
+    for key, turn in turns.items():
+        assert [row.turn for worker in workers for row in worker.due(limit=50) if row.key == key] == turn
+    for claim in table.claims().values():
+        assert table.queue.finish(claim, cases.MADE) == "finished"
+    table.batch(windows={("daily", TODAY): 1}, workspace=False)
+    (key,) = [key for key, row in table.rows().items() if row["due_at"] == table.now]
+    again = [row.turn for worker in workers for row in worker.due(limit=50) if row.key == key]
+    first = [{n for n, at in enumerate(turn) if at == min(turn)} for turn in (*turns.values(), again)]
+    assert len({frozenset(of) for of in first}) == 3
 
 
 @pytest.mark.parametrize("count", [1, 44, 400])
-def test_workers_that_look_all_the_time_seldom_go_for_one_row_together(count: int) -> None:
+def test_workers_that_look_all_the_time_seldom_go_for_one_row_together(
+    monkeypatch: pytest.MonkeyPatch, count: int,
+) -> None:
     """Each looks once in a pass's interval, at a time of its own, and a row that is
     claimed is seen to be only once the claim is written."""
     interval, written = settle_followup_drain.PASS_INTERVAL_SECONDS, 0.2
-    together, waits, rows = 0, [], 200
-    workers = _workers(Table(Rows()), count)
-    for n in range(rows):
-        key = (f"ws-{n}", "", "", cases.EPOCH)
-        looks = []
-        for w, worker in enumerate(workers):
-            turn = (worker._turn(key, NOW) - NOW).total_seconds()
-            look = interval * w / count
+    table = Table(Rows())
+    table.batch(windows={("daily", TODAY + dt.timedelta(days=n)): 1 for n in range(200)}, workspace=False)
+    looks: dict[Any, list[float]] = {key: [] for key in table.rows()}
+    for n, worker in enumerate(_workers(monkeypatch, table, count)):
+        for row in worker.due(limit=200):
+            turn, look = (row.turn - NOW).total_seconds(), interval * n / count
             while look < turn:
                 look += interval
-            looks.append(look)
-        first = min(looks)
-        waits.append(first)
-        together += sum(look < first + written for look in looks) - 1
-    assert together / rows < 0.5 and max(waits) <= TURN_SECONDS + interval
+            looks[row.key].append(look)
+    assert all(len(of) == count and min(of) <= TURN_SECONDS + interval for of in looks.values())
+    assert sum(sum(look < min(of) + written for look in of) - 1 for of in looks.values()) / len(looks) < 0.5
 
 
 def test_a_claim_and_an_end_lock_their_row_for_writing_as_they_read_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1258,6 +1263,52 @@ def test_a_process_without_the_payments_makes_none(drain: Drain, surface: str) -
 def test_a_store_that_holds_none_is_a_fault() -> None:
     with pytest.raises(RuntimeError, match="Spanner"):
         settle_followup_drain.SettleFollowupDrainPass().run(SETTINGS)
+
+
+def test_a_worker_looks_at_the_rows_whose_turn_has_not_come_and_goes_for_the_others(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Of those whose turn has come, for the one first that could be claimed for longest."""
+    table = drain.table
+    table.batch()
+    table.now += dt.timedelta(seconds=1)
+    table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    # A worker whose turn for the older comes the later, and for neither by now.
+    worker, turns = next(
+        (worker, turns) for worker in _workers(monkeypatch, table, 1024)
+        if table.now < (turns := [row.turn for row in worker.due(limit=50)])[1] < turns[0])
+    # It looks once: as many as a look finds are due, and none is its to make.
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 2)
+    looks: list[int] = []
+    due = worker.due
+    monkeypatch.setattr(worker, "due", lambda *, limit: looks.append(limit) or due(limit=limit))
+    assert drain.run(worker) == {} and looks == [2] and not drain.refills and not drain.mail
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 50)
+    went: list[str] = []
+    claim = worker.claim
+    monkeypatch.setattr(worker, "claim", lambda key: went.append(key[2]) or claim(key))
+    table.now = turns[1]
+    with monkeypatch.context() as ending:
+        ending.setattr(settle_followup_drain, "_make", lambda key, *_: went.append(key[2]))
+        assert drain.run(worker) == {} and went == ["daily"]
+    table.now = turns[0]
+    went.clear()
+    assert drain.run(worker) == {"finished": 2} and went == ["", "daily"]
+    assert not _alerts(caplog)
+
+
+def test_a_row_that_is_late_is_told_of_by_a_worker_whose_turn_has_not_come(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its claim ran out just now, so its turns count from now."""
+    table = drain.table
+    table.batch()
+    table.now += dt.timedelta(minutes=5)
+    table.claimed()
+    table.now += dt.timedelta(minutes=5)
+    worker = next(worker for worker in _workers(monkeypatch, table, 1024) if worker.due(limit=1)[0].turn > table.now)
+    assert drain.run(worker) == {} and not drain.refills
+    assert len(_alerts(caplog)) == 1 and "settle follow-ups late" in _alerts(caplog)[0]
 
 
 def test_a_processs_passes_have_one_queue(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:

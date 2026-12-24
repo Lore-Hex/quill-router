@@ -12,7 +12,7 @@ after which another worker may claim it. Only the id lets a worker touch the row
 again, or send its email (holds). One whose claim ran out goes behind those that have
 been due since before it did, and so does one that the store did not let this worker
 claim. Every control process looks at the same rows, so each waits its own turn for
-one (_turn). The batch that finds a claimed row leaves the claim and adds to the
+one (Due.turn). The batch that finds a claimed row leaves the claim and adds to the
 generation, so its worker sees that there is more to check and leaves the row due.
 No worker has a claim on a row but while it makes that row's check, so a check that
 takes long is in no other's way.
@@ -93,6 +93,8 @@ Key = tuple[str, str, str, datetime]
 class Due(NamedTuple):
     key: Key
     due_at: datetime
+    # From when this worker may go for it.
+    turn: datetime
 
 
 @dataclass(frozen=True)
@@ -164,12 +166,12 @@ def settle_followups() -> SpannerSettleFollowups:
 class SpannerSettleFollowups:
     def __init__(
         self, database: Any, param_types: Any, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        worker: str = "", turn_seconds: float = TURN_SECONDS,
+        turn_seconds: float = TURN_SECONDS,
     ) -> None:
         self._database = database
         self._pt = param_types
         self.clock = clock
-        self._worker = worker or secrets.token_hex(8)
+        self._worker = secrets.token_hex(8)
         self._turn_seconds = turn_seconds
         # The due rows that the store did not let this worker claim, and when it last
         # tried. One that was claimed after all is due later than that again.
@@ -180,22 +182,20 @@ class SpannerSettleFollowups:
         self.passed_over: Counter[str] = Counter()
 
     def due(self, *, limit: int) -> list[Due]:
-        """The rows that may be claimed and whose turn for this worker has come, those
-        first for which it came first. A turn counts from when the row could be claimed,
-        or from when the store last refused this worker its claim: one that it always
-        refuses is then in the way of no other."""
+        """The rows that may be claimed, the one that could have been for longest first,
+        whether or not this worker's turn for them has come. One that the store refused
+        this worker counts from when it did: one that it always refuses is then in the
+        way of no other."""
         now, found, refused = self.clock(), [], dict[Key, datetime]()
         with self._database.snapshot() as snapshot:
             for *key, due_at, since in snapshot.execute_sql(
                 _DUE_SQL, params={"now": now, "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             ):
-                row = Due(tuple(key), due_at)
-                if (at := self._refused.get(row.key)) is not None:
-                    refused[row.key] = at
+                if (at := self._refused.get(tuple(key))) is not None:
+                    refused[tuple(key)] = at
                     since = max(since, at)
-                if (turn := self._turn(row.key, since)) <= now:
-                    found.append((turn, row))
+                found.append((since, Due(tuple(key), due_at, self._turn(tuple(key), since))))
         self._refused = refused
         return [row for _, row in sorted(found, key=lambda each: each[0])[:limit]]
 

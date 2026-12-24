@@ -105,8 +105,8 @@ class SettleFollowupDrainPass:
 
 
 def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups) -> dict[str, int]:
-    """Make the checks that are due, the one that has waited longest first. Returns how
-    many rows had each end. What is due again meanwhile, as a busy workspace's is, goes
+    """Make the checks that are due and whose turn has come, the one that has waited
+    longest first. Returns how many rows had each end. What is due again meanwhile, as a busy workspace's is, goes
     behind the rest. One whose claim or end the store did not take is in no other's
     way, and its failure is the pass's once the others it looked at are made: the next
     pass begins with others."""
@@ -121,7 +121,8 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
         due = queue.due(limit=ROWS_PER_LOOK)
         with alerts_once(_once_an_hour(asked, at)):
             _alert_late(due, at)
-        for row in due:
+        ours = [row for row in due if row.turn <= at]
+        for row in ours:
             try:
                 ended = _make(row.key, settings, queue, asked)
             except Exception as exc:  # noqa: BLE001 - raised below
@@ -130,7 +131,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
                 counts.update([ended] if ended else [])
             if queue.clock() >= ends:
                 break
-        if failure is not None or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
+        if failure is not None or not ours or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
             break
     if counts or queue.passed_over:
         safe_log(
@@ -226,9 +227,9 @@ def _once_an_hour(asked: set[str], at: datetime) -> Callable[[list[str]], bool]:
 
 
 def _alert_late(due: Iterable[Due], at: datetime) -> None:
-    """As of the look, at, and before any claim: a claim whose answer is lost each time
-    would hide that its rows wait, and this worker may have stopped since the look, and
-    another made the check."""
+    """Of all that are due, this worker's turn or not. As of the look, at, and before any
+    claim: a claim whose answer is lost each time would hide that its rows wait, and this
+    worker may have stopped since the look, and another made the check."""
     late = max(((at - row.due_at).total_seconds() for row in due), default=0)
     if late >= LATE_AFTER_SECONDS:
         ops_alert(
