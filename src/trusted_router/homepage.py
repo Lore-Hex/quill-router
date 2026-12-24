@@ -222,7 +222,8 @@ def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
             "icon": icons.get(card.model_id.split("/")[0]) or provider_logo_url(card.logo),
             "price": _short_dollars(min(inputs), digits=2),  # as the homepage table below
             "price_from": len(inputs) > 1 or any(" to " in str(view["prompt_price"]) for view in views),
-            "free": all(not view["prompt_price_sort"] and not view["completion_price_sort"] for view in views),
+            # An unknown output price is None, which is not free.
+            "free": all(view["prompt_price_sort"] == 0 == view["completion_price_sort"] for view in views),
             # Trusted routes meet the Verified level too, so both show the one badge.
             "verified": all(fact["privacy_level"] in {"confidential", "trusted"} for fact in facts),
         })
@@ -328,8 +329,6 @@ def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> d
         "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],
-
-
         "hero_models": _hero_models(public_ids),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {

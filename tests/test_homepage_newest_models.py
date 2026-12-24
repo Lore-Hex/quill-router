@@ -41,7 +41,7 @@ def views(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, object]]:
 def test_cards_read_name_price_and_privacy_from_the_catalog(views: dict[str, dict[str, object]]) -> None:
     views[IDS[0]].update(prompt_price_sort=52_700, prompt_price="$0.05 to $0.3/1M", zdr_available=True, e2e_available=True)
     views[IDS[1]].update(prompt_price_sort=0, completion_price_sort=0)
-    views[IDS[2]].update(zdr_available=True)
+    views[IDS[2]].update(zdr_available=True, prompt_price_sort=0, completion_price_sort=None)
     views[IDS[3]].update(zdr_available=True, e2e_available=True, trusted_available=True)
     cards = _newest_models(set(IDS), TODAY)
     assert [card["links"][0]["name"] for card in cards] == ["Model 0", "Model 1", "Model 2", "Model 3"]
