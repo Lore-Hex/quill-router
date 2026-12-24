@@ -4107,7 +4107,7 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
 
     early, late = "2026-12-28T10:30:00Z", "2026-12-28T12:05:00Z"
     cases: list[tuple[str, list[Any], list[tuple[str, list[dict[str, Any]], str]], int, str]] = [
-        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, "closed_released"),
+        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, '"closed_released": 1'),
         ("a settle after commits without one", settled,
          [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o3"}], late)], 0, '"winners": 1'),
         # Each commit without a winner took a number of the owner's at least.
@@ -4125,6 +4125,15 @@ def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty
         assert whole == sparse, name
         code, out_text, err = whole
         assert code == want and said in (err if want else out_text), (name, whole)
+
+    # Commits without a pack are counted, not listed: the number of an adopted
+    # winner after 2**62 of them, and one too many for the numbers there are.
+    for commits, code, said in ((2**62, 0, '"winners": 1'), (2**63 - 1, 2, "must strictly increase")):
+        lease_part = [*settled[-5:-1], str(commits)]
+        row = _pack_row("ws-packs", lease, *lease_part, "1", str(commits), "1",
+                        _pack_bytes([{**settle, "record_id": f"o{2**62}"}]), late)
+        got, out_text, err = run_case([*settled[:-1], str(commits)], [row])
+        assert got == code and said in (err if code else out_text), (commits, got, out_text, err)
 
     # The lease's own count says how many packs there are.
     for auth, stored in ((released, [("1", [], early)]), (settled, [("3", [{**settle, "record_id": "o3"}], late)])):

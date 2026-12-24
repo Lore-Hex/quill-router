@@ -1982,6 +1982,37 @@ def _expected_pack_count(snapshot: Mapping[str, Any]) -> int:
     return lease_ver
 
 
+def _empty_commits(
+    occupied: Iterable[int],
+    snapshot: Mapping[str, Any] | None,
+    *,
+    max_owner: int | None,
+    min_drain: int | None,
+) -> tuple[dict[int, int], int]:
+    """The commits without a winner, in the gaps that the versions with one leave:
+    how many numbers of the owner's each gap took, by the version after it (the
+    last gap's by the lease's version plus one), and how many commits after the
+    owner's last winner may have taken none. Counted, never listed: the export
+    names the lease's version, which may be any."""
+    taken: dict[int, int] = {}
+    trailing = 0
+    if snapshot is None:
+        return taken, trailing
+    last = _expected_pack_count(snapshot)
+    previous = 0
+    for version in sorted({*(v for v in occupied if v <= last), last + 1}):
+        first, end = previous + 1, version - 1
+        previous = version
+        if end < first:
+            continue
+        if min_drain is not None and end > min_drain:
+            raise Refused("empty pack cannot appear after a drain-winner pack")
+        numbered = end if snapshot["state"] == "open" else min(end, (max_owner or 0) - 1)
+        taken[version] = max(0, numbered - first + 1)
+        trailing += end - first + 1 - taken[version]
+    return taken, trailing
+
+
 def _check_lease_owner_sequences(
     winners: ApartWinners,
     drain_reaps: ApartDrainReaps,
@@ -2102,16 +2133,10 @@ def _check_lease_owner_sequences(
                     if snap_seq > max_pre_gap:
                         raise Refused("heartbeat snapshot sequence reaches gap_seq")
 
-    if pack_orders is not None:
-        leases_to_check: set[tuple[str, str]] = set(pack_orders)
-    else:
-        leases_to_check = set(owner_items_by_pack) | set(drain_versions)
-        if lease_snapshots is not None:
-            leases_to_check |= set(lease_snapshots)
+    leases_to_check = set(owner_items_by_pack) | set(drain_versions) | set(pack_orders or {}) | set(lease_snapshots or {})
 
     for lease_key in leases_to_check:
         lease_snap = lease_snapshots.get(lease_key) if lease_snapshots is not None else None
-        state = lease_snap["state"] if lease_snap is not None else None
         blocked_seqs = blocked.get(lease_key, set())
         seq_limit = owner_seq_limits.get(lease_key)
         boundary_limit = boundary_seqs.get(lease_key)
@@ -2119,24 +2144,25 @@ def _check_lease_owner_sequences(
         lease_max_owner = max_owner_ver.get(lease_key)
         lease_min_drain = min_drain_ver.get(lease_key)
         min_seq = 0
-        trailing_empty = 0
+        # A commit with no winner stores no pack (commit.go; the releases before
+        # stored an empty one), and took a number of the owner's all the same.
+        occupied: set[int]
+        if pack_orders is not None:
+            ordered_by_version = {v: entries for v, entries in pack_orders.get(lease_key, {}).items() if entries}
+            occupied = set(ordered_by_version)
+        else:
+            items_by_version = owner_items_by_pack.get(lease_key, {})
+            lease_drains = drain_versions.get(lease_key, set())
+            occupied = set(items_by_version) | lease_drains
+        taken_before, trailing_empty = _empty_commits(
+            occupied, lease_snap, max_owner=lease_max_owner, min_drain=lease_min_drain,
+        )
 
         if pack_orders is not None:
-            ordered_by_version = pack_orders[lease_key]
             for version in sorted(ordered_by_version):
-                entries = ordered_by_version[version]
-                if not entries:
-                    if lease_min_drain is not None and version > lease_min_drain:
-                        raise Refused("empty pack cannot appear after a drain-winner pack")
-                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
-                        min_seq += 1
-                        if min_seq >= (1 << 63):
-                            raise Refused("owner terminal sequences exceed INT64 range")
-                    else:
-                        trailing_empty += 1
-                    continue
+                min_seq += taken_before.get(version, 0)
                 pack_start_seq = min_seq
-                for ordered_auth, ordered_winner in entries:
+                for ordered_auth, ordered_winner in ordered_by_version[version]:
                     id_kind, owner_seq = _classify_winner_record_id(ordered_winner, ordered_auth)
                     if id_kind == "drain":
                         continue
@@ -2166,25 +2192,9 @@ def _check_lease_owner_sequences(
                             raise Refused("adopted owner sequence reaches gap_seq")
                         min_seq = cand
         else:
-            items_by_version = owner_items_by_pack.get(lease_key, {})
-            lease_drains = drain_versions.get(lease_key, set())
-            version_set = set(items_by_version) | lease_drains
-            if lease_snap is not None:
-                expected_packs = _expected_pack_count(lease_snap)
-                if expected_packs > 0:
-                    version_set |= set(range(1, expected_packs + 1))
-            for version in sorted(version_set):
+            for version in sorted(occupied):
+                min_seq += taken_before.get(version, 0)
                 if version in lease_drains:
-                    continue
-                if version not in items_by_version:
-                    if lease_min_drain is not None and version > lease_min_drain:
-                        raise Refused("empty pack cannot appear after a drain-winner pack")
-                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
-                        min_seq += 1
-                        if min_seq >= (1 << 63):
-                            raise Refused("owner terminal sequences exceed INT64 range")
-                    else:
-                        trailing_empty += 1
                     continue
                 items = items_by_version[version]
                 explicit = [x for x in items if x is not None]
@@ -2214,6 +2224,10 @@ def _check_lease_owner_sequences(
                     last_placed = cand
                     used.add(cand)
                 min_seq = max(max(explicit, default=0), last_placed)
+
+        min_seq += sum(took for version, took in taken_before.items() if version not in occupied)
+        if min_seq >= (1 << 63):
+            raise Refused("owner terminal sequences exceed INT64 range")
 
         if lease_key in listed_seqs:
             # Without remaining holds at listing, a final checkpoint at
@@ -2798,11 +2812,6 @@ def read_apart_winners(
     for lease_key, snapshot in lease_snapshots.items():
         if len(packs_by_lease.get(lease_key, set())) != snapshot["pack_count"]:
             raise Refused("winners input does not include every pack of a queried lease")
-        # A commit with no winner stores no pack (commit.go; the releases before
-        # stored an empty one). Its version is a commit's all the same, so the
-        # rules on the order of a lease's commits read it as an empty pack.
-        for version in range(1, _expected_pack_count(snapshot) + 1):
-            pack_orders.setdefault(lease_key, {}).setdefault(version, [])
         lease_holds = holds_by_lease.get(lease_key, set())
         if len(lease_holds) != snapshot["hold_count"]:
             raise Refused("winners input does not include every hold row of a queried lease")
