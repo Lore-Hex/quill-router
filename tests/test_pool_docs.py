@@ -717,7 +717,8 @@ ENCRYPTED_ORDERS = [
     "is allowed only in other orders gets the code sealed_pool_unavailable.",
     "At the deadline nothing runs at the ordinary price. A request that was not matched is not run "
     "and not charged. Its answer is a signed error, batch_item_not_run. The results come at the "
-    "end, all together.",
+    "end, all together. To try again, encrypt only the requests that you still need, as a new "
+    "batch. What was charged already can be charged again.",
     "The create does not check your credit. If the gateway records a refusal for too little credit, "
     "the batch ends as failed, with the error pool_insufficient_balance for every request. A key "
     "with a spend cap ends it the same way, with another code. If the gateway first records that "
@@ -978,7 +979,8 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "makes after the batch has ended is released without a charge. If you do not know whether "
         "that create was accepted, call create(job_file=...) once more with the original file "
         "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
-        "The job file stays with you.",
+        "If this create is refused, open the job with open(job_file) and call refresh(): the first "
+        "one may still have been accepted. The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
     assert [_words(entry) for entry in money.select("li")][:3] == [
