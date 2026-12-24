@@ -922,10 +922,9 @@ The incident's resource names the subscription:
   (refund- or release-only packs, outcome messages and retired leases do not
   depend on `stager`). Its subscription keeps unacknowledged messages 31 days.
 - `settle-log-archive`, `records-archive`: the archives are not being
-  written. Nothing is lost while a message is in its subscription:
-  `settle-log-archive` (and `auditor`, on the settle log) keeps
-  unacknowledged messages seven days, while `records-archive` (and `stager`,
-  on the record topic) keeps them 31 days. A lease stopped at a gap needs
+  written. Nothing is lost while a message is in its subscription: these two,
+  `auditor` and `stager` each keep unacknowledged messages 31 days. A lease
+  stopped at a gap needs
   the settle log's archive, so fix `settle-log-archive` first.
 
   These are Cloud Storage subscriptions: Pub/Sub's own writer, not ours,
@@ -1080,7 +1079,7 @@ through a gap until a nonviolating sample arrives or `auto_close` expires
 subscription the incident names to see how much of the 31-day window actually
 remains. The settle log's subscriptions (`auditor` and
 `settle-log-archive`) are not in this policy or the one-hour policy; they
-stay on seven-day retention and are covered by **TR Fast path: auditor
+also keep a message 31 days, and are covered by **TR Fast path: auditor
 lag**, **TR Fast path: auditor acknowledges nothing** and **TR Fast path:
 subscription lag**.
 
@@ -1232,10 +1231,10 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
-The auditor is not keeping up, so records stop being checked and leases
-stop draining. A member acknowledges a live lease's records only in its
-round of commits, once a second, and the settle log hands a lease's next
-record over only once the one before is acknowledged: one member whose
+The auditor is not keeping up, so records stop being checked and leases stop
+draining. A member acknowledges the records of a live lease that it applied
+once they are committed, most of them in its round of commits, once a
+second, and a lease's records go to one member at a time: one member whose
 round is stuck holds every lease whose key it has, and, as streams move,
 takes more.
 
@@ -1250,6 +1249,13 @@ takes more.
    write is conditional on the version its member read.
 3. Before restarting anything that hangs, take a goroutine dump (below):
    a restart erases what the hang was waiting on.
+4. The `auditor` subscription drops a message 31 days after it was published,
+   read or not. If one may have been dropped, or may be before the auditors
+   catch up, start none before the fast path's owner has looked at the region's
+   open and draining leases: a lease whose last records expired can close
+   without their charges, and no alert says so
+   (`docs/design/fast-admission-and-batched-settlement.md` section 4.8,
+   Retention).
 
 ### The auditor's commit watchdog
 
