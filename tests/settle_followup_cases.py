@@ -108,6 +108,9 @@ class Rows:
         return func(self)
 
     def execute_sql(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> list[tuple[Any, ...]]:
+        if sql == followups._LOCKED_SQL:
+            assert tuple(params) == tuple(param_types) == _KEY
+            return self.read("tr_settle_followup", _COLUMNS, KeySet(keys=[list(params.values())]))
         assert sql == followups._DUE_SQL and set(params) == set(param_types) == {"now", "limit"}
         now = params["now"]
         due = [row for row in self.rows.values() if row["due_at"] is not None and row["due_at"] <= now
@@ -138,7 +141,8 @@ class Table:
         self.queue = self.worker()
 
     def worker(self) -> SpannerSettleFollowups:
-        return SpannerSettleFollowups(self.database, param_types, clock=lambda: self.now)
+        """One that waits no turn: the turns have tests of their own."""
+        return SpannerSettleFollowups(self.database, param_types, clock=lambda: self.now, turn_seconds=0)
 
     def rows(self) -> dict[tuple[Any, ...], dict[str, Any]]:
         with self.database.snapshot() as snapshot:

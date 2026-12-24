@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 import stripe
 from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
+from google.cloud.spanner_v1 import param_types
 
 from tests import settle_followup_cases as cases
 from tests.settle_followup_cases import NOW, TODAY, TOMORROW, Rows, Table
@@ -31,6 +32,7 @@ from trusted_router.services.email import EmailAddressRejected
 from trusted_router.services.settle_followup_drain import drain_settle_followups
 from trusted_router.spend_windows import window_floors
 from trusted_router.storage import STORE
+from trusted_router.storage_gcp_settle_followups import TURN_SECONDS, SpannerSettleFollowups
 from trusted_router.storage_models import AcquisitionAttribution
 from trusted_router.synthetic import fleet, remediator
 
@@ -43,6 +45,71 @@ CHANGED = AutoRefillOutcome(fired=False, reason="account_changed", retryable=Tru
 @pytest.mark.parametrize("case", cases.CASES, ids=lambda case: case.__name__)
 def test_the_claims_hold(case: Callable[[Table], None]) -> None:
     case(Table(Rows()))
+
+
+def _workers(table: Table, count: int, **options: Any) -> list[SpannerSettleFollowups]:
+    return [SpannerSettleFollowups(table.database, param_types, clock=lambda: table.now, worker=f"w-{n}", **options)
+            for n in range(count)]
+
+
+def test_a_rows_turn_comes_to_a_few_workers_first_and_to_all_in_the_end() -> None:
+    table = Table(Rows())
+    table.batch()
+    (key,) = table.rows()
+    workers = _workers(table, 4096)
+    had: set[int] = set()
+    for second in range(TURN_SECONDS + 1):
+        table.now = NOW + dt.timedelta(seconds=second)
+        have = {n for n, worker in enumerate(workers) if [row.key for row in worker.due(limit=50)] == [key]}
+        share = 4096 >> (TURN_SECONDS - second)
+        # A turn that came stays, and twice as many have it a second later.
+        assert had <= have and share / 2 < len(have) < share * 2, (second, len(have))
+        had = have
+    assert len(had) == 4096
+    # Another row, and the same one the next time, is another order.
+    since = NOW + dt.timedelta(hours=1)
+    first = [min(range(4096), key=lambda n: workers[n]._turn(key, at)) for at in (NOW, since)]
+    other = min(range(4096), key=lambda n: workers[n]._turn((*key[:3], TODAY), NOW))
+    assert len({*first, other}) == 3
+
+
+@pytest.mark.parametrize("count", [1, 44, 400])
+def test_workers_that_look_all_the_time_seldom_go_for_one_row_together(count: int) -> None:
+    """Each looks once in a pass's interval, at a time of its own, and a row that is
+    claimed is seen to be only once the claim is written."""
+    interval, written = settle_followup_drain.PASS_INTERVAL_SECONDS, 0.2
+    together, waits, rows = 0, [], 200
+    workers = _workers(Table(Rows()), count)
+    for n in range(rows):
+        key = (f"ws-{n}", "", "", cases.EPOCH)
+        looks = []
+        for w, worker in enumerate(workers):
+            turn = (worker._turn(key, NOW) - NOW).total_seconds()
+            look = interval * w / count
+            while look < turn:
+                look += interval
+            looks.append(look)
+        first = min(looks)
+        waits.append(first)
+        together += sum(look < first + written for look in looks) - 1
+    assert together / rows < 0.5 and max(waits) <= TURN_SECONDS + interval
+
+
+def test_a_claim_and_an_end_lock_their_row_for_writing_as_they_read_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    table = Table(Rows())
+    table.batch()
+    ran: list[str] = []
+    run = Rows.execute_sql
+
+    def execute_sql(self: Rows, sql: str, **options: Any) -> Any:
+        ran.append(sql)
+        return run(self, sql, **options)
+
+    monkeypatch.setattr(Rows, "execute_sql", execute_sql)
+    assert table.queue.finish(table.claimed(), cases.MADE) == "finished"
+    due, claimed, ended = ran
+    assert due == storage_gcp_settle_followups._DUE_SQL and claimed == ended
+    assert claimed.startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} SELECT ")
 
 
 class Drain:
