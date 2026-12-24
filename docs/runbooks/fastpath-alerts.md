@@ -529,7 +529,7 @@ written by `fastpath.service` at `ERROR` or above (`fastpath/internal/edge/settl
 Find the lines with:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE:("fastpath.settle_differs " OR "fastpath.settle_record_members ")' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND severity>=ERROR AND jsonPayload.MESSAGE=~"^fastpath[.]settle_(differs|record_members) "' \
   --project=quill-cloud-proxy --freshness=2h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```

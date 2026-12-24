@@ -1116,7 +1116,7 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
              "httpRequest": {"status": 502, "latency": "0.01s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
             {**lb(502, "0.2s", "response_sent_by_backend"),
              "httpRequest": {"status": 502, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
-            {**lb(503, "0.2s", "response_sent_by_backend"),
+            {**lb(503, "0.2s", "failed_to_pick_backend"),
              "httpRequest": {"status": 503, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
             {**lb(504, "24.0s", "backend_timeout"),
              "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/heartbeat"}},
@@ -1160,6 +1160,12 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
             for exclusion in EXCLUSIONS:
                 assert not matches(_filter(exclusion), entry), (name, exclusion)
     assert not matches(alerts["pool-ledger-order-error.yaml"], run_line(pool_order_error))
+    # The designed retries, which both routes answer with a 503 of the backend's own.
+    for route in ("settle", "heartbeat"):
+        retry = {**lb(503, "0.2s", "response_sent_by_backend"),
+                 "httpRequest": {"status": 503, "latency": "0.2s",
+                                 "requestUrl": f"https://trustedrouter.com/internal/gateway/{route}"}}
+        assert not matches(alerts["billing-5xx.yaml"], retry), route
 
 
 def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like_it() -> None:

@@ -147,6 +147,7 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "environment": "test", "sentry_dsn": None, "internal_gateway_token": TOKEN,
         "edge_policy_publish_enabled": True,
+        "read_only": False,
         "routing_snapshot_private_key_file": str(path),
         "routing_snapshot_kid": KID,
         "routing_snapshot_public_key": public,
@@ -3120,7 +3121,7 @@ def test_edge_settles_workspaces_are_published_in_order() -> None:
     rt = VECTORS.ticket_runtime(signer=s1)
     named = [f"ws-{n:02}" for n in range(20)]
     settings = Settings(
-        _env_file=None, environment="test",
+        _env_file=None, environment="test", read_only=False,
         async_settle_enabled=True, async_settle_protection=True,
         fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
         fastpath_full_record=True, fastpath_marked_settles=True,
@@ -3320,7 +3321,7 @@ def test_edge_heartbeats_published_with_and_without_answer_controls(key) -> None
 def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     named = [f"ws-{n:02}" for n in range(20)]
     settings = Settings(
-        _env_file=None, environment="test",
+        _env_file=None, environment="test", read_only=False,
         fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
         fastpath_full_record=True, fastpath_marked_settles=True, fastpath_marked_heartbeats=True,
         fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),

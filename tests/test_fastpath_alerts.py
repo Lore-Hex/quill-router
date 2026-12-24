@@ -780,5 +780,13 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "**TR Fast path: settle_differs**" in runbook
     assert "\n## Edge settle differences (`settle_differs`)\n" in runbook
-    assert 'jsonPayload.MESSAGE:("fastpath.settle_differs " OR "fastpath.settle_record_members ")' in runbook
+    (query,) = re.findall(r"gcloud logging read '([^']*settle_\(differs\|record_members\)[^']*)'", runbook)
+    for said, wanted in (
+        (journal("fastpath.settle_differs authorization_id=gwa-1 what=record", severity="ERROR"), True),
+        (journal("fastpath.settle_record_members authorization_id=gwa-1 members=unread", severity="ERROR"), True),
+        # Neither a line below an error nor one given the name in an id.
+        (journal("fastpath.settle_differs authorization_id=gwa-1 what=record", severity="INFO"), False),
+        (journal("fastpath.heartbeat_differs authorization_id=fastpath.settle_differs seq=1", severity="ERROR"), False),
+    ):
+        assert matches(query, said) is wanted, said
     assert "logging.googleapis.com/user/fastpath_settle_differs" in runbook

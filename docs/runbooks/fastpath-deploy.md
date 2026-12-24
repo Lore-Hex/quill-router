@@ -1647,7 +1647,7 @@ carrying its node's name first and its log timestamp second:
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1693,8 +1693,9 @@ python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:
   --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 ```
 
-It exits 0 only if every settle that arrived has its end, none differs, failed,
-answered, asked, or hit `passed.no_rules`, each that was counted apart has its
+It exits 0 only if every settle that arrived has its end, none differs (from
+ten minutes before the day to ten minutes after it), failed, answered, asked,
+or hit `passed.no_rules`, each that was counted apart has its
 line, every node that served within the day reported within ten minutes of
 serving, and `compared` is at least `least` (the larger of 1,000 and half the
 mean of the `--earlier` days). `apart.txt` has the authorization of each settle

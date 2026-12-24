@@ -89,8 +89,10 @@ What is checked:
   --apart). A difference counts against the day whether it ended strictly inside
   the window or between the lines on either side of a boundary (section 8.1):
   per instance, the day's differs is the untimestamped differs lines plus the
-  larger of its differs lines timestamped within [start, end) and the sum over
-  its active processes of close.totals["differs"] - had["differs"]. Totals also
+  larger of its differs lines timestamped from ten minutes before the day to ten
+  minutes after it (a process ended by force says nothing of what it had in
+  flight, so one so near is of both days) and the sum over its active processes
+  of close.totals["differs"] - had["differs"]. Totals also
   check for lost differs lines both strictly within [start, end) and across the
   closing span [had, close]. Explaining a stop never clears any of these.
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
@@ -192,14 +194,14 @@ TOTALS = re.compile(
     r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
 ONE_APART = re.compile(
-    r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
+    r"(?<!\S)(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
     r"(?<!\S)(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
-APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
 # A word of its own: another line can be given the name in an id.
+APART_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in APART_LINE.items()}
 DIFF_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
@@ -848,15 +850,18 @@ def day(
         diff_entries = diffs.get(inst, set())
         untimestamped = [text for ts, text in diff_entries if ts is None]
         in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts < end]
+        # A process ended by force may have written one just past an end of the
+        # day, of a request within it, and no totals of it: so near, all count.
+        near = sum(ts is not None and start - SILENT <= ts <= end + SILENT for ts, _ in diff_entries)
         if not inst:
-            if untimestamped or in_day_diffs:
-                ends["differs"] += len(untimestamped) + len(in_day_diffs)
+            if untimestamped or near:
+                ends["differs"] += len(untimestamped) + near
             continue
         reported_span = totals_differs_by_instance.get(inst, 0)
         reported_within = within_differs_by_instance.get(inst, 0)
-        if (untimestamped or in_day_diffs) and inst not in lines_by_instance:
+        if (untimestamped or near) and inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        diff_total = len(untimestamped) + max(len(in_day_diffs), reported_span)
+        diff_total = len(untimestamped) + max(near, reported_span)
         if diff_total:
             ends["differs"] += diff_total
         if reported_within > len(in_day_diffs):
