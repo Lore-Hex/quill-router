@@ -204,6 +204,8 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_full_record=False,
         fastpath_marked_settles=False,
         fastpath_settle_followups=False,
+        # A read-only router publishes no answers and says so of itself.
+        read_only=False,
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)

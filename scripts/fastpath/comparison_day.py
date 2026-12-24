@@ -175,14 +175,14 @@ TOTALS = re.compile(
     r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
 ONE_APART = re.compile(
-    r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
+    r"(?<!\S)(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
     r"(?<!\S)(fastpath\.(?:heartbeat_rules_differ|settle_differs)) authorization_id=(\S+)"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
-APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LINE.items()}
 # A word of its own: another line can be given the name in an id.
+APART_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in APART_LINE.items()}
 DIFF_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
@@ -827,6 +827,18 @@ def day(
                 else:
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
+    # A process ended by force has no line after the day by which what it had in
+    # flight ended, so what differs after the day's end counts against it until
+    # another process of its instance speaks, or a report would have been late.
+    after_stop: dict[str, int] = {}
+    for inst in served_in_day:
+        stops = [at for _, at in forced_by_instance.get(inst, ())]
+        if not stops and not any(line.at >= start for line in lines_by_instance.get(inst, [])):
+            stops = [served_in_day[inst][-1]]
+        for at in stops:
+            later = [said[0].at for process, said in totals.items() if instances[process] == inst and said[0].at > at]
+            after_stop[inst] = max(after_stop.get(inst, 0), min([at + SILENT, *later]))
+
     for inst in sorted(set(diffs) | set(totals_differs_by_instance) | set(within_differs_by_instance)):
         diff_entries = diffs.get(inst, set())
         untimestamped = [text for ts, text in diff_entries if ts is None]
@@ -835,11 +847,12 @@ def day(
             if untimestamped or in_day_diffs:
                 ends["differs"] += len(untimestamped) + len(in_day_diffs)
             continue
+        unclosed = sum(ts is not None and end <= ts <= after_stop.get(inst, 0) for ts, _ in diff_entries)
         reported_span = totals_differs_by_instance.get(inst, 0)
         reported_within = within_differs_by_instance.get(inst, 0)
         if (untimestamped or in_day_diffs) and inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        diff_total = len(untimestamped) + max(len(in_day_diffs), reported_span)
+        diff_total = len(untimestamped) + max(len(in_day_diffs) + unclosed, reported_span)
         if diff_total:
             ends["differs"] += diff_total
         if reported_within > len(in_day_diffs):

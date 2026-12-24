@@ -4292,6 +4292,7 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 	ownerCfg := cfg.agreed().Owner
 	ownerCfg.Epoch = epoch
 	ownerCfg.RecordOrigin = true
+	ownerCfg.AnswerWait = 10 * time.Minute // a hang guard: the flusher ends the wait
 	ownerCfg.NewAuthorization = func(lease string) (string, error) { return store.NewAuthorizationID(lease) }
 	ownerCfg.Clock = func() time.Time { return time.Now().UTC() }
 	ownerCfg.Enabled = func(string) bool { return true }
@@ -4846,7 +4847,12 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range packs {
-		if done, err := pending.Do(ctx, ref, p); err != nil || !done {
+		// As the sweep does, ask again after a store call that ran out of its time.
+		done, err := pending.Do(ctx, ref, p)
+		for errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			done, err = pending.Do(ctx, ref, p)
+		}
+		if err != nil || !done {
 			t.Fatalf("Do: done=%v err=%v", done, err)
 		}
 	}

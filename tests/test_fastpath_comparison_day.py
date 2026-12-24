@@ -810,6 +810,42 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     assert d1_at_end["wrong"] == {"differs": 1}
 
 
+@pytest.mark.parametrize("of", sorted(METRIC))
+def test_a_difference_after_midnight_of_a_stop_before_it_counts_against_the_day(of: str) -> None:
+    """A process ended by force has no line after the day, so what it had in
+    flight at midnight is only known by the line of its difference."""
+    lines = [
+        *_served("a1", of, got=1200),
+        _line(END - 90_000, "b2", of=of, same=30), _line(END - 30_000, "b2", of=of, same=40),
+    ]
+    served = {**_served_for(lines, of), "inst-b2": [END - 30_000, END - 100]}
+    assert _day(lines, of, explained=("b2",), served=served)["counts"]
+
+    late = _diff("gwa-late", of, instance="inst-b2", at=END + 1)
+    found = _day([*lines, late], of, explained=("b2",), served=served)
+    assert found["wrong"] == {"differs": 1} and not found["counts"]
+    # One on an instance whose process reported after the day is of the next day.
+    other = _diff("gwa-late", of, instance="inst-a1", at=END + 2 * MINUTE)
+    assert _day([*lines, other], of, explained=("b2",), served=served)["counts"]
+    # So is one that comes once another process of the instance speaks.
+    again = [
+        *lines, _line(END + MINUTE, "c3", of=of, instance="inst-b2", same=0),
+        _line(END + 3 * MINUTE, "c3", of=of, instance="inst-b2", same=1, differs=1),
+        _diff("gwa-late", of, instance="inst-b2", at=END + 2 * MINUTE),
+    ]
+    assert _day(again, of, explained=("b2",), served=served)["counts"]
+    # And one that comes later than any report of the stopped process could.
+    long_after = _diff("gwa-late", of, instance="inst-b2", at=END + 10 * MINUTE)
+    assert _day([*lines, long_after], of, explained=("b2",), served=served)["counts"]
+
+
+@pytest.mark.parametrize("name", ["settle_apart", "settle_differs"])
+def test_a_line_given_an_events_name_in_an_id_is_not_that_event(name: str) -> None:
+    lines = _served(of="settle")
+    said = f"inst-a1 {_iso(START + MINUTE)} fastpath.settle_record_members authorization_id=fastpath.{name} members=unread\n"
+    assert _day([*lines, said], "settle") == _day(lines, "settle")
+
+
 def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
     """Finding 5 / C3: answered and every asked.* end within the day are wrong."""
     # Exact Finding 5 scenario: 1,200 same + 80 answered = 1,280 arrivals; for heartbeats too.
@@ -1019,7 +1055,7 @@ RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"^fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1091,11 +1127,9 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     counted day is held as it is, and what it names is what the tool and the balancer have."""
     blocks = _counted_day_blocks()
     assert blocks == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
-    for name in (
-        f"metric={comparison_day.METRIC['settle']}",
-        comparison_day.APART_LINE["settle"],
-    ):
-        assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
+    assert f'jsonPayload.MESSAGE:"metric={comparison_day.METRIC["settle"]}"' in NODES_LINES
+    apart_line = comparison_day.APART_LINE["settle"].replace(".", "[.]")
+    assert f'jsonPayload.MESSAGE=~"^{apart_line} "' in NODES_LINES
     # A difference pages, so its line is told from one that has the name in an id.
     differs = re.escape(comparison_day.DIFF_LINE["settle"]).replace("\\.", "[.]")
     assert f'jsonPayload.MESSAGE=~"^{differs} "' in NODES_LINES
