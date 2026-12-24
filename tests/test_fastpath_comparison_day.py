@@ -11,7 +11,6 @@ import re
 import shlex
 import subprocess
 import sys
-import textwrap
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -19,7 +18,6 @@ from typing import Any
 
 import pytest
 
-from scripts.fastpath import settle_winners
 from trusted_router.services import shape_counts
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "fastpath" / "comparison_day.py"
@@ -1042,7 +1040,7 @@ SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quil
 WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
 """
 DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log > settle_comparison.json
+  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 """
 
 
@@ -1075,62 +1073,9 @@ def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
 
 def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     """What a filter leaves out cannot be seen in what it returns, so each command of the
-    counted day is held as it is, and every settle_winners.py command in the runbook is
-    parsed through the script's parser."""
+    counted day is held as it is, and what it names is what the tool and the balancer have."""
     blocks = _counted_day_blocks()
-    assert blocks[:4] == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
-    # Reconciliation steps follow DAY_LINES: pending snapshot, wait, edge wires log, reconcile.
-    assert len(blocks) == 8
-    pending_block, wait_block, wires_block, reconcile_block = [textwrap.dedent(b) for b in blocks[4:]]
-
-    parser = settle_winners.build_parser()
-    pending_words = shlex.split(pending_block.replace("\\\n", " "))
-    assert pending_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
-    pending_args = parser.parse_args(pending_words[2:])
-    assert pending_args.command == "pending"
-    assert pending_args.output == Path("pending_packs.json")
-
-    wait_words = shlex.split(wait_block.replace("\\\n", " "))
-    assert wait_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
-    wait_args = parser.parse_args(wait_words[2:])
-    assert wait_args.command == "wait"
-    assert wait_args.input == Path("pending_packs.json")
-
-    reconcile_words = shlex.split(reconcile_block.replace("\\\n", " "))
-    assert reconcile_words[:2] == ["python3", "scripts/fastpath/settle_winners.py"]
-    reconcile_args = parser.parse_args(reconcile_words[2:])
-    assert reconcile_args.command == "reconcile"
-    assert reconcile_args.start == "2026-12-23T00:00:00Z"
-    assert reconcile_args.end == "2026-12-24T00:00:00Z"
-    assert reconcile_args.through == "2026-12-24T00:15:00Z"
-    assert reconcile_args.comparison == Path("settle_comparison.json")
-    assert reconcile_args.apart == Path("apart.txt")
-    assert reconcile_args.wires == Path("edge_wires.log")
-    assert reconcile_args.edge_answers is False
-
-    assert 'jsonPayload.MESSAGE:"fastpath edge settles: arrived="' in wires_block
-    assert "(set -o pipefail;" in wires_block
-    assert "> edge_wires.log) || exit 1" in wires_block
-    assert 'test "$(wc -l < edge_wires.log)" -lt 1000000 || exit 1' in wires_block
-    assert "--limit=1000000" in wires_block
-
-    full_doc = RUNBOOK.read_text(encoding="utf-8")
-    assert full_doc.count("python3 scripts/fastpath/settle_winners.py") == 3
-    step5_text = _settle_weight_section()
-    step4_start = step5_text.index("\n4. Confirm")
-    step4_text = step5_text[step4_start : step5_text.index("\nOnly once", step4_start)]
-    flat_step4 = " ".join(step4_text.split())
-    assert "`close_off.py windows` (`scripts/fastpath/close_off.py`)" in flat_step4
-    assert '"Closing off a day, or a size", step 3' in flat_step4
-    assert "### Closing off a day, or a size" in full_doc
-
-    edgepolicy_src = (
-        Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "routingsnapshot" / "edgepolicy.go"
-    ).read_text(encoding="utf-8")
-    edge_ws_match = re.search(r"workspaceID\s*=\s*regexp\.MustCompile\(`([^`]+)`\)", edgepolicy_src)
-    assert edge_ws_match is not None
-    assert settle_winners.WS_RE.pattern == edge_ws_match.group(1)
-
+    assert blocks == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
     for name in (
         f"metric={comparison_day.METRIC['settle']}",
         comparison_day.APART_LINE["settle"],
@@ -1139,13 +1084,12 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
         assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
     # The nodes' lines from ten minutes before the day to ten minutes after it; the
-    # balancer's and wires' of the day itself; and the day is the one the tools are given.
+    # balancer's of the day itself; and the day is the one the tool is given.
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
     assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
-    assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in wires_block
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
     assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
@@ -1187,21 +1131,19 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
 
     words = shlex.split(DAY_LINES.replace("\\\n", " "))
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
-    assert words[-2:] == [">", "settle_comparison.json"]
-    day_argv = words[2:-2]
     monkeypatch.chdir(tmp_path)
 
     (tmp_path / "settles.log").write_text(
         "".join(node_lines("tr-fastpath-19", "a1") + node_lines("tr-fastpath-20", "b2")), encoding="utf-8"
     )
-    assert comparison_day.main(day_argv) == 0
+    assert comparison_day.main(words[2:]) == 0
     found = json.loads(capsys.readouterr().out)
     assert found["counts"] and found["whole"] and found["least"] == 1100 and found["ends"] == {"same": 1200, "undecided": 2}
     assert (tmp_path / "apart.txt").read_text(encoding="utf-8").split() == ["gwa-a1", "gwa-b2"]
 
     # A node that served within the day and whose lines are not there: the day does not count.
     (tmp_path / "settles.log").write_text("".join(node_lines("tr-fastpath-19", "a1")), encoding="utf-8")
-    assert comparison_day.main(day_argv) == 1
+    assert comparison_day.main(words[2:]) == 1
     found = json.loads(capsys.readouterr().out)
     assert not found["whole"] and not found["counts"]
 
@@ -1224,11 +1166,11 @@ def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: 
 def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
     """Findings 7-13 / R1-R13: verify post-apply backends, truncation and
     split-window recombination, weight-zero latency gate, no per-IP fallback,
-    pipefail and file-checked reads on every block, paginated pending-pack wait,
-    unbounded reconciliation with duplicate-winner detection, paginated
-    Monitoring reads, and valid rollback references."""
+    pipefail and file-checked reads on every block, paginated Monitoring reads,
+    and valid rollback references."""
     import os
     import shutil
+    import textwrap
 
     bash = shutil.which("bash") or "/bin/bash"
     full_doc = RUNBOOK.read_text(encoding="utf-8")
@@ -1529,7 +1471,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "all" not in comb_out and "rows" not in comb_out and "quick_by_status" not in comb_out
 
     counted_blocks = [textwrap.dedent(b) for b in _counted_day_blocks()]
-    wires_block = counted_blocks[6]
 
     # R11 / Finding 11 + K5 + K6: Monitoring reads follow nextPageToken across
     # pages, keep the access token only inside a private temp dir (umask 077,
@@ -1878,15 +1819,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         gcloud_body=(
             "#!/usr/bin/env bash\n"
             'printf \'[]\\n\'\n'
-            "exit 1\n"
-        ),
-    )
-    _run_failing_read(
-        "wires_log",
-        wires_block,
-        gcloud_body=(
-            "#!/usr/bin/env bash\n"
-            'printf \'fastpath edge settles: arrived=10 wires={"async_v1":10}\\n\'\n'
             "exit 1\n"
         ),
     )
@@ -2741,7 +2673,6 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
             ])
         assert exc.value.code == 2
         assert "not an RFC 3339 time" in capsys.readouterr().err
-
 
 
 def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
