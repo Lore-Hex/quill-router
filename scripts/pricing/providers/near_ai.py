@@ -367,15 +367,43 @@ def fetch() -> ProviderPricingResult:
     )
 
 
+def confirmed_manifest_quarantines(
+    result: ProviderPricingResult, before_rows: list[Any], after_rows: list[Any],
+) -> frozenset[str]:
+    """Only a retained, disabled Sage row qualifies, never a lost chat route."""
+    if (
+        result.slug != SLUG or result.source != "api" or result.fetched_url != CATALOG_URL
+        or GATEWAY_MODEL not in result.prices or GATEWAY_MODEL not in _DISCOVERED_MANIFEST_ROWS
+        or NEAR_SAGE2 in result.prices or NEAR_SAGE2 in _DISCOVERED_MANIFEST_ROWS
+    ):
+        return frozenset()
+
+    def sage(rows: list[Any]) -> list[dict[str, Any]]:
+        return [r for r in rows if isinstance(r, dict) and r.get("id") == NEAR_SAGE2]
+
+    previous, held = sage(before_rows), sage(after_rows)
+    if (
+        len(previous) == len(held) == 1
+        and previous[0].get("upstream_id") == held[0].get("upstream_id") == NEAR_SAGE2
+        and previous[0].get("model_type") == "decision"
+        and held[0].get("routable") is False
+        and held[0].get("routable_reason") == "price-unavailable"
+    ):
+        return frozenset({NEAR_SAGE2})
+    return frozenset()
+
+
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     discovered = {key: dict(row) for key, row in _DISCOVERED_MANIFEST_ROWS.items()}
+    previous: list[Any] = []
     if MANIFEST_PATH.exists():
-        for old in json.loads(MANIFEST_PATH.read_text())["models"]:
+        previous = json.loads(MANIFEST_PATH.read_text())["models"]
+        for old in previous:
             model_id = old.get("id")
             if model_id == NEAR_SAGE2 and model_id not in result.prices:
                 discovered[NEAR_SAGE2] = {
                     "id": NEAR_SAGE2, "upstream_id": NEAR_SAGE2,
-                    "routable": False, "routable_reason": "provider-route-unavailable",
+                    "routable": False, "routable_reason": "price-unavailable",
                 }
             if model_id in result.prices and old.get("routable_reason") in {
                 "direct-endpoint-mismatch", "gateway-model-unavailable",
@@ -384,6 +412,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     holds = {
         model_id: row["routable_reason"] for model_id, row in discovered.items()
         if row.get("routable") is False
+        # A missing Sage price is discovery state, not an operator decision.
+        and not (model_id == NEAR_SAGE2 and row["routable_reason"] == "price-unavailable")
     }
     holds.update(_OPERATOR_HOLD_REASONS)
     holds.update({
@@ -396,6 +426,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=discovered,
         operator_hold_reasons=holds,
+        confirmed_disabled_ids=confirmed_manifest_quarantines(result, previous, list(discovered.values())),
         source_url=CATALOG_URL,
         pricing_source_url=CATALOG_URL,
     )
