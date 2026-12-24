@@ -37,6 +37,22 @@ _PUBLISHERS = {
     "qwen": "qwen",
 }
 
+# The model strip under the hero: each lab's current flagship, then two low-cost
+# models. The catalog has no release dates or flagship flag, so a person picks
+# the IDs; names come from the live catalog and unlisted models drop out.
+HERO_MODELS: tuple[str, ...] = (
+    "anthropic/claude-fable-5.2",
+    "openai/gpt-6.3-astra",
+    "google/gemini-4-argon",
+    "x-ai/grok-4.7",
+    "deepseek/deepseek-v4-pro-0813",
+    "z-ai/glm-5.4",
+    "moonshotai/kimi-k3.1-pro",
+    "minimax/minimax-m4",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+)
+
 
 @lru_cache(maxsize=1)
 def _content() -> dict[str, Any]:
@@ -120,6 +136,23 @@ def homepage_assets_version() -> str:
     return digest.hexdigest()[:12]
 
 
+def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
+    icons = publisher_icons()
+    models = []
+    for model_id in HERO_MODELS:
+        if model_id not in public_ids or model_id not in MODELS:
+            continue
+        # Catalog names read "Lab: Model"; the lab names the icon.
+        lab, _, name = MODELS[model_id].name.rpartition(": ")
+        models.append({
+            "id": model_id,
+            "lab": lab,
+            "name": name,
+            "icon": icons.get(model_id.split("/")[0], "/static/homepage/mark.svg"),
+        })
+    return models
+
+
 def homepage_context(api_base_url: str) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
@@ -193,6 +226,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     return {
         "homepage_version": homepage_assets_version(),
         "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
+        "hero_models": _hero_models(public_ids),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {
             "total": len(public_ids),

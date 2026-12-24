@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from trusted_router import dashboard
 from trusted_router.catalog import MODELS, Model
 from trusted_router.config import Settings
-from trusted_router.homepage import _pricing_comparison, homepage_context
+from trusted_router.homepage import HERO_MODELS, _pricing_comparison, homepage_context
 
 
 def test_homepage_is_the_landscape_page_for_every_brand() -> None:
@@ -141,6 +141,29 @@ def test_homepage_catalog_matches_model_directory() -> None:
     script = Path("src/trusted_router/static/site-chrome.js").read_text()
     assert 'fetch("/v1/models/picker"' in script
     assert "AbortSignal.timeout" in script
+
+
+def test_hero_models_take_names_and_listing_from_the_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept, dropped = [m["id"] for m in homepage_context("https://example.test/v1")["hero_models"]][:2]
+    monkeypatch.setitem(MODELS, kept, replace(MODELS[kept], name="Some Lab: Renamed 9"))
+    monkeypatch.setattr(
+        "trusted_router.homepage.HERO_MODELS",
+        (kept, "nobody/not-listed", *(m for m in HERO_MODELS if m not in (kept, dropped))),
+    )
+    settings = Settings(environment="test", storage_backend="memory")
+    page = BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
+    first, second = page.select(".labtrack > .labgroup")
+    buttons = first.select("button[data-search-model]")
+    assert buttons[0].get_text(strip=True) == "Renamed 9"
+    assert buttons[0].img["alt"] == "Some Lab"
+    shown = [button["data-search-model"] for button in buttons]
+    assert shown[0] == kept
+    assert "nobody/not-listed" not in shown
+    # The second group only makes the scroll loop, so it repeats the first and stays hidden.
+    assert [button["data-search-model"] for button in second.select("button")] == shown
+    assert second["aria-hidden"] == "true" and not first.has_attr("aria-hidden")
 
 
 @pytest.mark.parametrize(
