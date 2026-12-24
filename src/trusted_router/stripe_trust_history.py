@@ -301,14 +301,14 @@ def _payment_principal(payment_intent: dict[str, Any], provider: str) -> tuple[i
     amount_cents = payment_intent.get("amount")
     if not isinstance(amount_cents, int) or isinstance(amount_cents, bool) or amount_cents <= 0:
         raise ValueError(f"PaymentIntent {payment_intent.get('id')} has no positive amount")
-    if provider == "x402":
+    if payment_intent.get("_redeemed_gift"):
+        principal = int(metadata["gift_usd"]) * 100 * MICRODOLLARS_PER_CENT
+        subtype = "gift_card"
+    elif provider == "x402":
         requested = int(metadata.get("amount_microdollars") or 0)
         settled = int(payment_intent.get("amount_received") or amount_cents) * MICRODOLLARS_PER_CENT
         principal = min(requested, settled)
         subtype = "x402"
-    elif metadata.get("kind") == "gift_card":
-        principal = int(metadata["gift_usd"]) * 100 * MICRODOLLARS_PER_CENT
-        subtype = "gift_card"
     elif metadata.get("auto_refill") == "true":
         principal = _auto_refill_credit_amount_microdollars(
             metadata=metadata,
@@ -403,7 +403,7 @@ def credit_evidence_ids(
     * card Checkout and auto-refill: the Stripe Event id of the crediting
       webhook, which is only knowable from Stripe's Events API (30-day
       retention) or an operator-attested list (``--credited-events``).
-    * gift card: ``gift_card:<payment_intent_id>`` and nothing else.
+    * a redeemed gift card: none.
     * Stripe (non-x402): ``lifetime_backfill:stripe:<payment_intent_id>``
       records an applied lifetime paid-top-up total backfill for that PI.
       ``scripts/backfill_lifetime_topups.py`` says: "This script changes only
@@ -415,9 +415,9 @@ def credit_evidence_ids(
     payment_intent_id = str(payment_intent.get("id") or "")
     metadata_value = payment_intent.get("metadata")
     metadata = dict(metadata_value) if isinstance(metadata_value, Mapping) else {}
-    if metadata.get("kind") == "gift_card":
-        # The redemption credits it, not the checkout's Stripe Event.
-        return (f"gift_card:{payment_intent_id}",)
+    if payment_intent.get("_redeemed_gift"):
+        # In scope only because the ledger has its payment: nothing may write it.
+        return ()
     candidates: list[str] = []
     if _provider_for_payment(payment_intent) == "x402":
         candidates.append(x402_event_id(payment_intent_id))
@@ -490,7 +490,12 @@ def gift_recipients(events: Iterable[TrustEvent]) -> dict[str, str]:
 def _with_gift_recipient(
     payment_intent: dict[str, Any], recipients: Mapping[str, str]
 ) -> dict[str, Any]:
-    """A redeemed gift card's PaymentIntent with its recipient as its workspace."""
+    """A redeemed gift card's PaymentIntent with its recipient as its workspace.
+
+    Only a PaymentIntent of the shape that a redemption takes
+    (``gift_cards._purchase``) is one. Any other is left as it is, and the
+    ledger's payment then has no counterpart, which stops the reconciler.
+    """
 
     recipient = recipients.get(str(payment_intent.get("id") or ""))
     metadata = payment_intent.get("metadata")
@@ -498,9 +503,16 @@ def _with_gift_recipient(
         recipient
         and isinstance(metadata, Mapping)
         and metadata.get("kind") == "gift_card"
-        and not metadata.get("workspace_id")
+        and str(metadata.get("gift_usd")).isdigit()
+        and "workspace_id" not in metadata
+        and _provider_for_payment(payment_intent) == "stripe"
+        and payment_intent.get("amount_received") == payment_intent.get("amount")
     ):
-        return {**payment_intent, "metadata": {**metadata, "workspace_id": recipient}}
+        return {
+            **payment_intent,
+            "metadata": {**metadata, "workspace_id": recipient},
+            "_redeemed_gift": True,
+        }
     return payment_intent
 
 

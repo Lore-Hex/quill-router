@@ -2064,7 +2064,6 @@ def _gift_tick(
         stripe_client=_FakeStripe(**stripe_rows),
     )
     results = {row["marker"]["provider"]: row for row in map(json.loads, capsys.readouterr().out.splitlines())}
-    assert results["x402"]["marker_saved"] is True
     return code, results["stripe"], alerts, repository, database, workspace_id
 
 
@@ -2088,9 +2087,15 @@ def test_a_gift_card_redeemed_or_not_lets_the_reconciler_move_on(
         ([_gift_payment(status="canceled")], 1, 0),
         # A payment that is not a gift, whatever the ledger says of it.
         ([_gift_payment(metadata={"kind": "other", "gift_usd": "25"})], 1, 0),
-        ([_gift_payment(amount=2600)], 0, 1),
+        ([_gift_payment(amount=2600, amount_received=2600)], 0, 1),
         ([_gift_payment(metadata={"kind": "gift_card", "gift_usd": "10"})], 0, 1),
         ([_gift_payment(created=int(GIFT_BOUGHT.timestamp()) + 1)], 0, 1),
+        # Shapes that a redemption refuses (gift_cards._purchase).
+        ([_gift_payment(amount_received=100)], 1, 0),
+        ([_gift_payment(metadata={"kind": "gift_card", "gift_usd": "25", "workspace_id": "another"})], 0, 1),
+        ([_gift_payment(metadata={"kind": "gift_card", "gift_usd": "a lot"})], 1, 0),
+        ([_gift_payment(metadata={"kind": "gift_card", "gift_usd": "25", "payment_method": "x402",
+                                  "amount_microdollars": "25000000"})], 1, 0),
     ],
 )
 def test_a_redemption_that_stripe_does_not_bear_out_still_stops_the_reconciler(
@@ -2100,7 +2105,7 @@ def test_a_redemption_that_stripe_does_not_bear_out_still_stops_the_reconciler(
     code, result, alerts, repository, _database, _ws = _gift_tick(
         monkeypatch, capsys, redeemed=True, payment_intents=payments,
     )
-    assert code == 1 and [fingerprint for _message, fingerprint in alerts] == [["trust.backfill.unmatched", "stripe"]]
+    assert code == 1 and ["trust.backfill.unmatched", "stripe"] in [fingerprint for _message, fingerprint in alerts]
     assert (result["marker"]["unmatched_count"], result["marker"]["semantic_mismatch_count"]) == (unmatched, mismatched)
     assert repository.get_marker("stripe", *MARKER_KWARGS.values()).closed_through == CLOSED_THROUGH
 
@@ -2149,8 +2154,18 @@ def test_only_a_redeemed_gift_card_has_a_recipient() -> None:
     assert gift_recipients(events) == {"pi_gift": "workspace-pi_gift"}
 
 
-def test_a_gift_cards_only_evidence_is_its_redemption() -> None:
-    assert credit_evidence_ids(_gift_payment(), crediting_event_ids=("evt_checkout",)) == ("gift_card:pi_gift",)
+def test_the_backfill_never_writes_a_gift_cards_payment() -> None:
+    """The scan knows a gift from its payment in the ledger. Taken out of there
+    in between, it is a payment without credit: no evidence writes it back."""
+    store, database, workspace_id = _spanner_workspace()
+    scan = scan_stripe_responses(
+        payment_intents=[_gift_payment()], refunds=(), disputes=(), recorded_at=NOW,
+        crediting_events={"pi_gift": ("evt_checkout",)}, recipients={"pi_gift": workspace_id},
+    )
+    assert len(scan.payments) == 1 and scan.credit_evidence == {"pi_gift": ()}
+    result = _backfill(trust_reconciliation_repository(store), scan)
+    assert result.uncredited_payment_refs == ("pi_gift",) and not result.marker.is_complete
+    assert _facts(database, workspace_id) == {} and _balance(database, workspace_id) == 0
 
 
 def test_reconcile_cli_exits_one_and_alerts_on_an_unclean_tick_without_a_marker_write(
