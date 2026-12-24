@@ -639,6 +639,11 @@ def _edge_lb_log(
         (503, "/internal/gateway/settle", "failed_to_pick_backend", "trusted-router-control-terminal-c1-backend", True),
         (500, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/settle", None, "trusted-router-control-terminal-c1-backend", True),
+        # The balancer refuses no request before a hold, so a 501 of its own is read there. On the edge no 501 is.
+        (501, "/internal/gateway/settle", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (501, "/internal/gateway/heartbeat", "internal_error", "trusted-router-control-terminal-c1-backend", True),
+        (501, "/internal/gateway/settle", "internal_error", "tr-fastpath-edge-backend", False),
+        (501, "/internal/gateway/heartbeat", "internal_error", "tr-fastpath-edge-backend", False),
         (504, "/internal/gateway/heartbeat", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (504, "/internal/gateway/heartbeat?seq=2", "backend_timeout", "trusted-router-control-terminal-c1-backend", True),
         (502, "/internal/gateway/heartbeat", "failed_to_connect_to_backend", "trusted-router-control-terminal-c1-backend", True),

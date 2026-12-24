@@ -27,7 +27,11 @@ STUB_GCLOUD = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
 args="$*"
 case "$args" in
-  *"monitoring policies list"*"--format=csv[no-heading](enabled,validity.code,validity.message)"*) printf '%s' "$STUB_STATE" ;;
+  *"monitoring policies list"*"--format=csv[no-heading](enabled,validity.code,validity.message)"*)
+    # A look that is limited does not see all that there are.
+    limit=100
+    case "$args" in *" --limit"*) limit="${args##* --limit?}"; limit="${limit%% *}" ;; esac
+    printf '%s' "$STUB_STATE" | head -n "$limit" ;;
   *"monitoring policies list"*)
     # Each policy has an id of its own: its name.
     name="${args#*displayName=\"}"; name="${name%%\"*}"
