@@ -1703,13 +1703,17 @@ see in the node's journal what ended it, and if that was no settle's doing, say
 so with `--explained PROCESS`.
 
 Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
-`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`) only once it
-has exited 0 for the day. It holds the edge to every settle that reached it. A
-settle that went past the edge was answered by Python, and still is after step
-11, so the winners in the lease's books are not held against the edge's counts.
-What was recorded of them is checked by the record comparer and the fleet audit
-(`docs/design/fast-admission-terminals.md`, sections 8.1, "A day that counts",
-and 9).
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`) only once:
+
+- it has exited 0 for the day. It holds the edge to every settle that the
+  comparison takes (the edge's `arrived`). Any other settle is answered by
+  Python, before step 11 and after it, so the winners in the lease's books are
+  not held against the edge's counts
+  (`docs/design/fast-admission-terminals.md`, section 8, step 10);
+- `tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back"
+  reads it, has no entry but those whose cause is mended and written down. No
+  comparison and no audit sees that a key's usage went unbooked
+  (`usage_unbooked`), and its alert closes by itself.
 
 ### 6. The way back
 
@@ -3760,7 +3764,8 @@ unchanged until close-off finishes).
    It exits 0 only when every heartbeat that arrived in its day has its end in
    the closed heartbeat vocabulary and none ended `failed` or `differs`
    (including boundary differences reflected across `[S, E)`'s closing lines,
-   or `answered` or `asked`), `hb_served.txt` has at least one in-window
+   or `answered` or `asked`, or `heartbeat_marked`, since no stream has the
+   second mark yet), `hb_served.txt` has at least one in-window
    request and every serving instance reported every ten minutes, at most five
    processes were ended by force and each is explained, every `apart` line is
    numbered without gaps, and at least 1,000 heartbeats (and half the mean of
@@ -3931,7 +3936,8 @@ with one that does not is not a day that counts:
   `record_compare_late`, or the settle follow-ups' two alerts has fired
   (`fastpath-alerts.md`).
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
-  `comparison_day.py --of heartbeat` reports zero `differs` and zero `failed`.
+  `comparison_day.py --of heartbeat --size` (step 2 above) reports zero
+  `differs` and zero `failed`.
 - Section 4.6 latency checks hold over the day or size (step 4 above): delayed
   work is closed off through `R`, every covering window from `floor_10m(S)`
   through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and

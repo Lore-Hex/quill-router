@@ -1822,11 +1822,12 @@ difference:
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
 - Step 10 compares the answer, the charge and the full record for every marked
-  `async-v1` settle with a live ticket. Every other marked settle the lease
-  says won is accounted for by its winning origin, kept on its row (§4.3), and
-  by the edge's count of what it passed through and why. An unmarked row is
-  Python's to write, keeps no origin, and is counted apart, by why the edge
-  passed it through.
+  `async-v1` settle with a live ticket. Every other settle, of a marked row or
+  an unmarked one, is Python's to answer in step 10 and in step 11 alike. The
+  edge counts those it passes through, by why. They are not held against the
+  winners in the lease's books: a settle can also reach Python past the edge,
+  which says nothing of an answer that the edge would give. A marked row keeps
+  its winning origin (§4.3), and what was recorded is checked as in step 7.
 - Step 12's gate compares the owner's word on a heartbeat with the row's,
   for the rules the owner takes over in step 9 and no others (§5.2, item 2:
   sequence and replay, counts never falling, the endpoint, the first
