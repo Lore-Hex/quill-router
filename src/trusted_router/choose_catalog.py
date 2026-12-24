@@ -154,9 +154,9 @@ _PICKER_SUPPLEMENT = {
 # Only the intelligence axis is shared. These IDs are NOT interchangeable
 # endpoints. In particular, an uncensored variant still needs its own timings.
 _PICKER_GRADE_VARIANTS = {
+    # The original V4.1 Flash checkpoint (deepseek/deepseek-v4.1-flash and its -fast
+    # route) is scored separately from 1017 and graded by the index itself.
     "deepseek/deepseek-v4.1-flash-1017": (
-        "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-v4.1-flash-fast",
         "deepseek/deepseek-v4.1-flash-1017-fast",
         "deepseek/deepseek-v4.1-flash-p",
         "deepseek/deepseek-v4.1-flash-dst",
