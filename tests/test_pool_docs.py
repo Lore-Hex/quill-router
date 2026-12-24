@@ -361,6 +361,9 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         assert phrase in on_deadline_text, phrase
     # An encrypted order has the same rule, in its own place.
     assert "A request that was not matched is not run and not charged." in encrypted_text
+    assert "No provider, models, web search, orchestration tools, or n above 1." in [
+        _words(entry) for entry in _panel(main, "What a Pool batch may contain").select("li")
+    ]
     min_privacy_text = _collapsed_text(field_rows[4].find_all("td")[1])
     for phrase in (
         '"confidential"',
@@ -392,7 +395,6 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         "of them, and matches the batches it takes up one after another, the highest max price "
         "first and, at the same max price, the one placed first.",
         "No order waiting for the minute's auction takes part.",
-        "You pay your own max price.",
         "A buyer who waits with the others pays the round's one price, which is usually lower.",
         "Your max price must clear the Instant floor.",
         "is matched only if your max_price is at least 10% above the cheapest offer, and at least "
@@ -406,7 +408,6 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         "once at the ordinary price.",
         "What is not matched runs at once at the ordinary price, so an Instant batch must use "
         '"on_deadline": "spot" (the default) and cannot use "cancel".',
-        "(for Pool Instant, at your max price)",
         "If the instant match cannot run at that moment, the batch is handled as an ordinary 60 "
         "second order, which the match of the next Instant batch in the grade can still take up.",
         # The list of a buyer's orders is on the account API host, not the inference host.
@@ -717,12 +718,12 @@ ENCRYPTED_ORDERS = [
     "At the deadline nothing runs at the ordinary price. A request that was not matched is not run "
     "and not charged. Its answer is a signed error, batch_item_not_run. The results come at the "
     "end, all together.",
-    "The create does not check your credit. With too little, the batch is accepted all the same and "
-    "then ends as failed, with the error pool_insufficient_balance for every request. A key with a "
-    "spend cap ends it the same way, with another code. If the order could not be placed in time "
-    "(one hour, or finish_within if that is shorter), it ends as expired instead, with "
-    "batch_item_not_run for every request, whatever the reason was. Neither costs anything. To try "
-    "again, encrypt the requests again as a new batch.",
+    "The create does not check your credit. If a refusal for too little credit comes first, the "
+    "batch ends as failed, with the error pool_insufficient_balance for every request. A key with a "
+    "spend cap ends it the same way, with another code. If the time to place the order runs out "
+    "first (one hour, or finish_within if that is shorter), it ends as expired, with "
+    "batch_item_not_run for every request. Neither costs anything. To try again, encrypt the "
+    "requests again as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
@@ -895,7 +896,7 @@ def _panel(main: Any, heading: str) -> Any:
     return panel
 
 
-def test_pool_docs_promise_no_run_and_name_the_price_as_a_limit(pool_client: TestClient) -> None:
+def test_pool_docs_promise_no_run_and_say_which_price_is_charged(pool_client: TestClient) -> None:
     """A price at the limit does not mean that there is capacity, and the limit is not the price."""
     page = BeautifulSoup(pool_client.get("/docs/pool").text, "html.parser")
     description = page.find("meta", attrs={"name": "description"})
@@ -907,27 +908,37 @@ def test_pool_docs_promise_no_run_and_name_the_price_as_a_limit(pool_client: Tes
 
     main = _main(pool_client, "/docs/pool")
     overview = main.find("h2", string="What Pool is").find_parent("section")
-    assert [_words(p) for p in overview.find_all("p")][1:3] == [
-        "Each minute one price is set per grade, and your requests can run when that price is at or "
-        "below your limit, as far as capacity goes; you pay the round's price, never more than your "
-        "limit. In the auction every request runs on a confidential-compute route unless you choose "
+    assert [_words(p) for p in overview.find_all("p")][1:4] == [
+        "When a minute's auction matches work, it sets one price per grade, separately for "
+        "confidential and open capacity. Your requests can run when that price is at or below your "
+        "limit, as far as capacity goes; you pay the round's price, never more than your limit. In "
+        "the auction every request runs on a confidential-compute route unless you choose "
         '"open", and each successful result names the model that ran.',
         "If no round reaches your price before your deadline, your requests run at the ordinary "
         'price, or not at all if you choose "cancel".',
+        "Cannot wait a minute? Pool Instant tries to match your batch at once, at your own max "
+        "price.",
     ]
-    assert _words(_panel(main, "Pool Instant").find_all("li")[-1]) == (
+    instant = _panel(main, "Pool Instant").find_all("li")
+    assert _words(instant[0]) == (
+        "You pay your own max price for every request that the instant match takes; one that a "
+        "minute auction fills first is charged at that round's price, which is never more. A buyer "
+        "who waits with the others pays the round's one price, which is usually lower. Instant costs "
+        "more because it does not wait."
+    )
+    assert _words(instant[-1]) == (
         "Everything else is the same. The hold, the batch id, polling, results, and min_privacy work "
         "as for other unsealed Pool batches."
     )
     assert _words(_panel(main, "See your orders").find("p")) == (
-        "Every Pool batch places one order. The console lists them at Pool orders, with an Open "
-        "choice for the ones still waiting. An encrypted batch can end without placing one, and then "
-        "does not show here."
+        "A Pool batch places at most one order; an encrypted batch can end without one. The "
+        "console's Pool orders page lists those that the exchange has recorded, with an Open choice "
+        "for the ones still waiting."
     )
     rates = _panel(main, "Rate card").find_all("table")[-1].find_next("p")
     assert _words(rates) == (
         "With a max_price of 85%, 85% of these rates is the most you pay for a matched request. In "
-        "the minute auction you pay each round's price, which can be lower. Pool Instant charges "
+        "the minute auction you pay each round's price, which can be lower; in an instant match, "
         "your max_price."
     )
     assert _words(_panel(main, "Results and batch lifecycle").find("p")) == (
@@ -956,15 +967,18 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
     # An encrypted order is held for, and can be refused, after its create was answered.
     money = main.find(id="pool-money")
     assert [_words(p) for p in money.find_all("p")] == [
-        "When the batch is accepted, its worst case at your limit is held from your credits (each "
-        "request's input is counted by the bytes of its body, its output by its cap). You are "
-        "charged for the tokens that ran, at the price of the round that ran them (for Pool "
-        "Instant, at your max price); what is left of the hold is released when the order is final.",
-        "An encrypted order is placed, and its hold made, only after the batch was accepted. So "
-        "Pool's refusals 402, 403, and 503, as listed below, do not come back from its create. A "
-        "hold that the exchange makes after the batch has ended is released without a charge. If you "
-        "do not know whether that create was accepted, send the same job file again, with "
-        "create(job_file=...) alone: it cannot make a second batch.",
+        "The worst case at your limit (each request's input is counted by the bytes of its body, its "
+        "output by its cap) is held from your credits: for an unsealed batch when it is accepted, "
+        "for an encrypted one when its order is placed. You are charged for the tokens that ran, at "
+        "the price of the round that ran them (for Pool Instant, at your max price, unless a minute "
+        "auction filled the request first); what is left of the hold is released when the order is "
+        "final.",
+        "An encrypted order is placed only after the batch was accepted, so Pool's refusals 402, "
+        "403, and 503, as listed below, do not come back from its create. A hold that the exchange "
+        "makes after the batch has ended is released without a charge. If you do not know whether "
+        "that create was accepted, call create(job_file=...) once more with the original file "
+        "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
+        "The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
     assert [_words(entry) for entry in money.select("li")][:3] == [

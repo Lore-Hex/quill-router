@@ -264,7 +264,8 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
     assert _text(_card_titled(soup, "No silent privacy downgrade"))[1:] == [
         "Native provider Batch APIs retain prompt and output content. Outside Pool, TrustedRouter "
         "therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and "
-        "Broadcast-enabled jobs on the ordinary enclave-managed path. Pool orders stay in Pool."
+        "Broadcast-enabled jobs on the ordinary enclave-managed path. Pool never uses a provider's "
+        "native Batch API."
     ]
     assert _text(_card_titled(soup, "Native discount eligibility"))[1:] == [
         "Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% "
