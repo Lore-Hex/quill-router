@@ -176,6 +176,9 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     uncommented = "\n".join(
         line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
     assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_(?:WORKSPACES|PERCENT)", uncommented, re.I)
+    # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
+    assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
+    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", uncommented, re.I)
     # Each is set nowhere else in the script, in any case, for a region of its
     # own or by a line added to the list later: what is read here is what a
     # router gets. And no line of the script makes a setting of these kinds
@@ -208,6 +211,8 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
     assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 0
+    assert settings.fastpath_edge_heartbeats
+    assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
     assert settings.fastpath_settle_mark_workspace_ids == frozenset(
         part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
