@@ -5,7 +5,7 @@
 
    <div class="cta"><a class="button button-primary" data-homepage-cta data-action="open-signin" data-signin-mode="signup" href="/console/api-keys">Start building</a><button type="button" class="button button-secondary hero-agent" data-hero-agent-prompt aria-label="Use your agent: copy a setup prompt for your coding agent" title="Use your agent: copy a setup prompt for your coding agent">Use your agent<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg></button></div>
    {% from "_free_tokens.html" import free_tokens_line %}<p class="cta-note">{{ free_tokens_line() }}</p>
-   <div class="labs" aria-label="Featured models"><div class="labtrack">{% for copy in range(2) %}<div class="labgroup"{% if loop.last %} aria-hidden="true"{% endif %}>{% for model in hero_models %}<button type="button" class="lab" data-search-model="{{ model.id }}"><img src="{{ model.icon }}" width="24" height="24" alt="{{ model.lab }}">{{ model.name }}</button>{% endfor %}</div>{% endfor %}</div></div>
+   {% if hero_models %}<div class="labs" aria-label="Featured models"><div class="labtrack">{% for repeat in (false, true) %}<div class="labgroup"{% if repeat %} aria-hidden="true"{% endif %}>{% for model in hero_models %}<button type="button" class="lab"{% if repeat %} tabindex="-1"{% endif %} data-search-model="{{ model.id }}"><img src="{{ model.icon }}" width="24" height="24" alt="{{ model.lab }}">{{ model.name }}</button>{% endfor %}</div>{% endfor %}</div></div>{% endif %}
   </div>
 
  </div>

@@ -12,7 +12,14 @@ from fastapi.testclient import TestClient
 from trusted_router import dashboard
 from trusted_router.catalog import MODELS, Model
 from trusted_router.config import Settings
-from trusted_router.homepage import HERO_MODELS, _pricing_comparison, homepage_context
+from trusted_router.homepage import (
+    HERO_MODELS,
+    _hero_model_name,
+    _hero_models,
+    _pricing_comparison,
+    homepage_context,
+    publisher_icons,
+)
 
 
 def test_homepage_is_the_landscape_page_for_every_brand() -> None:
@@ -143,30 +150,49 @@ def test_homepage_catalog_matches_model_directory() -> None:
     assert "AbortSignal.timeout" in script
 
 
-def test_hero_models_take_names_and_listing_from_the_catalog(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    kept, dropped, prefixed = [m["id"] for m in homepage_context("https://example.test/v1")["hero_models"]][:3]
-    monkeypatch.setitem(MODELS, kept, replace(MODELS[kept], name="Renamed 9"))
-    monkeypatch.setitem(MODELS, prefixed, replace(MODELS[prefixed], name="Some Lab: Renamed 10"))
-    monkeypatch.setattr(
-        "trusted_router.homepage.HERO_MODELS",
-        (kept, "nobody/not-listed", *(m for m in HERO_MODELS if m not in (kept, dropped))),
-    )
+def _hero_page() -> BeautifulSoup:
     settings = Settings(environment="test", storage_backend="memory")
-    page = BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
-    first, second = page.select(".labtrack > .labgroup")
+    return BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
+
+
+def test_hero_strip_shows_catalog_names_and_repeats_them_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    model_id = homepage_context("https://example.test/v1")["hero_models"][0]["id"]
+    monkeypatch.setitem(MODELS, model_id, replace(MODELS[model_id], name="Some Lab: Renamed 9"))
+    first, second = _hero_page().select(".labtrack > .labgroup")
     buttons = first.select("button[data-search-model]")
+    assert buttons[0]["data-search-model"] == model_id
     assert buttons[0].get_text(strip=True) == "Renamed 9"
-    # The logo's alt text can't depend on the name: some catalog names have no "Lab: " prefix.
     assert all(button.img["alt"] for button in buttons)
-    shown = [button["data-search-model"] for button in buttons]
-    assert buttons[shown.index(prefixed)].get_text(strip=True) == "Renamed 10"
-    assert shown[0] == kept
-    assert "nobody/not-listed" not in shown
-    # The second group only makes the scroll loop, so it repeats the first and stays hidden.
-    assert [button["data-search-model"] for button in second.select("button")] == shown
-    assert second["aria-hidden"] == "true" and not first.has_attr("aria-hidden")
+    # The second group only makes the scroll loop: same models, out of the tab order.
+    repeats = second.select("button")
+    assert [b["data-search-model"] for b in repeats] == [b["data-search-model"] for b in buttons]
+    assert second["aria-hidden"] == "true" and all(b["tabindex"] == "-1" for b in repeats)
+    assert not first.has_attr("aria-hidden") and not any(b.has_attr("tabindex") for b in buttons)
+
+
+@pytest.mark.parametrize(
+    ("catalog_name", "shown"),
+    [("Lab: Model 5.2", "Model 5.2"), ("Model V4 Pro 0813", "Model V4 Pro"), ("Lab: Model: Max", "Model: Max")],
+)
+def test_hero_model_name(catalog_name: str, shown: str) -> None:
+    assert _hero_model_name(catalog_name) == shown
+
+
+def test_hero_strip_drops_unlisted_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    public = {row["id"] for row in _hero_models(set(MODELS))}
+    delisted = next(iter(public))
+    assert {row["id"] for row in _hero_models(public - {delisted})} == public - {delisted}
+    assert _hero_models(set()) == []
+    monkeypatch.setattr("trusted_router.homepage.HERO_MODELS", ())
+    assert _hero_page().select_one(".labs") is None
+
+
+def test_every_hero_publisher_has_a_name_and_logo() -> None:
+    # Checks the publishers, not the listing: a provider delisting must not fail this test.
+    for model_id in HERO_MODELS:
+        publisher = model_id.split("/")[0]
+        assert publisher in publisher_icons(), model_id
+        assert publisher in dashboard._BRAND_DISPLAY_NAMES, model_id
 
 
 @pytest.mark.parametrize(
