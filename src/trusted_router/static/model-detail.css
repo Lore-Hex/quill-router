@@ -1296,6 +1296,10 @@ html.md-bar-open {
     padding-inline: 20px;
   }
 
+  .md-bar-inner {
+    gap: 12px;
+  }
+
   .model-detail-page .md-bar-text {
     font-size: 14px;
   }
@@ -1306,5 +1310,16 @@ html.md-bar-open {
 
   .md-bar-unit {
     display: none;
+  }
+
+  /* Leaves the price room to stay on one line. */
+  .model-detail-page .md-bar .btn.md-cta {
+    padding-inline: 14px;
+  }
+}
+
+@media (max-width: 380px) {
+  .model-detail-page .md-bar-text {
+    font-size: 13px;
   }
 }
