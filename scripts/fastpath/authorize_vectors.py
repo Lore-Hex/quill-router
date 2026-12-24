@@ -1622,7 +1622,9 @@ def cases() -> list[dict[str, Any]]:
         add(f"answer:output_field:{field}", body={"max_output_tokens": None, field: 2_048})
     add("answer:output_default_512", body={"max_output_tokens": None})
     add("answer:input_default_1", body={"estimated_input_tokens": None})
-    add("answer:max_tokens_wins", body={"max_tokens": 64, "max_completion_tokens": 128, "max_output_tokens": 256})
+    add("answer:equal_output_limits", body={"max_tokens": 64, "max_completion_tokens": 64, "max_output_tokens": 64})
+    add("pass:body.refused:output_limits", "body.refused",
+        body={"max_tokens": 64, "max_completion_tokens": 128, "max_output_tokens": 256})
     # Candidates: several, across models, filtered and ordered by the body.
     add("answer:fallback_models", body={"model": FLASH, "models": [GLM, GEMINI]})
     add("answer:fallback_models_no_fallbacks",

@@ -1296,6 +1296,13 @@ class EarningsCashout:
     created_at: str = field(default_factory=iso_now)
     updated_at: str = field(default_factory=iso_now)
 
+    def can_submit_payable(self) -> bool:
+        return self.balance_status == "reserved" and not self.routable_payable_id
+
+    def can_release_rejected_create(self) -> bool:
+        # A rejection on a later attempt says nothing about a prior ambiguous POST.
+        return self.can_submit_payable() and self.attempts == 1 and self.state == "submitting"
+
 
 @dataclass
 class Reservation:

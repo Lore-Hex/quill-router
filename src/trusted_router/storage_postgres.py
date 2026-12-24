@@ -6531,6 +6531,8 @@ class PostgresStore(OperationalAnalyticsReads):
             )
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             link: dict[str, Any] | None = None
             if payable_id:
@@ -6632,6 +6634,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             if not self._release_earnings_balance_tx(
                 conn,
                 user_id,

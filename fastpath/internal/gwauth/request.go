@@ -626,8 +626,13 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		r.EstimatedInputTokens = *routing.EstimatedInputTokens
 	}
 	r.OutputEstimate = 512
+	var limit *int64
 	for _, v := range []*int64{routing.MaxOutputTokens, routing.MaxCompletionTokens, routing.MaxTokens} {
 		if v != nil {
+			if limit != nil && *limit != *v {
+				return refuse()
+			}
+			limit = v
 			r.OutputEstimate = *v
 		}
 	}

@@ -3034,6 +3034,8 @@ class InMemoryStore:
             existing = self.earnings_cashouts.get(key)
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             if payable_id:
                 owner = self.earnings_cashouts_by_routable_payable.get(payable_id)
@@ -3101,6 +3103,8 @@ class InMemoryStore:
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             earned, transferred = self.earnings_money.get(user_id, (0, 0))
             if transferred < existing.amount_microdollars:
                 raise StoreConflict("cash-out reservation exceeds transferred earnings")

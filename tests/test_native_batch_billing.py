@@ -90,7 +90,7 @@ def test_native_batch_authorization_replays_across_region_and_estimator_drift(
     base = {
         "api_key_hash": key["hash"],
         "model": "openai/gpt-5.5",
-        "max_tokens": 100,
+        # No explicit cap: the gateway's estimate may drift across retries.
         "provider": {"only": ["openai"], "usage": "credits"},
         "route_type": "batch.native.chat.completions",
         "idempotency_key": idempotency_key,
@@ -106,6 +106,13 @@ def test_native_batch_authorization_replays_across_region_and_estimator_drift(
     )
     assert first.status_code == 200, first.text
     assert first.json()["data"]["native_batch_eligible"] is True
+
+    conflict = client.post(
+        "/v1/internal/gateway/authorize",
+        json={**base, "max_tokens": 100, "max_output_tokens": 121},
+    )
+    assert conflict.status_code == 400
+    assert "output token limits must agree" in conflict.text
 
     replay = client.post(
         "/v1/internal/gateway/authorize",

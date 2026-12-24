@@ -1851,7 +1851,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("schemas.cache_creation_1h_count", GatewaySettleRequest.cache_creation_1h_count, _SCH, "GatewaySettleRequest.cache_creation_1h_count", "5acb2f5512860f23"),
     ("schemas.selected_model_id", GatewaySettleRequest.selected_model_id, _SCH, "GatewaySettleRequest.selected_model_id", "04b2403027cb1101"),
     ("schemas.selected_endpoint_id", GatewaySettleRequest.selected_endpoint_id, _SCH, "GatewaySettleRequest.selected_endpoint_id", "e49f1f3f7d669ed5"),
-    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "a1285c468ea7cda4"),
+    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "d675b988bbd06482"),
     ("gateway._select_authorized_endpoint", gateway._select_authorized_endpoint, _GW, "_select_authorized_endpoint", "7e7ab80b91f0384f"),
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
@@ -1896,9 +1896,9 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "f60e26e76a8c7deb"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
-    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "83de38da8f9b6081"),
+    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "a8805088fd240e24"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )
@@ -2847,15 +2847,14 @@ def test_pairwise_cases_cover_every_pair_of_producible_field_classes(
     #
     # pair:5:zero_surcharge_ok (Terra, inclusive):
     #   input=25,000, output=25,000, cache_read=25,000, cache_creation=25,000 (all 1h)
-    #   uncached = max(25,000 - 25,000 - 25,000, 0) = 0, total_input = 25,000
+    #   25,000 reads exhaust the prompt, leaving zero writes and zero uncached.
     #   output:     25,000 * 12,660,000 / 1,000,000 = 316,500
     #   cache_read: 25,000 *    211,000 / 1,000,000 =   5,275
-    #   write_1h:   25,000 *  4,220,000 / 1,000,000 = 105,500
-    #   total = 316,500 + 5,275 + 105,500 = 427,275 microdollars.
+    #   total = 316,500 + 5,275 = 321,775 microdollars.
     p5 = replay_bundle.by_tag["pair:5:zero_surcharge_ok"]
     assert p5.selected_endpoint_id == older_replay.DEFAULT_SECONDARY_ENDPOINT_ID
     assert p5.outcome_kind == "finalized_settle"
-    assert p5.charge_microdollars == 427_275
+    assert p5.charge_microdollars == 321_775
     assert p5.finalization is not None and p5.finalization.generation is not None
     assert p5.finalization.generation.tokens_prompt == 25_000
     assert p5.finalization.generation.tokens_completion == 25_000
@@ -2878,20 +2877,18 @@ def test_pairwise_cases_cover_every_pair_of_producible_field_classes(
     assert p52.finalization.generation.tokens_completion == 1
     assert p52.finalization.generation.cached_input_tokens == 250
 
-    # pair:6 (Luna > 272k upper tier: prompt 422,000/M, output 1,899,000/M,
-    # cached read 42,200/M, 1h cache write 2 * 422,000 = 844,000/M):
+    # pair:6 (Luna <= 272k tier: the same cached prompt cannot count twice
+    # and lift both input and output into the upper tier):
     #   input_tokens=250,000 (actual_input unset), actual_output=250,000,
     #   cache_read=250,000, cache_creation=250,000 (all 1h)
-    #   uncached = max(250,000 - 250,000 - 250,000, 0) = 0; total_input = 250,000
-    #   tier_prompt = 0 + 250,000 + 250,000 = 500,000 > 272,000 (upper tier)
-    #   output:     250,000 * 1,899,000 / 1,000,000 = 474,750
-    #   cache_read: 250,000 *    42,200 / 1,000,000 =  10,550
-    #   write_1h:   250,000 *   844,000 / 1,000,000 = 211,000
-    #   total = 474,750 + 10,550 + 211,000 = 696,300 microdollars.
+    #   tier_prompt = 250,000 reads, zero uncached and zero writes
+    #   output:     250,000 * 1,266,000 / 1,000,000 = 316,500
+    #   cache_read: 250,000 *    21,100 / 1,000,000 =   5,275
+    #   total = 316,500 + 5,275 = 321,775 microdollars.
     p6 = replay_bundle.by_tag["pair:6"]
     assert p6.selected_endpoint_id == older_replay.DEFAULT_PRIMARY_ENDPOINT_ID
     assert p6.outcome_kind == "finalized_settle"
-    assert p6.charge_microdollars == 696_300
+    assert p6.charge_microdollars == 321_775
     assert p6.finalization is not None and p6.finalization.generation is not None
     assert p6.finalization.generation.tokens_prompt == 250_000
     assert p6.finalization.generation.tokens_completion == 250_000
@@ -3018,13 +3015,14 @@ def test_crossings_cover_every_full_cartesian_product_in_generate_cases(
     assert excl_obs.finalization.generation.tokens_prompt == 16_000
     assert _hit(replay_bundle, replay_bundle.by_tag["named:cache_lifetime:zero"], "prompt_accounting.no_cache")
 
-    # 2 & 3. price_tier_prompt and price_tier_input_fallback (2,401 each, 343 shared): 940 / 1,461.
+    # 2 & 3. A positive tier hint can be at most the inclusive prompt:
+    # 1+2+3+4 valid pairs, independent of the 7 x 7 cache combinations.
     pt_actual = matched_products["price_tier_prompt"]
     pt_fallback = matched_products["price_tier_input_fallback"]
     for pt_map in (pt_actual, pt_fallback):
         _assert_outcomes(pt_map, {"finalized_settle": 2_401})
         hits, misses = _partition_by_arm(replay_bundle, pt_map, "stage_d.private_tier_prompt_assigned")
-        assert (len(hits), len(misses)) == (940, 1_461)
+        assert (len(hits), len(misses)) == (490, 1_911)
     assert len({o.case_index for o in pt_actual.values()} & {o.case_index for o in pt_fallback.values()}) == 343
 
     # 4. endpoint_model_selection (81): 45 explicit / 36 fallback (24 primary, 12 alternative).
@@ -3100,7 +3098,8 @@ def test_missing_products_in_generate_cases(
     assert prec_reject.finalization is not None and prec_reject.finalization.generation is not None
     assert prec_reject.finalization.generation.tokens_prompt == 250
 
-    # 2. priority_usage (2,401 on Luna Priority): 81 zero, >0 one-microdollar, 2,320 positive.
+    # 2. priority_usage: 3 x 3 absent/zero input and output states give
+    # zero for all 7 x 7 combinations of the two inclusive cache fields.
     prio_matched = matched_products["priority_usage"]
     _assert_outcomes(prio_matched, {"finalized_settle": 2_401})
     assert all(
@@ -3111,7 +3110,7 @@ def test_missing_products_in_generate_cases(
     prio_zero = sum(o.charge_microdollars == 0 for o in prio_matched.values())
     prio_one = sum(o.charge_microdollars == 1 for o in prio_matched.values())
     prio_gt_one = sum((o.charge_microdollars or 0) > 1 for o in prio_matched.values())
-    assert prio_zero == 81 and prio_one > 0 and prio_zero + prio_one + prio_gt_one == 2_401
+    assert prio_zero == 441 and prio_one > 0 and prio_zero + prio_one + prio_gt_one == 2_401
     # Concrete Priority witnesses on Luna Priority tariff (prompt 2,110,000/M,
     # cached read 211,000/M, 5m cache write 1.25x = 2,637,500/M, output 12,660,000/M):
     # 1) 250 input, 250 output:
@@ -3120,7 +3119,8 @@ def test_missing_products_in_generate_cases(
     assert prio_matched[("s", "s", "-", "-")].charge_microdollars == 3_693
     # 2) Pure 250-token 5m cache write (verifies the 1.25x cache-write multiplier):
     #    250 * 2,637,500 / 1,000,000 = 659.375 -> 659 microdollars (without 1.25x: 528).
-    assert prio_matched[("-", "-", "-", "s")].charge_microdollars == 659
+    assert prio_matched[("s", "-", "-", "s")].charge_microdollars == 659
+    assert prio_matched[("-", "-", "-", "s")].charge_microdollars == 0
     # 3) Mixed cached usage with output (25,000 input, 250 output, 250 read, 250 write):
     #    uncached = 25,000 - 250 - 250 = 24,500; total_input = 25,000
     #    uncached:   24,500 *  2,110,000 / 1,000,000 = 51,695
@@ -3985,7 +3985,8 @@ def test_boundary_cases_in_generate_cases_cover_int64_clamps_and_holds(
         _hit(replay_bundle, o, "schemas.cache_creation_1h.clamped") for o in (c1h_under, c1h_at, c1h_over)
     ) == (False, False, True)
 
-    # 2. Prompt uncached-input zero clamp on Terra: literal charges (118, 119, 121).
+    # 2. Terra includes cache tokens in the prompt: after 60 reads, only
+    #    40 writes can be charged, even if the provider reports a 41st.
     uc_under, uc_at, uc_over = (
         replay_bundle.by_tag[f"boundary:prompt_uncached_clamp:{rel}"] for rel in ("under", "at", "over")
     )
@@ -4000,12 +4001,13 @@ def test_boundary_cases_in_generate_cases_cover_int64_clamps_and_holds(
         assert obs.outcome_kind == "finalized_settle"
         assert _hit(replay_bundle, obs, "prompt_accounting.cache_inclusive_subtraction")
     assert (uc_under.charge_microdollars, uc_at.charge_microdollars, uc_over.charge_microdollars) == (
-        118, 119, 121
+        118, 119, 119
     )
     # Inclusive accounting preserves total prompt tokens (100) even when uncached clamps to 0.
     for obs in (uc_under, uc_at, uc_over):
         assert obs.finalization is not None and obs.finalization.generation is not None
         assert obs.finalization.generation.tokens_prompt == 100
+        assert obs.finalization.generation.cached_input_tokens == 60
 
     # 3. Private-tier prompt basis cap on Fugu (272,001 actual vs basis 272,000 / 272,001 / 272,002):
     #    literal charges (1,360,005, 2,720,010, 2,720,010), at vs over distinguished by tier assignment.
@@ -4371,7 +4373,7 @@ def test_named_examples_reach_branches_and_observable_boundaries(
     # 250 * 4,220,000 / 1,000,000 = 1,055 microdollars (without 2x multiplier: 528).
     _expect_named(
         "named:priority:cache_write_1h",
-        body_items={"route_type": "chat.completions", "service_tier": "priority", "cache_creation_input_tokens": 250, "cache_creation_1h_input_tokens": 250},
+        body_items={"route_type": "chat.completions", "service_tier": "priority", "actual_input_tokens": 250, "cache_creation_input_tokens": 250, "cache_creation_1h_input_tokens": 250},
         endpoint_id=luna,
         outcome_kind="finalized_settle",
         charge=1_055,
