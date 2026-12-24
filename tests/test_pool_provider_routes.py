@@ -887,6 +887,12 @@ def test_c6_offer_lifecycle_and_ownership_isolation(monkeypatch: pytest.MonkeyPa
         max_concurrency=8,
     )
 
+    # The same provider grant does not grant management of another payout account.
+    other = fake.book.place_offer(
+        offer_id="off-chutes-other", grade="professional", owner="other-workspace",
+        provider="chutes", model="deepseek/deepseek-v4.1-flash-1017", limit_bps=9000,
+        max_concurrency=8,
+    )
     # Cross-provider offer_id returns 404 on every mutation route and leaves all offers untouched.
     offers_before = dict(fake.book.offers)
     mutating_before = list(fake.book.mutating_calls)
@@ -897,6 +903,11 @@ def test_c6_offer_lifecycle_and_ownership_isolation(monkeypatch: pytest.MonkeyPa
         ("limit", {"limit_kind": "percent", "limit_percent": "50"}),
         ("capacity", {"max_concurrency": "1"}),
     ):
+        denied = client.post(
+            f"/provider/chutes/offers/{other.offer_id}/{action}",
+            data={"csrf_token": tok, **extra}, headers=_ORIGIN, follow_redirects=False,
+        )
+        assert denied.status_code == 404
         resp = client.post(
             f"/provider/chutes/offers/{tinfoil_offer.offer_id}/{action}",
             data={"csrf_token": tok, **extra},
@@ -2222,7 +2233,7 @@ def test_b3_all_six_post_routes_return_503_on_write_and_preceding_read_failure(
         assert fake.book.offers == offers_before
 
 
-def test_b2_other_workspace_grant_holder_acts_on_offer_and_allowlist_checks_offer_owner(
+def test_b2_manager_in_two_workspaces_acts_on_offer_and_allowlist_checks_offer_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = FakeExchange()
@@ -2250,7 +2261,15 @@ def test_b2_other_workspace_grant_holder_acts_on_offer_and_allowlist_checks_offe
         max_concurrency=10,
     )
 
-    # User B can turn it on, pause it, change its price, change its capacity, and withdraw it.
+    # The provider grant alone is not authority over another payout account.
+    assert client_b.post(
+        f"/provider/chutes/offers/{offer.offer_id}/turn-on",
+        data={"csrf_token": tok_b},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    ).status_code == 404
+    STORE.add_members(ws_a.id, ["actor-b@chutes.example"], role="admin")
+    # With management rights over A, B can act without switching the selected workspace.
     r_on = client_b.post(
         f"/provider/chutes/offers/{offer.offer_id}/turn-on",
         data={"csrf_token": tok_b},

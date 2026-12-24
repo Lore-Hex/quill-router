@@ -150,6 +150,7 @@ def test_console_hides_phone_form_and_redirects_to_funding_flash() -> None:
     page = client.get("/console/settings")
     blocked = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+13059511381", "channel": "voice"},
     )
     flash = client.get(blocked.headers["location"])
@@ -169,6 +170,7 @@ def test_console_identity_checkout_shows_and_preserves_the_nudge() -> None:
     page = client.get("/console/credits?purpose=identity_verification")
     checkout = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={
             "amount": "1",
             "payment_method": "card",
@@ -193,6 +195,7 @@ def test_console_start_works_after_any_funding(
 
     response = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+13059511381", "channel": "voice", "sms_consent": "yes"},
     )
 
@@ -207,11 +210,11 @@ def test_confirm_cancel_and_remove_remain_ungated() -> None:
     assert started is not None
     code, _updated = started
 
-    confirmed = client.post("/console/settings/phone/confirm", data={"code": code})
-    removed = client.post("/console/settings/phone/remove")
+    confirmed = client.post("/console/settings/phone/confirm", headers={"Origin": "http://testserver"}, data={"code": code})
+    removed = client.post("/console/settings/phone/remove", headers={"Origin": "http://testserver"})
     pending = STORE.begin_phone_verification(user.id, "+442071838750", "voice")
     assert pending is not None
-    cancelled = client.post("/console/settings/phone/cancel")
+    cancelled = client.post("/console/settings/phone/cancel", headers={"Origin": "http://testserver"})
 
     assert confirmed.headers["location"].endswith("phone_saved=1")
     assert removed.status_code == 303

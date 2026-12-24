@@ -195,7 +195,7 @@ def test_console_validates_native_credentials() -> None:
     assert client.get("/console/byok").status_code == 200
     workspace_id = STORE.list_workspaces_for_user(user.id)[0].id
 
-    bad = client.post("/console/byok", data={"provider": "azure", "api_key": "not-json"}, follow_redirects=False)
+    bad = client.post("/console/byok", headers={"Origin": "http://testserver"}, data={"provider": "azure", "api_key": "not-json"}, follow_redirects=False)
     assert bad.status_code == 303 and bad.headers["location"].endswith("error=credential")
     shown = client.get(bad.headers["location"]).text
     assert "That credential was not saved" in shown and "not-json" not in shown
@@ -203,6 +203,7 @@ def test_console_validates_native_credentials() -> None:
 
     good = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "azure", "api_key": json.dumps({"endpoint": "https://c.openai.azure.com/openai/v1", "api_key": FAKE_AZURE_KEY})},
         follow_redirects=False,
     )
@@ -231,6 +232,7 @@ def test_console_accepts_a_full_vertex_service_account() -> None:
     workspace_id = STORE.list_workspaces_for_user(user.id)[0].id
     saved = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "google-vertex", "api_key": json.dumps(_service_account())},
         follow_redirects=False,
     )

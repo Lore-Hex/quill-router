@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 from typing import Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from trusted_router.acquisition import log_browser_funnel_event, track_console
 from trusted_router.auth import SettingsDep
 from trusted_router.config import Settings
-from trusted_router.domains import request_control_origin
+from trusted_router.domains import same_control_origin
 from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.social_rewards import claim, require_offer, status
 from trusted_router.social_rewards_limits import enforce_social_reward_rate_limit
@@ -45,23 +44,7 @@ def _track(request: Request, event: str) -> None:
 
 
 def _same_origin(request: Request, settings: Settings) -> None:
-    # Browser POST fetches send Origin. Reject missing/null origins too; no
-    # local-mode bypass, and compare scheme and port as well as host.
-    try:
-        source = urlsplit(request.headers.get("origin", ""))
-    except ValueError as exc:
-        raise HTTPException(403, "Same-origin request required.") from exc
-    expected = urlsplit(
-        str(request.base_url) if settings.environment.lower() in {"local", "test"}
-        else request_control_origin(request, settings)
-    )
-    if (
-        source.scheme not in {"https", "http"}
-        or source.scheme != expected.scheme
-        or source.netloc.lower() != expected.netloc.lower()
-        or source.path not in {"", "/"}
-        or source.query or source.fragment
-    ):
+    if not same_control_origin(request, settings):
         raise HTTPException(403, "Same-origin request required.")
 
 

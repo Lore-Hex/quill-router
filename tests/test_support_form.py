@@ -132,7 +132,7 @@ def test_console_support_separates_session_email_from_contact(
 def test_console_support_rejects_stale_or_forged_session_before_sending(client: TestClient) -> None:
     client.cookies.set("tr_signed_in", "1")
     client.cookies.set("tr_session", "expired-or-invalid")
-    response = client.post("/console/support/inquiry", json=_payload(), follow_redirects=False)
+    response = client.post("/console/support/inquiry", headers={"Origin": "http://testserver"}, json=_payload(), follow_redirects=False)
     assert response.status_code == 302
     assert response.headers["location"] == "/?reason=signin"
 

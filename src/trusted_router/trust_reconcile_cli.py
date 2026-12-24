@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import json
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,6 +18,7 @@ from trusted_router.storage import create_store
 from trusted_router.storage_trust_reconciliation import trust_reconciliation_repository
 from trusted_router.stripe_trust_history import (
     adverse_lifecycle_status,
+    gift_recipients,
     latest_adverse_event,
     scan_created_range,
     scan_stripe_responses,
@@ -56,6 +58,8 @@ def refetch_stripe_adverse(
     stripe_client: Any,
     row: OutstandingAdverse,
     observed_at: datetime,
+    *,
+    recipients: Mapping[str, str] | None = None,
 ) -> tuple[Any, OutstandingAdverse]:
     obj = (
         stripe_client.Refund.retrieve(row.adverse_ref)
@@ -83,6 +87,7 @@ def refetch_stripe_adverse(
         disputes=(body,) if row.kind == "dispute" else (),
         known_payment_intents=(payment_intent,),
         recorded_at=observed_at,
+        recipients=recipients,
     )
     if len(scan.adverse) != 1 or len(scan.outstanding) > 1:
         raise RuntimeError("Stripe retrieve did not yield exactly one canonical adverse object")
@@ -155,6 +160,9 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
     if not providers or not providers <= {"stripe", "x402"}:
         raise ValueError("--providers must contain stripe and/or x402")
     exit_code = 0
+    # A gift card redeemed after this read can be a local-only payment of this
+    # tick. That moves no marker, and the next tick covers the same tail.
+    recipients = gift_recipients(repository.list_provider_events("stripe"))
     for provider in sorted(providers):
         try:
             result = run_recurring_reconciliation(
@@ -165,9 +173,10 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
                     end=end,
                     recorded_at=now,
                     include_event_watermarks=True,
+                    recipients=recipients,
                 ),
                 lambda row, observed: refetch_stripe_adverse(
-                    stripe_client, row, observed
+                    stripe_client, row, observed, recipients=recipients
                 ),
                 provider=provider,
                 account_id=args.account_id,
