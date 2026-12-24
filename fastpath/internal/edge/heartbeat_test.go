@@ -8266,6 +8266,9 @@ func TestHeartbeatAnsweringPolicyFreshnessRechecks(t *testing.T) {
 							rec.Code != http.StatusServiceUnavailable || adm.count() != 0 || h.upstreamCount() != 0 {
 							t.Fatalf("%s: ev=%+v code=%d owner=%d upstream=%d", tc.name, ev, rec.Code, adm.count(), h.upstreamCount())
 						}
+						if h.edge.heartbeats.cache.len() != 0 {
+							t.Fatalf("%s: a row stayed cached after the edge answered 503: %d", tc.name, h.edge.heartbeats.cache.len())
+						}
 					}
 				})
 			})

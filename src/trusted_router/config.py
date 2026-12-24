@@ -2778,7 +2778,10 @@ class Settings(BaseSettings):
     def fastpath_answers_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's second-marked heartbeats
         itself (services/fastpath_shares), as the edge's
-        EdgePolicy.AnswersHeartbeats."""
+        EdgePolicy.AnswersHeartbeats, going by what is configured: the
+        publisher withholds the answers while the router is read-only, rate
+        limits are on, or the body limits are not the edge's
+        (services/edge_policy)."""
         if not self.fastpath_edge_heartbeats:
             return False
         from trusted_router.services.fastpath_shares import answers_heartbeats_of

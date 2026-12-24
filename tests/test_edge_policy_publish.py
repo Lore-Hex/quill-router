@@ -3272,6 +3272,7 @@ def test_edge_heartbeats_published_with_and_without_answer_controls(key) -> None
     answering_settings = _settings(
         key, **base, fastpath_edge_heartbeats=True,
         fastpath_edge_heartbeat_workspaces="ws-2,ws-1", fastpath_edge_heartbeat_percent=10,
+        read_only=False, rate_limit_enabled=False,
     )
     answering_body = _publisher(answering_settings, Clock(T0)).current().body
     assert json.loads(answering_body)["fastpath_edge_heartbeats"] == {
@@ -3409,7 +3410,7 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
         {"max_request_body_bytes": 1_048_576, "request_body_read_timeout_seconds": 10.0},
         {"max_request_body_bytes": default_bytes + 1, "request_body_read_timeout_seconds": 60.0},
     ):
-        cfg = _settings(key, **base, **overrides)
+        cfg = _settings(key, **base, **{"read_only": False, "rate_limit_enabled": False, **overrides})
         raw = _publisher(cfg, Clock(T0)).current().body
         assert json.loads(raw)["fastpath_edge_heartbeats"] == {}, overrides
         parsed = parse_edge_policy(raw)
