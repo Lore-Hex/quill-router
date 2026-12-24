@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
+from scripts.pricing import refresh
 from scripts.pricing.providers import near_ai
 from scripts.pricing.refresh import PROVIDER_SLUGS
 from tests import catalog_vehicles
@@ -267,13 +268,22 @@ def test_near_sage2_system_one_contract(
     assert manifest["routable"] is bool(provider_contracts.NEAR_SAGE2_REGIONS)
     assert provider_model_operator_held("near-ai", model, model) is not manifest["routable"]
     assert provider_model_operator_held("near-ai", model, "levanto/sage-2")
+    _, endpoints = build_manifest_rows(monkeypatch, tmp_path, "near-ai", [manifest])
+    endpoint_id = "levanto/sage2@near-ai/prepaid"
+    assert set(endpoints) == {endpoint_id}
+    endpoint = endpoints[endpoint_id]
+    assert endpoint_privacy_tier(endpoint) == catalog_data.PRIVACY_TIER_STANDARD
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 105_500
+    assert endpoint.completion_price_microdollars_per_million_tokens == 0
 
     if change != "mixed":
         return
     _assert_near_manifest(models)
     # A later refresh without a Sage offer must hold the row and strip its prices.
     rows.remove(row)
-    near_ai.write_provider_manifest(near_ai.fetch())
+    missing = near_ai.fetch()
+    _, failures = refresh._write_provider_manifests({"near_ai": missing})
+    assert not failures
     withdrawn = json.loads(path.read_text())["models"]
     _assert_near_manifest(withdrawn)
     assert {m["id"] for m in withdrawn if m.get("routable", True)} == {near_ai.GATEWAY_MODEL}
@@ -281,6 +291,30 @@ def test_near_sage2_system_one_contract(
     assert held["routable"] is False
     assert "input_token_price_per_m" not in held
     assert "output_token_price_per_m" not in held
+    confirm = near_ai.confirmed_manifest_quarantines
+    assert confirm(missing, models, withdrawn) == {model}
+    assert not confirm(replace(missing, source="stale_fallback"), models, withdrawn)
+    assert not confirm(missing, models, [])
+    assert not confirm(missing, models, [dict(held, upstream_id="other")])
+    assert not confirm(missing, models, [dict(held, routable=True)])
+    assert not confirm(missing, models, [dict(held, routable_reason="other")])
+    rows.append(row)
+    _, failures = refresh._write_provider_manifests({"near_ai": near_ai.fetch()})
+    assert not failures
+    restored, = [m for m in json.loads(path.read_text())["models"] if m["id"] == model]
+    assert restored["routable"] is True and "routable_reason" not in restored
+    assert decision_manifest_price_is_valid(restored)
+    manual = json.loads(path.read_text())
+    next(m for m in manual["models"] if m["id"] == model).update(
+        routable=False, routable_reason="review-pending",
+    )
+    path.write_text(json.dumps(manual))
+    rows.remove(row)
+    near_ai.write_provider_manifest(near_ai.fetch())
+    rows.append(row)
+    near_ai.write_provider_manifest(near_ai.fetch())
+    held, = [m for m in json.loads(path.read_text())["models"] if m["id"] == model]
+    assert held["routable"] is False and held["routable_reason"] == "review-pending"
 
 
 def test_near_external_decisions_never_inherit_private_chat_guarantees() -> None:
@@ -514,6 +548,9 @@ def test_near_ai_glm_53_flash_routes_only_from_gcp_gateways(
     ] == frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     assert provider_contracts.provider_model_available_from_gateway_region(
         "near-ai", "z-ai/glm-5.3-flash", gateway_region,
+    ) is available
+    assert provider_contracts.provider_model_available_from_gateway_region(
+        "near-ai", "levanto/sage2", gateway_region,
     ) is available
 
 

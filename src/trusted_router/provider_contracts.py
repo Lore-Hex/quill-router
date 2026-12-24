@@ -376,8 +376,8 @@ SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
-# Populate only after verifying the System One gateway image on each fleet.
-NEAR_SAGE2_REGIONS: frozenset[str] = frozenset()
+# QCP #1335 (5979cd74): NEAR System One is deployed only on the GCP fleet.
+NEAR_SAGE2_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 FIREWORKS_NATIVE_PROTOCOLS = {
     "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
     "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),

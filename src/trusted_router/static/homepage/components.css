@@ -167,7 +167,8 @@
 .trn li:first-child{padding-left:0}
 .trn-top{display:flex;align-items:center;justify-content:space-between;min-height:30px}
 .trn-badge{padding:4px 8px;border:1px solid var(--tr-color-privacy-verified-border);border-radius:0;background:var(--tr-color-privacy-verified-bg);color:var(--tr-color-privacy-verified-text);font:600 12px/1.2 var(--sans);letter-spacing:.06em;text-transform:uppercase}
-.trn h3{margin:18px 0 8px;font-family:var(--sans);font-size:21px;font-weight:550;line-height:1.25;letter-spacing:0}
+/* Room for two lines in every card, so the copy below lines up across the row. */
+.trn h3{min-height:2.5em;margin:18px 0 8px;font-family:var(--sans);font-size:21px;font-weight:550;line-height:1.25;letter-spacing:0}
 .page .trn h3 a{color:inherit;text-decoration:none}
 .page .trn h3 a:hover,.page .trn .trn-pair a{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
 .trn p{flex:1;margin:0 0 20px;color:var(--tr-color-text-tertiary);font-size:16px;line-height:1.5}

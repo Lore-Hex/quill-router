@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -39,6 +40,22 @@ _PUBLISHERS = {
     "minimax": "minimax",
     "qwen": "qwen",
 }
+
+# The model strip under the hero: each lab's current flagship, then two low-cost
+# models. The catalog has no release dates or flagship flag, so a person picks
+# the IDs; names come from the live catalog and unlisted models drop out.
+HERO_MODELS: tuple[str, ...] = (
+    "anthropic/claude-fable-5.2",
+    "openai/gpt-6.3-astra",
+    "google/gemini-4-argon",
+    "x-ai/grok-4.7",
+    "deepseek/deepseek-v4-pro-0813",
+    "z-ai/glm-5.4",
+    "moonshotai/kimi-k3.1-pro",
+    "minimax/minimax-m4",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+)
 
 
 @dataclass(frozen=True)
@@ -202,6 +219,29 @@ def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
     return cards if len(cards) >= NEWEST_MODELS_MIN_CARDS else []
 
 
+def _hero_model_name(name: str) -> str:
+    """Drop a leading "Lab: " and a trailing MMDD build date, which the strip has no room to explain."""
+    return re.sub(r" \d{4}$", "", name.split(": ", 1)[-1])
+
+
+def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
+    from trusted_router.dashboard import _BRAND_DISPLAY_NAMES
+
+    icons = publisher_icons()
+    models = []
+    for model_id in HERO_MODELS:
+        if model_id not in public_ids or model_id not in MODELS:
+            continue
+        publisher = model_id.split("/")[0]
+        models.append({
+            "id": model_id,
+            "lab": _BRAND_DISPLAY_NAMES.get(publisher, publisher),
+            "name": _hero_model_name(MODELS[model_id].name),
+            "icon": icons.get(publisher, "/static/homepage/mark.svg"),
+        })
+    return models
+
+
 def homepage_context(api_base_url: str) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
@@ -278,6 +318,9 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
         "newest_models": _newest_models(public_ids, datetime.now(UTC).date()),
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],
+
+
+        "hero_models": _hero_models(public_ids),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {
             "total": len(public_ids),

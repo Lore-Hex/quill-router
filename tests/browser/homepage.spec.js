@@ -76,6 +76,8 @@ const scenarios = () => {
     test.skip(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), "every card fits");
     await row.scrollIntoViewIfNeeded();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const copyTops = await section.locator("li p").evaluateAll((all) => all.map((el) => Math.round(el.getBoundingClientRect().top)));
+    expect(new Set(copyTops).size, "copy starts at one height on every card").toBe(1);
     const next = section.getByRole("button", { name: "More models" });
     const previous = section.getByRole("button", { name: "Previous models" });
     if (isMobile) {

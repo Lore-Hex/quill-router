@@ -960,7 +960,8 @@ PROVIDERS: dict[str, Provider] = {
             "This covers Private TEE routes, not NEAR AI's Incognito or Attested "
             "Third-Party routes (Cloud Terms section 7.2). ZDR covers content, "
             "not account, billing or operational metadata. Temporary prefix "
-            "caches in memory are separated by workspace."
+            "caches in memory are separated by workspace. These guarantees do not apply "
+            "to Sage 2, an Open decision model hosted by Levanto through NEAR AI."
         ),
         provider_policy_url="https://near.ai/",
         # Jasnah, Inc. d/b/a NEAR AI identifies itself as a Delaware
