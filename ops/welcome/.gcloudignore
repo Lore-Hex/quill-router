@@ -1,0 +1,17 @@
+*
+!.dockerignore
+!worker.py
+!handoff.py
+!connect_replies.py
+!cloud.py
+!mailing.py
+!reporting.py
+!source.py
+!test_welcome.py
+!test_handoff.py
+!test_cloud.py
+!Dockerfile
+!requirements.txt
+!requirements-test.txt
+!templates/
+!templates/email-*.html
