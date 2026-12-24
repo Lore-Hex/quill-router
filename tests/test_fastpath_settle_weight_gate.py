@@ -16928,11 +16928,23 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
         assert f'displayName: "{policy}"' in alerts, policy
     assert steps.count("python3 scripts/fastpath/settle_weight_gate.py") == steps.count(
         "python3 scripts/fastpath/settle_weight_gate.py --route heartbeat ") == 3
-    assert "comparison_day.py --of edge_heartbeat " in steps
+    # The counted day reads no line of one counted apart, as a heartbeat has none, and
+    # writes no file that the settle route's day writes.
+    (day,) = [b for b in blocks if "comparison_day.py" in b]
+    assert "--of edge_heartbeat " in day and "--apart" not in day and "heartbeats.log" in day
+    assert "heartbeat_apart" not in steps and "apart.txt" not in steps
+    def written(text: str) -> set[str]:
+        return set(re.findall(r" > ([a-z_]+[.](?:txt|log))\b", text))
+    assert written(settles) == {"settles.log", "nodes.txt", "served_raw.txt", "served.txt"}
+    assert written(steps) == {
+        "heartbeats.log", "heartbeat_nodes.txt", "heartbeat_served_raw.txt", "heartbeat_served.txt",
+    }
     # Both ends of the copy are there, and what holds for settles alone is not.
     assert steps.startswith("### 5. Steps of the weight\n") and "### 6. The way back" in steps
     assert "Hold weight `0` for an hour" in steps and steps.rstrip().endswith("on the release it has.")
-    for left_out in ("Materiality:", "Go on to step", "The route keeps its 24 s"):
+    for left_out in (
+        "Materiality:", "Go on to step", "The route keeps its 24 s", "Each settle that was counted apart must have its line",
+    ):
         assert left_out in settles and left_out not in steps
 
 
@@ -17003,6 +17015,8 @@ def test_a_heartbeat_that_the_edge_fails_or_answers_apart_stops_the_step(
     code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **hour)
     assert code == 4 and report is not None, (code, err)
     assert report["gates"][gate_name]["state"] == "stop"
+    # What it says of a heartbeat sends no one to a settle's lines.
+    assert report["gates"][gate_name]["reasons"] and "settle" not in json.dumps(report["gates"])
 
 
 @pytest.mark.parametrize("name", sorted(gate.ROUTES))

@@ -52,12 +52,16 @@ documentation:
     is the owner's retry, which the app marks with its
     billing.heartbeat_owner_retry line and the gateway asks again after; no
     policy reads an unmarked one, on this path or on Cloud Run's own, and the
-    deploy gate (scripts/deploy/assert_no_billing_5xx.sh) does. On
+    deploy gate (scripts/deploy/assert_no_billing_5xx.sh) does. Nor does a
+    policy read a heartbeat 5xx that Cloud Run itself answered on the direct
+    path (trusted-router-control-terminal-c1-backend): the Cloud Run part of
+    this one is of authorize, settle and refund. The deploy gate reads those
+    too. On
     trusted-router-control-terminal-c1-backend it reads only
     balancer-generated 5xx (jsonPayload.statusDetails other than
-    "response_sent_by_backend", such as a 504 backend_timeout), leaving
-    backend-sent answers to Cloud Run's policies so Cloud Run answers are
-    never paged twice. All log sources share this single policy and its
+    "response_sent_by_backend", such as a 504 backend_timeout), leaving a
+    settle's backend-sent answers to Cloud Run's policies so they are never
+    paged twice. All log sources share this single policy and its
     notification rate limit so a Cloud Run 5xx passed on by the edge pages
     once and not twice. Inspect Cloud Run request logs, load balancer request
     logs, Spanner transaction contention, and billing invariants. Do not

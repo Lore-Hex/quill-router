@@ -1695,13 +1695,14 @@ python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:
 
 It exits 0 only if every settle that arrived has its end, none differs (from
 ten minutes before the day to ten minutes after it), failed, answered, asked,
-or hit `passed.no_rules`, each that was counted apart has its
-line, every node that served within the day reported within ten minutes of
-serving, and `compared` is at least `least` (the larger of 1,000 and half the
-mean of the `--earlier` days). `apart.txt` has the authorization of each settle
-that was counted apart. It names a process whose totals stop without `last=1`:
-see in the node's journal what ended it, and if that was no settle's doing, say
-so with `--explained PROCESS`.
+or hit `passed.no_rules`, every node that served within the day reported
+within ten minutes of serving, and `compared` is at least `least` (the larger
+of 1,000 and half the mean of the `--earlier` days). It names a process whose
+totals stop without `last=1`: see in the node's journal what ended it, and if
+that was no settle's doing, say so with `--explained PROCESS`.
+
+Each settle that was counted apart must have its line too, and `apart.txt` has
+the authorization of each.
 
 Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`) only once:
@@ -1880,9 +1881,10 @@ for `infra/`, whatever else has or has not happened):
    the router's policy field `TR_FASTPATH_EDGE_HEARTBEATS` (step 2, which
    needs step 12's second marks and publishes nothing until its setting is
    on), and what watches the route (step 4, up to "Before applying"): the
-   comparison tool, the watchdog, the URL map script, the 5xx gate, the
-   alert, and both backends' request logs kept in full for what fails. These
-   read the map as it is today and as it will be.
+   comparison tool, the URL map script, the 5xx gate, the alert, and both
+   backends' request logs kept in full for what fails. These read the map as
+   it is today and as it will be. The watchdog has nothing to learn: no
+   monitor calls the heartbeat path.
 2. The route itself, at weight `0` (`infra/control_lb_url_map.tf` and
    `fastpath_edge_heartbeat_weight`; the rest of step 4). Merged only once
    the first change's deploy has ended in every region and its alert has been
@@ -1907,6 +1909,22 @@ names a release containing that code, the running process matches
 cat /opt/fastpath/release
 sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
 gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+```
+
+A node's two totals of heartbeats, its passes' and its comparison's, must also
+name one process, as a release from before #3884 (a9ddb48ee is one) does not:
+the reads of step 5 refuse its lines. This prints one id for each node, and
+exits nonzero if a node has two:
+
+```bash
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: " OR jsonPayload.MESSAGE:"metric=edge_heartbeats ")' \
+  --project=quill-cloud-proxy --freshness=5m --limit=1000 \
+  --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' |
+  awk '{ match($0, /process=[0-9a-f]+/); id = $1 " " substr($0, RSTART, RLENGTH) }
+    !(id in seen) { seen[id] = 1; print id; if (++n[$1] > 1) bad = 1 }
+    END { exit bad || !NR }') || exit 1
 ```
 
 ### 2. The router's policy fields
@@ -1963,7 +1981,7 @@ gcloud compute backend-services describe tr-fastpath-edge-backend --global --pro
 
 Both are a minute (`1min`, `60`).
 
-### 4. The watchdog, the URL map script, alerts, and the zero-weight route
+### 4. The URL map script, alerts, and the zero-weight route
 
 Deploy the control-plane scripts that read the split heartbeat route and edge
 heartbeat 5xx before applying the split URL map:
@@ -1971,8 +1989,6 @@ heartbeat 5xx before applying the split URL map:
 - `scripts/fastpath/comparison_day.py` (`--of edge_heartbeat` reads the
   edge's heartbeat totals and diff lines) and
   `scripts/fastpath/settle_weight_gate.py` (`--route heartbeat`).
-- `scripts/deploy/watchdog.py` (reads both sides of the heartbeat split in
-  `us-central1` from the live URL map and `infra/`).
 - `scripts/deploy/service_surface_url_map.py` (preserves live settle and
   heartbeat split rules verbatim once applied while keeping the existing map
   between merge and apply).
@@ -2054,7 +2070,7 @@ this checkout, less the parts that hold for settles alone:
   awk '
     /^## / { on = 0 }
     /^### 5\. Steps of the weight$/ { on = 1 }
-    /^Materiality: / || /^Go on to step 11 / || /^- \*\*The route keeps its 24 s/ { cut = 1 }
+    /^Materiality: / || /^Each settle that was counted apart / || /^- \*\*The route keeps its 24 s/ { cut = 1 }
     /^Hold weight `0` for an hour/ || /^### / { cut = 0 }
     on && !cut' docs/runbooks/fastpath-deploy.md |
     sed -e 's/settle/heartbeat/g' -e 's/Settle/Heartbeat/g' -e 's/SETTLE/HEARTBEAT/g' \
@@ -2062,15 +2078,21 @@ this checkout, less the parts that hold for settles alone:
       -e 's/TR Gateway: heartbeat/TR Gateway: settle/g' \
       -e 's/heartbeat_weight_gate\.py/settle_weight_gate.py/g' \
       -e 's#python3 scripts/fastpath/settle_weight_gate\.py#& --route heartbeat#' \
-      -e 's/--of heartbeat /--of edge_heartbeat /' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
+      -e 's/--of heartbeat /--of edge_heartbeat /' \
+      -e 's/that was counted apart or that differs/that differs/' \
+      -e 's/ OR jsonPayload\.MESSAGE=~"(\^| )fastpath\[\.\]heartbeat_apart "//' \
+      -e 's/ --apart apart\.txt//' -e 's/nodes\.txt/heartbeat_nodes.txt/g' \
+      -e 's/served\.txt/heartbeat_served.txt/g' \
+      -e 's/served_raw\.txt/heartbeat_served_raw.txt/g' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     test -s "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     mv "$HOME/.tr-heartbeat-weight/steps.md.tmp" "$HOME/.tr-heartbeat-weight/steps.md"
 ) || exit 1
 ```
 
-Follow that file. Its state is in `$HOME/.tr-heartbeat-weight`, so the two
-routes' reads do not touch each other's, and at most one of the two weights
-changes in an hour: a step of either needs the other route's last hour met.
+Follow that file. Its state is in `$HOME/.tr-heartbeat-weight`, and the files
+that its counted day writes beside it have names of their own, so the two
+routes' reads do not touch each other's. At most one of the two weights changes
+in an hour: a step of either needs the other route's last hour met.
 
 What is left out of it, for this route:
 
@@ -2084,7 +2106,7 @@ What is left out of it, for this route:
   either path.
 - **What the comparison counts apart.** A heartbeat that differs has a line
   (`fastpath.heartbeat_differs`); one counted apart has none, so the counted
-  day writes no `apart.txt` to look up. An owner's own refusal
+  day has no list of them to look up (section 8.1 of the design). An owner's own refusal
   (`owner_refused`), a retry (`owner_retry`, `retry`), a row that changed in
   between (`row_changed`) and no answer from Python (`unanswered`) are no
   differences; `gap.*`, `failed.*`, `answered`, `asked.*` and

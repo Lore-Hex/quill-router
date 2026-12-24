@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, get_args
 
@@ -1561,12 +1562,13 @@ def _run_cutoff_relative_edge_gate(
 
     stub = tmp_path / "bin"
     stub.mkdir()
-    stub_gcloud = r"""#!/usr/bin/env python3
+    stub_gcloud = r"""
 import datetime as dt, json, os, re, sys
 from pathlib import Path
 
 sys.path.insert(0, os.environ["REPO_ROOT"])
 from scripts.deploy.billing_5xx_lease_headroom import parse_timestamp_ns
+from tests.test_logging_sampling import matches
 
 query = sys.argv[3]
 stub_dir = Path(os.environ["STUB_DIR"])
@@ -1592,6 +1594,10 @@ def fmt_ns(ns: int) -> str:
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
 
 def emit_items(items: list[list[object]], *, require_after_cutoff: bool = False) -> None:
+    if 'resource.type="http_load_balancer"' in query:
+        # What the read asks for is what it gets; its times are looked at below.
+        asked = "\n".join(line for line in query.splitlines() if not line.startswith("timestamp"))
+        items = [item for item in items if matches(asked, item[1])]
     out = []
     for offset_ns, entry in items:
         assert isinstance(offset_ns, int) and isinstance(entry, dict)
@@ -1628,7 +1634,7 @@ elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
 else:
     raise SystemExit(f"unexpected query: {query}")
 """
-    (stub / "gcloud").write_text(stub_gcloud, encoding="utf-8")
+    (stub / "gcloud").write_text(f"#!{sys.executable}\n{stub_gcloud}", encoding="utf-8")
     (stub / "gcloud").chmod(0o755)
     (stub / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     (stub / "sleep").chmod(0o755)
@@ -2232,3 +2238,24 @@ def test_gate_counts_edge_heartbeat_5xx_end_to_end(tmp_path: Path) -> None:
         lines=[(30_000_000, _owner_retry_line_entry(TRACE))],
     )
     assert rel_marked.returncode == 0, rel_marked.stdout + rel_marked.stderr
+
+    # A heartbeat that went straight to Cloud Run after the cutoff may be whose
+    # answer that is, so it does not excuse the edge's: alone it does.
+    edge_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend", latency="0.400s",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, revision="trusted-router-01999-old", latency="0.080s",
+    )
+    direct_502 = _edge_lb_log(
+        502, "/internal/gateway/heartbeat", trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    for name, concurrent, code in (("alone", [], 0), ("beside_direct", [(50_000_000, direct_502)], 1)):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        done = _run_cutoff_relative_edge_gate(
+            case_dir, edge=[(-10_000_000, edge_502)], edge_cr=[(60_000_000, old_cr_502)], edge_overlap=concurrent,
+        )
+        assert done.returncode == code, (name, done.stdout + done.stderr)
+        assert ("edge own: 1" in done.stdout) == bool(code), (name, done.stdout)

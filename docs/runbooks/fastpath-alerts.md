@@ -908,7 +908,7 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   totals line alone.
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND jsonPayload.MESSAGE=~"^fastpath([.]heartbeat_differs| edge heartbeats)"' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```

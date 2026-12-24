@@ -2293,7 +2293,7 @@ def _evaluate_comparison(compare: CompareSummary) -> dict[str, Any]:
     if compare.differs_delta > 0:
         reasons.append(f"compare differs grew by {compare.differs_delta}")
     if compare.differs_lines > 0:
-        reasons.append(f"compare has {compare.differs_lines} fastpath.settle_differs lines in span")
+        reasons.append(f"compare has {compare.differs_lines} lines of a difference in span")
     return {
         "state": "stop" if reasons else "met",
         "reasons": reasons,
