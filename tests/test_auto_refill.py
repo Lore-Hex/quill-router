@@ -445,6 +445,7 @@ def test_payment_intent_succeeded_webhook_credits_workspace(
             "data": {
                 "object": {
                     "id": "pi_test_xyz",
+                    "currency": "usd",
                     "amount": 2000,
                     "customer": "cus_test_123",
                     "payment_method": "pm_test_456",
@@ -616,6 +617,7 @@ def test_auto_refill_exits_band_after_successful_credit(
                 "data": {
                     "object": {
                         "id": "pi_band_1",
+                        "currency": "usd",
                         "metadata": {
                             "workspace_id": configured_workspace,
                             "auto_refill": "true",
@@ -892,6 +894,7 @@ def test_a_late_auto_refill_success_keeps_the_owners_current_card(configured_wor
         "data": {
             "object": {
                 "id": "pi_late",
+                "currency": "usd",
                 "amount": 2000,
                 "customer": "cus_test_123",
                 "payment_method": "pm_older",
