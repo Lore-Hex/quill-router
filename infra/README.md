@@ -237,7 +237,7 @@ terraform -chdir=infra validate
 ## After an apply
 
 A metric-absence condition watches only a series it has seen since its policy
-was created or last changed. Four policies have one:
+was created or last changed. These policies have one:
 
 - `google_monitoring_alert_policy.dns_reconciler_stalled`
   (`dns_reconciler_alerts.tf`), on the metric `dns_reconciler_pass_completed`;
@@ -248,7 +248,10 @@ was created or last changed. Four policies have one:
   `google_logging_metric.fastpath_fleet_audit_summary`;
 - `google_monitoring_alert_policy.fastpath_record_compare_absent`
   (`fastpath_alerts.tf`), on the metric of
-  `google_logging_metric.fastpath_record_compare_window`.
+  `google_logging_metric.fastpath_record_compare_window`;
+- `google_monitoring_alert_policy.fastpath_compared_absent`
+  (`fastpath_alerts.tf`), one for settles and one for heartbeats, on the metrics
+  of `google_logging_metric.fastpath_compared`.
 
 If the DNS reconciler job, or what another of them watches, is already stalled
 when an apply creates or edits its policy, the policy stays silent until the job

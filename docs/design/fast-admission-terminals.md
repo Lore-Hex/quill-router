@@ -57,9 +57,10 @@ in either order, and a switch can move between them at any time.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
     gate and, since 2026-12-18, two for each step that cuts over: its first
-    two sizes in one day, then everyone in the next. Until then it was real
-    growth alone, a week at each, with a load test only before a customer who
-    would triple our traffic.
+    two sizes in one day, then everyone in the next. From step 11 on a window
+    of the standing comparison takes the place of each day (§8.1). Until
+    2026-12-12 it was real growth alone, a week at each, with a load test only
+    before a customer who would triple our traffic.
 12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
     rollout gate uses counts as ours.
 
@@ -2154,6 +2155,31 @@ path answering and writing; the first two sizes, at which such a fault
 reaches one workspace, then a tenth, with the way back a switch; the daily
 check of the lease's books against the rows (§9), for every settle that
 reached the lease; and §4.6's pages.
+
+#### The standing comparison
+
+A comparison on a route that carries everything runs for as long as the route
+does, so since 2026-12-24 it is watched all the time, by two alerts
+(`infra/fastpath_alerts.tf`): one for each difference, and one for two hours in
+which nothing was compared. From step 11 on, a gate or a size is read over a
+window that ends when it is read, in place of a day of its own:
+
+- **It begins** at the last of these: every node and router that can serve has
+  the code that is compared, as the gate names it; the cause of the last
+  difference is mended there; and, for a size, the size began.
+- **It is long enough** once it has four hours in a row and the numbers that a
+  day needs: a thousand compared at a gate; at a size, a thousand served by the
+  new path and ten of its hundredth compared. A gate needs no share of an
+  earlier day's number.
+- **It counts** by the rest of the rules of a day below: every process's totals,
+  an end for each request that arrived, no difference, nothing paged.
+
+A release that changes nothing on the path compared, or a node replaced, starts
+nothing again. What a window gives up is the hours of the day that are not in
+it. A fault that only those show is seen after the step and not before it: by
+the alert, at a size, with the same way back. The step that uses a window first
+gives its reader one (`scripts/fastpath/comparison_day.py` reads a gate's day);
+until then its runbook's text says a day.
 
 #### A day that counts
 

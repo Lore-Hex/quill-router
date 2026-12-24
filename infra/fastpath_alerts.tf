@@ -616,3 +616,130 @@ resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
 
   notification_channels = local.fastpath_alert_channels
 }
+
+# The edge's heartbeat comparison difference line (heartbeat_compare.go logDiff
+# and logOwnerDiff), written and matched as the settle's above. Step 13's
+# comparison and step 14's reference hundredth must have none.
+locals {
+  fastpath_heartbeat_differs_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \"",
+    "severity>=ERROR",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_heartbeat_differs" {
+  project     = local.gcp_project_id
+  name        = "fastpath_heartbeat_differs"
+  description = "A fast path node wrote a fastpath.heartbeat_differs line (docs/design/fast-admission-terminals.md section 8.1)."
+  filter      = local.fastpath_heartbeat_differs_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: heartbeat_differs"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  conditions {
+    display_name = "A fast path node wrote a fastpath.heartbeat_differs line"
+    condition_matched_log {
+      filter = local.fastpath_heartbeat_differs_filter
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "300s"
+    }
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line; the line names the authorization, the heartbeat's sequence, what differed and both answers. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# That the two comparisons go on. A node writes the period's counts once a
+# minute (settle.go flush, heartbeat.go snapshot), with "same" or "differs"
+# among the ends of a minute in which it compared one. No such minute on any
+# node for two hours is no comparison: one that is silent has no difference
+# either, so without this the two policies above say nothing by saying nothing.
+# Each is on while its route sends everything through the edge
+# (fastpath_edge_backend.tf). At a smaller weight whole hours can pass with
+# nothing to compare, and the step's own hourly reads stand in for it.
+locals {
+  fastpath_compared = {
+    settle    = { line = "settles", on = local.fastpath_edge_settle_weight == 100 }
+    heartbeat = { line = "heartbeats", on = local.fastpath_edge_heartbeat_weight == 100 }
+  }
+}
+
+resource "google_logging_metric" "fastpath_compared" {
+  for_each    = local.fastpath_compared
+  project     = local.gcp_project_id
+  name        = "fastpath_${each.key}_compared"
+  description = "A minute in which a fast path node compared a ${each.key} with Python's (docs/design/fast-admission-terminals.md section 8.1)."
+  filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE=~\"^fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
+  ])
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
+  for_each     = local.fastpath_compared
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: no ${each.key} compared"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = each.value.on
+
+  conditions {
+    display_name = "No fast path node compared a ${each.key} for two hours"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\"",
+      ])
+      duration = "7200s"
+
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "No fast path node has compared a ${each.key} with Python's for two hours, so a wrong one would raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}

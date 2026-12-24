@@ -1,0 +1,106 @@
+"""The alerts that watch the edge's comparisons all the time
+(infra/fastpath_alerts.tf; docs/design/fast-admission-terminals.md section 8.1,
+"The standing comparison"), held to the lines that the Go code writes."""
+
+import json
+import re
+
+import pytest
+
+from tests.test_fastpath_alerts import POLICIES, _read, _resource, _tf
+from tests.test_logging_sampling import EXCLUSIONS, _filter, journal, matches, matches_either_way
+
+RUNBOOK = _read("docs", "runbooks", "fastpath-alerts.md")
+LOG, UNIT = "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"", 'labels.unit="fastpath.service"'
+KINDS = {"settle": "settles", "heartbeat": "heartbeats"}
+
+
+def _joined(block: str, name: str) -> list[str]:
+    """The parts of a filter as Cloud Logging gets them."""
+    found = re.search(rf'{name}\s*= join\(" AND ", \[\n(.*?)\n\s+\]\)', block, re.S)
+    assert found
+    parts = [json.loads(line.strip().rstrip(",")) for line in found[1].splitlines()]
+    return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
+
+
+def _minute(what: str, ends: dict[str, int]) -> str:
+    """A node's minute line, by the format that the Go code has for it."""
+    go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
+    (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
+    words = {"arrived": str(sum(ends.values())), "answered": "0", "ends": json.dumps(ends, separators=(",", ":"))}
+    return re.sub(r"(\w+)=%[ds]", lambda m: f"{m[1]}={words.get(m[1], json.dumps({'same': 7}, separators=(',', ':')))}", form)
+
+
+def test_each_heartbeat_difference_pages() -> None:
+    compare = _read("fastpath", "internal", "edge", "heartbeat_compare.go")
+    assert len(re.findall(r'"fastpath\.heartbeat_differs authorization_id=%s seq=%d what=%s ', compare)) == 2
+    service = _read("fastpath", "internal", "service", "service.go")
+    config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
+    assert config and "LogDiff: func(line string) { writeError(alertOutput, line) }," in config[1]
+
+    tf = _tf(POLICIES)
+    parts = _joined(tf, "fastpath_heartbeat_differs_filter")
+    assert parts == [LOG, UNIT, 'jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs "', "severity>=ERROR"]
+    query, said = " AND ".join(parts), "fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=seq edge_status=200"
+    line = journal(said, severity="ERROR")
+    assert matches(query, line)
+    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+    for other in (journal(said), journal(said, unit="other.service", severity="ERROR"),
+                  journal(said.replace("differs", "differs_more", 1), severity="ERROR"),
+                  journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
+        assert not matches(query, other), other
+
+    # All but the names and the words are the settle's.
+    for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
+        mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
+                     for what in ("heartbeat", "settle"))
+        assert mine.replace("heartbeat", "settle") == its
+
+
+@pytest.mark.parametrize(("kind", "what"), KINDS.items())
+def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> None:
+    tf = _tf(POLICIES)
+    block = _resource(tf, "google_logging_metric", "fastpath_compared")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", block, re.M)
+    assert re.search(r'^  name\s+= "fastpath_\$\{each\.key\}_compared"$', block, re.M)
+    assert re.search(rf'^    {kind}\s+= \{{ line = "{what}", on = local\.fastpath_edge_{kind}_weight == 100 \}}$', tf, re.M)
+    parts = _joined(block, "filter")
+    assert parts[:2] == [LOG, UNIT] and len(parts) == 3
+    query = " AND ".join(parts).replace("${each.value.line}", what)
+    for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 1}, True), ({"same": 120}, True),
+                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
+        assert matches(query, journal(_minute(what, ends))) is counted, ends
+    other = next(word for word in KINDS.values() if word != what)
+    assert not matches(query, journal(_minute(other, {"same": 1})))
+    assert not matches(query, journal(f'fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
+    line = journal(_minute(what, {"same": 1}))
+    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+
+
+def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything() -> None:
+    policy = _resource(_tf(POLICIES), "google_monitoring_alert_policy", "fastpath_compared_absent")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", policy, re.M)
+    assert re.search(r"^  enabled\s+= each\.value\.on$", policy, re.M)
+    condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
+    assert condition and policy.count("conditions {") == 1
+    assert re.sub(r"\s+", " ", condition[1]).strip() == (
+        'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
+        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
+        ' duration = "7200s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
+        ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
+    )
+    assert "notification_channels = local.fastpath_alert_channels" in policy
+    assert 'display_name = "TR Fast path: no ${each.key} compared"' in policy
+
+
+def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
+    listed = " ".join(RUNBOOK.split("\n## ")[0].split())
+    for name in ("heartbeat_differs", "no settle compared", "no heartbeat compared"):
+        assert f"**TR Fast path: {name}**" in listed, name
+    for heading in ("Edge heartbeat differences (`heartbeat_differs`)", "Nothing compared"):
+        assert RUNBOOK.count(f"\n## {heading}\n") == 1
+    section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
+    (query,) = re.findall(r"gcloud logging read '([^']*)'", section)
+    for what in KINDS.values():
+        assert matches(query, journal(_minute(what, {})))
+        assert not matches(query, journal(f"fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))
