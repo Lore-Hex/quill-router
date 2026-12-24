@@ -163,9 +163,10 @@ CREATE INDEX IF NOT EXISTS auction_offers_by_owner
 -- for every unit: open (in the book), granted (matched to a provider), done
 -- (delivered), and the rest closed unfilled. charged can never pass the hold
 -- taken at entry, and is nothing until some of the order's work is done.
--- api_key_hash is the lookup hash of the API key that placed the order, or ''
--- when none was given. It is kept for the buyer's usage record, and the gateway
--- can cancel an order only for this key; no rule of the auction reads it.
+-- api_key_hash is the hash of the API key that placed the order (its store id,
+-- not its lookup hash), or '' when none was given. No matching rule reads it; the
+-- ledger worker holds an order whose hold is named key-hold:<order_id> against
+-- that key's limits, and the gateway can cancel an order only for this key.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,
@@ -494,6 +495,31 @@ CREATE OR REPLACE TRIGGER auction_ledger_outbox_only_marked_applied
 CREATE OR REPLACE TRIGGER auction_ledger_outbox_never_emptied
     BEFORE TRUNCATE ON auction_ledger_outbox
     FOR EACH STATEMENT EXECUTE FUNCTION auction_ledger_outbox_refuse_change();
+
+-- A release is named after its order's hold (book._RELEASE_NAME_SQL): an
+-- order held against its key (key-hold:<order_id>) is released as
+-- key-release:<order_id>. A book that predates key holds names every release
+-- release:<order_id>; refusing that name for a keyed order makes such a book
+-- fail its cancel or expiry loudly, rather than write a release that a worker
+-- predating key holds would apply without closing the key side.
+CREATE OR REPLACE FUNCTION auction_ledger_outbox_release_names_its_hold() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.idempotency_key = 'release:' || NEW.order_id AND EXISTS (
+        SELECT 1 FROM auction_ledger_outbox h
+        WHERE h.idempotency_key = 'key-hold:' || NEW.order_id
+    ) THEN
+        RAISE EXCEPTION 'an order held against its key is released as key-release:<order_id>'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_ledger_outbox_release_names_its_hold
+    BEFORE INSERT ON auction_ledger_outbox
+    FOR EACH ROW WHEN (NEW.kind = 'release')
+    EXECUTE FUNCTION auction_ledger_outbox_release_names_its_hold();
 
 CREATE UNIQUE INDEX IF NOT EXISTS auction_ledger_outbox_one_charge_per_grant
     ON auction_ledger_outbox (grant_id)

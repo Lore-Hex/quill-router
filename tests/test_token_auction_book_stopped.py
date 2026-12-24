@@ -108,6 +108,9 @@ _EXEMPT_BOOK_METHODS: frozenset[str] = frozenset(
         "get_offer",
         "get_round",
         "get_grant",
+        # Read only: whether the exchange database has the key-hold trigger.
+        # Placement asks again, after _require_running, in its transaction.
+        "key_holds_ready",
         "list_order_grants",
         "list_order_outbox",
         "ready_orders",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import json
 import logging
@@ -60,6 +61,7 @@ from trusted_router.token_auction.book import (
     AuctionBook,
     ConflictError,
     Grant,
+    KeyHoldUnavailable,
     NotFoundError,
     Order,
     OutboxKind,
@@ -268,8 +270,8 @@ def _sample_order(
     api_key_hash: str = "key-hash",
 ) -> Order:
     now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
-    if status is OrderStatus.CANCELED:
-        state = OrderState(status=OrderStatus.CANCELED, quantity=2, open=0, granted=0, done=0)
+    if status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+        state = OrderState(status=status, quantity=2, open=0, granted=0, done=0)
     else:
         state = OrderState(status=status, quantity=2, open=2, granted=0, done=0)
     return Order(
@@ -6531,3 +6533,155 @@ def test_pg_route_register_order_instant_and_e2e_claim_settle_at_buyers_limit(
         for rec in caplog.records
     )
     assert all(sentinel_detail not in rec.getMessage() for rec in caplog.records)
+
+
+def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With key budgets on, a key with limits may order. When the order's
+    hold was refused and the key's limits explain it, the buyer gets the
+    key-limit answer; otherwise the rejected order goes back as it is."""
+
+    class _Desk:
+        status = OrderStatus.NEW
+        ready = True
+        unavailable = False
+        key_limits: list[bool] = []
+
+        def key_holds_ready(self) -> bool:
+            return self.ready
+
+        def register_order(self, **kwargs: Any) -> RegisteredOrder:
+            self.key_limits.append(kwargs["key_limits"])
+            if self.unavailable:
+                raise KeyHoldUnavailable("this order cannot be held against its key's limits")
+            return RegisteredOrder(
+                order=_sample_order(
+                    order_id=kwargs["order_id"], owner=kwargs["owner"], status=self.status
+                ),
+                created=True,
+            )
+
+    desk = _Desk()
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
+    settings = _make_settings(
+        auction_enabled=True,
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+        auction_key_budgets=True,
+    )
+    client = TestClient(create_app(settings, init_observability=False))
+
+    def post(lookup_hash: str, order_id: str) -> Any:
+        return client.post(
+            "/internal/gateway/auction/orders/register",
+            headers=_headers(),
+            json={
+                "order_id": order_id,
+                "batch_id": f"batch-{order_id}",
+                "api_key_lookup_hash": lookup_hash,
+                "grade": "advanced",
+                "limit_bps": 10_000,
+                "lifetime_seconds": 3600,
+                "on_deadline": "spot",
+                "requests": [[1000, 200]],
+            },
+        )
+
+    _, life = _seed_workspace_and_key(
+        user_id="u-kb1", email="kb1@example.com", ws_name="ws-kb1", limit_microdollars=500_000
+    )
+    assert post(life.lookup_hash, "ord-kb-fits").json()["data"]["status"] == "new"
+
+    # The sample order's hold is $0.10. Rejected, with the room to explain it:
+    desk.status = OrderStatus.REJECTED
+    resp = post(life.lookup_hash, "ord-kb-room")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+    STORE.api_keys.add_usage(life.hash, 450_000, is_byok=False)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-life"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
+    assert "$0.10" in err["message"] and "$0.05" in err["message"]
+    assert "Nothing was charged" in err["message"]
+    STORE.api_keys.add_usage(life.hash, 49_999, is_byok=False)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-cent"), 403, ErrorType.KEY_LIMIT_EXCEEDED)
+    assert "$0.000001" in err["message"]
+
+    _, daily = _seed_workspace_and_key(
+        user_id="u-kb2", email="kb2@example.com", ws_name="ws-kb2", limit_daily_microdollars=60_000
+    )
+    resp = post(daily.lookup_hash, "ord-kb-daily")
+    err = _assert_typed_error(resp, 429, ErrorType.KEY_WINDOW_LIMIT_EXCEEDED)
+    assert "daily" in err["message"] and "$0.06" in err["message"]
+    assert int(resp.headers["retry-after"]) > 0
+
+    # The explanation reads the key's limits as they are now: a limit
+    # removed after registration read the key explains nothing.
+    removed = STORE.get_key_by_hash(life.hash)
+    assert removed is not None
+    real_get = InMemoryStore.get_key_by_hash
+
+    def limit_removed(self: Any, key_hash: str) -> Any:
+        found = real_get(self, key_hash)
+        return dataclasses.replace(found, limit_microdollars=None) if found is not None else None
+
+    monkeypatch.setattr(InMemoryStore, "get_key_by_hash", limit_removed)
+    resp = post(life.lookup_hash, "ord-kb-removed")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+    monkeypatch.undo()
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: desk)
+
+    # Alert-only windows and keys without limits never explain a refusal.
+    _, alert = _seed_workspace_and_key(
+        user_id="u-kb3",
+        email="kb3@example.com",
+        ws_name="ws-kb3",
+        limit_daily_microdollars=1,
+        budget_alert_only=True,
+    )
+    _, free = _seed_workspace_and_key(user_id="u-kb4", email="kb4@example.com", ws_name="ws-kb4")
+    for key, order_id in ((alert, "ord-kb-alert"), (free, "ord-kb-free")):
+        resp = post(key.lookup_hash, order_id)
+        assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # The explanation is only that: a usage read that fails leaves the
+    # rejected order as the answer.
+    def unreadable(_self: Any, _key_hash: str, **_kw: Any) -> Any:
+        raise RuntimeError("configured tr_key_limit usage shard set is incomplete")
+
+    monkeypatch.setattr(InMemoryStore, "typed_key_usage", unreadable)
+    resp = post(life.lookup_hash, "ord-kb-unread")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # Until the exchange database has the guard key holds need, a key with
+    # limits is refused as with the setting off; a key without limits orders.
+    desk.ready = False
+    desk.status = OrderStatus.NEW
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-unready"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert post(free.lookup_hash, "ord-kb-unready-free").json()["data"]["status"] == "new"
+
+    # The book is told which orders must be held against their key's limits,
+    # and refuses one it cannot hold so (the trigger changed after the
+    # readiness check): the same answer as the setting off.
+    assert desk.key_limits[0] is True and desk.key_limits[-1] is False
+    desk.ready = True
+    desk.unavailable = True
+    _assert_typed_error(post(life.lookup_hash, "ord-kb-race"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+
+    # A key with limits on several counter shards is not held
+    # (pool_budget.holdable), window limits alone included, and the buyer is
+    # told so before any order; a key without limits on several orders.
+    desk.unavailable = False
+    placed = len(desk.key_limits)
+    from trusted_router.routes.internal import auction as route_mod
+
+    real_lookup = route_mod._lookup_buyer_key
+
+    def split(lookup_hash: str) -> Any:
+        return dataclasses.replace(real_lookup(lookup_hash), usage_shard_count=2)
+
+    monkeypatch.setattr(route_mod, "_lookup_buyer_key", split)
+    err = _assert_typed_error(post(life.lookup_hash, "ord-kb-split"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert "several counters" in err["message"]
+    _assert_typed_error(post(daily.lookup_hash, "ord-kb-split-daily"), 403, ERROR_TYPE_POOL_KEY_CAPPED)
+    assert len(desk.key_limits) == placed
+    assert post(free.lookup_hash, "ord-kb-split-free").json()["data"]["status"] == "new"
