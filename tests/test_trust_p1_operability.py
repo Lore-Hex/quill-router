@@ -2156,8 +2156,10 @@ def test_only_a_redeemed_gift_card_has_a_recipient() -> None:
 
 def test_the_backfill_never_writes_a_gift_cards_payment() -> None:
     """The scan knows a gift from its payment in the ledger. Taken out of there
-    in between, it is a payment without credit: no evidence writes it back."""
+    in between, it is a payment without credit: no evidence writes it back, not
+    even the marker that the redemption left."""
     store, database, workspace_id = _spanner_workspace()
+    store._write_entity("stripe_event", "gift_card:pi_gift", {"created_at": "2026-09-05T00:00:00Z"})
     scan = scan_stripe_responses(
         payment_intents=[_gift_payment()], refunds=(), disputes=(), recorded_at=NOW,
         crediting_events={"pi_gift": ("evt_checkout",)}, recipients={"pi_gift": workspace_id},
