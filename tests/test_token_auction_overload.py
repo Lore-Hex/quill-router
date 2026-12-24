@@ -2007,7 +2007,7 @@ def _make_watch(
     )
 
 
-@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account:out_of_credit")])
+@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account:out_of_credit"), (422, "provider_account: rejected")])
 def test_postpaid_provider_cooldown_and_alerts(
     env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, status: int, detail: str,
 ) -> None:

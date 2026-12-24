@@ -43,9 +43,8 @@ def pause_cause(conn: psycopg.Connection[Any], offer_id: str) -> PauseCause | No
     period (the row the overload watch writes in the pausing transaction), or None.
 
     Only the alert uses it, so it never raises: it reads in a savepoint, and a
-    read that fails or a row it cannot parse (or that names a status outside
-    100-599) gives None, leaving the pause that
-    is being committed as it is.
+    read that fails, a row it cannot parse or a status outside 100-599 gives
+    None, leaving the pause that is being committed as it is.
     """
     try:
         with conn.transaction():
