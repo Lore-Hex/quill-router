@@ -273,6 +273,37 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
         monkeypatch.setenv(name, "false")
 
 
+def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever is marked when it is done in a hurry, a router starts with what
+    the runbook says to set."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    [text] = re.findall(r"^To stop, set (`TR_FASTPATH_SETTLE_MARK_WORKSPACES`.*?), in `scripts/deploy/fastpath_lists\.sh`",
+                        runbook, re.M | re.S)
+    lists, percents = text.split('`""`, and')
+    stopped = {name: "" for name in re.findall(r"`(TR_\w+)`", lists)}
+    stopped |= {name: "0" for name in re.findall(r"`(TR_\w+)`", percents)}
+    assert set(stopped) == {f"TR_FASTPATH_{of}_MARK_{what}" for of in ("SETTLE", "HEARTBEAT") for what in ("WORKSPACES", "PERCENT")}
+    for name in list(os.environ):
+        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
+            monkeypatch.delenv(name)
+    for name, value in _every_region().items():
+        monkeypatch.setenv(name, value)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        monkeypatch.setenv(name, "true")
+    marked = {"TR_FASTPATH_SETTLE_MARK_WORKSPACES": "", "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+              "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"}
+
+    def start(values: dict[str, str]) -> None:
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
+        Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+
+    start(marked)
+    start(stopped)
+    with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
+        start({**stopped, "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"})
+
+
 def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:
     """The settle drain's worker is deployed after the routers, and copies the
     marks from a serving router in one spelling alone

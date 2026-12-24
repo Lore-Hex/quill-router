@@ -2932,8 +2932,11 @@ is not a day that counts:
 
 ### Stopping, and going back
 
-To stop, set the list to `""` and the percent to `"0"` in
-`scripts/deploy/fastpath_lists.sh` and deploy every region. New requests are
+To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
+`TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` to `""`, and
+`TR_FASTPATH_SETTLE_MARK_PERCENT` and `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` to
+`"0"`, in `scripts/deploy/fastpath_lists.sh` and deploy every region: a router
+does not start with a heartbeat's mark where settles have none. New requests are
 Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
 new path, and it is all that is done in a hurry.

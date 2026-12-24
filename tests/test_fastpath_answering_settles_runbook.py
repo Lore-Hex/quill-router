@@ -145,7 +145,10 @@ def _a_day(
                 served.append(f"{instance} {_iso(at)}\n")
     (tmp_path / "settles.log").write_text("".join(lines), encoding="utf-8")
     (tmp_path / "served.txt").write_text("".join(served), encoding="utf-8")
-    passes = [_pass_total(process, start - 60 * MINUTE) for process in ("aa11", "bb22")]
+    passes = [
+        _pass_total(process, start - 60 * MINUTE, at)
+        for at in range(start - 10 * MINUTE, end + 10 * MINUTE, 5 * MINUTE) for process in ("aa11", "bb22")
+    ]
     (tmp_path / "passes.log").write_text("".join(passes), encoding="utf-8")
 
 
@@ -195,10 +198,10 @@ def test_a_size_fails_and_passes_on_what_the_text_says(
     assert got == code, found
 
 
-def _pass_total(process: str, started: int) -> str:
+def _pass_total(process: str, started: int, at: int) -> str:
     return (
         f"2026/12/26 14:00:00 fastpath edge settle pass total: process={process} started_ms={started} "
-        f'last=0 at_ms={started} totals={{"passes":0}}\n'
+        f'last=0 at_ms={at} totals={{"passes":0}}\n'
     )
 
 
@@ -207,23 +210,24 @@ def test_a_process_that_ended_before_its_first_totals_fails_the_size(tmp_path: P
     start, end = _written_day()
     _a_day(tmp_path, start, end)
     with (tmp_path / "passes.log").open("a", encoding="utf-8") as passes:
-        passes.write(_pass_total("cc33", start + 20 * MINUTE))
+        passes.write(_pass_total("cc33", start + 20 * MINUTE, start + 20 * MINUTE))
     code, found = _read_the_size(tmp_path)
     assert code == 1
     assert found["first_of_them"] == [
-        f"process cc33 passed settles and has no totals by {start + 30 * MINUTE}"
+        f"process cc33 has no totals within ten minutes of {start + 20 * MINUTE}"
     ]
 
 
 def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(tmp_path: Path) -> None:
-    """From ten minutes before S, since one that served at S may have ended
-    before its next line. A read that failed, or that reached its limit and has
+    """As the totals are, from ten minutes before S, since one that served at S
+    may have ended before its next line. A read that failed, or that reached its limit and has
     only the newest lines, stops the commands."""
     block = _block("fastpath edge settle pass total: ")
     start, end = _written_day()
     [first] = re.findall(r'timestamp>="([^"]+)"', block)
     [last] = re.findall(r'timestamp<"([^"]+)"', block)
-    assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (start - 10 * MINUTE, end)
+    assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (
+        start - 10 * MINUTE, end + 10 * MINUTE)
 
     [limit] = re.findall(r"--limit=(\d+)", block)
     block = block.replace(limit, "3")
