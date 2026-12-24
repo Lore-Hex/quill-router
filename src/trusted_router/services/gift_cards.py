@@ -27,6 +27,7 @@ from trusted_router.config import Settings
 from trusted_router.errors import assert_workspace_billing_active
 from trusted_router.gift_catalog import PATH, VALUE_STRINGS, VALUES, product_name
 from trusted_router.money import MICRODOLLARS_PER_CENT
+from trusted_router.services.auto_refill import AUTO_REFILL_PAYMENT_METHOD_TYPES
 from trusted_router.services.checkout_fees import rail_processing_fee
 from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
@@ -38,6 +39,19 @@ _CODE = re.compile(r"TR-([1-9][0-9]{0,2})-([A-Za-z0-9_-]{30,160})")
 
 class Unavailable(Exception):
     """Do not distinguish invalid, spent, held or refunded codes to a claimant."""
+
+
+class PaymentMethodRequired(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(403, "Check your saved card or Stripe Link payment method in Credits.")
+
+
+class CheckoutLimit(HTTPException):
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(
+            429, "Daily gift checkout limit reached. Try again after 00:00 UTC.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def enabled(settings: Settings) -> bool:
@@ -136,7 +150,7 @@ def checkout(
     require_non_disposable_billing_email(user.email)
     account = STORE.get_credit_account(workspace_id)
     if not account or not account.stripe_customer_id or not account.stripe_payment_method_id:
-        raise HTTPException(403, "Add a payment card first.")
+        raise PaymentMethodRequired
     if dollars not in VALUES:
         raise Unavailable
     customer = account.stripe_customer_id
@@ -150,11 +164,13 @@ def checkout(
     method = _dict(stripe.PaymentMethod.retrieve(
         account.stripe_payment_method_id, api_key=settings.stripe_secret_key,
     ))
+    # Match the webhook's saved-method policy, not the type of the new charge.
+    # A saved Link method qualifies the buyer; the gift itself stays card-only.
     if (
-        method.get("customer") != customer or method.get("type") != "card"
+        method.get("customer") != customer or method.get("type") not in AUTO_REFILL_PAYMENT_METHOD_TYPES
         or method.get("id") != account.stripe_payment_method_id
     ):
-        raise HTTPException(403, "Add a payment card first.")
+        raise PaymentMethodRequired
 
     # Do not set workspace_id: top-up webhook and historical backfill readers
     # use it to attribute purchased principal to the funding workspace.
@@ -164,6 +180,11 @@ def checkout(
     }
     items = fee.checkout_line_items()
     items[0]["price_data"]["product_data"]["name"] = product_name(dollars)
+    # Reserve before creating a session, but do not spend a daily slot on
+    # rejected prerequisites. Keep the original bucket across rolling deploys.
+    hit = STORE.hit_rate_limit(namespace="gift_purchase", subject=user.id, limit=5, window_seconds=86400)
+    if not hit.allowed:
+        raise CheckoutLimit(hit.retry_after_seconds)
     session = _dict(stripe.checkout.Session.create(
         api_key=settings.stripe_secret_key,
         idempotency_key=f"tr-gift:{nonce}",

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from scripts.axiom_growth import model
 from trusted_router.acquisition import PAGE_SCOPED_BROWSER_EVENTS
 from trusted_router.main import _ApplicationConsoleFormatter
-from trusted_router.routes.acquisition import MarketingEventRequest
+from trusted_router.routes.acquisition import MarketingEventRequest, PageClickDetails
 
 STATIC = Path(__file__).resolve().parents[1] / "src/trusted_router/static"
 CTA_MODULES = ("hero", "migration", "closing")  # trackHomepageCta in homepage.js
@@ -182,6 +182,7 @@ def test_page_clicks_log_labels_and_export_page_names(
         ({"section": "body", "kind": "link", "destination_path": "/api/reference"}, {"destination_path": "/api/reference"}),
         ({"section": "site_menu", "kind": "outside_link", "destination_host": "GitHub.com"},
          {"destination_host": "github.com"}),
+        ({"section": "body", "kind": "sign_in", "element": "closing"}, {"click_element": "closing"}),
     ]
     for click, expected in clicks:
         caplog.clear()
@@ -207,6 +208,16 @@ def test_page_clicks_log_labels_and_export_page_names(
     {"event": "page.clicked", "click": {"section": "body", "kind": "link", "destination_path": "/x?email=a@b.c"}},
     {"event": "page.clicked", "click": {"section": "body", "kind": "outside_link", "destination_host": "a.b/c"}},
     {"event": "page.clicked", "click": {"section": "body", "kind": "link", "label": "Start building"}},
+    {"event": "page.clicked", "click": {"section": "body", "kind": "button", "element": "sidebar"}},
 ])
 def test_page_click_requests_reject_anything_but_fixed_labels(client: TestClient, body: dict[str, object]) -> None:
     assert client.post("/analytics/events", json=body).status_code == 400
+
+
+def test_click_element_names_match_in_the_page_script_the_api_and_the_exporter(client: TestClient) -> None:
+    accepted = set(typing.get_args(typing.get_args(PageClickDetails.model_fields["element"].annotation)[0]))
+    script = (STATIC.parents[2] / "frontend/src/dashboard.ts").read_text()
+    sent = set(re.findall(r'"([a-z_]+)"', script.split("CLICK_ELEMENTS: readonly ClickElement[] = [")[1].split("]")[0]))
+    html = client.get("/models/deepseek/deepseek-v4.1-flash").text
+    marked = set(re.findall(r'data-track-element="([^"]+)"', html))
+    assert accepted == sent == marked == model.CLICK_ELEMENTS

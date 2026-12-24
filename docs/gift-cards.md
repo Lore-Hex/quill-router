@@ -3,7 +3,10 @@
 A $25 code adds $25 to the recipient's existing workspace credit balance.
 It is not a fixed token count. Ordinary credit and transfer rules apply.
 The buyer pays the standard card processing fee on top of the gift.
-Only the buyer needs Level 4 identity verification and a saved payment card.
+Only the buyer needs Level 4 identity verification and a saved card or
+Stripe Link payment method attached to their workspace's Stripe customer.
+The gift itself is paid by card at checkout. The five daily checkout attempts
+reset at 00:00 UTC. Rejected prerequisites do not consume a daily attempt.
 A signed-in recipient uses a workspace they own.
 
 ## Listing a gift

@@ -291,6 +291,26 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
     )
 
 
+def available_from_gateway(endpoint: ModelEndpoint, *, body_region: str | None, region: str) -> bool:
+    """Whether a gateway can use the route: ``body_region`` is the region that
+    the gateway named, and ``region`` the one that the request was given."""
+    return credential_available_from_gateway_region(
+        endpoint.provider, endpoint.usage_type, body_region,
+    ) and provider_model_available_from_gateway_region(
+        endpoint.provider,
+        endpoint.model_id,
+        # New native adapters need an explicit, upgraded gateway origin;
+        # missing metadata must not inherit the control plane's region.
+        # Preserve legacy region fallback for already-deployed providers.
+        body_region or (
+            "" if endpoint.provider in {"amazon-bedrock", "maple"}
+            or endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
+            or (endpoint.provider, endpoint.model_id)
+            in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
+        ),
+    )
+
+
 def resolve_candidates(
     plan: RoutePlan,
     request: CandidateRequest,
@@ -397,21 +417,7 @@ def resolve_candidates(
     candidates = [
         (candidate_model, candidate_endpoint)
         for candidate_model, candidate_endpoint in admitted
-        if credential_available_from_gateway_region(
-            candidate_endpoint.provider, candidate_endpoint.usage_type, request.body_region,
-        ) and provider_model_available_from_gateway_region(
-            candidate_endpoint.provider,
-            candidate_endpoint.model_id,
-            # New native adapters need an explicit, upgraded gateway origin;
-            # missing metadata must not inherit the control plane's region.
-            # Preserve legacy region fallback for already-deployed providers.
-            request.body_region or (
-                "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
-                or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
-                or (candidate_endpoint.provider, candidate_endpoint.model_id)
-                in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
-            ),
-        )
+        if available_from_gateway(candidate_endpoint, body_region=request.body_region, region=region)
     ]
     return ResolvedCandidates(candidates, effective_preferences)
 
