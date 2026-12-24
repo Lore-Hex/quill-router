@@ -78,7 +78,10 @@ def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
     role = tf[start:tf.index("\n}\n", start)]
     listed = re.search(r"permissions = \[\n(.*?)\n  \]", role, re.S)
     assert listed is not None
-    permissions = re.findall(r'"([^"]+)"', listed.group(1))
+    # Every entry as it is written: a reference to a name would grant what it holds.
+    entries = [line.strip().removesuffix(",") for line in listed.group(1).splitlines()]
+    permissions = [entry.strip('"') for entry in entries]
+    assert entries == [f'"{permission}"' for permission in permissions]
     assert permissions == [
         "spanner.databases.beginOrRollbackReadWriteTransaction",
         "spanner.databases.beginReadOnlyTransaction",
@@ -104,8 +107,8 @@ def test_the_store_asks_for_no_right_that_the_data_role_lacks() -> None:
     administration. A name is enough, called or not; what a comment says asks
     for nothing."""
     asks = re.compile(r"\.\s*(Partition(?:edUpdate|Read|Query)\w*|BatchReadOnlyTransaction\w*|ListSessions)\b|"
-                      r'\bDataBoostEnabled\b|"cloud\.google\.com/go/spanner/admin/')
-    for asking in ("client.PartitionedUpdate(ctx, s)", "list := api.ListSessions", "x // a word\n.ListSessions(ctx)"):
+                      r'\b(?:DataBoostEnabled|TransactionOptions_PartitionedDml\w*)\b|"cloud\.google\.com/go/spanner/admin/')
+    for asking in ("client.PartitionedUpdate(ctx, s)", "Mode: &pb.TransactionOptions_PartitionedDml_{}", "list := api.ListSessions", "x // a word\n.ListSessions(ctx)"):
         assert asks.search(_active_go(asking)), asking
     for said in ("x() // client.PartitionedUpdate(ctx, s)", "/* api.ListSessions */ x()", "client.Apply(ctx, m)"):
         assert not asks.search(_active_go(said)), said
