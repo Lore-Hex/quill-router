@@ -19,8 +19,7 @@ CAP = 15_000
 MIN_OUTPUT = 7_000
 MIN_STREAM_TOKENS = 2_048
 MIN_STREAM_MS = 1_000
-# One public ID per distinct operator + upstream deployment. Do not expand
-# the paid set on discovery.
+# The original published archive stays separate from discovery and new trials.
 ARCHIVE_ROUTES = (
     ("baseten", "deepseek/deepseek-v4.1-flash-1017-fast"),
     ("cerebras", "cerebras/gpt-oss-120b"),
@@ -97,7 +96,7 @@ def published_results(
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for record in _archive() if records is None else records:
         route = record["provider"], record["model"]
-        if route not in ROUTES or record["outcome"] == "pending":
+        if (records is None and route not in ARCHIVE_ROUTES) or record["outcome"] == "pending":
             continue
         sample = dict(record)
         if sample["outcome"] == "complete":
@@ -222,7 +221,7 @@ def _reasoning(delta: dict[str, Any]) -> str:
 
 async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: str,
                   edition: int, region: str, encoder: ReferenceEncoder,
-                  effort: str | None = None) -> LongOutputSample:
+                  effort: str | None = None, discovered: bool = False) -> LongOutputSample:
     """Supply tiktoken.get_encoding("o200k_base") from the offline benchmark runner."""
     if encoder.name != "o200k_base":
         raise ValueError("The long-output benchmark requires o200k_base")
@@ -231,8 +230,14 @@ async def measure(client: httpx.AsyncClient, *, provider: str, model: str, key: 
         status="error", usage_type=UsageType.CREDITS, streamed=True, source=SOURCE, region=region,
     )
     route = provider, model
+    if discovered:
+        from trusted_router.synthetic.fast_routes import text_pool
+
+        if route not in text_pool():
+            sample.error_type = "ineligible"
+            return sample
     if (
-        route not in ROUTES
+        (route not in ROUTES and not discovered)
         or (effort is not None and EFFORTS.get(route) != effort)
         or not projected_cost(provider, model)
     ):

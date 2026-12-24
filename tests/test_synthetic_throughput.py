@@ -65,6 +65,20 @@ def test_top_200_throughput_routes_are_deterministic_and_provider_complete() -> 
     assert all(model in pool[provider] for provider, model in first)
 
 
+def test_discovered_routes_take_fixed_not_extra_throughput_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    import trusted_router.synthetic.fast_routes as fast
+
+    new = ("example", "vendor/model-ultrafast")
+    models = [f"a/{i:04}" for i in range(1000)] + [new[1]]
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: {"example": models})
+    monkeypatch.setattr(fast, "eligible", lambda routes: {new: "fresh"} if new in routes else {})
+    inventory = throughput_candidates(limit=None)
+    assert new in inventory[:640] and len(inventory) == len(set(inventory)) == 1001
+    assert len(throughput_candidates()) == 800
+    models.remove(new[1])
+    assert new not in throughput_candidates(limit=None)
+
+
 def test_fireworks_ultrafast_anchors_cover_both_schedules(monkeypatch: pytest.MonkeyPatch) -> None:
     models = [
         "deepseek/deepseek-v4.1-flash-1214-ultrafast",

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 
+from trusted_router.synthetic import fast_routes
 from trusted_router.synthetic import long_rounds as rounds
 
 CONTENTS = f"https://api.github.com/repos/Lore-Hex/quill-router/contents/{rounds.FILE}"
@@ -53,6 +54,31 @@ def write(client: httpx.Client, rows: list[rounds.Sample], sha: str, label: str)
     }).raise_for_status()
 
 
+def nominations() -> list[fast_routes.Route]:
+    # This client deliberately carries neither the repository token nor a TR key.
+    leaders = fast_routes.prepaid_leaders()
+    try:
+        url = "https://trustedrouter.com/leaderboard/ultrafast/nominees.json"
+        with httpx.stream("GET", url, timeout=5, follow_redirects=False) as response:
+            response.raise_for_status()
+            raw = bytearray()
+            for part in response.iter_bytes():
+                raw.extend(part)
+                if len(raw) > 8192:
+                    raise ValueError("unexpected nominee size")
+            payload = json.loads(raw)
+            rows = payload.get("routes") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or len(rows) > 10:
+                raise ValueError("invalid nominee list")
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row):
+                    raise ValueError("invalid nominee")
+            return [(p, m) for p, m in rows] + leaders
+    except (httpx.HTTPError, ValueError):
+        print("Regular leaderboard unavailable; using catalog and fresh prepaid evidence only.")
+        return leaders
+
+
 def main(action: str) -> None:
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1" or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("only a fresh main workflow can run")
@@ -76,7 +102,8 @@ def main(action: str) -> None:
         sha = current["sha"]
         if action == "reserve":
             run = int(now.timestamp()) // (2 * 3600)
-            claims = rounds.plan(rows, now, run)
+            routes = rounds.roster(rows, fast_routes.text_pool(), nominations(), run)
+            claims = rounds.plan(rows, now, run, routes=routes)
             if not claims:
                 print("No eligible outstanding slots for this interval.")
                 return

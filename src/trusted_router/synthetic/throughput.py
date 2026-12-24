@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
+from trusted_router.synthetic import fast_routes
 from trusted_router.synthetic.probes import rotation_candidates
 
 _RECENT_MODEL_COUNT = 24
@@ -157,6 +158,12 @@ def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list
     ordered = sorted(routes, key=route_key)
     used = _used_routes()
     selected.extend(route for route in ordered if route in used)
+    # Promote current fast deployments within the same sweep. Keep the
+    # provider, used-route, comparison and rotating-tail guarantees intact.
+    nominations = fast_routes.nominees(fast_routes.eligible(routes), fast_routes.prepaid_leaders())
+    protected = set(selected) | {r for r in routes if r[1] in THROUGHPUT_COMPARISON_MODELS}
+    room = max(0, _fixed_slots(THROUGHPUT_SWEEP_LIMIT) - len(protected))
+    selected.extend([r for r in nominations if r not in protected][:room])
     # Reserve space in the regular sweep for every callable comparison host.
     # Defer only the excess first-host picks, not provider anchors or used routes.
     comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}

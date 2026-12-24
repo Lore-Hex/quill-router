@@ -5667,18 +5667,29 @@ def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
 
 
 def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> str:
+    from trusted_router.synthetic import fast_routes
     from trusted_router.synthetic.long_output import (
         MIN_STREAM_MS,
         MIN_STREAM_TOKENS,
+        ROUTES,
         published_results,
     )
-    from trusted_router.synthetic.long_rounds import TARGET, public_samples
+    from trusted_router.synthetic.long_rounds import TARGET, Sample, public_samples, roster
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
     recent = public_samples() if settings.environment == "production" and metric != "archive" else []
     generation = bool(recent) and metric == "generation"
     rows = published_results(recent or None, generation=generation)
+    if recent:
+        history = [Sample.model_validate(s) for s in recent if s["outcome"] != "pending"]
+        active = set(roster(history, fast_routes.text_pool(), [], None))
+        for row in rows:
+            pair = row["provider"], row["model"]
+            if pair not in active:
+                trial = pair not in ROUTES and len(row["samples"]) < fast_routes.TRIAL_SAMPLES
+                row["inactive"] = "Trial in progress" if trial else "Outside rotation"
+                row["stream_median"] = None
     # Some historical catalog labels omit the size or revision being compared.
     labels = {
         "cerebras/gpt-oss-120b": "GPT-OSS 120B",

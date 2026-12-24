@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 
 from scripts import long_output_round as runner
 from trusted_router.dashboard import public_ultrafast_html
+from trusted_router.synthetic import fast_routes as fast
 from trusted_router.synthetic import long_output as bench
 from trusted_router.synthetic import long_rounds as rounds
 
@@ -165,3 +166,87 @@ def test_publication_reader_keeps_last_good_when_data_invalid(monkeypatch):
 
     monkeypatch.setattr(rounds.httpx, "stream", bad_snapshot)
     assert rounds.public_samples() == [s.model_dump(exclude_none=True)]
+
+
+def test_discovery_requires_current_pool_and_deduplicates_aliases():
+    primary = bench.ROUTES[0]
+    alias = primary[0], "vendor/alias-fast"
+    entrant = ("example", "vendor/new-ultrafast")
+    regular = ("example", "vendor/quick")
+    removed = ("example", "vendor/removed-fast")
+    pool = {primary: "one", alias: "one", entrant: "two", regular: "three"}
+    assert fast.nominees(pool, [removed, alias, regular]) == [primary, regular, entrant]
+    assert fast.nominees(pool, []) == [primary, entrant]
+    assert rounds.roster([], pool, [removed, alias], 13) == [primary]
+    assert rounds.roster([], pool, [removed, alias], 18) == [primary, entrant]
+    assert not fast.eligible([("venice", "deepseek/deepseek-v4-1-flash-1017-ultrafast"),
+                              ("tinfoil", "moonshotai/kimi-k3.1-pro")])
+
+
+def test_rolling_challenger_uses_only_qualifying_speeds(monkeypatch):
+    base = {r: r[1] for r in bench.ROUTES}
+    arrivals = [("example", f"vendor/{i}-fast") for i in range(8)]
+    pool = base | {r: r[1] for r in arrivals}
+    monkeypatch.setattr(bench, "projected_cost", lambda *_: 30000)
+    history = []
+    for i, route in enumerate(arrivals):
+        for n in range(3):
+            slot = 12 + 6 * (i * 3 + n)
+            active = rounds.roster(history, pool, [], slot)
+            assert len(active) <= 30 and set(bench.ROUTES) <= set(active)
+            [c] = rounds.plan(history, NOW, slot, routes=active)
+            assert c.route == route
+            history.append(measured(slot).model_copy(update={
+                "provider": c.provider, "model": c.model, "reasoning_effort": None,
+                "generated_tokens": 3000 + i * 500, "generated_ms": 10000 if i else 100,
+            }))
+    active = rounds.roster(history, pool, [], 157)
+    assert len(active) == 29 and active[-3:] == arrivals[-3:][::-1]
+    assert arrivals[0] not in active
+    del pool[arrivals[-1]]
+    assert arrivals[-1] not in rounds.roster(history, pool, [], 158)
+    assert runner.unpack(runner.pack(history), NOW) == history
+
+
+def test_leaders_use_best_sampled_exact_deployment():
+    def row(name, rate, n):
+        return {"model": "a/x", "provider": name, "p50_tokens_per_second": rate, "throughput_sample_count": n}
+    assert fast.observed_leaders([
+        row("slow", 1000, 3), row("slow", 90, 10), row("winner", 315, 7),
+        row("burst", 1200, 2), row("unmeasured", None, 0), row("boundary", 150, 3),
+    ]) == [("winner", "a/x"), ("boundary", "a/x")]
+
+
+def test_new_route_waits_for_three_trials_before_ranking(monkeypatch, test_settings):
+    route = "example", "vendor/new-fast"
+    samples = [measured(i).model_copy(update={
+        "provider": route[0], "model": route[1], "reasoning_effort": None,
+    }).model_dump() for i in range(12, 15)]
+    monkeypatch.setattr(fast, "text_pool", lambda: {route: "native"})
+    monkeypatch.setattr(rounds, "public_samples", lambda: samples[:2])
+    settings = test_settings.model_copy(update={"environment": "production"})
+    assert "Trial in progress" in public_ultrafast_html(settings)
+    monkeypatch.setattr(rounds, "public_samples", lambda: samples)
+    assert "1 route ranked" in public_ultrafast_html(settings)
+    monkeypatch.setattr(fast, "text_pool", dict)
+    assert "Outside rotation" in public_ultrafast_html(settings)
+
+
+def test_public_nominees_only_return_current_routes(client, monkeypatch):
+    from trusted_router.routes import public
+    provider, model = bench.ROUTES[0]
+    monkeypatch.setattr(public, "current_public_analytics_snapshot", lambda *a, **k: {"models": [
+        {"provider": p, "model": model, "throughput_sample_count": 8, "p50_tokens_per_second": 355}
+        for p in (provider, "missing")
+    ]})
+    response = client.get("/leaderboard/ultrafast/nominees.json")
+    assert response.status_code == 200 and response.json() == {"routes": [[provider, model]]}
+
+
+@pytest.mark.asyncio
+async def test_unlisted_nominee_cannot_invoke(monkeypatch):
+    c = rounds.Sample(provider="example", model="example/unlisted-fast", reserved=30000,
+                      run=22, started="2026-12-24T18:00:00Z")
+    monkeypatch.setattr(bench, "projected_cost", lambda *_: 30000)
+    with pytest.raises(ValueError, match="changed quote"):
+        await rounds.collect([c], "test", object())

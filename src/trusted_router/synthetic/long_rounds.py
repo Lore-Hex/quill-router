@@ -6,11 +6,13 @@ import logging
 import threading
 import time
 from collections import defaultdict
+from statistics import median
 from typing import Any, Literal, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
+from trusted_router.synthetic import fast_routes
 from trusted_router.synthetic import long_output as bench
 
 TARGET = 20
@@ -29,8 +31,8 @@ class Sample(BaseModel):
     """Allow only known route names, fixed enums, timestamps and numeric measurements."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    provider: str
-    model: str
+    provider: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
+    model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}/[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}$")
     run: int = Field(ge=10, le=100_000_000)
     started: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
     reserved: int = Field(gt=0, le=MAX_ROUND)
@@ -59,7 +61,9 @@ class Sample(BaseModel):
 
     @model_validator(mode="after")
     def check(self) -> Self:
-        if self.route not in bench.ROUTES or self.reasoning_effort != bench.EFFORTS.get(self.route):
+        # A historical route may have retired. Recheck live eligibility in collect.
+        if (self.provider in fast_routes.EXCLUDED or self.reasoning_effort != bench.EFFORTS.get(self.route)
+                or self.provider in bench.PRIVACY_FLOORS and self.route not in bench.ROUTES):
             raise ValueError("unreviewed route or effort")
         if self.timestamp.tzinfo != dt.UTC:
             raise ValueError("invalid sample time")
@@ -88,7 +92,7 @@ def decode(raw: bytes, now: dt.datetime) -> list[Sample]:
     if len(raw) > 800_000:
         raise ValueError("oversize benchmark")
     samples = TypeAdapter(list[Sample]).validate_json(raw)
-    if len(samples) > len(bench.ROUTES) * (MAX_ATTEMPTS + 1):
+    if len(samples) > 1200:  # 720 scheduled slots plus the original measurements
         raise ValueError("too many samples")
     if len({(s.route, s.run) for s in samples}) != len(samples):
         raise ValueError("duplicate attempt")
@@ -124,7 +128,36 @@ def public_samples() -> list[dict[str, Any]]:
     return [s.model_dump(exclude_none=True) for s in _last_good if s.outcome != "pending" and s.timestamp > now - WINDOW]
 
 
-def plan(history: list[Sample], now: dt.datetime, run: int) -> list[Sample]:
+def roster(history: list[Sample], pool: dict[Route, str], leaders: list[Route], run: int | None) -> list[Route]:
+    """Keep the comparison set and one challenger slot; promote on long streams only."""
+    trials: dict[Route, list[Sample]] = defaultdict(list)
+    for sample in history:
+        if sample.route not in bench.ROUTES and sample.route in pool:
+            trials[sample.route].append(sample)
+    ordered = fast_routes.nominees(pool, [*trials, *leaders])
+    base = [r for r in ordered if r in bench.ROUTES]
+    scores: dict[Route, float] = {}
+    waiting = []
+    for route in ordered:
+        if route in bench.ROUTES:
+            continue
+        samples = trials[route]
+        if len(samples) < fast_routes.TRIAL_SAMPLES:
+            waiting.append(route)
+            continue
+        speeds = [rate for s in samples if (rate := bench.sustained_speed(s.model_dump(), generation=True))]
+        if len(speeds) >= 2 and median(speeds) >= fast_routes.MIN_RATE:
+            scores[route] = median(speeds)
+    # At most one in six slots tests a challenger. Finish its three attempts
+    # before picking another, even when the weekly evidence changes.
+    winners = sorted(scores, key=lambda r: (-scores[r], r))
+    active = (base + winners)[:fast_routes.ACTIVE_LIMIT - 1]
+    if waiting and run is not None and run % 6 == 0:
+        active.append(max(waiting, key=lambda r: len(trials[r])))
+    return active
+
+
+def plan(history: list[Sample], now: dt.datetime, run: int, *, routes: list[Route] | None = None) -> list[Sample]:
     """Reserve the full quoted ceiling even on failure, timeout or job cancellation."""
     if any(s.run >= run for s in history):
         return []
@@ -135,11 +168,12 @@ def plan(history: list[Sample], now: dt.datetime, run: int) -> list[Sample]:
         by_route[sample.route].append(sample)
     # Never let one underperforming endpoint monopolize the queue. Rotate
     # least recently tried first among routes still short of the target.
-    def priority(route: Route) -> tuple[bool, str]:
+    def priority(route: Route) -> tuple[bool, bool, str]:
         rows = by_route[route]
-        return sum(s.qualifies() for s in rows) >= TARGET, max((s.started for s in rows), default="")
+        trial = route not in bench.ROUTES and len(rows) < fast_routes.TRIAL_SAMPLES
+        return not trial, sum(s.qualifies() for s in rows) >= TARGET, max((s.started for s in rows), default="")
 
-    for route in sorted(bench.ROUTES, key=priority):
+    for route in sorted(bench.ROUTES if routes is None else routes, key=priority):
         prior = sorted(by_route[route], key=lambda s: s.started)
         if len(prior) >= MAX_ATTEMPTS:
             continue
@@ -191,13 +225,14 @@ async def collect(claims: list[Sample], key: str, encoder: bench.ReferenceEncode
     if not key or len(claims) != 1:
         raise ValueError("expected one reservation")
     c = claims[0]
-    if (c.outcome != "pending" or bench.projected_cost(*c.route) != c.reserved
+    if (c.outcome != "pending" or c.route not in fast_routes.text_pool()
+            or bench.projected_cost(*c.route) != c.reserved
             or len(encoder.encode_ordinary(bench.writing_task(c.run))) > 4500):
         raise ValueError("changed quote, prompt or claim")
     async with httpx.AsyncClient(timeout=httpx.Timeout(205, connect=12), follow_redirects=False) as client:
         start = dt.datetime.now(dt.UTC)
         sample = await bench.measure(
             client, provider=c.provider, model=c.model, key=key, edition=c.run,
-            region="us", encoder=encoder, effort=c.reasoning_effort,
+            region="us", encoder=encoder, effort=c.reasoning_effort, discovered=c.route not in bench.ROUTES,
         )
         return [result(c, sample, start)]
