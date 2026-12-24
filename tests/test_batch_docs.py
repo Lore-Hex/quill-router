@@ -114,8 +114,12 @@ def test_batch_docs_publish_drop_in_contract(client: TestClient) -> None:
     assert '<link rel="canonical" href="https://trustedrouter.com/docs/batch">' in response.text
     assert "This model is only available through the Batch API." in response.text
     assert "Does TrustedRouter support the OpenRouter Batch API?" in response.text
-    assert "POST /api/beta/batches" in response.text
-    assert "GET /api/beta/batches/{id}" in response.text
+    contract = _section(_page(client), "Drop-in contract for unsealed batches")
+    assert [_words(title) for title in contract.select("h3")] == [
+        "POST /api/beta/batches",
+        "GET /api/beta/batches/{id}",
+        "Response or error per item",
+    ]
     endpoints = _section(_page(client), "Four supported batch endpoints.")
     assert [_words(entry) for entry in endpoints.select("li")] == [
         "/v1/chat/completions",
@@ -239,10 +243,13 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
     client: TestClient,
 ) -> None:
     soup = _page(client)
-    assert (
-        "When native execution is enabled for an unsealed batch on an eligible direct route, "
-        "TrustedRouter uses that provider's Batch API and applies its published discount."
-    ) in _words(_section(soup, "Submit many requests. Poll one batch."))
+    opening = _section(soup, "Submit many requests. Poll one batch.")
+    assert _words(opening.find_all("p")[1]) == (
+        "Outside Pool, batch items use the same attested authorization, routing, fallback, and "
+        "integer billing as ordinary inference. When native execution is enabled for an unsealed "
+        "batch on an eligible direct route, TrustedRouter uses that provider's Batch API and applies "
+        "its published discount."
+    )
 
     offer = _section(soup, "Use the provider's real Batch API.")
     eyebrow = offer.find(class_="eyebrow")
@@ -254,11 +261,17 @@ def test_batch_docs_offer_the_native_discount_for_unsealed_batches_only(
         "50% discount"
     ) in _words(offer)
 
+    assert _text(_card_titled(soup, "No silent privacy downgrade"))[1:] == [
+        "Native provider Batch APIs retain prompt and output content. Outside Pool, TrustedRouter "
+        "therefore keeps sealed, ZDR, E2E, confidential, EU, BYOK, custom, orchestration, and "
+        "Broadcast-enabled jobs on the ordinary enclave-managed path. Pool never uses a provider's "
+        "native Batch API."
+    ]
     assert _text(_card_titled(soup, "Native discount eligibility"))[1:] == [
         "Eligible unsealed OpenAI and Parasail batches receive the provider's published 50% "
-        "discount when native execution is enabled. A sealed batch never does. Managed fallback "
-        "and providers without a verified native discount use normal route pricing. Read returned "
-        "usage instead of assuming every item was discounted."
+        "discount when native execution is enabled. A sealed batch never does. Outside Pool, managed "
+        "fallback and providers without a verified native discount use normal route pricing. Read "
+        "returned usage instead of assuming every item was discounted."
     ]
 
 
@@ -283,10 +296,10 @@ def test_batch_docs_say_what_execution_and_the_limits_are(client: TestClient) ->
             "items that succeeded."
         ],
         "Current beta limits": [
-            "The managed batch window is 24 hours. No item of a sealed batch starts after it, but "
-            "the items already running can take up to an hour more. If your wait ends first, open "
-            "the job file and wait again",
-            "For unsealed Pool orders, pool.finish_within sets how long to wait for a match",
+            "The managed batch window is 24 hours. No item of a sealed managed batch starts after "
+            "it, but the items already running can take up to an hour more. If your wait ends "
+            "first, open the job file and wait again",
+            "For Pool orders, pool.finish_within sets how long to wait for a match",
             "10 MiB create request limit",
             "50,000 requests per batch",
             "64 MiB response limit per item",
@@ -438,7 +451,11 @@ SEALED_CARDS = {
         "enclave sees them in the clear, and TrustedRouter may be able to see them through its "
         "account with that provider. For more protection, require confidential routes where the "
         'endpoint accepts provider preferences: set provider.min_privacy to "confidential" in each '
-        "request. Embedding batches reject provider preferences.",
+        "request. For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 "
+        "Flash. If these exclusions leave no eligible provider for a request, its answer is an error "
+        "with the code sealed_route_unavailable, and nothing is charged for it. Embedding batches "
+        "reject provider preferences. So does an encrypted Pool order, which always runs on "
+        "confidential routes.",
         "Details that stay visible include the batch id, the sealing key's id, a hash or tag that "
         "identifies the owning API key, the endpoint, the batch's status and timing, the number and "
         "size of its requests and which have answers, the model and fallback models, the provider "
@@ -448,12 +465,13 @@ SEALED_CARDS = {
         "keeps it until the key expires.",
     ],
     "Routes": [
-        "Managed execution only",
+        "Managed execution, or Pool",
+        "With a pool block, a sealed batch is an encrypted Pool order. Pool's rules and prices then "
+        "take the place of the first three points below.",
         "The four endpoints above, under their usual batch rules: routing preferences, fallback "
         "models, and privacy floors where the endpoint accepts them",
         "Always the gateway's managed path at normal route prices. A discounted batch run through a "
         "provider's own Batch API is never sealed",
-        "No pool block: 400 sealed_pool_unavailable",
         "No orchestration models or tools, such as Fusion, advisors, subagents, and Polyphemus, and "
         "no web search. A create that names such a model gets 400 sealed_model_unavailable; an item "
         "that asks for one fails and is not charged",
@@ -463,11 +481,12 @@ SEALED_CARDS = {
         "third larger, and the batch header and each item add overhead",
     ],
     "Retention": [
-        "Readable for 28 days",
-        "A finished sealed batch can be read for 28 days from the end time in its signed summary. "
-        "After that, a read answers 410 batch_expired while the summary is still stored. Once the "
-        "summary is gone, neither results nor status are guaranteed, and even a 410 "
-        "sealing_key_lost no longer shows that the batch never finished. Each stored part of the "
+        "Readable for 28 days, or 25 for Pool orders",
+        "A finished sealed batch can be read for 28 days from the end time in its signed summary, "
+        "and an encrypted Pool order for 25. After that, a read answers 410 batch_expired while the "
+        "summary is still stored. Once the summary is gone, neither results nor status are "
+        "guaranteed, and even a 410 sealing_key_lost no longer shows that the batch never finished. "
+        "Each stored part of the "
         f"batch {ELIGIBLE} The gateway normally removes the sealed requests sooner, after it writes "
         "the signed summary; if it cannot, they stay until storage deletes them. Billing records "
         "are kept separately. There is no way yet to delete a sealed batch sooner.",
@@ -483,11 +502,13 @@ SEALED_CARDS = {
         "signed final summary is written later, the batch can be read as usual. If the key is gone "
         "but the loss cannot be confirmed, the unfinished batch stays unavailable until storage "
         "deletes it. To replace a lost batch, seal the requests again and submit a new batch.",
-        "Charges are given back on request, as credit to the workspace that paid them, in two "
-        "cases: every charge for a batch given up with its key, and the charge for an item whose "
-        "answer is an error although it was charged, as can happen with batch_item_not_run. What "
-        "comes back is what the batch took from the workspace's credits. For an item that ran on "
-        "your own provider key, that is TrustedRouter's fee, if there was one.",
+        "Charges are given back on request, as credit to the workspace that paid them. An encrypted "
+        "Pool order has its own cases, its own time limit, and its own way to ask.",
+        "The rules and steps below are for sealed batches without a pool block. There are two cases: "
+        "every charge for a batch given up with its key, and the charge for an item whose answer is "
+        "an error although it was charged, as can happen with batch_item_not_run. What comes back is "
+        "what the batch took from the workspace's credits. For an item that ran on your own provider "
+        "key, that is TrustedRouter's fee, if there was one.",
         "The workspace's owner asks support, signed in, under Billing and credits. Name the "
         "workspace, and settle everything about one batch in one request. Ask soon: the records of "
         "an item's charge can be deleted from 30 days after it was charged. Never send the job "
@@ -503,8 +524,8 @@ SEALED_CARDS = {
         "agrees an amount with you if its records no longer show that. A custom_id will not do: it "
         "is sealed, so support cannot see it. If the list is too long for the form, say so and send "
         "it in your reply to support's answer",
-        "If your sealed batch is still unfinished more than 26 hours after you created it, ask "
-        "support about its charges as well; it may still finish later.",
+        "If a sealed batch without a pool block is still unfinished more than 26 hours after you "
+        "created it, ask support about its charges as well; it may still finish later.",
     ],
 }
 

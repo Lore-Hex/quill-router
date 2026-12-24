@@ -2870,7 +2870,7 @@ _POOL_DOCS_PAGE = PublicPage(
     title="Pool: Batch Inference at Auction Prices",
     description=(
         "Send a batch with a capability grade, highest price and deadline. "
-        "Pool runs it when the minute auction meets your limit, or at once "
+        "Pool can run it when the minute auction meets your limit, or at once "
         "with Pool Instant."
     ),
 )
@@ -4167,6 +4167,7 @@ def public_page_html(
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
+            else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
             else _green_tokens_context() if page_key == "green-tokens"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
