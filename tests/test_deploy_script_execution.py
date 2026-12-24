@@ -126,6 +126,10 @@ def test_every_router_deploy_sets_http_liveness_and_gen2(
             "httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,"
             "periodSeconds=10,timeoutSeconds=9,failureThreshold=6"
         )
+        # The fast path nodes' internal port is for the tagged services, the public
+        # one not among them (infra/fastpath_door_firewall.tf).
+        tags = [deploy[i + 1] for i, arg in enumerate(deploy) if arg.startswith("--network-tags")]
+        assert tags == ([] if script == "public_surface.sh" else ["tr-fastpath-client"])
         # Preserve Cloud Run's existing TCP startup probe and cold-start budget.
         assert not any(arg.startswith("--startup-probe") for arg in deploy)
 
