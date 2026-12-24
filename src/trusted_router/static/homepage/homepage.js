@@ -86,7 +86,7 @@ if(newestRow){
  }));
  // Once per page view, so the count is visitors who looked past the first cards.
  let scrolled=false;
- newestRow.addEventListener('scroll',()=>{sync();if(!scrolled&&newestRow.scrollLeft>40){scrolled=true;track('home.newest_models_scrolled');}},{passive:true});
+ newestRow.addEventListener('scroll',()=>{hideTip();sync();if(!scrolled&&newestRow.scrollLeft>40){scrolled=true;track('home.newest_models_scrolled');}},{passive:true});
  newestRow.addEventListener('click',event=>{if(event.target.closest('[data-newest-model]'))track('home.newest_model_opened');});
  addEventListener('resize',sync);
  sync();

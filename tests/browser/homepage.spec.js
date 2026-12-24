@@ -65,13 +65,16 @@ const scenarios = () => {
       events.push(route.request().postDataJSON().event);
       return route.fulfill({ status: 204 });
     });
+    // Arrow clicks then jump at once, so nothing here waits on an animation.
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");
     const section = page.locator("#newest-models");
-    // The picks leave 60 days after listing, so the section may be gone when this runs.
+    // Picks leave 60 days after listing. With none left there is no section, and
+    // with three or four the row fits a desktop screen and has nothing to scroll.
     test.skip(await section.count() === 0, "no current picks");
     const row = section.locator(".trn-row");
+    test.skip(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), "every card fits");
     await row.scrollIntoViewIfNeeded();
-    expect(await row.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const next = section.getByRole("button", { name: "More models" });
     const previous = section.getByRole("button", { name: "Previous models" });
@@ -80,12 +83,10 @@ const scenarios = () => {
       await row.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
     } else {
       await expect(previous).toHaveAttribute("aria-disabled", "true");
-      for (let i = 0; i < 6 && await next.getAttribute("aria-disabled") !== "true"; i += 1) {
-        const before = await row.evaluate((el) => el.scrollLeft);
-        await next.click();
-        await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(before);
-        await page.waitForTimeout(600);
-      }
+      await next.click();
+      await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+      // By keyboard to the end, with presses to spare: a dimmed arrow does nothing.
+      for (let i = 0; i < 6; i += 1) await next.press("Enter");
       await expect(next).toHaveAttribute("aria-disabled", "true");
       await expect(next).toBeFocused();
       await expect(previous).toHaveAttribute("aria-disabled", "false");

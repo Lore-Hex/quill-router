@@ -3,8 +3,8 @@
   <div class="trn-actions"><a href="/models">See all<span class="trn-wide">&nbsp;models</span></a>
    <button type="button" data-newest-step="-1" aria-label="Previous models" aria-controls="newest-models-row" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 12H5M11 6l-6 6 6 6"/></svg></button>
    <button type="button" data-newest-step="1" aria-label="More models" aria-controls="newest-models-row" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg></button></div></div>
- <div class="trn-row" id="newest-models-row" role="group" aria-labelledby="newest-models-title" tabindex="0"><ul>
- {% for card in newest_models %}<li><div class="trn-top"><img src="{{ card.icon }}" width="30" height="30" alt="{{ card.links[0].name }} logo" decoding="async">{% if card.verified %}<button type="button" class="trn-badge tipt" data-tip="Has a route with confidential compute, end-to-end encryption and zero data retention.">{{ verified_label }}</button>{% endif %}</div>
+ <div class="trn-row" id="newest-models-row" role="group" aria-label="Model cards, scrolls sideways" tabindex="0"><ul>
+ {% for card in newest_models %}<li><div class="trn-top"><img src="{{ card.icon }}" width="30" height="30" alt="{{ card.links[0].name }} logo" decoding="async">{% if card.verified %}<button type="button" class="trn-badge tipt" data-tip="{{ homepage_data.tooltips['E2EE'] }}">{{ verified_label }}</button>{% endif %}</div>
   <h3{% if card.links|length > 1 %} class="trn-pair"{% endif %}>{% for link in card.links %}{% if not loop.first %} and {% endif %}<a data-newest-model href="{{ link.href }}">{{ link.name }}</a>{% endfor %}</h3>
   <p>{{ card.blurb }}</p>
   <span class="trn-price">{% if card.free %}Free{% else %}{% if card.price_from %}from {% endif %}{{ card.price }} in / 1M{% endif %}</span></li>

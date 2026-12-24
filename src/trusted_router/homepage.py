@@ -165,7 +165,7 @@ def homepage_assets_version() -> str:
 
 
 def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
-    from trusted_router.dashboard import _catalog_row_facts, _model_view, _short_dollars
+    from trusted_router.dashboard import _catalog_row_facts, _model_view
 
     icons = publisher_icons()
     cards = []
@@ -178,7 +178,8 @@ def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
             if model_id not in public_ids or model_id not in MODELS:
                 continue
             view = _model_view(MODELS[model_id], test_mode=True)
-            if not view["prepaid"]:
+            # Image models and routing aliases have no per-token price to show.
+            if not view["prepaid"] or view["prompt_price_sort"] is None:
                 continue
             # Catalog names read "Lab: Model". The short name only works after the first model's.
             name = str(view["name"]).split(": ", 1)[-1]
@@ -186,16 +187,19 @@ def _newest_models(public_ids: set[str], today: date) -> list[dict[str, Any]]:
             views.append(view)
         if not links:
             continue
-        inputs = [int(view["prompt_price_sort"]) for view in views]
+        inputs = {view["prompt_price_sort"] for view in views}
+        facts = [_catalog_row_facts(view) for view in views]
+        # Same rounding as the catalog table below, so the two never disagree.
+        prices = {view["prompt_price_sort"]: fact["input_price_short"] for view, fact in zip(views, facts, strict=True)}
         cards.append({
             "links": links,
             "blurb": card.blurb,
             "icon": icons.get(card.model_id.split("/")[0]) or provider_logo_url(card.logo),
-            "price": _short_dollars(min(inputs), digits=2),
-            "price_from": len(set(inputs)) > 1 or any(" to " in str(view["prompt_price"]) for view in views),
+            "price": prices[min(inputs)] or "$0",
+            "price_from": len(inputs) > 1 or any(" to " in str(view["prompt_price"]) for view in views),
             "free": all(not view["prompt_price_sort"] and not view["completion_price_sort"] for view in views),
             # Trusted routes meet the Verified level too, so both show the one badge.
-            "verified": all(_catalog_row_facts(view)["privacy_level"] in {"confidential", "trusted"} for view in views),
+            "verified": all(fact["privacy_level"] in {"confidential", "trusted"} for fact in facts),
         })
     return cards if len(cards) >= NEWEST_MODELS_MIN_CARDS else []
 
