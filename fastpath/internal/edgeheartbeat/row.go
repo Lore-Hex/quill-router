@@ -72,6 +72,7 @@ type PricingCandidate struct {
 	Tiers               []PricingTier
 	HasTiers            bool
 	ValidBillingValues  bool
+	Raw                 pyjson.Object
 }
 
 // PricingDocument is a parsed Stage D pricing snapshot (stage_d.py).
@@ -98,6 +99,9 @@ const (
 type Row struct {
 	AuthorizationID                       string
 	WorkspaceID                           string
+	KeyHash                               string
+	LeaseID                               string
+	Admission                             string
 	ModelID                               string
 	Provider                              string
 	UsageType                             string
@@ -209,8 +213,12 @@ func walkRowJSON(raw string) rowJSONStatus {
 }
 
 // ParsePricingDocument decodes a Stage D pricing snapshot JSON document as
-// stage_d.parse_pricing_snapshot does.
+// stage_d.parse_pricing_snapshot does, without retaining raw candidate objects.
 func ParsePricingDocument(raw string) (*PricingDocument, error) {
+	return parsePricingDocument(raw, false)
+}
+
+func parsePricingDocument(raw string, keepRaw bool) (*PricingDocument, error) {
 	if raw == "" || !utf8.ValidString(raw) {
 		return nil, errors.New("edgeheartbeat: empty pricing snapshot")
 	}
@@ -266,7 +274,7 @@ func ParsePricingDocument(raw string) (*PricingDocument, error) {
 			doc.Candidates = append(doc.Candidates, PricingCandidate{ValidBillingValues: false})
 			continue
 		}
-		cand := parsePricingCandidate(cobj)
+		cand := parsePricingCandidate(cobj, keepRaw)
 		doc.Candidates = append(doc.Candidates, cand)
 		if cand.EndpointID != "" {
 			if _, exists := doc.ByEndpoint[cand.EndpointID]; !exists {
@@ -277,9 +285,12 @@ func ParsePricingDocument(raw string) (*PricingDocument, error) {
 	return doc, nil
 }
 
-func parsePricingCandidate(obj pyjson.Object) PricingCandidate {
+func parsePricingCandidate(obj pyjson.Object, keepRaw bool) PricingCandidate {
 	var cand PricingCandidate
 	cand.ValidBillingValues = true
+	if keepRaw {
+		cand.Raw = obj
+	}
 	var (
 		hasReqFee   bool
 		hasTiersKey bool
@@ -604,8 +615,21 @@ func isEstimatedUsageSnapshotModel(model string) bool {
 // read_gateway_authorization does, returning RowNotMarked for rows without the
 // second heartbeat mark ("settle,hb"), RowUnreadable for damaged rows Python
 // rejects with AuthorizationDataError (503), and (*Row, RowOK) for valid open
-// or settled second-marked rows.
+// or settled second-marked rows. It retains neither raw pricing objects nor
+// the admission hash used only when answering heartbeats.
 func ParseRow(row store.SettleRow) (*Row, RowStatus) {
+	return parseRow(row, false)
+}
+
+// ParseRowForAnswer is ParseRow for the heartbeat answering path: on valid
+// open second-marked rows it also retains each pricing candidate's raw object
+// for the first heartbeat's reap basis and computes the admission hash for the
+// owner ask.
+func ParseRowForAnswer(row store.SettleRow) (*Row, RowStatus) {
+	return parseRow(row, true)
+}
+
+func parseRow(row store.SettleRow, forAnswer bool) (*Row, RowStatus) {
 	if !row.LeaseMark.Valid || !marks.HasHeartbeats(row.LeaseMark.StringVal) {
 		if nonSecondMarkedRowUnreadable(row) {
 			return nil, RowUnreadable
@@ -644,7 +668,7 @@ func ParseRow(row store.SettleRow) (*Row, RowStatus) {
 	if row.Settled {
 		return parseSettledSecondMarkedRow(row, obj, createdUTC)
 	}
-	return parseOpenSecondMarkedRow(row, obj, createdUTC)
+	return parseOpenSecondMarkedRow(row, obj, createdUTC, forAnswer)
 }
 
 func nonSecondMarkedRowUnreadable(row store.SettleRow) bool {
@@ -723,7 +747,7 @@ func nonSecondMarkedRowUnreadable(row store.SettleRow) bool {
 	return !hasLeaseMark || leaseMarkVal != row.LeaseMark.StringVal
 }
 
-func parseOpenSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC time.Time) (*Row, RowStatus) {
+func parseOpenSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC time.Time, forAnswer bool) (*Row, RowStatus) {
 	if row.ZeroReapAt.Valid || row.FinalizedGenerationID.Valid ||
 		row.FinalizationOutcome.Valid || row.FinalizedCostMicrodollars.Valid {
 		return nil, RowUnreadable
@@ -1048,15 +1072,29 @@ func parseOpenSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC
 	if !candidatesValid(row.ModelID, row.Provider, endpointIDVal, pricingVal, candidateEndpoints, candidateModels) {
 		return nil, RowUnreadable
 	}
-	doc, err := ParsePricingDocument(pricingVal)
+	doc, err := parsePricingDocument(pricingVal, forAnswer)
 	if err != nil {
 		return nil, RowUnreadable
 	}
 	promptLimit := stageDPromptVal
 	outputLimit := stageDMaxOutputVal
+	var admission string
+	if forAnswer {
+		scope := gwauth.ScopeOf(row.WorkspaceID, row.KeyHash, idempotencyKey)
+		admission = marks.Admission(
+			row.AuthorizationID,
+			row.ReservationID.StringVal,
+			scope,
+			idempotencyFingerprint,
+			row.EstimatedMicrodollars,
+		)
+	}
 	out := &Row{
 		AuthorizationID:       row.AuthorizationID,
 		WorkspaceID:           row.WorkspaceID,
+		KeyHash:               row.KeyHash,
+		LeaseID:               row.LeaseID.StringVal,
+		Admission:             admission,
 		ModelID:               row.ModelID,
 		Provider:              row.Provider,
 		UsageType:             row.UsageType,
@@ -1586,6 +1624,8 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 	out := &Row{
 		AuthorizationID:       row.AuthorizationID,
 		WorkspaceID:           row.WorkspaceID,
+		KeyHash:               row.KeyHash,
+		LeaseID:               row.LeaseID.StringVal,
 		ModelID:               row.ModelID,
 		Provider:              row.Provider,
 		UsageType:             row.UsageType,

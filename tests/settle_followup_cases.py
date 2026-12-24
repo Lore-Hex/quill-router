@@ -108,6 +108,9 @@ class Rows:
         return func(self)
 
     def execute_sql(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> list[tuple[Any, ...]]:
+        if sql == followups._LOCKED_SQL:
+            assert tuple(params) == tuple(param_types) == _KEY
+            return self.read("tr_settle_followup", _COLUMNS, KeySet(keys=[list(params.values())]))
         assert sql == followups._DUE_SQL and set(params) == set(param_types) == {"now", "limit"}
         now = params["now"]
         due = [row for row in self.rows.values() if row["due_at"] is not None and row["due_at"] <= now
@@ -138,7 +141,8 @@ class Table:
         self.queue = self.worker()
 
     def worker(self) -> SpannerSettleFollowups:
-        return SpannerSettleFollowups(self.database, param_types, clock=lambda: self.now)
+        """One that waits no turn: the turns have tests of their own."""
+        return SpannerSettleFollowups(self.database, param_types, clock=lambda: self.now, turn_seconds=0)
 
     def rows(self) -> dict[tuple[Any, ...], dict[str, Any]]:
         with self.database.snapshot() as snapshot:
@@ -732,6 +736,34 @@ def a_free_due_row_is_claimed_with_one_transaction(table: Table) -> None:
     assert table.queue.holds(second) and not table.queue.holds(first)
 
 
+def a_row_asked_for_again_since_a_look_is_not_claimed_from_that_look(table: Table) -> None:
+    """Every worker that has yet to come to it would claim it at once otherwise,
+    whenever its turn is."""
+    table.batch()
+
+    def checked_and_asked_again() -> None:
+        assert table.queue.finish(table.claimed(), MADE) == "finished"
+        table.batch()
+
+    # Found by the read before the transaction, and only in it.
+    for of, before_transaction in (("read", None), ("transaction", checked_and_asked_again)):
+        table.now += dt.timedelta(seconds=1)
+        late = SpannerSettleFollowups(
+            _CountingDatabase(table.database, before_transaction=before_transaction), param_types,
+            clock=lambda: table.now, turn_seconds=0)
+        (seen,) = late.due(limit=50)
+        if of == "read":
+            checked_and_asked_again()
+        before = table.rows() if of == "read" else None
+        assert late.claim(seen.key, seen.since) is None
+        assert late.passed_over == {of: 1} and not late._refused and before in (None, table.rows())
+    # As it is found now it can be claimed, and so it can once that claim ran out.
+    for since in (table.now, table.now + LEASE):
+        table.now = since
+        (seen,) = table.queue.due(limit=50)
+        assert seen.since == since and table.queue.claim(seen.key, seen.since) is not None
+
+
 def a_row_claimed_between_snapshot_and_transaction_is_refused(table: Table) -> None:
     """When the snapshot read finds a row free but another worker claims it before this
     worker's transaction runs, the transaction still refuses it and leaves the first
@@ -855,6 +887,7 @@ CASES = (
     burst_followups_across_turned_days_drain_cleanly,
     a_row_claimed_by_another_worker_is_refused_without_a_transaction,
     a_free_due_row_is_claimed_with_one_transaction,
+    a_row_asked_for_again_since_a_look_is_not_claimed_from_that_look,
     a_row_claimed_between_snapshot_and_transaction_is_refused,
     a_row_not_yet_due_or_missing_is_refused_without_a_transaction,
     a_row_ended_or_put_off_between_snapshot_and_transaction_is_refused,

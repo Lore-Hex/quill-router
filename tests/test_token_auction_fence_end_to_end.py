@@ -500,7 +500,7 @@ def test_e2e_restore_stops_book_prevents_double_payment_and_recovers_after_clear
             )
 
         with pytest.raises(BookStopped) as cancel_err:
-            desk.cancel_order(order_id="ord-main", owner=buyer_id)
+            desk.cancel_order(order_id="ord-main", owner=buyer_id, api_key_hash="k-buyer")
         assert cancel_err.value.reason == "stopped"
 
         with pytest.raises(BookStopped) as claim_err:
