@@ -46,9 +46,10 @@ func snapped(a string, estimate, charge, seq int64) HoldRow {
 	return h
 }
 
-// drained grants a lease, drains it, and stores S with a commit, with a1's
-// hold open at a snapshot of 3 of 10 from owner record 2; it returns the
-// lease and the version the commit left.
+// drained grants a lease, drains it, and stores S with a commit carrying a
+// refund winner for a0 (so version 1 has a pack) and a1's hold open at a
+// snapshot of 3 of 10 from owner record 2; it returns the lease and the
+// version the commit left.
 func drained(t *testing.T, s *Store, credits ...int64) (LeaseRef, int64) {
 	t.Helper()
 	ctx := context.Background()
@@ -57,7 +58,8 @@ func drained(t *testing.T, s *Store, credits ...int64) (LeaseRef, int64) {
 		t.Fatalf("drain: %v %v", ok, err)
 	}
 	got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 2, Boundary: &Boundary{S: 2, T: time.Now().UTC()},
-		PutHolds: []HoldRow{snapped("a1", 10, 3, 2)}})
+		PutHolds: []HoldRow{snapped("a1", 10, 3, 2)},
+		Winners:  []Winner{{AuthorizationID: "a0", Kind: "refund", RecordID: "o1"}}})
 	if got.Refused != "" {
 		t.Fatalf("storing S: %+v", got)
 	}
@@ -814,5 +816,67 @@ func TestReapGuardsEmulator(t *testing.T) {
 		if r, _, err := s.Reap(ctx, ref, version, due, zeroReap(name)); err == nil {
 			t.Errorf("bad hold %q accepted: refused=%q", name, r)
 		}
+	}
+}
+
+// TestALeaseWithNoWinnersRetiresAtCloseAndAnswersReleased: a lease whose
+// commits had no winner stores no pack, so its close sets retire_at, and
+// Disposition for an authorization of it that no pack names answers released,
+// from closed.
+func TestALeaseWithNoWinnersRetiresAtCloseAndAnswersReleased(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	req := grantOf(seedWorkspace(t, 100), 30)
+	req.LeaseID = NewLeaseID()
+	if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+		t.Fatalf("grant: %+v %v", got, err)
+	}
+	ref := LeaseRef{req.Workspace, req.LeaseID}
+	if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1, LastTick: 1}); got.Refused != "" || got.NewVersion != 1 {
+		t.Fatalf("open commit without winners: %+v", got)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+		t.Fatalf("drain: %v %v", ok, err)
+	}
+	listed := int64(1)
+	if got := commitOne(t, s, CommitRequest{
+		Ref:            ref,
+		ReadVersion:    1,
+		AppliedSeq:     1,
+		Boundary:       &Boundary{S: 1, T: time.Now().UTC()},
+		HoldsListedSeq: &listed,
+	}); got.Refused != "" || got.NewVersion != 2 {
+		t.Fatalf("boundary commit without winners: %+v", got)
+	}
+	if n := pendingOf(t, ref); n != 0 {
+		t.Errorf("%d packs pending after winnerless commits, want 0", n)
+	}
+	_, read, err := s.ReadDrainSince(ctx, ref, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := s.CloseLease(ctx, ref, 2, read, readLease(t, s, ref).Expiry)
+	if err != nil || closed.Refused != "" || closed.Released != 30 || closed.NewVersion != 3 {
+		t.Fatalf("close: %+v %v", closed, err)
+	}
+	var closedAt, retireAt spanner.NullTime
+	row, err := shared.Single().ReadRow(ctx, "tr_lease", ref.key(), []string{"closed_at", "retire_at"})
+	if err == nil {
+		err = row.Columns(&closedAt, &retireAt)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closedAt.Valid || !retireAt.Valid || !retireAt.Time.Equal(closedAt.Time) || retireAt.Time.After(closed.CommitTS) {
+		t.Errorf("closed_at=%v retire_at=%v commit=%v, want retire_at set by close", closedAt, retireAt, closed.CommitTS)
+	}
+	auth, err := NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Disposition(ctx, auth)
+	if err != nil || got.Outcome != "released" || got.From != "closed" ||
+		got.Cost != (spanner.NullInt64{Int64: 0, Valid: true}) {
+		t.Fatalf("disposition for unnamed authorization of closed lease: %+v %v", got, err)
 	}
 }

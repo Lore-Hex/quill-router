@@ -111,8 +111,8 @@ work the offer runs (see Money).
 
 **Provider cooldown.** The first qualifying upstream error pauses new Pool
 work for that provider across models and grades for 15 minutes. Pool sends a
-Sentry error and emails the provider contacts. Failures during the same pause
-do not extend it. At expiry, otherwise eligible offers can receive work again.
+Sentry error, and the provider portal shows the pause. Failures during the
+same pause do not extend it. At expiry, otherwise eligible offers can receive work again.
 Manual pauses, suspensions and withdrawals are not lifted. This changes
 neither ordinary routing nor the existing rules for handing back failed work.
 
@@ -1621,9 +1621,9 @@ Request: `limit` (1 to 500, 400 beyond) and optionally `after_order_id` (1 to
 grants may be gone by the time the gateway claims them.
 
 The gateway asks this route all the time, so the control plane also uses it
-as a clock: at most once a minute in each process whose email service is
-enabled, a call retries the pause emails of grants/overload that could not
-be sent. The retry runs after the answer has been sent and never changes it.
+as a clock: at most once a minute in each process that has
+`TR_AUCTION_PAUSE_EMAILS` on (off by default) and an enabled email service, a
+call retries the pause emails of grants/overload that could not be sent. The retry runs after the answer has been sent and never changes it.
 
 ### grants/claim
 
@@ -1765,6 +1765,10 @@ status, and counts every other report only when its status is in the counted
 set. When a pause includes such reports, the email says that the provider's
 account refused the request.
 
+Pause emails are off by default (`TR_AUCTION_PAUSE_EMAILS`); the rest of this
+section about them applies only when that setting is true. Turning it on also
+sends the emails owed for pauses of the past day.
+
 When the rule pauses an offer, the control plane sends one email to each
 person who has access to the provider's portal, the view-only role included,
 whose address is verified and not suppressed and whose account is active
@@ -1827,8 +1831,9 @@ line says that a pause passed its retry day unannounced: the ERROR lines of
 the runs during that day are the signal, so a pause whose lines continue to
 the end of its day was not announced.
 
-`offer_paused` is true when the offer was paused for errors as the answer was
-built, whether this report did it or an earlier one. A grant that does not
+`offer_paused` is true when, as the answer was built, the offer had an error
+pause or its provider was in an active cooldown. It does not matter which report
+or which of the provider's offers started either one. A grant that does not
 exist, that nobody has claimed or that was last claimed by another gateway
 is 404; the route checks only that the grant was last claimed by the
 reporting gateway, so a report for a grant the gateway has already settled,
@@ -1987,8 +1992,8 @@ gateway repository's design.
   connection pool, the index level a round clears against, and the
   minute tick (a round per grade, the sweep of lapsed grants, a pass of
   the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
-  entry points, which apply the schema and run one tick and the pause emails
-  still owed. `round_worker.py`: the process that does the latter every
+  entry points, which apply the schema and run one tick and, when they are on,
+  the pause emails still owed. `round_worker.py`: the process that does the latter every
   minute.
 - The gateway's side (see "The gateway contract"):
   `routes/internal/auction.py`, the eight internal routes;
@@ -2182,6 +2187,8 @@ Decided by the operator (2026-12-05):
   kept only as long as the exchange can keep it.
 - **Overload:** an offer that answers with overload errors is switched off,
   the provider is emailed, and only the provider switches it on again.
+  (Replaced: the offer pauses for 15 minutes and comes back on by itself, and
+  the email is off by default. See grants/overload.)
 - **Grades:** Advanced, Professional and Efficient at launch.
 - **Who sells:** the operator sells no inference in this market. Only
   admitted providers offer.

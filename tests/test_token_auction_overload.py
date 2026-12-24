@@ -2007,7 +2007,7 @@ def _make_watch(
     )
 
 
-@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account: rejected")])
+@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account:out_of_credit"), (422, "provider_account: rejected")])
 def test_postpaid_provider_cooldown_and_alerts(
     env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, status: int, detail: str,
 ) -> None:
@@ -2017,9 +2017,13 @@ def test_postpaid_provider_cooldown_and_alerts(
     sentry: list[str] = []
     sentry_messages: list[str] = []
 
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
         sentry.append(offer.offer_id)
-        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
+        sentry_messages.append(
+            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
+        )
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -2039,10 +2043,12 @@ def test_postpaid_provider_cooldown_and_alerts(
     # A second worker reporting against another grade cannot extend the hold.
     assert _make_watch(env, timed=True).report(grant_id=other.grant_id, gateway_id="gw-1", status_code=503).offer_paused
     assert sentry == [offer.offer_id]
-    # The Sentry error for the automatic pause names the 15-minute cooldown.
+    # The Sentry error for the automatic pause names the 15-minute cooldown and
+    # what the counted report said (the uncounted 400 before it is not named).
+    why = f"HTTP {status}" + ("; provider account rejected" if detail else "")
     assert sentry_messages == [
         f"Pool 15-minute cooldown: {offer.provider} {offer.model} ({offer.grade}) "
-        "is paused after an upstream error and comes back on by itself"
+        f"is paused after an upstream error ({why}) and comes back on by itself"
     ]
     with env.pool.connection() as conn:
         assert conn.execute("SELECT cooldown_until FROM auction_overload_pauses").fetchall() == [(deadline,)]
@@ -2111,8 +2117,12 @@ def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monk
 
     sentry_messages: list[str] = []
 
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
-        sentry_messages.append(alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown))
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
+        sentry_messages.append(
+            alerts.offer_stopped_message(offer, timed_cooldown=timed_cooldown, cause=cause)
+        )
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
@@ -2123,10 +2133,11 @@ def test_enabling_cooldowns_does_not_expire_legacy_holds(env: _OverloadEnv, monk
     watch = _make_watch(env, timed=True)
     answers = [watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=503).offer_paused for _ in range(3)]
     assert answers == [False, False, True]
-    # Without the cooldown column the hold is undated, so Sentry must not promise it comes back.
+    # Without the cooldown column the hold is undated, so Sentry must not promise
+    # it comes back; it still names what the reports said.
     assert sentry_messages == [
         f"Pool offer turned off: {offer.provider} {offer.model} ({offer.grade}) "
-        "is paused by Pool after an upstream error"
+        "is paused by Pool after an upstream error (HTTP 503)"
     ]
     service = SimpleNamespace(book_pool=env.pool, close=lambda: None)
     monkeypatch.setattr(schema_cli, "init_sentry", lambda _: None)
@@ -2149,18 +2160,28 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
     _, first = _make_live_offer_and_claimed_grant(env.book)
     _, second = _make_live_offer_and_claimed_grant(env.book, grade="second", offer_id="off-2", order_id="ord-2")
     sentry: list[str] = []
-    def capture(offer: Offer, *, timed_cooldown: bool) -> bool:
+    causes: list[alerts.PauseCause | None] = []
+    def capture(
+        offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
         assert timed_cooldown
         sentry.append(offer.offer_id)
+        causes.append(cause)
         return True
     monkeypatch.setattr(alerts, "_send", capture)
     start = threading.Barrier(2)
-    def report(grant: Grant) -> bool:
+    def report(grant: Grant, status_code: int) -> bool:
         start.wait(timeout=10)
-        return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
+        return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=status_code).offer_paused
     with ThreadPoolExecutor(max_workers=2) as executor:
-        assert list(executor.map(report, (first, second))) == [True, True]
+        assert list(executor.map(report, (first, second), (502, 503))) == [True, True]
     assert len(sentry) == 1
+    # The alert names the report that started the pause, not the one that lost.
+    status = 502 if sentry == [first.offer_id] else 503
+    [cause], [pause] = causes, _fetch_pauses(env.pool, sentry[0])
+    assert cause is not None
+    assert (cause.status_codes, cause.last_status_code) == ((status,), status)
+    assert pause[5:7] == (str(status), status)
     notices: list[OverloadPause] = []
     assert _make_watch(env, timed=True).announce_unsent(_record_announce(notices)) == 1
     assert [p.offer_id for p in notices] == sentry
@@ -2435,7 +2456,20 @@ def test_pg_reports_for_another_offer_do_not_count(env: _OverloadEnv) -> None:
     assert offer_2 is not None and offer_2.status is OfferStatus.LIVE
 
 
-def test_pg_resume_resets_count_and_announces_again(env: _OverloadEnv) -> None:
+def test_pg_resume_resets_count_and_announces_again(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trusted_router.token_auction import alerts
+
+    causes: list[alerts.PauseCause | None] = []
+
+    def capture(
+        _offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
+        causes.append(cause)
+        return True
+
+    monkeypatch.setattr(alerts, "_send", capture)
     offer, grant = _make_live_offer_and_claimed_grant(env.book)
     watch = _make_watch(env, threshold=3, window_seconds=300)
     announcements: list[OverloadPause] = []
@@ -2471,6 +2505,13 @@ def test_pg_resume_resets_count_and_announces_again(env: _OverloadEnv) -> None:
     assert announcements[1].pause_id != announcements[0].pause_id
     assert announcements[1].status_codes == (502,)
     assert len(_fetch_pauses(env.pool, offer.offer_id)) == 2
+    # Each alert names only its own period's statuses.
+    assert [cause.status_codes if cause else None for cause in causes] == [(503,), (502,)]
+
+    # An error pause with no pause row of its own period inherits no cause.
+    env.book.resume_offer(offer.offer_id)
+    env.book.pause_offer(offer.offer_id, paused_for=OFFER_PAUSED_FOR_ERRORS)
+    assert causes[2:] == [None]
 
 
 def test_pg_reports_while_paused_are_stored_and_not_counted_after_resume(
@@ -2631,6 +2672,135 @@ def test_pg_default_counted_statuses_pause_offer(env: _OverloadEnv, status_code:
     assert announcements[0].last_status_code == status_code
 
 
+def test_pg_every_report_is_logged_with_its_status_and_whether_it_counted(
+    env: _OverloadEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=2)
+
+    with caplog.at_level(logging.INFO, logger="trusted_router.token_auction.overload"):
+        assert not watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=503
+        ).offer_paused
+        assert not watch.report(
+            grant_id=grant.grant_id,
+            gateway_id="gw-1",
+            status_code=400,
+            detail="the upstream said: words of a request",
+        ).offer_paused
+        assert watch.report(
+            grant_id=grant.grant_id,
+            gateway_id="gw-1",
+            status_code=502,
+            detail="provider_account:out_of_credit",
+        ).offer_paused
+        # While the offer is paused a report is stored and not counted.
+        assert watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=503
+        ).offer_paused
+
+    reports = [r for r in caplog.records if r.getMessage().startswith("auction_overload.report ")]
+    assert {r.levelno for r in reports} == {logging.INFO}
+    lines = [r.getMessage() for r in reports]
+    start = (
+        f"auction_overload.report offer_id={offer.offer_id} provider={offer.provider} "
+        f"grant_id={grant.grant_id} "
+    )
+    assert lines == [
+        start + "status_code=503 counted=True provider_account=False offer_status=live "
+        "threshold_reached=False",
+        start + "status_code=400 counted=False provider_account=False offer_status=live "
+        "threshold_reached=False",
+        start + "status_code=502 counted=True provider_account=True offer_status=live "
+        "threshold_reached=True",
+        start + "status_code=503 counted=False provider_account=False offer_status=paused "
+        "threshold_reached=False",
+    ]
+    # The gateway's free-text detail is stored, never logged, nor is the gateway.
+    assert not any("words of a request" in r.getMessage() for r in caplog.records)
+    assert not any("gw-1" in r.getMessage() for r in caplog.records)
+
+
+def test_pg_the_report_is_logged_even_when_pausing_then_fails(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+
+    def broken_pause(*_a: Any, **_k: Any) -> Offer:
+        raise RuntimeError("book unavailable")
+
+    monkeypatch.setattr(env.book, "pause_offer", broken_pause)
+    with (
+        caplog.at_level(logging.INFO, logger="trusted_router.token_auction.overload"),
+        pytest.raises(RuntimeError, match="book unavailable"),
+    ):
+        watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502)
+
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("auction_overload.report ")
+    ] == [
+        f"auction_overload.report offer_id={offer.offer_id} provider={offer.provider} "
+        f"grant_id={grant.grant_id} status_code=502 counted=True provider_account=False "
+        "offer_status=live threshold_reached=True"
+    ]
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("log sink down")
+
+
+def test_pg_a_failing_log_handler_never_stops_the_pause(env: _OverloadEnv) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+    target = logging.getLogger("trusted_router.token_auction.overload")
+    handler = _RaisingHandler(level=logging.INFO)
+    level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        outcome = watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502)
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(level)
+
+    assert outcome.offer_paused
+    current = env.book.get_offer(offer.offer_id)
+    assert current is not None and current.status is OfferStatus.PAUSED
+
+
+def test_pg_the_pause_has_committed_before_anything_is_logged(env: _OverloadEnv) -> None:
+    """A log sink that hangs can hold up the answer, never the pause."""
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+    seen: list[tuple[str, OfferStatus | None]] = []
+
+    class _Looks(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            # On another connection, so it sees only what has been committed.
+            current = env.book.get_offer(offer.offer_id)
+            seen.append((record.getMessage().split(" ")[0], current and current.status))
+
+    target = logging.getLogger("trusted_router.token_auction")
+    handler = _Looks(level=logging.INFO)
+    level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        assert watch.report(
+            grant_id=grant.grant_id, gateway_id="gw-1", status_code=502
+        ).offer_paused
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(level)
+
+    assert "auction_overload.report" in [line for line, _ in seen]
+    assert {status for _, status in seen} == {OfferStatus.PAUSED}
+
+
 def test_pg_pause_records_sorted_distinct_status_codes_and_last_status(
     env: _OverloadEnv,
 ) -> None:
@@ -2780,11 +2950,11 @@ def test_pg_withdrawn_between_count_and_pause_returns_false_without_announcing(
     pause_attempts = 0
 
     def refuse_pause(
-        self: AuctionBook, offer_id: str, *, paused_for: str = "", only_if: Any = None
+        self: AuctionBook, offer_id: str, *, paused_for: str = "", only_if: Any = None, cause: Any = None
     ) -> Offer:
         nonlocal pause_attempts
         pause_attempts += 1
-        _ = only_if
+        _ = only_if, cause
         raise RuleError(f"withdrawn offer {offer_id!r} cannot be paused")
 
     monkeypatch.setattr(AuctionBook, "pause_offer", refuse_pause)
@@ -3261,6 +3431,7 @@ def test_pg_stale_pause_after_resume_interleaving_leaves_offer_live_with_one_pau
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal interleaved
             if not interleaved:
@@ -3280,6 +3451,7 @@ def test_pg_stale_pause_after_resume_interleaving_leaves_offer_live_with_one_pau
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _InterleavingBook(env.book)
@@ -3343,6 +3515,7 @@ def test_pg_pause_offer_failure_leaves_no_pause_row_and_next_report_pauses(
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal should_fail
             if should_fail:
@@ -3352,6 +3525,7 @@ def test_pg_pause_offer_failure_leaves_no_pause_row_and_next_report_pauses(
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _FailOnceBook(env.book)
@@ -4134,6 +4308,7 @@ def test_pg_provider_pause_or_withdraw_between_report_and_pause_leaves_no_pause_
             *,
             paused_for: str = "",
             only_if: Any = None,
+            cause: Any = None,
         ) -> Offer:
             nonlocal pause_calls
             pause_calls += 1
@@ -4149,6 +4324,7 @@ def test_pg_provider_pause_or_withdraw_between_report_and_pause_leaves_no_pause_
                 offer_id,
                 paused_for=paused_for,
                 only_if=only_if,
+                cause=cause,
             )
 
     wrapped_book: Any = _ProviderActionBeforePauseBook(env.book)

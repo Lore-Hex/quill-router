@@ -250,7 +250,7 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
-    ('fastpath/schema/fastpath.sql', '<file>'): "857f2b5d99aabf54fecdb4b3cfe92ba0419d0f2fce41ad5fb71a587cbed84cb6",
+    ('fastpath/schema/fastpath.sql', '<file>'): "b83c3e385a891038d80d01e5235fefe35cc4a9e14f49093c0df0ac9e452ba4d8",
     ('fastpath/internal/store/keyusage.go', '<file>'): "cd75f00dd3b8fc4bf67ee9dac099c2fd27cc3b90556e7285ffe31c47b1ac2f0f",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",

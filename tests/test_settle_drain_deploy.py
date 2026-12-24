@@ -418,7 +418,7 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         ("--min-instances", "1"), ("--max-instances", "1"), ("--ingress", "internal"),
         ("--image", plan["image"]), ("--service-account", plan["service_account"]),
         ("--network", network or "default"), ("--subnet", subnet or "default"),
-        ("--vpc-egress", "private-ranges-only")]:
+        ("--network-tags", "tr-fastpath-client"), ("--vpc-egress", "private-ranges-only")]:
         assert call[call.index(flag) + 1] == value
     assert {"--no-cpu-throttling", "--no-allow-unauthenticated", "--set-secrets"} <= set(call)
     assert "--allow-unauthenticated" not in call and "--clear-secrets" not in call

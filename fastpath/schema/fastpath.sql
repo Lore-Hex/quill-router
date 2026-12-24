@@ -442,8 +442,8 @@ CREATE TABLE tr_lease_handoff (
 ) PRIMARY KEY (workspace_id, lease_id, chunk_seq),
   INTERLEAVE IN PARENT tr_lease ON DELETE CASCADE;
 
--- The winners (§4.8), one pack per lease per commit, each winner with its
--- pending work, refunds and zero charges included. A pack goes only with its
+-- The winners (§4.8), one pack per lease per commit that has any, each winner
+-- with its pending work, refunds and zero charges included. A pack goes only with its
 -- lease's row, which is kept seven days after the lease has closed with no
 -- pack's work pending: so while the row is kept, every pack is, and an
 -- authorization none of them names had no winner (§4.9).

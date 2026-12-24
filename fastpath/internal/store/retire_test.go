@@ -118,10 +118,15 @@ func drainAndCommitOn(t *testing.T, s *Store, ref LeaseRef) (int64, time.Time) {
 		t.Fatalf("mark draining: %v %v", ok, err)
 	}
 	zero := int64(0)
+	authID, err := NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, _, err := s.Commit(ctx, []CommitRequest{{
 		Ref:            ref,
 		Boundary:       &Boundary{S: 0, T: time.Now().UTC()},
 		HoldsListedSeq: &zero,
+		Winners:        []Winner{{AuthorizationID: authID, Kind: "refund", RecordID: "o1"}},
 	}})
 	if err != nil || len(got) != 1 || got[0].Refused != "" {
 		t.Fatalf("commit S: %+v %v", got, err)
