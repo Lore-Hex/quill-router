@@ -28,8 +28,8 @@ GATEWAY_SECONDS = 60
 INGEST_BATCH = 500
 INGEST_BYTES = 1024 * 1024
 MAX_STATE_BYTES = 180_000_000
-# Memory follows the size of the JSON, so that limit is the one to reach first.
-# At the 3.4 to 1 that gzip gives, 180 MB of it is 53 MB.
+# 180 MB of JSON is 53 MB at the 3.4 to 1 measured on 2026-12-24. Rows of mostly
+# distinct hashes pack worse and reach this limit first.
 MAX_COMPRESSED_BYTES = 60_000_000
 
 # build_journeys recomputes these from the retained source facts on every load.

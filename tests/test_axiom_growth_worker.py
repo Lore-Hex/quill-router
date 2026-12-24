@@ -241,11 +241,23 @@ def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
         runtime.pack_checkpoint(value)
 
 
-def test_the_json_limit_is_reached_before_the_gzip_limit(monkeypatch):
-    """Memory was measured by the JSON's size. Rows whose identifiers are hashes
-    pack to 3.4 to 1 at worst (2026-12-24), so gzip must have room for the JSON
-    limit at that ratio."""
-    assert runtime.MAX_STATE_BYTES / 3.3 < runtime.MAX_COMPRESSED_BYTES < runtime.MAX_STATE_BYTES / 2.5
+def test_the_gzip_limit_has_room_for_the_json_limit_at_the_measured_ratio():
+    """On 2026-12-24 135.5 MB of JSON was 40 MB of gzip, and the limit on the gzip
+    stopped the export with a quarter of the JSON's room unused."""
+    assert runtime.MAX_STATE_BYTES * 40 / 135.5 < runtime.MAX_COMPRESSED_BYTES
+
+
+def test_a_checkpoint_of_exactly_the_gzip_limit_is_written_and_read(monkeypatch):
+    value = {'events': [{'event_id': content_hash({'n': n})} for n in range(2000)], 'daily': [], 'hashes': {}}
+    packed, _ = runtime.pack_checkpoint(value)
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed))
+    assert runtime.pack_checkpoint(value)[0] == packed
+    assert runtime.unpack_checkpoint(packed) == value
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
+    with pytest.raises(ValueError, match='Compressed state'):
+        runtime.pack_checkpoint(value)
+    with pytest.raises(ValueError, match='limit exceeded'):
+        runtime.unpack_checkpoint(packed)
 
 
 def test_a_failed_sync_exits_1_and_prints_only_where_it_failed(monkeypatch, capsys):
