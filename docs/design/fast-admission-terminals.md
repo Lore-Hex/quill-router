@@ -776,7 +776,8 @@ terminal's origin, and the auditor writes it on the authorization's row, in
 `settle_origins`: the winner's first, then every other origin the staged
 record had merged when the auditor read it (its `origins`). An origin merged
 after that is a retry's after the win: the stager counts it and the row
-does not keep it, since the gates need the winner's (§8). So the same
+does not keep it, since what is read of a row is its winner's: the settle
+writer checks it when it writes a settle again. So the same
 settle's bytes, from the same stored intent that keeps its provider's name, are
 the same from every path, and
 every winning settle keeps where it came from.
@@ -1824,7 +1825,8 @@ difference:
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other settle, of a marked row or
   an unmarked one, is Python's to answer in step 10 and in step 11 alike. The
-  edge counts those it passes through, by why. They are not held against the
+  edge counts those it passes through: by its wire, and by why if it is of the
+  `async-v1` wire and has no boot header. They are not held against the
   winners in the lease's books: a settle can also reach Python past the edge,
   which says nothing of an answer that the edge would give. A marked row keeps
   its winning origin (§4.3), and what was recorded is checked as in step 7.

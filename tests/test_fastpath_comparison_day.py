@@ -1058,6 +1058,21 @@ def _counted_day_blocks() -> list[str]:
     return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
 
 
+def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:
+    """A settle that the books kept out is in no comparison, so the day alone does not show it."""
+    text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
+    only_once = text[text.index("Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES`") : text.index("### 6. The way back")]
+    assert "only once: - it has exited 0 for the day." in only_once
+    assert (
+        '`tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back" reads it, '
+        "has no entry but those whose cause is mended and written down."
+    ) in only_once
+    stopping = text[text.index("### Stopping, and going back") :]
+    read = "SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100"
+    assert re.search(r" 7\. .*?read `tr_lease_quarantine` whole, a page at a time by its key", stopping)
+    assert read in stopping
+
+
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
     """The runbook's own awk, over a list of nodes and the balancer log's answer."""
     words = shlex.split(SERVED_LINES[SERVED_LINES.index("awk -F") : SERVED_LINES.index("nodes.txt served_raw.txt")])
