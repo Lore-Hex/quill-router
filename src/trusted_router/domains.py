@@ -81,14 +81,16 @@ def same_control_origin(request: Request, settings: Settings) -> bool:
         return False
     if request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"]):
         return False
-    host = hosts[0].lower()
-    if settings.environment.lower() in {"local", "test"}:
-        expected = f"{request.url.scheme}://{host}"
-    else:
-        if host not in configured_control_domains(settings):
-            return False
-        expected = f"https://{host}"
-    return origins[0].lower() == expected
+    local = settings.environment.lower() in {"local", "test"}
+    scheme = request.url.scheme if local else "https"
+    # Browser origin serialization omits a default port even when the
+    # authority forwarded by the load balancer includes it.
+    default_port = ":443" if scheme == "https" else ":80"
+    host = hosts[0].lower().removesuffix(default_port)
+    if not local and host not in configured_control_domains(settings):
+        return False
+    expected = f"{scheme}://{host}"
+    return origins[0].lower() in {expected, expected + default_port}
 
 
 def safe_next_path(value: str | None) -> str | None:

@@ -43,6 +43,10 @@ def test_production_only_accepts_the_current_apex_or_alias(test_settings: Settin
     settings = test_settings.model_copy(update={"environment": "production"})
     for host, origin, expected in (
         ("trustedrouter.com", "https://trustedrouter.com", True),
+        ("trustedrouter.com:443", "https://trustedrouter.com", True),
+        ("trustedrouter.com", "https://trustedrouter.com:443", True),
+        ("trustedrouter.com:80", "https://trustedrouter.com", False),
+        ("trustedrouter.com:443", "https://allyrouter.com", False),
         ("allyrouter.com", "https://allyrouter.com", True),
         ("allyrouter.com", "https://trustedrouter.com", False),
         ("other.example", "https://other.example", False),
