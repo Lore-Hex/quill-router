@@ -123,15 +123,22 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
     matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
-    goes_to: dict[str, list[str]] = {}
-    for block in blocks:
-        paths = re.search(r"\bpaths\s*=\s*\[(.*?)\]", block, re.DOTALL)
-        for path in re.findall(r'"([^"]+)"', paths.group(1)) if paths else []:
-            assert path not in goes_to, path
-            goes_to[path] = re.findall(r"^\s*(?:backend_)?service\s*=\s*(\S.*?)\s*$", block, re.MULTILINE)
-    control = '"projects/${local.gcp_project_id}/global/backendServices/trusted-router-control-backend"'
+    control, public = (f'"projects/${{local.gcp_project_id}}/global/backendServices/trusted-router-{name}-backend"' for name in ("control", "public"))
     terminal = "google_compute_backend_service.control_terminal_c1.id"
     nodes = "google_compute_backend_service.fastpath_edge.id"
+    goes_to: dict[str, list[str]] = {}
+    for block in blocks:
+        services = re.findall(r"\b(?:backend_)?service\s*=\s*(\S.*?)\s*$", block, re.MULTILINE)
+        (paths,) = re.findall(r"\bpaths\s*=\s*(\[[^\]]*\]$|.*$)", block, re.MULTILINE)
+        if paths == "local.webfont_paths":  # /static/fonts/... (infra/webfonts.tf)
+            assert services == ["local.webfont_link"]
+            continue
+        # Each path and each service by a spelling that this test can read.
+        assert re.fullmatch(r'\[\s*(?:"[^"$]+"\s*,?\s*)+\]', paths), paths
+        assert services and set(services) <= {control, public, terminal, nodes}, services
+        for path in re.findall(r'"([^"]+)"', paths):
+            assert path not in goes_to, path
+            goes_to[path] = services
     assert {path: to for path, to in goes_to.items() if "gateway/" in path} == {
         "/internal/gateway/authorize": [control, nodes],
         "/internal/gateway/settle": [terminal, nodes],

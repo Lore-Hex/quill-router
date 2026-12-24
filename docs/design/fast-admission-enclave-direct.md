@@ -269,9 +269,11 @@ long-tail backend behind the edge.
    path when no front door can be reached, a settle as it settles one that
    the edge passed on, and a heartbeat of a stream that it holds. For a
    stream whose hold is the nodes' this is no way around: it ends without
-   them. So with every node gone a new request costs one failed attempt and
-   its delay more, and no route has to be changed by hand; the weight at 0
-   saves that attempt while the nodes stay away.
+   them. Nor is it one for the credit that the nodes' leases hold: a new
+   request has what is left beside them, until they are closed. So with every
+   node gone a new request costs at least one failed attempt and its delay
+   more, and no route has to be changed by hand; the weight at 0 saves that
+   attempt while the nodes stay away.
 
 ## 5. Open questions
 
