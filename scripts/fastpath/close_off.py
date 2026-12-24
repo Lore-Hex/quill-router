@@ -1974,6 +1974,7 @@ def _winner_reap_snap_seq(winner: Mapping[str, Any]) -> int | None:
 
 
 def _expected_pack_count(snapshot: Mapping[str, Any]) -> int:
+    """How many commits the lease has had: each stored one pack at most."""
     lease_ver = snapshot["lease_commit_version"]
     assert type(lease_ver) is int
     if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor":
@@ -2698,18 +2699,11 @@ def read_apart_winners(
             if prior_snapshot is not None and prior_snapshot != snapshot:
                 raise Refused(f"{what}: conflicting lease snapshot values for one lease")
             lease_snapshots[lease_key] = snapshot
-            lease_ver = lease_info["lease_commit_version"]
-            # Every successful commit inserts one pack (commit.go), and auditor
+            # A commit inserts one pack at most (commit.go), and auditor
             # closure advances commit_version by one without inserting a pack.
-            expected_packs = (
-                lease_ver - 1
-                if lease_info["state"] == "closed" and lease_info["close_kind"] == "auditor"
-                else lease_ver
-            )
+            expected_packs = _expected_pack_count(snapshot)
             if pack_count > expected_packs:
                 raise Refused(f"{what}: pack_count exceeds lease_commit_version bound")
-            if pack_count != expected_packs:
-                raise Refused(f"{what}: pack_count does not match complete pack range for lease_commit_version")
             if pack_count == 0:
                 if any(v is not None for v in (commit_version, winner_count_raw, pack_b64, work_done_at)):
                     raise Refused(f"{what}: pack fields present for a zero-pack lease")
@@ -2802,18 +2796,13 @@ def read_apart_winners(
         if lease_key not in lease_snapshots:
             raise Refused("drain_auth row names a lease missing from pack rows")
     for lease_key, snapshot in lease_snapshots.items():
-        lease_ver = snapshot["lease_commit_version"]
-        expected_packs = (
-            lease_ver - 1
-            if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor"
-            else lease_ver
-        )
-        seen_versions = packs_by_lease.get(lease_key, set())
-        if len(seen_versions) != expected_packs or (
-            expected_packs > 0
-            and (min(seen_versions) != 1 or max(seen_versions) != expected_packs)
-        ):
+        if len(packs_by_lease.get(lease_key, set())) != snapshot["pack_count"]:
             raise Refused("winners input does not include every pack of a queried lease")
+        # A commit with no winner stores no pack (commit.go; the releases before
+        # stored an empty one). Its version is a commit's all the same, so the
+        # rules on the order of a lease's commits read it as an empty pack.
+        for version in range(1, _expected_pack_count(snapshot) + 1):
+            pack_orders.setdefault(lease_key, {}).setdefault(version, [])
         lease_holds = holds_by_lease.get(lease_key, set())
         if len(lease_holds) != snapshot["hold_count"]:
             raise Refused("winners input does not include every hold row of a queried lease")

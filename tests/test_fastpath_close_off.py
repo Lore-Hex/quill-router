@@ -4057,12 +4057,12 @@ def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files
     assert apart_t.read_text(encoding="utf-8") == "auth-today-a\n"
 
 
-def test_heartbeat_apart_refuses_incomplete_or_gapped_pack_ranges(
+def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty_pack(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Every commit inserts one pack (commit.go) and auditor closure advances
-    commit_version by one. A lease missing any pack in its contiguous range is
-    refused even if exported pack_count was lowered to match."""
+    """A commit with no winner stores no pack (commit.go); the releases before
+    stored an empty one. The two exports of a lease get one answer, whatever it
+    is. An export that has fewer packs than the lease's count is refused."""
     lease = _make_b64_id(b"lease-packs-0001")
     la = "gwa-" + lease + _make_b64_id(b"rand-packs-00001")
     eol = "2026-12-28T12:00:00Z"
@@ -4091,51 +4091,41 @@ def test_heartbeat_apart_refuses_incomplete_or_gapped_pack_ranges(
         cap = capsys.readouterr()
         return code, cap.out, cap.err
 
-    # 1. Auditor-closed lease at version 3 with only empty pack 1 and
-    # pack_count=1 is refused instead of passing as closed_released.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "1", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z")],
-    )
-    assert code == 2 and "complete pack range" in err
+    settle = {"a": la, "kind": "settle", "charge": 10, "work": _settle_work()}
+    released = _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3")
+    settled = _auth_row("row-1", "ws-packs", lease, env, eol, "open", None, expiry, None, "3")
 
-    # 2. Auditor-closed lease at version 2 with pack_count=0 is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "2"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "2", "0")],
-    )
-    assert code == 2 and "complete pack range" in err
+    def packs(auth: list[Any], stored: list[tuple[str, list[dict[str, Any]], str]]) -> list[list[Any]]:
+        lease_part = auth[-5:]
+        assert lease_part in (["closed", "auditor", expiry, closed_at, "3"], ["open", None, expiry, None, "3"])
+        head = ("ws-packs", lease, *lease_part, str(len(stored)))
+        return [
+            _pack_row(*head, version, str(len(winners)), _pack_bytes(winners), done) for version, winners, done in stored
+        ] or [_pack_row(*head)]
 
-    # 3. Open lease at version 3 with packs 1 and 3 (missing pack 2) and
-    # pack_count=2 is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "open", None, expiry, None, "3"),
-        [
-            _pack_row("ws-packs", lease, "open", None, expiry, None, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:10:00Z"),
-            _pack_row("ws-packs", lease, "open", None, expiry, None, "3", "2", "3", "1", _pack_bytes([{"a": la, "kind": "settle", "charge": 10, "record_id": "o1", "work": _settle_work()}]), "2026-12-28T12:05:00Z"),
-        ],
-    )
-    assert code == 2 and "complete pack range" in err
+    early, late = "2026-12-28T10:30:00Z", "2026-12-28T12:05:00Z"
+    cases: list[tuple[str, list[Any], list[tuple[str, list[dict[str, Any]], str]], int, str]] = [
+        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, "closed_released"),
+        ("a settle after commits without one", settled,
+         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o3"}], late)], 0, '"winners": 1'),
+        # Each commit without a winner took a number of the owner's at least.
+        ("a settle whose number the commits before it took", settled,
+         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o2"}], late)], 2, "must strictly increase"),
+    ]
+    for name, auth, stored, want, said in cases:
+        whole = run_case(auth, packs(auth, stored))
+        sparse = run_case(auth, packs(auth, [row for row in stored if row[1]]))
+        assert whole == sparse, name
+        code, out_text, err = whole
+        assert code == want and said in (err if want else out_text), (name, whole)
 
-    # 4. Auditor-closed lease at version 3 with pack_count=2 but only pack 1
-    # present is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z")],
-    )
-    assert code == 2 and "does not include every pack" in err
-
-    # 5. Control: auditor-closed lease at version 3 with complete packs 1 and 2
-    # passes as closed_released.
-    code, out_text, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [
-            _pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z"),
-            _pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "2", "0", _pack_bytes([]), "2026-12-28T10:40:00Z"),
-        ],
-    )
-    assert code == 0 and err == ""
-    assert json.loads(out_text)["closed_released"] == 1
+    # The lease's own count says how many packs there are.
+    for auth, stored in ((released, [("1", [], early)]), (settled, [("3", [{**settle, "record_id": "o3"}], late)])):
+        rows = packs(auth, stored)
+        for row in rows:
+            row[[name for name, _ in close_off.APART_WINNER_COLUMNS].index("pack_count")] = "2"
+        code, _, err = run_case(auth, rows)
+        assert code == 2 and "does not include every pack" in err
 
 
 def test_heartbeat_apart_refuses_contradictory_drain_and_closure_evidence(

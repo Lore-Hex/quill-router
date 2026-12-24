@@ -2249,6 +2249,28 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 		})
 	})
 
+	t.Run("a commit with winners stores its pack", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			db.setCreditRows(ws256, []fakeCredit{{shard: 0, credits: 100, reserved: 50}})
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", []int64{0}, 50, 0)
+			winners := make([]Winner, 3)
+			for i := range winners {
+				winners[i] = Winner{AuthorizationID: fmt.Sprintf("%064d", i), Kind: "refund", RecordID: fmt.Sprintf("o%d", i+1)}
+			}
+			return []CommitRequest{{Ref: ref, AppliedSeq: 3, Winners: winners}}, 0, 0
+		})
+		var packs int
+		for _, m := range fake.Commits()[0].GetMutations() {
+			if ins := m.GetInsert(); ins != nil && ins.GetTable() == "tr_lease_winners" {
+				packs++
+			}
+		}
+		if packs != 1 {
+			t.Fatalf("%d packs in the commit, want 1", packs)
+		}
+	})
+
 	t.Run("multi-lease shared 64-shard workspace", func(t *testing.T) {
 		check(t, func() ([]CommitRequest, int, int) {
 			rows := make([]fakeCredit, MaxCreditShards)
