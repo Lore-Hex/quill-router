@@ -263,7 +263,7 @@ policy_reads_created_counter() {
 
 apply_policy() {
   local policy_file="$1" channel="$2"
-  local display_name policy_name attempt=1 reads_new=0
+  local display_name policy_name attempt=1 reads_new=0 applied=0
   display_name="$(sed -n 's/^displayName: "\(.*\)"$/\1/p' "$policy_file")"
   if policy_reads_created_counter "$policy_file"; then
     reads_new=1
@@ -278,11 +278,15 @@ apply_policy() {
       if run source_gc monitoring policies create \
         --policy-from-file="$policy_file" \
         --notification-channels="$channel"; then
-        return 0
+        applied=1
       fi
     elif run source_gc monitoring policies update "$policy_name" \
       --policy-from-file="$policy_file" \
       --set-notification-channels="$channel"; then
+      applied=1
+    fi
+    if [ "$applied" -eq 1 ]; then
+      [ "$APPLY" -eq 0 ] || require_alert_policy_on source_gc "$display_name" || return 1
       return 0
     fi
     if [ "$reads_new" -eq 0 ] || [ "$NEW_COUNTER_RETRIES" -le 0 ]; then

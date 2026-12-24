@@ -3837,6 +3837,11 @@ case "$args" in
   *"logging metrics describe"*) [ "${STUB_METRICS_EXIST:-false}" = true ] && exit 0; exit 1 ;;
   *"logging metrics create ${STUB_FAIL_METRIC:-none} "*) exit 1 ;;
   *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
+  *"monitoring policies list"*"(enabled,validity"*)
+    case "$args" in
+      *"displayName=\"${STUB_OFF_POLICY:-none}\""*) echo "False,13,Recompilation of log match condition failed during update." ;;
+      *) echo "True,," ;;
+    esac ;;
   *"monitoring policies list"*"displayName=\"${STUB_MISSING_POLICY:-none}\""*)
     if [ -f "$STUB_LOG.landed" ]; then echo "projects/p/alertPolicies/9"; fi ;;
   *"monitoring policies list"*) echo "projects/p/alertPolicies/1" ;;
@@ -3863,7 +3868,7 @@ exit 0
 def _run_reliability(
     tmp_path: Path, *, fail_metric: str = "none", missing_policy: str = "none", fail_policy: str = "none",
     metrics_exist: bool = False, new_metric: str = "none", not_ready: dict[str, int] | None = None,
-    create_lands: bool = False, retries: int | None = None,
+    create_lands: bool = False, retries: int | None = None, off_policy: str = "none",
 ) -> tuple[int, list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
@@ -3886,12 +3891,24 @@ def _run_reliability(
             "STUB_NEW_METRIC": new_metric,
             "STUB_NOT_READY": " ".join(f"{name}:{times}" for name, times in (not_ready or {}).items()),
             "STUB_CREATE_LANDS": "true" if create_lands else "false",
+            "STUB_OFF_POLICY": off_policy,
             "TR_GATEWAY_NEW_COUNTER_RETRY_SECONDS": "0",
             **({"TR_GATEWAY_NEW_COUNTER_RETRIES": str(retries)} if retries is not None else {}),
             "TR_REGIONS": "us-central1",
         },
     )
     return result.returncode, log.read_text(encoding="utf-8").splitlines()
+
+
+def test_reliability_stops_at_a_policy_that_its_own_update_switched_off(tmp_path: Path) -> None:
+    """Cloud Monitoring answered success and left the policy off, on
+    2026-12-24. The 5xx filter must not give up the authorize 503s to a policy
+    that is off."""
+    status, calls = _run_reliability(tmp_path, off_policy="TR Gateway: authorize 503 not lease headroom")
+    assert status == 1
+    applied = [call for call in calls if "monitoring policies update" in call]
+    assert "billing-authorize-503.yaml" in applied[-1]
+    assert not _applies(calls, "billing-5xx.yaml")
 
 
 def test_reliability_applies_counters_then_the_policies_that_take_over_first(tmp_path: Path) -> None:

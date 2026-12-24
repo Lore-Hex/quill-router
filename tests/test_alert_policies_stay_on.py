@@ -1,0 +1,137 @@
+"""An alert policy that a script applies is on afterwards.
+
+On 2026-12-24 Cloud Monitoring took an update of "TR Gateway: billing path
+5xx", answered success, and left the policy switched off with its old filter.
+The new documentation text was over the limit of 4,000 characters. A create
+with the same text is refused outright.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = ROOT / "scripts" / "deploy"
+BASH = shutil.which("bash") or "/bin/bash"
+TEXT_LIMIT = 4000
+OFF = "False,13,Recompilation of log match condition failed during update."
+
+STUB_GCLOUD = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+case "$*" in
+  *"monitoring policies list"*"(enabled,validity"*) printf '%s' "$STUB_STATE" ;;
+  *"monitoring policies list"*) echo "projects/p/alertPolicies/1" ;;
+  *"monitoring channels list"*) echo "projects/p/notificationChannels/1" ;;
+  *"compute instances list"*) echo 1 ;;
+esac
+"""
+
+
+def _texts() -> dict[str, str]:
+    texts = {
+        str(path.relative_to(ROOT)): str(yaml.safe_load(path.read_text(encoding="utf-8"))["documentation"]["content"])
+        for path in sorted(DEPLOY.glob("*-alerts/*.yaml"))
+    }
+    for path in sorted((ROOT / "infra").glob("*.tf")):
+        for name, body in re.findall(
+            r'^resource "google_monitoring_alert_policy" "(\w+)" \{\n(.*?)^\}', path.read_text(encoding="utf-8"), re.S | re.M
+        ):
+            # The whole block, so an upper bound of its text.
+            block = re.search(r"^  documentation \{\n(.*?)^  \}", body, re.S | re.M)
+            texts[f"{path.relative_to(ROOT)} {name}"] = block.group(1) if block else ""
+    return texts
+
+
+def test_every_alert_text_is_within_cloud_monitorings_limit() -> None:
+    texts = _texts()
+    for folder in ("clickhouse-alerts", "gateway-alerts", "spanner-alerts"):
+        assert any(f"/{folder}/" in name for name in texts), folder
+    assert any(name.startswith("infra/") and text for name, text in texts.items())
+    assert {name: len(text) for name, text in texts.items() if len(text) > TEXT_LIMIT} == {}
+
+
+def _run(tmp_path: Path, script: str, state: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "gcloud").write_text(STUB_GCLOUD, encoding="utf-8")
+    (stub / "gcloud").chmod(0o755)
+    log = tmp_path / "gcloud.log"
+    log.touch()
+    result = subprocess.run(  # noqa: S603 - the repo's own functions, fixed arguments
+        [BASH, "-euo", "pipefail", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            **os.environ,
+            "PATH": f"{stub}:{os.environ['PATH']}",
+            "SCRIPT_DIR": str(DEPLOY),
+            "TMPDIR": str(tmp_path),
+            "STUB_LOG": str(log),
+            "STUB_STATE": state,
+        },
+    )
+    return result, log.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("state", "on"),
+    [
+        ("True,,\n", True),
+        (f"{OFF}\n", False),
+        ("False,,\n", False),
+        ("True,13,Recompilation failed.\n", False),
+        ("", False),
+        ("True,,\nTrue,,\n", False),
+    ],
+    ids=["on", "off with an error", "off", "on with an error", "none of that name", "two of that name"],
+)
+def test_a_policy_counts_as_on_only_when_enabled_and_valid(tmp_path: Path, state: str, on: bool) -> None:
+    result, calls = _run(
+        tmp_path, 'source "${SCRIPT_DIR}/_lib.sh"; require_alert_policy_on gc "A policy"; echo went on', state,
+    )
+    assert (result.returncode == 0) is on, result.stderr
+    assert ("went on" in result.stdout) is on
+    assert ('"A policy" is not on after it was applied' in result.stderr) is not on
+    (asked,) = [call for call in calls if "(enabled,validity" in call]
+    assert 'displayName="A policy"' in asked
+
+
+@pytest.mark.parametrize(("apply", "state"), [(1, "True,,\n"), (1, f"{OFF}\n"), (0, f"{OFF}\n")])
+@pytest.mark.parametrize("name", ["spanner", "clickhouse"])
+def test_the_other_scripts_stop_at_a_policy_that_is_off(tmp_path: Path, name: str, apply: int, state: str) -> None:
+    """A dry run changes nothing, so it does not ask."""
+    source = (DEPLOY / f"{name}_reliability.sh").read_text(encoding="utf-8")
+    functions = [
+        match.group(0)
+        for function in ("run", "source_gc", "ensure_alerts")
+        if (match := re.search(rf"^{function}\(\) \{{\n.*?^\}}\n", source, re.S | re.M))
+    ]
+    result, calls = _run(
+        tmp_path,
+        "\n".join(
+            [
+                'source "${SCRIPT_DIR}/_lib.sh"',
+                f"APPLY={apply} ALERT_EMAIL=a@example.com ALERT_CHANNEL_DISPLAY_NAME=c",
+                *functions,
+                "ensure_alerts projects/p/notificationChannels/1",
+            ]
+        ),
+        state,
+    )
+    policies = len(list((DEPLOY / f"{name}-alerts").glob("*.yaml")))
+    updates = [call for call in calls if "monitoring policies update" in call]
+    asked = [call for call in calls if "(enabled,validity" in call]
+    if not apply:
+        assert (result.returncode, len(updates), len(asked)) == (0, 0, 0), result.stderr
+    elif state == "True,,\n":
+        assert (result.returncode, len(updates), len(asked)) == (0, policies, policies), result.stderr
+    else:
+        assert (result.returncode != 0, len(updates), len(asked)) == (True, 1, 1), result.stderr
