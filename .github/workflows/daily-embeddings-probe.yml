@@ -8,8 +8,13 @@ name: Daily Embeddings Probe
 on:
   schedule:
     - cron: "17 13 * * *" # 13:17 UTC daily — off the top-of-hour deploy/cron rush.
+    - cron: "31 */2 * * *" # One long-output route, independent of short probes.
   workflow_dispatch:
     inputs:
+      long_output:
+        description: "Run one route in this two-hour slot instead of embeddings (no repeats)"
+        type: boolean
+        default: false
       include_cohere:
         description: "Include Cohere (only after its key is provisioned)"
         type: boolean
@@ -22,7 +27,7 @@ permissions:
 jobs:
   probe:
     name: probe /v1/embeddings
-    if: github.repository == 'Lore-Hex/quill-router'
+    if: github.repository == 'Lore-Hex/quill-router' && (github.event.schedule == '17 13 * * *' || (github.event_name == 'workflow_dispatch' && !inputs.long_output))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,3 +69,75 @@ jobs:
             --secret=trustedrouter-synthetic-monitor-api-key \
             --project=quill-cloud-proxy)" \
             python3 scripts/prod_rerank_probe.py
+
+  # This workflow is the existing allowlisted tr-ci-probe identity. Only
+  # the middle job has OIDC. Both writers lack cloud and inference access.
+  reserve:
+    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event.schedule == '31 */2 * * *' || inputs.long_output)
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      claims: ${{ steps.reserve.outputs.claims }}
+      run: ${{ steps.reserve.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --locked --no-dev
+      - id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .venv/bin/python -m scripts.long_output_round reserve
+
+  long-output:
+    needs: reserve
+    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && needs.reserve.outputs.claims != '' && github.run_attempt == 1
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      results: ${{ steps.collect.outputs.results }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --locked --no-dev --group benchmark
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-ci-probe@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - id: collect
+        env:
+          CLAIMS: ${{ needs.reserve.outputs.claims }}
+        run: |
+          set -euo pipefail
+          TR_MONITOR_API_KEY="$(gcloud secrets versions access latest \
+            --secret=trustedrouter-synthetic-monitor-api-key \
+            --project=quill-cloud-proxy)" \
+            .venv/bin/python -m scripts.long_output_round probe
+
+  publish:
+    needs: [reserve, long-output]
+    if: github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --locked --no-dev
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ROUND: ${{ needs.reserve.outputs.run }}
+          RESULTS: ${{ needs.long-output.outputs.results }}
+        run: .venv/bin/python -m scripts.long_output_round publish

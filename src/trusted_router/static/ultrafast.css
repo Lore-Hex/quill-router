@@ -2,6 +2,10 @@
 .ultra-results h2 { margin: 32px 0 12px; }
 .ultra-results p { max-width: 78ch; }
 .ultra-results a { text-decoration: underline; text-underline-offset: 3px; }
+.ultra-metrics { display: flex; flex-wrap: wrap; gap: 4px 18px; border-bottom: 1.5px solid currentColor; }
+.ultra-metrics a { padding: 10px 0; text-decoration: none; font-size: 15px; }
+.ultra-metrics a[aria-current], .ultra-metrics a:hover { box-shadow: inset 0 -3px currentColor; }
+.ultra-metrics a[aria-current] { font-weight: 600; color: inherit; }
 .ultra-head, .ultra-row summary {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 8rem 8rem 5rem 1.5rem;
