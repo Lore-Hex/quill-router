@@ -580,6 +580,17 @@ ROW_STAGE_REASONS: dict[str, set[str]] = {
     "policy_not_taken": {"not_taken"},
 }
 
+# Refusal stages where Python stopped before intent() returned a SettleOutboxRow.
+# Vectors at these stages carry settle=None instead of facts copied from the request.
+NO_INTENT_REFUSAL_STAGES: frozenset[str] = frozenset({
+    "parse",
+    "verify",
+    "exclusion",
+    "decide_off",
+    "price",
+    "intent",
+})
+
 
 @contextmanager
 def _patched_env(
@@ -619,19 +630,25 @@ def _patched_env(
 
     def traced_parse(raw: bytes) -> async_settle_handler.Input:
         try:
-            return real_parse(raw)
+            value = real_parse(raw)
         except Exception:
             note_stage("parse")
             raise
+        if trace is not None:
+            trace["parsed"] = value
+        return value
 
     def traced_verify(
         value: async_settle_handler.Input, runtime: Runtime, kind: str, now: int,
     ) -> Any:
         try:
-            return real_verify(value, runtime, kind, now)
+            claims = real_verify(value, runtime, kind, now)
         except Exception:
             note_stage("verify")
             raise
+        if trace is not None:
+            trace["claims"] = claims
+        return claims
 
     def traced_exclusion(context: billing.Eligibility, *, allow_decide: bool = True) -> str | None:
         excluded = real_exclusion(context, allow_decide=allow_decide)
@@ -667,17 +684,23 @@ def _patched_env(
 
     def traced_price(value: async_settle_handler.Input) -> int:
         try:
-            return real_price(value)
+            amount = real_price(value)
         except Exception:
             note_stage("price")
             raise
+        if trace is not None:
+            trace["priced_charge"] = amount
+        return amount
 
     def traced_intent(*args: Any, **kwargs: Any) -> SettleOutboxRow:
         try:
-            return real_intent(*args, **kwargs)
+            row = real_intent(*args, **kwargs)
         except Exception:
             note_stage("intent")
             raise
+        if trace is not None:
+            trace["intent"] = row
+        return row
 
     def traced_verify_ticket(*args: Any, **kwargs: Any) -> Any:
         try:
@@ -866,7 +889,7 @@ def _signed_settle_request(
     streamed: bool,
     rt: Runtime,
     cfg: Settings,
-) -> tuple[bytes, dict[str, Any]]:
+) -> bytes:
     observed = billing.Eligibility(route_type=route_type, streamed=streamed)
     snapshot_hash = billing.canonical_hash(snapshot)
     _eligible, ticket, _status_url = sign_ticket(
@@ -883,7 +906,6 @@ def _signed_settle_request(
     )
     raw_model = billing.RawUsage.model_validate(raw_usage)
     evaluated = billing.evaluate(snapshot, selected_endpoint, raw_model, observed)
-    candidate = next(c for c in snapshot.candidates if c.endpoint_id == selected_endpoint)
     gen_id = generation_id_for_authorization(ticket_auth.id)
     terminal_dict = {
         "v": 1,
@@ -904,20 +926,6 @@ def _signed_settle_request(
         "usage": evaluated.usage.model_dump(),
         "charge_micro": evaluated.charge_micro,
     }
-    envelope = billing.parse_envelope(json.dumps(terminal_dict))
-    payload_hash = billing.canonical_hash(envelope)
-    claims = async_settle_handler.verify(
-        async_settle_handler.Input(
-            snapshot=snapshot,
-            terminal=envelope,
-            raw=raw_model,
-            observed=observed,
-            ticket=ticket,
-        ),
-        rt,
-        "settle",
-        NOW,
-    )
     body = {
         "billing_snapshot": snapshot.model_dump(mode="json"),
         "settlement_ticket": ticket,
@@ -925,25 +933,69 @@ def _signed_settle_request(
         "observed": observed.model_dump(),
         "terminal": terminal_dict,
     }
-    raw_bytes = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    settle_facts = {
-        "authorization_id": ticket_auth.id,
-        "generation_id": gen_id,
-        "workspace_id": ticket_auth.workspace_id,
-        "key_hash": ticket_auth.key_hash,
-        "reservation_id": ticket_auth.credit_reservation_id or "",
-        "invocation_nonce": ticket_auth.invocation_nonce or "",
-        "endpoint": candidate.endpoint_id,
-        "model": candidate.model_id,
+    return json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _observed_settle(name: str, trace: dict[str, Any]) -> dict[str, Any]:
+    """Build the vector's settle facts strictly from Python's price() and intent() outputs."""
+    assert "priced_charge" in trace and "intent" in trace, (name, sorted(trace))
+    assert "claims" in trace and "parsed" in trace, (name, sorted(trace))
+    priced_charge = int(trace["priced_charge"])
+    intent_row: SettleOutboxRow = trace["intent"]
+    claims = trace["claims"]
+    parsed_input: async_settle_handler.Input = trace["parsed"]
+    assert intent_row.actual_cost_micro == priced_charge, (
+        name, intent_row.actual_cost_micro, priced_charge,
+    )
+    assert intent_row.authorization_id == claims.authorization_id, (
+        name, intent_row.authorization_id, claims.authorization_id,
+    )
+    assert intent_row.workspace_id == claims.workspace_id, (
+        name, intent_row.workspace_id, claims.workspace_id,
+    )
+    assert intent_row.reservation_id == claims.reservation_id, (
+        name, intent_row.reservation_id, claims.reservation_id,
+    )
+    repair = json.loads(intent_row.settle_body)
+    assert repair["authorization_id"] == intent_row.authorization_id, (name, repair)
+    assert repair["selected_endpoint"] == intent_row.selected_endpoint_id, (name, repair)
+    candidate = next(
+        c for c in parsed_input.snapshot.candidates
+        if c.endpoint_id == intent_row.selected_endpoint_id
+    )
+    cache_read = int(repair["cache_read_input_tokens"])
+    cache_creation = int(repair["cache_creation_input_tokens"])
+    actual_input = int(repair["actual_input_tokens"])
+    if provider_input_excludes_cache(candidate.provider, intent_row.model_id):
+        uncached_input = actual_input
+        total_prompt = uncached_input + cache_read + cache_creation
+    else:
+        total_prompt = actual_input
+        uncached_input = total_prompt - cache_read - cache_creation
+    return {
+        "authorization_id": intent_row.authorization_id,
+        "generation_id": generation_id_for_authorization(intent_row.authorization_id),
+        "workspace_id": intent_row.workspace_id,
+        "key_hash": claims.key_id,
+        "reservation_id": intent_row.reservation_id or "",
+        "invocation_nonce": claims.invocation_nonce,
+        "endpoint": intent_row.selected_endpoint_id,
+        "model": intent_row.model_id,
         "provider": candidate.provider,
-        "route_type": route_type,
-        "streamed": streamed,
-        "usage": evaluated.usage.model_dump(),
-        "charge": evaluated.charge_micro,
-        "payload_hash": payload_hash,
+        "route_type": repair["route_type"],
+        "streamed": bool(repair["streamed"]),
+        "usage": {
+            "uncached_input_tokens": uncached_input,
+            "total_prompt_tokens": total_prompt,
+            "output_tokens": int(repair["actual_output_tokens"]),
+            "cache_read_tokens": cache_read,
+            "cache_creation_tokens": cache_creation,
+            "reasoning_tokens": int(repair["reasoning_tokens"]),
+        },
+        "charge": int(intent_row.actual_cost_micro),
+        "payload_hash": intent_row.payload_hash,
         "expires": int(claims.exp),
     }
-    return raw_bytes, settle_facts
 
 
 def _observed_refusal_stage(
@@ -1136,7 +1188,7 @@ def _run_case(
     rt: Runtime | None = None,
     now: int = NOW,
     raw_bytes: bytes | None = None,
-    settle_facts: dict[str, Any] | None = None,
+    selected_provider: str | None = None,
     provider_display: str | None = None,
     kind: str = "settle",
     synchronous: bool = False,
@@ -1150,7 +1202,7 @@ def _run_case(
     rt = _runtime() if rt is None else rt
     if raw_bytes is None:
         assert ticket_auth is not None and selected_endpoint is not None and raw_usage is not None
-        raw_bytes, settle_facts = _signed_settle_request(
+        raw_bytes = _signed_settle_request(
             ticket_auth=ticket_auth,
             snapshot=snapshot,
             selected_endpoint=selected_endpoint,
@@ -1160,8 +1212,10 @@ def _run_case(
             rt=rt,
             cfg=cfg,
         )
-    else:
-        assert settle_facts is not None
+        if selected_provider is None:
+            selected_provider = next(
+                c.provider for c in snapshot.candidates if c.endpoint_id == selected_endpoint
+            )
     pnames = {
         PROVIDER_SLUG: PROVIDER_NAME,
         ALT_PROVIDER_SLUG: ALT_PROVIDER_NAME,
@@ -1170,8 +1224,8 @@ def _run_case(
     }
     if provider_names:
         pnames.update(provider_names)
-    selected_provider = settle_facts["provider"]
     if provider_display is None:
+        assert selected_provider is not None, name
         provider_display = pnames[selected_provider]
     providers = {slug: _provider(slug, display) for slug, display in pnames.items()}
     models = (
@@ -1234,6 +1288,13 @@ def _run_case(
                 else:
                     assert classify_refusal is not None
                     reason, rule = classify_refusal(name, trace, status_code, resp_body, caught_exc)
+                observed_workspace = (
+                    trace["intent"].workspace_id
+                    if "intent" in trace
+                    else trace["claims"].workspace_id
+                    if "claims" in trace
+                    else None
+                )
                 expect_obj = _refusal_expect(
                     name,
                     trace,
@@ -1242,9 +1303,24 @@ def _run_case(
                     expect_reason=reason,
                     expect_rule=rule,
                     cfg=cfg,
-                    workspace_id=settle_facts["workspace_id"],
+                    workspace_id=observed_workspace,
                     resp_text=resp_text if record_refusal_body else None,
                 )
+
+    observed_settle: dict[str, Any] | None
+    if expect_obj["ask"] is not None:
+        observed_settle = _observed_settle(name, trace)
+    else:
+        refusal_stage = expect_obj["refusal"]["stage"]
+        if refusal_stage in NO_INTENT_REFUSAL_STAGES:
+            assert "intent" not in trace, (name, refusal_stage, trace)
+            if refusal_stage == "intent":
+                assert "priced_charge" in trace, (name, refusal_stage, trace)
+            else:
+                assert "priced_charge" not in trace, (name, refusal_stage, trace)
+            observed_settle = None
+        else:
+            observed_settle = _observed_settle(name, trace)
 
     return {
         "name": name,
@@ -1265,7 +1341,7 @@ def _run_case(
         },
         "now": now,
         "row": _export_row(db_row),
-        "settle": settle_facts,
+        "settle": observed_settle,
         "provider_name": provider_display,
         "expect": expect_obj,
     }

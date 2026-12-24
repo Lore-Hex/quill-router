@@ -9,16 +9,19 @@ case disappears silently.
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fastapi import HTTPException
 
 from scripts.fastpath import async_settle_vectors, edge_settle_vectors
+from tests.terminal_corpus import _async_v1_test_helpers as helpers
 from tests.terminal_corpus import async_v1
 from tests.terminal_corpus.async_v1_fixtures import (
     SUPPORTED_SETTINGS_FIELDS,
@@ -26,13 +29,14 @@ from tests.terminal_corpus.async_v1_fixtures import (
     make_settings,
 )
 from trusted_router import billing_snapshot as billing
+from trusted_router import catalog, catalog_data
+from trusted_router import routing_snapshot as rs
 from trusted_router.async_settle_ticket import verify_lookup_ticket
-from trusted_router.catalog import cache_token_prices_microdollars
-from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.catalog_data import Model, ModelEndpoint, Provider
 from trusted_router.pricing import PriceTier
 from trusted_router.services import async_settle_handler, edge_policy_publisher
 from trusted_router.stage_d import frozen_pricing_text
-from trusted_router.storage_models import GatewayAuthorization, generation_id_for_authorization
+from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
 # Reasons a corpus case may be left out before running the handler. Refunds
@@ -172,7 +176,117 @@ def _case_row(
     return edge_settle_vectors._db_row_from_auth(auth)
 
 
-def _build_one(case: AsyncV1Case) -> dict[str, Any]:
+_SNAPSHOT_SETTINGS = rs.SnapshotSettings(
+    regions=("us-central1",),
+    primary_region="us-central1",
+    region_payload=(
+        rs.RegionEntry(
+            id="us-central1",
+            name="us-central1",
+            primary=True,
+            enabled=True,
+            api_base_url="https://api.example.com",
+            control_plane_url=None,
+        ),
+    ),
+    stage_d=rs.StageDSettings(
+        eligibility_enabled=True,
+        heartbeat_enabled=True,
+        require_heartbeat_declaration=True,
+        pilot_workspaces=(),
+    ),
+    request_record_write_mode="typed",
+)
+
+_SNAPSHOT_ALIASES = rs.Aliases(
+    router_prefix_rewrites=(),
+    router_base_rewrites={},
+    alias_targets={},
+    dated_suffix_pattern=r"-\d{4}-\d{2}-\d{2}$",
+    bare_vendor_prefix="openai/",
+    variant_suffixes=(),
+    provider_aliases={},
+    provider_group_aliases={},
+    router_provider_slugs=(),
+    privacy_tiers={},
+)
+
+_SNAPSHOT_PARAMETERS = rs.ParameterRules(
+    capability_required={},
+    aliases={},
+    route_declared=(),
+)
+
+_FIXTURE_PROVIDERS: dict[str, Provider] = {
+    edge_settle_vectors.PROVIDER_SLUG: edge_settle_vectors._provider(
+        edge_settle_vectors.PROVIDER_SLUG, edge_settle_vectors.PROVIDER_NAME,
+    ),
+    edge_settle_vectors.ALT_PROVIDER_SLUG: edge_settle_vectors._provider(
+        edge_settle_vectors.ALT_PROVIDER_SLUG, edge_settle_vectors.ALT_PROVIDER_NAME,
+    ),
+    edge_settle_vectors.ANTHROPIC_PROVIDER_SLUG: edge_settle_vectors._provider(
+        edge_settle_vectors.ANTHROPIC_PROVIDER_SLUG, edge_settle_vectors.ANTHROPIC_PROVIDER_NAME,
+    ),
+    edge_settle_vectors.BEDROCK_PROVIDER_SLUG: edge_settle_vectors._provider(
+        edge_settle_vectors.BEDROCK_PROVIDER_SLUG, edge_settle_vectors.BEDROCK_PROVIDER_NAME,
+    ),
+}
+
+
+def export_snapshot_endpoint(
+    endpoint: ModelEndpoint,
+    model: Model,
+    provider: Provider,
+    *,
+    at: int,
+) -> dict[str, Any]:
+    """Export one live catalog endpoint through production's compile_routing_snapshot."""
+    generated_at = dt.datetime.fromtimestamp(at, tz=dt.UTC).isoformat()
+    inputs = rs.CatalogInputs(
+        providers={provider.slug: provider},
+        models=(model,),
+        endpoints=(endpoint,),
+        aliases=_SNAPSHOT_ALIASES,
+        parameter_rules=_SNAPSHOT_PARAMETERS,
+        requested_models=(),
+        decision_chains={},
+        ranking_evidence={
+            "window": "7d",
+            "generated_at": generated_at,
+            "providers": [
+                {
+                    "provider": provider.slug,
+                    "completion_rate": 1.0,
+                    "p50_ttft_ms": 100,
+                    "tokens_per_second": 100.0,
+                    "samples": 40,
+                    "throughput_samples": 10,
+                }
+            ],
+        },
+        prepaid_min_rank={},
+        model_provider_preference={},
+        catalog_resolved_at=at,
+        expansions_clock=(at, at),
+    )
+    with mock.patch.dict(catalog_data.PROVIDERS, {provider.slug: provider}, clear=False):
+        snap = rs.compile_routing_snapshot(
+            at=at,
+            horizon=3600,
+            settings=_SNAPSHOT_SETTINGS,
+            source_revision="corpus-test",
+            plane=rs.Plane(cloud="gcp", region="us-central1"),
+            inputs=inputs,
+        )
+    assert len(snap.endpoints) == 1, snap.endpoints
+    return snap.endpoints[0].model_dump(mode="json")
+
+
+def _build_one(
+    case: AsyncV1Case,
+    *,
+    snapshot_cache: dict[ModelEndpoint, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     raw_bytes = case.wire_bytes()
     parsed = async_settle_handler.parse(raw_bytes)
     fx = case.fixture
@@ -189,116 +303,66 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
         (c for c in parsed.snapshot.candidates if c.endpoint_id == parsed.terminal.selected_endpoint),
         None,
     )
-    settle_facts = {
-        "authorization_id": claims.authorization_id,
-        "generation_id": generation_id_for_authorization(claims.authorization_id),
-        "workspace_id": claims.workspace_id,
-        "key_hash": claims.key_id,
-        "reservation_id": claims.reservation_id,
-        "invocation_nonce": claims.invocation_nonce,
-        "endpoint": selected.endpoint_id if selected is not None else "",
-        "model": selected.model_id if selected is not None else "",
-        "provider": selected.provider if selected is not None else "",
-        "route_type": claims.route_type,
-        "streamed": claims.streamed,
-        "usage": parsed.terminal.usage.model_dump(),
-        "charge": parsed.terminal.charge_micro,
-        "payload_hash": billing.canonical_hash(parsed.terminal),
-        "expires": int(claims.exp),
-    }
 
     req = case.authorization_requirement
-    live_endpoint: dict[str, Any]
-    if req.endpoint_lifecycle == "retired":
-        live_endpoint = {"state": "retired"}
-    elif req.endpoint_lifecycle == "unchanged":
-        if selected is None:
-            live_endpoint = {"state": "unchanged"}
-        else:
-            live_endpoint = {
-                "state": "unchanged",
-                "id": selected.endpoint_id,
-                "model_id": selected.model_id,
-                "provider": selected.provider,
-                "upstream_id": selected.model_id.split("/")[-1],
-                "supported_parameters": ["max_tokens"],
-                "rates": selected.rates.model_dump(),
-                "request_fee_micro": selected.request_fee_micro,
-                "tiers": [
-                    {
-                        "max_prompt_tokens": tier.max_prompt_tokens,
-                        "rates": tier.rates.model_dump(),
-                    }
-                    for tier in selected.tiers
-                ],
-            }
-    elif req.endpoint_lifecycle == "repriced":
-        assert selected is not None
-        assert req.repriced_prompt_price is not None
-        assert req.repriced_completion_price is not None
-        cached_rate, cache_creation_rate = cache_token_prices_microdollars(
-            selected.provider, req.repriced_prompt_price,
+    with helpers.install_catalog_lifecycle_for_case(case):
+        live_ep = (
+            catalog.endpoint_for_id(selected.endpoint_id)
+            if selected is not None
+            else None
         )
-        live_endpoint = {
-            "state": "repriced",
-            "id": selected.endpoint_id,
-            "model_id": selected.model_id,
-            "provider": selected.provider,
-            "upstream_id": selected.model_id.split("/")[-1],
-            "supported_parameters": ["max_tokens"],
-            "rates": {
-                "input_micro_per_million": req.repriced_prompt_price,
-                "cached_input_micro_per_million": cached_rate,
-                "cache_creation_micro_per_million": cache_creation_rate,
-                "output_micro_per_million": req.repriced_completion_price,
-            },
-            "request_fee_micro": selected.request_fee_micro,
-            "tiers": [
-                {
-                    "max_prompt_tokens": tier.max_prompt_tokens,
-                    "rates": tier.rates.model_dump(),
-                }
+    if req.endpoint_lifecycle == "retired":
+        assert live_ep is None, (case.tag, live_ep)
+    elif req.endpoint_lifecycle == "repriced":
+        assert live_ep is not None, (case.tag, selected)
+    elif req.endpoint_lifecycle == "unchanged":
+        if selected is not None and live_ep is None:
+            tiers = tuple(
+                PriceTier(
+                    max_prompt_tokens=tier.max_prompt_tokens,
+                    prompt_price_microdollars_per_million_tokens=tier.rates.input_micro_per_million,
+                    completion_price_microdollars_per_million_tokens=tier.rates.output_micro_per_million,
+                    prompt_cached_price_microdollars_per_million_tokens=tier.rates.cached_input_micro_per_million,
+                )
                 for tier in selected.tiers
-            ],
-        }
+            )
+            live_ep = async_v1.make_endpoint(
+                prompt_convention=selected.prompt_convention,
+                prompt_price=selected.rates.input_micro_per_million,
+                completion_price=selected.rates.output_micro_per_million,
+                price_tiers=tiers,
+                endpoint_id=selected.endpoint_id,
+                model_id=selected.model_id,
+                provider=selected.provider,
+            )
     else:
         raise AssertionError(f"{case.tag}: unsupported endpoint_lifecycle {req.endpoint_lifecycle!r}")
 
     live_models: dict[str, Model]
     live_endpoints: dict[str, ModelEndpoint]
-    if "id" in live_endpoint:
-        rates = live_endpoint["rates"]
-        tiers = tuple(
-            PriceTier(
-                max_prompt_tokens=tier["max_prompt_tokens"],
-                prompt_price_microdollars_per_million_tokens=tier["rates"]["input_micro_per_million"],
-                completion_price_microdollars_per_million_tokens=tier["rates"]["output_micro_per_million"],
-                prompt_cached_price_microdollars_per_million_tokens=tier["rates"]["cached_input_micro_per_million"],
-            )
-            for tier in live_endpoint["tiers"]
-        )
-        live_ep = ModelEndpoint(
-            id=live_endpoint["id"],
-            model_id=live_endpoint["model_id"],
-            provider=live_endpoint["provider"],
-            usage_type="Credits",
-            upstream_id=live_endpoint["upstream_id"],
-            supported_parameters=tuple(live_endpoint["supported_parameters"]),
-            prompt_price_microdollars_per_million_tokens=rates["input_micro_per_million"],
-            completion_price_microdollars_per_million_tokens=rates["output_micro_per_million"],
-            request_price_microdollars=live_endpoint["request_fee_micro"],
-            published_prompt_price_microdollars_per_million_tokens=rates["input_micro_per_million"],
-            published_completion_price_microdollars_per_million_tokens=rates["output_micro_per_million"],
-            price_tiers=tiers,
-            published_price_tiers=tiers,
-        )
+    live_endpoint: dict[str, Any]
+    if live_ep is not None:
+        live_model = edge_settle_vectors._model(live_ep.model_id, live_ep.provider)
         live_endpoints = {live_ep.id: live_ep}
-        live_models = {
-            live_ep.model_id: edge_settle_vectors._model(live_ep.model_id, live_ep.provider),
+        live_models = {live_ep.model_id: live_model}
+        exported = snapshot_cache.get(live_ep) if snapshot_cache is not None else None
+        if exported is None:
+            exported = export_snapshot_endpoint(
+                live_ep,
+                live_model,
+                _FIXTURE_PROVIDERS[live_ep.provider],
+                at=async_v1.NOW - 60,
+            )
+            if snapshot_cache is not None:
+                snapshot_cache[live_ep] = exported
+        live_endpoint = {
+            "state": req.endpoint_lifecycle,
+            "endpoint": copy.deepcopy(exported),
         }
     else:
         live_endpoints = {}
         live_models = {}
+        live_endpoint = {"state": req.endpoint_lifecycle}
 
     def classify_refusal(
         name: str,
@@ -369,7 +433,7 @@ def _build_one(case: AsyncV1Case) -> dict[str, Any]:
         rt=rt,
         now=async_v1.NOW,
         raw_bytes=raw_bytes,
-        settle_facts=settle_facts,
+        selected_provider=selected.provider if selected is not None else None,
         provider_display="" if selected is None else None,
         kind=case.kind,
         synchronous=case.synchronous,
@@ -401,13 +465,14 @@ def build_vectors(cases: Sequence[AsyncV1Case] | None = None) -> CorpusEdgeSettl
     refusal_counts: dict[str, int] = {}
     left_out_lists: dict[str, list[str]] = {}
 
+    snapshot_cache: dict[ModelEndpoint, dict[str, Any]] = {}
     for case in corpus:
         left_out_reason = _left_out_reason(case)
         if left_out_reason is not None:
             assert left_out_reason in LEFT_OUT_REASONS, (case.tag, left_out_reason)
             left_out_lists.setdefault(left_out_reason, []).append(case.tag)
             continue
-        vec = _build_one(case)
+        vec = _build_one(case, snapshot_cache=snapshot_cache)
         vectors.append(vec)
         if vec["expect"]["ask"] is not None:
             ask_count += 1

@@ -25,6 +25,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -35,7 +36,7 @@ type settleCase struct {
 	Rules        vectorRules       `json:"rules"`
 	Now          int64             `json:"now"`
 	Row          caseRow           `json:"row"`
-	Settle       caseSettle        `json:"settle"`
+	Settle       *caseSettle       `json:"settle"`
 	ProviderName string            `json:"provider_name"`
 	Expect       caseExpect        `json:"expect"`
 	Mode         string            `json:"mode,omitempty"`
@@ -44,15 +45,8 @@ type settleCase struct {
 }
 
 type caseLiveEndpoint struct {
-	State               string           `json:"state"`
-	ID                  string           `json:"id,omitempty"`
-	ModelID             string           `json:"model_id,omitempty"`
-	Provider            string           `json:"provider,omitempty"`
-	UpstreamID          string           `json:"upstream_id,omitempty"`
-	SupportedParameters []string         `json:"supported_parameters,omitempty"`
-	Rates               *billingv1.Rates `json:"rates,omitempty"`
-	RequestFeeMicro     *int64           `json:"request_fee_micro,omitempty"`
-	Tiers               []billingv1.Tier `json:"tiers,omitempty"`
+	State    string                    `json:"state"`
+	Endpoint *routingsnapshot.Endpoint `json:"endpoint,omitempty"`
 }
 
 type casePolicy struct {
@@ -422,6 +416,18 @@ var pythonEvaluateErrorToGo = map[string]string{
 	"arithmetic_overflow":  "arithmetic_overflow",
 }
 
+// noIntentRefusalStages lists every Python refusal stage that stops before
+// intent() returns a SettleOutboxRow. Vectors at these stages carry no settle
+// field, and Go's Read is not compared on Settle.
+var noIntentRefusalStages = map[string]bool{
+	"parse":      true,
+	"verify":     true,
+	"exclusion":  true,
+	"decide_off": true,
+	"price":      true,
+	"intent":     true,
+}
+
 func TestComposeVectors(t *testing.T) {
 	cases := loadSettleCases(t)
 	var goodCount, refusedCount, taken, ran int
@@ -440,10 +446,13 @@ func TestComposeVectors(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			ran++
 			row := c.Row.toSettleRow(t)
-			s := c.Settle.toSettle()
 			read, readReason := Read([]byte(c.Body), c.Rules.toRules(), c.Now)
 
 			if c.Expect.Ask != nil {
+				if c.Settle == nil {
+					t.Fatalf("accepted vector missing settle")
+				}
+				s := c.Settle.toSettle()
 				composeInput := read
 				if c.Mode == "sync" {
 					if wantSyncRead, listed := syncAcceptedReadRefusals[c.Name]; listed {
@@ -602,6 +611,13 @@ func TestComposeVectors(t *testing.T) {
 			}
 			ref := c.Expect.Refusal
 			want := Reason(ref.Reason)
+			if noIntentRefusalStages[ref.Stage] {
+				if c.Settle != nil {
+					t.Fatalf("stage %q refused before intent() and must carry no settle, got %+v", ref.Stage, c.Settle)
+				}
+			} else if c.Settle == nil {
+				t.Fatalf("stage %q ran past intent() and must carry settle", ref.Stage)
+			}
 			if refusalStageKind(t, ref.Stage, want) {
 				if read != nil {
 					t.Fatalf("expected nil Settle on Read refusal (%s), got %+v", ref.Stage, read)
@@ -707,6 +723,7 @@ func TestComposeVectors(t *testing.T) {
 				t.Fatalf("row-stage refusal (%s) was refused early by Read: reason=%q",
 					ref.Stage, readReason)
 			}
+			s := c.Settle.toSettle()
 			if *read != s {
 				t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 			}
@@ -959,6 +976,9 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 		checked++
 		t.Run(c.Name, func(t *testing.T) {
 			ran++
+			if c.Settle == nil {
+				t.Fatalf("accepted vector missing settle")
+			}
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
 			ask, reason := Compose(&s, row, c.ProviderName)
@@ -1035,6 +1055,9 @@ func firstGoodVector(t *testing.T) (Settle, store.SettleRow, string) {
 	t.Helper()
 	for _, c := range loadCheckedInSettleCases(t) {
 		if c.Expect.Ask != nil {
+			if c.Settle == nil {
+				t.Fatalf("accepted vector %q missing settle", c.Name)
+			}
 			return c.Settle.toSettle(), c.Row.toSettleRow(t), c.ProviderName
 		}
 	}
@@ -1417,6 +1440,9 @@ func TestFullRecordSizeEstimatorVectors(t *testing.T) {
 		checked++
 		t.Run(c.Name, func(t *testing.T) {
 			ran++
+			if c.Settle == nil {
+				t.Fatalf("accepted vector missing settle")
+			}
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
 			open, reason := parseOpenMarkedRow(row)

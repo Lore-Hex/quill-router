@@ -14,6 +14,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -21,10 +22,11 @@ from scripts.fastpath import edge_settle_vectors
 from tests.conformance.fastpath_nodes import FASTPATH_DIR, ROOT
 from tests.terminal_corpus import _async_v1_test_helpers as helpers
 from tests.terminal_corpus import async_v1, edge_settles
-from trusted_router import catalog
-from trusted_router.catalog import cache_token_prices_microdollars
+from trusted_router import billing_snapshot as billing
+from trusted_router import catalog, catalog_data
+from trusted_router import routing_snapshot as rs
+from trusted_router.pricing import PriceTier
 from trusted_router.services import async_settle_handler
-from trusted_router.stage_d import endpoint_pricing_candidate
 
 VECTORS_ENV = "FASTPATH_EDGE_SETTLE_VECTORS"
 CHECKED_IN_VECTORS = ROOT / "fastpath" / "testdata" / "edge_settles_v1.json"
@@ -154,7 +156,8 @@ def test_corpus_cases_are_all_accounted_for(
         assert vec["expect"]["refusal"]["reason"] == want_reason
 
     # Retired, repriced, unchanged, tiered, and custom-id live endpoints carry
-    # their full catalog fields in live_endpoint.
+    # their snapshot-exported endpoint in live_endpoint (checked field for field
+    # against the live catalog in test_corpus_live_endpoints_match_handler_catalog).
     retired = by_name["boundary:endpoint:retired"]
     repriced = by_name["boundary:endpoint:repriced"]
     hold_at = by_name["boundary:hold:at"]
@@ -163,43 +166,25 @@ def test_corpus_cases_are_all_accounted_for(
     assert retired["live_endpoint"] == {"state": "retired"}
     assert retired["expect"]["ask"] is not None
     assert retired["expect"]["go_pass_reason"] == "no_provider_name"  # noqa: S105 - pass-through reason, not a password.
-    assert repriced["live_endpoint"] == {
-        "state": "repriced",
-        "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
-        "model_id": "fixture-lab/billing-v1",
-        "provider": "fixture-provider",
-        "upstream_id": "billing-v1",
-        "supported_parameters": ["max_tokens"],
-        "rates": {
-            "input_micro_per_million": 1_000_000,
-            "cached_input_micro_per_million": 1_000_000,
-            "cache_creation_micro_per_million": 1_250_000,
-            "output_micro_per_million": 1_000_000,
-        },
-        "request_fee_micro": 0,
-        "tiers": [],
-    }
+    assert repriced["live_endpoint"]["state"] == "repriced"
+    assert "endpoint" in repriced["live_endpoint"]
     assert repriced["expect"]["ask"] is not None
     assert "go_pass_reason" not in repriced["expect"]
-    assert hold_at["live_endpoint"] == {
-        "state": "unchanged",
-        "id": "fixture-lab/billing-v1@fixture-provider/prepaid",
-        "model_id": "fixture-lab/billing-v1",
-        "provider": "fixture-provider",
-        "upstream_id": "billing-v1",
-        "supported_parameters": ["max_tokens"],
-        "rates": {
-            "input_micro_per_million": 500_000,
-            "cached_input_micro_per_million": 500_000,
-            "cache_creation_micro_per_million": 625_000,
-            "output_micro_per_million": 500_000,
-        },
-        "request_fee_micro": 0,
-        "tiers": [],
-    }
+    assert hold_at["live_endpoint"]["state"] == "unchanged"
+    assert "endpoint" in hold_at["live_endpoint"]
     assert hold_at["expect"]["ask"] is not None
-    assert len(tiers_64["live_endpoint"]["tiers"]) == 64
-    assert len(endpoint_127["live_endpoint"]["id"]) == 127
+    assert len(tiers_64["live_endpoint"]["endpoint"]["epochs"][0]["price"]["tiers"]) == 64
+    assert len(endpoint_127["live_endpoint"]["endpoint"]["id"]) == 127
+    assert endpoint_127["expect"]["refusal"]["stage"] == "read_row"
+    assert endpoint_127["settle"] is not None
+
+    # Refusals before intent() carry settle=None; every other vector carries Python's settle.
+    for vec in built.vectors:
+        refusal = vec["expect"]["refusal"]
+        if refusal is not None and refusal["stage"] in edge_settle_vectors.NO_INTENT_REFUSAL_STAGES:
+            assert vec["settle"] is None, (vec["name"], refusal["stage"])
+        else:
+            assert vec["settle"] is not None, (vec["name"], refusal)
 
     # Exclusion and price refusals carry the exact exclusion, charge, or error Python observed.
     amount_over_usage = by_name["counted_refused:precedence:amount_over_usage"]
@@ -336,10 +321,14 @@ def test_corpus_live_endpoints_match_handler_catalog(
     cases_by_tag = {case.tag: case for case in cases}
 
     real_handle = async_settle_handler.handle
-    observed_catalogs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    observed_catalogs: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
 
     def capture_handle(*args: Any, **kwargs: Any) -> Any:
-        observed_catalogs.append((dict(catalog.MODEL_ENDPOINTS), dict(catalog.MODELS)))
+        observed_catalogs.append((
+            dict(catalog.MODEL_ENDPOINTS),
+            dict(catalog.MODELS),
+            dict(catalog.PROVIDERS),
+        ))
         return real_handle(*args, **kwargs)
 
     with monkeypatch.context() as mp:
@@ -350,8 +339,12 @@ def test_corpus_live_endpoints_match_handler_catalog(
     seen_states: set[str] = set()
     max_tiers = 0
     saw_custom_id = False
+    exported_cache: dict[Any, dict[str, Any]] = {}
+    at = async_v1.NOW - 60
 
-    for vec, (obs_endpoints, obs_models) in zip(rebuilt.vectors, observed_catalogs, strict=True):
+    for vec, (obs_endpoints, obs_models, obs_providers) in zip(
+        rebuilt.vectors, observed_catalogs, strict=True,
+    ):
         name = vec["name"]
         case = cases_by_tag[name]
         req = case.authorization_requirement
@@ -362,90 +355,62 @@ def test_corpus_live_endpoints_match_handler_catalog(
         )
         live = vec["live_endpoint"]
         seen_states.add(live["state"])
+        assert live["state"] == req.endpoint_lifecycle, name
 
-        # Hold live_endpoint itself to the case's frozen candidate and lifecycle requirement.
-        if req.endpoint_lifecycle == "retired":
-            want_live: dict[str, Any] = {"state": "retired"}
-        elif req.endpoint_lifecycle == "unchanged":
-            if selected is None:
-                want_live = {"state": "unchanged"}
-            else:
-                want_live = {
-                    "state": "unchanged",
-                    "id": selected.endpoint_id,
-                    "model_id": selected.model_id,
-                    "provider": selected.provider,
-                    "upstream_id": selected.model_id.split("/")[-1],
-                    "supported_parameters": ["max_tokens"],
-                    "rates": selected.rates.model_dump(),
-                    "request_fee_micro": selected.request_fee_micro,
-                    "tiers": [
-                        {"max_prompt_tokens": tier.max_prompt_tokens, "rates": tier.rates.model_dump()}
-                        for tier in selected.tiers
-                    ],
-                }
-        else:
-            assert req.endpoint_lifecycle == "repriced" and selected is not None
-            assert req.repriced_prompt_price is not None and req.repriced_completion_price is not None
-            cached, created = cache_token_prices_microdollars(selected.provider, req.repriced_prompt_price)
-            want_live = {
-                "state": "repriced",
-                "id": selected.endpoint_id,
-                "model_id": selected.model_id,
-                "provider": selected.provider,
-                "upstream_id": selected.model_id.split("/")[-1],
-                "supported_parameters": ["max_tokens"],
-                "rates": {
-                    "input_micro_per_million": req.repriced_prompt_price,
-                    "cached_input_micro_per_million": cached,
-                    "cache_creation_micro_per_million": created,
-                    "output_micro_per_million": req.repriced_completion_price,
-                },
-                "request_fee_micro": selected.request_fee_micro,
-                "tiers": [
-                    {"max_prompt_tokens": tier.max_prompt_tokens, "rates": tier.rates.model_dump()}
-                    for tier in selected.tiers
-                ],
-            }
-        assert live == want_live, name
-
-        # Compare the Python catalog entry the handler actually saw with live_endpoint.
-        if "id" not in live:
+        if req.endpoint_lifecycle == "retired" or selected is None:
+            assert live == {"state": req.endpoint_lifecycle}, name
             assert obs_endpoints == {}, (name, obs_endpoints)
             assert obs_models == {}, (name, obs_models)
             continue
 
-        assert list(obs_endpoints) == [live["id"]], (name, list(obs_endpoints), live["id"])
-        ep = obs_endpoints[live["id"]]
-        assert ep.id == live["id"], name
-        assert ep.model_id == live["model_id"], name
-        assert ep.provider == live["provider"], name
-        assert ep.upstream_id == live["upstream_id"], name
-        assert list(ep.supported_parameters) == live["supported_parameters"], name
-        assert ep.usage_type == "Credits", name
-        assert ep.prompt_price_microdollars_per_million_tokens == live["rates"]["input_micro_per_million"], name
-        assert ep.completion_price_microdollars_per_million_tokens == live["rates"]["output_micro_per_million"], name
-        assert ep.published_prompt_price_microdollars_per_million_tokens == live["rates"]["input_micro_per_million"], name
-        assert ep.published_completion_price_microdollars_per_million_tokens == live["rates"]["output_micro_per_million"], name
-        assert ep.request_price_microdollars == live["request_fee_micro"], name
-        assert ep.published_price_tiers == ep.price_tiers, name
-        assert len(ep.price_tiers) == len(live["tiers"]), name
-        for pt, lt in zip(ep.price_tiers, live["tiers"], strict=True):
-            assert pt.max_prompt_tokens == lt["max_prompt_tokens"], name
-            assert pt.prompt_price_microdollars_per_million_tokens == lt["rates"]["input_micro_per_million"], name
-            assert pt.completion_price_microdollars_per_million_tokens == lt["rates"]["output_micro_per_million"], name
-            assert pt.prompt_cached_price_microdollars_per_million_tokens == lt["rates"]["cached_input_micro_per_million"], name
+        assert list(obs_endpoints) == [selected.endpoint_id], (
+            name, list(obs_endpoints), selected.endpoint_id,
+        )
+        ep = obs_endpoints[selected.endpoint_id]
 
-        priced = endpoint_pricing_candidate(ep)
-        assert priced["endpoint_id"] == live["id"], name
-        assert priced["rates"] == live["rates"], name
-        assert priced["request_fee_micro"] == live["request_fee_micro"], name
-        assert priced["tiers"] == live["tiers"], name
+        # Hold the catalog entry that the handler saw directly to the corpus's own state.
+        if req.endpoint_lifecycle == "repriced":
+            with helpers.install_catalog_lifecycle_for_case(case):
+                corpus_ep = catalog.endpoint_for_id(selected.endpoint_id)
+            assert corpus_ep is not None, name
+            assert ep == corpus_ep, name
+        else:
+            assert req.endpoint_lifecycle == "unchanged", name
+            tiers = tuple(
+                PriceTier(
+                    max_prompt_tokens=tier.max_prompt_tokens,
+                    prompt_price_microdollars_per_million_tokens=tier.rates.input_micro_per_million,
+                    completion_price_microdollars_per_million_tokens=tier.rates.output_micro_per_million,
+                    prompt_cached_price_microdollars_per_million_tokens=tier.rates.cached_input_micro_per_million,
+                )
+                for tier in selected.tiers
+            )
+            corpus_ep = async_v1.make_endpoint(
+                prompt_convention=selected.prompt_convention,
+                prompt_price=selected.rates.input_micro_per_million,
+                completion_price=selected.rates.output_micro_per_million,
+                price_tiers=tiers,
+                endpoint_id=selected.endpoint_id,
+                model_id=selected.model_id,
+                provider=selected.provider,
+            )
+            assert ep == corpus_ep, name
+            assert billing.build_snapshot((ep,), billing.Eligibility()).candidates[0] == selected, name
 
-        assert list(obs_models) == [live["model_id"]], (name, list(obs_models), live["model_id"])
-        model = obs_models[live["model_id"]]
-        assert model.id == live["model_id"], name
-        assert model.provider == live["provider"], name
+        assert list(obs_models) == [ep.model_id], (name, list(obs_models), ep.model_id)
+        model = obs_models[ep.model_id]
+        assert model.id == ep.model_id, name
+        assert model.provider == ep.provider, name
+
+        want_entry = exported_cache.get(ep)
+        if want_entry is None:
+            provider = obs_providers[ep.provider]
+            want_entry = edge_settles.export_snapshot_endpoint(ep, model, provider, at=at)
+            with mock.patch.dict(catalog_data.PROVIDERS, {provider.slug: provider}, clear=False):
+                direct_entry = rs._endpoint_entry(ep, [at]).model_dump(mode="json")
+            assert want_entry == direct_entry, name
+            exported_cache[ep] = want_entry
+        assert live == {"state": req.endpoint_lifecycle, "endpoint": want_entry}, name
 
         max_tiers = max(max_tiers, len(ep.price_tiers))
         if ep.id != f"{ep.model_id}@{ep.provider}/prepaid":
@@ -578,6 +543,24 @@ def test_mutated_recorded_answer_fails_go_tests(
     mut_err["expect"]["refusal"]["evaluate_error"] = "arithmetic_overflow"
     batch_full_and_refusals.append(mut_err)
 
+    # Changing settle.charge on a read_row refusal, dropping settle from a
+    # later-stage refusal, or attaching settle to a pre-intent refusal must each
+    # fail TestComposeVectors.
+    mut_ep127_charge = copy.deepcopy(by_name["boundary:intent_id:endpoint_127:async"])
+    assert mut_ep127_charge["settle"]["charge"] == 75
+    mut_ep127_charge["settle"]["charge"] = 76
+    batch_full_and_refusals.append(mut_ep127_charge)
+
+    mut_model127_no_settle = copy.deepcopy(by_name["boundary:intent_id:model_127:async"])
+    assert mut_model127_no_settle["settle"] is not None
+    mut_model127_no_settle["settle"] = None
+    batch_full_and_refusals.append(mut_model127_no_settle)
+
+    mut_decide_off_settle = copy.deepcopy(by_name["counted_refused:exclusion:decide_route_disabled"])
+    assert mut_decide_off_settle["settle"] is None
+    mut_decide_off_settle["settle"] = copy.deepcopy(by_name["boundary:hold:at"]["settle"])
+    batch_full_and_refusals.append(mut_decide_off_settle)
+
     batch1_path = tmp_path / "mutated_full_and_refusals.json"
     edge_settles.write_vectors(batch_full_and_refusals, batch1_path)
     batch1_res = _run_go_test("./internal/asyncsettle", "^TestComposeVectors$", vectors_path=batch1_path)
@@ -644,7 +627,18 @@ def test_mutated_recorded_answer_fails_go_tests(
     fd_over["Charge"] = 74
     mut_hold_over["expect"]["ask"]["frontdoor_body"] = json.dumps(fd_over, separators=(",", ":"))
 
-    batch4_vecs = [batch_endpoint[0], mut_not_taken, mut_hold_over]
+    mut_decide_off_reason = copy.deepcopy(by_name["counted_refused:exclusion:decide_route_disabled"])
+    assert mut_decide_off_reason["expect"]["refusal"]["reason"] == "decide_off"
+    mut_decide_off_reason["expect"]["refusal"]["reason"] = "excluded"
+
+    batch4_vecs = [
+        batch_endpoint[0],
+        mut_not_taken,
+        mut_hold_over,
+        mut_ep127_charge,
+        mut_model127_no_settle,
+        mut_decide_off_reason,
+    ]
     batch4_path = tmp_path / "mutated_edge_checks.json"
     edge_settles.write_vectors(batch4_vecs, batch4_path)
     batch4_res = _run_go_test("./internal/edge", "^TestSettleVectors$", vectors_path=batch4_path)
