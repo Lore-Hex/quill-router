@@ -922,10 +922,9 @@ The incident's resource names the subscription:
   (refund- or release-only packs, outcome messages and retired leases do not
   depend on `stager`). Its subscription keeps unacknowledged messages 31 days.
 - `settle-log-archive`, `records-archive`: the archives are not being
-  written. Nothing is lost while a message is in its subscription:
-  `settle-log-archive` (and `auditor`, on the settle log) keeps
-  unacknowledged messages seven days, while `records-archive` (and `stager`,
-  on the record topic) keeps them 31 days. A lease stopped at a gap needs
+  written. Nothing is lost while a message is in its subscription: these two,
+  `auditor` and `stager` each keep unacknowledged messages 31 days. A lease
+  stopped at a gap needs
   the settle log's archive, so fix `settle-log-archive` first.
 
   These are Cloud Storage subscriptions: Pub/Sub's own writer, not ours,
@@ -1080,7 +1079,7 @@ through a gap until a nonviolating sample arrives or `auto_close` expires
 subscription the incident names to see how much of the 31-day window actually
 remains. The settle log's subscriptions (`auditor` and
 `settle-log-archive`) are not in this policy or the one-hour policy; they
-stay on seven-day retention and are covered by **TR Fast path: auditor
+also keep a message 31 days, and are covered by **TR Fast path: auditor
 lag**, **TR Fast path: auditor acknowledges nothing** and **TR Fast path:
 subscription lag**.
 

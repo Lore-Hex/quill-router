@@ -1171,14 +1171,17 @@ resource "google_pubsub_topic" "fastpath_records" {
 
 # The auditor's ordered subscription to the settle log. The ack deadline is
 # the one the service's tests give it; the client extends it while a
-# message is in hand.
+# message is in hand. It keeps an unacknowledged message 31 days, Pub/Sub's
+# most: a record that expired at the end of a lease's log would leave no gap,
+# and its charge would be lost unseen
+# (docs/design/fast-admission-and-batched-settlement.md section 4.8, Retention).
 resource "google_pubsub_subscription" "fastpath_auditor" {
   project                    = local.gcp_project_id
   name                       = "auditor"
   topic                      = google_pubsub_topic.fastpath_settle_log.id
   enable_message_ordering    = true
   ack_deadline_seconds       = 10
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   expiration_policy {
     ttl = "" # never expires for want of subscribers
@@ -1233,15 +1236,17 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
 }
 
 resource "google_pubsub_subscription" "fastpath_archive" {
-  # Each archive subscription keeps its topic's retention: settle-log stays
-  # at 7 days; records keeps 31 days (Pub/Sub's most). Today the router writes
+  # Each keeps an unacknowledged message 31 days (Pub/Sub's most). The settle
+  # log's archive is the only way back for a lease stopped at a gap
+  # (docs/design/fast-admission-and-batched-settlement.md section 4.8,
+  # Retention). Of the records: today the router writes
   # generation records and key usage itself in typed_finalize_leased_result;
   # once Stage A's marked settles run, a confirmed marked settle's generation
   # record and key usage are lost only if both the stager and the records
   # archive stay behind 31 days
   # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
-    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "604800s" }
+    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "2678400s" }
     "records"    = { topic = google_pubsub_topic.fastpath_records.id, retention = "2678400s" }
   }
 
