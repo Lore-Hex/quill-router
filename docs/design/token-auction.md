@@ -1182,8 +1182,8 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   gateway stores the batch as it does today and registers the order,
   with the lookup hash of the API key that placed it: the control plane
   finds the key by it, and the order keeps that key's own hash (the one
-  usage records carry) for the buyer's usage record. No rule of the
-  auction reads it.
+  usage records carry) for the buyer's usage record and for a
+  cancellation ("orders/cancel" below). No matching rule reads it.
   `finish_within` runs from one minute (the next round) to 31 days; the
   screens offer 1, 5 and 15 minutes, 1, 2, 4, 8, 24 and 48 hours, 7 days and
   a month. An order of a week or a month is kept as long as the exchange can
@@ -1519,9 +1519,12 @@ two. No other answer ends it: not 503 `pool_unavailable` or
 `pool_index_unavailable`, not 403, not a 404 of another type (such as
 `invalid_api_key` or `not_found`), and not 429. The gateway keeps its record
 and tries again until one of those arrives or until the order's
-`lifetime_seconds` plus a margin has passed since the first attempt. If the
-buyer was told the creation failed, the gateway cancels the order when it
-finds it; if the buyer was given the batch, it carries on with the order.
+`lifetime_seconds` plus a margin has passed since the first attempt. It
+always asks with the key of the registration: another key of the workspace
+can read the order's status, but orders/cancel answers it 404
+`order_not_found` although the order rests. If the buyer was told the
+creation failed, the gateway cancels the order when it finds it; if the
+buyer was given the batch, it carries on with the order.
 
 Two limits of this version: an order whose key was deleted, and an order
 that rests while the switch is off (`TR_AUCTION_ENABLED` false), cannot be

@@ -2253,7 +2253,7 @@ def test_pg_cancel_order_ownership_idempotency_and_status(
         )
         assert canceled_twice.state.status is OrderStatus.CANCELED
 
-        # An order that has ended does not show its status to another key either.
+        # The answer to another key's cancel does not say that the order has ended.
         with pytest.raises(OrderNotFound):
             desk.cancel_order(order_id="ord-cancel-1", owner=buyer_id, api_key_hash="k-other")
     finally:
@@ -3286,9 +3286,14 @@ def test_pg_order_status_and_cancel_order_propagate_book_read_errors(
                     raise _exc
 
                 mp.setattr(service.book, "get_order", _fail_read)
-                for method in (desk.order_status, desk.cancel_order):
+                for ask in (
+                    lambda: desk.order_status(order_id="ord-book-err", owner=buyer_id),
+                    lambda: desk.cancel_order(
+                        order_id="ord-book-err", owner=buyer_id, api_key_hash="k-err"
+                    ),
+                ):
                     with pytest.raises(type(raised)) as exc_info:
-                        method(order_id="ord-book-err", owner=buyer_id)
+                        ask()
                     assert exc_info.value is raised
                     assert not isinstance(exc_info.value, OrderNotFound)
 
