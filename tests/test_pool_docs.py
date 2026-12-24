@@ -718,12 +718,12 @@ ENCRYPTED_ORDERS = [
     "At the deadline nothing runs at the ordinary price. A request that was not matched is not run "
     "and not charged. Its answer is a signed error, batch_item_not_run. The results come at the "
     "end, all together.",
-    "The create does not check your credit. If a refusal for too little credit comes first, the "
-    "batch ends as failed, with the error pool_insufficient_balance for every request. A key with a "
-    "spend cap ends it the same way, with another code. If the time to place the order runs out "
-    "first (one hour, or finish_within if that is shorter), it ends as expired, with "
-    "batch_item_not_run for every request. Neither costs anything. To try again, encrypt the "
-    "requests again as a new batch.",
+    "The create does not check your credit. If the gateway records a refusal for too little credit, "
+    "the batch ends as failed, with the error pool_insufficient_balance for every request. A key "
+    "with a spend cap ends it the same way, with another code. If the gateway first records that "
+    "the time to place the order is over (one hour from the create, or finish_within if that is "
+    "shorter), the batch ends as expired, with batch_item_not_run for every request. Neither costs "
+    "anything. To try again, encrypt the requests again as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
