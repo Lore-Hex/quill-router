@@ -2045,7 +2045,7 @@ def test_postpaid_provider_cooldown_and_alerts(
     assert sentry == [offer.offer_id]
     # The Sentry error for the automatic pause names the 15-minute cooldown and
     # what the counted report said (the uncounted 400 before it is not named).
-    why = f"HTTP {status}" + ("; provider account out of credit" if detail else "")
+    why = f"HTTP {status}" + ("; provider account rejected" if detail else "")
     assert sentry_messages == [
         f"Pool 15-minute cooldown: {offer.provider} {offer.model} ({offer.grade}) "
         f"is paused after an upstream error ({why}) and comes back on by itself"
@@ -2692,11 +2692,9 @@ def test_pg_every_report_is_logged_with_its_status_and_whether_it_counted(
             grant_id=grant.grant_id, gateway_id="gw-1", status_code=503
         ).offer_paused
 
-    lines = [
-        r.getMessage()
-        for r in caplog.records
-        if r.getMessage().startswith("auction_overload.report ")
-    ]
+    reports = [r for r in caplog.records if r.getMessage().startswith("auction_overload.report ")]
+    assert {r.levelno for r in reports} == {logging.INFO}
+    lines = [r.getMessage() for r in reports]
     start = (
         f"auction_overload.report offer_id={offer.offer_id} provider={offer.provider} "
         f"grant_id={grant.grant_id} "
@@ -2713,7 +2711,7 @@ def test_pg_every_report_is_logged_with_its_status_and_whether_it_counted(
     ]
     # The gateway's free-text detail is stored, never logged, nor is the gateway.
     assert not any("words of a request" in r.getMessage() for r in caplog.records)
-    assert not any("gw-1" in line for line in lines)
+    assert not any("gw-1" in r.getMessage() for r in caplog.records)
 
 
 def test_pg_the_report_is_logged_even_when_pausing_then_fails(
@@ -2789,7 +2787,7 @@ def test_pg_a_failing_warning_about_the_cause_never_stops_the_pause(
     assert len(_fetch_pauses(env.pool, offer.offer_id)) == 1
 
 
-@pytest.mark.parametrize("broken", ["unparsable row", "failing read"])
+@pytest.mark.parametrize("broken", ["unparsable row", "status out of range", "failing read"])
 def test_pg_an_unreadable_cause_never_stops_the_pause(
     env: _OverloadEnv,
     monkeypatch: pytest.MonkeyPatch,
@@ -2809,12 +2807,13 @@ def test_pg_an_unreadable_cause_never_stops_the_pause(
         return True
 
     monkeypatch.setattr(alerts, "_send", capture)
-    if broken == "unparsable row":
-        # No check constrains status_codes, so a row the reader cannot parse is possible.
+    if broken in ("unparsable row", "status out of range"):
+        # No check constrains status_codes, so a row the reader cannot use is possible.
+        codes = ("5o2",) if broken == "unparsable row" else (-1, 999)
         monkeypatch.setattr(
             OverloadWatch,
             "_count_window_reports",
-            lambda self, conn, offer_id, resume_event_id: (1, ("5o2",), 502, 0),
+            lambda self, conn, offer_id, resume_event_id: (1, codes, 502, 0),
         )
     else:
         # An error inside the database: only the savepoint is rolled back.

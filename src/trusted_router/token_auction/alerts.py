@@ -16,7 +16,8 @@ during an upgrade) and every other stop say the offer was turned off.
 
 When Pool pauses an offer for errors, the error names what the gateways
 reported (``PauseCause``): the HTTP statuses, the newest one, and whether a
-report said the provider's own account was out of credit.
+report said the provider's own upstream account rejected the request (the
+gateway sends that when the account is out of credit).
 
 These errors have their own budget in ``sentry_config`` (named by the
 fingerprint's first element, ``OFFER_TURNED_OFF_FINGERPRINT``), so a burst of
@@ -69,7 +70,8 @@ class PauseCause:
 
     ``status_codes`` are the distinct HTTP statuses counted in the window,
     ``last_status_code`` the newest, and ``account_reports`` how many reports
-    said the provider's own upstream account was out of credit.
+    said the provider's own upstream account rejected the request
+    (``provider_account:`` details; today the gateway sends only out of credit).
     """
 
     status_codes: tuple[int, ...]
@@ -85,7 +87,7 @@ class PauseCause:
         """Return the cause as a parenthesis, for example ``(HTTP 429, 502)``."""
         text = "HTTP " + ", ".join(str(code) for code in self.codes)
         if self.account_reports:
-            text += "; provider account out of credit"
+            text += "; provider account rejected"
         return f"({text})"
 
 
@@ -162,7 +164,7 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
     message = offer_stopped_message(after, timed_cooldown=timed_cooldown, cause=cause)
     statuses = ",".join(str(code) for code in cause.codes) if cause else ""
     last_status = str(cause.last_status_code) if cause else ""
-    out_of_credit = "yes" if cause and cause.account_reports else "no"
+    account_rejected = "yes" if cause and cause.account_reports else "no"
     with sentry_sdk.new_scope() as scope:
         # One issue per turn-off, so each one notifies; the operator-alert
         # budget in sentry_config still bounds a burst.
@@ -180,7 +182,7 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
         if cause is not None:
             scope.set_tag("pool_http_statuses", statuses)
             scope.set_tag("pool_last_http_status", last_status)
-            scope.set_tag("pool_provider_out_of_credit", out_of_credit)
+            scope.set_tag("pool_provider_account_rejected", account_rejected)
         event_id = sentry_sdk.capture_message(message, level="error")
     fields = (
         log_field(after.offer_id),
@@ -191,7 +193,7 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
         log_field(after.paused_for),
         statuses or "-",
         last_status or "-",
-        out_of_credit if cause else "-",
+        account_rejected if cause else "-",
     )
     if event_id is None:
         # WARNING when Sentry can send but did not take the error (its budget
@@ -202,14 +204,14 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
             logging.WARNING if can_send else logging.INFO,
             "pool.offer_turned_off not sent to Sentry offer_id=%s provider=%s model=%s "
             "grade=%s status=%s paused_for=%s http_statuses=%s last_http_status=%s "
-            "out_of_credit=%s",
+            "account_rejected=%s",
             *fields,
         )
         return False
     # INFO: the Sentry error is the alert; this line records its handoff.
     log.info(
         "pool.offer_turned_off offer_id=%s provider=%s model=%s grade=%s status=%s "
-        "paused_for=%s http_statuses=%s last_http_status=%s out_of_credit=%s "
+        "paused_for=%s http_statuses=%s last_http_status=%s account_rejected=%s "
         "sentry_event=%s",
         *fields,
         event_id,

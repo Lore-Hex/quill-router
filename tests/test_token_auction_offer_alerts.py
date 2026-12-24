@@ -159,7 +159,7 @@ def test_live_offer_turned_off_sends_one_error_naming_offer_and_cause(
     }
 
 
-_CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out_of_credit")
+_CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_account_rejected")
 
 
 @pytest.mark.parametrize(
@@ -174,22 +174,22 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
             {
                 "pool_http_statuses": "502",
                 "pool_last_http_status": "502",
-                "pool_provider_out_of_credit": "no",
+                "pool_provider_account_rejected": "no",
             },
-            "http_statuses=502 last_http_status=502 out_of_credit=no",
+            "http_statuses=502 last_http_status=502 account_rejected=no",
         ),
         (
             _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
             False,
             alerts.PauseCause(status_codes=(429, 502), last_status_code=429, account_reports=1),
             "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused "
-            "by Pool after an upstream error (HTTP 429, 502; provider account out of credit)",
+            "by Pool after an upstream error (HTTP 429, 502; provider account rejected)",
             {
                 "pool_http_statuses": "429,502",
                 "pool_last_http_status": "429",
-                "pool_provider_out_of_credit": "yes",
+                "pool_provider_account_rejected": "yes",
             },
-            "http_statuses=429,502 last_http_status=429 out_of_credit=yes",
+            "http_statuses=429,502 last_http_status=429 account_rejected=yes",
         ),
         (
             # A cause given for any other stop is not named.
@@ -198,7 +198,7 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
             alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
             "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is withdrawn",
             {},
-            "http_statuses=- last_http_status=- out_of_credit=-",
+            "http_statuses=- last_http_status=- account_rejected=-",
         ),
         (
             # A pause row that lists no statuses names the newest one everywhere.
@@ -210,9 +210,9 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
             {
                 "pool_http_statuses": "503",
                 "pool_last_http_status": "503",
-                "pool_provider_out_of_credit": "no",
+                "pool_provider_account_rejected": "no",
             },
-            "http_statuses=503 last_http_status=503 out_of_credit=no",
+            "http_statuses=503 last_http_status=503 account_rejected=no",
         ),
     ],
 )
@@ -229,6 +229,9 @@ def test_an_error_pause_names_what_the_gateways_reported(
     sentry_takes: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # No transport, whatever client an earlier test left bound: a refused
+    # error is then logged at INFO.
+    monkeypatch.setattr(sentry_sdk, "get_client", NonRecordingClient)
     if not sentry_takes:
         capture = sentry_sdk.capture_message
         monkeypatch.setattr(
@@ -248,7 +251,6 @@ def test_an_error_pause_names_what_the_gateways_reported(
         f"status={after.status.value} paused_for={after.paused_for or chr(34) * 2} {logged}"
     )
     [record] = [r for r in caplog.records if r.name == alerts.log.name]
-    # No Sentry transport in tests, so a refused error is logged at INFO.
     assert (record.levelno, record.getMessage()) == (
         (logging.INFO, f"pool.offer_turned_off {offer} sentry_event=event-id")
         if sentry_takes
