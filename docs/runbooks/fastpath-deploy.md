@@ -2598,13 +2598,15 @@ pilot covers any excluded workspace or any synthetic workspace in
    with `-write-settles`, and `tr_lease_quarantine` has no unresolved entry
    (checked by "Stopping, and going back", step 7, and step 10's reconciliation
    step 1).
-2. **Every serving node and the load generator run step 10's Go release, with
-   healthy backends and stopping timeouts past the 24 s route.**
-   Every serving node runs the commit pinned in `infra/fastpath.tf`
-   (`f2d71bb2e`, `#3802`, or later), which reads `fastpath_edge_settles`
-   including `answer_workspaces` and `answer_percent`, answers settles, and
-   sets `Stopping` past the 24 s settle route timeout. On every serving node,
-   confirm `/opt/fastpath/release` equals `local.fastpath_release` in
+2. **Every serving node and the load generator run a Go release that marks
+   edge-answered settles with origin `"edge"`, with healthy backends and
+   stopping timeouts past the 24 s route.**
+   Every serving node runs a release built after the commit pinned in
+   `infra/fastpath.tf` (`f2d71bb2e`, `#3802`), which reads
+   `fastpath_edge_settles` including `answer_workspaces` and `answer_percent`,
+   answers settles with origin `"edge"` (`fastpath/internal/edge/settle.go`),
+   and sets `Stopping` past the 24 s settle route timeout. On every serving
+   node, confirm `/opt/fastpath/release` equals `local.fastpath_release` in
    `infra/fastpath.tf`, the running binary matches `/opt/fastpath/fastpath`,
    the node serves, the balancer sees every node `HEALTHY`, the unit's stop
    timeout is `1min`, and the backend's draining timeout is `60`:
@@ -2712,25 +2714,27 @@ pilot covers any excluded workspace or any synthetic workspace in
    uv run python -m tests.terminal_corpus.observed --check settle_shapes-2026-12-19.txt
    ```
 
-   Two items from design section 8.1 are not yet buildable in the repository
-   today:
-   - **Not yet buildable (`SettleAnswers` code-guard planting):** Design
-     section 8.1 asks for `SettleAnswers`'s guards to be checked against the
-     real code by `proofs/code_guards.py`
-     (`.github/workflows/proofs-code-guards.yml`) before the second gate. Today
-     `proofs/code_guards.py` checks only `AuditorCommit`, `RecordHandover`,
-     `TerminalOrder`, and `WinnerRepair`; `proofs/SettleAnswers.code.toml` does
-     not exist yet (`proofs/README.md` lists it as planned).
-   - **Not yet buildable (automatic paging on `fastpath.settle_differs`):**
-     Design section 8.1 ("The reference after a cut-over") requires a
-     difference in the reference hundredth to page. Today
-     `fastpath/internal/service/service.go` writes `fastpath.settle_differs`
-     through `writeError` as plain error text without `labels.fastpath_alert`,
-     and no Cloud Monitoring alert policy in `infra/fastpath_alerts.tf`,
-     `infra/fastpath_control_plane_alerts.tf`, or
-     `scripts/deploy/gateway-alerts/` matches `fastpath.settle_differs`. Check
-     `fastpath_journal` directly for `fastpath.settle_differs` (below) until an
-     alert policy is built.
+   Confirm the two design section 8.1 code-guard and paging prerequisites are
+   green and applied before Size 1 begins:
+   - **`SettleAnswers` code-guard planting (`proofs/SettleAnswers.code.toml`):**
+     Confirm `proofs/code_guards.py` (and `.github/workflows/proofs-code-guards.yml`
+     planting `SettleAnswers`) passed on the commits being gated, covering
+     every rested-on guard in `proofs/SettleAnswers.guards.toml` including the
+     edge answering line (`fastpath/internal/edge/settle.go`) and the hold-out
+     of the reference hundredth (`marks.HeldBack(..., marks.StepAnswers)`):
+
+     ```bash
+     uv run python proofs/code_guards.py SettleAnswers
+     ```
+
+   - **Automatic paging on `fastpath.settle_differs` (`infra/fastpath_alerts.tf`):**
+     Confirm the Terraform-managed log-based metric
+     `logging.googleapis.com/user/fastpath_settle_differs` and alert policy
+     `"TR Fast path: settle_differs"` (`docs/runbooks/fastpath-alerts.md`,
+     "Edge settle differences (`settle_differs`)") are applied and enabled in
+     `quill-cloud-proxy`, matching every `fastpath.settle_differs ` ERROR line
+     from `fastpath.service` in `fastpath_journal` with no exclusion in
+     `infra/logging_sampling.tf` dropping it.
 
 **Then answer**, each size by editing `ENV_VARS` in `scripts/deploy/rollout.sh`
 (updating `test_the_deployed_marks_are_ones_the_settings_start_with` in
@@ -2911,13 +2915,17 @@ Close off each size `[S, E)` and each 24-hour day `[S, S + 24h)` after its end
    - Health: every serving node stays `HEALTHY` in
      `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy`.
 2. **Zero `fastpath.settle_differs` lines on every node.**
-   Read no sooner than five minutes after `E` (record-diff retries in
-   `fastpath/internal/edge/settle_compare.go` can wait up to four minutes):
+   `"TR Fast path: settle_differs"` (`infra/fastpath_alerts.tf`,
+   `docs/runbooks/fastpath-alerts.md`) pages automatically on any difference.
+   Read `fastpath_journal` directly no sooner than five minutes after `E`
+   (record-diff retries in `fastpath/internal/edge/settle_compare.go` can wait
+   up to four minutes):
 
    ```bash
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
      AND labels."unit"="fastpath.service"
-     AND jsonPayload.MESSAGE:"fastpath.settle_differs"
+     AND jsonPayload.MESSAGE:"fastpath.settle_differs "
+     AND severity>=ERROR
      AND timestamp>="2026-12-24T10:00:00Z" AND timestamp<"2026-12-25T10:10:00Z"' \
      --project=quill-cloud-proxy --limit=1000 \
      --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > edge_settle_differs.log \
@@ -2927,54 +2935,334 @@ Close off each size `[S, E)` and each 24-hour day `[S, S + 24h)` after its end
    It must exit 0 with zero lines. Any `fastpath.settle_differs` line blocks
    the next size, restarts the hold, and must be explained and added to the
    synthetic match corpus before restarting (design section 8.1).
-3. **Step 11 size and day gate over `metric=edge_settles` (not yet buildable).**
+3. **Step 11 size and day gate over `metric=edge_settles`, `settle-apart`, and
+   marked-winner origin reconciliation.**
    Design section 8.1 ("A day that counts") requires, for each size `[S, E)`,
    each 24-hour day, and each transition span (`[E1, S2)`, `[D1, S3)`):
-   - every serving node reported `fastpath edge settles total:
-     metric=edge_settles` within ten minutes of every served settle in
-     `served.txt`, with at most five forced stops each explained from its
-     journal;
-   - every settle that arrived has its end, every `fastpath.settle_apart` line
-     is numbered without gaps, and `differs`, `failed.*`, and
-     `passed.no_rules` are all `0` (while `answered` and `asked.<reason>` are
-     normal step 11 outcomes, unlike step 10);
-   - the new path served at least `1,000` settles (`answered`, counting only
-     settles that arrived and ended within `[S, E)`, subtracting requests in
-     flight at the first in-window line); and
-   - step 11's reference hundredth (`held_back={...}` on `fastpath edge settles
-     total:`) is validated (valid JSON, whole numbers, monotonic, bounded by
-     `totals` cumulatively and per step) and compared at least `10` settles
-     (`held_back` `same` plus `differs`, subtracting requests in flight at the
-     first in-window line, with `differs = 0`).
+   - Export `settles.log` over `[S - 10m, E + 10m)` and `served.txt` over
+     `[S, E)` using the whole-read `gcloud logging read` and `awk` commands in
+     "Raising the settle route weight", step 5, confirming both exit 0 with
+     fewer than `1,000,000` lines.
+   - Run `scripts/fastpath/comparison_day.py --of settle --size`, passing
+     `--explained PROCESS` for any process or instance ended by force (at most
+     five, each verified in its journal as nothing a settle did) and saving
+     its JSON summary to `settle-comparison.json`. For a 24-hour day (omitting
+     `--end` defaults to `S + 24h`):
 
-   **No reader in the repository makes this reading yet; it is not yet
-   buildable:**
-   - `scripts/fastpath/comparison_day.py` refuses `--size` and `--end` for
-     `--of settle` (`--size` is accepted only for `--of heartbeat`), treats
-     both `answered` and `asked.*` as wrong ends (`WRONG_WORDS["settle"]` and
-     `WRONG_PREFIXES`), ignores `held_back={...}` for `--of settle`, and checks
-     `compared >= least` over all `totals` rather than `answered >= 1,000` and
-     `held_back` compared `>= 10`.
-   - `scripts/fastpath/close_off.py` (`held-back`) reads Python's
-     `metric=settle_held_back` (step 8's held-back hundredth), not the edge's
-     `metric=edge_settles` `held_back={...}`, and has no subcommand to check
-     `fastpath.settle_apart` authorizations (unlike `heartbeat-apart`).
-   - `fastpathwatch edge` (`fastpath/cmd/fastpathwatch/edge.go`) reads only
-     `fastpath edge decide` lines and ignores `fastpath edge settles`.
-   - Step 10's marked-winner origin reconciliation script in "Raising the
-     settle route weight", step 5, rejects `origin == "edge"` as a fault and
-     assumes zero edge answers; and in the current code
-     (`fastpath/internal/asyncsettle/record.go` and
-     `fastpath/internal/edge/settle.go`), an edge-answered settle still sends
-     `Origin: "async_v1"` rather than `"edge"`, so pack and authorization
-     `settle_origins` do not separate edge-answered settles from
-     Python-answered `async-v1` settles.
+     ```bash
+     python3 scripts/fastpath/comparison_day.py --of settle --size \
+       --start 2026-12-24T10:00:00Z --served served.txt \
+       --apart apart.txt settles.log > settle-comparison.json
+     ```
 
-   The raw logs (`settles.log` and `served.txt`) can still be exported whole
-   using the `gcloud logging read` commands in "Raising the settle route
-   weight", step 5, with `[S - 10m, E + 10m)` and `[S, E)`, and checking both
-   under `--limit=1000000`. Do not pass step 11 logs to `comparison_day.py
-   --of settle` expecting exit 0 until a step-11 reader is built and tested.
+     For a sub-day size `[S, E)` (for example a six-hour size ending at
+     `2026-12-24T16:00:00Z`), pass `--end`:
+
+     ```bash
+     python3 scripts/fastpath/comparison_day.py --of settle --size \
+       --start 2026-12-24T10:00:00Z --end 2026-12-24T16:00:00Z \
+       --served served.txt --apart apart.txt settles.log > settle-comparison.json
+     ```
+
+     It exits 0 only when the window is whole with every serving node reporting
+     every ten minutes, every settle that arrived has its end in the settle
+     vocabulary, every `fastpath.settle_apart` line is numbered without gaps,
+     every `metric=edge_settles` line carries a valid monotonic
+     `held_back={...}` bounded by `totals` cumulatively and per step,
+     `differs`, `failed.*`, and `passed.no_rules` are all `0` (while `answered`
+     and `asked.<reason>` are normal step 11 outcomes), at least `1,000`
+     settles were answered by the edge strictly within `[S, E)` after
+     subtracting in-flight requests at the first in-window line (`served >=
+     1000`), and step 11's reference hundredth compared at least `10` settles
+     strictly within `[S, E)` after subtracting those in-flight requests
+     (`held_back_compared >= 10`). For a short transition span (`[E1, S2)` or
+     `[D1, S3)`), check `whole == true` and `wrong == {}` in its JSON output
+     even when fewer than 1,000 settles arrived in the span.
+   - Check every authorization counted apart in `apart.txt` with
+     `scripts/fastpath/close_off.py` (`settle-apart`). Wait until at least 15
+     minutes past the last hold's `end_of_life` (or 2 hours 31 minutes past
+     the lease's `expiry` for a lease whose owner crashed before listing its
+     holds). If `settle-comparison.json` reports `"apart": 0` and `apart.txt`
+     is empty, skip the two Spanner queries and run `settle-apart` with
+     `--start`, `--end`, `--comparison`, and `--apart` alone. Otherwise export
+     `apart-auths-1.json` and `apart-winners-1.json` (in bounded primary-key
+     batches) using the exact two low-priority Spanner SQL queries in "Marking
+     heartbeats", step 4, and pass all batch files to `close_off.py
+     settle-apart` matching the exact `[S, E)` window in
+     `settle-comparison.json`. For the 24-hour day example:
+
+     ```bash
+     python3 scripts/fastpath/close_off.py settle-apart --start 2026-12-24T10:00:00Z \
+       --end 2026-12-25T10:00:00Z --comparison settle-comparison.json \
+       --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
+     ```
+
+     For the six-hour size example:
+
+     ```bash
+     python3 scripts/fastpath/close_off.py settle-apart --start 2026-12-24T10:00:00Z \
+       --end 2026-12-24T16:00:00Z --comparison settle-comparison.json \
+       --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
+     ```
+
+     `settle-apart` enforces the same lease, pack, drain, and timing rules as
+     `heartbeat-apart` while accepting both stream (`"s": true`) and non-stream
+     (`"s"` omitted) envelopes, forbidding `"s": false`, forbidding the
+     `"settle,hb"` mark and snapshot reaps on non-stream authorizations, and
+     counting any unnamed apart entry (`-`) as a missing authorization. Exit 0
+     means every apart authorization passed; exit 1 means one or more failed
+     the gate; exit 2 means an input file was incomplete, malformed, stale, or
+     contradictory.
+   - Reconcile every marked settle winner's origin over `[WIN_START, WIN_END)`.
+     First confirm zero pending winner packs and zero quarantined settles using
+     step 1 of "Raising the settle route weight", step 5, and write down its
+     `wait_ended_at` as `T`. Then run step 11's origin reconciliation over
+     `[WIN_START, WIN_END)` bounded at `T` (every Spanner read uses
+     `--priority=low` on a named index or primary key):
+
+     ```bash
+     WIN_START=2026-12-24T10:00:00Z WIN_END=2026-12-24T16:00:00Z T=2026-12-24T16:15:00Z python3 - <<'PY' || exit 1
+     import datetime as dt, json, os, re, subprocess
+     from collections import Counter
+
+     ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+     TS_RE = re.compile(
+         r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+     )
+     EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+     BAND_NS = 60 * 1_000_000_000
+
+     def parse_ts_ns(raw: object) -> int | None:
+         if not isinstance(raw, str):
+             return None
+         m = TS_RE.fullmatch(raw)
+         if not m:
+             return None
+         date_part, time_part, frac = m.groups()
+         try:
+             base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+         except ValueError:
+             return None
+         if base.year < 1970:
+             return None
+         delta = base - EPOCH
+         return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+     WIN_START = os.environ["WIN_START"]
+     WIN_END = os.environ["WIN_END"]
+     T = os.environ["T"]
+     win_start_ns = parse_ts_ns(WIN_START)
+     win_end_ns = parse_ts_ns(WIN_END)
+     t_ns = parse_ts_ns(T)
+     if win_start_ns is None:
+         raise SystemExit(f"invalid WIN_START: {WIN_START!r}")
+     if win_end_ns is None or win_end_ns <= win_start_ns:
+         raise SystemExit(f"invalid WIN_END (must be after WIN_START): {WIN_END!r}")
+     if t_ns is None or t_ns < win_end_ns:
+         raise SystemExit(f"invalid T (must be UTC at or after WIN_END): {T!r}")
+     early_start_ns = win_start_ns - BAND_NS
+     late_start_ns = max(win_start_ns, win_end_ns - BAND_NS)
+     def fmt_ns(ns: int) -> str:
+         secs, frac = divmod(ns, 1_000_000_000)
+         base = (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%S")
+         return f"{base}.{frac:09d}Z" if frac else f"{base}Z"
+
+     READ_START = fmt_ns(win_start_ns - 120 * 1_000_000_000)
+     PAGE = 200
+     CHUNK = 500
+
+     def run_sql(sql: str) -> list[dict[str, object]]:
+         out = subprocess.run(
+             [
+                 "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+                 "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+                 "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+             ],
+             check=True, capture_output=True, text=True,
+         ).stdout
+         data = json.loads(out) if out.strip() else {}
+         if "rows" not in data:
+             return []
+         cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+         return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+     seen_winners: dict[str, tuple[str, str]] = {}
+     winners: dict[str, tuple[str, int | None]] = {}
+     problems: list[str] = []
+     cursor: tuple[str, str, str, int] | None = None
+     while True:
+         if cursor is None:
+             where = (
+                 f"work_done_at >= TIMESTAMP '{READ_START}' "
+                 f"AND work_done_at <= TIMESTAMP '{T}'"
+             )
+         else:
+             at, ws, lease, ver = cursor
+             where = (
+                 f"work_done_at >= TIMESTAMP '{at}' "
+                 f"AND work_done_at <= TIMESTAMP '{T}' "
+                 f"AND (work_done_at > TIMESTAMP '{at}' OR workspace_id > '{ws}' "
+                 f"OR (workspace_id = '{ws}' AND (lease_id > '{lease}' "
+                 f"OR (lease_id = '{lease}' AND commit_version > {ver}))))"
+             )
+         rows = run_sql(
+             "SELECT workspace_id, lease_id, commit_version, work_done_at, "
+             "SAFE_CONVERT_BYTES_TO_STRING(pack) AS pack_json "
+             "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
+             f"WHERE {where} "
+             "ORDER BY work_done_at, workspace_id, lease_id, commit_version "
+             f"LIMIT {PAGE}"
+         )
+         for row in rows:
+             pack = json.loads(str(row["pack_json"]))
+             for w in pack["winners"]:
+                 aid = str(w["a"])
+                 if not ID_RE.fullmatch(aid):
+                     raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
+                 kind = str(w.get("kind") or "")
+                 work = w.get("work") if isinstance(w.get("work"), dict) else {}
+                 origin = str(work.get("origin") or "")
+                 if aid in seen_winners:
+                     first_kind, first_origin = seen_winners[aid]
+                     problems.append(
+                         f"{aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
+                         f"second {kind} origin {origin!r})"
+                     )
+                     continue
+                 seen_winners[aid] = (kind, origin)
+                 if kind != "settle" and origin:
+                     problems.append(f"{aid}: unexpected origin {origin!r} on non-settle winner ({kind})")
+                 if kind == "settle":
+                     acked_raw = work.get("acked")
+                     acked_ns = parse_ts_ns(acked_raw)
+                     if acked_ns is None:
+                         problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
+                     winners[aid] = (origin, acked_ns)
+         if len(rows) < PAGE:
+             break
+         last = rows[-1]
+         at_val = str(last["work_done_at"])
+         ws_val = str(last["workspace_id"])
+         lease_val = str(last["lease_id"])
+         ver_val = int(str(last["commit_version"]))
+         if parse_ts_ns(at_val) is None or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
+             raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
+         cursor = (at_val, ws_val, lease_val, ver_val)
+
+     apart_ids: list[str] = []
+     if os.path.exists("apart.txt"):
+         for line in open("apart.txt", encoding="utf-8"):
+             aid = line.strip()
+             if aid and aid != "-":
+                 if not ID_RE.fullmatch(aid):
+                     raise SystemExit(f"invalid authorization_id in apart.txt: {aid!r}")
+                 apart_ids.append(aid)
+
+     all_ids = sorted(set(winners) | set(apart_ids))
+     auth_rows: dict[str, dict[str, object]] = {}
+     for i in range(0, len(all_ids), CHUNK):
+         batch = ", ".join(f"'{aid}'" for aid in all_ids[i : i + CHUNK])
+         for row in run_sql(
+             "SELECT authorization_id, lease_mark, settled, finalization_outcome, settle_origins "
+             f"FROM tr_gateway_authorization WHERE authorization_id IN ({batch})"
+         ):
+             auth_rows[str(row["authorization_id"])] = row
+
+     marked_by_origin: Counter[str] = Counter()
+     late_band: Counter[str] = Counter()
+     early_band: Counter[str] = Counter()
+     unmarked_winners = 0
+     unmarked_late_band = 0
+     unmarked_early_band = 0
+     out_of_window_winners = 0
+     for aid, (pack_origin, acked_ns) in sorted(winners.items()):
+         row = auth_rows.get(aid)
+         if row is None:
+             problems.append(f"{aid}: missing authorization row")
+             continue
+         mark = row.get("lease_mark")
+         origins = row.get("settle_origins") or []
+         if mark in ("settle", "settle,hb"):
+             if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
+                 problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
+             if not isinstance(origins, list) or not origins:
+                 problems.append(f"{aid}: marked winner missing settle_origins")
+                 continue
+             if not pack_origin or origins[0] != pack_origin:
+                 problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
+             if acked_ns is not None:
+                 origin_key = str(origins[0])
+                 if win_start_ns <= acked_ns < win_end_ns:
+                     marked_by_origin[origin_key] += 1
+                     if acked_ns >= late_start_ns:
+                         late_band[origin_key] += 1
+                 else:
+                     out_of_window_winners += 1
+                     if early_start_ns <= acked_ns < win_start_ns:
+                         early_band[origin_key] += 1
+         elif mark is None:
+             if pack_origin == "edge":
+                 problems.append(f"{aid}: unexpected edge origin on unmarked settle winner")
+             if origins:
+                 problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
+             if acked_ns is not None:
+                 if win_start_ns <= acked_ns < win_end_ns:
+                     unmarked_winners += 1
+                     if acked_ns >= late_start_ns:
+                         unmarked_late_band += 1
+                 else:
+                     out_of_window_winners += 1
+                     if early_start_ns <= acked_ns < win_start_ns:
+                         unmarked_early_band += 1
+         else:
+             problems.append(f"{aid}: unexpected lease_mark {mark!r}")
+
+     apart_summary: Counter[tuple[str, str, str]] = Counter()
+     for aid in apart_ids:
+         row = auth_rows.get(aid)
+         if row is None:
+             apart_summary[("missing", "-", "-")] += 1
+         else:
+             origins = row.get("settle_origins") or []
+             first_origin = str(origins[0]) if isinstance(origins, list) and origins else "-"
+             apart_summary[(str(row.get("lease_mark") or "unmarked"), str(row.get("finalization_outcome") or "open"), first_origin)] += 1
+
+     print(json.dumps({
+         "marked_winners_by_origin": dict(sorted(marked_by_origin.items())),
+         "late_band": dict(sorted(late_band.items())),
+         "early_band": dict(sorted(early_band.items())),
+         "unmarked_winners": unmarked_winners,
+         "unmarked_late_band": unmarked_late_band,
+         "unmarked_early_band": unmarked_early_band,
+         "out_of_window_winners": out_of_window_winners,
+         "apart_rows": {":".join(k): v for k, v in sorted(apart_summary.items())},
+         "problems": problems[:20],
+         "problem_count": len(problems),
+     }, indent=2))
+     raise SystemExit(1 if problems else 0)
+     PY
+     ```
+
+     Read `edge_wires.log` over `[WIN_START, WIN_END)` using step 3 of "Raising
+     the settle route weight", step 5, and reconcile with `problem_count = 0`
+     (every integrity rule from step 10 is kept, while winning origin `"edge"`
+     counts as the edge's instead of a fault):
+     - Marked winners with winning origin `edge`
+       (`marked_winners_by_origin["edge"]`, bounded by `late_band["edge"]` and
+       `early_band["edge"]`) must reconcile with `settle-comparison.json`'s
+       `ends["answered"]` (plus any `asked.*` settle whose owner commit won
+       with `edge` after a lost reply).
+     - Marked winners with winning origin `async_v1`
+       (`marked_winners_by_origin["async_v1"]`, bounded by
+       `late_band["async_v1"]` and `early_band["async_v1"]`) must reconcile
+       with `settle-comparison.json`'s `same` count (step 11's reference
+       hundredth plus non-answering workspaces in Sizes 1 and 2) plus marked
+       `async_v1` settles the edge forwarded to Python (`asked.*` that Python
+       won, `passed.*` such as expired tickets, or `apart_rows`).
+     - Every other marked winner (`older`, `sync`, `drain`) and every unmarked
+       winner (`lease_mark IS NULL`, `settle_origins IS NULL`) must reconcile
+       with `edge_wires.log`, the settle drain, and `passed.*` as in step 10,
+       bounded by its own `late_band` and `early_band`.
 4. **Section 4.6 latency bounds, delayed work close-off, and record comparer
    integrity.**
    Close off delayed work past `E` using steps 1 and 2 of "Closing off a day,
@@ -3005,7 +3293,7 @@ Close off each size `[S, E)` and each 24-hour day `[S, S + 24h)` after its end
 a day or size with one that does not is not a day that counts:
 
 - None of `"TR Gateway: billing path 5xx"`, `"TR Gateway: settle 503 not marked
-  retryable"`, `"TR Fast path"` alerts (`settle_quarantined`,
+  retryable"`, `"TR Fast path"` alerts (`settle_differs`, `settle_quarantined`,
   `pending_work_overdue`, `record_compare_diff`, `record_compare_late`, `gap`,
   `audit_fault`, `fleet_audit_fault`, `fleet_audit_stale`, `auditor lag`,
   `auditor acknowledges nothing`, `subscription lag`, and `record subscription

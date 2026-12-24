@@ -2,22 +2,23 @@
 
 Holds docs/runbooks/fastpath-deploy.md ("Answering settles") to the
 prerequisites, sizes, reference hundredth, rollout checks, gate commands,
-not-yet-buildable reader notes, and rollback order required by
-docs/design/fast-admission-terminals.md (sections 1, 5.1, 8, and 8.1), and
-checks that every environment variable, script, flag, and file the section
-names exists in the repository.
+step 11 readers, code guards, alert policy, origin reconciliation, and
+rollback order required by docs/design/fast-admission-terminals.md
+(sections 1, 5.1, 8, and 8.1), and checks that every environment variable,
+script, flag, and file the section names exists in the repository.
 """
 
 from __future__ import annotations
 
 import ast
+import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
-
-import pytest
 
 from scripts.fastpath import comparison_day, instances_left
 from tests.terminal_corpus import observed as terminal_observed
@@ -94,7 +95,7 @@ def test_answering_settles_placement_style_and_bash_syntax() -> None:
         assert real_uuid not in section, real_uuid
 
     blocks = _bash_blocks(section)
-    assert len(blocks) == 9
+    assert len(blocks) == 15
     for block in blocks:
         checked = subprocess.run(  # noqa: S603 - syntax check only, executes nothing
             ["bash", "-n"],  # noqa: S607
@@ -106,11 +107,11 @@ def test_answering_settles_placement_style_and_bash_syntax() -> None:
         assert checked.returncode == 0, checked.stderr
 
 
-def test_answering_settles_prerequisites_and_not_yet_buildable_prereqs() -> None:
+def test_answering_settles_prerequisites_include_origin_guards_and_alert() -> None:
     """Prerequisites pin the exact settings, step 8 at 100, step 10 Go release
     and weight 100 with its gate met, four-region active-revision checks, clean
-    policy and snapshot polls, synthetic match, and the two not-yet-buildable
-    prerequisite items."""
+    policy and snapshot polls, synthetic match, SettleAnswers code-guard check,
+    and automatic paging on fastpath.settle_differs."""
     section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Answering settles")
     prereqs = section.split("**Then answer**", 1)[0]
     flat = " ".join(prereqs.split())
@@ -138,9 +139,10 @@ def test_answering_settles_prerequisites_and_not_yet_buildable_prereqs() -> None
         "updates that test in the same pull request.",
         "`fastpath/internal/asyncsettle/record.go` (`Compose`) passes any unmarked row through as "
         "`passed.not_marked`, so the edge answers only marked `async-v1` settles.",
-        "Every serving node runs the commit pinned in `infra/fastpath.tf` (`f2d71bb2e`, `#3802`, or later), which "
-        "reads `fastpath_edge_settles` including `answer_workspaces` and `answer_percent`, answers settles, and sets "
-        "`Stopping` past the 24 s settle route timeout.",
+        "Every serving node runs a release built after the commit pinned in `infra/fastpath.tf` (`f2d71bb2e`, "
+        "`#3802`), which reads `fastpath_edge_settles` including `answer_workspaces` and `answer_percent`, answers "
+        'settles with origin `"edge"` (`fastpath/internal/edge/settle.go`), and sets `Stopping` past the 24 s settle '
+        "route timeout.",
         "Confirm `fastpath_edge_settle_weight = 100` in `infra/fastpath_edge_backend.tf` is live on "
         "`trusted-router-control-map`:",
         "Confirm step 10's 24-hour counted gate day at weight `100` passed (\"Raising the settle route weight\", step "
@@ -149,13 +151,15 @@ def test_answering_settles_prerequisites_and_not_yet_buildable_prereqs() -> None
         "quarantined settles.",
         "Confirm the production `settle_shapes` coverage check over 7 to 30 daily files "
         "(`docs/runbooks/fastpath-terminal-counts.md`) exited `0`:",
-        "Today `proofs/code_guards.py` checks only `AuditorCommit`, `RecordHandover`, `TerminalOrder`, and "
-        "`WinnerRepair`; `proofs/SettleAnswers.code.toml` does not exist yet (`proofs/README.md` lists it as "
-        "planned).",
-        "Today `fastpath/internal/service/service.go` writes `fastpath.settle_differs` through `writeError` as plain "
-        "error text without `labels.fastpath_alert`, and no Cloud Monitoring alert policy in "
-        "`infra/fastpath_alerts.tf`, `infra/fastpath_control_plane_alerts.tf`, or `scripts/deploy/gateway-alerts/` "
-        "matches `fastpath.settle_differs`.",
+        "Confirm `proofs/code_guards.py` (and `.github/workflows/proofs-code-guards.yml` planting `SettleAnswers`) "
+        "passed on the commits being gated, covering every rested-on guard in `proofs/SettleAnswers.guards.toml` "
+        "including the edge answering line (`fastpath/internal/edge/settle.go`) and the hold-out of the reference "
+        "hundredth (`marks.HeldBack(..., marks.StepAnswers)`):",
+        "Confirm the Terraform-managed log-based metric `logging.googleapis.com/user/fastpath_settle_differs` and "
+        'alert policy `"TR Fast path: settle_differs"` (`docs/runbooks/fastpath-alerts.md`, "Edge settle differences '
+        '(`settle_differs`)") are applied and enabled in `quill-cloud-proxy`, matching every '
+        "`fastpath.settle_differs ` ERROR line from `fastpath.service` in `fastpath_journal` with no exclusion in "
+        "`infra/logging_sampling.tf` dropping it.",
     ):
         assert sentence in flat, sentence
 
@@ -173,6 +177,10 @@ def test_answering_settles_prerequisites_and_not_yet_buildable_prereqs() -> None
     assert len(observed_blocks) == 1
     assert "--check" in observed_blocks[0]
 
+    guard_blocks = [b for b in blocks if "proofs/code_guards.py" in b]
+    assert len(guard_blocks) == 1
+    assert "proofs/code_guards.py SettleAnswers" in guard_blocks[0]
+
 
 def test_answering_settles_sizes_hundredth_and_node_verification() -> None:
     """Sizes cover one workspace, a tenth, and all with step 11's independent
@@ -183,15 +191,15 @@ def test_answering_settles_sizes_hundredth_and_node_verification() -> None:
     flat = " ".join(sizes_part.split())
 
     for sentence in (
-        "Set `TR_FASTPATH_EDGE_SETTLE_WORKSPACES=\"WS\"` and `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (or leave "
+        'Set `TR_FASTPATH_EDGE_SETTLE_WORKSPACES="WS"` and `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (or leave '
         "`TR_FASTPATH_EDGE_SETTLE_PERCENT` unset) in `scripts/deploy/rollout.sh`.",
-        "**Size 2 (a tenth, `10`):** keep the first workspace in `TR_FASTPATH_EDGE_SETTLE_WORKSPACES=\"WS\"` (so it "
+        '**Size 2 (a tenth, `10`):** keep the first workspace in `TR_FASTPATH_EDGE_SETTLE_WORKSPACES="WS"` (so it '
         "stays answering even if its step-11 share is 10 or higher) and set `TR_FASTPATH_EDGE_SETTLE_PERCENT=10` in "
         "`scripts/deploy/rollout.sh`.",
-        "**Size 3 (all, `100`):** set `TR_FASTPATH_EDGE_SETTLE_WORKSPACES=\"\"` (or omit it) and set "
+        '**Size 3 (all, `100`):** set `TR_FASTPATH_EDGE_SETTLE_WORKSPACES=""` (or omit it) and set '
         "`TR_FASTPATH_EDGE_SETTLE_PERCENT=100` in `scripts/deploy/rollout.sh`.",
         "Of the marked `async-v1` authorizations whose settles the edge would answer, one in a hundred is held back "
-        "by `marks.HeldBack(authorization_id, marks.StepAnswers)` (`sha256(\"11:\" + authorization_id)` mod 100 == 0 "
+        'by `marks.HeldBack(authorization_id, marks.StepAnswers)` (`sha256("11:" + authorization_id)` mod 100 == 0 '
         "in `fastpath/internal/marks/marks.go`, matching `fastpath_shares.held_back(authorization_id, 11)` in "
         "`src/trusted_router/services/fastpath_shares.py`).",
         "For each held-back settle of an answering workspace, `fastpath/internal/edge/settle.go` never calls "
@@ -241,11 +249,12 @@ def test_answering_settles_sizes_hundredth_and_node_verification() -> None:
     assert 'test "$(wc -l < edge_settles_minute.log)" -lt 1000' in minute_blocks[0]
 
 
-def test_answering_settles_gate_and_not_yet_buildable_readers_match_repo() -> None:
-    """Gate subsection pins existing checks, marks unbuilt step-11 readers
-    plainly without inventing commands, and every not-yet-buildable claim
-    matches the current repository code."""
+def test_answering_settles_gate_uses_real_readers_alert_and_origin() -> None:
+    """Gate subsection invokes the real step 11 comparison_day.py, close_off.py
+    settle-apart, settle_differs query, and origin reconciliation commands,
+    names no missing or not-yet-buildable pieces, and matches the repo."""
     section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Answering settles")
+    assert "not yet buildable" not in section.lower()
     gate = _subsection(section, "Closing off an answering size, or a day")
     flat = " ".join(gate.split())
 
@@ -255,23 +264,16 @@ def test_answering_settles_gate_and_not_yet_buildable_readers_match_repo() -> No
         "`throttled` is `0`.",
         "Any `fastpath.settle_differs` line blocks the next size, restarts the hold, and must be explained and added "
         "to the synthetic match corpus before restarting (design section 8.1).",
-        "**No reader in the repository makes this reading yet; it is not yet buildable:**",
-        "`scripts/fastpath/comparison_day.py` refuses `--size` and `--end` for `--of settle` (`--size` is accepted "
-        "only for `--of heartbeat`), treats both `answered` and `asked.*` as wrong ends (`WRONG_WORDS[\"settle\"]` "
-        "and `WRONG_PREFIXES`), ignores `held_back={...}` for `--of settle`, and checks `compared >= least` over all "
-        "`totals` rather than `answered >= 1,000` and `held_back` compared `>= 10`.",
-        "`scripts/fastpath/close_off.py` (`held-back`) reads Python's `metric=settle_held_back` (step 8's held-back "
-        "hundredth), not the edge's `metric=edge_settles` `held_back={...}`, and has no subcommand to check "
-        "`fastpath.settle_apart` authorizations (unlike `heartbeat-apart`).",
-        "`fastpathwatch edge` (`fastpath/cmd/fastpathwatch/edge.go`) reads only `fastpath edge decide` lines and "
-        "ignores `fastpath edge settles`.",
-        "Step 10's marked-winner origin reconciliation script in \"Raising the settle route weight\", step 5, rejects "
-        "`origin == \"edge\"` as a fault and assumes zero edge answers; and in the current code "
-        "(`fastpath/internal/asyncsettle/record.go` and `fastpath/internal/edge/settle.go`), an edge-answered settle "
-        "still sends `Origin: \"async_v1\"` rather than `\"edge\"`, so pack and authorization `settle_origins` do not "
-        "separate edge-answered settles from Python-answered `async-v1` settles.",
-        "Do not pass step 11 logs to `comparison_day.py --of settle` expecting exit 0 until a step-11 reader is built "
-        "and tested.",
+        "Run `scripts/fastpath/comparison_day.py --of settle --size`, passing `--explained PROCESS` for any process "
+        "or instance ended by force (at most five, each verified in its journal as nothing a settle did) and saving "
+        "its JSON summary to `settle-comparison.json`.",
+        "Check every authorization counted apart in `apart.txt` with `scripts/fastpath/close_off.py` (`settle-apart`).",
+        'Reconcile every marked settle winner\'s origin over `[WIN_START, WIN_END)`. First confirm zero pending winner '
+        'packs and zero quarantined settles using step 1 of "Raising the settle route weight", step 5, and write down '
+        "its `wait_ended_at` as `T`.",
+        'Marked winners with winning origin `edge` (`marked_winners_by_origin["edge"]`, bounded by '
+        '`late_band["edge"]` and `early_band["edge"]`) must reconcile with `settle-comparison.json`\'s '
+        '`ends["answered"]` (plus any `asked.*` settle whose owner commit won with `edge` after a lost reply).',
         "Every covering window from `floor_10m(S)` through `window_of(R)` must be `complete=true`, with zero "
         "`differing`, zero missing records or rows, zero `over_2m`, zero `untimed`, `python_short` within "
         "`--too-large`, and 99 percent of timed full records (`timed - short_timed` over complete windows inside "
@@ -279,42 +281,274 @@ def test_answering_settles_gate_and_not_yet_buildable_readers_match_repo() -> No
     ):
         assert sentence in flat, sentence
 
-    # The section never invents a command invoking comparison_day.py for step 11.
-    for block in _bash_blocks(section):
-        assert "comparison_day.py" not in block, block
-
-    diff_blocks = [b for b in _bash_blocks(gate) if "fastpath.settle_differs" in b]
+    gate_blocks = _bash_blocks(gate)
+    diff_blocks = [b for b in gate_blocks if "fastpath.settle_differs" in b]
     assert len(diff_blocks) == 1
+    assert 'jsonPayload.MESSAGE:"fastpath.settle_differs "' in diff_blocks[0]
+    assert "severity>=ERROR" in diff_blocks[0]
     assert 'test "$(wc -l < edge_settle_differs.log)" -eq 0' in diff_blocks[0]
 
-    # Hold each not-yet-buildable claim to the current codebase so adding the
-    # missing reader or alert requires updating the runbook.
-    assert "answered" in comparison_day.WRONG_WORDS["settle"]
-    assert "asked" in comparison_day.WRONG_PREFIXES
-    with pytest.raises(ValueError, match="--size is only for --of heartbeat"):
-        comparison_day.day([], "settle", 0, 3_600_000, {}, size=True)
+    comp_blocks = [b for b in gate_blocks if "scripts/fastpath/comparison_day.py" in b]
+    assert len(comp_blocks) == 2
+    assert any("--of settle --size" in b and "--end" not in b for b in comp_blocks)
+    assert any("--of settle --size" in b and "--end" in b for b in comp_blocks)
+
+    apart_blocks = [b for b in gate_blocks if "scripts/fastpath/close_off.py settle-apart" in b]
+    assert len(apart_blocks) == 2
+    assert all("--comparison settle-comparison.json" in b for b in apart_blocks)
+
+    rec_blocks = [b for b in gate_blocks if "marked_winners_by_origin" in b]
+    assert len(rec_blocks) == 1
+
+    # Hold all five built pieces to the current codebase.
+    assert "answered" in comparison_day.SETTLE_SERVED
+    assert "answered" not in comparison_day.SIZE_WRONG_WORDS["settle"]
+    assert "asked" not in comparison_day.SIZE_WRONG_PREFIXES["settle"]
+    report, apart_ids = comparison_day.day([], "settle", 0, 3_600_000, {}, size=True)
+    assert report["counts"] is False and report["whole"] is False and apart_ids == []
 
     _, close_off_cmds = _python_cli_flags_and_subcommands(ROOT / "scripts" / "fastpath" / "close_off.py")
-    assert "settle-apart" not in close_off_cmds
+    assert "settle-apart" in close_off_cmds
 
-    watch_edge = (ROOT / "fastpath" / "cmd" / "fastpathwatch" / "edge.go").read_text(encoding="utf-8")
-    assert 'jsonPayload.MESSAGE:"fastpath edge decide"' in watch_edge
-    assert "fastpath edge settles" not in watch_edge
-
-    for alert_tf in ("fastpath_alerts.tf", "fastpath_control_plane_alerts.tf"):
-        assert "settle_differs" not in (ROOT / "infra" / alert_tf).read_text(encoding="utf-8")
+    alerts_tf = (ROOT / "infra" / "fastpath_alerts.tf").read_text(encoding="utf-8")
+    assert 'resource "google_logging_metric" "fastpath_settle_differs"' in alerts_tf
+    assert 'resource "google_monitoring_alert_policy" "fastpath_settle_differs"' in alerts_tf
+    alerts_md = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    assert "## Edge settle differences (`settle_differs`)" in alerts_md
     service_go = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
     assert "LogDiff: func(line string) { writeError(alertOutput, line) }," in service_go
 
     code_guards_py = (ROOT / "proofs" / "code_guards.py").read_text(encoding="utf-8")
-    assert '"SettleAnswers"' not in code_guards_py
-    assert not (ROOT / "proofs" / "SettleAnswers.code.toml").exists()
+    assert '"SettleAnswers"' in code_guards_py
+    assert (ROOT / "proofs" / "SettleAnswers.code.toml").is_file()
+    proofs_readme = (ROOT / "proofs" / "README.md").read_text(encoding="utf-8")
+    assert "`SettleAnswers.code.toml`" in proofs_readme
 
     record_go = (ROOT / "fastpath" / "internal" / "asyncsettle" / "record.go").read_text(encoding="utf-8")
     assert 'settleOriginAsyncV1           = "async_v1"' in record_go
     assert "Origin: settleOriginAsyncV1," in record_go
     settle_go = (ROOT / "fastpath" / "internal" / "edge" / "settle.go").read_text(encoding="utf-8")
-    assert "ans, cause := admitter.SettleByOwner(ctx, ask.Settle)" in settle_go
+    assert re.search(r'settleOriginEdge\s*=\s*"edge"', settle_go) is not None
+    assert "settle.Origin = settleOriginEdge" in settle_go
+    assert "ans, cause := admitter.SettleByOwner(ctx, settle)" in settle_go
+
+
+def test_step_11_origin_reconciliation_counts_edge_and_keeps_all_other_rules(tmp_path: Path) -> None:
+    """Step 11's marked-winner origin reconciliation counts winning origin edge
+    as the edge's across sub-day sizes and 24-hour days, while keeping every
+    other integrity rule from step 10."""
+    section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Answering settles")
+    gate = _subsection(section, "Closing off an answering size, or a day")
+    reconcile_block = textwrap.dedent(
+        next(b for b in _bash_blocks(gate) if "marked_winners_by_origin" in b)
+    )
+    bash = shutil.which("bash") or "/bin/bash"
+
+    rec_dir = tmp_path / "reconcile"
+    rec_dir.mkdir()
+    (rec_dir / "apart.txt").write_text("-\ngwa-apart-edge\n", encoding="utf-8")
+    rec_bin = rec_dir / "bin"
+    rec_bin.mkdir()
+    (rec_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
+        "with open(os.environ['REC_SQL_LOG'], 'a', encoding='utf-8') as log:\n"
+        "    log.write(sql + '\\n')\n"
+        "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
+        "if 'tr_lease_winners' in sql:\n"
+        "    print(json.dumps(data['packs']))\n"
+        "else:\n"
+        "    print(json.dumps(data['auths']))\n",
+        encoding="utf-8",
+    )
+    (rec_bin / "gcloud").chmod(0o755)
+
+    early_band_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-early-edge", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T09:59:30Z"}},
+        ],
+    })
+    in_window_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-edge-1", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T11:00:00Z"}},
+            {"a": "gwa-edge-retry", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T11:05:00Z"}},
+            {"a": "gwa-async-lost-edge", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T11:10:00Z"}},
+            {"a": "gwa-older-1", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-24T11:15:00Z"}},
+            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T11:20:00Z"}},
+            {"a": "gwa-refund-1", "kind": "refund", "work": {}},
+        ],
+    })
+    late_band_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-late-edge", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T15:59:59Z"}},
+        ],
+    })
+    post_window_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-post-edge", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T16:01:00Z"}},
+        ],
+    })
+    clean_data = {
+        "packs": {
+            "metadata": {
+                "rowType": {
+                    "fields": [
+                        {"name": "workspace_id"},
+                        {"name": "lease_id"},
+                        {"name": "commit_version"},
+                        {"name": "work_done_at"},
+                        {"name": "pack_json"},
+                    ]
+                }
+            },
+            "rows": [
+                ["ws-made-up", "lease-1", "1", "2026-12-24T10:00:02Z", early_band_pack],
+                ["ws-made-up", "lease-1", "2", "2026-12-24T11:25:00Z", in_window_pack],
+                ["ws-made-up", "lease-1", "3", "2026-12-24T16:00:02Z", late_band_pack],
+                ["ws-made-up", "lease-1", "4", "2026-12-24T16:02:00Z", post_window_pack],
+            ],
+        },
+        "auths": {
+            "metadata": {
+                "rowType": {
+                    "fields": [
+                        {"name": "authorization_id"},
+                        {"name": "lease_mark"},
+                        {"name": "settled"},
+                        {"name": "finalization_outcome"},
+                        {"name": "settle_origins"},
+                    ]
+                }
+            },
+            "rows": [
+                ["gwa-early-edge", "settle", True, "settled", ["edge"]],
+                ["gwa-edge-1", "settle", True, "settled", ["edge"]],
+                ["gwa-edge-retry", "settle,hb", True, "settled", ["edge", "async_v1"]],
+                ["gwa-async-lost-edge", "settle", True, "settled", ["async_v1", "edge"]],
+                ["gwa-older-1", "settle", True, "settled", ["older"]],
+                ["gwa-unmarked-1", None, True, "settled", None],
+                ["gwa-late-edge", "settle", True, "settled", ["edge"]],
+                ["gwa-post-edge", "settle", True, "settled", ["edge"]],
+                ["gwa-apart-edge", "settle", True, "settled", ["edge"]],
+            ],
+        },
+    }
+    rec_data = rec_dir / "data.json"
+    rec_sql_log = rec_dir / "sql.log"
+    rec_env = {
+        **os.environ,
+        "PATH": f"{rec_bin}:{os.environ['PATH']}",
+        "REC_DATA": str(rec_data),
+        "REC_SQL_LOG": str(rec_sql_log),
+    }
+
+    def run_reconcile(data: dict[str, object], script: str = reconcile_block) -> tuple[int, dict[str, object]]:
+        rec_data.write_text(json.dumps(data), encoding="utf-8")
+        rec_sql_log.write_text("", encoding="utf-8")
+        res = subprocess.run(  # noqa: S603
+            [bash, "-c", script],
+            cwd=rec_dir,
+            env=rec_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode, json.loads(res.stdout)
+
+    code, out = run_reconcile(clean_data)
+    assert code == 0, out
+    assert out["marked_winners_by_origin"] == {"async_v1": 1, "edge": 3, "older": 1}
+    assert out["late_band"] == {"edge": 1}
+    assert out["early_band"] == {"edge": 1}
+    assert out["unmarked_winners"] == 1
+    assert out["out_of_window_winners"] == 2
+    assert out["apart_rows"] == {"settle:settled:edge": 1}
+    assert out["problem_count"] == 0
+    pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
+    assert "work_done_at >= TIMESTAMP '2026-12-24T09:58:00Z'" in pack_sql
+    assert "work_done_at <= TIMESTAMP '2026-12-24T16:15:00Z'" in pack_sql
+
+    # Also works on a full 24-hour day window.
+    day_script = reconcile_block.replace(
+        "WIN_END=2026-12-24T16:00:00Z T=2026-12-24T16:15:00Z",
+        "WIN_END=2026-12-25T10:00:00Z T=2026-12-25T10:15:00Z",
+    )
+    day_code, day_out = run_reconcile(clean_data, day_script)
+    assert day_code == 0, day_out
+    assert day_out["marked_winners_by_origin"] == {"async_v1": 1, "edge": 4, "older": 1}
+    assert day_out["out_of_window_winners"] == 1
+    assert day_out["problem_count"] == 0
+
+    # Unmarked settle winner carrying origin "edge" is still a fault.
+    bad_unmarked_edge = json.loads(json.dumps(clean_data))
+    pack = json.loads(bad_unmarked_edge["packs"]["rows"][1][4])
+    for w in pack["winners"]:
+        if w["a"] == "gwa-unmarked-1":
+            w["work"]["origin"] = "edge"
+    bad_unmarked_edge["packs"]["rows"][1][4] = json.dumps(pack)
+    code, out = run_reconcile(bad_unmarked_edge)
+    assert code == 1 and out["problem_count"] == 1
+    assert any("gwa-unmarked-1" in p and "edge" in p for p in out["problems"])
+
+    # Refund winner carrying origin "edge" is still a fault.
+    bad_refund = json.loads(json.dumps(clean_data))
+    pack = json.loads(bad_refund["packs"]["rows"][1][4])
+    for w in pack["winners"]:
+        if w["a"] == "gwa-refund-1":
+            w["work"]["origin"] = "edge"
+    bad_refund["packs"]["rows"][1][4] = json.dumps(pack)
+    code, out = run_reconcile(bad_refund)
+    assert code == 1 and out["problem_count"] == 1
+    assert any("gwa-refund-1" in p and "edge" in p for p in out["problems"])
+
+    # Origin mismatch between pack and authorization row fails (including post-window rows before T).
+    bad_mismatch = json.loads(json.dumps(clean_data))
+    bad_mismatch["auths"]["rows"][7][4] = ["async_v1"]
+    code, out = run_reconcile(bad_mismatch)
+    assert code == 1 and out["problem_count"] == 1
+    assert any("gwa-post-edge" in p and "!= pack origin 'edge'" in p for p in out["problems"])
+
+    # Duplicate winner across packs fails even when both report "edge".
+    bad_dup = json.loads(json.dumps(clean_data))
+    bad_dup["packs"]["rows"].append([
+        "ws-made-up",
+        "lease-1",
+        "5",
+        "2026-12-24T11:30:00Z",
+        json.dumps({
+            "v": 1,
+            "winners": [
+                {"a": "gwa-edge-1", "kind": "settle", "work": {"origin": "edge", "acked": "2026-12-24T11:00:00Z"}},
+            ],
+        }),
+    ])
+    code, out = run_reconcile(bad_dup)
+    assert code == 1 and out["problem_count"] == 1
+    assert any("duplicate winner" in p for p in out["problems"])
+
+    # Missing acked on a settle winner fails.
+    bad_acked = json.loads(json.dumps(clean_data))
+    bad_acked["packs"]["rows"][2][4] = json.dumps({
+        "v": 1,
+        "winners": [{"a": "gwa-late-edge", "kind": "settle", "work": {"origin": "edge"}}],
+    })
+    code, out = run_reconcile(bad_acked)
+    assert code == 1 and out["problem_count"] == 1
+    assert any("acked" in p for p in out["problems"])
+
+    # Unmarked row with settle_origins, unsettled marked row, unexpected lease_mark, and missing row all fail.
+    bad_rows = json.loads(json.dumps(clean_data))
+    bad_rows["auths"]["rows"][5][4] = ["async_v1"]  # unmarked row carrying settle_origins
+    bad_rows["auths"]["rows"][1][2] = False  # marked row not settled
+    bad_rows["auths"]["rows"][4][1] = "hb"  # unexpected lease_mark
+    bad_rows["auths"]["rows"].pop(6)  # missing gwa-late-edge row
+    code, out = run_reconcile(bad_rows)
+    assert code == 1 and out["problem_count"] == 4
 
 
 def test_answering_settles_way_back_follows_design_order() -> None:
@@ -372,8 +606,7 @@ def test_every_named_env_var_exists_in_repo() -> None:
 
 def test_every_named_file_and_script_exists_in_repo() -> None:
     """Every repository file, directory, and Python module named in Answering
-    settles exists, except proofs/SettleAnswers.code.toml which the section
-    explicitly notes does not exist yet."""
+    settles exists."""
     section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Answering settles")
     raw_paths = re.findall(
         r"(?<![A-Za-z0-9_./-])(?:\.github|docs|fastpath|infra|proofs|scripts|src|tests)/[A-Za-z0-9_./-]+",
@@ -387,14 +620,15 @@ def test_every_named_file_and_script_exists_in_repo() -> None:
         "src/trusted_router/config.py",
         "src/trusted_router/services/edge_policy_publisher.py",
         "infra/fastpath_edge_backend.tf",
+        "proofs/SettleAnswers.code.toml",
+        "proofs/code_guards.py",
+        "infra/fastpath_alerts.tf",
+        "infra/logging_sampling.tf",
     } <= set(paths)
 
-    explicitly_absent = {"proofs/SettleAnswers.code.toml"}
     for rel in paths:
         target = ROOT / rel
-        if rel in explicitly_absent:
-            assert not target.exists(), f"{rel} now exists; update the runbook's not-yet-buildable note"
-        elif rel.endswith("/"):
+        if rel.endswith("/"):
             assert target.is_dir(), f"missing directory {rel}"
         else:
             assert target.is_file(), f"missing file {rel}"
@@ -433,21 +667,48 @@ def test_every_named_flag_subcommand_and_log_filter_matches_repo() -> None:
     assert len(instances_left.read_serving(sample_serving, expect=4)) == 4
 
     comp_flags, _ = _python_cli_flags_and_subcommands(ROOT / "scripts" / "fastpath" / "comparison_day.py")
-    for flag in ("--of", "--end", "--size"):
+    for flag in ("--of", "--start", "--end", "--size", "--served", "--apart", "--explained"):
         assert flag in section and flag in comp_flags, flag
+    for block in _bash_blocks(section):
+        if "scripts/fastpath/comparison_day.py" not in block:
+            continue
+        tokens = shlex.split(block.replace("\\\n", " "))
+        idx = tokens.index("scripts/fastpath/comparison_day.py")
+        cli_flags = [tok for tok in tokens[idx + 1 :] if tok.startswith("--")]
+        assert cli_flags and set(cli_flags) <= comp_flags, cli_flags
 
     close_flags, close_cmds = _python_cli_flags_and_subcommands(ROOT / "scripts" / "fastpath" / "close_off.py")
-    for subcmd in ("age", "waiting", "windows", "held-back", "heartbeat-apart"):
+    for subcmd in ("age", "waiting", "windows", "settle-apart", "heartbeat-apart"):
         assert subcmd in section and subcmd in close_cmds, subcmd
-    for flag in ("--day-end", "--size-end", "--of", "--too-large"):
+    for flag in ("--day-end", "--size-end", "--of", "--too-large", "--comparison", "--apart", "--auths", "--winners"):
         assert flag in section and flag in close_flags, flag
+    for block in _bash_blocks(section):
+        if "scripts/fastpath/close_off.py" not in block:
+            continue
+        tokens = shlex.split(block.replace("\\\n", " "))
+        idx = tokens.index("scripts/fastpath/close_off.py")
+        assert tokens[idx + 1] in close_cmds, tokens
+        cli_flags = [tok for tok in tokens[idx + 2 :] if tok.startswith("--")]
+        assert cli_flags and set(cli_flags) <= close_flags, cli_flags
 
     obs_actions = {opt for action in terminal_observed.build_parser()._actions for opt in action.option_strings}
     assert "--check" in section and "--check" in obs_actions
 
     # Every --flag named anywhere in the section belongs to a checked repo script
     # or to one of the standard gcloud, curl, or systemctl flags used in the blocks.
-    external_flags = {"--data-urlencode", "--format", "--global", "--limit", "--project", "--region", "--value"}
+    external_flags = {
+        "--data-urlencode",
+        "--format",
+        "--global",
+        "--instance",
+        "--limit",
+        "--priority",
+        "--project",
+        "--region",
+        "--sql",
+        "--timeout",
+        "--value",
+    }
     repo_script_flags = inst_flags | comp_flags | close_flags | obs_actions
     all_double_flags = set(re.findall(r"(?<![A-Za-z0-9_-])--[a-z][a-z0-9-]*", section))
     assert all_double_flags <= (repo_script_flags | external_flags), sorted(
@@ -462,9 +723,6 @@ def test_every_named_flag_subcommand_and_log_filter_matches_repo() -> None:
 
     fastpath_go = (ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8")
     assert '"write-settles"' in fastpath_go and "-write-settles" in section
-
-    watch_main = (ROOT / "fastpath" / "cmd" / "fastpathwatch" / "main.go").read_text(encoding="utf-8")
-    assert 'args[0] == "edge"' in watch_main and "fastpathwatch edge" in section
 
     # Infra resources and literals named in the section.
     edge_backend_tf = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
@@ -482,7 +740,9 @@ def test_every_named_flag_subcommand_and_log_filter_matches_repo() -> None:
         journal("2026/12/24 10:00:00 fastpath edge snapshot: poll status=200 outcome=installed sha256=abc"),
         journal('2026/12/24 10:02:00 fastpath edge settles: arrived=10 answered=8 wires={"async_v1":10}'),
         journal("fastpath.settle_differs authorization_id=gwa-1 what=answer python=200 members=-", severity="ERROR"),
-        run_line("INFO trusted_router.services.edge_policy_publisher edge policy published: sha256=abc size=900 issued_at=1"),
+        run_line(
+            "INFO trusted_router.services.edge_policy_publisher edge policy published: sha256=abc size=900 issued_at=1"
+        ),
     ]
     for entry in queried_entries:
         for exclusion in EXCLUSIONS:

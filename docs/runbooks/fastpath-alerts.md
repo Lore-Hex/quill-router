@@ -56,6 +56,13 @@ policy opens an incident at `WARNING` and notifies no one:
   members, or a window takes it too long to read. It is on while the pinned
   release compares by itself (`local.fastpath_record_compare` in
   `infra/fastpath.tf`). See [The record comparer](#the-record-comparer).
+- **TR Fast path: settle_differs**, when any fast path node writes a
+  `fastpath.settle_differs` line to `fastpath_journal` (`fastpath.service`,
+  `severity>=ERROR`, counted by log-based metric
+  `logging.googleapis.com/user/fastpath_settle_differs`): the edge's settle
+  comparison (step 10, or step 11's reference hundredth) disagreed with
+  Python's answer, charge, winner, or full record. See
+  [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -508,6 +515,32 @@ window, as after one that three failed reads missed, the gate's day begins
 again. The policy sees a silence only after
 a line it has counted: one that never began is for the pin's own check
 ([fastpath-deploy.md](fastpath-deploy.md), "Turning the record comparer on").
+
+## Edge settle differences (`settle_differs`)
+
+`infra/fastpath_alerts.tf` defines the log-based metric
+`logging.googleapis.com/user/fastpath_settle_differs` and the alerting policy
+**TR Fast path: settle_differs**, matching every `fastpath.settle_differs` line
+written by `fastpath.service` at `ERROR` or above (`fastpath/internal/edge/settle_compare.go`
+`logDiff`, emitted through `writeError` in `fastpath/internal/service/service.go`).
+Find the lines with:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE:"fastpath.settle_differs " AND severity>=ERROR' \
+  --project=quill-cloud-proxy --freshness=2h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+Each line carries `authorization_id=<id> what=<kind> python=<status> members=<fields>`,
+where `what` is `answer`, `charge`, `refused`, `winner`, or `record`. Any
+difference in step 10 or in step 11's reference hundredth blocks the next size
+and restarts the hold (`docs/design/fast-admission-terminals.md` section 8.1).
+Read the named authorization row and its lease record by primary key at low
+priority; if step 11 is answering settles and the cause is not immediately
+cleared, stop edge settle answers first by clearing
+`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and setting
+`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "Answering settles"),
+then add the cause to the synthetic match corpus before restarting the hold.
 
 ## The control plane's lines
 

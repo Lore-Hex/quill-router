@@ -2613,8 +2613,8 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert f_failed["whole"] and not f_failed["counts"] and f_failed["wrong"] == {"failed": 1}
 
     # Direct API rejections.
-    with pytest.raises(ValueError, match="--size is only for --of heartbeat"):
-        comparison_day.day(lines, "settle", START, end, served, size=True)
+    with pytest.raises(ValueError, match="not supported"):
+        comparison_day.day(lines, "other", START, end, served, size=True)
     with pytest.raises(ValueError, match="after its start"):
         comparison_day.day(lines, "heartbeat", START, START, served, size=True)
     with pytest.raises(ValueError, match="--earlier"):
@@ -2636,7 +2636,6 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert apart_path.read_text(encoding="utf-8") == ""
 
     for bad_argv in (
-        ["--of", "settle", "--size", "--start", start_iso, "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--start", start_iso, "--end", end_iso, "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", start_iso, "--earlier", "1000", "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", end_iso, "--end", start_iso, "--served", str(served_path), str(log_path)],
@@ -2951,3 +2950,386 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
             ])
         assert exc.value.code == 2
         assert "not an RFC 3339 time" in capsys.readouterr().err
+
+
+def _edge_settle_line(
+    at: int,
+    totals: dict[str, int],
+    held_back: dict[str, int] | None = None,
+    *,
+    process: str = "a1",
+    instance: str | None = None,
+    last: int = 0,
+) -> str:
+    """Format one edge settle totals line exactly as fastpath/internal/edge/settle.go writes it."""
+    inst = f"inst-{process}" if instance is None else instance
+    tot_json = json.dumps(totals, separators=(",", ":"), sort_keys=True)
+    tail = (
+        ""
+        if held_back is None
+        else f" held_back={json.dumps(held_back, separators=(',', ':'), sort_keys=True)}"
+    )
+    return (
+        f"{inst} {_iso(at)} fastpath edge settles total: metric=edge_settles "
+        f"process={process} last={last} at_ms={at} totals={tot_json}{tail}\n"
+    )
+
+
+def _settle_size_lines(
+    *,
+    start: int = START,
+    end: int = START + 6 * HOUR,
+    answered_delta: int = 1000,
+    held_same_delta: int = 10,
+    other_same_delta: int = 0,
+    first_open: int = 0,
+    pre_answered: int = 20,
+    pre_held_same: int = 2,
+    extra_totals: dict[str, int] | None = None,
+    extra_held_back: dict[str, int] | None = None,
+    process: str = "a1",
+) -> list[str]:
+    """Build valid step 11 edge_settles totals lines covering [start, end)."""
+    base_totals = {"arrived": pre_answered + pre_held_same, "answered": pre_answered, "same": pre_held_same}
+    base_held = {"same": pre_held_same} if pre_held_same else {}
+
+    first_totals = dict(base_totals)
+    first_totals["arrived"] += first_open
+
+    final_totals = {
+        "answered": pre_answered + answered_delta,
+        "same": pre_held_same + held_same_delta + other_same_delta,
+    }
+    if extra_totals:
+        for word, count in extra_totals.items():
+            final_totals[word] = final_totals.get(word, 0) + count
+    final_totals["arrived"] = sum(final_totals.values())
+
+    final_held = {"same": pre_held_same + held_same_delta}
+    if extra_held_back:
+        for word, count in extra_held_back.items():
+            final_held[word] = final_held.get(word, 0) + count
+    final_held = {k: v for k, v in final_held.items() if v}
+
+    lines = [
+        _edge_settle_line(start - MINUTE, base_totals, base_held, process=process),
+        _edge_settle_line(start + MINUTE, first_totals, base_held, process=process),
+    ]
+    for at in range(start + 5 * MINUTE, end, 5 * MINUTE):
+        lines.append(_edge_settle_line(at, final_totals, final_held, process=process))
+    lines.append(_edge_settle_line(end + MINUTE, final_totals, final_held, process=process))
+    return lines
+
+
+def test_settle_size_and_day_thresholds_normal_words_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--of settle --size counts edge answered settles (>= 1000) and held_back
+    compared settles (>= 10) after subtracting first.open, allows answered and
+    asked.<reason>, handles both sub-day sizes and 24-hour days, and wires CLI
+    argument validation."""
+    end = START + 6 * HOUR
+    lines = _settle_size_lines(
+        start=START,
+        end=end,
+        answered_delta=1000,
+        held_same_delta=10,
+        other_same_delta=250,
+        extra_totals={"asked.not_owner": 4, "asked.already_decided": 2, "passed.not_marked": 15, "passed.settled": 5},
+        extra_held_back={"passed.settled": 3},
+    )
+    served = _served_for(lines, "settle")
+    found, apart = comparison_day.day(lines, "settle", START, end, served, size=True)
+    assert apart == []
+    assert found["of"] == "settle"
+    assert found["size"] is True and found["whole"] is True and found["counts"] is True
+    assert found["served"] == 1000 and found["served_least"] == 1000
+    assert found["held_back_compared"] == 10 and found["held_back_least"] == 10
+    assert found["compared"] == 260
+    assert found["held_back_ends"] == {"passed.settled": 3, "same": 10}
+    assert found["wrong"] == {}
+    assert found["ends"]["answered"] == 1000
+    assert found["ends"]["asked.not_owner"] == 4
+    assert found["ends"]["asked.already_decided"] == 2
+    assert "least" not in found
+
+    # One short of answered threshold fails even when non-answering compared is huge.
+    short_ans = _settle_size_lines(
+        start=START, end=end, answered_delta=999, held_same_delta=10, other_same_delta=5000,
+    )
+    f_short_ans, _ = comparison_day.day(short_ans, "settle", START, end, _served_for(short_ans, "settle"), size=True)
+    assert f_short_ans["whole"] and not f_short_ans["counts"] and f_short_ans["served"] == 999
+
+    # Non-answering workspaces' totals["same"] do not satisfy held_back_compared >= 10.
+    short_held = _settle_size_lines(
+        start=START, end=end, answered_delta=1000, held_same_delta=9, other_same_delta=5000,
+    )
+    f_short_held, _ = comparison_day.day(
+        short_held, "settle", START, end, _served_for(short_held, "settle"), size=True,
+    )
+    assert f_short_held["whole"] and not f_short_held["counts"]
+    assert f_short_held["compared"] == 5009 and f_short_held["held_back_compared"] == 9
+
+    # In-flight requests at the first in-window line are subtracted from both served and held_back_compared.
+    with_open = _settle_size_lines(start=START, end=end, answered_delta=1000, held_same_delta=10, first_open=1)
+    f_open, _ = comparison_day.day(with_open, "settle", START, end, _served_for(with_open, "settle"), size=True)
+    assert f_open["whole"] and not f_open["counts"]
+    assert f_open["served"] == 999 and f_open["held_back_compared"] == 9
+
+    # A quiet node writing totals={} held_back={} does not break a multi-node size.
+    quiet = [
+        _edge_settle_line(START - MINUTE, {}, {}, process="b2"),
+        *(_edge_settle_line(at, {}, {}, process="b2") for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        _edge_settle_line(end + MINUTE, {}, {}, process="b2"),
+    ]
+    both = [*lines, *quiet]
+    f_both, _ = comparison_day.day(both, "settle", START, end, _served_for(both, "settle"), size=True)
+    assert f_both["whole"] and f_both["counts"] and f_both["served"] == 1000 and f_both["held_back_compared"] == 10
+
+    # CLI: sub-day size (--size --end) and full 24-hour day (--size without --end).
+    log_path = tmp_path / "settles_size.log"
+    served_path = _write_served(tmp_path / "settles_size_served.txt", served)
+    apart_path = tmp_path / "settles_apart.txt"
+    log_path.write_text("".join(lines), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "settle", "--size", "--start", _iso(START), "--end", _iso(end),
+        "--served", str(served_path), "--apart", str(apart_path), str(log_path),
+    ]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["counts"] and cli_out["served"] == 1000 and cli_out["held_back_compared"] == 10
+    assert apart_path.read_text(encoding="utf-8") == ""
+
+    day_lines = _settle_size_lines(start=START, end=END, answered_delta=1000, held_same_delta=10)
+    day_log = tmp_path / "settles_day.log"
+    day_served = _write_served(tmp_path / "settles_day_served.txt", _served_for(day_lines, "settle"))
+    day_log.write_text("".join(day_lines), encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "settle", "--size", "--start", _iso(START),
+        "--served", str(day_served), str(day_log),
+    ]) == 0
+    day_out = json.loads(capsys.readouterr().out)
+    assert day_out["counts"]
+    assert day_out["start"] == comparison_day._iso_ms(START)
+    assert day_out["end"] == comparison_day._iso_ms(END)
+
+    # Direct surely_within_held_back for settle sums only same and differs and subtracts first.open.
+    direct = [
+        comparison_day.Line(START + MINUTE, False, {"arrived": 12, "answered": 10, "same": 1}, "inst-a1", {"same": 1}),
+        comparison_day.Line(
+            START + 5 * MINUTE,
+            False,
+            {"arrived": 1024, "answered": 1010, "same": 12, "passed.settled": 2},
+            "inst-a1",
+            {"same": 12, "passed.settled": 2},
+        ),
+    ]
+    assert comparison_day.surely_within_held_back(direct, START, end, of="settle") == 10
+
+    for bad_argv in (
+        ["--of", "settle", "--start", _iso(START), "--end", _iso(end), "--served", str(served_path), str(log_path)],
+        [
+            "--of", "settle", "--size", "--start", _iso(START), "--earlier", "1000",
+            "--served", str(served_path), str(log_path),
+        ],
+        [
+            "--of", "settle", "--size", "--start", _iso(end), "--end", _iso(START),
+            "--served", str(served_path), str(log_path),
+        ],
+    ):
+        with pytest.raises(SystemExit) as bad_cli:
+            comparison_day.main(bad_argv)
+        assert bad_cli.value.code == 2
+
+
+def test_settle_size_wrong_words_and_apart_accounting() -> None:
+    """In --of settle --size, differs, passed.no_rules, and failed.<reason> are
+    still wrong ends, while apart outcomes require numbered fastpath.settle_apart
+    lines and reject unknown apart end words."""
+    end = START + 6 * HOUR
+
+    # passed.no_rules and failed.<reason> fail counts even with thresholds met.
+    for word, need_apart in (
+        ("passed.no_rules", False),
+        ("failed.row_unread", True),
+        ("failed.panic", True),
+    ):
+        lines = _settle_size_lines(
+            start=START, end=end, answered_delta=1000, held_same_delta=10, extra_totals={word: 1},
+        )
+        if need_apart:
+            lines.append(_apart(1, word, "gwa-fail-1", of="settle"))
+        found, apart = comparison_day.day(lines, "settle", START, end, _served_for(lines, "settle"), size=True)
+        assert found["whole"] and not found["counts"], (word, found)
+        assert found["wrong"] == {word: 1}, word
+        if need_apart:
+            assert apart == ["gwa-fail-1"]
+
+    # A difference in held_back (with matching totals and settle_differs line) fails counts.
+    diff_lines = _settle_size_lines(
+        start=START,
+        end=end,
+        answered_delta=1000,
+        held_same_delta=10,
+        extra_totals={"differs": 1},
+        extra_held_back={"differs": 1},
+    )
+    diff_lines.append(_diff("gwa-diff-1", of="settle", at=START + 3 * MINUTE))
+    f_diff, _ = comparison_day.day(diff_lines, "settle", START, end, _served_for(diff_lines, "settle"), size=True)
+    assert f_diff["whole"] and not f_diff["counts"]
+    assert f_diff["wrong"] == {"differs": 1}
+    assert f_diff["held_back_ends"] == {"differs": 1, "same": 10}
+
+    # Normal apart outcomes (undecided, gap.ticket_form) pass when numbered lines exist and fail if missing.
+    apart_lines = _settle_size_lines(
+        start=START,
+        end=end,
+        answered_delta=1000,
+        held_same_delta=10,
+        extra_totals={"undecided": 1, "gap.ticket_form": 1},
+    )
+    missing_apart, _ = comparison_day.day(
+        apart_lines, "settle", START, end, _served_for(apart_lines, "settle"), size=True,
+    )
+    assert not missing_apart["whole"] and not missing_apart["counts"]
+
+    complete_apart = [
+        *apart_lines,
+        _apart(1, "undecided", "gwa-u-1", of="settle"),
+        _apart(1, "gap.ticket_form", "gwa-g-1", of="settle"),
+    ]
+    ok_apart, auths = comparison_day.day(
+        complete_apart, "settle", START, end, _served_for(complete_apart, "settle"), size=True,
+    )
+    assert ok_apart["whole"] and ok_apart["counts"]
+    assert auths == ["gwa-g-1", "gwa-u-1"]
+    assert ok_apart["apart"] == 2
+
+    # Unknown settle_apart end words fail closed.
+    for bad_end in ("passed.no_row", "gap", "undecided.extra", "failedd"):
+        bad_lines = [*complete_apart, _apart(1, bad_end, "gwa-bad", of="settle")]
+        f_bad, _ = comparison_day.day(bad_lines, "settle", START, end, _served_for(complete_apart, "settle"), size=True)
+        assert not f_bad["whole"] and not f_bad["counts"], bad_end
+        assert any("unknown settle apart end" in fault for fault in f_bad["first_of_them"]), (bad_end, f_bad)
+
+
+def test_settle_size_held_back_and_vocabulary_fail_closed() -> None:
+    """In --of settle --size, missing, malformed, disallowed, impossible,
+    non-monotonic, or step-exceeding held_back entries and unknown totals words
+    all fail closed."""
+    end = START + 6 * HOUR
+    good = _settle_size_lines(start=START, end=end, answered_delta=1000, held_same_delta=10)
+    served = _served_for(good, "settle")
+
+    # 1. Missing held_back= on an edge_settles totals line is a fault.
+    no_hb = list(good)
+    no_hb[1] = _edge_settle_line(START + MINUTE, {"arrived": 22, "answered": 20, "same": 2}, None)
+    f_no_hb, _ = comparison_day.day(no_hb, "settle", START, end, served, size=True)
+    assert not f_no_hb["whole"] and not f_no_hb["counts"]
+    assert any("has no held_back" in f for f in f_no_hb["first_of_them"])
+
+    # 2. Invalid JSON, duplicate keys, negative, and boolean held_back values fail closed.
+    for bad_raw, needle in (
+        ("{bad}", "not valid JSON"),
+        ('{"same":1,"same":2}', "duplicate keys"),
+        ('{"same":-1}', "not a whole number"),
+        ('{"same":true}', "not a whole number"),
+    ):
+        bad_line = (
+            f"inst-a1 {_iso(START + 2 * MINUTE)} fastpath edge settles total: metric=edge_settles "
+            f'process=a1 last=0 at_ms={START + 2 * MINUTE} totals={{"arrived":25,"answered":20,"same":5}} '
+            f"held_back={bad_raw}\n"
+        )
+        found, _ = comparison_day.day([*good, bad_line], "settle", START, end, served, size=True)
+        assert not found["whole"] and not found["counts"], bad_raw
+        assert any(needle in f for f in found["first_of_them"]), (bad_raw, found["first_of_them"])
+
+    # 3. Disallowed words in held_back (arrived, answered, asked.*, heartbeat key, unknown) fail closed.
+    for bad_hb_word in ("arrived", "answered", "asked.not_owner", "same@2026-12-23T05", "failedd", "passed"):
+        bad_line = _edge_settle_line(
+            START + 2 * MINUTE,
+            {"arrived": 30, "answered": 20, "same": 5, "asked.not_owner": 5},
+            {bad_hb_word: 1},
+        )
+        found, _ = comparison_day.day([*good, bad_line], "settle", START, end, served, size=True)
+        assert not found["whole"] and not found["counts"], bad_hb_word
+        assert any("not a held-back settle outcome" in f for f in found["first_of_them"]), bad_hb_word
+
+    # 4. Unknown words in totals (typos, bare prefixes, dotted plain words) fail closed.
+    for bad_tot_word in ("failedd", "asked", "failed", "passed", "gap", "answered.x", "same.y"):
+        bad_line = _edge_settle_line(
+            START + 2 * MINUTE,
+            {"arrived": 25, "answered": 20, "same": 4, bad_tot_word: 1},
+            {"same": 2},
+        )
+        found, _ = comparison_day.day([*good, bad_line], "settle", START, end, served, size=True)
+        assert not found["whole"] and not found["counts"], bad_tot_word
+        assert any("unknown settle word" in f for f in found["first_of_them"]), bad_tot_word
+
+    # 5. Cumulative held_back[word] > totals[word] fails closed.
+    over_line = _edge_settle_line(
+        START + 2 * MINUTE,
+        {"arrived": 25, "answered": 20, "same": 5},
+        {"same": 6},
+    )
+    f_over, _ = comparison_day.day([*good, over_line], "settle", START, end, served, size=True)
+    assert not f_over["whole"] and not f_over["counts"]
+    assert any("impossible held_back" in f for f in f_over["first_of_them"])
+
+    # 6. Decreasing held_back between consecutive lines fails closed.
+    t0 = {"arrived": 30, "answered": 20, "same": 10}
+    t1 = {"arrived": 1040, "answered": 1020, "same": 20}
+    dec_lines = [
+        _edge_settle_line(START - MINUTE, t0, {"same": 5}),
+        _edge_settle_line(START + MINUTE, t0, {"same": 4}),
+        *(_edge_settle_line(at, t1, {"same": 15}) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        _edge_settle_line(end + MINUTE, t1, {"same": 15}),
+    ]
+    f_dec, _ = comparison_day.day(dec_lines, "settle", START, end, _served_for(dec_lines, "settle"), size=True)
+    assert not f_dec["whole"] and not f_dec["counts"]
+    assert any("counts less held_back" in f for f in f_dec["first_of_them"])
+
+    # 7. Per-step held_back increment exceeding totals increment (even when cumulative <= totals) fails closed.
+    step_lines = [
+        _edge_settle_line(START - MINUTE, {"arrived": 30, "answered": 20, "same": 10}, {"same": 2}),
+        _edge_settle_line(START + MINUTE, {"arrived": 31, "answered": 20, "same": 11}, {"same": 4}),
+        *(
+            _edge_settle_line(at, {"arrived": 1041, "answered": 1020, "same": 21}, {"same": 14})
+            for at in range(START + 5 * MINUTE, end, 5 * MINUTE)
+        ),
+        _edge_settle_line(end + MINUTE, {"arrived": 1041, "answered": 1020, "same": 21}, {"same": 14}),
+    ]
+    f_step, _ = comparison_day.day(step_lines, "settle", START, end, _served_for(step_lines, "settle"), size=True)
+    assert not f_step["whole"] and not f_step["counts"]
+    assert any("held_back increment for same" in f for f in f_step["first_of_them"])
+
+    # Same per-step check for non-compared held_back words (e.g. passed.settled).
+    step_passed = [
+        _edge_settle_line(
+            START - MINUTE,
+            {"arrived": 35, "answered": 20, "same": 10, "passed.settled": 5},
+            {"same": 2, "passed.settled": 1},
+        ),
+        _edge_settle_line(
+            START + MINUTE,
+            {"arrived": 36, "answered": 20, "same": 10, "passed.settled": 6},
+            {"same": 2, "passed.settled": 3},
+        ),
+        *(
+            _edge_settle_line(
+                at,
+                {"arrived": 1046, "answered": 1020, "same": 20, "passed.settled": 6},
+                {"same": 12, "passed.settled": 3},
+            )
+            for at in range(START + 5 * MINUTE, end, 5 * MINUTE)
+        ),
+        _edge_settle_line(
+            end + MINUTE,
+            {"arrived": 1046, "answered": 1020, "same": 20, "passed.settled": 6},
+            {"same": 12, "passed.settled": 3},
+        ),
+    ]
+    f_step_p, _ = comparison_day.day(
+        step_passed, "settle", START, end, _served_for(step_passed, "settle"), size=True,
+    )
+    assert not f_step_p["whole"] and not f_step_p["counts"]
+    assert any("held_back increment for passed.settled" in f for f in f_step_p["first_of_them"])

@@ -1614,9 +1614,10 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         # With each command, the files that its block's own read writes, and what the block sets for the shell.
         made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
         asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
-    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 8
+    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 10
     assert sorted(command.split()[0] for command in commands) == [
-        "age", "heartbeat-apart", "heartbeat-apart", "held-back", "waiting", "windows", "windows", "windows",
+        "age", "heartbeat-apart", "heartbeat-apart", "held-back",
+        "settle-apart", "settle-apart", "waiting", "windows", "windows", "windows",
     ]
     empty = tmp_path / "nothing"
     empty.write_text("", encoding="utf-8")
@@ -1629,13 +1630,14 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         "age": (2, "refused: the answer: not JSON\n"),
         "waiting": (2, "refused: the first read: not JSON\n"),
         "heartbeat-apart": (2, "refused: comparison: not JSON\n"),
+        "settle-apart": (2, "refused: comparison: not JSON\n"),
     }
     # The files that the runbook's reads write, by the redirection that writes each (plus
     # apart.txt written by comparison_day.py --apart).
     written = set(re.findall(rf"> ({A_FILE})(?= \\\n|\n)", runbook))
     assert written == {
         "held.txt", "age.json", "closeoff-1.json", "windows.txt",
-        "hb-comparison.json", "apart-auths-1.json", "apart-winners-1.json",
+        "hb-comparison.json", "settle-comparison.json", "apart-auths-1.json", "apart-winners-1.json",
     }, written
     apart_written = set(re.findall(rf"--apart ({A_FILE})", runbook))
     assert apart_written == {"apart.txt"}, apart_written
@@ -1648,7 +1650,7 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         words = [sets[word[1:]] if word.startswith("$") else word for word in as_written]
         assert not any("$" in word for word in words) and (words != as_written) == bool(sets), as_written
         files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
-        if words[0] == "heartbeat-apart":
+        if words[0] in {"heartbeat-apart", "settle-apart"}:
             assert files and all(words[i - 1] in {"--comparison", "--apart", "--auths", "--winners"} for i in files), words
         else:
             assert files and files == list(range(len(words) - len(files), len(words))), words
@@ -1716,6 +1718,7 @@ READS = {
     "age": ["age.json"],
     "waiting": ["closeoff-1.json", "closeoff-1.json"],
     "heartbeat-apart": ["hb-comparison.json", "apart.txt", "apart-auths-1.json", "apart-winners-1.json"],
+    "settle-apart": ["settle-comparison.json", "apart.txt", "apart-auths-1.json", "apart-winners-1.json"],
 }
 
 
@@ -1723,7 +1726,7 @@ def _reads_its_own(words: list[str], made: list[str]) -> bool:
     """Whether a reader's command uses the files of its own kind's read, those and in that
     order, and, where its block makes a file, in that one."""
     files = READS[words[0]]
-    if words[0] == "heartbeat-apart":
+    if words[0] in {"heartbeat-apart", "settle-apart"}:
         named = [word for word in words if word.endswith((".txt", ".json"))]
         return named == files and (not made or set(made) <= set(files))
     return words[-len(files):] == files and (not made or set(made) == set(files))
@@ -8893,3 +8896,294 @@ def test_all_boundary_commands_share_exact_rfc3339_grammar(
         "--comparison", str(comp_file), "--apart", str(apart_file),
     ]) == 0
     capsys.readouterr()
+
+
+def test_settle_apart_passes_for_empty_stream_non_stream_edge_origin_and_closed_leases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """settle-apart is the settle twin of heartbeat-apart: it binds to an
+    --of settle comparison result, accepts both stream (s=true) and non-stream
+    (s omitted) envelopes, allows edge-origin settle winners, drain zero reaps
+    for non-stream holds, owner snapshot reaps for streams, and unlisted
+    auditor-closed releases, and round-trips with comparison_day --of settle --size."""
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    comp_settle = tmp_path / "settle-comp0.json"
+    comp_settle.write_text(_comparison_json([], of="settle"), encoding="utf-8")
+    comp_hb = tmp_path / "hb-comp0.json"
+    comp_hb.write_text(_comparison_json([], of="heartbeat"), encoding="utf-8")
+
+    # Empty settle apart passes; cross-wired heartbeat/settle comparison JSON is refused.
+    assert close_off.main([
+        "settle-apart", "--start", _DEFAULT_COMP_START, "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_settle), "--apart", str(empty),
+    ]) == 0
+    out_empty = json.loads(capsys.readouterr().out)
+    assert out_empty["apart"] == 0 and out_empty["faults"] == []
+    assert out_empty["start"] == _DEFAULT_COMP_START and out_empty["end"] == _DEFAULT_COMP_END
+
+    assert close_off.main([
+        "settle-apart", "--start", _DEFAULT_COMP_START, "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_hb), "--apart", str(empty),
+    ]) == 2
+    assert "not a settle comparison result" in capsys.readouterr().err
+
+    assert close_off.main([
+        "heartbeat-apart", "--start", _DEFAULT_COMP_START, "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_settle), "--apart", str(empty),
+    ]) == 2
+    assert "not a heartbeat comparison result" in capsys.readouterr().err
+
+    lease_w = _make_b64_id(b"s-lease-win---01")
+    lease_d = _make_b64_id(b"s-lease-drain-02")
+    lease_c = _make_b64_id(b"s-lease-close-03")
+    eol_env = "2026-12-28T12:00:00.123456789Z"
+    eol_row = "2026-12-28T12:00:00.123456Z"
+    done_ok = "2026-12-28T12:15:00.123456789Z"
+    expiry_open = "2026-12-28T12:05:00.500000000Z"
+    expiry_closed = "2026-12-28T10:00:00.500000000Z"
+    closed_ok = "2026-12-28T12:31:00.500000000Z"
+
+    # 1. Non-stream marked settle with winning origin "edge".
+    la_edge = "gwa-" + lease_w + _make_b64_id(b"nonstream-edge01")
+    env_edge = _make_envelope(
+        la_edge, "ws-alpha", lease_w, eol_env,
+        omit={"s"},
+        admission=_row_admission("gwa-1-edge", "ws-alpha"),
+    )
+    edge_work = {
+        "v": 1,
+        "est": 1000,
+        "digest": _b64std(_SAMPLE_DIGEST),
+        "origin": "edge",
+        "began": "2026-12-28T11:50:00Z",
+        "acked": "2026-12-28T11:50:01Z",
+    }
+    win_edge = {"a": la_edge, "kind": "settle", "charge": 420, "record_id": "o1", "work": edge_work}
+
+    # 2. Stream marked settle (settle,hb) with owner snapshot reap.
+    la_stream = "gwa-" + lease_w + _make_b64_id(b"stream-reap---02")
+    env_stream = _make_envelope(
+        la_stream, "ws-alpha", lease_w, eol_env,
+        stream=True,
+        admission=_row_admission("gwa-2-stream", "ws-alpha"),
+    )
+    win_stream = _owner_reap_winner(
+        la_stream, charge=100, estimate=1000, record_id="o5", snap=2, counts=_SAMPLE_COUNTS,
+    )
+
+    # 3. Non-stream marked settle with drain zero reap on a listed draining lease.
+    la_zero = "gwa-" + lease_d + _make_b64_id(b"nonstream-zero03")
+    env_zero = _make_envelope(
+        la_zero, "ws-alpha", lease_d, eol_env,
+        omit={"s"},
+        admission=_row_admission("gwa-3-zero", "ws-alpha"),
+    )
+    win_zero, zero_money = _drain_reap_winner(la_zero, charge=0, estimate=1000)
+
+    # 4. Non-stream marked settle released by an unlisted auditor-closed lease.
+    la_closed = "gwa-" + lease_c + _make_b64_id(b"nonstream-clsd04")
+    env_closed = _make_envelope(
+        la_closed, "ws-alpha", lease_c, eol_env,
+        omit={"s"},
+        admission=_row_admission("gwa-4-closed", "ws-alpha"),
+    )
+
+    apart_ids = ["gwa-1-edge", "gwa-2-stream", "gwa-3-zero", "gwa-4-closed"]
+    auth_rows = [
+        _auth_row("gwa-1-edge", "ws-alpha", lease_w, env_edge, eol_row, "open", None, expiry_open, None, "2", lease_mark="settle", payload_lease_mark="settle"),
+        _auth_row("gwa-2-stream", "ws-alpha", lease_w, env_stream, eol_row, "open", None, expiry_open, None, "2", lease_mark="settle,hb", payload_lease_mark="settle,hb"),
+        _auth_row("gwa-3-zero", "ws-alpha", lease_d, env_zero, eol_row, "draining", None, expiry_closed, None, "2", lease_mark="settle", payload_lease_mark="settle"),
+        _auth_row("gwa-4-closed", "ws-alpha", lease_c, env_closed, eol_row, "closed", "auditor", expiry_closed, closed_ok, "2", lease_mark="settle", payload_lease_mark="settle"),
+    ]
+    winner_rows = [
+        _pack_row("ws-alpha", lease_w, "open", None, expiry_open, None, "2", "2", "1", "1", _pack_bytes([win_edge]), done_ok),
+        _pack_row("ws-alpha", lease_w, "open", None, expiry_open, None, "2", "2", "2", "1", _pack_bytes([win_stream]), done_ok),
+        _pack_row("ws-alpha", lease_d, "draining", None, expiry_closed, None, "2", "2", "1", "0", _pack_bytes([]), "2026-12-28T11:59:00Z", holds_listed_seq="6", drain_auth_count="1"),
+        _pack_row("ws-alpha", lease_d, "draining", None, expiry_closed, None, "2", "2", "2", "1", _pack_bytes([win_zero]), done_ok, holds_listed_seq="6", drain_auth_count="1"),
+        _drain_reap_row("ws-alpha", lease_d, la_zero, money=zero_money),
+        _drain_auth_row("ws-alpha", lease_d, la_zero),
+        _pack_row("ws-alpha", lease_c, "closed", "auditor", expiry_closed, closed_ok, "2", "1", "1", "0", _pack_bytes([]), "2026-12-28T12:00:00Z"),
+    ]
+
+    comp_path = tmp_path / "settle-comparison.json"
+    apart_path = tmp_path / "apart.txt"
+    auths_path = tmp_path / "apart-auths-1.json"
+    winners_path = tmp_path / "apart-winners-1.json"
+    comp_path.write_text(_comparison_json(apart_ids, of="settle"), encoding="utf-8")
+    apart_path.write_text("".join(f"{one}\n" for one in apart_ids), encoding="utf-8")
+    auths_path.write_text(_result_set(close_off.APART_AUTH_COLUMNS, auth_rows), encoding="utf-8")
+    winners_path.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows), encoding="utf-8")
+
+    assert close_off.main([
+        "settle-apart", "--start", _DEFAULT_COMP_START, "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_path), "--apart", str(apart_path),
+        "--auths", str(auths_path), "--winners", str(winners_path),
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["apart"] == 4 and out["winners"] == 3 and out["closed_released"] == 1
+    assert out["faults"] == []
+    # No authorization id leaks into the printed summary.
+    for aid in apart_ids:
+        assert aid not in json.dumps(out)
+
+    # Round-trip from real comparison_day.main --of settle --size into close_off.main settle-apart.
+    s_ms = comparison_day.milliseconds("2026-12-28T10:30:00Z")
+    e_ms = comparison_day.milliseconds("2026-12-28T16:30:00Z")
+    t0 = json.dumps({"arrived": 10, "answered": 10}, separators=(",", ":"))
+    t1 = json.dumps({"arrived": 1021, "answered": 1010, "same": 10, "undecided": 1}, separators=(",", ":"))
+    hb1 = json.dumps({"same": 10}, separators=(",", ":"))
+    log_lines = [
+        f"node-1 {comparison_day._iso_ms(s_ms - 60_000)} fastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms={s_ms - 60_000} totals={t0} held_back={{}}\n",
+        f"node-1 {comparison_day._iso_ms(s_ms + 60_000)} fastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms={s_ms + 60_000} totals={t0} held_back={{}}\n",
+        f"node-1 {comparison_day._iso_ms(s_ms + 3 * 60_000)} fastpath.settle_apart process=a1 end=undecided number=1 authorization_id=gwa-1-edge\n",
+        *(
+            f"node-1 {comparison_day._iso_ms(at)} fastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms={at} totals={t1} held_back={hb1}\n"
+            for at in range(s_ms + 5 * 60_000, e_ms, 5 * 60_000)
+        ),
+        f"node-1 {comparison_day._iso_ms(e_ms + 60_000)} fastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms={e_ms + 60_000} totals={t1} held_back={hb1}\n",
+    ]
+    rt_log = tmp_path / "rt-settles.log"
+    rt_served = tmp_path / "rt-served.txt"
+    rt_apart = tmp_path / "rt-apart.txt"
+    rt_comp = tmp_path / "rt-comp.json"
+    rt_log.write_text("".join(log_lines), encoding="utf-8")
+    rt_served.write_text(f"node-1 {comparison_day._iso_ms(s_ms + 5 * 60_000)}\n", encoding="utf-8")
+    assert comparison_day.main([
+        "--of", "settle", "--size",
+        "--start", "2026-12-28T10:30:00Z", "--end", "2026-12-28T16:30:00Z",
+        "--served", str(rt_served), "--apart", str(rt_apart), str(rt_log),
+    ]) == 0
+    rt_comp.write_text(capsys.readouterr().out, encoding="utf-8")
+
+    rt_auths = tmp_path / "rt-auths.json"
+    rt_winners = tmp_path / "rt-winners.json"
+    rt_auths.write_text(_result_set(close_off.APART_AUTH_COLUMNS, [auth_rows[0]]), encoding="utf-8")
+    rt_winners.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows[:2]), encoding="utf-8")
+    assert close_off.main([
+        "settle-apart", "--start", "2026-12-28T10:30:00Z", "--end", "2026-12-28T16:30:00Z",
+        "--comparison", str(rt_comp), "--apart", str(rt_apart),
+        "--auths", str(rt_auths), "--winners", str(rt_winners),
+    ]) == 0
+    rt_out = json.loads(capsys.readouterr().out)
+    assert rt_out["apart"] == 1 and rt_out["winners"] == 1 and rt_out["faults"] == []
+
+
+def test_settle_apart_rejects_bad_non_stream_envelopes_reaps_and_unnamed_apart(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """settle-apart refuses explicit s=false, non-stream settle,hb marks,
+    snapshot reaps on non-stream authorizations (completed or pending), and
+    unnamed '-' apart entries, while heartbeat-apart continues to reject
+    non-stream envelopes."""
+    lease_w = _make_b64_id(b"s-bad-lease---01")
+    lease_d = _make_b64_id(b"s-bad-drain---02")
+    eol_env = "2026-12-28T12:00:00.123456789Z"
+    eol_row = "2026-12-28T12:00:00.123456Z"
+    done_ok = "2026-12-28T12:15:00.123456789Z"
+    expiry_open = "2026-12-28T12:05:00.500000000Z"
+    expiry_drain = "2026-12-28T10:00:00.500000000Z"
+
+    def run_case(
+        apart_ids: list[str],
+        auth_rows: list[list[Any]],
+        winner_rows: list[list[Any]],
+        *,
+        command: str = "settle-apart",
+        of: str = "settle",
+    ) -> tuple[int, str, str]:
+        comp_p = tmp_path / "c.json"
+        apart_p = tmp_path / "a.txt"
+        auths_p = tmp_path / "au.json"
+        win_p = tmp_path / "w.json"
+        comp_p.write_text(_comparison_json(apart_ids, of=of), encoding="utf-8")
+        apart_p.write_text("".join(f"{one}\n" for one in apart_ids), encoding="utf-8")
+        auths_p.write_text(_result_set(close_off.APART_AUTH_COLUMNS, auth_rows), encoding="utf-8")
+        win_p.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows), encoding="utf-8")
+        code = close_off.main([
+            command, "--start", _DEFAULT_COMP_START, "--end", _DEFAULT_COMP_END,
+            "--comparison", str(comp_p), "--apart", str(apart_p),
+            "--auths", str(auths_p), "--winners", str(win_p),
+        ])
+        cap = capsys.readouterr()
+        return code, cap.out, cap.err
+
+    la_1 = "gwa-" + lease_w + _make_b64_id(b"bad-case-auth-01")
+    win_settle = {"a": la_1, "kind": "settle", "charge": 100, "record_id": "o1", "work": _settle_work()}
+    base_pack = [_pack_row("ws-alpha", lease_w, "open", None, expiry_open, None, "1", "1", "1", "1", _pack_bytes([win_settle]), done_ok)]
+
+    # 1. Explicit s=false is non-canonical in Go frontdoor.Open and fails bad_envelope.
+    env_false = _make_envelope(la_1, "ws-alpha", lease_w, eol_env, stream=False, admission=_row_admission("gwa-f", "ws-alpha"))
+    code, out, _ = run_case(
+        ["gwa-f"],
+        [_auth_row("gwa-f", "ws-alpha", lease_w, env_false, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle", payload_lease_mark="settle")],
+        base_pack,
+    )
+    assert code == 1 and json.loads(out)["bad_envelope"] == 1
+
+    # 2. Non-stream envelope (s omitted) with lease_mark="settle,hb" fails bad_envelope.
+    env_ns = _make_envelope(la_1, "ws-alpha", lease_w, eol_env, omit={"s"}, admission=_row_admission("gwa-hb", "ws-alpha"))
+    code, out, _ = run_case(
+        ["gwa-hb"],
+        [_auth_row("gwa-hb", "ws-alpha", lease_w, env_ns, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle,hb", payload_lease_mark="settle,hb")],
+        base_pack,
+    )
+    assert code == 1 and json.loads(out)["bad_envelope"] == 1
+
+    # 3. heartbeat-apart still rejects a non-stream envelope (s omitted).
+    env_ns_ok = _make_envelope(la_1, "ws-alpha", lease_w, eol_env, omit={"s"}, admission=_row_admission("gwa-ns", "ws-alpha"))
+    code, out, _ = run_case(
+        ["gwa-ns"],
+        [_auth_row("gwa-ns", "ws-alpha", lease_w, env_ns_ok, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle", payload_lease_mark="settle")],
+        base_pack,
+        command="heartbeat-apart",
+        of="heartbeat",
+    )
+    assert code == 1 and json.loads(out)["bad_envelope"] == 1
+
+    # 4. Non-stream authorization with owner snapshot reap fails bad_reap.
+    win_owner_reap = _owner_reap_winner(la_1, charge=100, estimate=1000, record_id="o5", snap=2, counts=_SAMPLE_COUNTS)
+    reap_pack = [_pack_row("ws-alpha", lease_w, "open", None, expiry_open, None, "1", "1", "1", "1", _pack_bytes([win_owner_reap]), done_ok)]
+    code, out, _ = run_case(
+        ["gwa-ns"],
+        [_auth_row("gwa-ns", "ws-alpha", lease_w, env_ns_ok, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle", payload_lease_mark="settle")],
+        reap_pack,
+    )
+    assert code == 1 and json.loads(out)["bad_reap"] == 1
+
+    # 5. Non-stream authorization with pending owner snapshot reap is refused (exit 2).
+    pending_reap_pack = [_pack_row("ws-alpha", lease_w, "open", None, expiry_open, None, "1", "1", "1", "1", _pack_bytes([win_owner_reap]), None)]
+    code, _, err = run_case(
+        ["gwa-ns"],
+        [_auth_row("gwa-ns", "ws-alpha", lease_w, env_ns_ok, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle", payload_lease_mark="settle")],
+        pending_reap_pack,
+    )
+    assert code == 2 and "non-stream authorization cannot have a snapshot reap" in err
+
+    # 6. Non-stream authorization with drain snapshot reap (snap=2) fails bad_reap.
+    la_d = "gwa-" + lease_d + _make_b64_id(b"bad-drain-snap02")
+    env_ns_d = _make_envelope(la_d, "ws-alpha", lease_d, eol_env, omit={"s"}, admission=_row_admission("gwa-ds", "ws-alpha"))
+    win_drain_snap, snap_money = _drain_reap_winner(
+        la_d, charge=100, estimate=1000, snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test",
+    )
+    drain_snap_rows = [
+        _pack_row("ws-alpha", lease_d, "draining", None, expiry_drain, None, "2", "2", "1", "0", _pack_bytes([]), "2026-12-28T11:59:00Z", holds_listed_seq="6", drain_auth_count="1"),
+        _pack_row("ws-alpha", lease_d, "draining", None, expiry_drain, None, "2", "2", "2", "1", _pack_bytes([win_drain_snap]), done_ok, holds_listed_seq="6", drain_auth_count="1"),
+        _drain_reap_row("ws-alpha", lease_d, la_d, charge="100", money=snap_money, snapshot_owner_seq="2"),
+        _drain_auth_row("ws-alpha", lease_d, la_d),
+    ]
+    code, out, _ = run_case(
+        ["gwa-ds"],
+        [_auth_row("gwa-ds", "ws-alpha", lease_d, env_ns_d, eol_row, "draining", None, expiry_drain, None, "2", lease_mark="settle", payload_lease_mark="settle")],
+        drain_snap_rows,
+    )
+    assert code == 1 and json.loads(out)["bad_reap"] == 1
+
+    # 7. Unnamed '-' apart entry always fails missing_auth even if a forged '-' row appears in auths.
+    env_dash = _make_envelope(la_1, "ws-alpha", lease_w, eol_env, omit={"s"}, admission=_row_admission("-", "ws-alpha"))
+    code, out, _ = run_case(
+        ["-"],
+        [_auth_row("-", "ws-alpha", lease_w, env_dash, eol_row, "open", None, expiry_open, None, "1", lease_mark="settle", payload_lease_mark="settle")],
+        base_pack,
+    )
+    assert code == 1 and json.loads(out)["missing_auth"] == 1

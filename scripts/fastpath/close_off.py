@@ -8,6 +8,7 @@ docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
     close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
     close_off.py held-back --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
+    close_off.py settle-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
 `age` reads Cloud Monitoring's answer for the `auditor` subscription's
 `oldest_unacked_message_age` in the given project (production by default), and
@@ -69,6 +70,15 @@ winner as released from an auditor-closed lease between 2 hours 21 minutes and
 `--format=json` answers for the authorizations and their leases' winners,
 refuses incomplete or contradictory answers (exit 2), and prints counts with no
 ids.
+
+`settle-apart` is the settle twin of `heartbeat-apart`, checking settles
+counted apart by `comparison_day.py --of settle --size --apart` (or
+`--of settle --apart`: undecided, unanswered, lost, expired, no_verdict, gap.*,
+failed.*) with the same lease, pack, drain, and timing rules. Because settles
+cover both streams and non-stream requests, `settle-apart` accepts envelopes
+with `"s": true` or with `"s"` omitted, refuses `"s": false`, forbids the
+`"settle,hb"` mark and snapshot reaps on non-stream authorizations, and counts
+an unnamed apart entry (`-`) as a missing authorization.
 """
 
 from __future__ import annotations
@@ -295,7 +305,8 @@ APART_WINNER_COLUMNS = (
     ("cause", "STRING"),
 )
 _ENVELOPE_KEYS = ("a", "w", "l", "o", "e", "s", "eol", "r")
-_ENVELOPE_REQUIRED = frozenset({"a", "w", "l", "o", "e", "s", "eol"})
+_ENVELOPE_BASE_REQUIRED = frozenset({"a", "w", "l", "o", "e", "eol"})
+_ENVELOPE_REQUIRED = _ENVELOPE_BASE_REQUIRED | {"s"}
 _ENVELOPE_ALLOWED = _ENVELOPE_REQUIRED | {"r"}
 _ADMISSION_HEX = re.compile(r"[0-9a-f]{64}")
 _DRAIN_SETTLE_ID = re.compile(r"settle-[0-9a-f]{32}")
@@ -1591,6 +1602,8 @@ def _valid_reap_winner(
     spend_ceiling: int,
     winner: Mapping[str, Any],
     drain_reaps: Mapping[tuple[str, str, str, str], Mapping[str, Any]],
+    *,
+    is_stream: bool = True,
 ) -> bool:
     """Validate a reap winner against fastpath/internal/store/records.go
     parseWinnerReapSnapshot, fastpath/internal/record/record.go charge bounds,
@@ -1612,6 +1625,12 @@ def _valid_reap_winner(
     if work.snap is not None and work.snap <= 0:
         return False
     snap_seq = work.snap or 0
+    if not is_stream and (
+        not winner["from_drain"]
+        or snap_seq > 0
+        or any(k in work.keys for k in _HEARTBEAT_WORK_KEYS)
+    ):
+        return False
     if (work.counts is not None) != (work.endpoint is not None):
         return False
     has_snapshot = False
@@ -1679,11 +1698,13 @@ def _valid_reap_winner(
     return has_snapshot
 
 
-def _decode_envelope(
+def _decode_envelope_details(
     raw: str,
-) -> tuple[str, str, str, tuple[dt.datetime, int], int, str | None] | None:
-    """Decode the v1 stream envelope's unsealed middle JSON and validate all
-    required fields and invariants (fastpath/internal/frontdoor/envelope.go)."""
+    *,
+    require_stream: bool = True,
+) -> tuple[str, str, str, tuple[dt.datetime, int], int, str | None, bool] | None:
+    """Decode the v1 envelope's unsealed middle JSON and validate all required
+    fields and invariants (fastpath/internal/frontdoor/envelope.go)."""
     parts = raw.split(".")
     if len(parts) != 3 or parts[0] != "v1":
         return None
@@ -1694,7 +1715,8 @@ def _decode_envelope(
     if fields is None:
         return None
     keys = set(fields)
-    if not (_ENVELOPE_REQUIRED <= keys <= _ENVELOPE_ALLOWED):
+    required = _ENVELOPE_REQUIRED if require_stream else _ENVELOPE_BASE_REQUIRED
+    if not (required <= keys <= _ENVELOPE_ALLOWED):
         return None
     lease_auth = _decode_strict_string(fields["a"])
     workspace = _decode_strict_string(fields["w"])
@@ -1703,8 +1725,11 @@ def _decode_envelope(
     estimate = _parse_strict_uint63(fields["e"])
     if not (lease_auth and workspace and lease and owner) or estimate is None:
         return None
-    if fields["s"].strip(_JSON_WS) != b"true":
-        return None
+    is_stream = False
+    if "s" in fields:
+        if fields["s"].strip(_JSON_WS) != b"true":
+            return None
+        is_stream = True
     eol = _decode_utc_rfc3339(fields["eol"])
     if eol is None or fields["eol"] != f'"{_moment_str(eol)}"'.encode("ascii"):
         return None
@@ -1718,6 +1743,17 @@ def _decode_envelope(
         admission = admission_raw
     if _lease_of_auth_id(lease_auth) != lease:
         return None
+    return lease_auth, workspace, lease, eol, estimate, admission, is_stream
+
+
+def _decode_envelope(
+    raw: str,
+) -> tuple[str, str, str, tuple[dt.datetime, int], int, str | None] | None:
+    """Decode a v1 stream envelope (requiring s=true)."""
+    decoded = _decode_envelope_details(raw, require_stream=True)
+    if decoded is None:
+        return None
+    lease_auth, workspace, lease, eol, estimate, admission, _is_stream = decoded
     return lease_auth, workspace, lease, eol, estimate, admission
 
 
@@ -1727,17 +1763,19 @@ def _moment_str(when: tuple[dt.datetime, int]) -> str:
     return f"{sec:%Y-%m-%dT%H:%M:%S}{fraction}Z"
 
 
-def read_heartbeat_comparison(
+def read_apart_comparison(
     text: str,
     what: str = "comparison",
+    *,
+    expected_of: str,
 ) -> tuple[int, str, tuple[dt.datetime, int], tuple[dt.datetime, int]]:
-    """Read the successful comparison_day.py --of heartbeat JSON output and
+    """Read a successful comparison_day.py JSON output for `expected_of` and
     return (apart_count, apart_sha256, start, end)."""
     data = _json(text, what)
     if not isinstance(data, dict):
         raise Refused(f"{what}: not a JSON object")
-    if data.get("of") != "heartbeat":
-        raise Refused(f"{what}: not a heartbeat comparison result")
+    if data.get("of") != expected_of:
+        raise Refused(f"{what}: not a {expected_of} comparison result")
     if data.get("whole") is not True or data.get("counts") is not True:
         raise Refused(f"{what}: comparison did not pass")
     if data.get("faults") != 0 or data.get("wrong") != {}:
@@ -1755,6 +1793,24 @@ def read_heartbeat_comparison(
     if end <= start:
         raise Refused(f"{what}: end timestamp is not after start")
     return apart_count, apart_sha256, start, end
+
+
+def read_heartbeat_comparison(
+    text: str,
+    what: str = "comparison",
+) -> tuple[int, str, tuple[dt.datetime, int], tuple[dt.datetime, int]]:
+    """Read the successful comparison_day.py --of heartbeat JSON output and
+    return (apart_count, apart_sha256, start, end)."""
+    return read_apart_comparison(text, what, expected_of="heartbeat")
+
+
+def read_settle_comparison(
+    text: str,
+    what: str = "comparison",
+) -> tuple[int, str, tuple[dt.datetime, int], tuple[dt.datetime, int]]:
+    """Read the successful comparison_day.py --of settle JSON output and
+    return (apart_count, apart_sha256, start, end)."""
+    return read_apart_comparison(text, what, expected_of="settle")
 
 
 def read_apart_ids(lines: Iterable[str]) -> list[str]:
@@ -1829,15 +1885,19 @@ def _parse_lease_fields(
     }
 
 
-def read_apart_auths(files: Sequence[tuple[str, str]]) -> dict[str, dict[str, Any]]:
-    """Read batched authorization and lease answers for heartbeat-apart."""
+def read_apart_auths(
+    files: Sequence[tuple[str, str]],
+    *,
+    command: str = "heartbeat-apart",
+) -> dict[str, dict[str, Any]]:
+    """Read batched authorization and lease answers for heartbeat-apart or settle-apart."""
     out: dict[str, dict[str, Any]] = {}
     for what, text in files:
         rows = _read_result_set(
             text,
             what,
             APART_AUTH_COLUMNS,
-            columns_error=f"{what}: not an answer of the heartbeat-apart authorizations read",
+            columns_error=f"{what}: not an answer of the {command} authorizations read",
         )
         for row in rows:
             (
@@ -2440,10 +2500,12 @@ def _check_lease_packs_and_boundary(
 
 def read_apart_winners(
     files: Sequence[tuple[str, str]],
+    *,
+    command: str = "heartbeat-apart",
 ) -> tuple[ApartLeaseSnapshots, ApartWinners, ApartDrainReaps]:
-    """Read batched lease, pack, and drain-reap answers for heartbeat-apart,
-    binding pack enumeration to each lease's state and commit version and
-    decoding every pack strictly as Go decodePackStrict does."""
+    """Read batched lease, pack, and drain-reap answers for heartbeat-apart or
+    settle-apart, binding pack enumeration to each lease's state and commit
+    version and decoding every pack strictly as Go decodePackStrict does."""
     lease_snapshots: ApartLeaseSnapshots = {}
     zero_pack_leases: set[tuple[str, str]] = set()
     seen_packs: set[tuple[str, str, int]] = set()
@@ -2461,7 +2523,7 @@ def read_apart_winners(
             text,
             what,
             APART_WINNER_COLUMNS,
-            columns_error=f"{what}: not an answer of the heartbeat-apart winners read",
+            columns_error=f"{what}: not an answer of the {command} winners read",
         )
         for row in rows:
             (
@@ -2890,14 +2952,16 @@ def _check_auth_lease_snapshots(rows: Sequence[Mapping[str, Any]]) -> int | None
     return max_open_ver
 
 
-def close_heartbeat_apart(
+def _close_apart(
     apart_ids: Sequence[str],
     auths: Mapping[str, Mapping[str, Any]],
     lease_snapshots: ApartLeaseSnapshots,
     winners_by_auth: ApartWinners,
     drain_reaps: ApartDrainReaps,
+    *,
+    require_stream: bool,
 ) -> dict[str, Any]:
-    """Verify every stream in apart_ids ended in its lease's books in time."""
+    """Verify every authorization in apart_ids ended in its lease's books in time."""
     _check_lease_owner_sequences(winners_by_auth, drain_reaps, lease_snapshots=lease_snapshots)
     auth_rows_by_lease: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for auth_row in auths.values():
@@ -2949,6 +3013,9 @@ def close_heartbeat_apart(
     }
     claimed_lease_auths: set[str] = set()
     for auth_id in apart_ids:
+        if auth_id == "-":
+            counts["missing_auth"] += 1
+            continue
         row = auths.get(auth_id)
         if row is None:
             counts["missing_auth"] += 1
@@ -2959,11 +3026,11 @@ def close_heartbeat_apart(
         if not (envelope_raw and eol_raw and lease_id):
             counts["bad_envelope"] += 1
             continue
-        decoded = _decode_envelope(envelope_raw)
+        decoded = _decode_envelope_details(envelope_raw, require_stream=require_stream)
         if decoded is None:
             counts["bad_envelope"] += 1
             continue
-        lease_auth, env_ws, env_lease, env_eol, env_estimate, env_admission = decoded
+        lease_auth, env_ws, env_lease, env_eol, env_estimate, env_admission, is_stream = decoded
         if (
             env_ws != row["workspace_id"]
             or env_lease != lease_id
@@ -2973,6 +3040,9 @@ def close_heartbeat_apart(
             counts["bad_envelope"] += 1
             continue
         if row["lease_mark"] != row["payload_lease_mark"]:
+            counts["bad_envelope"] += 1
+            continue
+        if not is_stream and row["lease_mark"] == "settle,hb":
             counts["bad_envelope"] += 1
             continue
         # Match fastpath/internal/frontdoor/frontdoor.go open: a marked row
@@ -3036,6 +3106,12 @@ def close_heartbeat_apart(
             if done_at is None:
                 if (
                     winner["kind"] == "reap"
+                    and not is_stream
+                    and (not winner["from_drain"] or _winner_reap_snap_seq(winner) is not None)
+                ):
+                    raise Refused("a non-stream authorization cannot have a snapshot reap")
+                if (
+                    winner["kind"] == "reap"
                     and win_lease["state"] == "closed"
                     and win_lease["close_kind"] == "auditor"
                     and _decode_work(winner.get("work")) is not None
@@ -3069,7 +3145,13 @@ def close_heartbeat_apart(
                 # predate env_eol - MaxLife - Skew.
                 raise Refused("winner work_done_at predates hold admission beyond clock tolerance")
             elif winner["kind"] == "reap" and not _valid_reap_winner(
-                lease_key, lease_auth, env_estimate, row["estimated_microdollars"], winner, drain_reaps
+                lease_key,
+                lease_auth,
+                env_estimate,
+                row["estimated_microdollars"],
+                winner,
+                drain_reaps,
+                is_stream=is_stream,
             ):
                 counts["bad_reap"] += 1
             elif winner["kind"] != "reap" and (
@@ -3211,6 +3293,28 @@ def close_heartbeat_apart(
     return {**counts, "faults": faults}
 
 
+def close_heartbeat_apart(
+    apart_ids: Sequence[str],
+    auths: Mapping[str, Mapping[str, Any]],
+    lease_snapshots: ApartLeaseSnapshots,
+    winners_by_auth: ApartWinners,
+    drain_reaps: ApartDrainReaps,
+) -> dict[str, Any]:
+    """Verify every stream in apart_ids ended in its lease's books in time."""
+    return _close_apart(apart_ids, auths, lease_snapshots, winners_by_auth, drain_reaps, require_stream=True)
+
+
+def close_settle_apart(
+    apart_ids: Sequence[str],
+    auths: Mapping[str, Mapping[str, Any]],
+    lease_snapshots: ApartLeaseSnapshots,
+    winners_by_auth: ApartWinners,
+    drain_reaps: ApartDrainReaps,
+) -> dict[str, Any]:
+    """Verify every settle authorization in apart_ids ended in its lease's books in time."""
+    return _close_apart(apart_ids, auths, lease_snapshots, winners_by_auth, drain_reaps, require_stream=False)
+
+
 def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dict[str, Any]:
     """The first sample after the end that is less than the time since it."""
     if not project:
@@ -3342,13 +3446,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--short", type=_count, default=0)
     held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
     held.add_argument("file")
-    hb_apart = commands.add_parser("heartbeat-apart")
-    hb_apart.add_argument("--start", required=True)
-    hb_apart.add_argument("--end", required=True)
-    hb_apart.add_argument("--comparison", required=True)
-    hb_apart.add_argument("--apart", required=True)
-    hb_apart.add_argument("--auths", action="append", default=[])
-    hb_apart.add_argument("--winners", action="append", default=[])
+    for apart_cmd in (commands.add_parser("heartbeat-apart"), commands.add_parser("settle-apart")):
+        apart_cmd.add_argument("--start", required=True)
+        apart_cmd.add_argument("--end", required=True)
+        apart_cmd.add_argument("--comparison", required=True)
+        apart_cmd.add_argument("--apart", required=True)
+        apart_cmd.add_argument("--auths", action="append", default=[])
+        apart_cmd.add_argument("--winners", action="append", default=[])
     args = parser.parse_args(argv)
 
     def text(path: str) -> str:
@@ -3389,12 +3493,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 need=args.need,
             )
         else:
+            expected_of = "heartbeat" if args.command == "heartbeat-apart" else "settle"
             want_start = _boundary_moment(args.start, error="invalid --start timestamp")
             want_end = _boundary_moment(args.end, error="invalid --end timestamp")
             if want_end <= want_start:
                 raise Refused("--end is not after --start")
-            expected_apart, expected_sha256, comp_start, comp_end = read_heartbeat_comparison(
-                text(args.comparison), "comparison"
+            expected_apart, expected_sha256, comp_start, comp_end = read_apart_comparison(
+                text(args.comparison), "comparison", expected_of=expected_of,
             )
             if comp_start != want_start or comp_end != want_end:
                 raise Refused("comparison window does not match --start and --end")
@@ -3408,11 +3513,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("apart file does not match comparison apart_sha256")
             if apart_ids and (not args.auths or not args.winners):
                 raise Refused("apart is not empty: --auths and --winners are needed")
-            auths = read_apart_auths([(f"auths file {i}", text(p)) for i, p in enumerate(args.auths, 1)])
-            lease_snapshots, winners_by_auth, drain_reaps = read_apart_winners(
-                [(f"winners file {i}", text(p)) for i, p in enumerate(args.winners, 1)]
+            auths = read_apart_auths(
+                [(f"auths file {i}", text(p)) for i, p in enumerate(args.auths, 1)],
+                command=args.command,
             )
-            result = close_heartbeat_apart(apart_ids, auths, lease_snapshots, winners_by_auth, drain_reaps)
+            lease_snapshots, winners_by_auth, drain_reaps = read_apart_winners(
+                [(f"winners file {i}", text(p)) for i, p in enumerate(args.winners, 1)],
+                command=args.command,
+            )
+            if args.command == "heartbeat-apart":
+                result = close_heartbeat_apart(apart_ids, auths, lease_snapshots, winners_by_auth, drain_reaps)
+            else:
+                result = close_settle_apart(apart_ids, auths, lease_snapshots, winners_by_auth, drain_reaps)
             result["start"] = _moment_str(comp_start)
             result["end"] = _moment_str(comp_end)
             result["apart_sha256"] = expected_sha256
