@@ -590,6 +590,9 @@ def _register_gateway_boot_sync(
             declares_settle_outbox=bool(
                 body.capabilities is not None and body.capabilities.settle_outbox
             ),
+            declares_messages_heartbeat=bool(
+                body.capabilities is not None and body.capabilities.messages_heartbeat
+            ),
         )
         stored = STORE.observe_gateway_boot(record)
     except ValueError as exc:

@@ -4900,3 +4900,53 @@ func TestEdgeAnsweredSettleOriginThroughOwnerPackAndAuditor(t *testing.T) {
 		t.Fatalf("passed-through settle_origins = %v, want [async_v1]", got)
 	}
 }
+
+func TestStoreBootsCopiesDeclaresMessagesHeartbeat(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := base64.RawURLEncoding.EncodeToString(public)
+	s, err := store.New(shared, config(listen(t)).Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boots := storeBoots{s}
+
+	cases := []struct {
+		name   string
+		suffix string
+		want   bool
+	}{
+		{"true", `,"declares_messages_heartbeat":true}`, true},
+		{"false", `,"declares_messages_heartbeat":false}`, false},
+		{"absent", `}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kid := storetest.UniqueID("boot-msg-" + tc.name)
+			body := `{"kid":"` + kid + `","jwk":{"kty":"OKP","crv":"Ed25519","x":"` + x + `"},"approved":true,"verified":true,` +
+				`"image_digest":"sha256:abc","attestation_kind":"gcp-cs-jwt","registered_at":"2026-10-19T00:00:00Z",` +
+				`"declares_usage_heartbeat":true,"declares_stream_open_heartbeat":false,` +
+				`"declares_idempotency_key_source":false,"declares_settle_outbox":false` + tc.suffix
+			if _, err := shared.Apply(ctx, []*spanner.Mutation{
+				spanner.Insert("tr_entities", []string{"kind", "id", "body", "updated_at"},
+					[]any{"spend_lease_boot", kid, body, spanner.CommitTimestamp}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, found, err := boots.Boot(ctx, kid)
+			if err != nil || !found {
+				t.Fatalf("Boot(%s): found=%v err=%v", kid, found, err)
+			}
+			if got.Kid != kid || !got.PublicKey.Equal(public) || !got.Verified || got.ImageDigest != "sha256:abc" ||
+				!got.DeclaresUsageHeartbeat || got.DeclaresMessagesHeartbeat != tc.want {
+				t.Fatalf("Boot(%s) = %+v, want DeclaresMessagesHeartbeat=%v", kid, got, tc.want)
+			}
+		})
+	}
+}

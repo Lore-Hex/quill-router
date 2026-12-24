@@ -136,13 +136,14 @@ const (
 // Boot is a registered enclave boot: its key id, its Ed25519 public key,
 // whether its registration was verified, and what the decide pipeline gates
 // on besides (decision 8 and §6 of docs/design/fast-admission-e2-decide.md):
-// the image digest it attested and whether it declared usage heartbeats.
+// the image digest it attested and the heartbeat capabilities it declared.
 type Boot struct {
-	Kid                    string
-	PublicKey              ed25519.PublicKey
-	Verified               bool
-	ImageDigest            string
-	DeclaresUsageHeartbeat bool
+	Kid                       string
+	PublicKey                 ed25519.PublicKey
+	Verified                  bool
+	ImageDigest               string
+	DeclaresUsageHeartbeat    bool
+	DeclaresMessagesHeartbeat bool
 }
 
 // Boots reads a boot by its key id: the boot and true, or false for none.

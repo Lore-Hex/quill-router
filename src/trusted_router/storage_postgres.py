@@ -217,6 +217,7 @@ from trusted_router.storage_models import (
     federated_workspace_from_record,
     format_topup_failure_timestamp,
     iso_now,
+    merge_gateway_boot,
     normalize_provider_access_role,
     normalize_provider_access_slug,
     owner_workspace_record,
@@ -1246,25 +1247,21 @@ class PostgresStore(OperationalAnalyticsReads):
                 GatewayBoot,
                 for_update=True,
             )
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            merged = record
-            if existing is not None:
-                merged = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=record.image_digest or existing.image_digest,
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
+            if existing is None:
+                # FOR UPDATE locks no absent row, so insert once first and
+                # re-read the winning row under FOR UPDATE on conflict.
+                if self._insert_entity_once_tx(conn, GATEWAY_BOOT_KIND, record.kid, record):
+                    return record
+                existing = self._read_entity_tx(
+                    conn,
+                    GATEWAY_BOOT_KIND,
+                    record.kid,
+                    GatewayBoot,
+                    for_update=True,
                 )
+                if existing is None:
+                    raise StoreConflict("gateway boot row missing after insert conflict")
+            merged = merge_gateway_boot(existing, record)
             self._write_entity_tx(conn, GATEWAY_BOOT_KIND, record.kid, merged)
             return merged
 

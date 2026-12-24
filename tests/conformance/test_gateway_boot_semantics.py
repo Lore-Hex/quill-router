@@ -104,3 +104,63 @@ def test_gateway_boot_declarations_follow_the_latest_registration(
 
     assert store.observe_gateway_boot(undeclared) == undeclared
     assert store.get_gateway_boot(declared.kid) == undeclared
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "declares_usage_heartbeat",
+        "declares_stream_open_heartbeat",
+        "declares_idempotency_key_source",
+        "declares_settle_outbox",
+        "declares_messages_heartbeat",
+    ],
+)
+@pytest.mark.parametrize("stored_declares", [True, False])
+def test_gateway_boot_messages_heartbeat_refuses_capability_changes(
+    store: Store,
+    unique: str,
+    capability: str,
+    stored_declares: bool,
+) -> None:
+    # Once either the stored boot or the new registration declares
+    # messages_heartbeat, any difference in any capability is a kid collision.
+    base = _boot(unique)
+    if capability != "declares_messages_heartbeat":
+        base = replace(base, declares_messages_heartbeat=True)
+    stored_boot = replace(base, **{capability: stored_declares})
+    changed_boot = replace(base, **{capability: not stored_declares})
+
+    assert store.observe_gateway_boot(stored_boot) == stored_boot
+    with pytest.raises(ValueError, match="spend-lease boot kid collision"):
+        store.observe_gateway_boot(changed_boot)
+    assert store.get_gateway_boot(stored_boot.kid) == stored_boot
+
+
+def test_gateway_boot_messages_heartbeat_reregistration_merges_upward(
+    store: Store,
+    unique: str,
+) -> None:
+    # Repeating the same capabilities with messages_heartbeat succeeds, keeps
+    # declares_messages_heartbeat on the merged row, and merges approved and
+    # verified upward only.
+    unverified = replace(
+        _boot(unique),
+        approved=False,
+        verified=False,
+        declares_usage_heartbeat=True,
+        declares_settle_outbox=True,
+        declares_messages_heartbeat=True,
+    )
+    assert store.observe_gateway_boot(unverified) == unverified
+
+    verified = replace(unverified, approved=True, verified=True)
+    merged = store.observe_gateway_boot(verified)
+    assert merged == verified
+    assert merged.declares_messages_heartbeat is True
+
+    replayed = store.observe_gateway_boot(unverified)
+    assert replayed == verified
+    stored = store.get_gateway_boot(unverified.kid)
+    assert stored == verified
+    assert stored is not None and stored.declares_messages_heartbeat is True

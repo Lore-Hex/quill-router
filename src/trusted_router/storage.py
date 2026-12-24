@@ -146,6 +146,7 @@ from trusted_router.storage_models import (
     federated_workspace_from_record,
     format_topup_failure_timestamp,
     iso_now,
+    merge_gateway_boot,
     normalize_provider_access_role,
     normalize_provider_access_slug,
     owner_workspace_record,
@@ -477,26 +478,9 @@ class InMemoryStore:
     def observe_gateway_boot(self, record: GatewayBoot) -> GatewayBoot:
         with self._lock:
             existing = self.gateway_boots.get(record.kid)
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            if existing is not None:
-                record = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=(record.image_digest or existing.image_digest),
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
-                )
-            self.gateway_boots[record.kid] = record
-            return record
+            merged = merge_gateway_boot(existing, record)
+            self.gateway_boots[record.kid] = merged
+            return merged
 
     def get_gateway_boot(self, kid: str) -> GatewayBoot | None:
         with self._lock:

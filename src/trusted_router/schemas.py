@@ -350,6 +350,9 @@ class GatewayBootCapabilities(BaseModel):
     # terminals and redelivers them until the control plane answers. Stored
     # and exposed on the authorize boot context; nothing gates on it yet.
     settle_outbox: StrictBool = False
+    # Step 15. The enclave implements the /v1/messages heartbeat and settlement
+    # contract. Stored only in increment 1; nothing gates on it yet.
+    messages_heartbeat: StrictBool = False
 
 
 class GatewayBootRegistrationRequest(_Strict):
