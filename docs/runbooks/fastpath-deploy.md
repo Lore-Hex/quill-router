@@ -2436,14 +2436,11 @@ one account and a right it lacked would stop both:
    ```
 
    The apply then gives it to the nodes beside the role they have.
-2. **See that it is enough, on an account that has nothing else.** Give it to
-   the load generator's account with an end, as `fastpath-p1.md` ("Before a
-   run") gives a run its rights, with
-   `--role=projects/quill-cloud-proxy/roles/trustedRouterFastpathData`. On
-   that machine, copy the pinned release's `fastpathctl` from the release
-   bucket (the machine is not given one), and run `enable`, `status` and
-   `disable` on the synthetic workspace: they read, and they write in a
-   transaction. Each exits as it does on a node.
+2. **See that it is enough, on an account that has nothing else.** A load run
+   from the load generator's machine is given this role and no other of the
+   database (`fastpath-p1.md`, "Before a run", step 3), and its watch turns the
+   workspace on, reads it, and turns it off with it. Go on once one such run
+   has ended with exit 0.
 3. Remove `google_spanner_database_iam_member.fastpath_node_database` from
    `infra/fastpath.tf`. An apply refuses a plan that deletes, so an owner
    applies that one by hand. For ten minutes after it, watch both nodes'
@@ -2451,7 +2448,7 @@ one account and a right it lacked would stop both:
    back** is the binding again, by hand at once:
 
    ```bash
-   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition=None
    ```
 
 ## Turning the record comparer on

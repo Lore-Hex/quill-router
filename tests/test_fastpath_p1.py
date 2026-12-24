@@ -124,7 +124,7 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     granted = [c for c in commands if "tr-fastpath-loadgen@" in c]
     assert granted == [
         "gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6"
-        f" --project=quill-cloud-proxy {member} --role=roles/spanner.databaseUser {ends}",
+        f" --project=quill-cloud-proxy {member} --role=projects/quill-cloud-proxy/roles/trustedRouterFastpathData {ends}",
         "gcloud projects add-iam-policy-binding quill-cloud-proxy"
         f" {member} --role=roles/monitoring.viewer {ends} --quiet",
     ]

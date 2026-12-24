@@ -71,7 +71,7 @@ def test_deploy_identity_edits_no_project_iam_for_the_nodes() -> None:
 def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
     """What the store does: sessions, transactions, reads and writes. The
     runbook's command that creates the role names the same permissions."""
-    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    tf = re.sub(r"^\s*#.*\n", "", (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), flags=re.M)
     start = tf.index('resource "google_project_iam_custom_role" "fastpath_data" {')
     role = tf[start:tf.index("\n}\n", start)]
     listed = re.search(r"permissions = \[\n(.*?)\n  \]", role, re.S)
@@ -92,17 +92,18 @@ def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
     assert created.split(",") == permissions
     binding = tf[tf.index('resource "google_spanner_database_iam_member" "fastpath_node_data" {'):]
     binding = binding[:binding.index("\n}\n")]
-    assert "google_project_iam_custom_role.fastpath_data.id" in binding
-    assert "google_service_account.fastpath_node.member" in binding
+    assert re.search(r"^  role +(= google_project_iam_custom_role\.fastpath_data\.id)$", binding, re.M), binding
+    assert re.search(r"^  member +(= google_service_account\.fastpath_node\.member)$", binding, re.M), binding
 
 
 def test_the_store_asks_for_no_right_that_the_data_role_lacks() -> None:
     """The client calls that need another permission: partitioned statements
-    and reads, a batch transaction, and the schema's administration."""
-    asks = re.compile(r"PartitionedUpdate|PartitionQuery|PartitionRead|BatchReadOnlyTransaction|DataBoostEnabled|"
-                      r"admin/(database|instance)")
+    and reads, a batch transaction, a list of the sessions, and the schema's
+    administration. What a comment says asks for nothing."""
+    asks = re.compile(r"\.(Partition\w*|BatchReadOnlyTransaction\w*|ListSessions)\(|\bDataBoostEnabled\b|"
+                      r'"cloud\.google\.com/go/spanner/admin/')
     found = [f"{path.relative_to(ROOT)}: {m.group(0)}"
              for path in sorted((ROOT / "fastpath").rglob("*.go"))
              if not path.name.endswith("_test.go") and "storetest" not in path.parts
-             for m in asks.finditer(path.read_text(encoding="utf-8"))]
+             for m in asks.finditer(re.sub(r"^\s*//.*$", "", path.read_text(encoding="utf-8"), flags=re.M))]
     assert not found, found
