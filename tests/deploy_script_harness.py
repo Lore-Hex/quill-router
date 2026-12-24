@@ -1728,6 +1728,14 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
             "HARNESS_PUBLIC_SURFACE_SMOKE": "1",
         },
         responses=(
+            (
+                r"backend-services describe trusted-router-control(-terminal-c1)?-backend --global --format=json",
+                json.dumps({
+                    "loadBalancingScheme": "EXTERNAL_MANAGED",
+                    "securityPolicy": "global/securityPolicies/trusted-router-legacy-edge",
+                    "customRequestHeaders": ["X-TrustedRouter-Client-IP:{client_ip_address}"],
+                }),
+            ),
             (r"projects describe.*projectNumber", "44325983244"),
             (
                 r"secrets list --format=value\(name\)",
