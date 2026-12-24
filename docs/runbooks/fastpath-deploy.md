@@ -1680,7 +1680,8 @@ is not read by this text, so the gate takes a later day. Each read is whole
 only if its command exited 0 and it ended under its limit:
 
 ```bash
-test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+log=$(wc -l < settles.log) && sample=$(wc -l < served.txt) \
+  && test "$log" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 ```
 
 One that is not is read again in parts of the day, and the parts put together.
@@ -2727,7 +2728,7 @@ to 4 are read from that.
      AND textPayload:"metric=settle_held_back"
      AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"' \
      --project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \
-     && test "$(wc -l < held.txt)" -lt 200000 \
+     && lines=$(wc -l < held.txt) && test "$lines" -lt 200000 \
      && python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \
      --to 2026-12-21T12:00:00Z --short 0 held.txt
    ```
@@ -2837,7 +2838,7 @@ with S the start and E the end:
      AND timestamp>="2026-12-20T12:00:00Z"' \
      --project=quill-cloud-proxy --limit=5000 \
      --format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \
-     && test "$(wc -l < windows.txt)" -lt 5000 \
+     && lines=$(wc -l < windows.txt) && test "$lines" -lt 5000 \
      && python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \
      --through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt
    ```
@@ -3235,7 +3236,7 @@ any of these is so:
      AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
      AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:10:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
-   test "$(wc -l < passes.log)" -lt 1000000 || exit 1
+   lines=$(wc -l < passes.log) && test "$lines" -lt 1000000 || exit 1
    ```
 
 2. Read them as a size:

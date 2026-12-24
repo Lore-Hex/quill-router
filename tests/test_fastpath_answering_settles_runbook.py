@@ -231,16 +231,19 @@ def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(t
 
     [limit] = re.findall(r"--limit=(\d+)", block)
     block = block.replace(limit, "3")
-    gcloud = tmp_path / "gcloud"
+    gcloud, wc = tmp_path / "gcloud", tmp_path / "wc"
 
-    def run(lines: int, code: int) -> int:
+    def run(lines: int, code: int, count: int = 0) -> int:
         gcloud.write_text(f"#!/bin/sh\nyes one | head -n {lines}\nexit {code}\n", encoding="utf-8")
-        gcloud.chmod(0o755)
+        # A count that failed on the way has what it had counted.
+        wc.write_text(f'#!/bin/sh\nPATH=/usr/bin:/bin wc "$@"\nexit {count}\n', encoding="utf-8")
+        for stub in (gcloud, wc):
+            stub.chmod(0o755)
         path = os.pathsep.join([str(tmp_path), "/usr/bin", "/bin"])
         return subprocess.run(  # noqa: S603
             ["/bin/bash", "-c", block], cwd=tmp_path, env={"PATH": path}, check=False).returncode
 
-    assert (run(2, 0), run(3, 0), run(2, 1)) == (0, 1, 1)
+    assert (run(2, 0), run(3, 0), run(2, 1), run(2, 0, 1)) == (0, 1, 1, 1)
 
 
 def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:

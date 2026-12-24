@@ -139,6 +139,7 @@ import bisect
 import datetime as dt
 import fileinput
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -243,7 +244,7 @@ ONE_DIFF = re.compile(
 )
 PASSES = re.compile(
     r"(?<!\S)fastpath edge settle pass total: "
-    r"process=([0-9a-f]+) started_ms=(\d+) last=[01] at_ms=(\d+) totals=(\{.*\})\s*$"
+    r"process=([0-9a-f]+) started_ms=(\d+) last=([01]) at_ms=(\d+) totals=(\{.*\})\s*$"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
 # A word of its own: another line can be given the name in an id.
@@ -399,51 +400,64 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
 class Passes(NamedTuple):
     began: int
     at: list[int]
+    ended: int | None = None
 
 
 def read_passes(lines: Iterable[str]) -> dict[str, Passes]:
-    """When each process of a --passes file started, and the times of its lines."""
+    """When each process of a --passes file started, the times of its lines, and
+    that of its last=1."""
     read: dict[str, Passes] = {}
     for number, raw in enumerate(lines, 1):
         if not raw.strip():
             continue
         said = PASSES.search(raw)
         try:
-            whole = said is not None and isinstance(json.loads(said.group(4)), dict)
+            whole = said is not None and isinstance(json.loads(said.group(5)), dict)
         except json.JSONDecodeError:
             whole = False
         if said is None or not whole:
             raise ValueError(f"passes line {number}: not a whole line of a process's settle passes")
-        process, began, at = said.group(1), int(said.group(2)), int(said.group(3))
+        process, began, at = said.group(1), int(said.group(2)), int(said.group(4))
         if at < began:
             raise ValueError(f"passes line {number}: process {process} wrote it before it started")
         if read.setdefault(process, Passes(began, [])).began != began:
             raise ValueError(f"passes line {number}: process {process} started at two times")
         read[process].at.append(at)
+        if said.group(3) == "1":
+            # The first of them, if there are two: the other comes after it.
+            read[process] = read[process]._replace(ended=min(at, read[process].ended or at))
+    for process, passes in read.items():
+        if passes.ended is not None and max(passes.at) > passes.ended:
+            raise ValueError(f"passes of process {process} go on after its last at {passes.ended}")
     if not read:
         raise ValueError("the passes file names no process")
     return read
 
 
 def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int) -> list[str]:
-    """Where a process wrote its passes and not its totals, or its totals and not
-    its passes. It writes both each minute, from its start to its end."""
+    """Where a process left its passes or its totals unsaid. It writes both each
+    minute from its start to its end, and its last totals before its last passes."""
     found = []
     for process in sorted(passes.keys() | totals.keys()):
-        began, passed = passes.get(process, Passes(0, []))
-        written = {"passes": sorted(passed), "totals": sorted(line.at for line in totals.get(process, ()))}
+        began, passed, ended = passes.get(process, Passes(0, []))
+        said = totals.get(process, ())
+        written = {"passes": sorted(passed), "totals": sorted(line.at for line in said)}
         if written["totals"] and written["totals"][0] < began:
             found.append(f"process {process} has totals at {written['totals'][0]}, before it started")
-        for of, other in (("passes", "totals"), ("totals", "passes")):
-            due = [at for at in written[of] if start - SILENT <= at < end]
-            # The files begin ten minutes before the size, and so may a process have.
-            if began < end:
-                due.append(max(began, start - SILENT))
-            for at in sorted(due):
-                near = bisect.bisect_left(written[other], at - SILENT)
-                if near == len(written[other]) or written[other][near] > at + SILENT:
-                    found.append(f"process {process} has no {other} within ten minutes of {at}")
-                    break
+        # The files begin ten minutes before the size, and so may a process have.
+        first = max(began, start - SILENT)
+        until = min(max(written["passes"] + written["totals"]), end)
+        if until < first:
+            continue
+        for of, times in written.items():
+            due = [first, *(at for at in times if first <= at <= until), until]
+            late = next((one for one, after in itertools.pairwise(due) if after - one > SILENT), None)
+            if late is None and not times:
+                late = first
+            if late is not None:
+                found.append(f"process {process} has no {of} within ten minutes of {late}")
+        if ended is not None and not any(line.last and line.at <= ended for line in said):
+            found.append(f"process {process} wrote its last passes at {ended} and no last totals by then")
     return found
 
 
@@ -911,7 +925,8 @@ def day(
                 continue
             # The balancer's sample may have none of what it answered after its
             # last line, so at a size of settles it is no sign that it did not.
-            may_have_served = of == "settle" and size and close.at >= start - SILENT
+            passed = passes[process].at if passes is not None and process in passes else []
+            may_have_served = of == "settle" and size and max([close.at, *passed]) >= start - SILENT
             if not (inst in served_in_day or close.open or may_have_served):
                 continue
             if close.open:

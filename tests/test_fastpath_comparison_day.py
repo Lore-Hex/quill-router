@@ -1130,7 +1130,8 @@ SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quil
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 """
-WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+WHOLE_LINES = """log=$(wc -l < settles.log) && sample=$(wc -l < served.txt) \\
+  && test "$log" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 """
 DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
   --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
@@ -1249,6 +1250,24 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
     assert WHOLE_LINES.count("-lt 1000000") == 2
+
+
+@pytest.mark.parametrize(
+    ("log", "sample", "fails", "whole"),
+    [(2, 2, "", True), (3, 2, "", False), (2, 3, "", False), (2, 2, "settles.log", False), (2, 2, "served.txt", False)],
+)
+def test_the_runbooks_counted_day_is_whole_only_by_counts_that_ended_well(
+    tmp_path: Path, log: int, sample: int, fails: str, whole: bool
+) -> None:
+    """A count that failed on the way has what it had counted."""
+    for name, lines in (("settles.log", log), ("served.txt", sample)):
+        (tmp_path / name).write_text("one\n" * lines, encoding="utf-8")
+    text = WHOLE_LINES.replace("1000000", "3")
+    if fails:
+        text = text.replace(f"$(wc -l < {fails})", f"$(wc -l < {fails}; exit 1)")
+        assert "; exit 1)" in text
+    done = subprocess.run(["bash", "-c", text], cwd=tmp_path, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert (done.stdout == "whole\n") is whole and (done.returncode == 0) is whole, done
 
 
 def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
@@ -2267,9 +2286,9 @@ def _settle_size(
     ]
 
 
-def _passes(began: int, first: int, until: int) -> Any:
-    """A process's lines of its passes, one each minute."""
-    return comparison_day.Passes(began, list(range(first, until, MINUTE)))
+def _passes(began: int, first: int, until: int, ended: int | None = None) -> Any:
+    """A process's lines of its passes, one each minute, and its last."""
+    return comparison_day.Passes(began, list(range(first, until, MINUTE)) + ([] if ended is None else [ended]), ended)
 
 
 A1_PASSES = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END)
@@ -2295,6 +2314,7 @@ def test_a_size_of_step_11_needs_a_thousand_answers_and_ten_compared(answered: i
     """One that was open at the first line within the size may have come before it."""
     found = _read_settle_size(_settle_size(answered, held, first_open=first_open))
     assert found["whole"] and found["wrong"] == {} and not found["counts"], found
+    assert (found["served"], found["held_back_compared"]) == (answered - first_open, held - first_open)
 
 
 @pytest.mark.parametrize(
@@ -2481,6 +2501,59 @@ def test_a_process_from_before_a_size_has_written_by_its_start(first: int, whole
         f"process b2 has no {what} within ten minutes of {START - 10 * MINUTE}" for what in ("passes", "totals")})
 
 
+@pytest.mark.parametrize(("silent", "whole"), [(10, True), (11, False), (20, False)])
+@pytest.mark.parametrize("of", ["passes", "totals"])
+def test_neither_report_of_a_process_stops_for_more_than_ten_minutes(of: str, silent: int, whole: bool) -> None:
+    """The other goes on each minute meanwhile, and has one of it near on either side."""
+    quiet = range(START + 21 * MINUTE, START + (20 + silent) * MINUTE)
+    lines = [*_settle_size(), *(
+        _line(at, "b2", of="settle", held_back={}, answered=5)
+        for at in range(START - 10 * MINUTE, SETTLE_SIZE_END + 2 * MINUTE, MINUTE) if of == "passes" or at not in quiet)]
+    said = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 2 * MINUTE)
+    if of == "passes":
+        said = said._replace(at=[at for at in said.at if at not in quiet])
+    found = _read_settle_size(lines, passes={"a1": A1_PASSES, "b2": said})
+    assert found["whole"] is whole and found["counts"] is whole, found
+    fault = f"process b2 has no {of} within ten minutes of {START + 20 * MINUTE}"
+    assert (fault in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(
+    ("last", "ended", "whole"),
+    [
+        (START + 3 * MINUTE, START + 3 * MINUTE, True),
+        # It passes no more, and has not said its last totals. They may have more.
+        (START + 3 * MINUTE, START + 3 * MINUTE - 1, False),
+        (None, START + 3 * MINUTE, False),
+        # Ended by force between its last totals and its last passes.
+        (START + 3 * MINUTE, None, True),
+    ],
+)
+def test_a_process_says_its_last_totals_and_then_its_last_passes(
+    last: int | None, ended: int | None, whole: bool
+) -> None:
+    lines = [*_settle_size(), _line(START + 2 * MINUTE, "b2", of="settle", held_back={}, answered=5)]
+    if last is not None:
+        lines.append(_line(last, "b2", last=1, of="settle", held_back={}, answered=9))
+    passes = {"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + MINUTE, START + 2 * MINUTE, ended)}
+    found = _read_settle_size(lines, explained=("b2",), passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert (f"process b2 wrote its last passes at {ended} and no last totals by then" in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(("passed_until", "seen"), [(9, True), (0, False)])
+def test_a_process_that_went_on_passing_before_a_size_has_its_stop_explained(passed_until: int, seen: bool) -> None:
+    """Its last totals are from just before the ten minutes, and the balancer's
+    sample has none of its node."""
+    at = START - 10 * MINUTE - 1
+    lines = [*_settle_size(), _line(at, "b2", of="settle", held_back={}, answered=5)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START - HOUR, at, at + passed_until * MINUTE + 1)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is found["counts"] is not seen, found
+    assert ("b2" in found["ended_by_force"]) is seen
+    assert _read_settle_size(lines, explained=("b2",) * seen, passes=passes)["whole"]
+
+
 def test_the_first_passes_of_a_process_are_due_by_themselves() -> None:
     """Its totals began in time, and its passes nine minutes after them."""
     lines = [*_settle_size(), _line(START + 10 * MINUTE, "b2", of="settle", held_back={}, answered=5),
@@ -2513,6 +2586,18 @@ def test_a_size_takes_no_numbered_line_of_an_end_that_the_edge_has_not(word: str
 def test_what_a_process_writes_after_a_size_is_not_of_it() -> None:
     passes = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 30 * MINUTE)
     found = _read_settle_size(_settle_size(), passes={"a1": passes})
+    assert found["whole"] and found["counts"], found
+
+
+@pytest.mark.parametrize(
+    "passes",
+    [_passes(SETTLE_SIZE_END + 1, SETTLE_SIZE_END + 1, SETTLE_SIZE_END + 2),
+     _passes(START - HOUR, START - 11 * MINUTE, START - 11 * MINUTE + 1, START - 10 * MINUTE - 1)],
+    ids=["after it", "before it"],
+)
+def test_a_process_that_was_not_there_in_a_size_is_not_of_it(passes: Any) -> None:
+    """The files have the beginning of the one and the end of the other."""
+    found = _read_settle_size(_settle_size(), passes={"a1": A1_PASSES, "b2": passes})
     assert found["whole"] and found["counts"], found
 
 
@@ -2549,22 +2634,24 @@ def test_an_export_of_passes_that_lacks_some_leaves_a_size_unread(
     assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
 
 
-def _pass_line(process: str = "a1", began: int = 17, at: int = 18, totals: str = '{"passes":3,"added":{"1":3}}') -> str:
+def _pass_line(
+    process: str = "a1", began: int = 17, at: int = 18, totals: str = '{"passes":3,"added":{"1":3}}', last: int = 0
+) -> str:
     return (f"2026/12/26 14:00:00 fastpath edge settle pass total: "
-            f"process={process} started_ms={began} last=0 at_ms={at} totals={totals}\n")
+            f"process={process} started_ms={began} last={last} at_ms={at} totals={totals}\n")
 
 
 @pytest.mark.parametrize(
     "text",
-    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line("c3", 19), _pass_line(totals=""),
+    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line("c3", 19), _pass_line(at=22, last=1), _pass_line(totals=""),
      _pass_line(totals='{"passes":3,"added":{"1":3}'), _pass_line().split("totals=")[0],
      _pass_line().replace(" settle ", " heartbeat ")],
-    ids=["nothing", "no line", "a name", "another start", "before its start", "no totals", "cut totals", "cut before totals", "heartbeats"],
+    ids=["nothing", "no line", "a name", "another start", "before its start", "another last", "no totals", "cut totals", "cut before totals", "heartbeats"],
 )
 def test_passes_that_are_not_whole_are_no_evidence(text: str) -> None:
     """A line that was cut off may be the only one of its process."""
-    good = [_pass_line(), "\n", _pass_line(at=19), _pass_line("b2", 20, 21)]
-    assert comparison_day.read_passes(good) == {"a1": (17, [18, 19]), "b2": (20, [21])}
+    good = [_pass_line(at=20, last=1), _pass_line(), "\n", _pass_line(at=19), _pass_line("b2", 20, 21)]
+    assert comparison_day.read_passes(good) == {"a1": (17, [20, 18, 19], 20), "b2": (20, [21], None)}
     with pytest.raises(ValueError, match="passes"):
         comparison_day.read_passes([text] if not text.strip() else [*good, text])
 

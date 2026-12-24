@@ -1875,7 +1875,7 @@ READ_WHOLE = {
         "AND timestamp>=\"2026-12-20T12:00:00Z\"' \\",
         "--project=quill-cloud-proxy --limit=5000 \\",
         "--format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \\",
-        '&& test "$(wc -l < windows.txt)" -lt 5000 \\',
+        '&& lines=$(wc -l < windows.txt) && test "$lines" -lt 5000 \\',
         "&& python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \\",
         "--through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt",
     ]),
@@ -1884,7 +1884,7 @@ READ_WHOLE = {
         'AND textPayload:"metric=settle_held_back"',
         'AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"\' \\',
         "--project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \\",
-        '&& test "$(wc -l < held.txt)" -lt 200000 \\',
+        '&& lines=$(wc -l < held.txt) && test "$lines" -lt 200000 \\',
         "&& python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \\",
         "--to 2026-12-21T12:00:00Z --short 0 held.txt",
     ]),
@@ -1912,27 +1912,33 @@ def test_lines_are_read_whole_or_their_reader_does_not_run(tmp_path: Path, reade
     block = textwrap.dedent(blocks[0])
     assert as_the_shell_reads(blocks[0]) == reviewed
     limits = re.findall(r"--limit=(\d+)", block)
-    held = re.findall(rf'&& test "\$\(wc -l < {re.escape(file)}\)" -lt (\d+) \\\n', block)
+    held = re.findall(rf'&& lines=\$\(wc -l < {re.escape(file)}\) && test "\$lines" -lt (\d+) \\\n', block)
     assert len(limits) == 1 and held == limits, (limits, held)
     limit = int(limits[0])
     # The read, then the count of its lines, then the reader: each only after the one before.
     order = [block.index(part) for part in (
-        "gcloud logging read ", f"> {file} \\\n", f'&& test "$(wc -l < {file})"',
+        "gcloud logging read ", f"> {file} \\\n", f"&& lines=$(wc -l < {file})",
         f"&& python3 scripts/fastpath/close_off.py {reader} ")]
     assert order == sorted(order) and ";" not in block and "||" not in block
     stubs = tmp_path / "bin"
     stubs.mkdir()
     (stubs / "gcloud").write_text('#!/bin/sh\nyes line | head -n "$LINES_OUT"\nexit "$READ_EXIT"\n', encoding="utf-8")
     (stubs / "python3").write_text('#!/bin/sh\necho "$@" > "$RAN"\n', encoding="utf-8")
+    # A count that failed on the way has what it had counted.
+    (stubs / "wc").write_text('#!/bin/sh\nPATH=/usr/bin:/bin wc "$@"\nexit "$COUNT_EXIT"\n', encoding="utf-8")
     for stub in stubs.iterdir():
         stub.chmod(0o755)
-    for lines, code, runs in ((limit - 1, 0, True), (0, 0, True), (limit, 0, False), (limit - 1, 1, False), (0, 1, False)):
-        work = tmp_path / f"{lines}-{code}"
+    for lines, code, count, runs in (
+        (limit - 1, 0, 0, True), (0, 0, 0, True), (limit, 0, 0, False), (limit - 1, 1, 0, False), (0, 1, 0, False),
+        (limit - 1, 0, 1, False),
+    ):
+        work = tmp_path / f"{lines}-{code}-{count}"
         work.mkdir()
         ran = work / "ran"
         done = subprocess.run(  # noqa: S603 - the runbook's own command, with stand-ins on its PATH
             ["bash", "-c", block], cwd=work, capture_output=True, text=True, check=False,  # noqa: S607
             env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "LINES_OUT": str(lines), "READ_EXIT": str(code),
+                 "COUNT_EXIT": str(count),
                  "RAN": str(ran)})
         assert ran.exists() is runs, (lines, code, done.stderr)
         assert (done.returncode == 0) is runs, (lines, code, done.returncode)
