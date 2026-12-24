@@ -267,11 +267,11 @@ long-tail backend behind the edge.
    keeps its signature, so also its path; one that is sent again later
    starts at the first path again. Python answers it: an authorize by today's
    path when no front door can be reached, a settle as it settles one that
-   the edge passed on, and a heartbeat of a stream that it holds. A stream
-   whose hold is the nodes' still ends without them, and its settle waits
-   for the drain. So with every node gone a request costs one failed attempt
-   and its delay more, and no route has to be changed by hand; the weight at
-   0 saves that attempt while the nodes stay away.
+   the edge passed on, and a heartbeat of a stream that it holds. For a
+   stream whose hold is the nodes' this is no way around: it ends without
+   them. So with every node gone a new request costs one failed attempt and
+   its delay more, and no route has to be changed by hand; the weight at 0
+   saves that attempt while the nodes stay away.
 
 ## 5. Open questions
 

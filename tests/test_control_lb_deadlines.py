@@ -121,19 +121,33 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
     the nodes and is not one of the three has no way around them."""
     source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
-    blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', source, re.MULTILINE | re.DOTALL)
-    listed = [
-        (re.findall(r'"([^"]+)"', paths.group(1)), "google_compute_backend_service.fastpath_edge.id" in block)
-        for block in blocks
-        if (paths := re.search(r"\bpaths\s*=\s*\[(.*?)\]", block, re.DOTALL)) is not None
-    ]
-    to_nodes = sorted(path for paths, nodes in listed if nodes for path in paths)
-    assert to_nodes == ["/internal/gateway/authorize", "/internal/gateway/heartbeat", "/internal/gateway/settle"]
-    around = [path for paths, nodes in listed if not nodes for path in paths]
-    # An exact path, or the longest prefix that covers it: neither is the nodes'.
-    assert "/v1/internal/gateway/settle" in around and "/v1/internal/gateway/heartbeat" in around
-    assert "/v1/internal/*" in around
-    assert source.count("google_compute_backend_service.fastpath_edge.id") == len(to_nodes)
+    matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
+    blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
+    goes_to: dict[str, list[str]] = {}
+    for block in blocks:
+        paths = re.search(r"\bpaths\s*=\s*\[(.*?)\]", block, re.DOTALL)
+        for path in re.findall(r'"([^"]+)"', paths.group(1)) if paths else []:
+            assert path not in goes_to, path
+            goes_to[path] = re.findall(r"^\s*(?:backend_)?service\s*=\s*(\S.*?)\s*$", block, re.MULTILINE)
+    control = '"projects/${local.gcp_project_id}/global/backendServices/trusted-router-control-backend"'
+    terminal = "google_compute_backend_service.control_terminal_c1.id"
+    nodes = "google_compute_backend_service.fastpath_edge.id"
+    assert {path: to for path, to in goes_to.items() if "gateway/" in path} == {
+        "/internal/gateway/authorize": [control, nodes],
+        "/internal/gateway/settle": [terminal, nodes],
+        "/internal/gateway/heartbeat": [terminal, nodes],
+        "/internal/gateway/refund": [terminal],
+        "/v1/internal/gateway/settle": [terminal],
+        "/v1/internal/gateway/heartbeat": [terminal],
+        "/v1/internal/gateway/refund": [terminal],
+    }
+    # /v1/internal/gateway/authorize has no rule of its own: the longest prefix
+    # that covers it does.
+    covering = [path for path in goes_to if path.endswith("/*") and "/v1/internal/gateway/authorize".startswith(path[:-1])]
+    assert goes_to[max(covering, key=len)] == [control]
+    # No other rule names the nodes, by any attribute of theirs.
+    assert source.count("google_compute_backend_service.fastpath_edge.") == 3
+    assert "tr-fastpath-edge-backend" not in source
 
 
 def test_heartbeat_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
