@@ -18,7 +18,7 @@ WINDOW = dt.timedelta(days=60)
 SPEND_WINDOW = dt.timedelta(days=30)
 MAX_ATTEMPTS = 30
 MAX_BUDGET = 50_000_000  # microdollars over SPEND_WINDOW, including abandoned reservations
-MAX_ROUND = 520_000  # The highest reviewed single quote is 512,730 microdollars.
+MAX_ROUND = 2_000_000  # USD 2 for the single permitted call, never a spending target.
 BRANCH = "ultrafast-measurements"
 FILE = "long-output.json"
 PUBLIC_URL = f"https://raw.githubusercontent.com/Lore-Hex/quill-router/{BRANCH}/{FILE}"

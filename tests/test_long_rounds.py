@@ -18,10 +18,15 @@ def claim(run=12):
                          reserved=30000, started="2026-12-24T18:00:00Z", reasoning_effort="low")
 
 
-def test_initial_single_slot_ceiling_covers_measured_quotes():
-    assert rounds.MAX_ROUND >= 512_730
+def test_single_slot_quote_boundary_and_rolling_limit(monkeypatch):
+    assert rounds.MAX_ROUND == 2_000_000
     assert rounds.MAX_BUDGET == 50_000_000
     assert all((bench.projected_cost(*route) or 0) <= rounds.MAX_ROUND for route in bench.ROUTES)
+    monkeypatch.setattr(bench, "projected_cost", lambda *_: 2_000_001)
+    assert not rounds.plan([], NOW, 12)
+    monkeypatch.setattr(bench, "projected_cost", lambda *_: 2_000_000)
+    [pending] = rounds.plan([], NOW, 12)
+    assert pending.reserved == 2_000_000
 
 
 def test_single_slot_spend_expiry_and_failures(monkeypatch):
