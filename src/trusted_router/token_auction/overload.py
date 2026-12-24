@@ -20,12 +20,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.email import (
     EmailMessage,
     alert_sender_configured,
     get_email_service,
 )
 from trusted_router.token_auction import cooldown
+from trusted_router.token_auction.alerts import log_field
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
@@ -339,14 +341,17 @@ class OverloadWatch:
         # why an offer paused (or did not) is in the logs and not only in the
         # exchange database; the pause itself is logged as pool.offer_turned_off.
         # The gateway's detail is free text: only whether it named the
-        # provider's account is logged, and the gateway is not named.
-        logger.info(
+        # provider's account is logged, and the gateway is not named. A failing
+        # log handler must not stop the pause that follows.
+        safe_log(
+            logger,
+            logging.INFO,
             "auction_overload.report offer_id=%s provider=%s grant_id=%s "
             "status_code=%d counted=%s provider_account=%s offer_status=%s "
             "threshold_reached=%s",
-            offer_id,
-            offer_provider,
-            grant_id,
+            log_field(offer_id),
+            log_field(offer_provider),
+            log_field(grant_id),
             status_code,
             counted,
             provider_account,

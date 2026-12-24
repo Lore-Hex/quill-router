@@ -2007,7 +2007,7 @@ def _make_watch(
     )
 
 
-@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account: rejected")])
+@pytest.mark.parametrize(("status", "detail"), [(529, ""), (504, ""), (402, ""), (401, ""), (422, "provider_account:out_of_credit")])
 def test_postpaid_provider_cooldown_and_alerts(
     env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch, status: int, detail: str,
 ) -> None:
@@ -2449,7 +2449,20 @@ def test_pg_reports_for_another_offer_do_not_count(env: _OverloadEnv) -> None:
     assert offer_2 is not None and offer_2.status is OfferStatus.LIVE
 
 
-def test_pg_resume_resets_count_and_announces_again(env: _OverloadEnv) -> None:
+def test_pg_resume_resets_count_and_announces_again(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trusted_router.token_auction import alerts
+
+    causes: list[alerts.PauseCause | None] = []
+
+    def capture(
+        _offer: Offer, *, timed_cooldown: bool, cause: alerts.PauseCause | None = None
+    ) -> bool:
+        causes.append(cause)
+        return True
+
+    monkeypatch.setattr(alerts, "_send", capture)
     offer, grant = _make_live_offer_and_claimed_grant(env.book)
     watch = _make_watch(env, threshold=3, window_seconds=300)
     announcements: list[OverloadPause] = []
@@ -2485,6 +2498,13 @@ def test_pg_resume_resets_count_and_announces_again(env: _OverloadEnv) -> None:
     assert announcements[1].pause_id != announcements[0].pause_id
     assert announcements[1].status_codes == (502,)
     assert len(_fetch_pauses(env.pool, offer.offer_id)) == 2
+    # Each alert names only its own period's statuses.
+    assert [cause.status_codes if cause else None for cause in causes] == [(503,), (502,)]
+
+    # An error pause with no pause row of its own period inherits no cause.
+    env.book.resume_offer(offer.offer_id)
+    env.book.pause_offer(offer.offer_id, paused_for=OFFER_PAUSED_FOR_ERRORS)
+    assert causes[2:] == [None]
 
 
 def test_pg_reports_while_paused_are_stored_and_not_counted_after_resume(
@@ -2721,6 +2741,52 @@ def test_pg_the_report_is_logged_even_when_pausing_then_fails(
         f"grant_id={grant.grant_id} status_code=502 counted=True provider_account=False "
         "offer_status=live threshold_reached=True"
     ]
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("log sink down")
+
+
+def test_pg_a_failing_log_handler_never_stops_the_pause(env: _OverloadEnv) -> None:
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+    target = logging.getLogger("trusted_router.token_auction.overload")
+    handler = _RaisingHandler(level=logging.INFO)
+    level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        outcome = watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502)
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(level)
+
+    assert outcome.offer_paused
+    current = env.book.get_offer(offer.offer_id)
+    assert current is not None and current.status is OfferStatus.PAUSED
+
+
+def test_pg_a_failing_warning_about_the_cause_never_stops_the_pause(
+    env: _OverloadEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trusted_router.token_auction import cooldown
+
+    monkeypatch.setattr(
+        cooldown,
+        "PAUSE_CAUSE_SQL",
+        "SELECT no_such_column FROM auction_overload_pauses WHERE offer_id = %s",
+    )
+    monkeypatch.setattr(
+        cooldown.log, "handlers", [*cooldown.log.handlers, _RaisingHandler(level=logging.WARNING)]
+    )
+    offer, grant = _make_live_offer_and_claimed_grant(env.book)
+    watch = _make_watch(env, threshold=1)
+
+    assert watch.report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=502).offer_paused
+    current = env.book.get_offer(offer.offer_id)
+    assert current is not None and current.status is OfferStatus.PAUSED
+    assert len(_fetch_pauses(env.pool, offer.offer_id)) == 1
 
 
 @pytest.mark.parametrize("broken", ["unparsable row", "failing read"])

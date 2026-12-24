@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from trusted_router.token_auction.alerts import PauseCause
+from trusted_router.safe_logging import safe_log
+from trusted_router.token_auction.alerts import PauseCause, log_field
 
 if TYPE_CHECKING:
     import psycopg
@@ -55,9 +56,11 @@ def pause_cause(conn: psycopg.Connection[Any], offer_id: str) -> PauseCause | No
             status_codes=codes, last_status_code=int(row[1]), account_reports=int(row[2])
         )
     except Exception as exc:  # noqa: BLE001 - the alert's detail must never stop a pause
-        log.warning(
+        safe_log(
+            log,
+            logging.WARNING,
             "auction_cooldown.pause_cause_unreadable offer_id=%s error_type=%s",
-            offer_id,
+            log_field(offer_id),
             type(exc).__name__,
         )
         return None

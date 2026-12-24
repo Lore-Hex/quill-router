@@ -176,7 +176,7 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
                 "pool_last_http_status": "502",
                 "pool_provider_out_of_credit": "no",
             },
-            "http_statuses=502 last_http_status=502 out_of_credit=no ",
+            "http_statuses=502 last_http_status=502 out_of_credit=no",
         ),
         (
             _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
@@ -189,7 +189,7 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
                 "pool_last_http_status": "429",
                 "pool_provider_out_of_credit": "yes",
             },
-            "http_statuses=429,502 last_http_status=429 out_of_credit=yes ",
+            "http_statuses=429,502 last_http_status=429 out_of_credit=yes",
         ),
         (
             # A cause given for any other stop is not named.
@@ -198,10 +198,25 @@ _CAUSE_TAGS = ("pool_http_statuses", "pool_last_http_status", "pool_provider_out
             alerts.PauseCause(status_codes=(502,), last_status_code=502, account_reports=0),
             "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is withdrawn",
             {},
-            "http_statuses=- last_http_status=- out_of_credit=- ",
+            "http_statuses=- last_http_status=- out_of_credit=-",
+        ),
+        (
+            # A pause row that lists no statuses names the newest one everywhere.
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            True,
+            alerts.PauseCause(status_codes=(), last_status_code=503, account_reports=0),
+            "Pool 15-minute cooldown: acme-gpu acme/model-1 (professional-open) "
+            "is paused after an upstream error (HTTP 503) and comes back on by itself",
+            {
+                "pool_http_statuses": "503",
+                "pool_last_http_status": "503",
+                "pool_provider_out_of_credit": "no",
+            },
+            "http_statuses=503 last_http_status=503 out_of_credit=no",
         ),
     ],
 )
+@pytest.mark.parametrize("sentry_takes", [True, False])
 def test_an_error_pause_names_what_the_gateways_reported(
     captured: list[_Captured],
     caplog: pytest.LogCaptureFixture,
@@ -211,18 +226,67 @@ def test_an_error_pause_names_what_the_gateways_reported(
     message: str,
     tags: dict[str, str],
     logged: str,
+    sentry_takes: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not sentry_takes:
+        capture = sentry_sdk.capture_message
+        monkeypatch.setattr(
+            sentry_sdk, "capture_message", lambda *a, **k: capture(*a, **k) and None
+        )
     with caplog.at_level(logging.INFO, logger=alerts.log.name):
         sent = alerts.report_offer_turned_off(
             _offer(OfferStatus.LIVE), after, timed_cooldown=timed_cooldown, cause=cause
         )
 
-    assert sent is True
+    assert sent is sentry_takes
     [event] = captured
     assert event.message == message
     assert {k: v for k, v in event.tags.items() if k in _CAUSE_TAGS} == tags
+    offer = (
+        f"offer_id=offer_abc provider=acme-gpu model=acme/model-1 grade=professional-open "
+        f"status={after.status.value} paused_for={after.paused_for or chr(34) * 2} {logged}"
+    )
     [record] = [r for r in caplog.records if r.name == alerts.log.name]
-    assert logged in record.getMessage()
+    # No Sentry transport in tests, so a refused error is logged at INFO.
+    assert (record.levelno, record.getMessage()) == (
+        (logging.INFO, f"pool.offer_turned_off {offer} sentry_event=event-id")
+        if sentry_takes
+        else (logging.INFO, f"pool.offer_turned_off not sent to Sentry {offer}")
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "logged"),
+    [
+        ("off-1", "off-1"),
+        ("acme/model-70b:free", "acme/model-70b:free"),
+        ("", '""'),
+        ("acme gpu", '"acme gpu"'),
+        ("a=b", '"a=b"'),
+        ('say "hi"', '"say \\"hi\\""'),
+        ("line\nforged=1", '"line\\nforged=1"'),
+        ("caf\u00e9", '"caf\\u00e9"'),
+    ],
+)
+def test_log_field_keeps_caller_text_to_one_token(value: str, logged: str) -> None:
+    assert alerts.log_field(value) == logged
+
+
+def test_offer_fields_with_spaces_or_newlines_stay_on_one_line(
+    captured: list[_Captured], caplog: pytest.LogCaptureFixture
+) -> None:
+    after = _offer(
+        OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS, offer_id="off 1\nforged=1", provider="acme gpu"
+    )
+    with caplog.at_level(logging.INFO, logger=alerts.log.name):
+        alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), after)
+
+    [record] = [r for r in caplog.records if r.name == alerts.log.name]
+    assert "\n" not in record.getMessage()
+    assert record.getMessage().startswith(
+        'pool.offer_turned_off offer_id="off 1\\nforged=1" provider="acme gpu" model='
+    )
 
 
 def test_each_turn_off_gets_its_own_issue(captured: list[_Captured]) -> None:

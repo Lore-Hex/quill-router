@@ -28,7 +28,9 @@ Kept free of heavy imports so the order book can call it.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -45,6 +47,21 @@ OFFER_TURNED_OFF_FINGERPRINT = "pool-offer-turned-off"
 # time plus ``interval '15 minutes'`` in ``overload.OverloadWatch.report``.
 OFFER_COOLDOWN_MINUTES = 15
 
+_PLAIN_LOG_FIELD = re.compile(r"[A-Za-z0-9._:/@+-]+")
+
+
+def log_field(value: object) -> str:
+    """One field of a ``key=value`` log line, kept to one token.
+
+    Offer ids, providers, models and grades are caller-chosen text that may hold
+    spaces, ``=``, quotes or newlines (the book only bounds their length), so
+    anything but a plain token is written as a JSON string.
+    """
+    text = str(value)
+    if _PLAIN_LOG_FIELD.fullmatch(text):
+        return text
+    return json.dumps(text, ensure_ascii=True)
+
 
 @dataclass(frozen=True)
 class PauseCause:
@@ -59,10 +76,14 @@ class PauseCause:
     last_status_code: int
     account_reports: int
 
+    @property
+    def codes(self) -> tuple[int, ...]:
+        """The statuses to name: the newest one when the row lists none."""
+        return self.status_codes or (self.last_status_code,)
+
     def words(self) -> str:
         """Return the cause as a parenthesis, for example ``(HTTP 429, 502)``."""
-        codes = self.status_codes or (self.last_status_code,)
-        text = "HTTP " + ", ".join(str(code) for code in codes)
+        text = "HTTP " + ", ".join(str(code) for code in self.codes)
         if self.account_reports:
             text += "; provider account out of credit"
         return f"({text})"
@@ -125,7 +146,9 @@ def report_offer_turned_off(
         return _send(after, timed_cooldown=timed_cooldown, cause=cause)
     except Exception:  # noqa: BLE001 - alerting must never fail a committed change
         try:
-            log.exception("pool.offer_turned_off capture failed offer_id=%s", after.offer_id)
+            log.exception(
+                "pool.offer_turned_off capture failed offer_id=%s", log_field(after.offer_id)
+            )
         except Exception:  # noqa: BLE001,S110 - nothing left to tell
             pass
         return False
@@ -137,7 +160,7 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
     if after.status is not OfferStatus.PAUSED or after.paused_for != OFFER_PAUSED_FOR_ERRORS:
         cause = None
     message = offer_stopped_message(after, timed_cooldown=timed_cooldown, cause=cause)
-    statuses = ",".join(str(code) for code in cause.status_codes) if cause else ""
+    statuses = ",".join(str(code) for code in cause.codes) if cause else ""
     last_status = str(cause.last_status_code) if cause else ""
     out_of_credit = "yes" if cause and cause.account_reports else "no"
     with sentry_sdk.new_scope() as scope:
@@ -160,12 +183,12 @@ def _send(after: Offer, *, timed_cooldown: bool, cause: PauseCause | None) -> bo
             scope.set_tag("pool_provider_out_of_credit", out_of_credit)
         event_id = sentry_sdk.capture_message(message, level="error")
     fields = (
-        after.offer_id,
-        after.provider,
-        after.model,
-        after.grade,
+        log_field(after.offer_id),
+        log_field(after.provider),
+        log_field(after.model),
+        log_field(after.grade),
         after.status.value,
-        after.paused_for,
+        log_field(after.paused_for),
         statuses or "-",
         last_status or "-",
         out_of_credit if cause else "-",
