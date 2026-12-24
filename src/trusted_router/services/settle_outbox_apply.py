@@ -197,7 +197,11 @@ def normalized_prompt_accounting(
             uncached_input = input_tokens
             total_input = input_tokens + cache_read + cache_creation
         else:
-            uncached_input = max(input_tokens - cache_read - cache_creation, 0)
+            # Cache reads and writes partition an inclusive prompt. Preserve
+            # reads first and never charge a write for the same token.
+            cache_read = min(input_tokens, cache_read)
+            cache_creation = min(input_tokens - cache_read, cache_creation)
+            uncached_input = input_tokens - cache_read - cache_creation
             total_input = input_tokens
     else:
         uncached_input = total_input = input_tokens

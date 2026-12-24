@@ -307,7 +307,7 @@ def test_normalized_prompt_accounting_reads_the_model_id() -> None:
     body = _settle_body(4, 8)
     for provider in ("amazon-bedrock", "google-vertex"):
         assert normalized_prompt_accounting(provider, body, model_id="anthropic/claude-x") == (4, 12, 8, 0)
-        assert normalized_prompt_accounting(provider, body, model_id="openai/gpt-oss-x") == (0, 4, 8, 0)
+        assert normalized_prompt_accounting(provider, body, model_id="openai/gpt-oss-x") == (0, 4, 4, 0)
         assert normalized_prompt_accounting(provider, body) == (0, 4, 8, 0)
     assert normalized_prompt_accounting("anthropic", body, model_id="anthropic/claude-x") == (4, 12, 8, 0)
     assert normalized_prompt_accounting("anthropic", body) == (4, 12, 8, 0)

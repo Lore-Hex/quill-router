@@ -113,6 +113,21 @@ def _body(reported: int, read: int, written: int) -> SimpleNamespace:
     return SimpleNamespace(input_count=reported, cache_read_count=read, cache_creation_count=written)
 
 
+def test_prompt_accounting_bounds_only_inclusive_cache_components() -> None:
+    for total in (0, 4, 100):
+        for read in (0, 3, 100, 101):
+            for written in (0, 4, 100, 101):
+                usage = _body(total, read, written)
+                uncached, prompt, hit, write = gateway.normalized_prompt_accounting("openai", usage)
+                assert 0 <= hit <= read and 0 <= write <= written
+                assert uncached + hit + write == prompt == total
+                assert hit == min(read, total)
+                assert write == min(written, total - hit)
+                assert gateway.normalized_prompt_accounting("anthropic", usage) == (
+                    total, total + read + written, read, written,
+                )
+
+
 def _settle_cost(endpoint: ModelEndpoint, at: datetime, reported: int, output: int, read: int,
                  written: int, *, tier_basis: int | None = None) -> tuple[int, int, int]:
     """The synchronous settle's arithmetic for an ordinary Credits request,

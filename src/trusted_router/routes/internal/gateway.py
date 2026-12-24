@@ -5191,6 +5191,12 @@ def _settle_gateway_authorization(
     uncached_input, total_input, cache_read, cache_creation = normalized_prompt_accounting(
         selected_endpoint.provider, body, model_id=selected_endpoint.model_id
     )
+    if (cache_read, cache_creation) != (body.cache_read_count, body.cache_creation_count):
+        logger.warning("gateway.settle cache counters clamped to inclusive input total")
+        body = body.model_copy(update={
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        })
     cache_creation_1h = body.cache_creation_1h_count
     if (body.cache_creation_1h_input_tokens or 0) > cache_creation:
         logger.warning("gateway.settle cache_creation_1h_input_tokens clamped to cache creation total")

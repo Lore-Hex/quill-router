@@ -491,6 +491,9 @@ class GatewayAuthorizeRequest(_Lenient):
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayAuthorizeRequest:
+        limits = (self.max_tokens, self.max_completion_tokens, self.max_output_tokens)
+        if len({limit for limit in limits if limit is not None}) > 1:
+            raise ValueError("output token limits must agree")
         if not self.api_key_hash and not self.api_key_lookup_hash:
             raise ValueError("api_key_hash or api_key_lookup_hash is required")
         self.model = canonical_router_model_id(self.model)
