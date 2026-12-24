@@ -1010,7 +1010,9 @@ def test_settle_passed_no_rules_is_wrong() -> None:
 
 
 @pytest.mark.parametrize("end, wrong", [
-    ("passed.no_rules", True), ("gap.body", True), ("failed.busy", True), ("failed.panic", True), ("answered", True),
+    ("passed.no_rules", True), ("gap.body", True), ("failed.busy", True), ("failed.panic", True),
+    # Of an edge that answers, as it does from step 14 on.
+    ("answered.accepted", True), ("asked.stale", True), ("unwritten", True), ("same.would_pass", True),
     ("passed.not_marked", False), ("owner_refused", False), ("owner_retry", False), ("retry", False),
     ("row_changed", False), ("unanswered", False),
 ])
@@ -1030,7 +1032,10 @@ def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> N
         "same", "differs", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
         "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "passed.no_snapshot",
         "passed.not_marked", "passed.row_canceled", "passed.row_unread", "passed.row_unreadable",
+        "same.would_pass", "unwritten",
     }
+    # And those that it puts together from a reason ("owner." is a part of a line, and no end).
+    assert set(re.findall(r'"([a-z_]+)[.](?:[a-z_]+)?" ?[+]', source)) == {"answered", "asked", "passed", "owner"}
 
 
 def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

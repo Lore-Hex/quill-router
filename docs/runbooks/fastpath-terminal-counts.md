@@ -534,6 +534,7 @@ each is counted once more as it ends:
 | `passed.<reason>` | passed through without comparison (`not_marked`, `body`, `content_type`, `row_canceled`, `row_unread`, `row_unreadable`, `no_snapshot`, `boot_unread`, `boot_unchecked`, `usage_overflow`, `other`, or `no_rules`; `passed.no_rules` fails a comparison day) |
 | `gap.body` | Go rejected the request body while Python accepted with 200; fails a comparison day |
 | `failed.<reason>` | comparison failed before an end was known (`panic`, `body`, `busy`); fails a comparison day |
+| `answered.<reason>`, `asked.<reason>`, `unwritten`, `same.would_pass` | of an edge that answers heartbeats (step 14): it answered, it asked the owner and passed the heartbeat on, its answer could not be written, or the same as Python's where it would have passed the heartbeat on. No edge answers in step 13, so each fails its comparison day |
 
 Unlike `heartbeat_rules` and `edge_settles`, `edge_heartbeats` writes no
 per-heartbeat apart lines: only differences have a per-request line

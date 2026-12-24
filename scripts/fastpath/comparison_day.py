@@ -175,13 +175,14 @@ DIFF_LINE = {
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
-    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "answered"}),
+    # The last two are of an edge that answers, as "answered.<reason>" is.
+    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "same.would_pass", "unwritten"}),
 }
 WRONG_PREFIXES = {
     "heartbeat": frozenset({"failed", "asked"}),
     # A settle's gap has a line of its own to look it up by; a heartbeat's has none.
     "settle": frozenset({"failed", "asked"}),
-    "edge_heartbeat": frozenset({"failed", "asked", "gap"}),
+    "edge_heartbeat": frozenset({"failed", "asked", "gap", "answered"}),
 }
 # The words that have a line each. Of a word with a reason after a dot, what is before it.
 APART = {
