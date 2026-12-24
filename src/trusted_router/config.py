@@ -753,6 +753,11 @@ class Settings(BaseSettings):
     auction_overload_reports: int = Field(default=3, ge=1, le=1000)
     auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
     auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
+    # Email a provider's portal contacts when Pool pauses its offer after an
+    # upstream error. Off: the pause ends by itself, the portal shows it, and
+    # operators still get the Sentry error. Turned on, it also sends the
+    # emails owed for pauses of the past day.
+    auction_pause_emails: bool = False
     auction_allowed_workspaces: str = ""
     # The providers that may create a Pool offer or turn one on: slugs,
     # separated by commas. Empty means none. A provider is listed once we pay it

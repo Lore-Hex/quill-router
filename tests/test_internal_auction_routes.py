@@ -106,7 +106,7 @@ from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType, UsageType
 
 # Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
-pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model", "pool_pause_emails_on")
 
 _INTERNAL_TOKEN = "test-auction-internal-secret"  # noqa: S105
 
@@ -1927,6 +1927,51 @@ def test_overload_route_registers_announce_background_task_only_when_paused_and_
         "add_task",
         "announce_pause:off-bg-1",
     ]
+
+
+def test_the_routes_send_no_pause_email_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TR_AUCTION_PAUSE_EMAILS")
+    settings = _make_settings(
+        auction_enabled=True,
+        auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
+    )
+    client = TestClient(create_app(settings, init_observability=False))
+    tasks: list[Any] = []
+
+    class _Paused:
+        offer_id = "off-bg-1"
+        offer_paused = True
+
+    class _FakeWatch:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def report(self, **_kwargs: Any) -> _Paused:
+            return _Paused()
+
+    class _ReadyDesk:
+        def ready_orders(self, **_kwargs: Any) -> tuple[Any, ...]:
+            return ()
+
+    monkeypatch.setattr(service_mod, "get_auction_service", lambda _s: _FakeService())
+    monkeypatch.setattr(overload_mod, "OverloadWatch", _FakeWatch)
+    monkeypatch.setattr(desk_mod, "desk_for", lambda _svc: _ReadyDesk())
+    monkeypatch.setattr(
+        BackgroundTasks, "add_task", lambda self, func, *args, **kwargs: tasks.append(func)
+    )
+
+    paused = client.post(
+        "/internal/gateway/auction/grants/overload",
+        headers=_headers(),
+        json={"grant_id": "grant-bg-1", "gateway_id": "pool:bg", "status_code": 503},
+    )
+    ready = client.post(
+        "/internal/gateway/auction/orders/ready", headers=_headers(), json={"limit": 10}
+    )
+
+    assert (paused.status_code, paused.json()) == (200, {"data": {"offer_paused": True}})
+    assert (ready.status_code, ready.json()) == (200, {"data": {"orders": []}})
+    assert tasks == []
 
 
 def test_overload_route_announce_pause_exception_keeps_answer_and_hides_exception_text(

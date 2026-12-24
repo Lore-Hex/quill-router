@@ -3305,8 +3305,8 @@ Going live lets orders in. Two things come first:
    Proof: the `describe` in step 2 of "First run" prints `PAUSED`, and the
    worker's lines go on.
 
-4. After the first test pause of an offer, do the two proofs under "The
-   pause email" below.
+4. If pause emails are on (`TR_AUCTION_PAUSE_EMAILS`), do the two proofs
+   under "The pause email" below after the first test pause of an offer.
 
 5. Before any planned stop of more than a few minutes (a pause of the
    rounds, or `dark`), cancel the test orders that rest first: what
@@ -3331,6 +3331,11 @@ Going live lets orders in. Two things come first:
    ```
 
 ### The pause email
+
+Off by default since December 2026: nothing is sent, and none of the lines
+below is logged, unless `TR_AUCTION_PAUSE_EMAILS` is true on the service, the
+worker and the round job. The pause ends by itself after 15 minutes, the
+portal shows it, and operators get the Sentry error. With the setting on:
 
 When too many requests to a provider's offer fail, the exchange pauses the
 offer (the rule is under "grants/overload" in the

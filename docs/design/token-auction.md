@@ -111,8 +111,8 @@ work the offer runs (see Money).
 
 **Provider cooldown.** The first qualifying upstream error pauses new Pool
 work for that provider across models and grades for 15 minutes. Pool sends a
-Sentry error and emails the provider contacts. Failures during the same pause
-do not extend it. At expiry, otherwise eligible offers can receive work again.
+Sentry error, and the provider portal shows the pause. Failures during the
+same pause do not extend it. At expiry, otherwise eligible offers can receive work again.
 Manual pauses, suspensions and withdrawals are not lifted. This changes
 neither ordinary routing nor the existing rules for handing back failed work.
 
@@ -1764,6 +1764,10 @@ begins with exactly that text (case-sensitive, at the start), whatever its
 status, and counts every other report only when its status is in the counted
 set. When a pause includes such reports, the email says that the provider's
 account refused the request.
+
+Pause emails are off by default (`TR_AUCTION_PAUSE_EMAILS`); the rest of this
+section about them applies only when that setting is true. Turning it on also
+sends the emails owed for pauses of the past day.
 
 When the rule pauses an offer, the control plane sends one email to each
 person who has access to the provider's portal, the view-only role included,

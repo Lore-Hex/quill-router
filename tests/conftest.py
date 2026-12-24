@@ -750,3 +750,9 @@ def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.token_auction import service
 
     monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())
+
+
+@pytest.fixture
+def pool_pause_emails_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of the pause emails, which are off by default."""
+    monkeypatch.setenv("TR_AUCTION_PAUSE_EMAILS", "true")

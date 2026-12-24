@@ -611,7 +611,8 @@ def register(router: APIRouter) -> None:
             orders = desk_for(service).ready_orders(
                 limit=body.limit, after_order_id=body.after_order_id
             )
-        background_tasks.add_task(_announce_unsent_pauses, settings, service)
+        if settings.auction_pause_emails:
+            background_tasks.add_task(_announce_unsent_pauses, settings, service)
         return {
             "data": {
                 "orders": [
@@ -718,6 +719,6 @@ def register(router: APIRouter) -> None:
             )
         offer_paused = bool(outcome.offer_paused)
         answer = {"data": {"offer_paused": offer_paused}}
-        if offer_paused:
+        if offer_paused and settings.auction_pause_emails:
             background_tasks.add_task(_announce_pause, settings, service, outcome.offer_id)
         return answer
