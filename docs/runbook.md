@@ -2818,7 +2818,7 @@ checks that the book has not been put back to an earlier moment ("The fence",
 below) and that the rounds are not paused ("Stopping"), and does nothing else
 when either is so or when it cannot tell. It clears each grade, then lapses
 grants and drains the exchange's ledger outbox inside a 40 second budget, and
-then spends up to about 20 seconds on pause emails that are still owed.
+then, when pause emails are on, spends up to about 20 seconds on those owed.
 
 - `trusted-router-pool-rounds` is the rounds worker, which runs the rounds:
   a Cloud Run service of one instance that is always up, that nothing calls
@@ -3305,8 +3305,8 @@ Going live lets orders in. Two things come first:
    Proof: the `describe` in step 2 of "First run" prints `PAUSED`, and the
    worker's lines go on.
 
-4. After the first test pause of an offer, do the two proofs under "The
-   pause email" below.
+4. If pause emails are on (`TR_AUCTION_PAUSE_EMAILS`), do the two proofs
+   under "The pause email" below after the first test pause of an offer.
 
 5. Before any planned stop of more than a few minutes (a pause of the
    rounds, or `dark`), cancel the test orders that rest first: what
@@ -3331,6 +3331,16 @@ Going live lets orders in. Two things come first:
    ```
 
 ### The pause email
+
+Off by default since December 2026: nothing is sent, and none of the lines
+below is logged. The pause ends by itself after 15 minutes, the portal shows
+it, and operators get the Sentry error.
+
+`TR_AUCTION_PAUSE_EMAILS` turns the emails on, for each process by itself:
+the service, the worker and the round job. One of them with the setting on is
+enough to send emails and raise the alerts below, so to stop them it must be
+off on all three. Turning it on also sends what is owed for pauses of the past
+24 hours, including pauses that have already ended. With the setting on:
 
 When too many requests to a provider's offer fail, the exchange pauses the
 offer (the rule is under "grants/overload" in the
