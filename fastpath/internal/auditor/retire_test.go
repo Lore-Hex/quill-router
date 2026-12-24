@@ -507,8 +507,13 @@ func TestRetireSweepEndToEndOnEmulator(t *testing.T) {
 		t.Fatalf("mark draining: %v %v", ok, err)
 	}
 	zero := int64(0)
+	packAuth, err := store.NewAuthorizationID(f.ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	committed, _, err := f.s.Commit(ctx, []store.CommitRequest{{
 		Ref: f.ref, Boundary: &store.Boundary{S: 0, T: time.Now().UTC()}, HoldsListedSeq: &zero,
+		Winners: []store.Winner{{AuthorizationID: packAuth, Kind: "refund", RecordID: "o1"}},
 	}})
 	if err != nil || len(committed) != 1 || committed[0].Refused != "" {
 		t.Fatalf("commit S: %+v %v", committed, err)

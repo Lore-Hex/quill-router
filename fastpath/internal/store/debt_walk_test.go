@@ -668,7 +668,6 @@ func (d *debtWalk) commitBeside(ctx context.Context, l *debtLease, money []Money
 	d.shards.settle(changes, releases)
 	l.advance(d, "the commit beside a refused one", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version})
 	_, faults := l.bookedEach(money)
 	if !slices.Equal(got[0].Faults, faults) {
 		d.fatalf("the commit beside a refused one faulted %v, and the walk's ledger %v", got[0].Faults, faults)
@@ -855,8 +854,8 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		want["fence_time"] = spanner.NullTime{Time: l.expiry.Add(d.s.cfg.Skew + d.s.cfg.PublishDeadline), Valid: true}
 	}
 	if l.state == "closed" {
-		// Every commit stores a pack whose work the walk never marks done,
-		// so a closed lease's row is kept: no retire_at.
+		// The walk never marks a pack done, so a closed lease retires at its
+		// close only when none of its commits had winners.
 		want["closed_at"], want["close_kind"] = l.closedAt, spanner.NullString{StringVal: "auditor", Valid: true}
 		if len(l.packs) == 0 {
 			want["retire_at"] = l.closedAt
@@ -1103,7 +1102,9 @@ func (d *debtWalk) commit(ctx context.Context, l *debtLease, money []MoneyOp, bo
 	}
 	l.advance(d, "the commit", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	if len(req.Winners) > 0 {
+		l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	}
 	d.checkPacks(l)
 	if boundary {
 		l.boundary = seq

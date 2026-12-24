@@ -2941,6 +2941,9 @@ func reconstructCommitTx(tx capturedTx) (reconstructedTx, error) {
 				if err := json.Unmarshal(packRaw, &decoded); err != nil {
 					return out, err
 				}
+				if wc == 0 {
+					return out, fmt.Errorf("lease %v inserted empty tr_lease_winners pack", store.LeaseRef{Workspace: ws, LeaseID: leaseID})
+				}
 				if int64(len(decoded.Winners)) != wc {
 					return out, fmt.Errorf("winner_count %d != len(winners) %d", wc, len(decoded.Winners))
 				}
@@ -2988,9 +2991,6 @@ func reconstructCommitTx(tx capturedTx) (reconstructedTx, error) {
 		}
 	}
 	for _, entry := range out.leases {
-		if !entry.hasPack {
-			return out, fmt.Errorf("lease %v missing tr_lease_winners insert", entry.req.Ref)
-		}
 		out.estMut = store.SatAdd(out.estMut, entry.req.WriteMutations())
 		out.estBytes = store.SatAdd(out.estBytes, entry.req.WriteBytes(entry.packBytes))
 	}
@@ -3174,7 +3174,7 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			wantMut := 18*100 + 26 + 12 + btoi(dropChunks)
 			if rec.holdUpserts != 100 || rec.badHoldColCount != 0 || rec.unlistedHoldUpserts != 0 ||
 				rec.leaseUpdates != 1 || rec.revokedLeaseUpdates != 0 || rec.donorUpdates != 0 ||
-				rec.creditUpdates != 0 || rec.winnerInserts != 1 || rec.winnerCount != 0 ||
+				rec.creditUpdates != 0 || rec.winnerInserts != 0 || rec.winnerCount != 0 ||
 				rec.dropChunkDeletes != btoi(dropChunks) || rec.chunkUpserts != 0 {
 				t.Fatalf("unexpected reconstructed counts: %+v", rec)
 			}
@@ -3182,8 +3182,8 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 				t.Fatalf("captured tr_lease SET cols = %v, want %v", rec.leaseSetCols, expectedFaultFreeLeaseSetCols)
 			}
 			leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
-			observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(dropChunks) + 7*rec.chunkUpserts
-			if observedWrites != 18*100+25+12+btoi(dropChunks) || observedWrites > rec.estMut {
+			observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12*rec.winnerInserts + btoi(dropChunks) + 7*rec.chunkUpserts
+			if observedWrites != 18*100+25+btoi(dropChunks) || observedWrites > rec.estMut {
 				t.Fatalf("observedWrites = %d (leaseUpdateWrites=%d) estMut = %d", observedWrites, leaseUpdateWrites, rec.estMut)
 			}
 			if rec.estMut != wantMut || rec.estMut != gotStat.EstMutations || rec.estBytes != gotStat.EstBytes {
@@ -3607,12 +3607,12 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	if rec.donorUpdates != 0 || rec.creditUpdates != 0 {
 		t.Fatalf("manifest donorUpdates=%d creditUpdates=%d, want 0 and 0", rec.donorUpdates, rec.creditUpdates)
 	}
-	if rec.winnerInserts != 1 || rec.winnerCount != 0 || rec.holdDeletes != 0 {
-		t.Fatalf("manifest winnerInserts=%d winnerCount=%d holdDeletes=%d, want 1, 0, 0",
+	if rec.winnerInserts != 0 || rec.winnerCount != 0 || rec.holdDeletes != 0 {
+		t.Fatalf("manifest winnerInserts=%d winnerCount=%d holdDeletes=%d, want 0, 0, 0",
 			rec.winnerInserts, rec.winnerCount, rec.holdDeletes)
 	}
-	if entry, ok := rec.leases[ref]; !ok || entry.packBytes != 20 {
-		t.Fatalf("manifest empty packBytes = %+v, want 20", entry)
+	if entry, ok := rec.leases[ref]; !ok || entry.hasPack {
+		t.Fatalf("manifest lease entry = %+v, want no pack insert", entry)
 	}
 	if (rec.dropChunkDeletes != 0 && rec.dropChunkDeletes != 1) || rec.chunkUpserts != 0 {
 		t.Fatalf("manifest dropChunkDeletes=%d chunkUpserts=%d, want 0|1 and 0",
@@ -3624,9 +3624,9 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	hasDropChunks := rec.dropChunkDeletes == 1
 	// Observed documented write total derives the UPDATE tr_lease mutation count
 	// from the captured SET column list (len + 10 default + 2 PK); the estimator
-	// reserves 26 (14 + 10 + 2).
+	// reserves 26 (14 + 10 + 2) plus 12 for a winner pack as an upper bound.
 	leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
-	observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
+	observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12*rec.winnerInserts + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	wantEstMut := 18*rec.holdUpserts + 26 + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	if rec.estMut != wantEstMut {
 		t.Fatalf("txEstMut = %d, want %d (hasDropChunks=%v)", rec.estMut, wantEstMut, hasDropChunks)
