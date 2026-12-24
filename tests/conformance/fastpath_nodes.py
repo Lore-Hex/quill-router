@@ -50,9 +50,11 @@ REQUIRED_FAULT_CASES: tuple[str, ...] = (
 CORPUS_TEST_CLASSNAME = "tests.conformance.test_fastpath_corpus_native"
 REQUIRED_CORPUS_CASES: tuple[str, ...] = (
     "test_corpus_cases_are_all_accounted_for",
+    "test_corpus_vector_rows_match_seeded_helpers",
     "test_edge_settle_vectors_match_async_v1_corpus",
-    "test_asyncsettle_compose_and_auditor_match_async_v1_corpus",
+    "test_asyncsettle_compose_auditor_and_estimator_match_async_v1_corpus",
     "test_mutated_recorded_answer_fails_go_tests",
+    "test_duplicated_vector_case_fails_name_check",
     "test_checked_in_vectors_pass_without_env_var",
 )
 

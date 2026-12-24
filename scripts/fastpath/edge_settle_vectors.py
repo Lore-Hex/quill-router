@@ -565,6 +565,7 @@ READ_STAGE_REASONS: dict[str, set[str]] = {
     "intent": {"body"},
     "ticket_expired": {"ticket_expired"},
     "verify_ticket": {"ticket_epoch", "journal_region", "ticket_audience"},
+    "policy_disabled": {"no_rules"},
 }
 
 # Refusal stages observed after the authorization row is read (Go Compose stage).
@@ -575,6 +576,7 @@ ROW_STAGE_REASONS: dict[str, set[str]] = {
     "let_in": {"not_let_in"},
     "settled": {"settled"},
     "record": {"unrecordable", "record_too_large"},
+    "policy_not_taken": {"not_taken"},
 }
 
 
@@ -920,6 +922,9 @@ def _observed_refusal_stage(
     trace: dict[str, Any],
     status_code: int,
     resp_body: dict[str, Any] | None,
+    *,
+    cfg: Settings | None = None,
+    workspace_id: str | None = None,
 ) -> str:
     """Derive the stage where Python refused directly from what ran."""
     stage = trace.get("stage")
@@ -929,17 +934,26 @@ def _observed_refusal_stage(
         return "unmarked"
     if (
         status_code == 200
-        and not trace.get("row_read")
         and isinstance(resp_body, dict)
         and isinstance(resp_body.get("data"), dict)
         and isinstance(resp_body["data"].get("acceptance"), dict)
         and resp_body["data"]["acceptance"].get("status") == "sync_required"
     ):
         reason = resp_body["data"].get("reason")
-        if reason == "ticket_expired":
-            return "ticket_expired"
-        if reason == "unsupported_cohort":
-            return "exclusion" if trace.get("excluded") is not None else "decide_off"
+        if not trace.get("row_read"):
+            if reason == "ticket_expired":
+                return "ticket_expired"
+            if reason == "unsupported_cohort":
+                return "exclusion" if trace.get("excluded") is not None else "decide_off"
+            if reason == "disabled" and cfg is not None and not cfg.async_settle_admission_enabled:
+                return "policy_disabled"
+        elif (
+            reason == "not_eligible"
+            and cfg is not None
+            and workspace_id is not None
+            and not cfg.async_settle_pilot_allows(workspace_id)
+        ):
+            return "policy_not_taken"
     raise AssertionError(
         f"{name}: could not observe Python refusal stage (status={status_code}, trace={trace})"
     )
@@ -1019,8 +1033,13 @@ def _refusal_expect(
     *,
     expect_reason: str,
     expect_rule: str,
+    cfg: Settings | None = None,
+    workspace_id: str | None = None,
+    resp_text: str | None = None,
 ) -> dict[str, Any]:
-    observed_stage = _observed_refusal_stage(name, trace, status_code, resp_body)
+    observed_stage = _observed_refusal_stage(
+        name, trace, status_code, resp_body, cfg=cfg, workspace_id=workspace_id,
+    )
     if observed_stage in READ_STAGE_REASONS:
         assert not trace["row_read"], (name, observed_stage, trace)
         assert expect_reason in READ_STAGE_REASONS[observed_stage], (
@@ -1040,14 +1059,17 @@ def _refusal_expect(
         f"{name}: expect_rule {expect_rule!r} names {rule_owner!r}, "
         f"but Python failed first in {observed_owner!r} (trace={trace})"
     )
+    refusal: dict[str, Any] = {
+        "stage": observed_stage,
+        "reason": expect_reason,
+        "python_rule": f"{observed_owner}:{rule_detail}",
+        "status_code": status_code,
+    }
+    if resp_text is not None:
+        refusal["body"] = resp_text
     return {
         "ask": None,
-        "refusal": {
-            "stage": observed_stage,
-            "reason": expect_reason,
-            "python_rule": f"{observed_owner}:{rule_detail}",
-            "status_code": status_code,
-        },
+        "refusal": refusal,
     }
 
 
@@ -1073,6 +1095,9 @@ def _run_case(
     raw_bytes: bytes | None = None,
     settle_facts: dict[str, Any] | None = None,
     provider_display: str | None = None,
+    kind: str = "settle",
+    synchronous: bool = False,
+    record_refusal_body: bool = False,
     classify_refusal: Callable[
         [str, dict[str, Any], int, dict[str, Any] | None, HTTPException | None],
         tuple[str, str],
@@ -1124,32 +1149,35 @@ def _run_case(
         if expect_reason is None and classify_refusal is None:
             resp = async_settle_handler.handle(
                 raw_bytes,
-                kind="settle",
+                kind=kind,
                 runtime=rt,
                 settings=cfg,
                 started=0.0,
-                synchronous=False,
+                synchronous=synchronous,
             )
             expect_obj = _ask_expect(name, resp, sent)
         else:
             status_code: int
             resp_body: dict[str, Any] | None = None
+            resp_text: str | None = None
             caught_exc: HTTPException | None = None
             resp_obj: Any = None
             try:
                 resp_obj = async_settle_handler.handle(
                     raw_bytes,
-                    kind="settle",
+                    kind=kind,
                     runtime=rt,
                     settings=cfg,
                     started=0.0,
-                    synchronous=False,
+                    synchronous=synchronous,
                 )
                 status_code = resp_obj.status_code
-                resp_body = json.loads(bytes(resp_obj.body).decode("utf-8"))
+                resp_text = bytes(resp_obj.body).decode("utf-8")
+                resp_body = json.loads(resp_text)
             except HTTPException as exc:
                 caught_exc = exc
                 status_code = exc.status_code
+                resp_text = json.dumps(exc.detail, separators=(",", ":"))
             if expect_reason is None and caught_exc is None and len(sent) == 1:
                 expect_obj = _ask_expect(name, resp_obj, sent)
             else:
@@ -1170,6 +1198,9 @@ def _run_case(
                     resp_body,
                     expect_reason=reason,
                     expect_rule=rule,
+                    cfg=cfg,
+                    workspace_id=settle_facts["workspace_id"],
+                    resp_text=resp_text if record_refusal_body else None,
                 )
 
     return {

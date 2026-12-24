@@ -29,13 +29,28 @@ import (
 type settleCase struct {
 	Name string `json:"name"`
 	// Body is what the gateway sent, and Rules and Now what Python held it to.
-	Body         string      `json:"body"`
-	Rules        vectorRules `json:"rules"`
-	Now          int64       `json:"now"`
-	Row          caseRow     `json:"row"`
-	Settle       caseSettle  `json:"settle"`
-	ProviderName string      `json:"provider_name"`
-	Expect       caseExpect  `json:"expect"`
+	Body         string            `json:"body"`
+	Rules        vectorRules       `json:"rules"`
+	Now          int64             `json:"now"`
+	Row          caseRow           `json:"row"`
+	Settle       caseSettle        `json:"settle"`
+	ProviderName string            `json:"provider_name"`
+	Expect       caseExpect        `json:"expect"`
+	Mode         string            `json:"mode,omitempty"`
+	LiveEndpoint *caseLiveEndpoint `json:"live_endpoint,omitempty"`
+	Policy       *casePolicy       `json:"policy,omitempty"`
+}
+
+type caseLiveEndpoint struct {
+	State           string `json:"state"`
+	PromptPrice     *int64 `json:"prompt_price,omitempty"`
+	CompletionPrice *int64 `json:"completion_price,omitempty"`
+}
+
+type casePolicy struct {
+	AdmissionEnabled            bool     `json:"admission_enabled"`
+	AdmissionWorkspaces         []string `json:"admission_workspaces,omitempty"`
+	AdmissionExcludedWorkspaces []string `json:"admission_excluded_workspaces,omitempty"`
 }
 
 type caseRow struct {
@@ -88,8 +103,9 @@ type caseSettle struct {
 }
 
 type caseExpect struct {
-	Ask     *caseAsk     `json:"ask"`
-	Refusal *caseRefusal `json:"refusal"`
+	Ask          *caseAsk     `json:"ask"`
+	Refusal      *caseRefusal `json:"refusal"`
+	GoPassReason string       `json:"go_pass_reason,omitempty"`
 }
 
 type caseAsk struct {
@@ -115,6 +131,7 @@ type caseRefusal struct {
 	Reason     string `json:"reason"`
 	PythonRule string `json:"python_rule"`
 	StatusCode int    `json:"status_code"`
+	Body       string `json:"body,omitempty"`
 }
 
 const settleVectorsEnv = "FASTPATH_EDGE_SETTLE_VECTORS"
@@ -321,17 +338,43 @@ func refusalStageKind(t *testing.T, stage string, want Reason) bool {
 
 func TestComposeVectors(t *testing.T) {
 	cases := loadSettleCases(t)
-	var goodCount, refusedCount int
+	var goodCount, refusedCount, taken, ran int
 	for _, c := range cases {
+		if c.Mode == "sync" || (c.Expect.Refusal != nil &&
+			(c.Expect.Refusal.Stage == "policy_disabled" || c.Expect.Refusal.Stage == "policy_not_taken")) {
+			continue
+		}
+		taken++
 		if c.Expect.Ask != nil {
 			goodCount++
 		} else {
 			refusedCount++
 		}
 		t.Run(c.Name, func(t *testing.T) {
+			ran++
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
 			read, readReason := Read([]byte(c.Body), c.Rules.toRules(), c.Now)
+
+			if c.Expect.GoPassReason != "" {
+				if readReason != ReasonNone || read == nil {
+					t.Fatalf("Read refused go-pass case: reason=%q", readReason)
+				}
+				if *read != s {
+					t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+				}
+				provider := c.ProviderName
+				if c.LiveEndpoint != nil && c.LiveEndpoint.State == "retired" {
+					provider = ""
+				}
+				ask, reason := Compose(read, row, provider)
+				want := Reason(c.Expect.GoPassReason)
+				if ask != nil || reason != want {
+					t.Fatalf("Compose with provider=%q: got ask!=nil=%v reason=%q, want nil / %q",
+						provider, ask != nil, reason, want)
+				}
+				return
+			}
 
 			if c.Expect.Ask != nil {
 				if readReason != ReasonNone || read == nil {
@@ -439,10 +482,11 @@ func TestComposeVectors(t *testing.T) {
 			}
 		})
 	}
-	if goodCount+refusedCount != len(cases) {
-		t.Fatalf("unexpected counts: good=%d refused=%d total=%d", goodCount, refusedCount, len(cases))
-	}
-	if os.Getenv(settleVectorsEnv) == "" && (goodCount < 20 || refusedCount < 90) {
+	if os.Getenv(settleVectorsEnv) != "" {
+		if ran != taken {
+			t.Fatalf("ran %d of %d taken cases", ran, taken)
+		}
+	} else if goodCount < 20 || refusedCount < 90 {
 		t.Fatalf("unexpected counts: good=%d refused=%d", goodCount, refusedCount)
 	}
 }
@@ -662,12 +706,14 @@ func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte
 func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 	cases := loadSettleCases(t)
 	checked := 0
+	ran := 0
 	for _, c := range cases {
-		if c.Expect.Ask == nil {
+		if c.Mode == "sync" || c.Expect.Ask == nil {
 			continue
 		}
 		checked++
 		t.Run(c.Name, func(t *testing.T) {
+			ran++
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
 			ask, reason := Compose(&s, row, c.ProviderName)
@@ -697,6 +743,9 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 		})
 	}
 	if os.Getenv(settleVectorsEnv) != "" {
+		if ran != checked || checked == 0 {
+			t.Fatalf("auditor ran %d of %d good cases", ran, checked)
+		}
 		return
 	}
 	if checked < 20 {
@@ -1073,34 +1122,6 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 		}
 	})
 
-	t.Run("full_record_size_estimator_exact_on_all_good_vectors", func(t *testing.T) {
-		for _, c := range loadSettleCases(t) {
-			if c.Expect.Ask == nil {
-				continue
-			}
-			row := c.Row.toSettleRow(t)
-			s := c.Settle.toSettle()
-			open, reason := parseOpenMarkedRow(row)
-			if reason != ReasonNone {
-				t.Fatalf("%s: parseOpenMarkedRow failed: %q", c.Name, reason)
-			}
-			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
-			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
-			benchID := "bench-" + uuid5Hex(s.GenerationID)
-			gotLen, fits := fullRecordV1EncodedLen(
-				&s, row, open, s.GenerationID, benchID, ended,
-				settledAuthPayloadObject(&s, open, s.GenerationID),
-				generationPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
-				activityPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
-				benchmarkPayloadObject(&s, row, open, c.ProviderName, benchID, ended),
-				FullRecordMaxBytes, nil,
-			)
-			if !fits || gotLen != len(c.Expect.Ask.Full) {
-				t.Errorf("%s: estimated len=%d (fits=%v), want exact %d", c.Name, gotLen, fits, len(c.Expect.Ask.Full))
-			}
-		}
-	})
-
 	t.Run("end_of_life_offset_bounds", func(t *testing.T) {
 		for _, okText := range []string{
 			"2026-10-15T13:59:00+23:59",
@@ -1131,6 +1152,50 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 			t.Fatalf("quoteNoSafe mismatch: got %q want %q", got, want)
 		}
 	})
+}
+
+func TestFullRecordSizeEstimatorVectors(t *testing.T) {
+	cases := loadSettleCases(t)
+	checked := 0
+	ran := 0
+	for _, c := range cases {
+		if c.Mode == "sync" || c.Expect.Ask == nil {
+			continue
+		}
+		checked++
+		t.Run(c.Name, func(t *testing.T) {
+			ran++
+			row := c.Row.toSettleRow(t)
+			s := c.Settle.toSettle()
+			open, reason := parseOpenMarkedRow(row)
+			if reason != ReasonNone {
+				t.Fatalf("parseOpenMarkedRow failed: %q", reason)
+			}
+			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
+			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
+			benchID := "bench-" + uuid5Hex(s.GenerationID)
+			gotLen, fits := fullRecordV1EncodedLen(
+				&s, row, open, s.GenerationID, benchID, ended,
+				settledAuthPayloadObject(&s, open, s.GenerationID),
+				generationPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
+				activityPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
+				benchmarkPayloadObject(&s, row, open, c.ProviderName, benchID, ended),
+				FullRecordMaxBytes, nil,
+			)
+			if !fits || gotLen != len(c.Expect.Ask.Full) {
+				t.Errorf("estimated len=%d (fits=%v), want exact %d", gotLen, fits, len(c.Expect.Ask.Full))
+			}
+		})
+	}
+	if os.Getenv(settleVectorsEnv) != "" {
+		if ran != checked || checked == 0 {
+			t.Fatalf("size estimator ran %d of %d good cases", ran, checked)
+		}
+		return
+	}
+	if checked < 20 {
+		t.Fatalf("expected at least 20 good cases checked by size estimator, got %d", checked)
+	}
 }
 
 func repeatJSONArray(n int, elem string) string {
