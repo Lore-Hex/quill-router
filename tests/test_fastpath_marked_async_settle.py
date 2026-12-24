@@ -665,6 +665,24 @@ def test_marked_sync_settle_binding_refused_then_older_wire_replay_finishes(env:
     _refused_then_replayed(held, lease, body)
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("key_hash", "another"), ("credit_reservation_id", "another"), ("candidate_endpoint_ids", ["another"]),
+])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_refused_marked_settles_retry_is_refused_and_never_asks_the_lease(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, field: str, value: Any,
+) -> None:
+    """Its copy is held, by an older process's intent too, and each retry on its
+    wire is held to its row again."""
+    held = Held(env)
+    _intent_of_an_older_process(held)
+    row = dataclasses.replace(held.row(), **{field: value})
+    monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
+    for _ in range(3):
+        assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding")
+    assert not lease.seen
+
+
 # -- time ----------------------------------------------------------------------
 
 

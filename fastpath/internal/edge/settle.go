@@ -25,6 +25,7 @@ import (
 const (
 	settlePath              = "/internal/gateway/settle"
 	settlementModeHeader    = "X-TR-Settlement-Mode"
+	settleOriginEdge        = "edge"
 	wireAsyncV1             = "async_v1"
 	wireSync                = "sync"
 	wireOlder               = "older"
@@ -743,9 +744,11 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 	if reason != "" {
 		return nil, "passed." + reason
 	}
-	ans, cause := admitter.SettleByOwner(ctx, ask.Settle)
-	wantDigest := sha256.Sum256(ask.Settle.Full)
-	if ans.Status == frontdoor.Won && ans.Kind == record.Settle && ans.Charge == ask.Settle.Charge &&
+	settle := ask.Settle
+	settle.Origin = settleOriginEdge
+	ans, cause := admitter.SettleByOwner(ctx, settle)
+	wantDigest := sha256.Sum256(settle.Full)
+	if ans.Status == frontdoor.Won && ans.Kind == record.Settle && ans.Charge == settle.Charge &&
 		len(ans.Digest) == sha256.Size && bytes.Equal(ans.Digest, wantDigest[:]) {
 		return ask.Won, "answered"
 	}

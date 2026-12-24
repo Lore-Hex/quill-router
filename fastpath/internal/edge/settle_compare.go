@@ -459,10 +459,11 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 			job.req.finish(authID, "same")
 			return
 		}
-		// The end is counted before the records are looked up, so that a failed
-		// read of them does not change it.
+		// The end is counted and its line written before the records are looked
+		// up: the line pages, and a node that stops meanwhile has written it.
 		job.req.finish(authID, "differs")
-		s.recordDiffNow(authID, pyStatus, ask.Settle.Envelope, ask.Settle.Row.Lease, ask.Settle.Full, disp.Digest)
+		s.logDiff(authID, "record", pyStatus, "-")
+		s.recordDiffNow(authID, ask.Settle.Envelope, ask.Settle.Row.Lease, ask.Settle.Full, disp.Digest)
 	}
 }
 
@@ -471,36 +472,40 @@ func (s *settles) logDiff(authID, what string, pyStatus int, members string) {
 		authID, what, pyStatus, members))
 }
 
+// logRecordMembers says which members of the two records differ, once the
+// other one is read, or "unread". The difference has had its own line.
+func (s *settles) logRecordMembers(authID, members string) {
+	s.logDiffLine(fmt.Sprintf("fastpath.settle_record_members authorization_id=%s members=%s", authID, members))
+}
+
 type pendingRecordDiff struct {
 	authID      string
 	leaseAuthID string
-	python      int
 	ourFull     []byte
 	digest      []byte
 	tries       int
 }
 
-func (s *settles) recordDiffNow(authID string, pyStatus int, sealedEnvelope, leaseID string,
+func (s *settles) recordDiffNow(authID string, sealedEnvelope, leaseID string,
 	ourFull, digest []byte) {
 	leaseAuthID, ok := envelopeAuthID(sealedEnvelope, leaseID)
 	if !ok {
-		s.logDiff(authID, "record", pyStatus, "unread")
+		s.logRecordMembers(authID, "unread")
 		return
 	}
 	if other, found, _ := s.readOtherRecord(context.Background(), leaseAuthID, digest); found {
-		s.logDiff(authID, "record", pyStatus, diffJSON(ourFull, other, true))
+		s.logRecordMembers(authID, diffJSON(ourFull, other, true))
 		return
 	}
 	s.mu.Lock()
 	if len(s.pending)+s.retrying >= maxPendingRecordDiffs {
 		s.mu.Unlock()
-		s.logDiff(authID, "record", pyStatus, "unread")
+		s.logRecordMembers(authID, "unread")
 		return
 	}
 	s.pending = append(s.pending, pendingRecordDiff{
 		authID:      authID,
 		leaseAuthID: leaseAuthID,
-		python:      pyStatus,
 		ourFull:     slices.Clone(ourFull),
 		digest:      slices.Clone(digest),
 		tries:       1,
@@ -521,7 +526,7 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 	for _, item := range items {
 		if ctx.Err() != nil {
 			if final {
-				s.logDiff(item.authID, "record", item.python, "unread")
+				s.logRecordMembers(item.authID, "unread")
 			} else {
 				remaining = append(remaining, item)
 			}
@@ -529,7 +534,7 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 		}
 		other, found, interrupted := s.readOtherRecord(ctx, item.leaseAuthID, item.digest)
 		if found {
-			s.logDiff(item.authID, "record", item.python, diffJSON(item.ourFull, other, true))
+			s.logRecordMembers(item.authID, diffJSON(item.ourFull, other, true))
 			continue
 		}
 		// A lookup that ctx cut short is not a try; one that completed with a
@@ -540,7 +545,7 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 		}
 		item.tries++
 		if final || item.tries >= maxRecordDiffTries {
-			s.logDiff(item.authID, "record", item.python, "unread")
+			s.logRecordMembers(item.authID, "unread")
 			continue
 		}
 		remaining = append(remaining, item)

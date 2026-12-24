@@ -557,3 +557,62 @@ resource "google_monitoring_alert_policy" "fastpath_record_compare_absent" {
 
   notification_channels = local.fastpath_alert_channels
 }
+
+# The edge's settle comparison difference line (settle_compare.go logDiff,
+# written by service.go through writeError at journald err priority <3> as
+# plain text). Step 10's shadow comparison and step 11's reference hundredth
+# must have zero differences (docs/design/fast-admission-terminals.md section
+# 8.1, "The reference after a cut-over"). The trailing space after the event
+# name keeps longer event names from matching, and the unit and severity
+# guards bind the policy to fastpath.service's ERROR lines alone.
+locals {
+  fastpath_settle_differs_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE:\"fastpath.settle_differs \"",
+    "severity>=ERROR",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_settle_differs" {
+  project     = local.gcp_project_id
+  name        = "fastpath_settle_differs"
+  description = "A fast path node wrote a fastpath.settle_differs line (docs/design/fast-admission-terminals.md section 8.1)."
+  filter      = local.fastpath_settle_differs_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: settle_differs"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  conditions {
+    display_name = "A fast path node wrote a fastpath.settle_differs line"
+    condition_matched_log {
+      filter = local.fastpath_settle_differs_filter
+    }
+  }
+
+  # As the other log-matched policies: one notification per five minutes, the
+  # incident closing on its own half an hour after the last line.
+  alert_strategy {
+    notification_rate_limit {
+      period = "300s"
+    }
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A fast path node wrote a `fastpath.settle_differs` line; the line names the authorization, what differed, Python's status, and the differing members. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}

@@ -3131,6 +3131,46 @@ def test_edge_settles_workspaces_are_published_in_order() -> None:
     assert published["fastpath_edge_settles"]["answer_workspaces"] == named
 
 
+def test_edge_settles_omits_answers_in_read_only_mode(key: Any) -> None:
+    """A read-only router refuses settles with 503, so it publishes no settle
+    answers while keeping the authority facts the edge needs for comparison."""
+    s1, k1 = VECTORS.ticket_key_pair(22, "key-ro")
+    rt = VECTORS.ticket_runtime(signer=s1, epoch=3, journal_region="us-east4")
+    base: dict[str, Any] = {
+        "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+        "fastpath_edge_settles": True, "async_settle_decide_route": True,
+    }
+    expected_compare = {
+        "decide_route": True,
+        "epoch": 3,
+        "journal_region": "us-east4",
+        "keys": [{"aud": k1.aud, "iss": k1.iss, "kid": k1.kid, "public_key": k1.public_key_b64url}],
+    }
+    writable = _settings(
+        key, **base, read_only=False,
+        fastpath_edge_settle_workspaces="ws-2,ws-1", fastpath_edge_settle_percent=10,
+    )
+    writable_body = _publisher(writable, Clock(T0), runtime=lambda: rt).current().body
+    assert json.loads(writable_body)["fastpath_edge_settles"] == {
+        "answer_percent": 10,
+        "answer_workspaces": ["ws-1", "ws-2"],
+        **expected_compare,
+    }
+    for workspaces, percent in (("ws-2,ws-1", 10), ("ws-1", 0), ("", 10)):
+        ro = _settings(
+            key, **base, read_only=True,
+            fastpath_edge_settle_workspaces=workspaces, fastpath_edge_settle_percent=percent,
+        )
+        ro_body = _publisher(ro, Clock(T0), runtime=lambda: rt).current().body
+        assert json.loads(ro_body)["fastpath_edge_settles"] == expected_compare
+        parsed = parse_edge_policy(ro_body)
+        assert parsed.fastpath_edge_settles is not None
+        assert parsed.fastpath_edge_settles.answer_workspaces is None
+        assert parsed.fastpath_edge_settles.answer_percent is None
+
+
 def test_edge_settles_four_keys_publish_and_five_keys_fail_at_start(key, tmp_path: Path) -> None:
     """Up to four distinct ticket keys start and publish cleanly through
     load_runtime; a fifth key is refused at Settings startup, never at publish."""
