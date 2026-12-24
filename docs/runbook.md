@@ -2063,6 +2063,170 @@ The reads are made one after another, a few for each item, and nothing is writte
 before the last one. A job of the largest size takes hours from a workstation, and
 an interrupted run can be started again.
 
+**Sealed Pool order compensation**: the same script gives back what the order of a
+sealed Pool job was charged, on the request of the job's owner. Such a job's id is
+`batch_pool_` and 32 hex digits. The exchange's book charges an order by portions, each
+as a whole, so the ledger does not say what one item cost. There are two claims:
+
+- Errors. Answers that can be read are errors although their items were charged. The
+  owner names each of these items by its index, counted from 0. One amount is agreed
+  for all of them, also when nobody knows in which portion an item was. Nobody opens
+  anything that is stored for the job. Pass `--agreed-amount`.
+- The whole order. The owner could use no answer in the time for reading. Pass
+  `--whole-order`: all that is left of what the order was charged goes back. There are
+  three reasons for this claim:
+  - The job's key was lost. The owner reads the job, and again an hour or more later,
+    and both reads are answered `410 sealing_key_lost`. Both are made within the time
+    for reading. Later the same `410` proves nothing, because what a finished job
+    stored may be deleted.
+  - A stored answer that the job's summary names is gone for good. One read that broke
+    off does not show that.
+  - The results were there to be read only when the time for reading was over, whatever
+    time the summary gives.
+
+  When a read came too late to show the reason, an amount is agreed instead.
+
+First check which job it is. The command cannot: neither the ledger nor the book tells
+a sealed Pool job from another one, and nothing goes back this way for one that is not
+sealed. Either of these shows that the batch is sealed, and the order is its own:
+
+- The batch as the API shows it to its owner, while it can be read: `sealed` is `true`,
+  and `id` is the batch id that the owner named. Until the batch has ended, `order_id`
+  in its `pool` block is that id without `batch_`.
+- The values of `header` and `enc` in the client's job file. The owner sends these two
+  and never the file, which can hold the key that opens the answers. They are not
+  secret, and a sealed batch's id is made from them, so these lines print its 32 digits.
+  The digits of another job's id are drawn at random, and no such values give them:
+
+```bash
+python3 - '<header>' '<enc>' <<'EOF'
+import base64, hashlib, sys
+values = [base64.b64decode(value, validate=True) for value in sys.argv[1:]]
+fields = b"".join(len(value).to_bytes(4, "big") + value for value in values)
+print(hashlib.sha256(b"trustedrouter-sealed-v1/batch-id\0" + fields).hexdigest()[:32])
+EOF
+```
+
+A Pool job has times of its own:
+
+- Its create time is `created_at` of the batch as the API shows it, and in `final` once
+  the batch has ended. The hold is made after it, up to about an hour later. The hold's
+  time is what there is to go by once the batch cannot be read any more.
+- Its results can be read until 25 days after its summary was made, or after its hard
+  end if that is earlier. The hard end is the create time plus the order's
+  `finish_within` plus 25 hours. It counts too when there is no summary, as for a job
+  whose key was lost.
+- A claim is made within a year after the create time.
+
+The request comes from the workspace's owner, as in point 1 above. Whoever takes it runs
+the command without `--apply` at once, also when the order is not final yet, and writes
+down:
+
+- the date of the claim;
+- the owner, the batch id with its create time, and how the batch was checked;
+- the items, or the reason for the whole order;
+- the id of the book, and the hold with its time as the command prints them.
+
+This record is needed later. The ledger does not say for which items an amount went
+back, and it deletes a hold after 400 days. Keep the record for a year after the create
+time, for as long as a claim for the batch can come, and until the last one is settled
+if that is later.
+
+The id of the book is `book_id` in the line that the fence's `status` prints ("The
+fence", below):
+
+```bash
+gcloud run jobs execute trusted-router-pool-round \
+  --project=quill-cloud-proxy --region=us-central1 --wait \
+  --args=-m,trusted_router.token_auction.fence_cli,status
+gcloud logging read \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round" AND "auction_fence.status"' \
+  --project=quill-cloud-proxy --freshness=10m --limit=1 --format='value(textPayload)'
+```
+
+When that line has a `stopped_at`, or its `ledger_mark` is above its `book_mark`, the
+claim waits. The book may have been put back to an earlier moment, and an order that has
+its release may not be final there. Settle claims again once the book is reconciled and
+the stop is cleared ("After a restore", below).
+
+Run the command for the claim without `--apply` and review what it prints. Then give the
+claim its number, and write it into the record before anything is paid. The grants of an
+order are numbered from 1. Take the lowest number that no grant has yet (the command
+lists them) and that no other claim of the order has in its record. After that, run the
+command with `--apply`, and keep what both printed with the record. `--help` explains
+the options of a Pool job when it comes with such a job's `--batch-id`:
+
+```bash
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
+  --agreed-amount <USD>
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
+  --whole-order
+```
+
+What the order was charged is its hold less its release. The book makes the release
+once, when the order is final: it has ended, and nothing more can be charged to it. The
+ledger gets it after every charge. As long as there is none, the command refuses and the
+claim waits: the order is not final yet, or its release is still on its way. Run the same
+command again later.
+
+Only an order that was charged its whole hold never gets a release, because a release of
+nothing leaves no row. When the release stays away, look the order up in one of two
+places:
+
+- The log line `auction_ledger.applied` with `kind=release` and the order's `order_id`.
+  The search is in step 5 of "Going live", below: add `AND "<order id>"` to its filter,
+  and give it a longer `--freshness`. When it says `amount_microdollars=0`, nothing was
+  released.
+- The order's page in the owner's console, under Pool orders. It shows `Released` only
+  once the order is final, and `Released: $0.00` says the same. Any other amount is
+  still on its way to the ledger.
+
+When one of them shows it, and only then, add `--nothing-was-released`, and note in the
+record who looked and where. The command refuses the option for an order that has a
+release.
+
+One command makes one grant, for all items of the claim: it is paid as a whole or not at
+all. The grant's number, which its event id ends with, belongs to the claim. `--after` is
+the number of grants before it, so one less, and is left out for the order's first. Every
+repeat for the claim has the same `--after`, and the ledger takes each number once. So a
+repeat after a lost answer cannot pay the claim twice. Only a new claim for the order
+takes the next number.
+
+The command is refused when the order had other grants than `--after` says. So `--apply`
+pays the total that the dry run showed: a hold, a release and a grant never change, and a
+grant that somebody else made in between is a refusal. All that goes back for an order is
+at most what it was charged, however two commands are timed. The usage that is booked to
+the workspace is no limit here, unlike for an amount agreed for a managed job: an order's
+charges are no part of it.
+
+After a refusal, or an `--apply` that was cut off:
+
+- When an `--apply` was cut off, or its answer was lost, run the same command again. It
+  makes the grant, or it is refused because the ledger has it, and shows what it gave.
+  Then the claim is paid. The refusal also names the next `--after`: that is for a new
+  claim, never for this one.
+- When the grant under the claim's number is another claim's, as the record of that one
+  shows, this claim is not paid yet. Write the next number into its record, take out of
+  an agreed amount what is paid already, and begin again with a dry run, for the whole
+  order too.
+- When the order had fewer grants than `--after` says, a claim with a lower number is not
+  paid yet. That one comes first.
+- When less is left of the charge than was agreed, agree on another amount. When nothing
+  is left, everything has gone back.
+- When a row of the ledger is not what it should be, the command names it. Find out how
+  it came there before anything goes back.
+- When the ledger has no hold for the order, check the three ids. When the claim came in
+  time and its record has a hold that is more than 400 days old, pass that hold:
+  `--recorded-hold <USD>@<time>`, with the time as the record has it, as in
+  `2026-12-24T10:15:00Z`. The command takes it only when the ledger has none and that
+  time is at least 400 days ago. Together with `--nothing-was-released`, no row of the
+  ledger shows that the three ids are right: check them against the record once more.
+
+What is said above of a deleted workspace, of the lifetime top-up and of what the
+workspace owes holds for these grants too.
+
 **Retired JSON-field cleanup**: `scripts/cleanup_legacy_credit_json.py` verifies
 the typed invariant and every configured shard before removing the three stale
 money keys. It preserves the credit row's Stripe, auto-refill, shard, and future

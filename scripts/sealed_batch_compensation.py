@@ -73,6 +73,7 @@ from trusted_router.config import Settings
 from trusted_router.money import dollars_to_microdollars, format_money_precise
 from trusted_router.storage import create_store
 from trusted_router.storage_models import CreditProvenance, GatewayAuthorization
+from trusted_router.token_auction.ledger import AUCTION_HOLD_KIND, hold_event_id, ledger_event_id
 from trusted_router.typed_balance import LiveCreditSummary, live_credit_summary
 from trusted_router.types import UsageType
 
@@ -83,6 +84,7 @@ from trusted_router.types import UsageType
 # encapsulation (enclave-go/internal/batch/sealedfmt/header.go: batchIDOf). The
 # promise covers sealed managed jobs: a Pool job's id ("batch_pool_...") does
 # not match.
+# A Pool job has options of its own: ``_order_parser``, below.
 BATCH_ID = re.compile(r"batch_[0-9a-f]{32}")
 
 # The largest batch the gateway accepts, managed or sealed: 50,000 requests
@@ -374,6 +376,237 @@ def _charges(
     return total, _why_not(found, missing, whole_job, now or datetime.now(UTC))
 
 
+# A sealed Pool job. This part works out what goes back for the job's order, and
+# ``_give_back`` grants it, as for a managed job. No managed command comes here.
+
+ORDER_HELP = """Give back what the order of a sealed Pool job was charged, on its owner's request.
+
+The exchange's book charges an order by portions, so the ledger does not say what one
+item cost. There are two claims:
+
+* Answers that can be read are errors although their items were charged. An amount is
+  agreed with the customer, one for all these items: --agreed-amount USD.
+* The customer could use no answer in the time for reading: --whole-order, all that is
+  left of what the order was charged.
+
+This command cannot tell a sealed Pool job from another one. docs/runbook.md ("Sealed
+Pool order compensation") says how to, what is written down for a claim, and where the
+id of the book is found.
+
+An order was charged its hold less its release. The book makes the release once, when
+the order is final, and the ledger gets it after every charge. Without a release the
+claim waits. Only an order that was charged its whole hold never gets one: when somebody
+has seen in the book that it is final and was charged that, --nothing-was-released says
+so. The ledger keeps a hold for 400 days. For a claim that came in time and is settled
+after them, --recorded-hold USD@TIME is the hold as the claim's record has it.
+
+One command makes one grant. An order's grants are numbered from 1, as a managed job's
+are. --after N says how many it had before, 0 without it, and the command is refused
+when it had others. The ledger takes each number once. So all that goes back for an
+order is at most what it was charged, however two commands are timed.
+
+The ledger is production's unless the environment names another, and the first line says
+which it is. Dry-run is the default, and --apply makes the grant.
+
+Example:
+  uv run python scripts/sealed_batch_compensation.py --workspace-id WORKSPACE_ID \\
+    --batch-id BATCH_ID --book-id BOOK_ID --agreed-amount 0.25
+"""
+
+# How long the ledger keeps a hold: the row deletion policy of tr_credit_movement
+# (scripts/deploy/migrate_money_primitives.sh).
+HOLDS_KEPT = timedelta(days=400)
+
+# What --whole-order puts in the place of an agreed amount.
+ALL_THAT_IS_LEFT = "all that is left"
+
+
+def _is_a_pool_job(argv: list[str] | None) -> bool:
+    """By the value of --batch-id alone, as argparse reads it: the last one counts."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--batch-id", nargs="?")
+    batch_id = parser.parse_known_args(argv)[0].batch_id
+    return batch_id is not None and batch_id.startswith("batch_pool_")
+
+
+def _of_the_form(pattern: str, form: str) -> Callable[[str], str]:
+    def check(value: str) -> str:
+        if not re.fullmatch(pattern, value):
+            raise argparse.ArgumentTypeError(f"must be {form}")
+        return value
+
+    return check
+
+
+def _exact_amount(value: str) -> int:
+    """Refuses a fraction of a microdollar, which ``_amount`` rounds."""
+    exact = _of_the_form(r"[0-9]+(\.[0-9]{1,6})?", "USD in whole microdollars, as in 0.25")
+    return _amount(exact(value))
+
+
+def _recorded_hold(value: str) -> tuple[int, datetime]:
+    amount, _, time = value.partition("@")
+    try:
+        held_at = datetime.strptime(time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        form = "must be USD@TIME, as in 5.00@2026-12-24T10:15:00Z"
+        raise argparse.ArgumentTypeError(form) from None
+    return _exact_amount(amount), held_at
+
+
+def _order_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=ORDER_HELP, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    batch_id = _of_the_form("batch_pool_[0-9a-f]{32}", "batch_pool_ and 32 lowercase hex digits")
+    book_id = _of_the_form("[0-9a-f]{12}", "12 lowercase hex digits")
+    parser.add_argument("--workspace-id", required=True)
+    parser.add_argument("--batch-id", required=True, type=batch_id)
+    parser.add_argument("--book-id", required=True, type=book_id)
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--agreed-amount", type=_exact_amount, metavar="USD")
+    what.add_argument(
+        "--whole-order", dest="agreed_amount", action="store_const", const=ALL_THAT_IS_LEFT
+    )
+    parser.add_argument("--after", type=_whole_number, default=0, metavar="N")
+    parser.add_argument("--nothing-was-released", action="store_true")
+    parser.add_argument("--recorded-hold", type=_recorded_hold, metavar="USD@TIME")
+    parser.add_argument("--apply", action="store_true")
+    return parser
+
+
+def _row(store: Any, sql: str, **key: str) -> Any:
+    """The row with this complete primary key, or None."""
+    types = dict.fromkeys(key, store._param_types.STRING)
+    with store._database.snapshot() as snapshot:
+        rows = list(snapshot.execute_sql(sql, params=key, param_types=types))
+    return rows[0] if rows else None
+
+
+def _unexpected(event_id: str, *found: object) -> ValueError:
+    return ValueError(
+        f"the ledger's row {event_id} is not what it should be ({', '.join(map(str, found))}): "
+        "nothing goes back until somebody has looked at it"
+    )
+
+
+def _credited(store: Any, workspace_id: str, event_id: str, provider: str) -> int | None:
+    """What this grant of the provider credited, or None when there is none."""
+    row = _row(
+        store,
+        "SELECT kind, provider, amount_micro, credited_micro FROM tr_trust_event "
+        "WHERE workspace_id=@workspace_id AND event_id=@event_id",
+        workspace_id=workspace_id,
+        event_id=event_id,
+    )
+    if row is None:
+        return None
+    kind, by, amount, credited = row
+    if (kind, by) != ("grant", provider) or credited != amount or not credited or credited < 0:
+        raise _unexpected(event_id, *row)
+    return int(credited)
+
+
+def _hold(
+    store: Any,
+    workspace_id: str,
+    event_id: str,
+    recorded: tuple[int, datetime] | None,
+    now: datetime,
+) -> tuple[int, datetime]:
+    """What the order's hold took from the workspace's credits, and when."""
+    row = _row(
+        store,
+        "SELECT kind, amount_microdollars, created_at FROM tr_credit_movement "
+        "WHERE account_id=@account_id AND movement_id=@movement_id",
+        account_id=workspace_id,
+        movement_id=event_id,
+    )
+    if row is not None:
+        kind, amount, held_at = row
+        if kind != AUCTION_HOLD_KIND or not amount or amount > 0:
+            raise _unexpected(event_id, *row)
+        if recorded is not None:
+            raise ValueError("--recorded-hold is wrong: the ledger has the hold, which is used")
+        return -int(amount), held_at
+    wrong = "the workspace, the batch or the book id is wrong"
+    if recorded is None:
+        raise ValueError(
+            f"the ledger has no {event_id} in this workspace: {wrong}, nothing was held for the "
+            "order yet, or the hold was deleted after 400 days. For a claim that came before "
+            "that, --recorded-hold is the hold as the claim's record has it"
+        )
+    if now - recorded[1] < HOLDS_KEPT:
+        raise ValueError(f"--recorded-hold is wrong: that hold would still be there, so {wrong}")
+    return recorded
+
+
+def _claim_on_an_order(
+    store: Any, workspace: Any, args: argparse.Namespace, now: datetime
+) -> tuple[int, str, str]:
+    """What goes back for the order, why the grant is not its next one, and why it is too
+    much. A reason is empty when there is none.
+
+    A hold, a release and a grant never change once they are made. So the number of the
+    grants before stands for all that is worked out here, and of the commands that worked
+    out the same, the ledger takes the next number from one."""
+    if workspace.id != args.workspace_id:
+        raise ValueError(f"this workspace's record has the id of another one, {workspace.id}")
+    order_id = args.batch_id.removeprefix("batch_")
+    print(f"owner: {workspace.owner_user_id}")
+    print(f"order: {order_id} of the book {args.book_id}")
+
+    grants: list[int] = []
+    while True:
+        event_id = compensation_event_id(workspace.id, args.batch_id, len(grants) + 1)
+        given = _credited(store, workspace.id, event_id, "operator")
+        if given is None:
+            break
+        grants.append(given)
+    print(f"grants of this job in this workspace before: {len(grants)}")
+    for number, given in enumerate(grants, 1):
+        print(f"grant {number}: gave back {format_money_precise(given)}")
+
+    event_id = hold_event_id(args.book_id, order_id)
+    held, held_at = _hold(store, workspace.id, event_id, args.recorded_hold, now)
+    print(f"hold: {format_money_precise(held)} at {held_at:%Y-%m-%dT%H:%M:%SZ}")
+    event_id = ledger_event_id(args.book_id, f"release:{order_id}")
+    released = _credited(store, workspace.id, event_id, "system")
+    if released is None and not args.nothing_was_released:
+        raise ValueError(
+            "the ledger has no release for this order, so the claim waits: the order is not "
+            "final yet, or its release is still on its way. Only an order that was charged its "
+            "whole hold never gets one, and --nothing-was-released is for one that somebody has "
+            "seen in the book as final and charged that"
+        )
+    release = "none (--nothing-was-released)"
+    if released is not None:
+        release = format_money_precise(released)
+        if args.nothing_was_released:
+            raise ValueError(f"--nothing-was-released is wrong: the ledger released {release}")
+        if released > held:
+            raise _unexpected(event_id, f"{release} is more than the hold")
+    print(f"release: {release}")
+    charged = held - (released or 0)
+    left = charged - sum(grants)
+    print(f"charged: {format_money_precise(charged)}")
+    print(f"left of the charge: {format_money_precise(left)}")
+
+    total = args.agreed_amount
+    if total == ALL_THAT_IS_LEFT:
+        total = left
+        print(f"whole order: {format_money_precise(total)}")
+    else:
+        said = "for which items stands in the claim's record, not in the ledger"
+        print(f"agreed: {format_money_precise(total)}; {said}")
+    # The usage that is booked to the workspace is no limit here, unlike for an amount
+    # agreed for a managed job: an order's charges are no part of it.
+    too_much = ""
+    if not 0 < total <= left:
+        too_much = f"only {format_money_precise(left)} is left of what the order was charged"
+    return total, _why_not_next(len(grants), args.after), too_much
+
+
 def main(
     argv: list[str] | None = None, *, store: Any | None = None, now: datetime | None = None
 ) -> int:
@@ -407,6 +640,9 @@ def main(
         "key the items were authorized under",
     )
     parser.add_argument("--apply", action="store_true")
+    for_an_order = _is_a_pool_job(argv)
+    if for_an_order:
+        parser = _order_parser()
     args = parser.parse_args(argv)
 
     agreed = args.agreed_amount is not None
@@ -435,6 +671,9 @@ def main(
         if before is None:
             raise ValueError("authoritative credit account not found")
         _print_summary("before", before)
+        if for_an_order:
+            claim = _claim_on_an_order(store, workspace, args, now or datetime.now(UTC))
+            return _give_back(store, workspace, args, *claim)
         grants = _grants_before(store, workspace.id, args.batch_id)
         print(f"grants of this job in this workspace before: {len(grants)}")
         for number, given in enumerate(grants, 1):
@@ -452,6 +691,13 @@ def main(
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    return _give_back(store, workspace, args, total, not_next, why_not)
+
+
+def _give_back(
+    store: Any, workspace: Any, args: argparse.Namespace, total: int, not_next: str, why_not: str
+) -> int:
+    """Makes the job's next grant, or says why not. A dry run only says it."""
 
     why_not = not_next or why_not
     if not args.apply:
