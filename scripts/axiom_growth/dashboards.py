@@ -66,8 +66,8 @@ USAGE=snapshot('growth.daily_usage')+FILTER
 # default through arg_max, so they are grouping keys (stable per event_id) instead.
 EVENT_DEDUP="""
 | extend device_category=tostring(column_ifexists('device_category','')), reward_action=tostring(column_ifexists('reward_action','')), page_path=tostring(column_ifexists('page_path',''))
-| extend click_section=tostring(column_ifexists('click_section','')), click_kind=tostring(column_ifexists('click_kind','')), destination_path=tostring(column_ifexists('destination_path','')), destination_host=tostring(column_ifexists('destination_host',''))
-| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action, page_path, click_section, click_kind, destination_path, destination_host
+| extend click_section=tostring(column_ifexists('click_section','')), click_kind=tostring(column_ifexists('click_kind','')), click_element=tostring(column_ifexists('click_element','')), destination_path=tostring(column_ifexists('destination_path','')), destination_host=tostring(column_ifexists('destination_host',''))
+| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action, page_path, click_section, click_kind, click_element, destination_path, destination_host
 """
 # Shard on part of the original grouping key. All versions of a group reach the
 # same arg_max, while visitor counts, filters, ratios and top-N remain global.
@@ -100,7 +100,7 @@ PAGES_QUERY=EVENTS+f"""| where event in ('acquisition.landing_viewed','acquisiti
 # host for outside links. Clicks are recorded from 2026-12 on.
 CLICKS_QUERY=EVENTS+f"""| where event=='acquisition.page.clicked' and not({INTERNAL_TAG})
 | extend device_category=iff(isempty(device_category),'unknown',device_category), page_path=iff(isempty(page_path),'(unknown)',page_path), Destination=case(isnotempty(destination_path),destination_path,isnotempty(destination_host),destination_host,'')
-| summarize Clickers=dcount(anonymous_fingerprint), Clicks=count() by page_path, click_section, click_kind, Destination, device_category
+| summarize Clickers=dcount(anonymous_fingerprint), Clicks=count() by page_path, click_section, click_kind, click_element, Destination, device_category
 | sort by Clickers desc | take 300
 """
 DEVICE_QUERY=CUSTOMER_CONSOLE+"""| where event=='acquisition.console_api_keys_viewed' and isnotempty(account_fingerprint)

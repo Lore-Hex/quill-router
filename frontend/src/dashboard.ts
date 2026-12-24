@@ -172,14 +172,19 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
 // link the destination path (same site) or host (elsewhere). Never link text,
 // queries, fragments or anything typed. The Axiom export maps paths to page names.
 type ClickSection = "site_menu" | "header" | "body" | "footer";
+type ClickElement = "hero" | "quickstart" | "closing" | "provider_sort" | "provider_details" | "code_tab";
 type ClickKind = "sign_in" | "sign_in_returning" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
 interface ClickDetails {
   section: ClickSection;
   kind: ClickKind;
+  element?: ClickElement;
   destination_path?: string;
   destination_host?: string;
 }
-const CLICKABLE = "a[href], button, summary, [role='button']";
+// Template markup names a control with data-track-element. A named container
+// that opens on click, such as a provider row, counts as a control too.
+const CLICKABLE = "a[href], button, summary, [role='button'], [data-track-element]";
+const CLICK_ELEMENTS: readonly ClickElement[] = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"];
 // Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
 const MAX_TRACKED_CLICKS = 30;
 let trackedClicks = 0;
@@ -221,6 +226,13 @@ function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
   return { kind: "link", destination_path: url.pathname };
 }
 
+// A name from the fixed list, never whatever text the attribute holds.
+function clickElement(element: HTMLElement): ClickElement | undefined {
+  if (element instanceof HTMLAnchorElement) return undefined;
+  const name = element.closest("[data-track-element]")?.getAttribute("data-track-element");
+  return CLICK_ELEMENTS.find((known) => known === name);
+}
+
 function trackPageClick(target: HTMLElement): void {
   const element = target.closest(CLICKABLE) as HTMLElement | null;
   if (!element || trackedClicks >= MAX_TRACKED_CLICKS) return;
@@ -228,6 +240,8 @@ function trackPageClick(target: HTMLElement): void {
   if (!section) return;
   trackedClicks += 1;
   const click: ClickDetails = { section, ...clickDetails(element) };
+  const name = clickElement(element);
+  if (name) click.element = name;
   void fetch("/analytics/events", {
     method: "POST",
     headers: { "content-type": "application/json" },

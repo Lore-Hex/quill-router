@@ -160,6 +160,82 @@ test("model privacy is visible in the row and old filter links still work", asyn
   await expect(page).not.toHaveURL(/filter=/);
 });
 
+for (const width of [1280, 390]) {
+  test(`privacy badges and info markers open a definition popover at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/models");
+    const help = page.locator("#models-help");
+    await expect(help).toBeHidden();
+
+    const badge = page.locator("[data-model-card] button.models-badge:visible").first();
+    const card = badge.locator("xpath=ancestor::*[@data-model-card][1]");
+    const cardClassBefore = await card.getAttribute("class");
+    await badge.click();
+    await expect(help).toBeVisible();
+    await expect(badge).toHaveAttribute("aria-expanded", "true");
+    await expect(help).toBeFocused();
+    await expect(help.locator(".models-help-link")).toHaveAttribute("href", "#privacy-levels");
+    expect(await card.getAttribute("class")).toBe(cardClassBefore);
+    const box = await help.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+
+    await page.keyboard.press("Escape");
+    await expect(help).toBeHidden();
+    await expect(badge).toBeFocused();
+    await expect(page.locator("#privacy-levels")).toBeVisible();
+  });
+}
+
+test("the Origin info marker opens with the keyboard and closes on an outside click", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const info = page.locator('button.models-info[data-models-help="origin"]').first();
+  await info.focus();
+  await page.keyboard.press("Enter");
+  const help = page.locator("#models-help");
+  await expect(help).toBeVisible();
+  await expect(help).toContainText("Origin");
+  await expect(help.locator(".models-help-link")).toBeHidden();
+  await page.mouse.click(5, 400);
+  await expect(help).toBeHidden();
+});
+
+test("filtering the catalog closes an open definition popover", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  await page.locator("[data-model-card] button.models-badge:visible").first().click();
+  await expect(help).toBeVisible();
+  // Dispatch the input event directly, so the popover closes because the rows
+  // changed rather than because focus left it.
+  await page.locator("[data-model-search]").first().evaluate((el) => {
+    el.value = "glm";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect(help).toBeHidden();
+});
+
+test("tabbing out of a definition popover continues from the control that opened it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/models");
+  const help = page.locator("#models-help");
+  const info = page.locator('button.models-info[data-models-help="privacy"]').first();
+  await info.focus();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(help).toBeHidden();
+  await expect(info).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(help.locator(".models-help-link")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(help).toBeHidden();
+  const nextInTable = await page.evaluate(() => Boolean(document.activeElement.closest(".models-table")));
+  expect(nextInTable).toBe(true);
+});
+
 for (const width of [1440, 390, 320]) {
   test(`catalog uses one sticky search with shortcuts and URL state at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });

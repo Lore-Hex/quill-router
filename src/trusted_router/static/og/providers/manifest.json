@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1090,11 +1090,11 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "wandb"
   },

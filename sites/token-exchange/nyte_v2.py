@@ -43,11 +43,11 @@ PAGES = {
     },
     "api": {
         "route": "/confidential",
-        "label": "Confidential API",
-        "title": "Confidential API · NY Token Exchange",
-        "description": "Frontier AI for confidential work. Confidential compute, end-to-end encryption and live evidence.",
+        "label": "TrustedRouter",
+        "title": "TrustedRouter Confidential API · NY Token Exchange",
+        "description": "TrustedRouter’s confidential API: frontier AI for confidential work. Confidential compute, end-to-end encryption and live evidence.",
         "group": "buy",
-        "menu_description": "Frontier AI for confidential work",
+        "menu_description": "The confidential API for frontier AI",
     },
     "cowork": {
         "route": "/trusted-cowork",
