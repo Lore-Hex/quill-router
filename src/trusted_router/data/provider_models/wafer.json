@@ -2,10 +2,10 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-24T16:03:32Z",
+  "generated_at": "2026-12-24T18:04:52Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
-  "model_count": 20,
+  "model_count": 21,
   "models": [
     {
       "id": "minimax/minimax-m3",
@@ -473,6 +473,25 @@
       "output_modalities": [
         "text"
       ]
+    },
+    {
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen4-35B-A3B",
+      "display_name": "Qwen4 35B A3B",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "zdr_supported": true,
+      "supported_features": [
+        "tools",
+        "json-mode",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "context_length": 262144,
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 180000,
+      "cached_input_token_price_per_m": 3000
     }
   ]
 }

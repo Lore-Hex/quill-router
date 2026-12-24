@@ -93,11 +93,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1320000,
       "output_token_price_per_m": 3960000,
       "cached_input_token_price_per_m": 132000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4.1-Flash",
@@ -118,11 +119,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4.1-Flash-1017",
@@ -191,11 +193,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 110000,
       "output_token_price_per_m": 320000,
       "cached_input_token_price_per_m": 13200,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "muse-spark-open",
@@ -216,11 +219,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1250000,
       "output_token_price_per_m": 4250000,
       "cached_input_token_price_per_m": 150000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "kimi-k3",
@@ -241,11 +245,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000,
-      "missing_since": "2026-12-24"
+      "missing_since": "2026-12-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
@@ -533,7 +538,7 @@
     }
   ],
   "source": "https://api.doubleword.ai/v1/models?include=pricing",
-  "generated_at": "2026-12-24T16:03:32Z",
+  "generated_at": "2026-12-24T18:04:52Z",
   "price_scale": "microdollars_per_million",
   "model_count": 22
 }
