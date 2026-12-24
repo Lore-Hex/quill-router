@@ -7,8 +7,9 @@
 #
 #   {"event": "growth.checkpoint_committed", "max_limit_pct": 76.9, ...}
 #
-# STOPPED. No such line for an hour, twelve scheduled runs. It covers every way
-# to stop: a run that fails, one that is killed, a run that finds the lease
+# STOPPED. No such line for an hour, twelve scheduled runs. The mail comes 60 to
+# 70 minutes after the last line: the counter writes zeros for two minutes after
+# one, and the condition reads it in steps of five. It covers every way to stop: a run that fails, one that is killed, a run that finds the lease
 # taken (it exits 0 and saves nothing, so the job's own count of successes does
 # not tell), and no run at all. A metric-absence condition watches only a
 # series it has seen since the policy was created or last changed: after an
@@ -23,6 +24,7 @@ locals {
   growth_export_committed_filter = join(" AND ", [
     "resource.type=\"cloud_run_job\"",
     "resource.labels.job_name=\"trusted-router-growth-sync\"",
+    "resource.labels.location=\"us-central1\"",
     "jsonPayload.event=\"growth.checkpoint_committed\"",
   ])
 }
@@ -102,7 +104,7 @@ resource "google_monitoring_alert_policy" "growth_export_near_limit" {
   }
 
   documentation {
-    content   = "The growth export's saved state is at 85% or more of its nearest limit (`max_limit_pct` of its `growth.checkpoint_committed` line; the line's sizes and row counts say which). At 100% every run fails and nothing is exported. The limits are in scripts/axiom_growth/runtime.py. What to do before then: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's saved state is at 85% or more of its nearest limit (`max_limit_pct` of its `growth.checkpoint_committed` line; the line's sizes and row counts say which). A run that would go over a limit fails, and nothing is exported from then on. The limits are in scripts/axiom_growth/runtime.py. What to do before then: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 
