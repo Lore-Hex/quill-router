@@ -32,10 +32,8 @@ on `main`.
    micro-credits, plus whatever an owned workspace of the name already
    held): that total is the `FUNDED` of every audit below. Nothing of the
    fast path moves `total_credits`.
-2. **The watch's reads.** `fastpathwatch` reads Spanner's CPU and the
-   subscriptions' backlogs from Cloud Monitoring as the node, so the nodes'
-   service account gets `roles/monitoring.viewer` beside the writer roles
-   P0 gave it:
+2. **The nodes' monitoring read**, for a watch run on a node beside the
+   writer roles P0 gave the nodes' account:
 
    ```bash
    gcloud projects add-iam-policy-binding quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/monitoring.viewer --condition=None --quiet
@@ -46,6 +44,37 @@ on `main`.
    `load-mix.json` in `/opt/fastpath`; then each node takes it
    ("Taking a pinned release", `fastpath-deploy.md`).
    Done 2026-10-13 02:10Z with bfa94e22e.
+
+## Before a run
+
+The load generator's machine is stopped between runs, and its account
+(`tr-fastpath-loadgen`) reads the release bucket and nothing else
+(`infra/fastpath.tf`). The operator does this for each run:
+
+1. **Start the machine**: a reviewed change that sets
+   `local.fastpath_loadgen_running` to `true` in `infra/fastpath.tf`.
+   Started by hand instead, the next apply of `infra/` stops it, in the
+   middle of a run if one is on. Its start script installs the release
+   pinned then.
+2. **Grant what the run needs, with an end.** `END` is a UTC time just past
+   the run, written out, such as `2027-01-05T18:00:00Z`. The generator reads
+   the workspace's readiness from the database, and the watch turns the
+   workspace off there; the watch also reads Cloud Monitoring:
+
+   ```bash
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run"
+   gcloud projects add-iam-policy-binding quill-cloud-proxy --member=serviceAccount:tr-fastpath-loadgen@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/monitoring.viewer --condition="expression=request.time < timestamp('$END'),title=fastpath-load-run" --quiet
+   ```
+
+   The database role lets its holder write any table until `END`, so keep
+   `END` close.
+
+After the last run, set `local.fastpath_loadgen_running` back to `false`:
+the apply stops the machine. Copy the logs off first, since `/tmp` is
+emptied when it next starts. Then remove the two bindings with the same
+commands, `remove-iam-policy-binding` in place of
+`add-iam-policy-binding`: past `END` they grant nothing, but they stay in
+the policies.
 
 ## Each run
 

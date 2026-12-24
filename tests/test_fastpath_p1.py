@@ -114,7 +114,14 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     assert "prints the workspace's ID and `credits_total_microdollars`" in runbook
     assert "FUNDED=100000000" not in runbook and not re.search(r"`100000000` micro-credits,\s+the `-funded`", runbook)
     role = next(i for i, c in enumerate(commands) if "roles/monitoring.viewer" in c and "tr-fastpath-node@" in c)
-    assert max(override, role) < commands.index(watch)
+    # The load machine's account holds nothing of the database or Monitoring
+    # but for a run: each grant to it ends by itself.
+    granted = [c for c in commands if "tr-fastpath-loadgen@" in c]
+    assert [re.search(r"--role=(\S+)", c).group(1) for c in granted] == [  # type: ignore[union-attr]
+        "roles/spanner.databaseUser", "roles/monitoring.viewer"], granted
+    for grant in granted:
+        assert "--condition=\"expression=request.time < timestamp('$END'),title=fastpath-load-run\"" in grant, grant
+    assert max(override, role, *(commands.index(c) for c in granted)) < commands.index(watch)
     exercised = runbook.index("the stops P1 can produce are exercised once")
     raised = re.search(r"raises\s+`-rate` by a step", runbook)
     assert raised is not None and raised.start() > exercised
@@ -132,6 +139,33 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     # ended, and none stops a node's unit as if that stopped a worker.
     for phrase in ("-max-cpu 0.01", "once the report shows generations", "`systemctl stop`"):
         assert phrase not in runbook, phrase
+
+
+def test_the_load_machine_has_its_own_account_and_is_off_between_runs() -> None:
+    """The generator's machine does not hold the nodes' identity, which reads
+    the envelope key and the gateway token and writes the database: its own
+    account reads the release bucket, and nothing in infra/ grants it more.
+    Unless a change says otherwise, an apply stops it."""
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    start = tf.index('resource "google_compute_instance" "fastpath_loadgen" {')
+    machine = tf[start:tf.index("\n}\n", start)]
+    account = re.search(r"  service_account \{\n(.*?)\n  \}", machine, re.S)
+    assert account is not None
+    assert re.findall(r"google_service_account\.(\w+)\.email", account.group(1)) == ["fastpath_loadgen"]
+    assert re.search(r'^  desired_status = local\.fastpath_loadgen_running \? "RUNNING" : "TERMINATED"$', machine, re.M)
+    assert re.search(r"^  fastpath_loadgen_running\s*= false$", tf, re.M)
+    # Every other mention of the account, in any file: the one grant.
+    named = []
+    for path in sorted((ROOT / "infra").glob("*.tf")):
+        text = path.read_text(encoding="utf-8")
+        for block in re.finditer(r'^resource "(\w+)" "(\w+)" \{\n(.*?)^\}', text, re.M | re.S):
+            if "google_service_account.fastpath_loadgen" in block.group(3) or "tr-fastpath-loadgen@" in block.group(3):
+                named.append((block.group(1), block.group(2)))
+        assert "tr-fastpath-loadgen@" not in text, path.name
+    assert named == [("google_storage_bucket_iam_member", "fastpath_releases_loadgen_reader"),
+                     ("google_compute_instance", "fastpath_loadgen")]
+    grant = tf[tf.index('"fastpath_releases_loadgen_reader" {'):]
+    assert re.search(r'^  role\s*= "roles/storage\.objectViewer"$', grant[:grant.index("\n}\n")], re.M)
 
 
 def test_commands_keep_their_order_within_a_block() -> None:
