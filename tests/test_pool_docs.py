@@ -713,7 +713,9 @@ ENCRYPTED_ORDERS = [
     "The create does not check your credit. With too little, it is accepted all the same, and the "
     "batch then ends as failed. Every answer is the error pool_insufficient_balance, and nothing is "
     "charged. After you add credit, the requests have to be encrypted again, as a new batch. An API "
-    "key with a spend cap ends the batch the same way, with another code.",
+    "key with a spend cap ends the batch the same way, with another code. If the order cannot be "
+    "placed within an hour, or within finish_within if that is shorter, the batch ends as expired, "
+    "and nothing is run or charged.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
     "the order is final are described below.",
     "Who sees what. The provider that runs a request sees that request and its answer. It is always "
