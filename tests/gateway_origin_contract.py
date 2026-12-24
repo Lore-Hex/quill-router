@@ -116,6 +116,7 @@ _GCP_ROUTES = {
     ("mistral", "mistralai/voxtral-mini-transcribe-3"),
     ("mistral", "mistralai/voxtral-mini-tts-3"),
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
+    ("near-ai", "levanto/sage2"),
     ("near-ai", "z-ai/glm-5.3-flash"),
     ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
     ("openai", "openai/gpt-image-2.6-flare"),

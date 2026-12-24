@@ -351,6 +351,19 @@ _PHALA_STANDARD_PASSTHROUGH_PRIVACY_OVERRIDE = ModelProviderPrivacyOverride(
 
 
 _MODEL_PROVIDER_PRIVACY_OVERRIDES: dict[tuple[str, str], ModelProviderPrivacyOverride] = {
+    ("levanto/sage2", "near-ai"): ModelProviderPrivacyOverride(
+        privacy_tier=PRIVACY_TIER_STANDARD,
+        stores_content=True,
+        provider_zero_data_retention=False,
+        provider_confidential_compute=False,
+        provider_e2ee=False,
+        provider_policy=(
+            "NEAR AI forwards Sage 2 decisions to Levanto. Its gateway receipt does not "
+            "attest to the inference workload. This route has no verified end-to-end "
+            "encryption or zero-retention guarantee."
+        ),
+        provider_policy_url="https://near.ai/models/levanto/sage2",
+    ),
     **{
         (model_id, "openai"): ModelProviderPrivacyOverride(
             privacy_tier=PRIVACY_TIER_STANDARD,
@@ -947,7 +960,8 @@ PROVIDERS: dict[str, Provider] = {
             "This covers Private TEE routes, not NEAR AI's Incognito or Attested "
             "Third-Party routes (Cloud Terms section 7.2). ZDR covers content, "
             "not account, billing or operational metadata. Temporary prefix "
-            "caches in memory are separated by workspace."
+            "caches in memory are separated by workspace. These guarantees do not apply "
+            "to Sage 2, an Open decision model hosted by Levanto through NEAR AI."
         ),
         provider_policy_url="https://near.ai/",
         # Jasnah, Inc. d/b/a NEAR AI identifies itself as a Delaware
@@ -4155,6 +4169,7 @@ _PROVIDER_SERVED_MODEL_ALLOWLIST: dict[str, frozenset[str]] = {
             "z-ai/glm-5",
             "z-ai/glm-5.1",
             "z-ai/glm-5.2",
+            "z-ai/glm-5.4",
         }
     ),
 }

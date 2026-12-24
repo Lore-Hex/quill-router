@@ -21,6 +21,7 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
+from trusted_router.provider_contracts import NEAR_SAGE2, NEAR_SAGE2_REGIONS
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "near-ai"
@@ -28,6 +29,7 @@ CATALOG_URL = "https://cloud-api.near.ai/v1/models"
 ENDPOINTS_URL = "https://completions.near.ai/endpoints"
 GATEWAY_MODEL = "z-ai/glm-5.3-flash"
 GATEWAY_DETAIL_URL = "https://cloud-api.near.ai/v1/model/z-ai%2Fglm-5.3-flash"
+SAGE_DETAIL_URL = "https://cloud-api.near.ai/v1/model/levanto%2Fsage2"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -89,6 +91,7 @@ EXPECTED_MODELS: list[str] = []
 UPSTREAM_ID_MAP = {
     canonical: native for native, (canonical, _domain) in _REVIEWED_MODELS.items()
 }
+UPSTREAM_ID_MAP[NEAR_SAGE2] = NEAR_SAGE2
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 
 # September 11 direct Intel PCS verification: these hosts report an OutOfDate
@@ -106,9 +109,11 @@ for _canonical, _domain in _VERIFIED_DIRECT_MODELS.values():
 
 
 def canonical_model_id(native_id: str) -> str | None:
-    """Discover only active, release-pinned workloads."""
+    """Map only reviewed chat workloads and the exact external decision ID."""
 
     native_id = native_id.strip()
+    if native_id == NEAR_SAGE2:
+        return NEAR_SAGE2
     entry = _REVIEWED_MODELS.get(native_id)
     if entry is None or provider_model_retired(SLUG, entry[0], native_id):
         return None
@@ -185,6 +190,40 @@ def _gateway_ready(detail: object) -> bool:
     )
 
 
+def _sage_offer(rows: list[Any], client: httpx.Client) -> bool:
+    """Sage is external System One, not a verified NEAR chat workload."""
+    matches = [r for r in rows if isinstance(r, dict) and r.get("id") == NEAR_SAGE2]
+    if len(matches) != 1:
+        return False
+    row = matches[0]
+    price = row.get("pricing")
+    if (
+        row.get("owned_by") != "levanto" or row.get("is_ready") is not True
+        or row.get("deprecation_date") or row.get("successor_model_id")
+        or row.get("input_modalities") != ["text"] or row.get("output_modalities") != ["decisions"]
+        or row.get("context_length") != 32768 or not isinstance(price, dict)
+        or price.get("prompt") != "0.0000001" or price.get("completion") != "0.000001"
+        or price.get("request") != "0" or price.get("image") != "0"
+    ):
+        return False
+    try:
+        response = client.get(SAGE_DETAIL_URL)
+        response.raise_for_status()
+        detail = response.json()
+    except (httpx.HTTPError, ValueError):
+        return False
+    if not isinstance(detail, dict) or detail.get("modelId") != NEAR_SAGE2:
+        return False
+    meta = detail.get("metadata")
+    return (
+        isinstance(meta, dict) and meta.get("ownedBy") == "levanto"
+        and meta.get("providerType") == "external" and meta.get("isReady") is True
+        and meta.get("contextLength") == 32768
+        and detail.get("inputCostPerToken") == {"amount": 100, "scale": 9, "currency": "USD"}
+        and detail.get("outputCostPerToken") == {"amount": 1000, "scale": 9, "currency": "USD"}
+    )
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -211,6 +250,7 @@ def fetch() -> ProviderPricingResult:
         rows = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raise RuntimeError("near-ai: authenticated model catalog returned an unexpected shape")
+        sage_ready = _sage_offer(rows, client)
         gateway_rows = [row for row in rows if isinstance(row, dict) and row.get("id") == GATEWAY_MODEL]
         gateway_ready = False
         if len(gateway_rows) == 1 and gateway_rows[0].get("is_ready") is True:
@@ -229,7 +269,7 @@ def fetch() -> ProviderPricingResult:
                 endpoints_response.raise_for_status()
                 domains = _direct_domains(endpoints_response.json())
             except (httpx.HTTPError, ValueError, RuntimeError):
-                if not gateway_ready:
+                if not gateway_ready and not sage_ready:
                     raise
 
     active_models = {
@@ -241,6 +281,19 @@ def fetch() -> ProviderPricingResult:
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
     notes: list[str] = []
+    if sage_ready:
+        # Hosted decisions accept only zero output usage. Record the upstream
+        # output tariff independently; never bill a nonzero output as free.
+        prices[NEAR_SAGE2] = ModelPrice(100_000, 0)
+        discovered[NEAR_SAGE2] = {
+            "id": NEAR_SAGE2, "upstream_id": NEAR_SAGE2, "display_name": "Levanto Sage 2",
+            "model_type": "decision", "endpoints": ["decide"], "context_length": 32768,
+            "input_modalities": ["text"], "output_modalities": ["decision"],
+            "confidential_compute": False, "provider_output_price_per_m": 1_000_000,
+            "pricing_source": SAGE_DETAIL_URL, "status": 1, "routable": True,
+        }
+        if not NEAR_SAGE2_REGIONS:
+            discovered[NEAR_SAGE2].update(routable=False, routable_reason="provider-route-unavailable")
     for source in rows:
         if not isinstance(source, dict) or source.get("owned_by") != "nearai":
             continue
@@ -310,15 +363,48 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=CATALOG_URL,
-        notes=[f"priced {len(prices)} release-pinned models", *notes],
+        notes=[f"priced {len(prices)} reviewed models", *notes],
     )
+
+
+def confirmed_manifest_quarantines(
+    result: ProviderPricingResult, before_rows: list[Any], after_rows: list[Any],
+) -> frozenset[str]:
+    """Only a retained, disabled Sage row qualifies, never a lost chat route."""
+    if (
+        result.slug != SLUG or result.source != "api" or result.fetched_url != CATALOG_URL
+        or GATEWAY_MODEL not in result.prices or GATEWAY_MODEL not in _DISCOVERED_MANIFEST_ROWS
+        or NEAR_SAGE2 in result.prices or NEAR_SAGE2 in _DISCOVERED_MANIFEST_ROWS
+    ):
+        return frozenset()
+
+    def sage(rows: list[Any]) -> list[dict[str, Any]]:
+        return [r for r in rows if isinstance(r, dict) and r.get("id") == NEAR_SAGE2]
+
+    previous, held = sage(before_rows), sage(after_rows)
+    if (
+        len(previous) == len(held) == 1
+        and previous[0].get("upstream_id") == held[0].get("upstream_id") == NEAR_SAGE2
+        and previous[0].get("model_type") == "decision"
+        and held[0].get("routable") is False
+        and held[0].get("routable_reason") == "price-unavailable"
+    ):
+        return frozenset({NEAR_SAGE2})
+    return frozenset()
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     discovered = {key: dict(row) for key, row in _DISCOVERED_MANIFEST_ROWS.items()}
+    previous: list[Any] = []
     if MANIFEST_PATH.exists():
-        for old in json.loads(MANIFEST_PATH.read_text())["models"]:
+        previous = json.loads(MANIFEST_PATH.read_text())["models"]
+        for old in previous:
             model_id = old.get("id")
+            if model_id == NEAR_SAGE2 and model_id not in result.prices:
+                discovered[NEAR_SAGE2] = {
+                    "id": NEAR_SAGE2, "upstream_id": NEAR_SAGE2,
+                    "routable": False, "routable_reason": "price-unavailable",
+                }
             if model_id in result.prices and old.get("routable_reason") in {
                 "direct-endpoint-mismatch", "gateway-model-unavailable",
             }:
@@ -326,6 +412,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     holds = {
         model_id: row["routable_reason"] for model_id, row in discovered.items()
         if row.get("routable") is False
+        # A missing Sage price is discovery state, not an operator decision.
+        and not (model_id == NEAR_SAGE2 and row["routable_reason"] == "price-unavailable")
     }
     holds.update(_OPERATOR_HOLD_REASONS)
     holds.update({
@@ -338,6 +426,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=discovered,
         operator_hold_reasons=holds,
+        confirmed_disabled_ids=confirmed_manifest_quarantines(result, previous, list(discovered.values())),
         source_url=CATALOG_URL,
         pricing_source_url=CATALOG_URL,
     )

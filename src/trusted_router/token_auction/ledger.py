@@ -53,7 +53,10 @@ back to the exchange database, the next pass converges with exact balances:
 * ``release``: the buyer workspace is already credited the leftover hold
   under ``auction:<book_id>:release:<order_id>``, while the release row stays
   pending. The next pass replays ``release`` with the same event id (which
-  moves nothing) and marks the release row applied.
+  moves nothing) and marks the release row applied. For an order held against
+  its key (``key-release:<order_id>``), the key's refund (``settle_key``) runs
+  between the two, once per hold: a pass that stopped after either one
+  repeats both, and the row is marked applied only after both.
 """
 
 from __future__ import annotations
@@ -75,6 +78,8 @@ from trusted_router.token_auction.book import (
     Order,
     OutboxKind,
     RuleError,
+    key_hold_idempotency_key,
+    key_release_idempotency_key,
 )
 from trusted_router.token_auction.lifecycle import GrantStatus, OrderStatus, is_whole
 
@@ -89,15 +94,19 @@ _PENDING_PEEK_LIMIT = 4
 _MISSING_CREDIT_ACCOUNT_MESSAGES = frozenset(
     {"credit_account_not_found", "credit account not found"}
 )
-_LEDGER_ERROR_REASONS = frozenset({"missing_credit_account", "store_error"})
+_LEDGER_ERROR_REASONS = frozenset(
+    {"missing_credit_account", "store_error", "pool_key_hold_mismatch"}
+)
 
 
 class LedgerError(Exception):
     """Foreseen credit-ledger failure that leaves the instruction pending.
 
     Raised for transient backend errors, timeouts, connection failures, and
-    missing credit accounts. Carries only a fixed ``reason`` word
-    (``"missing_credit_account"`` or ``"store_error"``) and ``cause_type``
+    missing credit accounts, and a key hold its marker does not record
+    (``settle_key``). Carries only a fixed ``reason`` word
+    (``"missing_credit_account"``, ``"store_error"`` or
+    ``"pool_key_hold_mismatch"``) and ``cause_type``
     (the underlying exception class name) so callers and logs never carry raw
     backend exception text; ``StoreAuctionLedger`` raises it with neither a
     cause nor a context. The worker records the failure, stops processing
@@ -138,7 +147,12 @@ class CreditStore(Protocol):
         *,
         kind: str,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str: ...
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None: ...
 
     def credit_workspace_once(
         self,
@@ -157,7 +171,21 @@ class AuctionLedger(Protocol):
         workspace_id: str,
         amount_microdollars: int,
         event_id: str,
+        pool_key_hash: str | None = None,
     ) -> HoldOutcome: ...
+
+    def settle_key(
+        self,
+        *,
+        workspace_id: str,
+        key_hash: str,
+        hold_event_id: str,
+        hold_microdollars: int,
+        actual_microdollars: int,
+    ) -> None:
+        """Close the key side of an accepted key hold once: release the hold
+        and book what the order cost against the key's limits."""
+        ...
 
     def pay_provider(
         self,
@@ -339,8 +367,44 @@ def _innermost_frame_location(exc: BaseException) -> str:
 class StoreAuctionLedger:
     """``AuctionLedger`` adapter backed by a ``CreditStore`` instance."""
 
-    def __init__(self, store: CreditStore) -> None:
+    def __init__(
+        self, store: CreditStore, *, on_key_booked: Callable[[str, str], None] | None = None,
+    ) -> None:
         self._store = store
+        # Called with (workspace_id, key_hash) after a hold booked an order to
+        # its key, outside the money transaction: the key's budget alerts.
+        self._on_key_booked = on_key_booked
+
+    def settle_key(
+        self,
+        *,
+        workspace_id: str,
+        key_hash: str,
+        hold_event_id: str,
+        hold_microdollars: int,
+        actual_microdollars: int,
+    ) -> None:
+        _require_non_empty_text(workspace_id, "workspace_id")
+        _require_non_empty_text(key_hash, "key_hash")
+        _require_non_empty_text(hold_event_id, "hold_event_id")
+        hold = _require_non_negative_int(hold_microdollars, "hold_microdollars")
+        actual = _require_non_negative_int(actual_microdollars, "actual_microdollars")
+        # Raised after the handler has ended, as in ``hold``.
+        failure: LedgerError | None = None
+        try:
+            self._store.settle_pool_key(workspace_id, key_hash, hold_event_id, hold, actual)
+        except ValueError as exc:
+            # The hold marker does not record this order's key hold. Leave the
+            # release pending and visible rather than guess.
+            failure = LedgerError("pool_key_hold_mismatch", cause_type=type(exc).__name__)
+        except LedgerError:
+            raise
+        except Exception as exc:
+            if not _is_foreseen_ledger_error(exc):
+                raise
+            failure = LedgerError("store_error", cause_type=type(exc).__name__)
+        if failure is not None:
+            raise failure
 
     def hold(
         self,
@@ -348,6 +412,7 @@ class StoreAuctionLedger:
         workspace_id: str,
         amount_microdollars: int,
         event_id: str,
+        pool_key_hash: str | None = None,
     ) -> HoldOutcome:
         _require_non_empty_text(workspace_id, "workspace_id")
         _require_non_empty_text(event_id, "event_id")
@@ -359,12 +424,14 @@ class StoreAuctionLedger:
         failure: LedgerError | None = None
         result: str | None = None
         try:
+            extra = {"pool_key_hash": pool_key_hash} if pool_key_hash is not None else {}
             result = self._store.debit_workspace_guarded(
                 workspace_id,
                 amount,
                 event_id,
                 kind=AUCTION_HOLD_KIND,
                 remember_refusal=True,
+                **extra,
             )
         except LedgerError:
             raise
@@ -378,6 +445,24 @@ class StoreAuctionLedger:
         # in the dedicated ``auction_hold:<book_id>:<order_id>`` namespace that
         # nothing else uses.
         if result in ("accepted", "duplicate"):
+            # A duplicate too: its first attempt may have committed and lost
+            # its answer before the hook ran. The alerts mark each window they
+            # have told of, so a retry after the first check sends nothing
+            # more; two checks at the same moment may both send, as for
+            # ordinary settles.
+            if pool_key_hash is not None and self._on_key_booked:
+                try:
+                    self._on_key_booked(workspace_id, pool_key_hash)
+                except Exception as exc:
+                    # Fixed text only (the package's log rule): the hook may
+                    # reach mail and storage backends whose messages are theirs.
+                    logger.error(
+                        "auction_ledger.key_booked_hook_failed workspace_id=%s "
+                        "error_class=%s at=%s",
+                        workspace_id,
+                        type(exc).__name__,
+                        _innermost_frame_location(exc),
+                    )
             return HoldOutcome.ACCEPTED
         if result == "refused":
             return HoldOutcome.REFUSED
@@ -514,7 +599,9 @@ def _validate_hold(
     if not isinstance(order.owner, str) or not order.owner:
         return "order_missing_owner"
     # idempotency_key is immutable on auction_ledger_outbox.
-    if instr.idempotency_key != f"hold:{order_id}":
+    if instr.idempotency_key != f"hold:{order_id}" and not (
+        order.api_key_hash and instr.idempotency_key == key_hold_idempotency_key(order_id)
+    ):
         return "idempotency_key_mismatch"
     # Both hold amounts are immutable once written.
     if not is_whole(instr.amount_microdollars, order.hold_microdollars):
@@ -657,8 +744,12 @@ def _validate_release(
     # order.owner is immutable once placed.
     if not isinstance(order.owner, str) or not order.owner:
         return None, "order_missing_owner"
-    # idempotency_key is immutable on the outbox row.
-    if instr.idempotency_key != f"release:{order_id}":
+    # idempotency_key is immutable on the outbox row. A key hold's release is
+    # named key-release (the book reads the hold row); a book that predates key
+    # holds names every release release:, which closes the key side as well.
+    if instr.idempotency_key not in (
+        f"release:{order_id}", key_release_idempotency_key(order_id)
+    ):
         return None, "idempotency_key_mismatch"
     # Every earlier row was already committed (serialized on the order lock before the release was
     # written) and applied before pending returned this release first; applied_at only moves NULL -> non-NULL.
@@ -669,6 +760,15 @@ def _validate_release(
     if len(holds) != 1:
         return None, "missing_or_duplicate_hold"
     hold = holds[0]
+    if hold.idempotency_key != f"hold:{order_id}" and not (
+        order.api_key_hash and hold.idempotency_key == key_hold_idempotency_key(order_id)
+    ):
+        return None, "idempotency_key_mismatch"
+    if (
+        instr.idempotency_key == key_release_idempotency_key(order_id)
+        and hold.idempotency_key != key_hold_idempotency_key(order_id)
+    ):
+        return None, "idempotency_key_mismatch"
     # Hold was created before release and applied before pending returned release first; applied_at only moves one way.
     if hold.outbox_id >= instr.outbox_id or hold.applied_at is None:
         return None, "hold_not_applied"
@@ -999,10 +1099,16 @@ class AuctionLedgerWorker:
         else:
             ledger_called = True
             try:
+                extra = (
+                    {"pool_key_hash": order.api_key_hash}
+                    if instr.idempotency_key == key_hold_idempotency_key(order_id)
+                    else {}
+                )
                 outcome = self._ledger.hold(
                     workspace_id=order.owner,
                     amount_microdollars=instr.amount_microdollars,
                     event_id=event_id,
+                    **extra,
                 )
             except Exception as exc:
                 if _is_foreseen_ledger_error(exc):
@@ -1147,7 +1253,10 @@ class AuctionLedgerWorker:
             return self._record_invariant_failure(instr, reason or "invalid_release", counts)
         assert order is not None
 
-        event_id = ledger_event_id(book_id, instr.idempotency_key)
+        # The wallet credit is named release:<order_id> whatever the instruction
+        # is named (a key release is longer): the hold preflight checked that
+        # this id fits, and a worker that predates key releases names it so too.
+        event_id = ledger_event_id(book_id, f"release:{order_id}")
         if len(event_id) > MAX_LEDGER_EVENT_ID_CHARS:
             return self._record_invariant_failure(instr, "event_id_too_long", counts)
         if hold.refused or instr.amount_microdollars == 0:
@@ -1165,6 +1274,36 @@ class AuctionLedgerWorker:
                     return self._record_ledger_failure(instr, order.owner, event_id, exc, counts)
                 raise
 
+        # Closing the key side is required even when the entire hold sold.
+        # A crash after the wallet credit replays both operations safely.
+        if (
+            not hold.refused
+            and hold.amount_microdollars
+            and hold.idempotency_key == key_hold_idempotency_key(order_id)
+        ):
+            try:
+                self._ledger.settle_key(
+                    workspace_id=order.owner,
+                    key_hash=order.api_key_hash,
+                    hold_event_id=hold_event_id(book_id, order_id),
+                    hold_microdollars=hold.amount_microdollars,
+                    actual_microdollars=hold.amount_microdollars - instr.amount_microdollars,
+                )
+            except Exception as exc:
+                if _is_foreseen_ledger_error(exc):
+                    key_event_id = hold_event_id(book_id, order_id)
+                    if _ledger_error_fields(exc)[1] == "pool_key_hold_mismatch":
+                        # Retrying cannot mend the marker: the release stays
+                        # pending until an operator reads the hold's marker.
+                        logger.error(
+                            "auction_ledger.key_settle_mismatch outbox_id=%d order_id=%s "
+                            "workspace_id=%s hold_event_id=%s",
+                            instr.outbox_id, order_id, order.owner, key_event_id,
+                        )
+                    return self._record_ledger_failure(
+                        instr, order.owner, key_event_id, exc, counts
+                    )
+                raise
         self._book.mark_ledger_instruction_applied(instr.outbox_id)
         logger.info(
             "auction_ledger.applied kind=%s outbox_id=%d order_id=%s workspace_id=%s "

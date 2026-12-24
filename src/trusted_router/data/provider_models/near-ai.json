@@ -261,11 +261,35 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "Levanto Sage 2",
+      "title": "levanto/sage2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "levanto/sage2",
+      "upstream_id": "levanto/sage2",
+      "context_length": 32768,
+      "confidential_compute": false,
+      "provider_output_price_per_m": 1000000,
+      "pricing_source": "https://cloud-api.near.ai/v1/model/levanto%2Fsage2",
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://cloud-api.near.ai/v1/models",
   "pricing_source": "https://cloud-api.near.ai/v1/models",
-  "generated_at": "2026-12-23T23:57:42Z",
+  "generated_at": "2026-12-24T03:55:08Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 11
+  "model_count": 12
 }
