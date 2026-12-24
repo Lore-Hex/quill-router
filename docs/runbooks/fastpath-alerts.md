@@ -575,8 +575,8 @@ then add the cause to the synthetic match corpus before restarting the hold.
 **TR Fast path: heartbeat_differs** matches every `fastpath.heartbeat_differs`
 line written by `fastpath.service` at `ERROR` or above, and every minute line
 with `differs` among its `ends`. Each difference line names the authorization,
-the heartbeat's sequence, what differed and the edge's answer beside Python's,
-or beside the owner's. The line's fields, the counts beside it and the command
+what differed and the edge's answer beside Python's, or beside the front door's.
+The line's fields, the counts beside it and the command
 that finds them are in the section on the edge's heartbeat lines below
 (`fastpath edge heartbeats`).
 
@@ -589,8 +589,8 @@ Any difference blocks the next size and restarts the hold
 compares, it never gives the caller its own answer. So find out first which of
 the two was wrong: Python's comes before the rest. `what=answer_body` is an
 answer of Python's that the edge could not read. `what=owner_answer` compares
-with the owner's side and not with Python: its `python_status=0` is no failure of
-Python's. Then find the cause, add it to the corpus, and only then go on.
+with the front door's answer and not with Python's: its `python_status=0` is no
+failure of Python's. Then find the cause, add it to the corpus, and only then go on.
 
 ## Nothing compared
 

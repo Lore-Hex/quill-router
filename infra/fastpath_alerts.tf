@@ -665,7 +665,7 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
   }
 
   documentation {
-    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line, or counted a difference in its minute's counts. The line names the authorization, the heartbeat's sequence, what differed and the edge's answer beside Python's, or beside the owner's. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line, or counted a difference in its minute's counts. The line names the authorization, what differed and the edge's answer beside Python's, or beside the front door's. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

@@ -24,13 +24,15 @@ def _joined(block: str, name: str) -> list[str]:
     return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
 
 
-def _minute(what: str, ends: dict[str, int], arrived: int = 7) -> str:
+def _minute(what: str, ends: dict[str, int], busy: bool = True) -> str:
     """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it."""
+    logger puts the date and the time before it. Beside its ends all the rest is
+    busy, with their names in it, or nothing is."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
-    words = {"arrived": str(arrived), "answered": "0", "ends": json.dumps(ends, separators=(",", ":"))}
-    return LOGGED + re.sub(r"(\w+)=%[ds]", lambda m: f"{m[1]}={words.get(m[1], json.dumps({'same': 7}, separators=(',', ':')))}", form)
+    assert form.count("ends=%s") == 1
+    said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
+    return LOGGED + said.replace("%d", "7" if busy else "0").replace("%s", '{"differs":7,"same":7}' if busy else "{}")
 
 
 def test_each_heartbeat_difference_pages() -> None:
@@ -63,9 +65,9 @@ def test_each_heartbeat_difference_pages() -> None:
     # A line that a node dropped is in its minute's counts.
     for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
                           ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
-        for arrived in (0, 1, 47):  # one that ends in this minute may have arrived in the one before
-            minute = journal(_minute("heartbeats", ends, arrived))
-            assert matches(query, minute) is counted, (ends, arrived)
+        for busy in (True, False):
+            minute = journal(_minute("heartbeats", ends, busy))
+            assert matches(query, minute) is counted, (ends, busy)
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
     assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
@@ -93,8 +95,8 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
                           ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
                           ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
-        for arrived in (0, 1, 47):
-            assert matches(query, journal(_minute(what, ends, arrived))) is counted, (ends, arrived)
+        for busy in (True, False):
+            assert matches(query, journal(_minute(what, ends, busy))) is counted, (ends, busy)
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute(other, {"same": 1})))
     assert not matches(query, journal(f'{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{"same":1}} held_back={{}}'))
