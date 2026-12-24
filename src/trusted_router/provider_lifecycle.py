@@ -82,6 +82,10 @@ DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT = datetime(2026, 11, 30, 23, 0, tzinf
 ANTHROPIC_SONNET_45_RETIREMENT_AT = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
 # Anthropic retires claude-opus-4-5 on 22 Jan 2027 at 12PM PT (PST, UTC-8).
 ANTHROPIC_OPUS_45_RETIREMENT_AT = datetime(2027, 1, 22, 20, 0, tzinfo=UTC)
+# Confidential.ai deprecates DeepSeek V4.1 Flash 1017 on Friday 25 Dec 2026 (date only, so 00:00 UTC).
+CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+# Fireworks deprecates these serverless models on Tuesday 19 Jan 2027 (date only, so 00:00 UTC).
+FIREWORKS_JANUARY_19_2027_RETIREMENT_AT = datetime(2027, 1, 19, 0, 0, tzinfo=UTC)
 MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
@@ -1137,6 +1141,65 @@ _RETIREMENTS = (
             "accounts/fireworks/models/kimi-k2p7-code",
         }),
         effective_at=FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
+    ),
+    # Confidential.ai's December 23 notice: DeepSeek V4.1 Flash 1017 is
+    # deprecated on Friday, December 25 and requests to the 1017 ID then stop
+    # working; the replacement is DeepSeek V4.1 Flash 1214. No time given, so
+    # 00:00 UTC. Retire only Confidential.ai's route; other providers' 1017
+    # routes stay. TrustedRouter has no Confidential.ai 1214 route yet (held
+    # until the attested gateway and exact-model probes pass), so the
+    # replacement is quoted, never substituted.
+    _Retirement(
+        provider="confidential-ai",
+        model_ids=frozenset({"deepseek/deepseek-v4.1-flash-1017"}),
+        upstream_ids=frozenset({"deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        effective_at=CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
+    ),
+    # Fireworks' December 23 notice deprecates these serverless models on
+    # Tuesday, January 19, 2027 (no time, so 00:00 UTC). Only the exact
+    # serverless routes named are retired: the -spot routers and dedicated
+    # deployments are separate products, and other providers' routes stay.
+    # TrustedRouter does not route "DeepSeek V4.1 Flash US"
+    # (accounts/fireworks/routers/deepseek-v4p1-flash-us) through Fireworks.
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"minimax/minimax-m3"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/minimax-m3"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("minimax/minimax-m3.1-flash", "minimax/minimax-m4"),
+    ),
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"qwen/qwen3.8-max"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/qwen3p8-max"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen4-max",),
+    ),
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"deepseek/deepseek-v4p1-flash"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/deepseek-v4p1-flash"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
+    ),
+    # Qwen3 Embedding 8B and Qwen3 Reranker 8B move to on-demand deployments;
+    # Ember-1 and Rune leave serverless with no replacement.
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({
+            "qwen/qwen3-embedding-8b",
+            "fireworks/qwen3-reranker-8b",
+            "fireworks/ember-1",
+            "fireworks/rune",
+        }),
+        upstream_ids=frozenset({
+            "accounts/fireworks/models/qwen3-embedding-8b",
+            "accounts/fireworks/models/qwen3-reranker-8b",
+            "accounts/fireworks/models/ember-1",
+            "accounts/fireworks/models/rune",
+        }),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
     ),
     # Cerebras announced that Qwen 3.8 27B replaces Gemma 4 31B on its
     # Shared Tier on 2026-09-03. The notice did not specify a time zone, so

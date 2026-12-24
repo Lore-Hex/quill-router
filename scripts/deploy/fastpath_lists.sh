@@ -48,12 +48,13 @@ TR_FASTPATH_ENABLER_INCLUDE="45819281-0ce9-4811-a0cd-c660ab3a116d,84cbb802-e054-
 # docs/design/fast-admission-terminals.md; services/fastpath_marks.py): the
 # workspaces named, comma-separated, each one that the pilot covers, and a
 # percent of all workspaces, by a hash of the id. Rendered by rollout.sh, for
-# Python's own admissions and, through the edge policy, for the edge's. A
-# tenth, the first size. docs/runbooks/fastpath-deploy.md, "Marking settles",
-# has the steps, and how to stop: empty and 0 here stop new marks, and what is
-# marked stays so.
+# Python's own admissions and, through the edge policy, for the edge's. All,
+# the second size, once the tenth's day was closed off. A hundredth stays with
+# Python as the reference. docs/runbooks/fastpath-deploy.md, "Marking
+# settles", has the steps, and how to stop: empty and 0 here stop new marks,
+# and what is marked stays so.
 TR_FASTPATH_SETTLE_MARK_WORKSPACES=""
-TR_FASTPATH_SETTLE_MARK_PERCENT="10"
+TR_FASTPATH_SETTLE_MARK_PERCENT="100"
 
 # TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES and TR_FASTPATH_HEARTBEAT_MARK_PERCENT:
 # whose leased streams carry the second mark, so their heartbeats live in the

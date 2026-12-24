@@ -140,6 +140,7 @@ from trusted_router.main import create_app
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_lifecycle import (
     BASETEN_SEPTEMBER_2026_RETIREMENT_AT,
+    CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT,
     FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
     TOGETHER_NOVEMBER_6_RETIREMENT_AT,
     WAFER_KIMI_K26_RETIREMENT_AT,
@@ -2210,16 +2211,23 @@ def test_privacy_meta_models_force_endpoint_privacy_floor(
     # Exact managed routes, not provider-wide privacy.
     assert provider_privacy_tier(PROVIDERS["confidential-ai"]) == PRIVACY_TIER_ZERO_RETENTION
     assert provider_privacy_tier(PROVIDERS["maple"]) < PRIVACY_TIER_CONFIDENTIAL
+    # Confidential.ai's 1017 route retires on 2026-12-25 (its December 23
+    # notice); until then it is the other exact managed route.
+    confidential_ai_1017 = "deepseek/deepseek-v4.1-flash-1017"
     assert {
         (endpoint.id, endpoint.provider, endpoint.upstream_id, endpoint.usage_type)
         for _model, endpoint in e2e_endpoints
         if provider_privacy_tier(PROVIDERS[endpoint.provider]) < PRIVACY_TIER_CONFIDENTIAL
     } == {
-        (
-            "deepseek/deepseek-v4.1-flash-1017@confidential-ai/prepaid",
-            "confidential-ai",
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "Credits",
+        *(
+            {(
+                f"{confidential_ai_1017}@confidential-ai/prepaid",
+                "confidential-ai",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "Credits",
+            )}
+            if catalog_predates(CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT)
+            else set()
         ),
         (
             "deepseek/deepseek-v4.1-flash-1214@maple/prepaid",
