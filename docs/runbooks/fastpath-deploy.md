@@ -2421,6 +2421,40 @@ up to the read before the first mark, with its gates and the test that held them
 #3754 until their removal, and a hand-over in either direction starts from a
 copy of them read again against the releases of its time.
 
+## The nodes' database role
+
+The nodes read and write rows and never change the schema, so their account
+holds `trustedRouterFastpathData` (`infra/fastpath.tf`) and not
+`roles/spanner.databaseUser`, which also changes it. The role reaches every
+table. It takes the place of the other in three steps, since both nodes have
+one account and a right it lacked would stop both:
+
+1. An owner creates the role, before the change that imports it merges:
+
+   ```bash
+   gcloud iam roles create trustedRouterFastpathData --project=quill-cloud-proxy --title="TrustedRouter fast path data" --description="Read and write rows of the database; no schema, no IAM, no backups." --stage=GA --permissions=spanner.databases.beginOrRollbackReadWriteTransaction,spanner.databases.beginReadOnlyTransaction,spanner.databases.read,spanner.databases.select,spanner.databases.write,spanner.sessions.create,spanner.sessions.delete,spanner.sessions.get
+   ```
+
+   The apply then gives it to the nodes beside the role they have.
+2. **See that it is enough, on an account that has nothing else.** A load run
+   from the load generator's machine is given this role and no other of the
+   database (`fastpath-p1.md`, "Before a run", step 3). A run that ends well
+   only reads: the workspace is turned on from a serving node, and stays on. So
+   make the run that its spend ceiling stops (`-max-spend 1`, among the stops
+   exercised there), since it writes: its watch turns the workspace off and
+   revokes its leases. Go on once that run has ended with exit 3 and an answer
+   with `turned_off_at`, and `fastpathctl status` on a serving node says that
+   the workspace is off.
+3. Remove `google_spanner_database_iam_member.fastpath_node_database` from
+   `infra/fastpath.tf`. An apply refuses a plan that deletes, so an owner
+   applies that one by hand. For ten minutes after it, watch both nodes'
+   journals for `PermissionDenied` and the balancer for `HEALTHY`. **The way
+   back** is the binding again, by hand at once:
+
+   ```bash
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition=None
+   ```
+
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
@@ -4573,7 +4607,7 @@ the other.
 
 The fast path node service account (`tr-fastpath-node`, `infra/fastpath.tf`)
 already holds `roles/secretmanager.secretAccessor` on `fastpath-envelope-key`
-and `roles/spanner.databaseUser` on `trusted-router`, so no new secret or IAM
+and reads and writes rows of `trusted-router`, so no new secret or IAM
 role is required. Before running the commands on a node, confirm the node has
 taken a pinned release whose `/opt/fastpath/fastpathctl` includes
 `lease-id-backfill` and `lease-census` ("Taking a pinned release").

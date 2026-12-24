@@ -124,7 +124,7 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     granted = [c for c in commands if "tr-fastpath-loadgen@" in c]
     assert granted == [
         "gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6"
-        f" --project=quill-cloud-proxy {member} --role=roles/spanner.databaseUser {ends}",
+        f" --project=quill-cloud-proxy {member} --role=projects/quill-cloud-proxy/roles/trustedRouterFastpathData {ends}",
         "gcloud projects add-iam-policy-binding quill-cloud-proxy"
         f" {member} --role=roles/monitoring.viewer {ends} --quiet",
     ]
@@ -626,7 +626,10 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
     start, command = sections["Service"][0]
     assert start == "ExecStart" and command.split() == ["/opt/fastpath/fastpath", *words]
     assert sections["Service"][1:] == [
-        ("KillSignal", "SIGTERM"), ("TimeoutStopSec", "60"), ("Restart", "on-failure"), ("RestartSec", "5")]
+        ("KillSignal", "SIGTERM"), ("TimeoutStopSec", "60"), ("Restart", "on-failure"), ("RestartSec", "5"),
+        # As a user of its own, with no capability and nothing to write.
+        ("DynamicUser", "yes"), ("CapabilityBoundingSet", ""), ("PrivateDevices", "yes"),
+        ("ProtectControlGroups", "yes"), ("ProtectKernelModules", "yes"), ("ProtectKernelTunables", "yes")]
     assert sections["Install"] == [("WantedBy", "multi-user.target")]
     # The values that no flag's parse holds. The topics are the two that
     # Terraform makes, in the order that the command reads them in: the settle

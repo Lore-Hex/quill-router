@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests.test_fastpath_p1 import _active_terraform
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -66,3 +68,58 @@ def test_deploy_identity_edits_no_project_iam_for_the_nodes() -> None:
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-p0.md").read_text(encoding="utf-8")
     for role in ("roles/pubsub.admin", "roles/compute.instanceAdmin.v1", "roles/logging.logWriter"):
         assert role in runbook, role
+
+
+def test_the_nodes_data_role_reads_and_writes_rows_and_nothing_else() -> None:
+    """What the store does: sessions, transactions, reads and writes. The
+    runbook's command that creates the role names the same permissions."""
+    tf = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
+    start = tf.index('resource "google_project_iam_custom_role" "fastpath_data" {')
+    role = tf[start:tf.index("\n}\n", start)]
+    listed = re.search(r"permissions = \[\n(.*?)\n  \]", role, re.S)
+    assert listed is not None
+    # Every entry as it is written: a reference to a name would grant what it holds.
+    entries = [line.strip().removesuffix(",") for line in listed.group(1).splitlines()]
+    permissions = [entry.strip('"') for entry in entries]
+    assert entries == [f'"{permission}"' for permission in permissions]
+    assert permissions == [
+        "spanner.databases.beginOrRollbackReadWriteTransaction",
+        "spanner.databases.beginReadOnlyTransaction",
+        "spanner.databases.read",
+        "spanner.databases.select",
+        "spanner.databases.write",
+        "spanner.sessions.create",
+        "spanner.sessions.delete",
+        "spanner.sessions.get",
+    ]
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    (created,) = re.findall(r"gcloud iam roles create trustedRouterFastpathData .*?--permissions=(\S+)", runbook)
+    assert created.split(",") == permissions
+    binding = tf[tf.index('resource "google_spanner_database_iam_member" "fastpath_node_data" {'):]
+    binding = binding[:binding.index("\n}\n")]
+    assert re.search(r"^  role +(= google_project_iam_custom_role\.fastpath_data\.id)$", binding, re.M), binding
+    assert re.search(r"^  member +(= google_service_account\.fastpath_node\.member)$", binding, re.M), binding
+
+
+def test_the_store_asks_for_no_right_that_the_data_role_lacks() -> None:
+    """The client calls that need another permission: partitioned statements
+    and reads, a batch transaction, a list of the sessions, and the schema's
+    administration. A name is enough, called or not; what a comment says asks
+    for nothing."""
+    asks = re.compile(r"\.\s*(Partition(?:edUpdate|Read|Query)\w*|BatchReadOnlyTransaction\w*|ListSessions)\b|"
+                      r'\b(?:DataBoostEnabled|TransactionOptions_PartitionedDml\w*)\b|"cloud\.google\.com/go/spanner/admin/')
+    for asking in ("client.PartitionedUpdate(ctx, s)", "Mode: &pb.TransactionOptions_PartitionedDml_{}", "list := api.ListSessions", "x // a word\n.ListSessions(ctx)"):
+        assert asks.search(_active_go(asking)), asking
+    for said in ("x() // client.PartitionedUpdate(ctx, s)", "/* api.ListSessions */ x()", "client.Apply(ctx, m)"):
+        assert not asks.search(_active_go(said)), said
+    found = [f"{path.relative_to(ROOT)}: {m.group(0)}"
+             for path in sorted((ROOT / "fastpath").rglob("*.go"))
+             if not path.name.endswith("_test.go") and "storetest" not in path.parts
+             for m in asks.finditer(_active_go(path.read_text(encoding="utf-8")))]
+    assert not found, found
+
+
+def _active_go(text: str) -> str:
+    """The source without its comments. A comment's sign in a string or a rune is text."""
+    kept = r'"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\''
+    return re.sub(rf"(?P<kept>{kept})|/\*.*?\*/|//[^\n]*", lambda m: m["kept"] or "", text, flags=re.S)
