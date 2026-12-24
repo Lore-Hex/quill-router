@@ -661,7 +661,7 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     variables = [word[1:] for word in words if re.fullmatch(r"\$[a-z_]+_flags", word)]
     assert variables == [
         "edge_flags", "snapshot_flags", "money_flags", "fleet_flags", "starved_flags", "cache_wait_flags",
-        "hedge_flags",
+        "door_auth_flags", "hedge_flags",
     ]
     for variable in variables:
         first = re.search(rf"^\s*(?:[a-z0-9|]+\)\s*)?{variable}=(.*)$", script, re.M)
@@ -1014,7 +1014,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     assert metadata and metadata.group(1).split(", ") == [
         "local.fastpath_edge_snapshot", "local.fastpath_starved_leases_metadata",
         "local.fastpath_edge_decide_cache_wait_metadata", "NODE_CACHE_WAIT",
-        "local.fastpath_settle_hedge_metadata"], metadata
+        "local.fastpath_door_auth_metadata", "local.fastpath_settle_hedge_metadata"], metadata
 
 
 def test_the_snapshot_flags_are_found() -> None:

@@ -24,6 +24,8 @@ membership row is the only registry the fleet has.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -108,6 +110,20 @@ UNSERVED = "unserved"
 # characters (fastpath/internal/store/ids.go, isID).
 LEASE_ID_LENGTH = 22
 _LEASE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{22}\Z")
+
+# Shared credential header on the fast path's internal port (8080).
+DOOR_HEADER = "X-TR-Fastpath-Door"
+_DOOR_CREDENTIAL_MESSAGE = b"tr-fastpath-front-door-v1"
+
+
+def door_credential(token: str | None) -> str:
+    """Derive the internal port's shared credential as lowercase hex of
+    HMAC-SHA256 with the internal gateway token's UTF-8 bytes as key and
+    ``tr-fastpath-front-door-v1`` as message. Returns an empty string when
+    no token is given."""
+    if not token:
+        return ""
+    return hmac.new(token.encode("utf-8"), _DOOR_CREDENTIAL_MESSAGE, hashlib.sha256).hexdigest()
 
 
 def is_valid_lease_id(value: Any) -> bool:
@@ -403,13 +419,17 @@ class FrontDoorClient:
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         names_every_row: bool = False,
+        credential: str | None = None,
     ) -> None:
         self.names_every_row = names_every_row
         self._front_doors = front_doors
         self._budget = float(timeout_seconds)
         self._clock = clock
         self._sleep = sleep
-        self._client = httpx.Client(timeout=timeout_seconds, transport=transport, follow_redirects=False)
+        headers = {DOOR_HEADER: credential} if credential else None
+        self._client = httpx.Client(
+            timeout=timeout_seconds, headers=headers, transport=transport, follow_redirects=False,
+        )
         self._breakers: dict[str, _Breaker] = {}
         self._turn = 0
         self._lock = threading.Lock()
@@ -796,9 +816,10 @@ class FrontDoorClient:
                 logger.warning("fastpath %s via %s: not served", path, address)
                 return {"Status": UNSERVED}
             if response.status_code != 200:
-                # 400 and 500 are the front door's own answers to a bad body or
-                # a bad encode, and 502 is an owner that it could not reach. Each
-                # counts against it, and the call goes on to the next front door.
+                # 400, 401 and 500 are the front door's own answers to a bad
+                # body, a missing or wrong door credential, or a bad encode,
+                # and 502 is an owner that it could not reach. Each counts
+                # against it, and the call goes on to the next front door.
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s answered %d", path, address, response.status_code)
                 continue

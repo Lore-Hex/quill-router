@@ -105,6 +105,9 @@ type Config struct {
 	// Edge is the edge's (docs/design/fast-admission-enclave-direct.md,
 	// E1): Address empty runs none.
 	Edge EdgeConfig
+	// DoorAuth controls how the internal port checks X-TR-Fastpath-Door:
+	// off (default), count, or require. Count and require need Edge.Token.
+	DoorAuth frontdoor.DoorAuthMode
 
 	// The parts' own settings. Run fills in what joins them: the store, the
 	// logs, the ring, the clock, and the times Store holds.
@@ -234,7 +237,8 @@ func Defaults() Config {
 		// a retry, and a retry that answers in about 30 ms finishes around
 		// 530 ms, under SlowAtEdge (1 s) and with about 970 ms of DecideBudget
 		// (1.5 s) left.
-		Edge: EdgeConfig{BootWait: edge.DefaultBootWait, BootAttempt: 500 * time.Millisecond},
+		Edge:     EdgeConfig{BootWait: edge.DefaultBootWait, BootAttempt: 500 * time.Millisecond},
+		DoorAuth: frontdoor.DoorAuthOff,
 		Owner: owner.Config{AnswerWait: 5 * time.Second, HeartbeatEvery: 30 * time.Second, RenewEvery: 5 * time.Second,
 			KeyStatus: 1, TopUps: owner.TopUps{LowWater: 1000, Cooldown: time.Second, Horizon: time.Minute, Min: 10_000,
 				Max: 10_000_000, IdleAfter: 10 * time.Minute, MaxLife: time.Hour},
@@ -424,7 +428,26 @@ func (c Config) valid() error {
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
 	}
+	if err := CheckDoorAuth(c); err != nil {
+		return err
+	}
 	return CheckSpanner(c)
+}
+
+// CheckDoorAuth validates Config.DoorAuth and requires Edge.Token when
+// DoorAuth is count or require.
+func CheckDoorAuth(c Config) error {
+	switch c.DoorAuth {
+	case "", frontdoor.DoorAuthOff:
+		return nil
+	case frontdoor.DoorAuthCount, frontdoor.DoorAuthRequire:
+		if c.Edge.Token == "" {
+			return errors.New("service: door auth count or require needs an edge token")
+		}
+		return nil
+	default:
+		return fmt.Errorf("service: door auth must be off, count, or require, not %q", c.DoorAuth)
+	}
 }
 
 // SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
@@ -1420,13 +1443,19 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
+	doorCred := frontdoor.DoorCredential(cfg.Edge.Token)
+	doorAuth, err := frontdoor.NewDoorAuth(cfg.DoorAuth, doorCred)
+	if err != nil {
+		return err
+	}
 	fc := cfg.FrontDoor
 	fc.Enabled = sw.Enabled
-	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
+	fc.Owners = owners{self: cfg.Address, local: local,
+		remote: frontdoor.HTTPOwners{Client: client, Scheme: "http", Credential: doorCred}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
-	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
+	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http", Credential: doorCred}, node
 	fc.Clock = orNow(cfg.frontDoorClock)
 	door, err := frontdoor.New(fc)
 	if err != nil {
@@ -1436,15 +1465,8 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	p.run("front door tally", func(ctx context.Context) error {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				log.Print(frontDoorTallyLine(door.TakeTally()))
-				return nil
-			case <-t.C:
-				log.Print(frontDoorTallyLine(door.TakeTally()))
-			}
-		}
+		runFrontDoorTally(ctx, t.C, door, doorAuth, func(line string) { log.Print(line) })
+		return nil
 	})
 	if cfg.FleetAudit {
 		fc := cfg.Fleet
@@ -1473,7 +1495,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 
 	handlers := &inFlight{}
 	requests, endRequests := context.WithCancel(context.Background())
-	srv := &http.Server{Handler: handlers.wrap(frontdoor.Handler(door, l)), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: handlers.wrap(frontdoor.HandlerWithAuth(door, l, doorAuth)), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return requests }}
 	p.run("http", func(ctx context.Context) error {
 		served := make(chan error, 1)
@@ -1926,6 +1948,28 @@ func frontDoorTallyLine(t frontdoor.Tally) string {
 		"failed_disposition=%d failed_admit_envelope=%d",
 		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
 		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
+}
+
+// runFrontDoorTally writes the front door's period tally on each tick and at
+// shutdown, and writes the internal port's unauthenticated count line on the
+// same schedule whenever there is something to count.
+func runFrontDoorTally(ctx context.Context, tick <-chan time.Time, door *frontdoor.FrontDoor,
+	auth *frontdoor.DoorAuth, emit func(string)) {
+	flush := func() {
+		emit(frontDoorTallyLine(door.TakeTally()))
+		if line := frontdoor.DoorAuthLine(auth.Mode(), auth.TakeTally()); line != "" {
+			emit(line)
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-tick:
+			flush()
+		}
+	}
 }
 
 // auditorTallyGrace delays each aligned 1-minute auditor summary past

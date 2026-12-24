@@ -3719,3 +3719,297 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
 	}
 }
+
+func TestCheckDoorAuth(t *testing.T) {
+	cfg := Defaults()
+	if cfg.DoorAuth != frontdoor.DoorAuthOff {
+		t.Fatalf("Defaults().DoorAuth = %q, want off", cfg.DoorAuth)
+	}
+	if err := CheckDoorAuth(cfg); err != nil {
+		t.Fatalf("default off without token: %v", err)
+	}
+	cfg.DoorAuth = ""
+	if err := CheckDoorAuth(cfg); err != nil {
+		t.Fatalf("empty mode without token: %v", err)
+	}
+	for _, mode := range []frontdoor.DoorAuthMode{frontdoor.DoorAuthCount, frontdoor.DoorAuthRequire} {
+		cfg.DoorAuth = mode
+		cfg.Edge.Token = ""
+		if err := CheckDoorAuth(cfg); err == nil {
+			t.Fatalf("mode %q without token was accepted", mode)
+		}
+		cfg.Edge.Token = "test-internal-gateway-token"
+		if err := CheckDoorAuth(cfg); err != nil {
+			t.Fatalf("mode %q with token: %v", mode, err)
+		}
+	}
+	cfg.DoorAuth = "bogus"
+	cfg.Edge.Token = "test-internal-gateway-token"
+	if err := CheckDoorAuth(cfg); err == nil {
+		t.Fatal("bogus door auth mode was accepted")
+	}
+}
+
+func TestRunFrontDoorTallyEmitsDoorAuthOnlyWhenNonEmpty(t *testing.T) {
+	endsWithinAMinute(t)
+	cred := frontdoor.DoorCredential("test-internal-gateway-token")
+	auth, err := frontdoor.NewDoorAuth(frontdoor.DoorAuthCount, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// FrontDoor.TakeTally needs only a non-nil FrontDoor value.
+	door := &frontdoor.FrontDoor{}
+	wrapped := auth.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	sendUnauth := func(path string) {
+		req, err := http.NewRequest(http.MethodPost, "http://node:8080"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped.ServeHTTP(noopResponseWriter{}, req)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	tick := make(chan time.Time)
+	emitted := make(chan string, 16)
+	done := make(chan struct{})
+	go func() {
+		runFrontDoorTally(ctx, tick, door, auth, func(line string) { emitted <- line })
+		close(done)
+	}()
+
+	// Minute 1 with unauthenticated requests emits both lines.
+	sendUnauth("/v1/settle")
+	sendUnauth("/v1/settle")
+	tick <- time.Time{}
+	if got := <-emitted; !strings.HasPrefix(got, "fastpath front door:") {
+		t.Fatalf("minute 1 first line = %q", got)
+	}
+	want1 := `fastpath.door_unauthenticated mode=count counts={"/v1/settle":{"absent":2,"wrong":0}}`
+	if got := <-emitted; got != want1 {
+		t.Fatalf("minute 1 door auth line:\ngot  %s\nwant %s", got, want1)
+	}
+
+	// Minute 2 with no unauthenticated requests emits only the front door line.
+	tick <- time.Time{}
+	if got := <-emitted; !strings.HasPrefix(got, "fastpath front door:") {
+		t.Fatalf("minute 2 line = %q", got)
+	}
+
+	// Shutdown with remaining counts emits the final door auth line.
+	sendUnauth("/v1/authorize")
+	cancel()
+	<-done
+	if got := <-emitted; !strings.HasPrefix(got, "fastpath front door:") {
+		t.Fatalf("shutdown first line = %q", got)
+	}
+	wantShut := `fastpath.door_unauthenticated mode=count counts={"/v1/authorize":{"absent":1,"wrong":0}}`
+	if got := <-emitted; got != wantShut {
+		t.Fatalf("shutdown door auth line:\ngot  %s\nwant %s", got, wantShut)
+	}
+	if len(emitted) != 0 {
+		t.Fatalf("unexpected extra emitted lines: %d", len(emitted))
+	}
+
+	// Shutdown with nothing left emits no door auth line.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	emitted2 := make(chan string, 4)
+	done2 := make(chan struct{})
+	go func() {
+		runFrontDoorTally(ctx2, make(chan time.Time), door, auth, func(line string) { emitted2 <- line })
+		close(done2)
+	}()
+	cancel2()
+	<-done2
+	if len(emitted2) != 1 {
+		t.Fatalf("quiet shutdown emitted %d lines, want 1", len(emitted2))
+	}
+	if got := <-emitted2; !strings.HasPrefix(got, "fastpath front door:") {
+		t.Fatalf("quiet shutdown line = %q", got)
+	}
+}
+
+type noopResponseWriter struct{}
+
+func (noopResponseWriter) Header() http.Header         { return http.Header{} }
+func (noopResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (noopResponseWriter) WriteHeader(int)             {}
+
+// TestTwoNodesInRequireServeOwnerAndPeerCalls: two real nodes in require mode
+// serve each other's owner calls and relays using the shared credential derived
+// from Edge.Token, refuse unauthenticated calls, allow GET /owner/ping without
+// a header, and flush remaining unauthenticated counts at shutdown.
+func TestTwoNodesInRequireServeOwnerAndPeerCalls(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	endsWithinAMinute(t)
+	ctx := context.Background()
+	const token = "test-internal-gateway-token"
+	cred := frontdoor.DoorCredential(token)
+
+	// Capture standard log output to verify shutdown emission of door_unauthenticated.
+	logBuf := &lines{}
+	prevOut := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	a, b, stops, db, ws := twoNodes(t, "doorauth", func(_ bool, cfg *Config) {
+		cfg.Edge.Token = token
+		cfg.DoorAuth = frontdoor.DoorAuthRequire
+	})
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	// GET /owner/ping stays open without any header.
+	for _, ln := range []net.Listener{a, b} {
+		resp, err := client.Get("http://" + ln.Addr().String() + "/owner/ping")
+		if err != nil {
+			t.Fatalf("GET /owner/ping on %s: %v", ln.Addr(), err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("GET /owner/ping on %s: status %d, want 204", ln.Addr(), resp.StatusCode)
+		}
+	}
+
+	// Unauthenticated Gateway call is refused with 401 (ErrUnreachable) and tallied.
+	unauthGW := frontdoor.Gateway{Client: client, Base: "http://" + a.Addr().String()}
+	if _, err := unauthGW.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: ws, Request: "unauth", Estimate: 40,
+		Boot: []byte("boot")}); !errors.Is(err, frontdoor.ErrUnreachable) {
+		t.Fatalf("unauthenticated authorize: got %v, want ErrUnreachable", err)
+	}
+
+	// Authenticated Gateway to a exercises cross-node owner calls on b in require mode.
+	gw := frontdoor.Gateway{Client: client, Base: "http://" + a.Addr().String(), Credential: cred}
+	var e frontdoor.Envelope
+	var sealed string
+	eventually(t, 20*time.Second, "stream admission at b through a in require mode", func() (bool, error) {
+		got, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: ws, Request: "r1", Estimate: 40,
+			Stream: true, Boot: []byte("boot")})
+		if err != nil || got.Status != frontdoor.Admitted {
+			return false, nil
+		}
+		e, err = frontdoor.Open(key, got.Envelope)
+		if err != nil || e.Owner != b.Addr().String() {
+			return false, err
+		}
+		sealed = got.Envelope
+		return true, nil
+	})
+	h1 := sha256.Sum256([]byte("hb-1"))
+	hb, err := gw.Heartbeat(ctx, frontdoor.HeartbeatOf{Envelope: sealed, GatewaySeq: 1, Hash: h1[:], Usage: 5,
+		Running: 10, Basis: []byte(`{"v":1}`)})
+	if err != nil || hb.Status != frontdoor.Accepted {
+		t.Fatalf("cross-node heartbeat in require mode: %+v %v", hb, err)
+	}
+	// Peer relay directly into a (and from a to b) refuses without credential and succeeds with it.
+	h2 := sha256.Sum256([]byte("hb-2"))
+	unauthPeers := frontdoor.HTTPPeers{Client: client, Scheme: "http"}
+	if _, err := unauthPeers.Heartbeat(ctx, a.Addr().String(), b.Addr().String(),
+		frontdoor.OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: h2[:], Usage: 8,
+			Running: 15, EchoGranted: true}); !errors.Is(err, frontdoor.ErrUnreachable) {
+		t.Fatalf("unauthenticated peer relay heartbeat: got %v, want ErrUnreachable", err)
+	}
+	authPeers := frontdoor.HTTPPeers{Client: client, Scheme: "http", Credential: cred}
+	relayedHB, err := authPeers.Heartbeat(ctx, a.Addr().String(), b.Addr().String(),
+		frontdoor.OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: h2[:], Usage: 8,
+			Running: 15, EchoGranted: true})
+	if err != nil || relayedHB.Status != frontdoor.Accepted {
+		t.Fatalf("authenticated peer relay heartbeat in require mode: %+v %v", relayedHB, err)
+	}
+	settled, err := gw.Settle(ctx, frontdoor.SettleOf{Envelope: sealed, Charge: 30,
+		Full: []byte(`{"request":"r1","boot":"boot","charge":30}`), Money: []byte(`{"cost":30}`)})
+	if err != nil || settled.Status != frontdoor.Won || settled.Charge != 30 {
+		t.Fatalf("cross-node settle in require mode: %+v %v", settled, err)
+	}
+	disp, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: sealed, Decided: true})
+	if err != nil || disp.Status != frontdoor.Settled || disp.Outcome != "settled" || disp.Cost != 30 {
+		t.Fatalf("cross-node decided disposition in require mode: %+v %v", disp, err)
+	}
+
+	// Stop node a and verify its shutdown tally reports the two unauthenticated calls.
+	stops[a]()
+	wantShut := `fastpath.door_unauthenticated mode=require counts={"/peer/heartbeat":{"absent":1,"wrong":0},"/v1/authorize":{"absent":1,"wrong":0}}`
+	if got := logBuf.String(); !strings.Contains(got, wantShut) {
+		t.Fatalf("shutdown log missing %q:\n%s", wantShut, got)
+	}
+	if strings.Contains(logBuf.String(), cred) || strings.Contains(logBuf.String(), token) {
+		t.Fatalf("log output leaked door credential or token")
+	}
+	_ = db
+
+	// Exercise a real node's own HTTPPeers relaying /peer/heartbeat and /peer/terminal
+	// through a peer node to an owner node, all three in require mode.
+	t.Run("node_own_peer_relay", func(t *testing.T) {
+		ps := pubSub(t)
+		db3, err := emulator.Database(ctx, storetest.UniqueID("doorrelay"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(db3.Close)
+		na, nb, nc := listen(t), listen(t), listen(t)
+		wsB := ownedBy(t, db3, nb, na, nb, nc)
+		wsA := ownedBy(t, db3, na, na, nb, nc)
+		var blockedB, peerHB, peerTerm atomic.Int64
+		for _, ln := range []net.Listener{na, nb, nc} {
+			cfg := config(ln)
+			cfg.Auditor = false
+			cfg.Edge.Token = token
+			cfg.DoorAuth = frontdoor.DoorAuthRequire
+			if ln == nc {
+				cfg.ownerTransport = func(base http.RoundTripper) http.RoundTripper {
+					return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Host == nb.Addr().String() {
+							blockedB.Add(1)
+							return nil, errors.New("cut off from b")
+						}
+						if req.URL.Host == na.Addr().String() {
+							switch req.URL.Path {
+							case "/peer/heartbeat":
+								peerHB.Add(1)
+							case "/peer/terminal":
+								peerTerm.Add(1)
+							}
+						}
+						return base.RoundTrip(req)
+					})
+				}
+			}
+			start(t, cfg, Clients{Spanner: db3, PubSub: ps})
+		}
+		gwA := frontdoor.Gateway{Client: client, Base: "http://" + na.Addr().String(), Credential: cred}
+		gwC := frontdoor.Gateway{Client: client, Base: "http://" + nc.Addr().String(), Credential: cred}
+		// Wait until c sees a in its ring view and a sees b.
+		admitted(t, gwC, wsA, "see-a", na)
+		var sealedB string
+		eventually(t, 20*time.Second, "stream admitted at b via a", func() (bool, error) {
+			got, err := gwA.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: wsB, Request: "relay-1", Estimate: 40,
+				Stream: true, Boot: []byte("boot")})
+			if err != nil || got.Status != frontdoor.Admitted {
+				return false, nil
+			}
+			env, err := frontdoor.Open(key, got.Envelope)
+			if err != nil || env.Owner != nb.Addr().String() {
+				return false, err
+			}
+			sealedB = got.Envelope
+			return true, nil
+		})
+		rh := sha256.Sum256([]byte("relay-hb"))
+		gotHB, err := gwC.Heartbeat(ctx, frontdoor.HeartbeatOf{Envelope: sealedB, GatewaySeq: 1, Hash: rh[:],
+			Usage: 4, Running: 8, Basis: []byte(`{"v":1}`)})
+		if err != nil || gotHB.Status != frontdoor.Accepted {
+			t.Fatalf("relayed heartbeat through a in require mode: %+v %v", gotHB, err)
+		}
+		gotSettle, err := gwC.Settle(ctx, frontdoor.SettleOf{Envelope: sealedB, Charge: 25,
+			Full: []byte(`{"request":"relay-1","charge":25}`), Money: []byte(`{"cost":25}`)})
+		if err != nil || gotSettle.Status != frontdoor.Won || gotSettle.Charge != 25 {
+			t.Fatalf("relayed settle through a in require mode: %+v %v", gotSettle, err)
+		}
+		if blockedB.Load() == 0 || peerHB.Load() == 0 || peerTerm.Load() == 0 {
+			t.Fatalf("expected direct calls to b blocked (%d) and peer relays to a (hb=%d, term=%d)",
+				blockedB.Load(), peerHB.Load(), peerTerm.Load())
+		}
+	})
+}

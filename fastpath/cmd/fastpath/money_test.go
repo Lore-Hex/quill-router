@@ -129,3 +129,43 @@ func TestTheMoneyFlagsAreRefusedOutOfBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestDoorAuthFlagChecksAtStart: -door-auth defaults to off, refuses any value
+// other than off, count, or require, and refuses count and require without an
+// edge token secret at startup.
+func TestDoorAuthFlagChecksAtStart(t *testing.T) {
+	if got := service.Defaults().DoorAuth; got != "off" {
+		t.Fatalf("default DoorAuth = %q, want off", got)
+	}
+	if err := checkDoorAuth("off", ""); err != nil {
+		t.Fatalf("off without edge token secret: %v", err)
+	}
+	if err := checkDoorAuth("count", "projects/p/secrets/s/versions/1"); err != nil {
+		t.Fatalf("count with edge token secret: %v", err)
+	}
+	if err := checkDoorAuth("require", "projects/p/secrets/s/versions/1"); err != nil {
+		t.Fatalf("require with edge token secret: %v", err)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-door-auth", ""}, "off, count, or require"},
+		{[]string{"-door-auth", "on"}, "off, count, or require"},
+		{[]string{"-door-auth", "Count"}, "off, count, or require"},
+		{[]string{"-door-auth", "REQUIRE"}, "off, count, or require"},
+		{[]string{"-door-auth", "count"}, "-edge-token-secret"},
+		{[]string{"-door-auth", "require"}, "-edge-token-secret"},
+	} {
+		if err := runWith(t, c.args...); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q: got %v, want error containing %q", c.args, err, c.want)
+		}
+	}
+	// Explicit off (or omitted) without -edge-token-secret passes door-auth checks
+	// and fails only on missing -database and -project.
+	for _, args := range [][]string{nil, {"-door-auth", "off"}} {
+		if err := runWith(t, args...); err == nil || !strings.Contains(err.Error(), "-database and -project") {
+			t.Errorf("%q: got %v, want -database and -project error", args, err)
+		}
+	}
+}

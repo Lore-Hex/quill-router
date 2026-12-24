@@ -110,6 +110,8 @@ func run(args []string, out io.Writer, ready readiness) error {
 	retryQueue := fs.Int("retry-queue", 1024, "how many terminals each enclave's retry queue holds")
 	callWait := fs.Duration("call-wait", 28*time.Second, "how long a call but a heartbeat's may take")
 	keyPath := fs.String("key", "", "a file with the fleet's envelope key, to name each generation's authorization")
+	doorCredFile := fs.String("door-credential-file", "",
+		"a file holding the internal port's 64-character lowercase hex credential")
 	seed := fs.Uint64("seed", uint64(time.Now().UnixNano()), "the run's seed")
 	logPath := fs.String("log", "", "a file to log each generation to, one JSON object a line")
 	if err := fs.Parse(args); err != nil {
@@ -144,9 +146,16 @@ func run(args []string, out io.Writer, ready readiness) error {
 		}
 		cfg.RetryDelays = append(cfg.RetryDelays, delay)
 	}
+	var doorCred string
+	if *doorCredFile != "" {
+		doorCred, err = readDoorCredentialFile(*doorCredFile)
+		if err != nil {
+			return err
+		}
+	}
 	for _, base := range strings.Split(*front, ",") {
 		if base = strings.TrimSpace(base); base != "" {
-			cfg.Gateways = append(cfg.Gateways, frontdoor.Gateway{Client: client, Base: base})
+			cfg.Gateways = append(cfg.Gateways, frontdoor.Gateway{Client: client, Base: base, Credential: doorCred})
 		}
 	}
 	named, counted := false, false
@@ -204,4 +213,24 @@ func run(args []string, out io.Writer, ready readiness) error {
 		Seed uint64 `json:"seed"`
 		loadgen.Report
 	}{*seed, rep})
+}
+
+// readDoorCredentialFile reads the internal port's derived credential from
+// path, trims a trailing newline, and verifies it is 64 lowercase hex bytes.
+func readDoorCredentialFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	cred := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+	if len(cred) != 64 {
+		return "", errors.New("-door-credential-file must hold 64 lowercase hex characters")
+	}
+	for i := range len(cred) {
+		c := cred[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", errors.New("-door-credential-file must hold 64 lowercase hex characters")
+		}
+	}
+	return cred, nil
 }

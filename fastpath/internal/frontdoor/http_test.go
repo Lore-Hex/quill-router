@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -869,5 +873,467 @@ func TestAuthorizeOverHTTPIncludesLease(t *testing.T) {
 	var olderGoBusy preLeaseAuthorized
 	if err := readOne(bytes.NewReader(raw2), &olderGoBusy); err != nil || olderGoBusy.Status != Busy {
 		t.Fatalf("readOne on non-admitted answer: %+v %v", olderGoBusy, err)
+	}
+}
+
+const (
+	doorAuthTestToken = "test-internal-gateway-token"
+	// Pinned in tests/test_fastpath_frontdoor.py as well so Go and Python cannot drift apart.
+	doorAuthTestCredential = "dd57132c35b632e042c99e964bcb13ad695d6d6f60b610da56ff542651743faf"
+)
+
+func TestDoorCredentialMatchesPythonVector(t *testing.T) {
+	if got := DoorCredential(doorAuthTestToken); got != doorAuthTestCredential {
+		t.Fatalf("DoorCredential(%q) = %q, want %q", doorAuthTestToken, got, doorAuthTestCredential)
+	}
+	if got := DoorCredential(""); got != "" {
+		t.Fatalf("DoorCredential(\"\") = %q, want empty", got)
+	}
+	if DoorCredential(doorAuthTestToken) == doorAuthTestToken {
+		t.Fatal("credential must not equal the raw gateway token")
+	}
+}
+
+// handlerMuxPatterns parses http.go and extracts every pattern registered on
+// the ServeMux inside Handler so adding a route without a test decision fails.
+func handlerMuxPatterns(t *testing.T) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "http.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse http.go: %v", err)
+	}
+	var handlerDecl *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Handler" {
+			handlerDecl = fn
+			break
+		}
+	}
+	if handlerDecl == nil || handlerDecl.Body == nil {
+		t.Fatal("Handler declaration not found in http.go")
+	}
+	var patterns []string
+	ast.Inspect(handlerDecl.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || (sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle") {
+			return true
+		}
+		if len(call.Args) < 1 {
+			t.Fatalf("mux.%s call without pattern argument", sel.Sel.Name)
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			t.Fatalf("mux.%s pattern must be a string literal", sel.Sel.Name)
+		}
+		pattern, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Fatalf("unquote pattern %s: %v", lit.Value, err)
+		}
+		patterns = append(patterns, pattern)
+		return true
+	})
+	slices.Sort(patterns)
+	return patterns
+}
+
+func TestDoorAuthRoutesFromMux(t *testing.T) {
+	type routeDecision struct {
+		pattern     string
+		method      string
+		path        string
+		body        string
+		requireAuth bool
+		wantStatus  int
+	}
+	routes := []routeDecision{
+		{"POST /v1/authorize", http.MethodPost, "/v1/authorize",
+			`{"Workspace":"ws-1","Request":"r","Estimate":40,"Stream":false,"Boot":"Ym9vdA=="}`, true, http.StatusOK},
+		{"POST /v1/heartbeat", http.MethodPost, "/v1/heartbeat",
+			`{"Envelope":"bad","GatewaySeq":1,"Usage":0,"Running":0}`, true, http.StatusOK},
+		{"POST /v1/settle", http.MethodPost, "/v1/settle",
+			`{"Envelope":"bad","Charge":1,"Full":"e30=","Money":"e30="}`, true, http.StatusOK},
+		{"POST /v1/refund", http.MethodPost, "/v1/refund",
+			`{"Envelope":"bad","Money":"e30="}`, true, http.StatusOK},
+		{"POST /v1/disposition", http.MethodPost, "/v1/disposition",
+			`{"Envelope":"bad"}`, true, http.StatusOK},
+		{"POST /peer/heartbeat", http.MethodPost, "/peer/heartbeat",
+			`{"Owner":"node-a:8080","Request":{"Lease":"l","Auth":"a","GatewaySeq":1,"Usage":0,"Running":0}}`,
+			true, http.StatusOK},
+		{"POST /peer/terminal", http.MethodPost, "/peer/terminal",
+			`{"Owner":"node-a:8080","Request":{"Lease":"l","Auth":"a","Kind":"refund"}}`, true, http.StatusOK},
+		{"POST /owner/authorize", http.MethodPost, "/owner/authorize",
+			`{"Workspace":"ws-1","Shard":0,"Estimate":40,"Stream":false,"Boot":"Ym9vdA=="}`, true, http.StatusOK},
+		{"POST /owner/heartbeat", http.MethodPost, "/owner/heartbeat",
+			`{"Lease":"l","Auth":"a","GatewaySeq":1,"Usage":0,"Running":0}`, true, http.StatusOK},
+		{"POST /owner/terminal", http.MethodPost, "/owner/terminal",
+			`{"Lease":"l","Auth":"a","Kind":"refund"}`, true, http.StatusOK},
+		{"POST /owner/decided", http.MethodPost, "/owner/decided",
+			`{"Lease":"l","Auth":"a"}`, true, http.StatusOK},
+		{"GET /owner/ping", http.MethodGet, "/owner/ping", "", false, http.StatusNoContent},
+	}
+
+	gotPatterns := handlerMuxPatterns(t)
+	wantPatterns := make([]string, 0, len(routes))
+	wantFixedPaths := map[string]bool{}
+	for _, r := range routes {
+		wantPatterns = append(wantPatterns, r.pattern)
+		if r.requireAuth {
+			wantFixedPaths[r.path] = true
+		}
+	}
+	slices.Sort(wantPatterns)
+	if !slices.Equal(gotPatterns, wantPatterns) {
+		t.Fatalf("Handler mux routes = %v, decision table = %v", gotPatterns, wantPatterns)
+	}
+	if !reflect.DeepEqual(doorAuthPaths, wantFixedPaths) {
+		t.Fatalf("doorAuthPaths = %v, want %v", doorAuthPaths, wantFixedPaths)
+	}
+
+	cred := DoorCredential(doorAuthTestToken)
+	wrong := strings.Repeat("0", 64)
+	auth, err := NewDoorAuth(DoorAuthRequire, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mesh := &meshTransport{handlers: map[string]http.Handler{}}
+	client := &http.Client{Transport: mesh}
+	n := initNode(t, "node-a:8080", "http://node-a:8080", true, client, nil, 0)
+	n.door.cfg.Owners = HTTPOwners{Client: client, Scheme: "http", Credential: cred}
+	h := HandlerWithAuth(n.door, n.local, auth)
+	mesh.handlers[n.addr] = h
+
+	cases := []struct {
+		name    string
+		headers []string
+		valid   bool
+	}{
+		{"absent", nil, false},
+		{"empty", []string{""}, false},
+		{"wrong", []string{wrong}, false},
+		{"two_valid", []string{cred, cred}, false},
+		{"two_mixed", []string{cred, wrong}, false},
+		{"valid", []string{cred}, true},
+	}
+	for _, r := range routes {
+		for _, c := range cases {
+			req := httptest.NewRequest(r.method, "http://node-a:8080"+r.path, strings.NewReader(r.body))
+			for _, v := range c.headers {
+				req.Header.Add(DoorHeader, v)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if r.requireAuth && !c.valid {
+				if rec.Code != http.StatusUnauthorized || rec.Body.String() != "{}" {
+					t.Errorf("%s (%s): got %d %q, want 401 {}", r.pattern, c.name, rec.Code, rec.Body.String())
+				}
+				if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+					t.Errorf("%s (%s): Content-Type = %q, want application/json", r.pattern, c.name, ct)
+				}
+				continue
+			}
+			if rec.Code != r.wantStatus {
+				t.Errorf("%s (%s): got %d %q, want %d", r.pattern, c.name, rec.Code, rec.Body.String(), r.wantStatus)
+			}
+		}
+	}
+
+	// Non-GET /owner/ping and percent-encoded /owner%2fping are not exempt.
+	for _, bad := range []struct{ method, target string }{
+		{http.MethodPost, "http://node-a:8080/owner/ping"},
+		{http.MethodHead, "http://node-a:8080/owner/ping"},
+		{http.MethodGet, "http://node-a:8080/owner%2fping"},
+	} {
+		req := httptest.NewRequest(bad.method, bad.target, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || rec.Body.String() != "{}" {
+			t.Errorf("%s %s without header: got %d %q, want 401 {}", bad.method, bad.target, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type failOnReadBody struct{ t *testing.T }
+
+func (b failOnReadBody) Read([]byte) (int, error) {
+	b.t.Error("request body was read before 401 refusal")
+	return 0, errors.New("body read forbidden")
+}
+
+func (b failOnReadBody) Close() error { return nil }
+
+func TestDoorAuthRequireReadsNoBodyAndRunsNoHandler(t *testing.T) {
+	cred := DoorCredential(doorAuthTestToken)
+	auth, err := NewDoorAuth(DoorAuthRequire, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerRan := false
+	wrapped := auth.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		innerRan = true
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	f := newDoor(t, 1)
+	lf := newLocal(t)
+	realHandler := HandlerWithAuth(f.door, lf.local, auth)
+
+	for _, hdrs := range [][]string{nil, {""}, {strings.Repeat("f", 64)}, {cred, cred}} {
+		for _, path := range []string{"/v1/settle", "/owner/terminal", "/peer/terminal"} {
+			for _, h := range []http.Handler{wrapped, realHandler} {
+				req := httptest.NewRequest(http.MethodPost, "http://node-a:8080"+path, failOnReadBody{t})
+				for _, v := range hdrs {
+					req.Header.Add(DoorHeader, v)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized || rec.Body.String() != "{}" {
+					t.Fatalf("path %s hdrs %v: got %d %q, want 401 {}", path, hdrs, rec.Code, rec.Body.String())
+				}
+			}
+		}
+	}
+	if innerRan {
+		t.Fatal("wrapped handler ran on unauthenticated request in require mode")
+	}
+}
+
+func TestDoorAuthOffAndCountAnswerByteForByte(t *testing.T) {
+	cred := DoorCredential(doorAuthTestToken)
+	authOff, err := NewDoorAuth(DoorAuthOff, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCount, err := NewDoorAuth(DoorAuthCount, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeNode := func(auth *DoorAuth) http.Handler {
+		mesh := &meshTransport{handlers: map[string]http.Handler{}}
+		n := initNode(t, "node-a:8080", "http://node-a:8080", true, &http.Client{Transport: mesh}, nil, 0)
+		if auth == nil {
+			return Handler(n.door, n.local)
+		}
+		return HandlerWithAuth(n.door, n.local, auth)
+	}
+	baseH := makeNode(nil)
+	offH := makeNode(authOff)
+	countH := makeNode(authCount)
+
+	requests := []struct {
+		method, path, body string
+		headers            []string
+	}{
+		{http.MethodPost, "/v1/refund", `{"Envelope":"bad","Money":"e30="}`, nil},
+		{http.MethodPost, "/v1/refund", `{"Envelope":"bad","Money":"e30="}`, []string{strings.Repeat("1", 64)}},
+		{http.MethodPost, "/v1/refund", `{"Envelope":"bad","Money":"e30="}`, []string{cred}},
+		{http.MethodPost, "/v1/settle", `not json`, nil},
+		{http.MethodGet, "/v1/refund", ``, nil},
+		{http.MethodPost, "/v1/unknown", `{}`, nil},
+		{http.MethodGet, "/owner/ping", ``, nil},
+	}
+	call := func(h http.Handler, method, path, body string, headers []string) (int, http.Header, []byte) {
+		req := httptest.NewRequest(method, "http://node-a:8080"+path, strings.NewReader(body))
+		for _, v := range headers {
+			req.Header.Add(DoorHeader, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Header().Clone(), slices.Clone(rec.Body.Bytes())
+	}
+	for _, r := range requests {
+		baseCode, baseHdr, baseBody := call(baseH, r.method, r.path, r.body, r.headers)
+		for name, h := range map[string]http.Handler{"off": offH, "count": countH} {
+			code, hdr, body := call(h, r.method, r.path, r.body, r.headers)
+			if code != baseCode || !reflect.DeepEqual(hdr, baseHdr) || !bytes.Equal(body, baseBody) {
+				t.Fatalf("%s on %s %s hdrs=%v:\ngot  %d %v %q\nwant %d %v %q",
+					name, r.method, r.path, r.headers, code, hdr, body, baseCode, baseHdr, baseBody)
+			}
+		}
+	}
+}
+
+func TestDoorAuthCountsAndLine(t *testing.T) {
+	if _, err := NewDoorAuth("bogus", doorAuthTestCredential); err == nil {
+		t.Fatal("unknown mode was accepted")
+	}
+	for _, mode := range []DoorAuthMode{DoorAuthCount, DoorAuthRequire} {
+		if _, err := NewDoorAuth(mode, ""); err == nil {
+			t.Fatalf("mode %q accepted empty credential", mode)
+		}
+	}
+
+	cred := DoorCredential(doorAuthTestToken)
+	secretWrong := "wrong-secret-header-value-must-not-appear"
+	secretBody := `{"secret":"body-must-not-appear"}`
+
+	for _, mode := range []DoorAuthMode{DoorAuthCount, DoorAuthRequire} {
+		auth, err := NewDoorAuth(mode, cred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DoorAuthLine(auth.Mode(), auth.TakeTally()); got != "" {
+			t.Fatalf("%s empty tally = %q, want empty", mode, got)
+		}
+		h := auth.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		send := func(method, path string, headers ...string) {
+			req := httptest.NewRequest(method, "http://10.99.88.77:8080"+path, strings.NewReader(secretBody))
+			req.RemoteAddr = "10.99.88.77:54321"
+			for _, v := range headers {
+				req.Header.Add(DoorHeader, v)
+			}
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		// Three absent forms on /v1/settle: missing, empty, and two headers.
+		send(http.MethodPost, "/v1/settle")
+		send(http.MethodPost, "/v1/settle", "")
+		send(http.MethodPost, "/v1/settle", cred, cred)
+		// Valid header and GET /owner/ping are never counted.
+		send(http.MethodPost, "/v1/settle", cred)
+		send(http.MethodGet, "/owner/ping")
+
+		wantSingle := fmt.Sprintf(`fastpath.door_unauthenticated mode=%s counts={"/v1/settle":{"absent":3,"wrong":0}}`, mode)
+		gotSingle := DoorAuthLine(auth.Mode(), auth.TakeTally())
+		if gotSingle != wantSingle {
+			t.Fatalf("%s single path line:\ngot  %s\nwant %s", mode, gotSingle, wantSingle)
+		}
+		// TakeTally resets counts so a quiet period writes nothing.
+		if again := DoorAuthLine(auth.Mode(), auth.TakeTally()); again != "" {
+			t.Fatalf("%s second TakeTally = %q, want empty", mode, again)
+		}
+
+		// Multiple fixed paths plus arbitrary unknown paths bucketed into "other".
+		send(http.MethodPost, "/v1/authorize", secretWrong)
+		send(http.MethodPost, "/owner/terminal")
+		send(http.MethodPost, "/owner/terminal", secretWrong)
+		send(http.MethodPost, "/unknown/path/1")
+		send(http.MethodPost, "/unknown/path/2", secretWrong)
+		send(http.MethodPost, "/owner/ping")
+
+		gotMulti := DoorAuthLine(auth.Mode(), auth.TakeTally())
+		wantMulti := fmt.Sprintf(
+			`fastpath.door_unauthenticated mode=%s counts={"/owner/terminal":{"absent":1,"wrong":1},"/v1/authorize":{"absent":0,"wrong":1},"other":{"absent":2,"wrong":1}}`,
+			mode,
+		)
+		if gotMulti != wantMulti {
+			t.Fatalf("%s multi path line:\ngot  %s\nwant %s", mode, gotMulti, wantMulti)
+		}
+		for _, forbidden := range []string{"10.99.88.77", secretWrong, "body-must-not-appear", cred, "/unknown/path"} {
+			if strings.Contains(gotMulti, forbidden) {
+				t.Fatalf("%s line leaked %q: %s", mode, forbidden, gotMulti)
+			}
+		}
+	}
+}
+
+func TestGoClientsSendDoorCredentialAndReturnErrUnreachableOn401(t *testing.T) {
+	ctx := context.Background()
+	cred := DoorCredential(doorAuthTestToken)
+
+	type clientCall struct {
+		name string
+		path string
+		call func(client *http.Client, credential string) error
+	}
+	calls := []clientCall{
+		{"HTTPOwners.Authorize", "/owner/authorize", func(c *http.Client, cred string) error {
+			_, err := (HTTPOwners{Client: c, Scheme: "http", Credential: cred}).Authorize(ctx, "node:8080", OwnerAuthorize{})
+			return err
+		}},
+		{"HTTPOwners.Heartbeat", "/owner/heartbeat", func(c *http.Client, cred string) error {
+			_, err := (HTTPOwners{Client: c, Scheme: "http", Credential: cred}).Heartbeat(ctx, "node:8080", OwnerHeartbeat{})
+			return err
+		}},
+		{"HTTPOwners.Terminal", "/owner/terminal", func(c *http.Client, cred string) error {
+			_, err := (HTTPOwners{Client: c, Scheme: "http", Credential: cred}).Terminal(ctx, "node:8080", OwnerTerminal{})
+			return err
+		}},
+		{"HTTPOwners.Decided", "/owner/decided", func(c *http.Client, cred string) error {
+			_, err := (HTTPOwners{Client: c, Scheme: "http", Credential: cred}).Decided(ctx, "node:8080", OwnerDecided{})
+			return err
+		}},
+		{"HTTPOwners.Ping", "/owner/ping", func(c *http.Client, cred string) error {
+			return (HTTPOwners{Client: c, Scheme: "http", Credential: cred}).Ping(ctx, "node:8080")
+		}},
+		{"HTTPPeers.Heartbeat", "/peer/heartbeat", func(c *http.Client, cred string) error {
+			_, err := (HTTPPeers{Client: c, Scheme: "http", Credential: cred}).Heartbeat(ctx, "peer:8080", "owner:8080", OwnerHeartbeat{})
+			return err
+		}},
+		{"HTTPPeers.Terminal", "/peer/terminal", func(c *http.Client, cred string) error {
+			_, err := (HTTPPeers{Client: c, Scheme: "http", Credential: cred}).Terminal(ctx, "peer:8080", "owner:8080", OwnerTerminal{})
+			return err
+		}},
+		{"Gateway.Authorize", "/v1/authorize", func(c *http.Client, cred string) error {
+			_, err := (Gateway{Client: c, Base: "http://door:8080", Credential: cred}).Authorize(ctx, AuthorizeOf{})
+			return err
+		}},
+		{"Gateway.Heartbeat", "/v1/heartbeat", func(c *http.Client, cred string) error {
+			_, err := (Gateway{Client: c, Base: "http://door:8080", Credential: cred}).Heartbeat(ctx, HeartbeatOf{})
+			return err
+		}},
+		{"Gateway.Settle", "/v1/settle", func(c *http.Client, cred string) error {
+			_, err := (Gateway{Client: c, Base: "http://door:8080", Credential: cred}).Settle(ctx, SettleOf{})
+			return err
+		}},
+		{"Gateway.Refund", "/v1/refund", func(c *http.Client, cred string) error {
+			_, err := (Gateway{Client: c, Base: "http://door:8080", Credential: cred}).Refund(ctx, RefundOf{})
+			return err
+		}},
+		{"Gateway.Disposition", "/v1/disposition", func(c *http.Client, cred string) error {
+			_, err := (Gateway{Client: c, Base: "http://door:8080", Credential: cred}).Disposition(ctx, DispositionOf{})
+			return err
+		}},
+	}
+
+	for _, tc := range calls {
+		for _, sendCred := range []string{cred, ""} {
+			var gotPath string
+			var gotValues []string
+			c := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				gotPath = req.URL.Path
+				gotValues = slices.Clone(req.Header.Values(DoorHeader))
+				if req.URL.Path == "/owner/ping" {
+					return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"Status":"invalid"}`)),
+				}, nil
+			})}
+			if err := tc.call(c, sendCred); err != nil {
+				t.Fatalf("%s (cred set=%v): unexpected error: %v", tc.name, sendCred != "", err)
+			}
+			if gotPath != tc.path {
+				t.Fatalf("%s: path = %q, want %q", tc.name, gotPath, tc.path)
+			}
+			var wantValues []string
+			if sendCred != "" {
+				wantValues = []string{sendCred}
+			}
+			if !slices.Equal(gotValues, wantValues) {
+				t.Fatalf("%s (cred set=%v): %s = %v, want %v", tc.name, sendCred != "", DoorHeader, gotValues, wantValues)
+			}
+		}
+
+		// Every client method returns ErrUnreachable on 401.
+		c401 := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			}, nil
+		})}
+		if err := tc.call(c401, cred); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("%s on 401: got %v, want ErrUnreachable", tc.name, err)
+		}
 	}
 }

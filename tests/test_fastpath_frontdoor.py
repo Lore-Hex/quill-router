@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
+import logging
 import re
 import threading
 from collections.abc import Set as AbstractSet
@@ -1569,3 +1571,276 @@ def test_an_answer_to_a_check_that_says_no_status_is_none() -> None:
     for raw in (b"not json", b"[]", b"{}", b'{"Status":""}', b'{"Status":7,"Hold":{"Before":1}}'):
         with pytest.raises(fd.FrontDoorUnavailable):
             _answered(raw).check_heartbeat(envelope="sealed", seq=2, digest=b"\x05" * 32, usage=1)
+
+
+_DOOR_AUTH_SAMPLE = "test-internal-gateway-token"
+# Pinned in fastpath/internal/frontdoor/http_test.go as well so Python and Go cannot drift apart.
+_DOOR_AUTH_EXPECTED = "dd57132c35b632e042c99e964bcb13ad695d6d6f60b610da56ff542651743faf"
+
+
+def test_door_credential_matches_go_vector() -> None:
+    assert fd.door_credential(_DOOR_AUTH_SAMPLE) == _DOOR_AUTH_EXPECTED
+    assert fd.door_credential("") == ""
+    assert fd.door_credential(None) == ""
+    assert fd.door_credential(_DOOR_AUTH_SAMPLE) != _DOOR_AUTH_SAMPLE
+
+
+def _all_public_method_calls(client: fd.FrontDoorClient) -> list[tuple[str, Any]]:
+    """Invoke every public HTTP-calling method of FrontDoorClient."""
+    digest = b"\x05" * 32
+    return [
+        ("authorize", lambda: client.authorize(workspace_id="ws", request="r", estimate=10, stream=False, boot=b"b")),
+        ("settle", lambda: client.settle(envelope="sealed", charge=10, full=b"{}", money={"charge": 10})),
+        ("refund", lambda: client.refund(envelope="sealed", money={"charge": 0})),
+        ("heartbeat", lambda: client.heartbeat(
+            envelope="sealed", seq=1, digest=digest, usage=1, running=1, basis=b"{}",
+        )),
+        ("check_heartbeat", lambda: client.check_heartbeat(envelope="sealed", seq=2, digest=digest, usage=1)),
+        ("disposition", lambda: client.disposition(envelope="sealed")),
+    ]
+
+
+_OK_ANSWERS: dict[str, dict[str, Any]] = {
+    "/v1/authorize": ADMIT,
+    "/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 10},
+    "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0},
+    "/v1/heartbeat": {"Status": "accepted", "Deadline": _HB_DEADLINE},
+    "/v1/disposition": {"Status": "pending"},
+}
+
+
+def test_every_public_method_sends_door_credential_when_configured_and_omits_it_without_one() -> None:
+    public_methods = sorted(
+        name for name, _obj in inspect.getmembers(fd.FrontDoorClient, predicate=inspect.isfunction)
+        if not name.startswith("_") and name != "close"
+    )
+    cred = fd.door_credential(_DOOR_AUTH_SAMPLE)
+
+    for given_cred in (cred, None, ""):
+        seen: list[tuple[str, list[str], str | None]] = []
+
+        def handle(
+            request: httpx.Request,
+            recorded: list[tuple[str, list[str], str | None]] = seen,
+        ) -> httpx.Response:
+            recorded.append((
+                request.url.path,
+                request.headers.get_list(fd.DOOR_HEADER),
+                request.headers.get("content-type"),
+            ))
+            return httpx.Response(200, json=_OK_ANSWERS[request.url.path])
+
+        client = fd.FrontDoorClient(
+            lambda _budget: ("10.0.0.1:8080",),
+            timeout_seconds=HANG_GUARD_SECONDS,
+            clock=lambda: 0.0,
+            transport=httpx.MockTransport(handle),
+            credential=given_cred,
+        )
+        try:
+            calls = _all_public_method_calls(client)
+            assert sorted(name for name, _ in calls) == public_methods
+            for _name, invoke in calls:
+                invoke()
+        finally:
+            client.close()
+
+        assert len(seen) == len(public_methods)
+        want_hdr = [cred] if given_cred else []
+        for path, got_hdr, content_type in seen:
+            assert got_hdr == want_hdr, (given_cred, path, got_hdr)
+            assert content_type == "application/json", (path, content_type)
+
+
+def test_new_front_door_wires_derived_credential_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes.internal import gateway
+
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
+    with_token = gateway._new_front_door(Settings(internal_gateway_token=_DOOR_AUTH_SAMPLE))
+    without_token = gateway._new_front_door(Settings(internal_gateway_token=None))
+    empty_token = gateway._new_front_door(Settings(internal_gateway_token=""))
+    assert with_token is not None and without_token is not None and empty_token is not None
+    try:
+        assert with_token._client.headers.get_list(fd.DOOR_HEADER) == [_DOOR_AUTH_EXPECTED]
+        assert fd.DOOR_HEADER not in without_token._client.headers
+        assert fd.DOOR_HEADER not in empty_token._client.headers
+    finally:
+        with_token.close()
+        without_token.close()
+        empty_token.close()
+
+
+def test_401_on_every_call_falls_back_as_unreachable_and_trips_breaker() -> None:
+    from trusted_router.services import fastpath_heartbeat, fastpath_marked, fastpath_settle
+
+    # Single front door returning 401 {} for every call.
+    seen_401: list[str] = []
+
+    def handle_401(request: httpx.Request) -> httpx.Response:
+        seen_401.append(request.url.path)
+        return httpx.Response(401, content=b"{}", headers={"Content-Type": "application/json"})
+
+    clock = [0.0]
+    client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0],
+        transport=httpx.MockTransport(handle_401),
+        credential=_DOOR_AUTH_EXPECTED,
+    )
+    try:
+        # Advance clock past cooldown between checks so every call actually hits the 401 door.
+        assert client.authorize(workspace_id="ws", request="r", estimate=10, stream=False, boot=b"b") is None
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.settle(envelope="sealed", charge=10, full=b"{}", money={"charge": 10})
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.refund(envelope="sealed", money={"charge": 0})
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        before_hb = len(seen_401)
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.heartbeat(envelope="sealed", seq=1, digest=b"\x05" * 32, usage=1, running=1, basis=b"{}")
+        # 401 is not retry, so heartbeat sends once rather than resending.
+        assert len(seen_401) == before_hb + 1
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.check_heartbeat(envelope="sealed", seq=2, digest=b"\x05" * 32, usage=1)
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.disposition(envelope="sealed")
+        assert client._breakers["10.0.0.1:8080"].failures >= 1
+
+        # Verify caller-level outcomes on 401 match no-front-door paths.
+        auth: Any = SimpleNamespace(
+            id="gwa-401",
+            workspace_id="ws-1",
+            key_hash="kh",
+            credit_reservation_id="res-1",
+            idempotency_key=None,
+            idempotency_fingerprint=None,
+            estimated_microdollars=100,
+            fastpath_envelope="sealed",
+            fastpath_end_of_life="2026-10-14T05:00:00Z",
+            lease_id="abcdefghijklmnopqrstuv",
+            lease_mark=None,
+            settled=False,
+            stage_d_boot_kid="boot-1",
+        )
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fastpath_settle.Undecided, match="settle: no front door answered"):
+            fastpath_settle.forward_terminal(
+                client, auth, success=True, charge=50, generation=None, full=b"{}",
+            )
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        with pytest.raises(fastpath_settle.Undecided, match="refund: no front door answered"):
+            fastpath_settle.forward_terminal(client, auth, success=False, charge=0, generation=None)
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        forwarded = fastpath_heartbeat.forward(
+            client, auth, seq=2, digest=b"\x05" * 32,
+            counts={"input_tokens": 1, "output_tokens": 1}, running=5, selected_endpoint_id="ep-1",
+        )
+        assert forwarded == fastpath_heartbeat.Forwarded()
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        extended: list[str] = []
+
+        def extend_expiry(rid: str, _exp: Any) -> bool:
+            extended.append(rid)
+            return True
+
+        fake_store = SimpleNamespace(
+            get_gateway_authorization=lambda _aid: auth,
+            extend_reservation_expiry=extend_expiry,
+        )
+        assert fastpath_settle.reconcile_reaped(
+            client, fake_store, auth.id, now=datetime(2026, 10, 14, 4, 0, tzinfo=UTC), grace_seconds=300,
+        ) == fastpath_settle.RECONCILED_PENDING
+        assert extended == ["res-1"]
+        clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+        auth.lease_mark = "v1"
+        assert fastpath_marked.as_decided(client, auth) is auth
+    finally:
+        client.close()
+
+    # With two front doors, a 401 on the first falls over to the second and opens its breaker.
+    bad_hits = 0
+    good_hits = 0
+
+    def handle_mixed(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_hits, good_hits
+        if request.url.netloc == b"10.0.0.1:8080":
+            bad_hits += 1
+            return httpx.Response(401, content=b"{}", headers={"Content-Type": "application/json"})
+        good_hits += 1
+        return httpx.Response(200, json=_OK_ANSWERS[request.url.path])
+
+    clock2 = [0.0]
+    mixed = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"),
+        timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock2[0],
+        transport=httpx.MockTransport(handle_mixed),
+        credential=_DOOR_AUTH_EXPECTED,
+    )
+    try:
+        for _ in range(2 * fd.BREAKER_THRESHOLD):
+            assert mixed.authorize(workspace_id="ws", request="r", estimate=10, stream=False, boot=b"b") is not None
+        assert bad_hits == fd.BREAKER_THRESHOLD
+        assert good_hits == 2 * fd.BREAKER_THRESHOLD
+        # Disposition also falls over on 401 and succeeds on the healthy door.
+        assert mixed.disposition(envelope="sealed").status == fd.PENDING
+        assert bad_hits == fd.BREAKER_THRESHOLD
+    finally:
+        mixed.close()
+
+
+def test_door_credential_never_appears_in_repr_or_logs(caplog: pytest.LogCaptureFixture) -> None:
+    cred = fd.door_credential(_DOOR_AUTH_SAMPLE)
+    mode = ["ok"]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if mode[0] == "401":
+            return httpx.Response(401, content=b"{}", headers={"Content-Type": "application/json"})
+        if mode[0] == "502":
+            return httpx.Response(502, content=b"owner unreachable")
+        if mode[0] == "err":
+            raise httpx.ConnectError("down", request=request)
+        if mode[0] == "badjson":
+            return httpx.Response(200, content=b"not json")
+        return httpx.Response(200, json=_OK_ANSWERS[request.url.path])
+
+    clock = [0.0]
+    client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0],
+        transport=httpx.MockTransport(handle),
+        credential=cred,
+    )
+    try:
+        for text in (repr(client), str(client), repr(client._client), str(client._client)):
+            assert cred not in text
+            assert _DOOR_AUTH_SAMPLE not in text
+
+        with caplog.at_level(logging.DEBUG):
+            for current_mode in ("ok", "401", "502", "err", "badjson"):
+                mode[0] = current_mode
+                clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+                for _name, invoke in _all_public_method_calls(client):
+                    clock[0] += fd.BREAKER_COOLDOWN_SECONDS
+                    try:
+                        invoke()
+                    except fd.FrontDoorUnavailable:
+                        pass
+    finally:
+        client.close()
+
+    assert caplog.records, "expected log records to inspect"
+    for record in caplog.records:
+        rendered = record.getMessage()
+        for forbidden in (cred, _DOOR_AUTH_SAMPLE):
+            assert forbidden not in rendered
+            assert forbidden not in str(record.msg)
+            assert forbidden not in str(record.args)
+            if record.exc_text:
+                assert forbidden not in record.exc_text

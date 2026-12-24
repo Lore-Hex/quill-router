@@ -3,7 +3,11 @@ package frontdoor
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -24,6 +29,180 @@ import (
 // maxBody bounds a request's and an answer's body: a settle's full record
 // is the largest.
 const maxBody = 4 << 20
+
+// DoorHeader carries the shared credential on the internal port.
+const DoorHeader = "X-TR-Fastpath-Door"
+
+var doorCredentialMessage = []byte("tr-fastpath-front-door-v1")
+
+// DoorCredential derives the internal port's shared credential as lowercase hex
+// of HMAC-SHA256 with token as the key and "tr-fastpath-front-door-v1" as the
+// message. An empty token gives no credential.
+func DoorCredential(token string) string {
+	if token == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write(doorCredentialMessage)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// DoorAuthMode controls how the internal port checks DoorHeader.
+type DoorAuthMode string
+
+const (
+	DoorAuthOff     DoorAuthMode = "off"
+	DoorAuthCount   DoorAuthMode = "count"
+	DoorAuthRequire DoorAuthMode = "require"
+)
+
+// DoorAuthCounts holds one route path's unauthenticated request counts for a
+// period, split between absent (missing, empty, or repeated header) and wrong.
+type DoorAuthCounts struct {
+	Absent int64 `json:"absent"`
+	Wrong  int64 `json:"wrong"`
+}
+
+// doorAuthPaths are the fixed authenticated route paths of Handler. Any other
+// path is counted under "other" so a caller cannot grow the log line.
+var doorAuthPaths = map[string]bool{
+	"/v1/authorize":    true,
+	"/v1/heartbeat":    true,
+	"/v1/settle":       true,
+	"/v1/refund":       true,
+	"/v1/disposition":  true,
+	"/peer/heartbeat":  true,
+	"/peer/terminal":   true,
+	"/owner/authorize": true,
+	"/owner/heartbeat": true,
+	"/owner/terminal":  true,
+	"/owner/decided":   true,
+}
+
+func doorAuthPath(path string) string {
+	if doorAuthPaths[path] {
+		return path
+	}
+	return "other"
+}
+
+// DoorAuth checks DoorHeader in front of Handler's routes (except
+// GET /owner/ping) and tallies unauthenticated requests per period.
+type DoorAuth struct {
+	mode     DoorAuthMode
+	expected []byte
+
+	mu     sync.Mutex
+	counts map[string]DoorAuthCounts
+}
+
+// NewDoorAuth constructs a DoorAuth for mode and credential. Off (or empty)
+// needs no credential; count and require refuse an empty credential.
+func NewDoorAuth(mode DoorAuthMode, credential string) (*DoorAuth, error) {
+	switch mode {
+	case "", DoorAuthOff:
+		return &DoorAuth{mode: DoorAuthOff}, nil
+	case DoorAuthCount, DoorAuthRequire:
+		if credential == "" {
+			return nil, errors.New("frontdoor: door auth count or require needs a credential")
+		}
+		return &DoorAuth{mode: mode, expected: []byte(credential)}, nil
+	default:
+		return nil, fmt.Errorf("frontdoor: door auth mode must be off, count, or require, not %q", mode)
+	}
+}
+
+// Mode returns the configured auth mode, defaulting to DoorAuthOff.
+func (a *DoorAuth) Mode() DoorAuthMode {
+	if a == nil || a.mode == "" {
+		return DoorAuthOff
+	}
+	return a.mode
+}
+
+// TakeTally returns the unauthenticated counts recorded since the last call
+// and resets them for the next period.
+func (a *DoorAuth) TakeTally() map[string]DoorAuthCounts {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := a.counts
+	a.counts = nil
+	return out
+}
+
+func (a *DoorAuth) record(path string, wrong bool) {
+	key := doorAuthPath(path)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.counts == nil {
+		a.counts = map[string]DoorAuthCounts{}
+	}
+	c := a.counts[key]
+	if wrong {
+		c.Wrong++
+	} else {
+		c.Absent++
+	}
+	a.counts[key] = c
+}
+
+// check verifies DoorHeader in constant time. More than one header value, or
+// an empty one, counts as no credential (absent).
+func (a *DoorAuth) check(h http.Header) (ok, wrong bool) {
+	vals := h.Values(DoorHeader)
+	if len(vals) != 1 || vals[0] == "" {
+		return false, false
+	}
+	if len(a.expected) > 0 && subtle.ConstantTimeCompare([]byte(vals[0]), a.expected) == 1 {
+		return true, false
+	}
+	return false, true
+}
+
+// Wrap puts the credential check in front of next for every route except
+// GET /owner/ping. In off mode next is returned unchanged.
+func (a *DoorAuth) Wrap(next http.Handler) http.Handler {
+	if a == nil || a.mode == DoorAuthOff || a.mode == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/owner/ping" && r.URL.EscapedPath() == "/owner/ping" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if ok, wrong := a.check(r.Header); !ok {
+			a.record(r.URL.Path, wrong)
+			if a.mode == DoorAuthRequire {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("{}"))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// DoorAuthLine formats one period's unauthenticated request counts, or returns
+// "" when there is nothing to report.
+func DoorAuthLine(mode DoorAuthMode, counts map[string]DoorAuthCounts) string {
+	if len(counts) == 0 {
+		return ""
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(counts)
+	return fmt.Sprintf("fastpath.door_unauthenticated mode=%s counts=%s", mode, strings.TrimSuffix(b.String(), "\n"))
+}
+
+// HandlerWithAuth serves Handler behind auth.
+func HandlerWithAuth(fd *FrontDoor, local *Local, auth *DoorAuth) http.Handler {
+	return auth.Wrap(Handler(fd, local))
+}
 
 // Handler serves a node: its front door's requests and relays, if it has a
 // front door, and its owner's part, if it has an owner. POST /owner/terminal
@@ -671,30 +850,32 @@ type HTTPOwners struct {
 	Client *http.Client
 	// Scheme is http or https.
 	Scheme string
+	// Credential, when non-empty, is sent in DoorHeader on every request.
+	Credential string
 }
 
 // Authorize sends an authorize to the owner at address.
 func (h HTTPOwners) Authorize(ctx context.Context, address string, req OwnerAuthorize) (OwnerAdmitted, error) {
 	var a OwnerAdmitted
-	return a, post(ctx, h.Client, h.Scheme, address, "/owner/authorize", req, &a)
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/authorize", h.Credential, req, &a)
 }
 
 // Heartbeat sends a heartbeat to the owner at address.
 func (h HTTPOwners) Heartbeat(ctx context.Context, address string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 	var a HeartbeatAnswer
-	return a, post(ctx, h.Client, h.Scheme, address, "/owner/heartbeat", req, &a)
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/heartbeat", h.Credential, req, &a)
 }
 
 // Terminal sends a terminal to the owner at address.
 func (h HTTPOwners) Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
-	return a, post(ctx, h.Client, h.Scheme, address, "/owner/terminal", req, &a)
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/terminal", h.Credential, req, &a)
 }
 
 // Decided asks the owner at address.
 func (h HTTPOwners) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
-	return a, post(ctx, h.Client, h.Scheme, address, "/owner/decided", req, &a)
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/decided", h.Credential, req, &a)
 }
 
 // Ping reaches the owner at address.
@@ -702,6 +883,9 @@ func (h HTTPOwners) Ping(ctx context.Context, address string) error {
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, h.Scheme+"://"+address+"/owner/ping", nil)
 	if err != nil {
 		return err
+	}
+	if h.Credential != "" {
+		r.Header.Set(DoorHeader, h.Credential)
 	}
 	resp, err := noRedirect(h.Client).Do(r)
 	if err != nil {
@@ -724,18 +908,20 @@ func (h HTTPOwners) Ping(ctx context.Context, address string) error {
 type HTTPPeers struct {
 	Client *http.Client
 	Scheme string
+	// Credential, when non-empty, is sent in DoorHeader on every request.
+	Credential string
 }
 
 // Heartbeat has the front door at peer send a heartbeat to its owner.
 func (h HTTPPeers) Heartbeat(ctx context.Context, peer, owner string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 	var a HeartbeatAnswer
-	return a, post(ctx, h.Client, h.Scheme, peer, "/peer/heartbeat", relayHeartbeat{Owner: owner, Request: req}, &a)
+	return a, post(ctx, h.Client, h.Scheme, peer, "/peer/heartbeat", h.Credential, relayHeartbeat{Owner: owner, Request: req}, &a)
 }
 
 // Terminal has the front door at peer send a terminal to its owner.
 func (h HTTPPeers) Terminal(ctx context.Context, peer, owner string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
-	return a, post(ctx, h.Client, h.Scheme, peer, "/peer/terminal", relayTerminal{Owner: owner, Request: req}, &a)
+	return a, post(ctx, h.Client, h.Scheme, peer, "/peer/terminal", h.Credential, relayTerminal{Owner: owner, Request: req}, &a)
 }
 
 // Gateway is a gateway's client of a front door, at its base URL: what
@@ -743,45 +929,47 @@ func (h HTTPPeers) Terminal(ctx context.Context, peer, owner string, req OwnerTe
 type Gateway struct {
 	Client *http.Client
 	Base   string
+	// Credential, when non-empty, is sent in DoorHeader on every request.
+	Credential string
 }
 
 // Authorize sends an authorize.
 func (g Gateway) Authorize(ctx context.Context, a AuthorizeOf) (Authorized, error) {
 	var ans Authorized
-	return ans, postURL(ctx, g.Client, g.Base+"/v1/authorize", a, &ans)
+	return ans, postURL(ctx, g.Client, g.Base+"/v1/authorize", g.Credential, a, &ans)
 }
 
 // Heartbeat sends a heartbeat.
 func (g Gateway) Heartbeat(ctx context.Context, hb HeartbeatOf) (HeartbeatAnswer, error) {
 	var ans HeartbeatAnswer
-	return ans, postURL(ctx, g.Client, g.Base+"/v1/heartbeat", hb, &ans)
+	return ans, postURL(ctx, g.Client, g.Base+"/v1/heartbeat", g.Credential, hb, &ans)
 }
 
 // Settle sends a settle.
 func (g Gateway) Settle(ctx context.Context, s SettleOf) (TerminalAnswer, error) {
 	var ans TerminalAnswer
-	return ans, postURL(ctx, g.Client, g.Base+"/v1/settle", s, &ans)
+	return ans, postURL(ctx, g.Client, g.Base+"/v1/settle", g.Credential, s, &ans)
 }
 
 // Refund sends a refund.
 func (g Gateway) Refund(ctx context.Context, r RefundOf) (TerminalAnswer, error) {
 	var ans TerminalAnswer
-	return ans, postURL(ctx, g.Client, g.Base+"/v1/refund", r, &ans)
+	return ans, postURL(ctx, g.Client, g.Base+"/v1/refund", g.Credential, r, &ans)
 }
 
 // Disposition asks for an authorization's disposition by its envelope.
 func (g Gateway) Disposition(ctx context.Context, d DispositionOf) (DispositionAnswer, error) {
 	var ans DispositionAnswer
-	return ans, postURL(ctx, g.Client, g.Base+"/v1/disposition", d, &ans)
+	return ans, postURL(ctx, g.Client, g.Base+"/v1/disposition", g.Credential, d, &ans)
 }
 
-func post(ctx context.Context, c *http.Client, scheme, address, path string, req, ans any) error {
-	return postURL(ctx, c, scheme+"://"+address+path, req, ans)
+func post(ctx context.Context, c *http.Client, scheme, address, path, credential string, req, ans any) error {
+	return postURL(ctx, c, scheme+"://"+address+path, credential, req, ans)
 }
 
 // postURL posts req's JSON and reads the answer's into ans. Anything but a
 // 200 with one JSON value (readOne), from the URL itself, is ErrUnreachable.
-func postURL(ctx context.Context, c *http.Client, url string, req, ans any) error {
+func postURL(ctx context.Context, c *http.Client, url, credential string, req, ans any) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -791,6 +979,9 @@ func postURL(ctx context.Context, c *http.Client, url string, req, ans any) erro
 		return err
 	}
 	r.Header.Set("Content-Type", "application/json")
+	if credential != "" {
+		r.Header.Set(DoorHeader, credential)
+	}
 	resp, err := noRedirect(c).Do(r)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnreachable, err)

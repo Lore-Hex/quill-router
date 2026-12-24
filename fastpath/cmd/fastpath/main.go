@@ -28,6 +28,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -106,6 +107,8 @@ func run() error {
 	flag.StringVar(&cfg.Edge.Upstream, "edge-upstream", "", "the control plane's internal surface the edge passes calls to, a URL with no path")
 	edgeTokenSecret := flag.String("edge-token-secret", "",
 		"the internal service token the enclave sends, as a Secret Manager version pinned by its number")
+	doorAuth := flag.String("door-auth", string(cfg.DoorAuth),
+		"whether the internal port checks X-TR-Fastpath-Door: off, count, or require; count and require need -edge-token-secret")
 	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", cfg.Edge.BootWait, "how long the edge's boot read may take before its verdict is unread")
 	flag.DurationVar(&cfg.Edge.BootAttempt, "edge-boot-attempt", cfg.Edge.BootAttempt,
 		"bound on the first try of the edge's boot read, inside -edge-boot-wait; a timeout is tried once more under the rest; 0 tries once")
@@ -158,6 +161,10 @@ func run() error {
 		"the maximum wait for a ticket after a durable commit, within the decide budget")
 	flag.Parse()
 
+	if err := checkDoorAuth(*doorAuth, *edgeTokenSecret); err != nil {
+		return err
+	}
+	cfg.DoorAuth = frontdoor.DoorAuthMode(*doorAuth)
 	if err := parsed(flag.Args(), cfg); err != nil {
 		return err
 	}
@@ -212,6 +219,9 @@ func run() error {
 			return err
 		}
 		cfg.Edge.Token = string(token)
+	}
+	if err := service.CheckDoorAuth(cfg); err != nil {
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -282,6 +292,22 @@ func moneyFlags(fs *flag.FlagSet, cfg *store.Config) {
 			"largest top-up, at most -allowance-tier2")
 	fs.Var(service.Money{P: &cfg.Floor}, "floor",
 		"the headroom a grant leaves the workspace outside leases, in microdollars: 0, or 1000000 to 1 << 50")
+}
+
+// checkDoorAuth refuses an unknown -door-auth value and refuses count or
+// require without -edge-token-secret before reading secrets or starting parts.
+func checkDoorAuth(mode, edgeTokenSecret string) error {
+	switch frontdoor.DoorAuthMode(mode) {
+	case frontdoor.DoorAuthOff:
+		return nil
+	case frontdoor.DoorAuthCount, frontdoor.DoorAuthRequire:
+		if edgeTokenSecret == "" {
+			return errors.New("-door-auth count or require needs -edge-token-secret")
+		}
+		return nil
+	default:
+		return fmt.Errorf("-door-auth %q: off, count, or require", mode)
+	}
 }
 
 // parsed holds the parsed command line to what the node runs with: no

@@ -6473,6 +6473,7 @@ def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
         _fastpath.SpannerFrontDoors(database),
         timeout_seconds=settings.fastpath_front_door_timeout_seconds,
         names_every_row=settings.fastpath_marked_settles,
+        credential=_fastpath.door_credential(settings.internal_gateway_token),
     )
 
 

@@ -3475,6 +3475,121 @@ wait is pinning the release before it ("Pinning a release"). Once the
 release that writes `lease_id` has run on any node, never pin below the
 retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
+## Requiring a credential on the internal port
+
+Each admission node serves `/v1/*`, `/peer/*`, and `/owner/*` on port 8080.
+With `-door-auth`, the node checks the header `X-TR-Fastpath-Door` on every
+route except `GET /owner/ping`. The value is lowercase hex of HMAC-SHA256 with
+the internal gateway token's bytes as the key and `tr-fastpath-front-door-v1`
+as the message. Both the control plane (`settings.internal_gateway_token`) and
+each node (`-edge-token-secret`, `cfg.Edge.Token`) derive it automatically and
+send it whenever they have a token, regardless of `-door-auth`. `loadgen`
+takes the derived 64-character hex value through `-door-credential-file`.
+
+`-door-auth` takes `off` (the default), `count`, or `require`. Both `count`
+and `require` are refused at startup without `-edge-token-secret`. Unauthenticated
+requests are tallied per minute and written only for minutes with counts, plus
+once at shutdown if any remain, as:
+
+```
+fastpath.door_unauthenticated mode=count counts={"/v1/settle":{"absent":3,"wrong":0}}
+```
+
+Roll it out in three steps, in order:
+
+1. **Every router region and every node runs a release that sends the
+   credential.**
+   - Deploy a router release that passes the derived credential in
+     `_new_front_door` to every region calling the fast path.
+   - Pin and roll a fastpath release that sends `X-TR-Fastpath-Door` on
+     `HTTPOwners` and `HTTPPeers` and accepts `-door-auth` ("Pinning a
+     release", "Taking a pinned release"). Confirm `/opt/fastpath/release` on
+     every serving node matches the pin.
+   - Check that every serving node was created from a startup script that
+     reads `fastpath-door-auth` (`gcloud compute instances describe NODE
+     --zone=ZONE --project=quill-cloud-proxy
+     --format='value(metadata.items.startup-script)' | grep -c door-auth` is
+     not 0) and has `fastpath-edge-token-secret` set. Because
+     `ignore_changes = [metadata_startup_script]` keeps a node's original
+     script, any older node must be replaced first ("For each node replaced").
+   - Pass `-door-credential-file` on any `loadgen` run targeting the fleet.
+
+2. **Turn on `count` on the nodes and read a day of traffic.**
+   - In `infra/fastpath.tf`, set `fastpath_door_auth = "count"` and apply
+     (metadata in place).
+   - Take each serving node one at a time by the unit rewrite ("The decide
+     cache's wait", step 2): mark it leaving (`sudo systemctl kill -s USR1
+     fastpath`), wait for `fastpathctl node ADDRESS` to exit 0 and for
+     `gcloud compute backend-services get-health tr-fastpath-edge-backend
+     --global` to report `UNHEALTHY` plus 24 s, stop with
+     `sudo systemctl stop fastpath`, run
+     `sudo google_metadata_script_runner startup`, and read `-door-auth count`
+     back from `tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`.
+     A reset is not enough.
+   - Read `fastpath.door_unauthenticated` over a full day of traffic:
+
+     ```bash
+     gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath.door_unauthenticated"' \
+       --project=quill-cloud-proxy --freshness=1d --limit=200 \
+       --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+     ```
+
+   - Identify and fix every caller shown before moving on: `absent` means a
+     missing, empty, or repeated header; `wrong` means a non-matching header
+     value (such as a stale token or credential file); `other` means a path
+     outside the fixed routes. Do not proceed until a full day of normal
+     traffic produces zero `fastpath.door_unauthenticated` lines.
+
+3. **Turn on `require` on the nodes.**
+   - In `infra/fastpath.tf`, set `fastpath_door_auth = "require"` and apply
+     (metadata in place). Take each serving node one at a time by the same
+     unit rewrite, reading `-door-auth require` back from its running process
+     before touching the next node.
+   - Right after, check:
+     - `fastpath_journal`: confirm no `fastpath.door_unauthenticated` lines
+       appear, `fastpath front door:` shows no jump in `failed_*` or
+       `calls_short`, and `fastpathctl node ADDRESS` reports each node serving.
+     - Control plane logs (Cloud Run): confirm no `answered 401` warnings from
+       `trusted_router.fastpath` (`fastpath /v1/... via ... answered 401`),
+       and no spike in `fastpath pilot authorize passed`,
+       `fastpath heartbeat unanswered`, `fastpath pilot terminal undecided`,
+       or `fastpath marked settle undecided`.
+
+**The way back.** To stop refusing calls while keeping visibility into any
+caller missing the credential, set `fastpath_door_auth = "count"` in
+`infra/fastpath.tf`, apply, and take each node one at a time by the unit
+rewrite, reading `-door-auth count` back from each process. Before pinning a
+release from before `-door-auth`, set `fastpath_door_auth = ""` (never
+`"off"`, which still passes `-door-auth off` that an older release refuses
+before either role starts; see "A flag the unit passes" and "Taking a pinned
+release", including the `6cca24c2e` retirement guard floor).
+
+**Rotating the internal gateway token.** There is no separate gateway-token
+rotation runbook under `docs/runbooks/`; "Turning the edge on" above covers
+moving `fastpath_edge_token_secret` to a new pinned Secret Manager version on
+the nodes while the control plane reads `trustedrouter-internal-gateway-token:latest`
+(`scripts/deploy/rollout.sh`). Because both sides derive `X-TR-Fastpath-Door`
+from that single token and a node checks against one derived value at a time,
+any window where one side holds the new version and the other holds the old
+version produces `401` answers under `require`:
+
+- Control plane to nodes: authorizes fall back to the synchronous credit path,
+  leased stream heartbeats return 503 (cutting streams once retries exhaust),
+  unmarked settles and refunds defer to the settle outbox drain, marked
+  settles return 503, and disposition reads stay pending.
+- Node to node: a node on the new version and a node on the old version reject
+  each other's `/owner/*` and `/peer/*` calls with `401` (`ErrUnreachable`),
+  breaking cross-node admits, heartbeats, terminals, and peer relays.
+- Any `loadgen` run using `-door-credential-file` holds a pre-derived hex
+  value and must receive the new derived value.
+
+Before rotating `trustedrouter-internal-gateway-token`, move the nodes to
+`fastpath_door_auth = "count"`, complete the token rotation across every
+control-plane region, every node (`fastpath_edge_token_secret` and unit
+rewrite), and any `loadgen` credential file, verify `fastpath.door_unauthenticated`
+shows no `wrong` counts across a traffic window, and then return the nodes to
+`fastpath_door_auth = "require"`.
+
 ## The money settings: required tier, allowance and floor
 
 `docs/design/fast-admission-widening.md`, (b) and step WS0 of section

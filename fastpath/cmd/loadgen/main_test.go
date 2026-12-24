@@ -298,3 +298,115 @@ func TestTheRunStartsOnlyOnceTheWorkspacesAreReady(t *testing.T) {
 		t.Fatal("-database with no store to ask was taken")
 	}
 }
+
+// TestDoorCredentialFileFlag: -door-credential-file reads the derived 64-char
+// lowercase hex credential (trimming a trailing newline), sends it on requests,
+// sends no header without the flag, and refuses invalid files before sending
+// any request.
+func TestDoorCredentialFileFlag(t *testing.T) {
+	mix := filepath.Join(t.TempDir(), "mix.json")
+	if err := os.WriteFile(mix, []byte(`{"stream_share":0,"heartbeats":[{"value":1,"weight":1}],`+
+		`"refund_share":0,"estimates":[{"value":100,"weight":1}],"bill_permill":[{"value":500,"weight":1}]}`),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	cred := frontdoor.DoorCredential("test-internal-gateway-token")
+	var mu sync.Mutex
+	var seenHeaders [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenHeaders = append(seenHeaders, slices.Clone(r.Header.Values(frontdoor.DoorHeader)))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(frontdoor.Authorized{Status: frontdoor.Busy})
+	}))
+	defer srv.Close()
+
+	// Without the flag, no header is sent. Rate 1000 over 1ms always yields due=1.
+	baseArgs := []string{"-front", srv.URL, "-mix", mix, "-rate", "1000", "-duration", "1ms", "-workspaces", "1", "-seed", "1"}
+	if err := run(baseArgs, io.Discard, nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(seenHeaders) == 0 {
+		mu.Unlock()
+		t.Fatal("without flag: expected at least one request")
+	}
+	for _, vals := range seenHeaders {
+		if len(vals) != 0 {
+			mu.Unlock()
+			t.Fatalf("without flag: sent %s = %v, want absent", frontdoor.DoorHeader, vals)
+		}
+	}
+	seenHeaders = nil
+	mu.Unlock()
+
+	// Valid credential files: exact, trailing LF, and trailing CRLF.
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"plain", cred},
+		{"lf", cred + "\n"},
+		{"crlf", cred + "\r\n"},
+	} {
+		path := filepath.Join(t.TempDir(), tc.name)
+		if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(append(slices.Clone(baseArgs), "-door-credential-file", path), io.Discard, nil); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		mu.Lock()
+		if len(seenHeaders) == 0 {
+			mu.Unlock()
+			t.Fatalf("%s: expected at least one request", tc.name)
+		}
+		for _, vals := range seenHeaders {
+			if !slices.Equal(vals, []string{cred}) {
+				mu.Unlock()
+				t.Fatalf("%s: sent %s = %v, want [%s]", tc.name, frontdoor.DoorHeader, vals, cred)
+			}
+		}
+		seenHeaders = nil
+		mu.Unlock()
+	}
+
+	// Invalid files are refused before any request is sent and never echo content.
+	badInputs := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"short", cred[:63]},
+		{"long", cred + "a"},
+		{"uppercase", strings.ToUpper(cred)},
+		{"non_hex", strings.Repeat("g", 64)},
+		{"trailing_space", cred + " "},
+		{"double_newline", cred + "\n\n"},
+		{"raw_token", "test-internal-gateway-token"},
+	}
+	for _, bad := range badInputs {
+		path := filepath.Join(t.TempDir(), bad.name)
+		if err := os.WriteFile(path, []byte(bad.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := run(append(slices.Clone(baseArgs), "-door-credential-file", path), io.Discard, nil)
+		if err == nil {
+			t.Fatalf("%s: invalid credential file was accepted", bad.name)
+		}
+		if bad.content != "" && strings.Contains(err.Error(), bad.content) {
+			t.Fatalf("%s: error leaked file content: %v", bad.name, err)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := run(append(slices.Clone(baseArgs), "-door-credential-file", missing), io.Discard, nil); err == nil {
+		t.Fatal("missing credential file was accepted")
+	}
+	mu.Lock()
+	if len(seenHeaders) != 0 {
+		mu.Unlock()
+		t.Fatalf("invalid credential files sent %d requests", len(seenHeaders))
+	}
+	mu.Unlock()
+}
