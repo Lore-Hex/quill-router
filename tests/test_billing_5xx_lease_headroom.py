@@ -300,7 +300,7 @@ def _metric_filters() -> dict[str, str]:
     return filters
 
 
-STATUSES = (500, 501, 502, 503, 504, 599)
+STATUSES = (500, 501, 502, 503, 504, 507, 599)
 PATHS = (
     "/internal/gateway/authorize",
     "/internal/gateway/authorize?attempt=2",
@@ -319,7 +319,7 @@ PATHS = (
 )
 CORPUS = [
     request_log(status, path, service=service)
-    for status in (*STATUSES, 200, 402, 429)
+    for status in (*STATUSES, 200, 402, 429, 499, 600)
     for path in PATHS
     for service in ("trusted-router", "trusted-router-public")
 ]

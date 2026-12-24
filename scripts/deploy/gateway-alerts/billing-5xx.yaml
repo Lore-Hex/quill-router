@@ -4,9 +4,10 @@ enabled: true
 documentation:
   mimeType: text/markdown
   content: |
-    A customer-facing authorize, settle, or refund call returned a 5xx, or a
-    heartbeat got one from the edge or from the load balancer. Treat this as
-    immediate router-core impact. What follows is of URLs without a query
+    A request log matched this policy's filter: as a rule an authorize, settle,
+    or refund call that got a 5xx, or a heartbeat that got one from the edge or
+    from the load balancer. Treat this as immediate router-core impact until the
+    log says otherwise. What follows is of URLs without a query
     string: the filter reads the whole URL.
 
     Left out, of what Cloud Run answers (an unversioned settle's or heartbeat's

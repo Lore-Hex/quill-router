@@ -228,7 +228,7 @@ require_alert_policy_on() {
     --filter="displayName=\"${display_name}\"" \
     --format='csv[no-heading](enabled,validity.code,validity.message)')" || return 1
   if [ "$state" != "True,," ]; then
-    log "ERROR: \"${display_name}\" is not on after it was applied (enabled, error code, error): ${state:-no such policy}. Apply the last text that worked."
+    log "ERROR: \"${display_name}\" is not on after it was applied, or is there more than once (enabled, error code, error of each): ${state:-no such policy}. Apply the last text that worked, or leave one policy of that name."
     return 1
   fi
 }
