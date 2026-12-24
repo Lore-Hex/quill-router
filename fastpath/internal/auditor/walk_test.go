@@ -534,13 +534,16 @@ func (w *memberWalk) leaseRow(s ac.State) store.Lease {
 	return l
 }
 
-// packs are the stored winners, one pack.
+// packs are the stored winners, one pack when any exist, none otherwise.
 func (w *memberWalk) packs(s ac.State) []store.Pack {
 	var p store.Pack
 	for a := range w.c.Auths {
 		if s.Win[a] != ac.NoWin {
 			p.Winners = append(p.Winners, w.winner(s, s.Win[a]))
 		}
+	}
+	if len(p.Winners) == 0 {
+		return nil
 	}
 	return []store.Pack{p}
 }
