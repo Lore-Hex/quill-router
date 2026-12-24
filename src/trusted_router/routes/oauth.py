@@ -22,7 +22,7 @@ import hmac
 import logging
 import secrets
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Request, Response
@@ -38,6 +38,7 @@ from trusted_router.acquisition import (
 from trusted_router.auth import SettingsDep, set_session_cookie
 from trusted_router.config import Settings
 from trusted_router.domains import configured_control_domains, request_hostname
+from trusted_router.domains import safe_next_path as _safe_next_path
 from trusted_router.errors import api_error, expected_api_error
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.oauth_provider import (
@@ -554,19 +555,6 @@ def _b64encode(value: bytes) -> str:
 def _b64decode(value: str) -> bytes:
     padding = "=" * (-len(value) % 4)
     return base64.b64decode(value + padding, altchars=b"-_", validate=True)
-
-
-def _safe_next_path(value: str | None) -> str | None:
-    if not value or len(value) > 2048:
-        return None
-    if not value.startswith("/") or value.startswith("//"):
-        return None
-    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-        return None
-    # Cookies are ASCII headers. Preserve existing escapes and local URL syntax,
-    # but encode Unicode before it reaches Starlette's Latin-1 header encoder.
-    encoded = quote(value, safe=":/%#?=@[]!$&'()*+,;")
-    return encoded if len(encoded) <= 2048 else None
 
 
 def _set_state_cookie(response: Response, state: str, settings: Settings) -> None:

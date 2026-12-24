@@ -23,7 +23,7 @@ from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep
 from trusted_router.config import Settings
 from trusted_router.console_search import console_search_payload
 from trusted_router.dashboard import _static_version
-from trusted_router.domains import request_api_base_url
+from trusted_router.domains import request_api_base_url, safe_next_path
 from trusted_router.gift_catalog import PATH as GIFT_PATH
 from trusted_router.gift_catalog import VALUE_STRINGS as GIFT_VALUES
 from trusted_router.money import format_money_display
@@ -192,6 +192,5 @@ def _console_path_for_active(active: str) -> str:
 
 
 def safe_console_next(next_path: str) -> str:
-    if not next_path.startswith("/console/") or next_path.startswith("//"):
-        return "/console/api-keys"
-    return next_path
+    safe = safe_next_path(next_path)
+    return safe if safe and safe.startswith("/console/") else "/console/api-keys"

@@ -189,8 +189,8 @@ def test_switch_off_returns_404_and_hides_sidebar_link_switch_on_shows_link(
     assert [a.get_text(strip=True) for a in soup_detail.select("aside a.active")] == ["Pool"]
 
     # Read-only pages: no POST routes exist.
-    assert client_on.post("/console/pool").status_code == 405
-    assert client_on.post("/console/pool/orders/ord-nav-1").status_code == 405
+    assert client_on.post("/console/pool", headers={"Origin": "http://testserver"}).status_code == 405
+    assert client_on.post("/console/pool/orders/ord-nav-1", headers={"Origin": "http://testserver"}).status_code == 405
 
 
 # --- B2: Workspace scoping, switching, member access, uniform 404 ------------
@@ -232,6 +232,7 @@ def test_workspace_scoping_switching_and_uniform_404(
     # Switch to ws2 via the console's own selector POST route.
     r_switch = client.post(
         "/console/workspaces/select",
+        headers={"Origin": "http://testserver"},
         data={"workspace_id": ws2.id, "next": "/console/pool"},
         follow_redirects=False,
     )
