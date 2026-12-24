@@ -484,6 +484,8 @@ SECRET_ENVS+=("TR_OPERATIONAL_ANALYTICS_CLICKHOUSE_PASSWORD=${secret_reference}"
 NETWORK_ARGS=(
   --network "${TR_CLOUD_RUN_NETWORK:-default}"
   --subnet "${TR_CLOUD_RUN_SUBNET:-default}"
+  # The fast path nodes' internal port is for tagged services (infra/fastpath_door_firewall.tf).
+  --network-tags tr-fastpath-client
   --vpc-egress private-ranges-only
 )
 
