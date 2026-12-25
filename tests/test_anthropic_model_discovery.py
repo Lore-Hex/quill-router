@@ -14,6 +14,7 @@ from tests.pinned_manifests import (
     build_manifest_rows,
     serve_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest
 from trusted_router.catalog import (
     MODELS,
@@ -382,11 +383,8 @@ def test_opus_5_catalog_is_routable_for_chat_and_messages_but_not_zdr(
 def test_anthropic_serves_claude_opus_5() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert {
-        endpoint.usage_type
-        for endpoint in endpoints_for_model("anthropic/claude-opus-5")
-        if endpoint.provider == "anthropic"
-    } == {"Credits", "BYOK"}
+    for kind in ("prepaid", "byok"):
+        assert_still_served(f"anthropic/claude-opus-5@anthropic/{kind}")
 
 
 @pytest.mark.provider_health

@@ -2548,9 +2548,10 @@ def test_xiaomi_mimo_provider_models_present_and_routable() -> None:
 
 @pytest.mark.provider_health
 def test_xiaomi_mimo_pro_advertises_its_serving_window() -> None:
-    model = MODELS["xiaomi/mimo-v2.6-pro"]
-    maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
-    assert model.context_length == maker.effective_context_length(model) == 1_048_576
+    if assert_still_served("xiaomi/mimo-v2.6-pro@xiaomi/prepaid"):
+        model = MODELS["xiaomi/mimo-v2.6-pro"]
+        maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
+        assert model.context_length == maker.effective_context_length(model) == 1_048_576
     if _listed_row("atlas-cloud", "xiaomi/mimo-v2.5-pro"):
         assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 1_024_000
 
@@ -3149,19 +3150,9 @@ def test_inkling_windows_stay_within_their_hosts_verified_range() -> None:
 @pytest.mark.provider_health
 def test_kimi_k3_is_still_served_across_its_hosts() -> None:
     assert MODELS["moonshotai/kimi-k3"].context_length == 1_048_576
-    assert {
-        ("kimi", "Credits"),
-        ("siliconflow", "Credits"),
-        ("baseten", "Credits"),
-        ("atlas-cloud", "Credits"),
-        ("novita", "Credits"),
-        ("nebius", "Credits"),
-        ("fireworks", "Credits"),
-        ("gmi", "BYOK"),
-    } <= {
-        (endpoint.provider, endpoint.usage_type)
-        for endpoint in endpoints_for_model("moonshotai/kimi-k3")
-    }
+    for host in ("kimi", "siliconflow", "baseten", "atlas-cloud", "novita", "nebius", "fireworks"):
+        assert_still_served(f"moonshotai/kimi-k3@{host}/prepaid")
+    assert_still_served("moonshotai/kimi-k3@gmi/byok")
 
 
 @pytest.mark.provider_health
@@ -3185,7 +3176,8 @@ def test_inkling_small_is_served_by_every_host_that_still_lists_it() -> None:
         and not provider_model_retired(path.stem, model_id, row.get("upstream_id"))
     }
 
-    assert {e.usage_type for e in endpoints if e.provider == "thinkingmachines"} == {"Credits", "BYOK"}
+    for kind in ("prepaid", "byok"):
+        assert_still_served(f"{model_id}@thinkingmachines/{kind}")
     assert listing_hosts <= provider_ids, listing_hosts - provider_ids
 
 

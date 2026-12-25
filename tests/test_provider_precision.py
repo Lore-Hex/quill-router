@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.provider_holds import assert_still_served
 from trusted_router import provider_precision
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_to_openrouter_shape
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -86,8 +87,10 @@ def test_reviewed_route_is_still_served(record) -> None:
         pytest.skip(f"{record.provider}/{record.model_id} is on a reviewed hold")
     # A route past its scheduled retirement (Tinfoil's kimi-k3 on 2026-11-12)
     # must be gone; the reviewed record stays as the history of what it served.
-    retired = provider_model_retired(record.provider, record.model_id, record.upstream_id)
-    assert (_endpoint(record.provider, record.model_id) is not None) is not retired
+    if provider_model_retired(record.provider, record.model_id, record.upstream_id):
+        assert _endpoint(record.provider, record.model_id) is None
+    else:
+        assert_still_served(f"{record.model_id}@{record.provider}/prepaid")
 
 
 def test_provider_and_weight_precision_are_not_inferred_from_model_name_or_tee() -> None:

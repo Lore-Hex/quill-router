@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     MODELS,
-    endpoints_for_model,
     meta_candidate_models,
     model_to_openrouter_shape,
 )
@@ -66,11 +66,8 @@ def test_retained_panel_members_have_two_million_token_routes(model_id: str, pro
     root = Path(__file__).parents[1] / "src/trusted_router/data/provider_models"
     assert len(set(providers)) >= 2
     for provider in providers:
-        registration = json.loads((root / f"{provider}.json").read_text())
-        model = next(item for item in registration["models"] if item["id"] == model_id)
-        assert model.get("routable") is not False
-        assert model["context_length"] >= 1_000_000
-        assert any(
-            ep.provider == provider and ep.usage_type == "Credits"
-            for ep in endpoints_for_model(model_id)
-        )
+        if assert_still_served(f"{model_id}@{provider}/prepaid"):
+            registration = json.loads((root / f"{provider}.json").read_text())
+            model = next(item for item in registration["models"] if item["id"] == model_id)
+            assert model.get("routable") is not False
+            assert model["context_length"] >= 1_000_000
