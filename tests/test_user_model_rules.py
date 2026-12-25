@@ -257,7 +257,7 @@ async def test_async_resolve_runs_off_the_event_loop(
             # Would block the event loop; return fast so `loop_turned` fails.
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         loop.call_soon_threadsafe(in_worker.set)
-        release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HANG_GUARD_SECONDS), "the event loop never turned"
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
     monkeypatch.setattr(socket, "getaddrinfo", blocking_getaddrinfo)
@@ -293,7 +293,8 @@ async def test_async_resolve_is_bounded_by_a_timeout(
 
     from trusted_router.services import safe_egress
 
-    assert safe_egress.RESOLVE_TIMEOUT_SECONDS > 0
+    # Long enough for a slow nameserver, short enough for a request that waits.
+    assert 1 <= safe_egress.RESOLVE_TIMEOUT_SECONDS <= 15
     monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 12.5)
 
     loop = asyncio.get_running_loop()
@@ -310,7 +311,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
         entered.set()
         loop.call_soon_threadsafe(lookup_started.set)
         try:
-            release.wait(HANG_GUARD_SECONDS)
+            assert release.wait(HANG_GUARD_SECONDS), "a lookup after the refusal"
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         finally:
             exited.set()
@@ -354,6 +355,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
             await lookup
         assert captured.value.status_code == 400
         assert captured.value.detail["error"]["message"] == "URL host resolve failed"
+        assert seen_timeouts == [12.5], "the lookup was tried again"
         assert not exited.is_set()
     finally:
         release.set()
