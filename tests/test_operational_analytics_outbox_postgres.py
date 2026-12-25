@@ -1201,7 +1201,7 @@ def test_main_loop_iteration_sends_systemd_watchdog(
             assert drain.main() == 0
             assert set(messages) == {"READY=1", "WATCHDOG=1"}
         else:
-            receiver.settimeout(1.0)
+            receiver.settimeout(120.0)
             assert drain.main() == 0
             messages_bytes = {receiver.recv(128), receiver.recv(128)}
             assert messages_bytes == {b"READY=1", b"WATCHDOG=1"}

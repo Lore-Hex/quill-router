@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from tests import test_async_settle_shadow_cohort_runtime as runtime_originals
+from tests.patience import HANG
 from tests.shadow_v2_gate_a2_fixture import real_fixture, transport
 from tests.shadow_v2_gate_cache import (  # noqa: F401
     default_dependency_lookup_cache,
@@ -407,7 +408,7 @@ def _oracle_test_pinned_runtime_calls_existing_verifier_and_retains_c(originals:
         shell.release(size)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('active,reviewed', [(False, False), (True, False), (True, True)])

@@ -407,11 +407,11 @@ test('API Keys invitation reflects progress, pause, completion, and eligibility'
 
 
 test("hung requests stop within 15 seconds and Retry never opens another tab", async ({ page }) => {
-  test.setTimeout(40000);
   let recover = false;
   let started = false;
   let popups = 0;
   page.on("popup", () => { popups += 1; });
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await rewardsPage(page, {
     status: (route, state) => started && !recover ? new Promise(() => {}) : route.fulfill({ json: state }),
     claim: (route, state) => {
@@ -421,13 +421,19 @@ test("hung requests stop within 15 seconds and Retry never opens another tab", a
       return route.fulfill({ json: state });
     },
   });
+  const star = page.getByRole("button", { name: "Star on GitHub: Star the repository" });
+  await expect(star).toBeEnabled();
+  await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
   const popup = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Star on GitHub: Star the repository" }).click();
+  await star.click();
   await (await popup).close();
-  const began = Date.now();
+  // Two claims and two reads of the receipt hang one after another; only this
+  // test moves the clock.
   await expect(page.getByRole("button", { name: "Adding reward…" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled({ timeout: 17000 });
-  expect(Date.now() - began).toBeLessThan(17000);
+  await page.clock.runFor(14_999);
+  await expect(page.getByRole("button", { name: "Adding reward…" })).toBeDisabled();
+  await page.clock.runFor(1);
+  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
   await expect(page.getByText("We couldn’t confirm your reward yet.")).toBeVisible();
   recover = true;
   await page.getByRole("button", { name: "Retry", exact: true }).click();

@@ -42,11 +42,15 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.store_protocol import Store
+
+if TYPE_CHECKING:
+    from trusted_router.storage_postgres import PostgresStore
 
 # --------------------------------------------------------------------------
 # Backend factories
@@ -152,6 +156,15 @@ def _with_connect_timeout(dsn: str, seconds: int = 10) -> str:
     return f"{dsn}{separator}connect_timeout={seconds}"
 
 
+def _wait_for_a_connection(store: PostgresStore) -> None:
+    """However long the others take. Eight threads share the store's four
+    connections, and the Spanner emulator runs one transaction at a time: a
+    race of eight orders takes 10 to 20 seconds in CI. Twice in one day a
+    thread waited longer than the pool's 30, and the race failed with
+    StoreUnavailable."""
+    store._pool.timeout = HANG
+
+
 def _postgres_store() -> Store:
     """A PostgresStore pointed at the conformance database.
 
@@ -175,6 +188,7 @@ def _postgres_store() -> Store:
         postgres_iam_auth=os.environ.get("TR_POSTGRES_IAM_AUTH", ""),
         postgres_iam_region=os.environ.get("TR_POSTGRES_IAM_REGION", ""),
     )
+    _wait_for_a_connection(store)
     store.apply_schema()
     return store
 
@@ -208,6 +222,7 @@ def _spanner_pg_store() -> Store:
     from trusted_router.storage_postgres import PostgresStore
 
     store = PostgresStore(_with_connect_timeout(dsn))
+    _wait_for_a_connection(store)
     store.apply_schema()
     return store
 

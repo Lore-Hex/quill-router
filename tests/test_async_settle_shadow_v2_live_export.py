@@ -15,6 +15,7 @@ import pytest
 from starlette.datastructures import Headers
 
 from scripts.async_settle.shadow_report import shadow_v2_ports
+from tests.patience import HANG
 from tests.test_async_settle_shadow import signer
 from tests.test_async_settle_shadow_observation import fake_store
 from tests.test_async_settle_ticket import authorization, endpoint, runtime
@@ -314,7 +315,7 @@ async def test_real_writers_export_load_evaluate_render(monkeypatch, tmp_path):
             tokens.append(dict(object_id=DAY + '/' + auth.id, verifier='binding', token=token,
                 now=wall[0] // 1000000, expected={}, attempt={}, server_attempt={}, claims={}))
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         # A final partial slot is closed, not claimed as an unobserved full day.
         wall[0] += 100000
         mono[0] += .1
@@ -416,7 +417,7 @@ async def test_real_writers_export_load_evaluate_render(monkeypatch, tmp_path):
 
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         service.publisher_executor.shutdown(wait=True, cancel_futures=True)
         service.evidence_executor.shutdown(wait=True, cancel_futures=True)
         if service.observer.executor is not None:

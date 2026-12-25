@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -2022,6 +2024,8 @@ const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
 
 type txTrace struct {
 	prevTxID string
+	node     string // whose transaction it is, where its statements say
+	canceled bool   // one of its calls was canceled after its node was stopped
 	writes   []string
 	markPack string
 }
@@ -2057,6 +2061,10 @@ type abortFirstCommitInterceptor struct {
 	untagged            int
 	legalRollbacks      []string
 	unexpectedRollbacks []string
+	stopped             map[string]bool   // nodes the test has stopped
+	renewing            map[string]string // by goroutine: the renewal it is at
+	attributed          int               // reads of renewals that checkRenewing looked at
+	misattributed       []string
 	closedPackCommitted map[string]bool
 	commitGate          *leaseGate
 	markDoneGate        *leaseGate
@@ -2069,8 +2077,27 @@ func newAbortFirstCommitInterceptor(injectAbort bool) *abortFirstCommitIntercept
 		aborted:             map[string]*abortedCommit{},
 		committed:           map[string]int{},
 		mutatingCommitted:   map[string]int{},
+		stopped:             map[string]bool{},
+		renewing:            map[string]string{},
 		closedPackCommitted: map[string]bool{},
 	}
+}
+
+// stopping says the test is about to stop node: a renewal of its leases that
+// the stop cancels is rolled back. One that fails for another reason is not
+// excused, so each such rollback needs a call that failed as canceled.
+func (a *abortFirstCommitInterceptor) stopping(node string) {
+	a.mu.Lock()
+	a.stopped[node] = true
+	a.mu.Unlock()
+}
+
+// abortRetried reports whether no abort at site still waits for its retry.
+func (a *abortFirstCommitInterceptor) abortRetried(site string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ab := a.aborted[site]
+	return ab == nil || ab.retried
 }
 
 func (a *abortFirstCommitInterceptor) holdCommit(ref store.LeaseRef) {
@@ -2124,6 +2151,79 @@ func (a *abortFirstCommitInterceptor) recordTxStart(txID, prevTxID string) {
 		tr.prevTxID = prevTxID
 	}
 	a.mu.Unlock()
+}
+
+// recordTxNode notes that a transaction renews the leases of node.
+func (a *abortFirstCommitInterceptor) recordTxNode(txID, node string) {
+	if txID == "" || node == "" {
+		return
+	}
+	a.mu.Lock()
+	a.txLocked(txID).node = node
+	a.renewing[goroutineID()] = txID
+	a.mu.Unlock()
+}
+
+// isCanceled reports whether a call failed because it was canceled. That its
+// context has ended by now does not say so: it may have failed before.
+func isCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// recordTxFailed notes that a call of a transaction was canceled.
+func (a *abortFirstCommitInterceptor) recordTxFailed(txID string, err error) {
+	if txID == "" || !isCanceled(err) {
+		return
+	}
+	a.mu.Lock()
+	a.canceledLocked(txID)
+	a.mu.Unlock()
+}
+
+// canceledLocked: only a cancellation that finds the node stopped can be the
+// work of that stop, which is announced before it is made. An earlier one is a
+// fault, however late the rollback comes.
+func (a *abortFirstCommitInterceptor) canceledLocked(txID string) {
+	if tr := a.txLocked(txID); a.stopped[tr.node] {
+		tr.canceled = true
+	}
+}
+
+// goroutineID names the calling goroutine. No other one ever gets the same id.
+func goroutineID() string {
+	var buf [64]byte
+	return strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))[1]
+}
+
+// recordReadFailed notes that a read was canceled before it could say which
+// transaction it was for. A renewal makes its update, its read and its commit or
+// rollback one after the other on one goroutine, so the read is for the renewal
+// that this goroutine is at. Any other goroutine's calls say nothing about it.
+func (a *abortFirstCommitInterceptor) recordReadFailed(err error) {
+	if !isCanceled(err) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if txID, ok := a.renewing[goroutineID()]; ok {
+		a.canceledLocked(txID)
+	}
+}
+
+// checkRenewing checks that rule on a read that does say which transaction it
+// is for.
+func (a *abortFirstCommitInterceptor) checkRenewing(txID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	at, renewing := a.renewing[goroutineID()]
+	if tr := a.txs[txID]; tr != nil && tr.node != "" {
+		a.attributed++
+		if at != txID {
+			a.misattributed = append(a.misattributed, fmt.Sprintf("the read of %s is taken for one of %q", txID, at))
+		}
+	} else if renewing {
+		a.misattributed = append(a.misattributed, fmt.Sprintf("a read of %s, which is no renewal, during %s", txID, at))
+	}
 }
 
 func (a *abortFirstCommitInterceptor) recordTxWrite(txID, op, markPack string) {
@@ -2265,6 +2365,122 @@ func callContextID(ctx context.Context) uintptr {
 		v = parent
 	}
 	return 0
+}
+
+// TestOnlyACanceledRenewalOfAStoppedNodeIsExcused: the interceptor above lets a
+// renewal be rolled back when the stop of its node canceled it, and for no other
+// reason.
+func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
+	canceled, internal := status.Error(codes.Canceled, "context canceled"), status.Error(codes.Internal, "broken")
+	// A read that fails before there is a request, so nothing says what it is for.
+	read := func(a *abortFirstCommitInterceptor, err error) {
+		_, got := a.stream(t.Context(), nil, nil, "", func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string,
+			...grpc.CallOption) (grpc.ClientStream, error) {
+			return nil, err
+		})
+		if got != err {
+			t.Errorf("stream returned %v, want %v", got, err)
+		}
+	}
+	// elsewhere does something on a goroutine of its own, as another renewal or
+	// any other call of the node would.
+	elsewhere := func(do func()) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			do()
+		}()
+		<-done
+	}
+	begin := func(a *abortFirstCommitInterceptor, txID string) {
+		a.recordTxStart(txID, "")
+		a.recordTxNode(txID, "node")
+	}
+	rollBack := func(a *abortFirstCommitInterceptor, txID string) {
+		id, err := hex.DecodeString(txID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.unary(t.Context(), "", &sppb.RollbackRequest{TransactionId: id}, new(emptypb.Empty), nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		running bool // the node is not stopped at first
+		do      func(a *abortFirstCommitInterceptor)
+		want    bool
+	}{
+		"its read is canceled":        {false, func(a *abortFirstCommitInterceptor) { read(a, canceled) }, true},
+		"in the context's own words":  {false, func(a *abortFirstCommitInterceptor) { read(a, context.Canceled) }, true},
+		"another of its calls":        {false, func(a *abortFirstCommitInterceptor) { a.recordTxFailed("aa", canceled) }, true},
+		"but nobody stopped the node": {true, func(a *abortFirstCommitInterceptor) { read(a, canceled) }, false},
+		"its read is canceled before the stop": {true, func(a *abortFirstCommitInterceptor) {
+			read(a, canceled)
+			a.stopping("node")
+		}, false},
+		"another of its calls is canceled before the stop": {true, func(a *abortFirstCommitInterceptor) {
+			a.recordTxFailed("aa", canceled)
+			a.stopping("node")
+		}, false},
+		"its read breaks":             {false, func(a *abortFirstCommitInterceptor) { read(a, internal) }, false},
+		"another of its calls breaks": {false, func(a *abortFirstCommitInterceptor) { a.recordTxFailed("aa", internal) }, false},
+		"its read is late":            {false, func(a *abortFirstCommitInterceptor) { read(a, status.Error(codes.DeadlineExceeded, "")) }, false},
+		"its read ends":               {false, func(a *abortFirstCommitInterceptor) { read(a, io.EOF) }, false},
+		"it breaks, then another call is canceled": {false, func(a *abortFirstCommitInterceptor) {
+			read(a, internal)
+			elsewhere(func() { read(a, canceled) })
+		}, false},
+		"it breaks, then another renewal is canceled": {false, func(a *abortFirstCommitInterceptor) {
+			read(a, internal)
+			elsewhere(func() {
+				begin(a, "bb")
+				read(a, canceled)
+			})
+		}, false},
+		"it breaks, then the same goroutine's next call is canceled": {false, func(a *abortFirstCommitInterceptor) {
+			read(a, internal)
+			rollBack(a, "aa")
+			read(a, canceled)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAbortFirstCommitInterceptor(false)
+			begin(a, "aa")
+			if !c.running {
+				a.stopping("node")
+			}
+			c.do(a)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if got := a.txs["aa"].canceled; got != c.want {
+				t.Errorf("excused = %v, want %v", got, c.want)
+			}
+		})
+	}
+	t.Run("the first call of a second try, begun on its own, is canceled", func(t *testing.T) {
+		a := newAbortFirstCommitInterceptor(false)
+		a.stopping("node")
+		id := []byte{0xcc}
+		if err := a.unary(t.Context(), "", &sppb.BeginTransactionRequest{}, &sppb.Transaction{Id: id}, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		renewal := &sppb.ExecuteBatchDmlRequest{
+			Transaction: &sppb.TransactionSelector{Selector: &sppb.TransactionSelector_Id{Id: id}},
+			Statements: []*sppb.ExecuteBatchDmlRequest_Statement{{Params: &structpb.Struct{
+				Fields: map[string]*structpb.Value{"node": structpb.NewStringValue("node")}}}},
+		}
+		if err := a.unary(t.Context(), "", renewal, &sppb.ExecuteBatchDmlResponse{}, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return canceled }); err != canceled {
+			t.Fatalf("unary returned %v, want %v", err, canceled)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.txs["cc"].canceled {
+			t.Error("the stop canceled the renewal, and its rollback is not excused")
+		}
+	})
 }
 
 func formatProtoValue(v *structpb.Value) string {
@@ -2495,6 +2711,11 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 	case *sppb.ExecuteBatchDmlRequest:
 		txID := hex.EncodeToString(r.GetTransaction().GetId())
 		prev := txSelectorPrevID(r.GetTransaction())
+		// Begun on its own, as a second try is, the transaction has an id
+		// before this call, which may be the one that is canceled.
+		for _, stmt := range r.GetStatements() {
+			a.recordTxNode(txID, stmt.GetParams().GetFields()["node"].GetStringValue())
+		}
 		err := invoker(ctx, method, req, reply, cc, opts...)
 		if err == nil {
 			if resp, ok := reply.(*sppb.ExecuteBatchDmlResponse); ok {
@@ -2506,6 +2727,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 				}
 				a.recordTxStart(txID, prev)
 				for i, stmt := range r.GetStatements() {
+					a.recordTxNode(txID, stmt.GetParams().GetFields()["node"].GetStringValue())
 					if i < len(resp.GetResultSets()) && resp.GetResultSets()[i].GetStats().GetRowCountExact() > 0 {
 						if op, markPack, isWrite := dmlWriteOp(stmt.GetSql(), stmt.GetParams()); isWrite {
 							a.recordTxWrite(txID, op, markPack)
@@ -2513,6 +2735,8 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 					}
 				}
 			}
+		} else {
+			a.recordTxFailed(txID, err)
 		}
 		return err
 
@@ -2520,10 +2744,11 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 		site := commitSiteFromStack()
 		txID := hex.EncodeToString(r.GetTransactionId())
 		a.mu.Lock()
+		delete(a.renewing, goroutineID())
 		tr := a.txs[txID]
 		if site == "internal/store:(*Store).markOpenPack" && tr != nil && tr.markPack != "" {
 			a.legalRollbacks = append(a.legalRollbacks, tr.markPack)
-		} else {
+		} else if site != "internal/store:(*Store).Renew" || (tr == nil || !tr.canceled) {
 			a.unexpectedRollbacks = append(a.unexpectedRollbacks, fmt.Sprintf("%s (tx=%s)", site, txID))
 		}
 		a.mu.Unlock()
@@ -2541,6 +2766,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 		txID := hex.EncodeToString(r.GetTransactionId())
 		mutOps := mutationWriteOps(r.GetMutations())
 		a.mu.Lock()
+		delete(a.renewing, goroutineID())
 		tr := a.txs[txID]
 		var allOps []string
 		var markPack string
@@ -2655,6 +2881,7 @@ func (s *interceptedStream) SendMsg(m any) error {
 		}
 		if id := r.GetTransaction().GetId(); len(id) > 0 {
 			s.txID = hex.EncodeToString(id)
+			s.ic.checkRenewing(s.txID)
 		}
 		s.prevTxID = txSelectorPrevID(r.GetTransaction())
 
@@ -2665,12 +2892,17 @@ func (s *interceptedStream) SendMsg(m any) error {
 		s.prevTxID = txSelectorPrevID(r.GetTransaction())
 		s.pendingWriteOp, s.pendingMarkPack, s.pendingIsWrite = dmlWriteOp(r.GetSql(), r.GetParams())
 	}
-	return s.ClientStream.SendMsg(m)
+	err := s.ClientStream.SendMsg(m)
+	if err != nil {
+		s.ic.recordTxFailed(s.txID, err)
+	}
+	return err
 }
 
 func (s *interceptedStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
 	if err != nil {
+		s.ic.recordTxFailed(s.txID, err)
 		return err
 	}
 	if prs, ok := m.(*sppb.PartialResultSet); ok {
@@ -2692,6 +2924,7 @@ func (a *abortFirstCommitInterceptor) stream(ctx context.Context, desc *grpc.Str
 	method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	cs, err := streamer(ctx, desc, cc, method, opts...)
 	if err != nil {
+		a.recordReadFailed(err)
 		return nil, err
 	}
 	return &interceptedStream{ClientStream: cs, ctx: ctx, ic: a}, nil
@@ -4355,14 +4588,16 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			return false, nil
 		})
 
-		// Wait for one lease renewal so Store.Renew is exercised and retried.
+		// Wait for one lease renewal so Store.Renew is exercised and retried. The
+		// aborted one may be another node's, and a node that stops before it
+		// retries never does.
 		firstLease, _, err := adminStore.ReadLease(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
 		eventually(t, 2*time.Minute, "lease renewed once", func() (bool, error) {
 			cur, _, err := adminStore.ReadLease(ctx, ref)
-			return err == nil && cur.Expiry.After(firstLease.Expiry), err
+			return err == nil && cur.Expiry.After(firstLease.Expiry) && ic.abortRetried("internal/store:(*Store).Renew"), err
 		})
 
 		// Insert leased authorization and reservation rows through svcStore.
@@ -4467,6 +4702,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 
 		// Stop c without handoff (calls Heartbeat leaving; refRevoke stays open),
 		// send two refunds spanning RevokeAfter on frontDoorClock, and wait for Revoke.
+		ic.stopping(c.Addr().String())
 		stopC()
 		refundMoney := []byte(`{"cost":0,"boot":"Ym9vdC12ZWMtMQ=="}`)
 		revAns1, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{Envelope: gotRev1.Envelope, Money: refundMoney})
@@ -4488,6 +4724,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		ic.holdMarkPackDone(ref)
 
 		// Stop owner b so it hands off the open stream hold req4 and calls OwnerMarkDraining.
+		ic.stopping(b.Addr().String())
 		cluster.stops[b]()
 
 		// Settle req2 and refund req3 through node a into the drain log.
@@ -4630,6 +4867,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		})
 
 		// Stop remaining processes before checking books and snapshotting.
+		ic.stopping(a.Addr().String())
 		cluster.stops[a]()
 		cluster.stopAuditor()
 
@@ -4713,6 +4951,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		ic.mu.Lock()
 		untagged := ic.untagged
 		unexpected := slices.Clone(ic.unexpectedRollbacks)
+		attributed, misattributed := ic.attributed, slices.Clone(ic.misattributed)
 		legal := slices.Clone(ic.legalRollbacks)
 		closedPacks := map[string]bool{}
 		for k, v := range ic.closedPackCommitted {
@@ -4737,6 +4976,10 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		}
 		if len(unexpected) != 0 {
 			t.Fatalf("%s run saw unexpected Spanner rollbacks: %v", run.label, unexpected)
+		}
+		// A canceled read is matched to its renewal by its goroutine alone.
+		if attributed == 0 || len(misattributed) != 0 {
+			t.Fatalf("%s run matched %d reads to their renewals, and wrongly: %v", run.label, attributed, misattributed)
 		}
 		for _, pack := range legal {
 			if !closedPacks[pack] {

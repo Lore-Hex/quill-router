@@ -323,6 +323,34 @@ func (f *fixture) lastRecord(t *testing.T) record.Record {
 	return recs[len(recs)-1]
 }
 
+// TestRunRenewsEveryRenewEvery: the owner's loop renews once in each
+// RenewEvery, not later, so a lease has several renewals in its window.
+func TestRunRenewsEveryRenewEvery(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		const every = 5 * time.Second
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.RenewEvery = every })
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); f.owner.Run(ctx) }()
+		synctest.Wait()
+		renewals := func() int { rounds, _, _, _ := sp.state(); return len(rounds) }
+		for n := range 4 {
+			time.Sleep(every - time.Nanosecond)
+			synctest.Wait()
+			if got := renewals(); got != n {
+				t.Fatalf("%d renewals just before %v, want %d", got, time.Duration(n+1)*every, n)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got := renewals(); got != n+1 {
+				t.Fatalf("%d renewals after %v, want %d", got, time.Duration(n+1)*every, n+1)
+			}
+		}
+		cancel()
+		<-done
+	})
+}
+
 // TestARenewalTakesSpannersExpiry: the lease's cutoff moves to the expiry
 // Spanner answered, not one from the owner's clock.
 func TestARenewalTakesSpannersExpiry(t *testing.T) {

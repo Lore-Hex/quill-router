@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.services import paypal_inbox, trust_recovery
 from trusted_router.services.paypal_inbox import (
     RefundedCaptureProof,
@@ -295,16 +296,16 @@ def test_simultaneous_credit_and_resolution_do_not_leave_spendable_credit(backen
     assert proof is not None
     barrier = threading.Barrier(2)
     def resolve() -> int:
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=HANG)
         return record_refunded_uncredited(store, proof, rows)
     def complete() -> bool:
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=HANG)
         return credit(store, ws)
     with ThreadPoolExecutor(max_workers=2) as pool:
         resolved = pool.submit(resolve)
         completed = pool.submit(complete)
-        assert completed.result(timeout=10)
-        assert resolved.result(timeout=10) in {0, 5}
+        assert completed.result(timeout=HANG)
+        assert resolved.result(timeout=HANG) in {0, 5}
     if backend_name == "memory":
         assert store.credit_money_snapshot(ws) == (0, 0, 0)
     else:

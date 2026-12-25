@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -40,10 +42,11 @@ def test_final_baseline_credits_only_elapsed_settling_time(monkeypatch, start, e
     sleeps: list[float] = []
     monkeypatch.setattr(watchdog.time, "monotonic_ns", lambda: 100_000_000_000)
     monkeypatch.setattr(watchdog.time, "sleep", sleeps.append)
-    watchdog.wait_baseline_grace(30, start)
+    grace = 30
+    watchdog.wait_baseline_grace(grace, start)
     assert sleeps == expected
     with pytest.raises(ValueError):
-        watchdog.wait_baseline_grace(30, 101_000_000_000)
+        watchdog.wait_baseline_grace(grace, 101_000_000_000)
 
 
 PROBE_PATHS = {"gateway_authorize": "authorize", "gateway_settle": "settle",
@@ -712,14 +715,14 @@ done
 if [ -n "$gate_file" ]; then
   # Behave like the real watchdog: block until the shell releases the gate
   # AFTER its traffic shift, record the ordering, then return the injected
-  # verdict. The harness stubs `sleep` as a no-op, so the bounded wait must
-  # use the REAL python interpreter for actual wall-clock waiting.
-  if ! "$STAGED_REAL_PYTHON" - "$gate_file" <<'PYWAIT'
-import pathlib, sys, time
+  # verdict. A rollout that fails stops this stub without releasing the gate;
+  # the wait ends with it. The harness stubs `sleep` as a no-op, so the wait
+  # uses the REAL python interpreter.
+  if ! "$STAGED_REAL_PYTHON" - "$gate_file" "$$" <<'PYWAIT'
+import os, pathlib, sys, time
 gate = pathlib.Path(sys.argv[1])
-deadline = time.monotonic() + 10
 while not gate.exists():
-    if time.monotonic() >= deadline:
+    if os.getppid() != int(sys.argv[2]):
         raise SystemExit(96)
     time.sleep(0.05)
 PYWAIT
@@ -783,7 +786,7 @@ exit 0
         capture_output=True,
         text=True,
         env=env,
-        timeout=20,
+        timeout=HANG,
     )
     return run, call_log.read_text().splitlines()
 
@@ -1030,7 +1033,7 @@ esac
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG,
     )
 
     assert resolved.returncode == 0, resolved.stderr
@@ -1050,7 +1053,7 @@ esac
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG,
     )
 
     assert unresolved.returncode == 0, unresolved.stderr
@@ -1070,7 +1073,7 @@ def _resolve_probe_tag(service_document: dict[str, object]) -> subprocess.Comple
         capture_output=True,
         text=True,
         env={**os.environ, "PROBE_SERVICE_JSON": json.dumps(service_document)},
-        timeout=10,
+        timeout=HANG,
     )
 
 

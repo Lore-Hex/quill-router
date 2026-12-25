@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import pytest
 
 from tests.conformance.spanner_emulator import emulator_resources, emulator_sdk_shim
+from tests.patience import HANG
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 
 pytestmark = [pytest.mark.xdist_group("conformance-spanner-emulator"), pytest.mark.timeout(180)]
@@ -100,7 +101,7 @@ def _publisher_process(instance_id, index, commands, results, active, peak):
                         active.value -= 1
             store.claim = counted
             results.put(("ready", index, os.getpid()))
-            first, health = commands.get(timeout=30)
+            first, health = commands.get(timeout=HANG)
             svc.observer.health = {"body": health}
             observe = store.observe
             def sometimes_fail(*args, **kwargs):
@@ -150,7 +151,7 @@ def test_eight_processes_two_failed_cycles_have_one_claim_writer(publisher_datab
     try:
         for child in children:
             child.start()
-        ready = [results.get(timeout=40) for _ in children]
+        ready = [results.get(timeout=HANG) for _ in children]
         assert all(message[0] == "ready" for message in ready), ready
         assert len({message[2] for message in ready}) == 8
         first = int(time.time())//2+3
@@ -167,7 +168,7 @@ def test_eight_processes_two_failed_cycles_have_one_claim_writer(publisher_datab
                     Row.build(CLAIM_KIND, "local/publish", claim), Row.build(HEALTH_KIND, "local/fleet", health))])
         for command in commands:
             command.put((first, health))
-        replies = [results.get(timeout=25) for _ in children]
+        replies = [results.get(timeout=HANG) for _ in children]
         assert all(message[0] == "done" for message in replies), replies
         data = [message[2] for message in replies]
         counts = Counter(slot for d in data for slot in d["claims"])
@@ -183,13 +184,13 @@ def test_eight_processes_two_failed_cycles_have_one_claim_writer(publisher_datab
         print("NATIVE_PUBLISHER_CONTENTION", dict(processes=8, claims=dict(counts),
               max_concurrent_claims=peak.value, transaction_errors=0, publications=dict(published)))
         for child in children:
-            child.join(timeout=5)
+            child.join(timeout=HANG)
             assert child.exitcode == 0
     finally:
         for child in children:
             if child.pid is not None:
                 if child.is_alive():
                     child.terminate()
-                child.join(timeout=5)
+                child.join(timeout=HANG)
         for queue in [results, *commands]:
             queue.close()

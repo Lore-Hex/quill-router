@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.datastructures import Headers
 
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context, signer
 from tests.test_async_settle_shadow_cohort import additions, config, fixture, inputs
 from tests.test_async_settle_shadow_observation import event_for, fake_store
@@ -641,15 +642,15 @@ def test_terminal_lock_handshake_returns_before_exact_lock_release(monkeypatch, 
     def holder():
         with real:
             held.set()
-            assert release.wait(10)
+            assert release.wait(HOLD)
     owner = threading.Thread(target=holder)
     if lock_name != 'cleanup':
         owner.start()
-        assert held.wait(10)
+        assert held.wait(HANG)
     else:
         def broken(body):
             owner.start()
-            assert held.wait(10)
+            assert held.wait(HANG)
             raise ValueError('compact failure after admission')
         monkeypatch.setattr(module, 'compact_terminal_facts', broken)
     def callback():
@@ -663,13 +664,13 @@ def test_terminal_lock_handshake_returns_before_exact_lock_release(monkeypatch, 
     caller_thread = threading.Thread(target=caller, name='request-handshake')
     try:
         caller_thread.start()
-        returned_while_held = done.wait(3) and not release.is_set()
+        returned_while_held = done.wait(HANG) and not release.is_set()
         incomplete = all(not slot.completion_requested for page in service.journal.pages for slot in page.slots)
         lost = service.port.lost.is_set()
     finally:
         release.set()
-        owner.join(10)
-        caller_thread.join(10)
+        owner.join(HANG)
+        caller_thread.join(HANG)
         # Restore the real worker locks before it drains queued obligations.
         if lock_name == 'liveness':
             shell.worker._tstate_lock = saved_tstate
@@ -696,9 +697,9 @@ def test_refused_dispatch_retains_one_final_c_without_completion(monkeypatch, fa
     entered, release = threading.Event(), threading.Event()
     def block():
         entered.set()
-        assert release.wait(10)
+        assert release.wait(HOLD)
     shell.dispatch(block)
-    assert entered.wait(10)
+    assert entered.wait(HANG)
     try:
         if failure == 'full':
             for _ in range(32):
@@ -706,7 +707,7 @@ def test_refused_dispatch_retains_one_final_c_without_completion(monkeypatch, fa
         else:
             shell.close()
             release.set()
-            shell.worker.join(10)
+            shell.worker.join(HANG)
             assert not shell.worker.is_alive()
         ctx = context()
         calls = []
@@ -800,8 +801,8 @@ def test_request_threads_never_fold_and_capture_never_validates_contract(monkeyp
     shell, service, _ = installed()
     ctx = context()
     entered, release = threading.Event(), threading.Event()
-    shell.dispatch(lambda: (entered.set(), release.wait(10)))
-    assert entered.wait(10)
+    shell.dispatch(lambda: (entered.set(), release.wait(HOLD)))
+    assert entered.wait(HANG)
     calls = []
     codes = {Schema.__call__.__code__: 'contract', type(service.port).fold_counts.__code__: 'fold',
              event_bytes.__code__: 'EVENT', BaseModel.__init__.__code__: 'model_construction'}
@@ -875,11 +876,11 @@ def test_worker_death_retains_open_checkpoint_hwm_debt_and_refuses_terminal(monk
     entered, die = threading.Event(), threading.Event()
     def fatal():
         entered.set()
-        assert die.wait(10)
+        assert die.wait(HOLD)
         raise SystemExit('injected worker death')
     try:
         assert shell.dispatch(fatal)
-        assert entered.wait(10)
+        assert entered.wait(HANG)
         ctx = context()
         body = GatewayAuthorizeRequest(api_key_hash='key-v1', model=ctx.authorization.model_id,
             route_type='chat.completions', stream=False, requested_parameters=[])
@@ -888,7 +889,7 @@ def test_worker_death_retains_open_checkpoint_hwm_debt_and_refuses_terminal(monk
             body, ctx.authorization, values, [endpoint()], typed=True, federated=False, replay=False)
         assert values.get('billing_shadow_binding')
         die.set()
-        shell.worker.join(10)
+        shell.worker.join(HANG)
         assert not shell.worker.is_alive()
         day = day_at(NOW*1000000)
         slot = service.journal.pages[0].slots[0]
@@ -912,7 +913,7 @@ def test_worker_death_retains_open_checkpoint_hwm_debt_and_refuses_terminal(monk
         assert EVENT.parse(slot.body)['partition'] == 'C' and not slot.completion_requested
     finally:
         die.set()
-        shell.worker.join(10)
+        shell.worker.join(HANG)
         shell.close()
 
 
@@ -1033,7 +1034,7 @@ def test_handler_owned_snapshot_shadow_identity_bounds(monkeypatch, field, lengt
         assert any(event['eligibility'] == 'eligible' for event in events) is (length == 128)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 def test_trusted_snapshot_seam_matches_strict_parser(record_property):

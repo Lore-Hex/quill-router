@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from tests.loop_clock import HANG_GUARD_SECONDS
+from tests.patience import HOLD
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
@@ -1508,7 +1509,7 @@ def test_check_heartbeat_sends_check_once_without_resend_basis_or_running(
 
     def stalled(_request: httpx.Request) -> httpx.Response:
         entered.set()
-        assert release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HOLD)
         return httpx.Response(200, json={"Status": "accepted", "Hold": {"Before": 1}})
 
     budgets = _gives_up_once(monkeypatch, entered)

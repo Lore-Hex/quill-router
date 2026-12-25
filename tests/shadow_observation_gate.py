@@ -4,9 +4,14 @@ import socket
 import threading
 import time
 
+from tests.patience import HANG
+
+LOOK_AGAIN_SECONDS = .02
+
 
 class CommitGate:
-    def __init__(self, upstream, timeout=30, *, listener=None, connect=socket.create_connection):
+    def __init__(self, upstream, timeout=HANG, *, listener=None, connect=socket.create_connection,
+                 drain=.5, clock=time.monotonic):
         host, port = upstream.rsplit(":", 1)
         assert host in {"localhost", "127.0.0.1", "[::1]"}
         self.upstream = (host.strip("[]"), int(port))
@@ -17,7 +22,9 @@ class CommitGate:
             self.listener.listen(1)
         self.listener.settimeout(min(2, timeout))
         self.address = "127.0.0.1:"+str(self.listener.getsockname()[1])
-        self.deadline = time.monotonic()+timeout
+        self.clock = clock
+        self.drain = drain
+        self.deadline = clock()+timeout
         self.armed = threading.Event()
         self.pending = threading.Event()
         self.finish = threading.Event()
@@ -33,7 +40,7 @@ class CommitGate:
     def close(self, *, deliver=False):
         self.deliver = deliver
         self.finish.set()
-        self.thread.join(timeout=max(0, self.deadline-time.monotonic())+1)
+        self.thread.join(timeout=max(0, self.deadline-self.clock())+HANG)
         assert not self.thread.is_alive(), "gate thread deadline"
         self.listener.close()
         if self.error is not None:
@@ -43,7 +50,7 @@ class CommitGate:
         try:
             with self.listener:
                 while not self.finish.is_set():
-                    assert time.monotonic() < self.deadline, "gate accept deadline"
+                    assert self.clock() < self.deadline, "gate accept deadline"
                     try:
                         client, _ = self.listener.accept()
                         break
@@ -52,7 +59,7 @@ class CommitGate:
                 else:
                     return
             def remaining():
-                value = self.deadline-time.monotonic()
+                value = self.deadline-self.clock()
                 assert value > 0, "gate forwarding deadline"
                 return min(2, value)
             with client, self.connect(self.upstream, timeout=remaining()) as server:
@@ -65,8 +72,8 @@ class CommitGate:
                 preface = True
                 client_open = True
                 while not self.finish.is_set():
-                    assert time.monotonic() < self.deadline, "gate forwarding deadline"
-                    ready, _, _ = select.select([server, *([client] if client_open else [])], [], [], .02)
+                    assert self.clock() < self.deadline, "gate forwarding deadline"
+                    ready, _, _ = select.select([server, *([client] if client_open else [])], [], [], LOOK_AGAIN_SECONDS)
                     for source in ready:
                         try:
                             data = source.recv(65536)
@@ -118,9 +125,9 @@ class CommitGate:
                 # follows the buffered request; drain replies before close so
                 # unread server bytes cannot turn ordinary close into a reset.
                 server.shutdown(socket.SHUT_WR)
-                drain_deadline = min(self.deadline, time.monotonic()+.5)
-                while time.monotonic() < drain_deadline:
-                    server.settimeout(drain_deadline-time.monotonic())
+                drain_deadline = min(self.deadline, self.clock()+self.drain)
+                while self.clock() < drain_deadline:
+                    server.settimeout(drain_deadline-self.clock())
                     try:
                         if not server.recv(65536):
                             break

@@ -30,6 +30,7 @@ from psycopg_pool import ConnectionPool
 
 import trusted_router.routes.internal.auction as auction_routes_mod
 import trusted_router.token_auction.overload as overload_mod
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.services.email import EmailMessage
 from trusted_router.storage import InMemoryStore
@@ -2171,7 +2172,7 @@ def test_concurrent_cooldowns_create_one_provider_incident(env: _OverloadEnv, mo
     monkeypatch.setattr(alerts, "_send", capture)
     start = threading.Barrier(2)
     def report(grant: Grant, status_code: int) -> bool:
-        start.wait(timeout=10)
+        start.wait(timeout=HANG)
         return _make_watch(env, timed=True).report(grant_id=grant.grant_id, gateway_id="gw-1", status_code=status_code).offer_paused
     with ThreadPoolExecutor(max_workers=2) as executor:
         assert list(executor.map(report, (first, second), (502, 503))) == [True, True]
@@ -2998,7 +2999,7 @@ def test_pg_concurrent_threshold_reports_announce_once(env: _OverloadEnv) -> Non
 
     def worker() -> None:
         try:
-            barrier.wait(timeout=10)
+            barrier.wait(timeout=HANG)
             outcome = watch.report(
                 grant_id=grant.grant_id,
                 gateway_id="gw-1",
@@ -3015,7 +3016,7 @@ def test_pg_concurrent_threshold_reports_announce_once(env: _OverloadEnv) -> Non
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     assert errors == []
@@ -3347,7 +3348,7 @@ def test_pg_concurrent_announce_unsent_sends_one_email(env: _OverloadEnv) -> Non
 
     def worker() -> None:
         try:
-            barrier.wait(timeout=10)
+            barrier.wait(timeout=HANG)
             sent_count = watch.announce_unsent(slow_announce)
             with lock:
                 counts.append(sent_count)
@@ -3359,7 +3360,7 @@ def test_pg_concurrent_announce_unsent_sends_one_email(env: _OverloadEnv) -> Non
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     assert errors == []
@@ -3700,7 +3701,7 @@ def test_pg_advisory_lock_isolated_across_schemas(
 
             worker = threading.Thread(target=run_other_report)
             worker.start()
-            worker.join(timeout=5)
+            worker.join(timeout=HANG)
             assert not worker.is_alive(), "report in other schema blocked on first schema's lock"
             assert errors == []
             assert outcomes == [OverloadOutcome(offer_id=shared_offer_id, offer_paused=False)]
@@ -3748,10 +3749,10 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
 
         worker = threading.Thread(target=report_worker)
         worker.start()
-        assert started.wait(timeout=5)
+        assert started.wait(timeout=HANG)
 
         # Wait until the report transaction is blocked on the grant row lock.
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + HANG
         while time.monotonic() < deadline:
             waiting = admin_conn.execute(
                 """
@@ -3760,7 +3761,7 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
                 WHERE datname = current_database()
                   AND state = 'active'
                   AND wait_event_type = 'Lock'
-                  AND pid <> %s
+                  AND %s = ANY(pg_blocking_pids(pid))
                   AND (
                       position('auction_grants' in query) > 0
                       OR position('auction_overload_reports' in query) > 0
@@ -3771,7 +3772,8 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
             if waiting is not None and int(waiting[0]) >= 1:
                 break
             time.sleep(0.02)
-        time.sleep(0.05)
+        else:
+            pytest.fail("the report did not wait on the grant's lock")
 
         # Ask for the offer row FOR UPDATE while the report is waiting on the grant.
         offer_locked = session.execute(
@@ -3784,7 +3786,7 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
         time.sleep(0.25)
         assert worker.is_alive()
 
-    worker.join(timeout=10)
+    worker.join(timeout=HANG)
     assert not worker.is_alive()
     assert errors == []
     assert outcomes == [OverloadOutcome(offer_id=offer.offer_id, offer_paused=False)]
@@ -4026,9 +4028,9 @@ def test_pg_window_uses_wall_clock_when_pause_waits_for_offer_lock(
 
         worker = threading.Thread(target=report_worker)
         worker.start()
-        assert started.wait(timeout=5)
+        assert started.wait(timeout=HANG)
 
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + HANG
         while time.monotonic() < deadline:
             waiting = admin_conn.execute(
                 """
@@ -4050,7 +4052,7 @@ def test_pg_window_uses_wall_clock_when_pause_waits_for_offer_lock(
 
         time.sleep(2.0)
 
-    worker.join(timeout=10)
+    worker.join(timeout=HANG)
     assert not worker.is_alive()
     assert errors == []
     assert outcomes == [OverloadOutcome(offer_id=offer.offer_id, offer_paused=False)]

@@ -35,6 +35,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from google.api_core.exceptions import Aborted
 
+from tests import steady_clock
+from tests.patience import HANG, HOLD
 from tests.shadow_health_cold_start_simulation import (
     PUBLISH_COMMIT_SECONDS,
     START,
@@ -58,6 +60,14 @@ from trusted_router.async_settle_shadow_v2_a1_health import (
     validate_publisher_traces,
 )
 from trusted_router.async_settle_shadow_v2_schema import POLICY
+
+
+@pytest.fixture(autouse=True)
+def every_second_counts():
+    """The probes look for the very stops that the suite's clock leaves out, on
+    a clock they compare with time.time and with another process's."""
+    with steady_clock.every_second_counts():
+        yield
 
 
 def test_fifo_no_reader_barging_and_locks_last_through_empty_commit():
@@ -558,16 +568,18 @@ print(repr(wakes))
 class HostProbe:
     """A sleeper in a process of its own, which only the host can make wake late.
 
-    Its monotonic clock is the system's, as in this process, so its wakes are
-    counted from the same boundary. Closing its stdin stops it.
+    Its monotonic clock is the system's, and so is this process's, less the
+    stops that tests/steady_clock.py left out before the test: stop() takes
+    those off its wakes, so they are counted from the same boundary. Closing its
+    stdin stops it.
     """
 
     def __init__(self):
         self.process = subprocess.Popen(  # noqa: S603 - this interpreter and a fixed script
             [sys.executable, "-I", "-c", HOST_PROBE], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
-            # Hang guard on its start, which ends when it prints.
-            assert select.select([self.process.stdout], [], [], 30)[0], "the host probe did not start"
+            # It ends when the probe prints.
+            assert select.select([self.process.stdout], [], [], HANG)[0], "the host probe did not start"
             assert self.process.stdout.readline() == "sampling\n"
         except BaseException:
             self.close()
@@ -576,10 +588,11 @@ class HostProbe:
     def stop(self):
         """Its wakes; it is stopped and reaped whatever happens."""
         try:
-            out, _ = self.process.communicate(timeout=30)
+            out, _ = self.process.communicate(timeout=HANG)
         finally:
             self.close()
-        return ast.literal_eval(out)
+        behind = steady_clock.left_out()
+        return [(woke-behind, late) for woke, late in ast.literal_eval(out)]
 
     def close(self):
         """Kill and reap it if it still runs, and close its pipes; safe to repeat."""
@@ -927,7 +940,7 @@ class WakeLog(list):
 
 async def recorded(wakes, instant):
     """Wait until a probe has recorded a wake at or after ``instant``, under a hang guard."""
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(HANG):
         while not any(woke >= instant for woke, _ in list(wakes)):
             await asyncio.sleep(.005)
 
@@ -956,11 +969,11 @@ async def test_stall_probe_threads_on_the_real_host():
     watch.wakes["thread"] = WakeLog(on_thread_wake)
     watch.start()
     try:
-        async with asyncio.timeout(30):  # Hang guard.
+        async with asyncio.timeout(HANG):  # Hang guard.
             while not (sampling.is_set() and watch.wakes["loop"]):
                 await asyncio.sleep(.005)
         blocked_at[0] = time.monotonic()
-        assert unblock.wait(30), "the thread probe stopped while the loop thread was blocked"
+        assert unblock.wait(HOLD), "the thread probe stopped while the loop thread was blocked"
         unblocked_at = time.monotonic()
         await recorded(watch.wakes["loop"], unblocked_at)
         held_from = time.monotonic()
@@ -1248,7 +1261,7 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         try:
             if svc.publisher_job is not None:
                 # A hang guard, not a latency bound: the job ends with its cycle.
-                await asyncio.wait_for(svc.publisher_job, 30)
+                await asyncio.wait_for(svc.publisher_job, HANG)
         finally:
             try:
                 for executor in (svc.publisher_executor, svc.evidence_executor, svc.session_executor):

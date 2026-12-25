@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow_authorize_context import (
     CASES,
     assert_probe_compares,
@@ -106,4 +107,4 @@ def test_unprovisioned_diagnostic_refusal_is_sticky_loss(refusal):
         assert target == before
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
