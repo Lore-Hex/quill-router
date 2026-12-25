@@ -125,7 +125,9 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
     and fails."""
     source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
-    text = " ".join(source.split('resource "google_compute_url_map" "control" {\n', 1)[1].split())
+    assert "/*" not in re.sub(r'"[^"\n]*"', "", source)  # nothing is commented out in a block
+    (_before, control_map) = source.split('resource "google_compute_url_map" "control" {\n')
+    text = " ".join(control_map.split())
     control, public = (f'"projects/${{local.gcp_project_id}}/global/backendServices/trusted-router-{name}-backend"'
                        for name in ("control", "public"))
     terminal = "google_compute_backend_service.control_terminal_c1.id"
