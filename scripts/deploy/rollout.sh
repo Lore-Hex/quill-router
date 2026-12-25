@@ -1015,7 +1015,9 @@ ENV_VARS=(
   # itself, once the lease's owner has given it the win. One in a hundred of
   # those stays Python's, and is compared. A size is changed here and in
   # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
-  # region (docs/runbooks/fastpath-deploy.md, "Answering settles").
+  # region; should the edge's own 5xx roll that deploy back, the settle route goes
+  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
+  # stop").
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=10"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked

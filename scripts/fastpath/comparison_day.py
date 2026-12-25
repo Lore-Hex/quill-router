@@ -65,8 +65,11 @@ Example:
 
 What is checked:
 
-- A day is always 24 consecutive hours from --start, half-open [start, end):
+- A day is 24 consecutive hours from --start, half-open [start, end):
   a time t is within the day iff start <= t < end (after millisecond flooring).
+  With --end, and without --size, it is a gate's window in the place of a day
+  (section 8.1 of the design, "The standing comparison"): four hours or more, held
+  to all that a day is held to here, and with no --earlier.
 - Every totals, apart, and differs line of the chosen comparison must carry its
   instance as the first word, and every differs line must carry its RFC 3339 log
   timestamp as the second word. A line missing these is a fault.
@@ -111,10 +114,11 @@ What is checked:
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
   vocabulary; an unknown word is a fault and discards the line.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason>, for --of settle and --of edge_heartbeat passed.no_rules, for
-  --of edge_heartbeat any gap or gap.<reason>, and for --of heartbeat
-  without --size heartbeat_marked (second marks may not exist before step 12's
-  sizes).
+  failed.<reason> (failed.no_snapshot of a settle only when there are more than
+  one for each hundred compared or answered), for --of settle and
+  --of edge_heartbeat passed.no_rules, for --of edge_heartbeat any gap or
+  gap.<reason>, and for --of heartbeat without --size heartbeat_marked (second
+  marks may not exist before step 12's sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - With --size, for --of heartbeat and --of settle (and optional --end, defaulting
@@ -156,7 +160,7 @@ from typing import Any, NamedTuple
 
 LEAST = 1000
 # What a window of the standing comparison is long (section 8.1 of the design).
-SETTLE_SIZE_MS = 4 * 3_600_000
+WINDOW_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
 EARLIER_MAX = 7
@@ -220,6 +224,8 @@ DIFF_LINE = {
     "settle": "fastpath.settle_differs",
     "edge_heartbeat": "fastpath.heartbeat_differs",
 }
+# For each so many settles compared or answered, one may have met an edge without a routing snapshot.
+NO_SNAPSHOT_SHARE = 100
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
@@ -454,6 +460,7 @@ def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Li
         # The files begin twelve minutes before the size, and a process may have started since.
         first = max(began, start - SILENT)
         until = min(max(written["passes"] + written["totals"]), end)
+        # One that was over before those, or that started at the size's end or later, had no part in it.
         if until < first or began >= end:
             continue
         for of, times in written.items():
@@ -890,14 +897,16 @@ def day(
             raise ValueError(f"--size is not for --of {of}")
         if end <= start:
             raise ValueError("a size end must be after its start")
-        if of == "settle" and end - start < SETTLE_SIZE_MS:
+        if of == "settle" and end - start < WINDOW_MS:
             raise ValueError("a size of settles is four hours or more")
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
     else:
-        if end - start != DAY_MS:
-            raise ValueError("a day is 24 hours")
+        if end - start < WINDOW_MS:
+            raise ValueError("a gate's window is four hours or more")
+        if earlier and end - start != DAY_MS:
+            raise ValueError("--earlier is for a day of 24 hours")
         if len(earlier) > EARLIER_MAX:
             raise ValueError(f"at most {EARLIER_MAX} earlier days")
         if any(type(n) is not int or n < 0 for n in earlier):
@@ -1115,6 +1124,11 @@ def day(
         for word, n in sorted(ends.items())
         if word in WRONG_WORDS[of] - right or word.split(".")[0] in WRONG_PREFIXES[of] - right
     }
+    # A routing snapshot ends when a price or a retirement in it takes effect, and the router compiles the
+    # next one only then. The edge has none for those seconds and leaves their settles to Python (section 5.1
+    # of the design), so a few are no fault of the comparison. Each still has its apart line.
+    if ends["failed.no_snapshot"] * NO_SNAPSHOT_SHARE <= compared + ends["answered"]:
+        wrong.pop("failed.no_snapshot", None)
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)
     apart_sha256 = hashlib.sha256("".join(f"{one}\n" for one in sorted_apart).encode("utf-8")).hexdigest()
@@ -1171,8 +1185,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.size and args.of not in SERVED:
         parser.error(f"--size is not for --of {args.of}")
-    if args.end is not None and not args.size:
-        parser.error("--end requires --size")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
     if args.passes and not (args.size and args.of == "settle"):
@@ -1184,8 +1196,13 @@ def main(argv: list[str] | None = None) -> int:
     end = args.end if args.end is not None else args.start + DAY_MS
     if args.size and end <= args.start:
         parser.error("--end must be after --start")
-    if args.size and args.of == "settle" and end - args.start < SETTLE_SIZE_MS:
+    if args.size and args.of == "settle" and end - args.start < WINDOW_MS:
         parser.error("a size of settles is four hours or more")
+    if args.end is not None and not args.size:
+        if end - args.start < WINDOW_MS:
+            parser.error("a gate's window is four hours or more")
+        if args.earlier:
+            parser.error("--earlier is for a day, which has no --end")
     try:
         with args.served.open(encoding="utf-8") as handle:
             served = read_served(handle)

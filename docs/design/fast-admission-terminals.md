@@ -2185,9 +2185,9 @@ its own:
 
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
-it: a fault that only those show is not seen before the step. The step that uses a window first
-gives its reader one: `scripts/fastpath/comparison_day.py` reads a size over any
-window, and a gate over its day.
+it: a fault that only those show is not seen before the step.
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, over four
+hours or more, and a size of step 12 over any window.
 
 #### A day that counts
 
@@ -2241,7 +2241,10 @@ day is twenty-four hours in a row, and it counts when:
   and its totals are taken together, with no count between the two. What
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
-  lines on either side of one counts against the day if it differs or failed,
+  lines on either side of one counts against the day if it differs or failed
+  (but a settle that found the edge between two routing snapshots, which passes
+  through by §5.1, only when there are more of them than one for each hundred
+  compared or answered),
   and not towards its thousand; and a difference written within ten minutes of
   either end counts against the day whatever the lines say. A process that started within the day is
   counted from nothing, whatever its first line has. Of a process whose totals

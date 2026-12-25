@@ -1661,29 +1661,41 @@ carrying its node's name first and its log timestamp second:
 
 And which node served a settle within the day, and when, by the balancer's log
 and by nothing that a node says of itself. That log has the address that a
-request went to, so the nodes' addresses are read first:
+request went to. Which node had it is in the network's flow log, a node that is
+gone too: the second command asks for the first name of the day and the last. A
+name is not used twice, so where the two are one, no other node had the address
+between them:
 
 ```bash
-(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
-  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
 (set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
   AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
-(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+(set -o pipefail; for ip in $(cut -f1 served_raw.txt | sort -u); do for order in asc desc; do
+    gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
+      AND jsonPayload.connection.dest_ip="'"$ip"'" AND jsonPayload.dest_instance.vm_name:*
+      AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+      --project=quill-cloud-proxy --order="$order" --limit=1 \
+      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name)' || exit 1
+  done; done | sort -u > nodes.txt) || exit 1
+(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] {
+      if ($1 in node) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; known++; next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 ```
 
-The second read keeps a tenth of the quick successes, as the gates above say,
+The first read keeps a tenth of the quick successes, as the gates above say,
 so `served.txt` is a sample of the day's settles and not all of them. An
-address that no node has ends the command with an error, and so does a list
-with no node: a node was made or removed since the day began, and such a day
-is not read by this text, so the gate takes a later day. Each read is whole
-only if its command exited 0 and it ended under its limit:
+address that no node has ends the command with an error, and so do a list with
+no node and an address that was of two. The flow log is written up to a quarter
+of an hour late, so the first of these may only need the second and the third
+command again. A day in which an address was of two nodes is not read by this
+text, and the gate takes a later one. Each read is whole only if its command
+exited 0 and it ended under its limit:
 
 ```bash
 log=$(wc -l < settles.log) && sample=$(wc -l < served.txt) \
@@ -1708,19 +1720,33 @@ of 1,000 and half the mean of the `--earlier` days). It names a process whose
 totals stop without `last=1`: see in the node's journal what ended it, and if
 that was no settle's doing, say so with `--explained PROCESS`.
 
+From step 11's gate on, a window of the standing comparison is read in place of
+a day (section 8.1 of the design): four hours in a row or more at weight `100`,
+that begin once every node and router that can serve has the code compared and
+the cause of the last difference is mended there. The reads are the same, with
+the window's start and end in place of the day's, and `comparison_day.py` gets
+its end as `--end` and no `--earlier`, so `least` is 1,000. A release that
+changes nothing on the path compared, or a node replaced, does not begin it
+again.
+
 Each settle that was counted apart must have its line too, and `apart.txt` has
-the authorization of each.
+the authorization of each. One failure is let through, `failed.no_snapshot`,
+while there is no more than one of it for each hundred compared. A routing
+snapshot ends when a price or a retirement in it takes effect, the router
+compiles the next one only then, and for those seconds the edge has none and
+leaves each settle to Python, as it should. More of them is a node that gets no
+snapshot: read its `fastpath edge snapshot:` lines.
 
 Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`; "Answering
 settles", below) only once:
 
-- it has exited 0 for the day. It holds the edge to every settle that the
+- it has exited 0 for the window, or for a day. It holds the edge to every settle that the
   comparison takes (the edge's `arrived`). Any other settle is answered by
   Python, before step 11 and after it, so the winners in the lease's books are
   not held against the edge's counts
   (`docs/design/fast-admission-terminals.md`, section 8, step 10);
-- every node ran, for the whole of that day, a release that says a differing
+- every node ran, for the whole of that time, a release that says a differing
   record's members in a line of their own (`fastpath.settle_record_members`).
   One from before that, as a9ddb48ee is, writes the difference only after it has
   looked for the other record, so one that stops meanwhile can leave no trace of
@@ -3301,26 +3327,13 @@ edge does not answer yet.
 2. Step 8's last size, every workspace, is closed off, and its day has counted
    ("Marking settles").
 3. The three conditions at the end of "Raising the settle route weight", step 5
-   ("Go on to step 11 ..."), of a counted day of step 10 that began after 1 had
-   passed and after 2's size had begun, on the releases that still run. A day
-   that counted while a tenth was marked, or on an earlier release, is not the
-   one. A case that 1 got since the day began does not start it again, once it
-   passes on those releases with no change of their code; nor does a release that
-   changes nothing on the path compared, or a node replaced (section 8.1 of the
-   design). Step 5's `nodes.txt` lists the nodes that live, so take the addresses
-   from the network's flow log instead, over ten minutes at each end of the day
-   and ten after each node came. The names in it are those of every node that
-   served in the day:
-
-   ```bash
-   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
-     AND jsonPayload.dest_instance.vm_name=~"^tr-fastpath-[0-9]+$"
-     AND timestamp>="2026-12-24T12:20:00Z" AND timestamp<"2026-12-24T12:30:00Z"' \
-     --project=quill-cloud-proxy --limit=1000000 \
-     --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name)' | sort -u >> nodes.txt) || exit 1
-   ```
-
-   The route is still at weight `100`.
+   ("Go on to step 11 ..."), of a window of step 10, or a counted day, that began
+   after 1 had passed and after 2's size had begun, on the releases that still
+   run. One that counted while a tenth was marked, or on an earlier release, is
+   not the one. A shape first seen since it began, which 1 then asks a case for,
+   does not begin it again if the case passes on those releases with no change of
+   their code; nor does a release that changes nothing on the path compared, or a
+   node replaced (section 8.1 of the design). The route is still at weight `100`.
 4. No router is read-only: such a router publishes a policy that names nobody,
    and the edge would answer in turns with whichever policy came last.
 
@@ -3354,9 +3367,13 @@ status=200 outcome=installed` with an `issued_at` later than the end of the last
 region's deploy: S is the first tenth minute (the start of one of the comparer's
 windows) two minutes or more after the last of those lines, and is written down
 before anything is read. A deploy that failed or was made again has another S,
-after it. E is a tenth minute four hours or more after S, and is written down
-before anything is read for it. A window whose numbers in 2 below are too low
-gets a later E, and everything is read again for that one.
+after it. One that ended on the way, or left a region held, leaves routers with
+two percents, and a node goes by whichever policy came last. Each settle still
+gets the one win that its lease has, from the edge or from Python, but no size
+has begun: bring every region to one percent at once, by the deploy again or, if
+that cannot be, by the stop below. E is a tenth minute four hours or more after
+S, and is written down before anything is read for it. A window whose numbers in
+2 below are too low gets a later E, and everything is read again for that one.
 
 **While a size runs**, look at it each hour, and stop (below) at once when any of
 these is so:
@@ -3400,11 +3417,16 @@ these is so:
 
    with S and E in place of the times. It exits 0 only if every settle that
    arrived has its end and every node reported, as in step 10; none differs,
-   failed or hit `passed.no_rules`; the edge answered a thousand or more
-   (`served`); and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
-   explained as in step 10. One whose passes and totals do not go on together
-   fails the window, whatever is known of how it ended.
+   failed (but for the few of `failed.no_snapshot` that step 10's day may have,
+   here for each hundred compared or answered) or hit `passed.no_rules`; the edge
+   answered a thousand or more (`served`); and ten or more of the hundredth were
+   compared (`held_back_compared`). `passed.no_rules` is a settle that came while
+   the node had no policy, or one with no rules for settles, and Python answered
+   it. A router's process that could not read its ticket key as it started
+   publishes such a policy for as long as it lives: a deploy of every region ends
+   it, and the window begins again with a new S. A process whose totals stop
+   without `last=1` is explained as in step 10. One whose passes and totals do not
+   go on together fails the window, whatever is known of how it ended.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
