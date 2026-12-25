@@ -180,7 +180,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -198,9 +198,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-12-24"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen3 32B",
@@ -231,7 +229,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -249,9 +247,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-12-24"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen3 8B",
@@ -508,7 +504,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-24T23:54:39Z",
+  "generated_at": "2026-12-25T02:40:07Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-12-24T23:54:39Z",
-  "model_count": 11,
+  "generated_at": "2026-12-25T02:40:07Z",
+  "model_count": 13,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -467,6 +467,74 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 360000,
       "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Z.ai: GLM 5.4",
+      "title": "z-ai/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "z-ai/glm-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "json_mode",
+        "reasoning",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "max_tokens",
+        "temperature",
+        "top_p"
+      ],
+      "provider_route_class": "standard_pass_through",
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "Phala: GLM 5.4 Uncensored",
+      "title": "phala/glm-5.4-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4-uncensored",
+      "upstream_id": "phala/glm-5.4-uncensored",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "json_mode",
+        "reasoning",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "max_tokens",
+        "temperature",
+        "top_p"
+      ],
+      "provider_route_class": "confidential_ai",
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     }
   ],
   "price_scale": "microdollars_per_million"
