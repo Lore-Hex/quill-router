@@ -183,7 +183,7 @@ const CASES = [
   {name: 'incomplete', label: 'unreadable provider record', provider: 5, title: 'Check incomplete', states: ['ok', 'ok', 'bad', 'ok'], ...UNCHECKED},
   {name: 'incomplete', label: 'empty NYTE record', nyte: 'null', title: 'Check incomplete', states: ['ok', 'ok', 'ok', 'bad'], ...UNCHECKED},
   // The record on main is ahead of the deployed gateway: the page must not say NYTE has yet to review it.
-  {name: 'verified', label: 'gateway release behind the record', pin: OTHER, title: 'Verified just now', states: OK, ...SIGNED, gatewayText: 'NYTE’s newer rebuild'},
+  {name: 'verified', label: 'gateway release behind the record', pin: OTHER, title: 'Verified just now', states: OK, ...SIGNED, gatewayText: 'the build in NYTE’s record'},
   {name: 'verified', label: 'record without a verified signature', pin: OTHER, history: false, title: 'Verified just now', states: OK, ...ONCE_SIGNED},
   {name: 'pending', label: 'gateway already accepts the newer release', nyte: OTHER, title: 'Approved by Maple, not yet in NYTE’s record', states: ['ok', 'ok', 'ok', 'wait'], gateway: 'verified', gatewayTitle: ATTESTED, gatewayStates: OK},
   // A gateway that accepts an enclave neither record approves is never green.
