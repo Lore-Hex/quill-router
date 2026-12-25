@@ -179,17 +179,18 @@ def test_a_platform_stop_in_a_worker_stops_the_parallel_pass(monkeypatch: pytest
 
 def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
-    import time
 
     no_owner_scan(monkeypatch)
     blocked = threading.Event()
     release = threading.Event()
+    gave_up: list[bool] = []
 
     class BlockingStore(TierStore):
         def replicate_workspace_trust_reconciled_through(self, workspace_id: str, *_args: Any, **_kwargs: Any):
             if workspace_id == "ws-0":
                 blocked.set()
-                release.wait(HANG)
+                if not release.wait(HANG):
+                    gave_up.append(True)
             return None
 
         def recompute_workspace_trust_tier(self, workspace_id: str, **kwargs: Any) -> int:
@@ -201,12 +202,10 @@ def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.Monk
     # Four workers, two workspaces: both are in flight when submission ends,
     # so the stop has to be found by the final drain.
     store = BlockingStore(2)
-    started = time.monotonic()
     with pytest.raises(WorkerStopped):
         trust_tier_cli.run(store, concurrent_settings(4), now=NOW)
     # The stop surfaced while ws-0 was still blocked, not after it finished.
-    assert time.monotonic() - started < 5
-    assert not release.is_set()
+    assert not gave_up
 
     release.set()
     for thread in threading.enumerate():

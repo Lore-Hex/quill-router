@@ -282,7 +282,7 @@ async def test_bound_observation_read_once_and_no_request_target(monkeypatch):
         # published its result. Host scheduling is not a database timeout.
         reader = await asyncio.to_thread(readers.get, timeout=30)
         assert reader is not threading.current_thread()
-        await asyncio.to_thread(reader.join, 30)
+        await asyncio.to_thread(reader.join, HANG)
         assert not reader.is_alive()
         await clock.advance(.01)
         assert task.done() and await task
@@ -386,7 +386,7 @@ async def test_bound_slow_read_keeps_listener_available(monkeypatch):
     clock = StartupClock(monkeypatch)
     try:
         await start_serving(app)
-        assert await asyncio.to_thread(entered.wait, 30)
+        assert await asyncio.to_thread(entered.wait, HANG)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             assert (await client.get('/live')).json() == {'live': True}
         assert not h.task.done()
@@ -712,7 +712,7 @@ async def test_slow_regional_transport_keeps_listener_available(monkeypatch):
         clock = StartupClock(monkeypatch)
         try:
             await start_serving(app)
-            assert await asyncio.to_thread(enclave.entered.wait, 30)
+            assert await asyncio.to_thread(enclave.entered.wait, HANG)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://router') as client:
                 assert (await client.get('/live')).json() == {'live': True}
                 assert not h.task.done()

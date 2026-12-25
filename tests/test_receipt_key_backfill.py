@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.patience import HANG
 from trusted_router import receipt_key_backfill_cli
 from trusted_router.receipt_key_backfill_cli import BackfillDeadlineExceeded, run
 from trusted_router.receipt_keys import b64url_encode, receipt_attestation_sha256, receipt_kid
@@ -166,11 +167,9 @@ def test_backfill_rejects_unbounded_or_oversized_deadlines() -> None:
 
 
 def test_hard_deadline_interrupts_a_call_that_never_returns() -> None:
-    started = time.monotonic()
     with pytest.raises(BackfillDeadlineExceeded):
         with receipt_key_backfill_cli._hard_deadline(1):
-            time.sleep(30)
-    assert time.monotonic() - started < 10
+            time.sleep(HANG)
 
 
 def test_main_exits_with_deadline_code_and_restores_alarm(monkeypatch) -> None:

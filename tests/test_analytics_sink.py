@@ -91,19 +91,19 @@ def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
     The worker is blocked for the whole test; the producer still returns.
     """
     release = threading.Event()
+    returned: list[None] = []
 
     def hanging_transport(_payload: bytes) -> None:
-        release.wait(timeout=HANG)
+        if not release.wait(timeout=HANG):
+            returned.append(None)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, transport=hanging_transport
     )
     try:
-        started = time.perf_counter()
         for _ in range(50):
             sink.record_benchmark_sample(_sample())
-        elapsed = time.perf_counter() - started
-        assert elapsed < 0.5, f"producer blocked for {elapsed:.2f}s"
+        assert not returned, "the producer waited for the transport"
     finally:
         release.set()
         sink.close()

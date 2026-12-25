@@ -2370,7 +2370,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
 
     @app.on_event("shutdown")
     async def _during_drain() -> None:
-        assert await asyncio.to_thread(first_in_write.wait, 10.0)
+        assert await asyncio.to_thread(first_in_write.wait, HANG)
         seen_during_drain.append((release_first.is_set(), list(written)))
         shape_counts.SETTLES.add("other")
         release_first.set()

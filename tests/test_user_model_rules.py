@@ -268,24 +268,24 @@ async def test_async_resolve_is_bounded_by_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
-    import time
 
     from trusted_router.services import safe_egress
 
     monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 0.2)
     release = threading.Event()
+    gave_up: list[bool] = []
 
     def blackholed(*_args: Any, **_kwargs: Any) -> list[Any]:
-        release.wait(HANG)
+        if not release.wait(HANG):
+            gave_up.append(True)
         return []
 
     monkeypatch.setattr(socket, "getaddrinfo", blackholed)
-    started = time.monotonic()
     try:
         with pytest.raises(HTTPException) as captured:
             await aresolve_public_or_reject("blackhole.example")
         assert captured.value.status_code == 400
-        assert time.monotonic() - started < 2.0
+        assert not gave_up, "the answer waited for the resolver"
     finally:
         release.set()  # let the worker thread finish so the run stays clean
 

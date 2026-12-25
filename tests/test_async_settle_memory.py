@@ -823,11 +823,10 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
         writer.thread.start()
         writer.accept(row_for(env, body))
     assert entered.wait(HANG)
-    start = time.monotonic()
     try:
         with caplog.at_level(logging.INFO):
             writer.close()
-            assert time.monotonic() - start < .5
+            assert writer.thread.is_alive(), "close() waited for the stalled write"
             assert writer.lost == 1 and not writer.index
             release.set()
             writer.thread.join(HANG)

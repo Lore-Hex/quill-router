@@ -155,7 +155,7 @@ async def test_client_setup_keeps_listener_available(monkeypatch, setup):
             monkeypatch.setattr(h, "regional_attestation_resource", stalled)
         try:
             h.listener_started(app)
-            assert await asyncio.to_thread(entered.wait, 30)
+            assert await asyncio.to_thread(entered.wait, HANG)
             assert (await client.get("/live")).json() == {"live": True}
             assert not startup.task.done()
             assert worker_ids == [worker_ids[0]] and worker_ids[0] != threading.get_ident()
@@ -182,7 +182,7 @@ async def test_whole_setup_deadline_and_single_worker(monkeypatch):
     monkeypatch.setattr(h, "regional_attestation_resource", stalled)
     task = asyncio.create_task(operation(target, 50_000))
     try:
-        assert await asyncio.to_thread(entered.wait, 30)
+        assert await asyncio.to_thread(entered.wait, HANG)
         assert not task.done()
         await clock.advance(.049)
         assert not task.done()
@@ -196,7 +196,7 @@ async def test_whole_setup_deadline_and_single_worker(monkeypatch):
     finally:
         clock.resume()
         release.set()
-        assert await asyncio.to_thread(finished.wait, 30)
+        assert await asyncio.to_thread(finished.wait, HANG)
         assert await asyncio.to_thread(h._STARTUP_WORKER.acquire, timeout=30)
         h._STARTUP_WORKER.release()
 

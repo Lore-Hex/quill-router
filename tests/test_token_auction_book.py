@@ -14043,11 +14043,9 @@ def test_fill_instant_lock_timeout_raises_conflict_leaves_order_untouched_and_is
             try:
                 with monkeypatch.context() as mp:
                     mp.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 100)
-                    started = time.monotonic()
+                    # The lock is held until this returns, so the timeout ended it.
                     with pytest.raises(ConflictError, match="timed out waiting for locks"):
                         same_conn_book.fill_instant("ord-blocked")
-                    elapsed = time.monotonic() - started
-                assert elapsed < 2.0
             finally:
                 holder.rollback()
 

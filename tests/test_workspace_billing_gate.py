@@ -38,7 +38,7 @@ from trusted_router.workspace_billing_gate import (
 )
 
 WS = "ws-gate"
-LONG = 10.0
+LONG = HANG
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +47,28 @@ def a_new_request() -> None:
     forget_request_waits()
 
 
-def _until(predicate: Any, *, seconds: float = 5.0) -> None:
+class WaitClock:
+    """A gate clock that only waiting moves: a wait nobody ends lasts exactly
+    as long as it was allowed to, however busy the machine is."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        waiter = gate_module._Waiter
+
+        class Event(threading.Event):
+            def wait(event, timeout: float | None = None) -> bool:  # noqa: N805 - `self` is the clock
+                assert timeout is not None, "the gate never waits without a bound"
+                if not event.is_set():
+                    self.now += timeout
+                return event.is_set()
+
+        monkeypatch.setattr(gate_module, "_Waiter", lambda *, first: waiter(event=Event(), first=first))
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _until(predicate: Any, *, seconds: float = HANG) -> None:
     deadline = time.monotonic() + seconds
     while not predicate():
         assert time.monotonic() < deadline, "condition never became true"
@@ -196,7 +217,7 @@ def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter() -> None:
     elapsed = time.monotonic() - started
     assert token is None
     assert (passed.outcome, passed.held) == (TIMEOUT, False)
-    assert 0.04 <= passed.wait_seconds <= elapsed < 2.0
+    assert 0.04 <= passed.wait_seconds <= elapsed
     # The timed-out caller is gone from the queue: the holder's release finds
     # nobody to hand the slot to, and never grants it to a caller that left.
     assert (gate.holders(WS), gate.waiting(WS), gate.total_waiting()) == (1, 0, 0)
@@ -208,10 +229,9 @@ def test_no_wait_budget_means_no_wait() -> None:
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    started = time.monotonic()
     token, passed = _acquire(gate, wait_seconds=0.0)
     assert token is None and passed.outcome == NO_BUDGET and not passed.held
-    assert time.monotonic() - started < 0.5
+    assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 0
     gate.release(WS, holder, width=1)
 
@@ -228,11 +248,10 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     for thread in waiters:
         thread.start()
     _until(lambda: gate.waiting(WS) == 2)
-    started = time.monotonic()
     token, passed = _acquire(gate, max_waiters=2)
     assert token is None
     assert (passed.outcome, passed.held, passed.queued) == (WAITERS_FULL, False, 2)
-    assert time.monotonic() - started < 0.5
+    assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 2
     gate.release(WS, holder, width=1)
     done.set()
@@ -415,11 +434,9 @@ def test_a_nested_transaction_of_the_same_workspace_does_not_wait_for_itself() -
     gate = FifoKeyedGate()
     with _gated(gate) as outer:
         assert outer.outcome == FREE
-        started = time.monotonic()
         with _gated(gate) as inner:
-            assert (inner.outcome, inner.held) == (REENTRANT, False)
+            assert (inner.outcome, inner.held, inner.wait_seconds) == (REENTRANT, False, 0.0)
             assert gate.holders(WS) == 1
-        assert time.monotonic() - started < 0.5
         # The inner exit must not give the outer slot back.
         assert gate.holders(WS) == 1
     assert gate.subjects() == 0
@@ -443,22 +460,20 @@ def test_a_caller_that_times_out_still_runs_and_frees_nothing() -> None:
     assert gate.subjects() == 0
 
 
-def test_the_budget_caps_the_wait() -> None:
-    gate = FifoKeyedGate()
+def test_the_budget_caps_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = FifoKeyedGate(clock=WaitClock(monkeypatch))
     with _gated(gate):
         result = []
 
         def short_budget() -> None:
-            started = time.monotonic()
             with _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
-                result.append((passed.outcome, time.monotonic() - started))
+                result.append((passed.outcome, passed.wait_seconds))
 
         thread = threading.Thread(target=short_budget)
         thread.start()
         thread.join(timeout=HANG)
-    (outcome, waited), = result
-    # A quarter of the 200 ms it had left, not the ten configured seconds.
-    assert outcome == TIMEOUT and 0.04 <= waited < 2.0
+    # A quarter of the 200 ms it had left, not the configured wait.
+    assert result == [(TIMEOUT, pytest.approx(0.05))]
 
 
 def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
@@ -524,25 +539,22 @@ def test_a_failure_to_write_the_line_never_stops_the_transaction(
     assert (gate.holders(WS), gate.waiting(WS), gate.subjects()) == (0, 0, 0)
 
 
-def test_one_requests_waits_add_up_to_at_most_the_configured_bound() -> None:
-    gate = FifoKeyedGate()
+def test_one_requests_waits_add_up_to_at_most_the_configured_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = WaitClock(monkeypatch)
+    gate = FifoKeyedGate(clock=clock)
     holder, _ = _acquire(gate)
     assert holder is not None
-    began = time.monotonic()
     # First transaction of the request: its budget allows 50 ms (a quarter).
     with _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
-        assert one.outcome == TIMEOUT and 0.04 <= one.wait_seconds < 0.15
+        assert (one.outcome, one.wait_seconds) == (TIMEOUT, pytest.approx(0.05))
     # Second: a large budget, but the request has 150 ms of waits left.
     with _gated(gate, wait_seconds=0.2) as two:
-        assert two.outcome == TIMEOUT and 0.1 <= two.wait_seconds < 0.19
+        assert (two.outcome, two.wait_seconds) == (TIMEOUT, pytest.approx(0.15))
     # Third and later: nothing left, so no wait at all, however large the budget.
     for _ in range(3):
-        started = time.monotonic()
         with _gated(gate, wait_seconds=0.2) as more:
             assert (more.outcome, more.held, more.wait_seconds) == (ALLOWANCE_SPENT, False, 0.0)
-        assert time.monotonic() - started < 0.05
-    assert one.wait_seconds + two.wait_seconds <= 0.2 + 0.03
-    assert time.monotonic() - began < 0.6
+    assert clock.now == pytest.approx(0.2)
     # A free slot is still taken at once: the allowance limits waiting only.
     gate.release(WS, holder, width=1)
     with _gated(gate, wait_seconds=0.2) as free:
@@ -552,7 +564,7 @@ def test_one_requests_waits_add_up_to_at_most_the_configured_bound() -> None:
 def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate = FifoKeyedGate()
+    gate = FifoKeyedGate(clock=WaitClock(monkeypatch))
     holder, _ = _acquire(gate)
     assert holder is not None
     with _gated(gate, wait_seconds=0.05) as spent:

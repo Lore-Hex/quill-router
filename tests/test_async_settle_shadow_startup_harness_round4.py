@@ -172,7 +172,7 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
     monkeypatch.setattr(module, "ORIGINAL_READ_SECONDS", 0.05)
     task = asyncio.create_task(h.run(descriptor(), manifest()))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, HANG)
         await asyncio.wait_for(asyncio.shield(task), 0.5)
         assert not h.admission.ready and not h.ready_raw
         assert len(calls) == 1
@@ -221,7 +221,7 @@ async def test_resolver_lock_blocks_listener_task(monkeypatch):
     resolver._state_lock.acquire()
     module.listener_started(app)
     try:
-        assert await asyncio.to_thread(entered.wait, 30), "resolver did not reach the held lock"
+        assert await asyncio.to_thread(entered.wait, HANG), "resolver did not reach the held lock"
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://test"
         ) as client:

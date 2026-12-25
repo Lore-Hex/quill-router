@@ -57,7 +57,7 @@ def test_settle_sheds_above_per_key_limit_and_completion_restores_capacity(
             asyncio.create_task(gateway.settle_gateway(_request(), body, settings))
             for _ in range(limit)
         ]
-        assert await asyncio.to_thread(all_started.wait, 5)
+        assert await asyncio.to_thread(all_started.wait, HANG)
 
         try:
             with pytest.raises(HTTPException) as raised:

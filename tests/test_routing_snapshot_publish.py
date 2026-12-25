@@ -412,11 +412,10 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     first = threading.Thread(target=lambda: results.append(publisher.current()))
     first.start()
     assert entered.wait(HANG)
-    # A second poll does not wait on the lock: 503 compiling, come back soon.
-    started = time.monotonic()
+    # A second poll does not wait on the lock, which is held until `release`:
+    # 503 compiling, come back soon.
     with pytest.raises(SnapshotUnavailable) as busy:
         publisher.current()
-    assert time.monotonic() - started < 1.0
     assert busy.value.status == "compiling"
     assert busy.value.retry_after == publisher_module.COMPILING_RETRY_SECONDS
     app = _app(settings)
@@ -654,19 +653,16 @@ def test_the_live_compile_runs_in_a_worker_within_budget(key) -> None:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         return usage.ru_utime + usage.ru_stime
 
-    started, cpu, worker_cpu = time.monotonic(), time.process_time(), children_cpu()
+    cpu, worker_cpu = time.process_time(), children_cpu()
     publication = publisher.current()
-    elapsed = time.monotonic() - started
     own_cpu, worker_cpu = time.process_time() - cpu, children_cpu() - worker_cpu
     assert len(publication.body) > 1_000_000
-    # About 3 to 6 s end to end on development machines (the worker's import
-    # and compile); the bound catches a runaway, not a slow host.
-    assert elapsed < 120
+    # About 3 to 6 s of processor time (the worker's import and compile); the
+    # bound catches a runaway, and a busy host does not stretch it.
+    assert worker_cpu < 120
     # The compile's CPU is the worker's; this process parses, checks and signs.
     assert own_cpu < worker_cpu, (own_cpu, worker_cpu)
-    started = time.monotonic()
     assert publisher.current() is publication and publisher.compiles == 1
-    assert time.monotonic() - started < 1.0
 
 
 def test_the_publisher_module_holds_no_settings_knob_for_the_window() -> None:

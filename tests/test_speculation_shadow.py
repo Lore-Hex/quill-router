@@ -179,17 +179,18 @@ def test_submit_does_not_wait_for_worker_io():
     store = ReferenceStore()
     entered = threading.Event()
     release = threading.Event()
+    gave_up = []
     def blocked():
         entered.set()
-        release.wait(0.5)
+        if not release.wait(HANG):
+            gave_up.append(True)
     store.ready = blocked
     dispatcher = shadow.Dispatcher(store, "p")
     dispatcher.start()
     try:
         assert entered.wait(HANG)
-        start = time.monotonic()
         dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-        assert time.monotonic() - start < 0.1
+        assert not gave_up, "the submit waited for the worker"
     finally:
         release.set()
         dispatcher.close()
