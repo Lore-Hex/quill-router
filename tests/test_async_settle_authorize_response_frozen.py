@@ -30,7 +30,8 @@ from trusted_router.services import async_settle
 
 def responses(monkeypatch, *, headers, has_signer, enabled, replay, eligible):
     """(this commit's response, the frozen one's with the one reviewed change)."""
-    for name in [name for name in os.environ if name.startswith('TR_ASYNC_SETTLE_')]:
+    # Settings reads every TR_ name, in either case.
+    for name in [name for name in os.environ if name.upper().startswith('TR_')]:
         monkeypatch.delenv(name)
     monkeypatch.setattr(gateway, '_BROADCAST_EMPTY_CACHE', OrderedDict())
     _, db, key = _seed_typed_gateway_store()
