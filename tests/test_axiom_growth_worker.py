@@ -1020,6 +1020,25 @@ def test_an_older_sign_up_does_not_borrow_from_a_different_visit():
     assert (journey['first_referrer_domain'], journey['first_creative_id']) == ('', '')
 
 
+@pytest.mark.parametrize('stored, kept', [
+    ({'first_utm_campaign': 'launch'}, {'utm_campaign': 'spring'}),
+    ({'first_utm_campaign': 'launch'}, {}),
+    ({}, {'utm_campaign': 'launch'}),
+    # An ordinary Google visit, then a Google ad.
+    ({}, {'utm_source': 'google', 'utm_medium': 'paid_search'}),
+    # Two campaigns that are both hidden are not known to be the same one.
+    ({'first_utm_campaign': 'launch|a'}, {'utm_campaign': 'launch|b'}),
+])
+def test_an_older_sign_up_needs_the_same_source_medium_and_campaign(stored, kept):
+    visit = {'utm_source': 'www.google.com', 'utm_medium': 'referral', 'utm_campaign': '',
+             'referer_host': 'www.google.com', **kept}
+    journey = _journey_with_a_kept_visit(visit, **{
+        'first_utm_source': 'www.google.com', 'first_utm_medium': 'referral', **stored})
+    assert (journey['first_source'], journey['first_medium']) == ('google', 'referral')
+    assert (journey['first_creative_id'], journey['first_landing_path'], journey['first_referrer_domain']) == (
+        '', '(unknown)', '')
+
+
 def test_an_older_sign_up_is_completed_from_its_own_first_visit():
     google = {'utm_source': 'www.google.com', 'referer_host': 'www.google.com', 'utm_campaign': 'launch',
               'creative_id': 'message-a', 'landing_path': '/vibe-coders'}

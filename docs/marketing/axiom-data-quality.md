@@ -25,7 +25,7 @@ For a new signup without any pre-auth touch, `first_touch_basis` explicitly says
 direct visit. Existing direct history is not relabeled without evidence.
 When a sign-up stored its first touch, the journey reports only that. The
 earliest retained event may be a later visit, so it completes an older row's
-missing referrer, ad or landing only when its source and campaign match.
+missing referrer, ad or landing only when source, medium and campaign match.
 
 OAuth carries an encrypted attribution snapshot in a short-lived HttpOnly
 cookie, authenticated against the specific validated OAuth state. No campaign

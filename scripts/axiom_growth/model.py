@@ -507,15 +507,19 @@ def build_journeys(events, daily, end):
         # The earliest event we kept may be a later visit, so it may only fill
         # gaps in the first touch when it is that touch. A stored cookie has no
         # gaps: a direct visit really has no referrer or campaign. Older rows
-        # stored the source and campaign, but not always the referrer or ad.
+        # stored the source, medium and campaign, but not always the referrer or ad.
         referrer = domain(acquisition.get('first_referrer_domain'))
         fallback = first
         if touch_basis == 'stored_cookie':
             fallback = {}
         elif touch_basis == 'stored_first_touch':
-            stored = canonical_source(acquisition['first_utm_source'], referrer), acquisition.get('first_utm_campaign') or ''
-            kept = canonical_source(first.get('utm_source'), first.get('referrer_domain')), first.get('utm_campaign') or ''
-            fallback = first if stored == kept else {}
+            stored = (canonical_source(acquisition['first_utm_source'], referrer),
+                      acquisition.get('first_utm_medium') or '', acquisition.get('first_utm_campaign') or '')
+            kept = (canonical_source(first.get('utm_source'), first.get('referrer_domain')),
+                    first.get('utm_medium') or '', first.get('utm_campaign') or '')
+            # Different hidden labels read the same, so they never show a match.
+            if stored != kept or '(redacted)' in stored:
+                fallback = {}
         if not referrer and touch_basis != 'stored_cookie':
             referrer = next(
                 (domain(r.get('first_referrer_domain')) for r in group if domain(r.get('first_referrer_domain'))),
