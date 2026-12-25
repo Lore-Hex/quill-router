@@ -17,10 +17,10 @@ named four. The fifth is on the settle queue, which that test does not use.
 | Index | Key | What each request does to it | Who reads it |
 |---|---|---|---|
 | `tr_generation_by_terminal_at` | the end, newest first, with the whole payload | one row, as large as the generation's own | the delivery check, twice an hour, the newest 5,000 (`clickhouse/verify_spanner_delivery.py`) |
-| `tr_reservation_by_expiry` | settled, expiry | one row at the authorize. The settle takes it out and writes another | the reaper, the scan for expired leased requests, and four tools, all for `settled = false` |
-| `tr_reservation_by_terminal` | settled, the end, with three amounts | one row | the overrun rollup, once an hour, the last two hours whole (`clickhouse/rollup_reservation_overruns.py`), and a query in `docs/runbook.md` |
-| `tr_settle_outbox_unresolved` | when the intent was made | one row, taken out when the intent is done. None for a settle that the edge answers | the drain's health, every second or two, and the page for an old backlog |
-| `tr_lease_winners_by_work` | when a pack's work was done | a pack's row, moved once. A pack holds many requests | the sweep over packs that wait, a closed lease's retirement, and the comparison of records |
+| `tr_reservation_by_expiry` | settled, expiry | one row at the authorize, moved by each heartbeat that puts the expiry off. The settle takes it out and writes another | the reaper, the scan for expired leased requests, the counts of open holds, and tools, all for `settled = false` (section 3) |
+| `tr_reservation_by_terminal` | settled, the end, with two amounts and the hold's kind | one row | the overrun rollup, once an hour, the last two hours whole (`clickhouse/rollup_reservation_overruns.py`), the count of a backfill (`scripts/backfill_reservation_terminal_at.py`), and the query for a burst of reaps in `docs/runbook.md` |
+| `tr_settle_outbox_unresolved` | when the intent was made | one row for a settle that is written down first and booked after, taken out when it is booked. None for a marked settle, whoever answers it, and none for one that is booked in the commit that writes it | the drain's health, every second or two, the shadow's observation, and queries in `docs/runbook.md` and `docs/runbooks/region-out.md` |
+| `tr_lease_winners_by_work` | when a pack's work was done | a pack's row, moved once. A pack holds many requests | the sweep over packs that wait, a closed lease's retirement, the comparison of records, and queries in `docs/runbooks/fastpath-deploy.md` and `docs/runbooks/fastpath-key-rotation.md` |
 
 Two things are paid for that nobody uses:
 
@@ -90,28 +90,47 @@ filtered. The settle then takes a row out and writes none.
   `fastpathctl lease-id-backfill` walks first. The computed expiry of an open row
   without one is therefore the latest time there is, so that no open row is left
   out.
-- The statements to change: the reaper's two and the leased scan's one
+- Those that name the index: the reaper's two and the leased scan's one
   (`storage_gcp_authorize.py`), the four of the backfill
   (`fastpath/internal/store/backfill.go`), the identity check's
   (`fastpath/internal/store/identity.go`), `scripts/consolidate_starter_credit.py`,
-  and the runbook's query.
+  and the queries in `docs/runbook.md` and `fast-admission-messages.md`.
+- **Those that do not name it, and need it all the same.** They ask for
+  `settled = false` of a workspace, a key or everyone, and this is the one index
+  that spares them the whole table: the counts of open holds and the repairs in
+  `storage_gcp_counter_reconcile.py`, which a check runs daily, the two reshards of a
+  workspace's credit and of a key (`storage_gcp_credit_shard_admin.py`,
+  `storage_gcp_key_shard_admin.py`), whose second count is inside the transaction
+  that writes, `scripts/provision_fastpath_p1_workspace.py` and
+  `scripts/backfill_reservation_terminal_at.py`. With the old index gone and nothing
+  changed here, each would read thirty days of reservations, and a reshard would
+  lock them. Each names the new index and says `open_shard IS NOT NULL` first. A test
+  then refuses a statement on `tr_reservation` that asks for open rows by neither a
+  key nor an index's name.
 - The backfill's cursor goes on from an expiry and an id. Over 16 places it goes
   through them one after the other, and its cursor names the place too.
 
-**3. `tr_reservation_by_terminal`.** Its one regular reader does not grow with the
-load either: it reads two whole hours of reservations, once an hour. At 5,000 a second
-that is 36 million rows a run. A shard would mend the writes and leave that. The
-rollup compares what a settle cost with what was held for it. If the settle's event
-to ClickHouse carried the hold, the rollup would be a query there, and this index
-could go. Its event does not carry it today. So the order is: the event first, then
-the rollup, then the runbook's query, then the index goes and none takes its place.
+**3. `tr_reservation_by_terminal`** becomes `(end_shard, terminal_at)` with the same
+three columns stored, null filtered as now. The rollup and the count want sums and
+no order, so the shards are simply all read. The runbook's query joins the same way.
+
+That mends the writes and leaves another limit: the rollup reads two whole hours of
+reservations, once an hour, which at 5,000 a second is 36 million rows a run. To
+do without the index is no way out as things are. What ClickHouse has of a settle
+does not carry its hold or its end. A refund and a reap send it nothing, and the
+rollup counts both, by the hour of the end. The runbook looks for the reaps
+themselves. So the rollup's own work is a question for the rollup, to be answered
+before that rate and apart from this one.
 
 **4. `tr_settle_outbox_unresolved`** becomes `(queue_shard, unresolved_at)` with the
 same two columns stored. The shard is there already. Its readers want the oldest
-first, up to a limit, or a span of time, so they take the union. Settles that the
-edge answers leave no intent (step 11 of `fast-admission-terminals.md`, section 8),
-so once that step is at all of them this index gets far fewer rows. It is looked at
-again then.
+first, up to a limit, or a span of time, so they take the union.
+`storage_gcp_shadow_observation.py` holds the same statement a second time and
+refuses any other, so both change together. Marked settles write nothing here
+already, so step 11 of `fast-admission-terminals.md` takes nothing off it. What
+writes here are settles without a mark: those that the asynchronous wire accepts
+and the drain books, leased requests that are not streams, which no step marks yet,
+and settles whose one commit did not go through.
 
 **5. `tr_lease_winners_by_work`** comes last. It has the fewest writes, and only its
 finished half is in one place: packs that wait all have an empty time and lie by
@@ -125,19 +144,28 @@ comparison. That needs the models to be read again and a full review.
 ## 4. The order of one change
 
 1. The columns and the new index are added by the script that made the old one, and
-   the deploy waits until the index can be read (`wait_index_read_write`). No running
+   the deploy waits until the index can be read, as `migrate_typed_counters.sh` does
+   (`wait_index_read_write`; two of the scripts have no such wait yet). No running
    code reads it. From here on both indexes are written.
 2. The readers move to the new index. A test on the emulator holds the old and the
    new statement to the same rows in the same order, with equal times, empty times
    and more rows than the limit in one shard. The emulator reads a null filtered
    index on such columns only with a hint of its own, so the plan of each statement is
    looked at in production too, before the readers move.
-3. The old index is dropped by a script of its own, once nothing that can still run
-   names it. A statement that names an index that is gone fails. That is every
-   serving revision, the one a deploy would go back to, every pinned node release
-   and its tools, and the jobs on the ClickHouse nodes.
+3. The script of step 1 stops making the old index, and waiting for it. Every deploy
+   runs those scripts, and each makes what it does not find: an index that was
+   dropped first would be made and filled again by the next deploy. The expected
+   schema (`tests/conformance/spanner_ddl.py`, `fastpath/schema/fastpath.sql`) loses
+   it in the same change, and the nightly comparison with production is told of the
+   one index that is still there.
+4. The old index is dropped by a script of its own, once that change runs in every
+   region and nothing that can still run names the index. A statement that names an
+   index that is gone fails, and one that needed it unnamed reads the whole table.
+   That is every serving revision, the one a deploy would go back to, the settle
+   drain, which is a service of its own and is deployed last, every pinned node
+   release and its tools, the jobs on the ClickHouse nodes, and the runbooks.
 
-The way back is the release before, up to step 3. After it the old index has to be
+The way back is the release before, up to step 4. After it the old index has to be
 made again, which takes as long as the filling did.
 
 At most one of these is under way at a time, and none while a size of a step is
@@ -150,10 +178,8 @@ latencies that are read there.
 - **After step 12, the first and the second.** They pay for themselves at any load:
   less is written and less is kept. They also take away the two busiest of the five
   places.
-- **The third's event** can be added with any change of that event.
-- **The fourth** is looked at once the edge answers every settle.
-- **The fifth**, and a larger number of shards, wait for the sign of section 1. A
-  daily look at that list costs one small read, and a `MOVING_HOT_SPOT` in it can
-  page.
+- **The third, the fourth and the fifth**, and a larger number of shards, wait for the
+  sign of section 1. A daily look at that list costs one small read, and a
+  `MOVING_HOT_SPOT` in it can page.
 
 Each asks for a yes of its own before its first statement is run.
