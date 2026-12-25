@@ -2963,7 +2963,10 @@ with S the start and E the end:
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. No `gap` page is
+   project or subscription. This is us-central1's settle log, the only one that
+   nodes write today. Each region with nodes has its own: another's is read in
+   the same way, with `auditor-REGION` in the query and `--region REGION`, and
+   each has to pass. No `gap` page is
    open, and none of `a record the auditor
    cannot read`, `a record the auditor cannot apply` and `a record of a lease
    the store does not have`: a day or a size with one waits until that lease is
