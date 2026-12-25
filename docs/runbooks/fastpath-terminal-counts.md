@@ -365,7 +365,7 @@ between lines) and never includes `arrived`.
 entries whose admission hours start at least 60 seconds after `S` (the clock
 error it allows) and before `E`, so with `S` on the hour the first hour it
 counts is the next one, to check a step 12 size's thousand owner verdicts and
-ten held-back compared.
+ten held-back compared (with `--tenth` a hundred and none).
 
 The four from `other_sequence` to `not_asked` are no differences, but step 12's
 gate asks what became of the stream of each, so each has a line of its own,

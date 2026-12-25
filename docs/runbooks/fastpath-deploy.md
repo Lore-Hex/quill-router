@@ -2027,8 +2027,8 @@ Before deploying:
   gate is read in the window of step 12's last size, which marks every
   workspace that it can (`docs/design/fast-admission-terminals.md`, sections 8
   and 8.1), if step 13's code and route at weight `100` are live before that
-  size starts; otherwise it takes a window of its own after it. A tenth does not
-  satisfy step 13's gate.
+  size starts; otherwise it takes a window of its own after it. A tenth or a half
+  does not satisfy step 13's gate.
 
 After deploying:
 
@@ -2199,7 +2199,7 @@ What is left out of it, for this route:
 
 The comparison's window for step 14 is one at weight `100` in which step 12 marks
 every workspace that it can, from its start on: within step 12's last size, or
-after it. A tenth is not enough, however busy. The synthetic
+after it. A tenth or a half is not enough, however busy. The synthetic
 match, the calendar and the faults have passed on the releases it runs, and
 one that changes the path compared starts them and the window again
 (`docs/design/fast-admission-terminals.md`, section 8.1).
@@ -4264,8 +4264,8 @@ its settles marked; any non-zero percent requires
    `TR_FASTPATH_SETTLE_FOLLOWUPS=true`, and `TR_FASTPATH_EDGE_SETTLES=true` are
    on in every region. Step 8's settle marks already cover any workspace to be
    second-marked (or are at 100 percent before any non-zero heartbeat mark
-   percent). Step 11 (Go answering settles across a tenth and then
-   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and both its sizes closed
+   percent). Step 11 (Go answering settles, up to all of them, with
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and each of its sizes closed
    off) is live and complete before the first second mark (design
    section 8). The control-plane alert `heartbeat_divergence` in
    `infra/fastpath_control_plane_alerts.tf` is applied so both
@@ -4304,7 +4304,7 @@ its settles marked; any non-zero percent requires
    - the synthetic match has passed on the releases being gated (the corpus,
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
-   - step 11 is live and its second size is closed off;
+   - step 11 is live and its size of all is closed off;
    - a gate of `heartbeat_rules`, a window of four hours or more or a whole day,
      begun at the S of step 11's size of all or later (never while step 11 is
      still off), has passed under
@@ -4340,7 +4340,7 @@ that one. One that has too few after a day gets a later S: a process says its
 hundredth for the last 28 hours of admission alone, and `comparison_day.py`
 refuses a longer size. But a tenth with a hundred verdicts or more in its day is
 read with `--size --tenth`, which asks for no more than those and for none of its
-hundredth. The next size is then a half, and not all.
+hundredth. The next size is then a half, and not all, and is read without `--tenth`.
 
 A size is closed off, each before the next one begins and that of all before
 step 14, once its `[S, E)` has passed every step of "Closing off a heartbeat gate
@@ -4466,7 +4466,8 @@ unchanged until close-off finishes).
    held-back heartbeats from streams admitted in UTC hours starting at least 60
    seconds after S and before E (`[S + 60s, E)`, the clock-skew guard, so with
    S at 11:00 UTC the first credited hour is 12:00) were compared strictly
-   within `[S, E)` (`held_back_compared >= 10`).
+   within `[S, E)` (`held_back_compared >= 10`). With `--tenth`, which is for a
+   tenth with too few alone, it asks for 100 and for none of the hundredth.
 
 3. **Check every stream counted apart ended in its lease's books in time.**
    `apart.txt` names each stream with a heartbeat that ended `no_verdict`,

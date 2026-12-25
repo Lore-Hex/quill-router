@@ -56,8 +56,8 @@ in either order, and a switch can move between them at any time.
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
-    gate and, since 2026-12-18, two for each step that cuts over: a day for a
-    tenth, and one for everyone (§8). From step 11 on a window
+    gate and, since 2026-12-18, one for each size of a step that cuts over
+    (§8). From step 11 on a window
     of the standing comparison takes the place of each day (§8.1). Until
     2026-12-12 it was real growth alone, a week at each, with a load test only
     before a customer who would triple our traffic.
@@ -2077,7 +2077,7 @@ busy hour to show it.
   it can happen.
 - **Too slow:** a backlog at the auditor or the stager, a database near its
   CPU alarm. That is capacity, not a difference between two sides, and the
-  sizes are for it: a tenth and then all, each under §4.6's pages
+  sizes are for it: a tenth, a half where the tenth has too few, and all, each under §4.6's pages
   and the 5xx gate, each with its way back. The generator that exists
   (`fastpath/cmd/loadgen`) still loads the front doors, the owner and the
   auditor under the watch (`docs/runbooks/fastpath-watch.md`). It brings
@@ -2174,7 +2174,7 @@ its own:
   the code that is compared, as the gate names it; for a comparison at the edge,
   the route's weight is 100; the marks that the gate needs are on, which for
   step 13's comparison at the edge is step 12 marking every workspace that it
-  can, however busy a tenth is (step 12's own gate is read before its first
+  can, however busy a tenth or a half is (step 12's own gate is read before its first
   mark); the cause of the last difference is mended there; and, for a size, the
   size began.
 - **It is long enough** once it has four hours in a row and the numbers that a

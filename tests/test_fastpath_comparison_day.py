@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -120,13 +122,13 @@ def _served(
     return [*lines, _line(END + MINUTE, process, of=of, instance=instance, held_back=held_back, same=had + got, **more)]
 
 
-def _served_for(lines: Sequence[str], of: str = "heartbeat") -> dict[str, list[int]]:
-    """Build platform serving records matching the valid in-day totals lines."""
+def _served_for(lines: Sequence[str], of: str = "heartbeat", end: int = END) -> dict[str, list[int]]:
+    """Build platform serving records matching the valid totals lines before the end."""
     parsed = comparison_day.read(lines, of)
     records: dict[str, list[int]] = defaultdict(list)
     for said in parsed.totals.values():
         for line in said:
-            if START <= line.at < END:
+            if START <= line.at < end:
                 records[line.instance].append(line.at)
     return dict(records)
 
@@ -3316,78 +3318,67 @@ def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> No
     assert any(f"more settle words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
 
 
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
-def test_a_size_is_four_hours_or_more(of: str, capsys: pytest.CaptureFixture[str]) -> None:
-    lines = _settle_size() if of == "settle" else _hb_size_lines()
-    with pytest.raises(ValueError, match="a size's window is four hours or more"):
-        _judge(lines, of, START, START + 4 * HOUR - 1, _served_for(lines, of), size=True)
-    words = ["--of", of, "--size", "--served", "served.txt", "--start", _iso(START)]
-    words += ["--passes", "passes.log"] if of == "settle" else []
-    with pytest.raises(SystemExit) as refused:
-        comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - 1)])
-    assert refused.value.code == 2
-    assert "a size's window is four hours or more" in capsys.readouterr().err
-
-
-def _hb_size_as_a_command(tmp_path: Path, end: int) -> int:
-    lines = _hb_size_lines(end=end)
-    log = tmp_path / "hb_rules.txt"
-    log.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
-    served = _write_served(tmp_path / "hb_served.txt", _served_for(lines, "heartbeat"))
-    return comparison_day.main([
-        "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(end), "--served", str(served), str(log),
-    ])
-
-
-@pytest.mark.parametrize("length", [4 * HOUR, DAY])
-def test_a_size_of_heartbeats_counts_from_four_hours_to_a_day(
-    length: int, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
+def _size(of: str, length: int, served: int = 1000, held: int = 10, **more: Any) -> dict[str, Any]:
+    """A size of that length, as the function reads it."""
     end = START + length
-    lines = _hb_size_lines(end=end)
-    found, _ = _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
-    assert found["counts"], found
-    assert _hb_size_as_a_command(tmp_path, end) == 0
-    assert json.loads(capsys.readouterr().out)["counts"]
-
-
-def test_a_size_of_heartbeats_is_a_day_at_most(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """A process keeps its held-back ones for 28 hours of admission, so a longer
-    size would lose the first of them and count too few."""
-    end = START + DAY + 1
-    lines = _hb_size_lines(end=end)
-    with pytest.raises(ValueError, match="a size of heartbeats is a day at most"):
-        _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
-    with pytest.raises(SystemExit) as refused:
-        _hb_size_as_a_command(tmp_path, end)
-    assert refused.value.code == 2
-    assert "a size of heartbeats is a day at most" in capsys.readouterr().err
-
-
-def _a_tenth(of: str, served: int, end: int = START + DAY, **more: Any) -> dict[str, Any]:
-    """A size without one compared of its hundredth, read as a tenth."""
-    lines = (_settle_size(answered=served, held=0, end=end) if of == "settle"
-             else _hb_size_lines(end=end, served_delta=served, held_same_delta=0))
-    passes = {"passes": _passes_for(lines, "settle")} if of == "settle" else {}
-    found, _ = _judge(lines, of, START, end, _served_for(lines, of), size=True, **{"tenth": True, **passes, **more})
+    lines = _size_lines(of, end, served, held)
+    passes = {"passes": _passes_for(lines, of)} if of == "settle" else {}
+    found, _ = _judge(lines, of, START, end, _served_for(lines, of, end), size=True, **passes, **more)
     return found
 
 
+def _size_lines(of: str, end: int, served: int, held: int) -> list[str]:
+    return (_settle_size(answered=served, held=held, end=end) if of == "settle"
+            else _hb_size_lines(end=end, served_delta=served, held_same_delta=held))
+
+
+def _window(of: str, length: int, *words: str) -> str | None:
+    """Why the command refuses a window, or none. It reads no file before that."""
+    said = io.StringIO()
+    argv = ["--of", of, "--size", *words, "--start", _iso(START), "--end", _iso(START + length), "--served", "no.txt"]
+    with contextlib.redirect_stderr(said), pytest.raises(SystemExit) as refused:
+        comparison_day.main([*argv, "--passes", "no.log"] if of == "settle" else argv)
+    assert refused.value.code == 2
+    told = said.getvalue().rsplit("error: ", 1)[1].strip()
+    return None if "no.txt" in told else told
+
+
+SHORT, LONG, EARLY = (
+    "a size's window is four hours or more", "a size of heartbeats is a day at most", "a tenth with too few has run a day or more")
+
+
+@pytest.mark.parametrize(("of", "length", "tenth", "fault"), [
+    ("settle", 4 * HOUR - 1, False, SHORT), ("heartbeat", 4 * HOUR - 1, False, SHORT),
+    ("settle", 4 * HOUR, False, None), ("heartbeat", 4 * HOUR, False, None),
+    ("settle", 2 * DAY, False, None), ("heartbeat", DAY, False, None), ("heartbeat", DAY + 1, False, LONG),
+    ("settle", DAY - 1, True, EARLY), ("heartbeat", DAY - 1, True, EARLY),
+    ("settle", DAY, True, None), ("heartbeat", DAY, True, None),
+    ("settle", 2 * DAY, True, None), ("heartbeat", DAY + 1, True, LONG),
+])
+def test_a_sizes_window(of: str, length: int, tenth: bool, fault: str | None) -> None:
+    """Four hours or more; for heartbeats a day at most, since a process keeps its
+    held-back ones for 28 hours of admission and a longer size would lose the first
+    of them, while the edge counts its settles without their hour; and for a tenth
+    with too few a day or more. The function and the command say the same."""
+    assert _window(of, length, *(["--tenth"] if tenth else [])) == fault
+    if fault is None:
+        found = _size(of, length, tenth=tenth)
+        assert found["whole"] and found["counts"] and found["tenth"] is tenth, found
+        assert (found["served"], found["held_back_compared"]) == (1000, 10)
+    else:
+        with pytest.raises(ValueError, match=re.escape(fault)):
+            _size(of, length, tenth=tenth)
+
+
 @pytest.mark.parametrize("of", ["settle", "heartbeat"])
-def test_a_tenth_with_too_few_counts_after_a_day_with_a_hundred(of: str) -> None:
-    found = _a_tenth(of, 100)
-    assert found["whole"] and found["counts"] and found["tenth"], found
+def test_a_tenth_with_too_few_counts_with_a_hundred(of: str) -> None:
+    found = _size(of, DAY, served=100, held=0, tenth=True)
+    assert found["whole"] and found["counts"], found
     assert (found["served"], found["served_least"]) == (100, 100)
     assert (found["held_back_compared"], found["held_back_least"]) == (0, 0)
-    assert not _a_tenth(of, 99)["counts"]
-    # The same window is no size by itself.
-    assert not _a_tenth(of, 1000, tenth=False)["counts"]
-
-
-@pytest.mark.parametrize("of", ["settle", "heartbeat"])
-def test_a_tenth_with_too_few_has_run_a_day(of: str) -> None:
-    with pytest.raises(ValueError, match="a tenth with too few has run a day or more"):
-        _a_tenth(of, 100, START + DAY - 1)
+    assert not _size(of, DAY, served=99, held=0, tenth=True)["counts"]
+    # As any other size it needs the thousand, and the ten of its hundredth.
+    assert not _size(of, DAY, served=100, held=10)["counts"] and not _size(of, DAY, held=0)["counts"]
 
 
 def test_a_wrong_end_fails_a_tenth() -> None:
@@ -3398,43 +3389,31 @@ def test_a_wrong_end_fails_a_tenth() -> None:
     assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"], found
 
 
-def test_only_a_size_is_a_tenth() -> None:
+def test_only_a_size_is_a_tenth(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(ValueError, match="--tenth is for a size"):
         comparison_day.day([], "heartbeat", START, START + DAY, {}, tenth=True)
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main(["--of", "heartbeat", "--tenth", "--start", _iso(START), "--served", "no.txt"])
+    assert refused.value.code == 2 and "--tenth is for a size" in capsys.readouterr().err
 
 
-def test_the_command_reads_a_tenth(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+def test_the_command_reads_a_tenth(of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     end = START + DAY
-    lines = _hb_size_lines(end=end, served_delta=100, held_same_delta=0)
-    log = tmp_path / "hb_rules.txt"
-    log.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
-    served = _write_served(tmp_path / "hb_served.txt", _served_for(lines, "heartbeat"))
-
-    def read(*words: str, last: int = end) -> int:
-        return comparison_day.main(["--of", "heartbeat", *words, "--start", _iso(START), "--end", _iso(last),
-                                    "--served", str(served), str(log)])
-
-    assert read("--size", "--tenth") == 0
+    lines = _size_lines(of, end, 100, 0)
+    log = tmp_path / "totals.log"
+    log.write_text("".join(_gone_on(lines, of, end)), encoding="utf-8")
+    argv = ["--of", of, "--size", "--start", _iso(START), "--end", _iso(end),
+            "--served", str(_write_served(tmp_path / "served.txt", _served_for(lines, of)))]
+    if of == "settle":
+        passes = tmp_path / "passes.log"
+        passes.write_text("".join(_pass_line(said, seen.began, at) for said, seen in _passes_for(lines, of).items()
+                                  for at in seen.at), encoding="utf-8")
+        argv += ["--passes", str(passes)]
+    assert comparison_day.main([*argv, "--tenth", str(log)]) == 0
     assert json.loads(capsys.readouterr().out)["tenth"] is True
-    assert read("--size") == 1
+    assert comparison_day.main([*argv, str(log)]) == 1
     assert json.loads(capsys.readouterr().out)["tenth"] is False
-    for words, last, said in (
-        (("--tenth",), end, "--tenth is for a size"),
-        (("--size", "--tenth"), end - 1, "a tenth with too few has run a day or more"),
-    ):
-        with pytest.raises(SystemExit) as refused:
-            read(*words, last=last)
-        assert refused.value.code == 2 and said in capsys.readouterr().err
-
-
-def test_a_size_of_settles_may_be_longer_than_a_day() -> None:
-    """The edge counts its held-back settles without their hour, and loses none."""
-    end = START + 2 * DAY
-    lines = _settle_size(end=end)
-    found, _ = _judge(lines, "settle", START, end, _served_for(lines, "settle"), size=True,
-                      passes=_passes_for(lines, "settle"))
-    assert found["whole"] and found["counts"], found
-    assert (found["served"], found["held_back_compared"]) == (1000, 10)
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])

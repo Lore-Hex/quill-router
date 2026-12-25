@@ -105,7 +105,7 @@ def test_marking_heartbeats_sizes_and_gate_commands() -> None:
     for required in (
         "a tenth (`10`), and then all (`100`), with a half (`50`) between them when the tenth has too few",
         "a tenth with a hundred verdicts or more in its day is read with `--size --tenth`",
-        "The next size is then a half, and not all",
+        "The next size is then a half, and not all, and is read without `--tenth`",
         "No size is one workspace by name",
         "four hours or more of the standing comparison (section 8.1 of the design)",
         "no size begins before the window of the one before it is closed off",

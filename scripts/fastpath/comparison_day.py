@@ -906,6 +906,21 @@ def faults_of(
     return found
 
 
+def size_fault(of: str, start: int, end: int, *, tenth: bool = False) -> str | None:
+    """Why [start, end) is no window of a size, or none."""
+    if of not in SERVED:
+        return f"--size is not for --of {of}"
+    if end <= start:
+        return "a size's end must be after its start"
+    if end - start < WINDOW_MS:
+        return "a size's window is four hours or more"
+    if of == "heartbeat" and end - start > DAY_MS:
+        return "a size of heartbeats is a day at most"
+    if tenth and end - start < DAY_MS:
+        return "a tenth with too few has run a day or more"
+    return None
+
+
 def day(
     lines: Iterable[str],
     of: str,
@@ -924,17 +939,10 @@ def day(
     apart. `tenth` is a first size that has too few for the numbers of a size."""
     if tenth and not size:
         raise ValueError("--tenth is for a size")
-    if tenth and end - start < DAY_MS:
-        raise ValueError("a tenth with too few has run a day or more")
     if size:
-        if of not in SERVED:
-            raise ValueError(f"--size is not for --of {of}")
-        if end <= start:
-            raise ValueError("a size end must be after its start")
-        if end - start < WINDOW_MS:
-            raise ValueError("a size's window is four hours or more")
-        if of == "heartbeat" and end - start > DAY_MS:
-            raise ValueError("a size of heartbeats is a day at most")
+        fault = size_fault(of, start, end, tenth=tenth)
+        if fault:
+            raise ValueError(fault)
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -1225,8 +1233,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
     parser.add_argument("logs", nargs="*")
     args = parser.parse_args(argv)
-    if args.size and args.of not in SERVED:
-        parser.error(f"--size is not for --of {args.of}")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
     if (args.of in PASSES) != bool(args.passes):
@@ -1234,16 +1240,11 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
-    if args.size and end <= args.start:
-        parser.error("--end must be after --start")
-    if args.size and end - args.start < WINDOW_MS:
-        parser.error("a size's window is four hours or more")
-    if args.size and args.of == "heartbeat" and end - args.start > DAY_MS:
-        parser.error("a size of heartbeats is a day at most")
+    fault = size_fault(args.of, args.start, end, tenth=args.tenth) if args.size else None
+    if fault:
+        parser.error(fault)
     if args.tenth and not args.size:
         parser.error("--tenth is for a size")
-    if args.tenth and end - args.start < DAY_MS:
-        parser.error("a tenth with too few has run a day or more")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
