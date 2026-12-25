@@ -1696,7 +1696,7 @@ it (step 5).
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, 10%, then all (§8: step 11 has no size of one workspace) | router (the policy's workspaces) | the policy's workspaces, then the route |
-| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day is one of step 11's) | | |
+| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day begins once step 11 answers all) | | |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
@@ -1882,7 +1882,7 @@ difference:
   drain: the expiry, the longest hold's life, the grace and ten minutes
   (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
   not end so is a difference. The comparison runs from
-  step 9, and its day is one of step 11's, so it adds no wait.
+  step 9, and its day begins once step 11 answers all.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
   accept with its running charge, cap and clamped running total. The owner's

@@ -3157,8 +3157,10 @@ and in this order:
 
    ```bash
    DEPLOYED=2026-12-21T12:00:00Z
-   read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   times=$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))') \
+     && read -r START END <<< "$times" \
+     && token=$(gcloud auth print-access-token) \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name=one_of("trusted-router","trusted-router-settle-drain")' \
      --data-urlencode "interval.startTime=$START" \
@@ -3169,7 +3171,8 @@ and in this order:
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-     | python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"
+     > instances.json \
+     && python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END" < instances.json
    ```
 
    with the time that the last deploy ended in place of the one here. The two
@@ -4151,8 +4154,8 @@ its settles marked; any non-zero percent requires
    on in every region. Step 8's settle marks already cover any workspace to be
    second-marked (or are at 100 percent before any non-zero heartbeat mark
    percent). Step 11 (Go answering settles across a tenth and then
-   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and its two qualifying days
-   closed off) is live and complete before the first second mark (design
+   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and both its sizes closed
+   off) is live and complete before the first second mark (design
    section 8). The control-plane alert `heartbeat_divergence` in
    `infra/fastpath_control_plane_alerts.tf` is applied so both
    `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ` page
@@ -4182,14 +4185,15 @@ its settles marked; any non-zero percent requires
    done
    ```
 
-4. **Step 12's gate has passed on the releases that run, during step 11.**
+4. **Step 12's gate has passed on the releases that run, once step 11 answers
+   all.**
    Before the first second mark:
    - the synthetic match has passed on the releases being gated (the corpus,
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
-   - step 11 is live and its qualifying day is closed off;
-   - a counted 24-hour gate day of `heartbeat_rules`, taken as one of step 11's
-     qualifying days (never while step 11 is still off), has passed under
+   - step 11 is live and its second size is closed off;
+   - a counted 24-hour gate day of `heartbeat_rules`, begun once every settle was
+     answered by step 11 (never while step 11 is still off), has passed under
      "Closing off a heartbeat gate day, or a size" below; and
    - section 4.6's latency checks hold for that day (no section 4.6 page fired,
      99 percent of timed full records ready and written under 30 seconds, and
@@ -4580,8 +4584,10 @@ before `f2d71bb2e` refuses both the second-mark policy members and
 
    ```bash
    DEPLOYED=2026-12-28T12:00:00Z
-   read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   times=$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))') \
+     && read -r START END <<< "$times" \
+     && token=$(gcloud auth print-access-token) \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name="trusted-router"' \
      --data-urlencode "interval.startTime=$START" \
@@ -4592,7 +4598,8 @@ before `f2d71bb2e` refuses both the second-mark policy members and
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-     | python3 scripts/fastpath/instances_left.py --serving hb-serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END"
+     > instances.json \
+     && python3 scripts/fastpath/instances_left.py --serving hb-serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END" < instances.json
    ```
 
    Re-run the four-region loop into `hb-serving-after.txt` and verify

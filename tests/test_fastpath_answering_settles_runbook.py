@@ -254,19 +254,23 @@ def test_a_window_is_closed_off_by_the_flag_that_takes_one(tmp_path: Path, flag:
     (tmp_path / "windows.txt").write_text("", encoding="utf-8")
     done = _run([sys.executable, str(READER.with_name("close_off.py")), "windows", "--from", start, "--through", end,
                  flag, end, str(tmp_path / "windows.txt")])
-    assert done.returncode != 0  # no line of any window
-    assert ("is not 24 hours after" in done.stdout + done.stderr) is refused, done
+    # With the right flag all that is wrong is that no window has a line.
+    assert done.returncode != 0
+    assert ("is not 24 hours after" in done.stderr) is refused, done
+    assert refused or json.loads(done.stdout)["missing"][0] == start, done
 
 
 @pytest.mark.parametrize("failing", [None, "gcloud", "python3", "curl"])
-def test_the_age_of_the_oldest_record_is_read_only_after_whole_answers(tmp_path: Path, failing: str | None) -> None:
-    """A login or a clock that prints something and then fails is no answer."""
-    [block] = [one for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
-               if "close_off.py age" in one and 'token=$(' in one]
+@pytest.mark.parametrize("reader", ["close_off.py age", "--serving serving.txt", "--serving hb-serving.txt"])
+def test_a_metric_is_read_only_after_whole_answers(tmp_path: Path, reader: str, failing: str | None) -> None:
+    """A login or a clock that prints something and then fails is no answer:
+    of the oldest record's age, and of the two looks for an instance left."""
+    [block] = [one for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S) if f"{reader} " in one and "curl " in one]
+    assert "monitoring.googleapis.com" in block
     for name in ("gcloud", "curl", "python3"):
         stub = tmp_path / name
         # python3 is the clock and the reader both, and the reader leaves a mark.
-        said = 'case "$1" in *close_off.py) echo read > read.txt; exit 0;; esac\n' if name == "python3" else ""
+        said = 'case "$1" in scripts/*) echo read > read.txt; exit 0;; esac\n' if name == "python3" else ""
         stub.write_text(f"#!/bin/sh\n{said}echo {name}\nexit {int(name == failing)}\n", encoding="utf-8")
         stub.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), "/usr/bin", "/bin"])

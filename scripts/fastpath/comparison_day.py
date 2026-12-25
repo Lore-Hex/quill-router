@@ -151,6 +151,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 LEAST = 1000
+# What a window of the standing comparison is long (section 8.1 of the design).
+SETTLE_SIZE_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
 EARLIER_MAX = 7
@@ -617,7 +619,9 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
             if of == "settle" and size:
                 unknown = next((k for k in cleaned if k not in SETTLE_WORDS and not SETTLE_ASKED.fullmatch(k)), None)
                 if unknown is not None:
-                    faults.add(f"process {process} has invalid settle word {unknown!r} in totals at {at}")
+                    # "passed.other" and its like: a node counts 64 words, and what came after is not told apart.
+                    kind = "more settle words than it counts," if unknown.endswith(".other") else "invalid settle word"
+                    faults.add(f"process {process} has {kind} {unknown!r} in totals at {at}")
                     continue
             arrived_count = cleaned.get("arrived", 0)
             ended_count = sum(v for k, v in cleaned.items() if k != "arrived")
@@ -868,6 +872,8 @@ def day(
             raise ValueError(f"--size is not for --of {of}")
         if end <= start:
             raise ValueError("a size end must be after its start")
+        if of == "settle" and end - start < SETTLE_SIZE_MS:
+            raise ValueError("a size of settles is four hours or more")
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -977,11 +983,21 @@ def day(
         arrived += came.pop("arrived", 0)
         came_differs = came.pop("differs", 0)
         processes += bool(came) or bool(came_differs)
+        lo, hi = before_line.at if before_line is not None else start, close.at
+        if of == "settle" and size:
+            # A difference within ten minutes of the size is of it, and its own line
+            # may be lost: what the totals gained there, from the line before.
+            first = next((line for line in reversed(said) if line.at < start - SILENT), None)
+            began = passes[process].began if passes is not None and process in passes else 0
+            if first is None and before_line is not None and began < start - SILENT:
+                first = said[0]
+            last = next(line for line in reversed(said) if line.at < end + SILENT or line is close)
+            came_differs = last.totals.get("differs", 0) - (first.totals.get("differs", 0) if first is not None else 0)
+            lo, hi = min(lo, first.at) if first is not None else lo, max(hi, last.at)
         if came_differs > 0:
             totals_differs_by_instance[inst] += came_differs
-        lo = before_line.at if before_line is not None else start
         span_lo[inst] = min(span_lo[inst], lo) if inst in span_lo else lo
-        span_hi[inst] = max(span_hi[inst], close.at) if inst in span_hi else close.at
+        span_hi[inst] = max(span_hi[inst], hi) if inst in span_hi else hi
         ends.update(came)
         for word, n in came.items():
             if word.split(".")[0] not in APART[of]:
@@ -1050,7 +1066,12 @@ def day(
         if no_process and inst in explained_set:
             continue
         said_at = sorted(reports.get(inst, ()))
-        explained_stops = [at for process, at in forced_by_instance.get(inst, ()) if process in explained_set]
+        # Each until the node's next process started, which had to report for itself.
+        starts = sorted({began for _, began in said_at})
+        explained_stops = [
+            (at, min([at + SILENT, *(began - 1 for began in starts if began > at)]))
+            for process, at in forced_by_instance.get(inst, ()) if process in explained_set
+        ]
         uncovered: dict[int, int] = {}
         for t in times:
             # A process says nothing of what was served before it started.
@@ -1059,7 +1080,7 @@ def day(
                 continue
             # An explained forced stop may have served requests after its last line
             # within the ten-minute reporting window before it died.
-            if any(at < t <= at + SILENT for at in explained_stops):
+            if any(at < t <= until for at, until in explained_stops):
                 continue
             bucket = (t - start) // SILENT
             if bucket not in uncovered:

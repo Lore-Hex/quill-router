@@ -1636,6 +1636,7 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     assert written == {
         "held.txt", "age.json", "closeoff-1.json", "windows.txt",
         "hb-comparison.json", "apart-auths-1.json", "apart-winners-1.json",
+        "instances.json",  # which instances_left.py reads
     }, written
     apart_written = set(re.findall(rf"--apart ({A_FILE})", runbook))
     assert apart_written == {"apart.txt"}, apart_written

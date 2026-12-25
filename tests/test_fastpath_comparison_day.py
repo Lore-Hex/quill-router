@@ -2406,8 +2406,7 @@ def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, l
 @pytest.mark.parametrize(
     "word",
     ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
-     "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked", "failed.other",
-     "passed.other"],
+     "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked"],
 )
 def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> None:
     """A heartbeat's words have an hour: one here would be compared and never wrong."""
@@ -2656,6 +2655,77 @@ def test_a_process_says_nothing_of_what_was_served_before_it_started(began: int,
     assert found["whole"] is whole and found["counts"] is whole, found
     said = f"instance inst-b2 served at {SETTLE_SIZE_END - 4 * MINUTE} with no totals line"
     assert (said in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "began", "differs"),
+    [
+        # The totals before the size's margin, and after its end: what came between is of the size.
+        ({}, {}, None, 0),
+        ({}, {"differs": 1}, None, 1),
+        ({"differs": 2}, {"differs": 2}, None, 0),
+        ({"differs": 2}, {"differs": 3}, None, 1),
+        # A process that started within the margin has none from before it.
+        ({"differs": 1}, {"differs": 1}, -3, 1),
+    ],
+)
+def test_a_difference_that_only_the_totals_show_near_a_size_is_of_it(
+    before: dict[str, int], after: dict[str, int], began: int | None, differs: int
+) -> None:
+    """Its own line was lost. The totals have it two minutes after the size."""
+    held = {"differs": 0}
+    lines = [
+        *_settle_size(),
+        _line(START - 2 * MINUTE, "b2", of="settle", held_back=held, answered=1, **before),
+        *(_line(START + at, "b2", of="settle", held_back=held, answered=2, **before)
+          for at in range(3 * MINUTE, SETTLE_SIZE_END - START, 5 * MINUTE)),
+        # The size's own last line has none of it.
+        _line(SETTLE_SIZE_END, "b2", of="settle", held_back=held, answered=2, **before),
+        _line(SETTLE_SIZE_END + 2 * MINUTE, "b2", of="settle", held_back=held, answered=3, **after),
+    ]
+    since = START - 60 * MINUTE if began is None else START + began * MINUTE
+    passes = {"a1": A1_PASSES, "b2": _passes(since, max(since, START - 10 * MINUTE), SETTLE_SIZE_END + 7 * MINUTE)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    assert found["wrong"] == ({"differs": differs} if differs else {}), found
+    assert found["counts"] is (not differs), found
+
+
+@pytest.mark.parametrize(("next_began", "whole"), [(None, True), (-4, True), (-6, False)])
+def test_an_explained_stop_excuses_nothing_after_the_next_process_started(next_began: int | None, whole: bool) -> None:
+    """Node b's process last reported nine minutes before the size's end, and
+    was explained. A request five minutes before the end is its own unless
+    another process, which was gone before it could report the request, had
+    taken its place by then."""
+    end = SETTLE_SIZE_END
+    lines = [*_settle_size(), _line(end - 14 * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(end - 9 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
+    passes = {"a1": A1_PASSES, "b2": _passes(end - 14 * MINUTE, end - 14 * MINUTE, end - 9 * MINUTE)}
+    if next_began is not None:
+        since = end + next_began * MINUTE
+        # It ended cleanly, before the request where it came before it.
+        last = since + 30_000
+        lines.append(_line(last, "c3", last=1, instance="inst-b2", of="settle", held_back={}))
+        passes["c3"] = _passes(since, since, last, ended=last + 1)
+    served = {**_served_for(_settle_size(), "settle"), "inst-b2": [end - 5 * MINUTE]}
+    found, _ = comparison_day.day(lines, "settle", START, end, served, explained=["b2"], size=True, passes=passes)
+    said = f"instance inst-b2 served at {end - 5 * MINUTE} with no totals line"
+    assert (said in found["first_of_them"]) is not whole, found
+
+
+@pytest.mark.parametrize("word", ["passed.other", "failed.other", "gap.other"])
+def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> None:
+    """A node counts 64 words, and may have put a wrong end under this one."""
+    lines = [*_settle_size(), _line(START + HOUR, "b2", last=1, of="settle", held_back={}, **{word: 1})]
+    found = _read_settle_size(lines)
+    assert not found["counts"]
+    assert any(f"more settle words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
+
+
+def test_a_size_of_settles_is_four_hours_or_more() -> None:
+    served = _served_for(_settle_size(), "settle")
+    with pytest.raises(ValueError, match="four hours or more"):
+        comparison_day.day(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
