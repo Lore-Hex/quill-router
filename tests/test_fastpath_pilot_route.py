@@ -711,8 +711,8 @@ def test_the_drain_finishes_a_leased_intent_the_front_door_decides_later(door: _
 
 def test_the_drain_parks_an_undecided_leased_intent_without_spending_an_attempt(door: _Door) -> None:
     """The fast path decides a terminal by the time its lease closes, hours
-    after an owner crash: an intent it has not decided is asked again later,
-    with no attempt spent toward dead, until it is older than that."""
+    after an owner crash, and later where the lease waits for a person. An
+    intent it has not decided never spends an attempt toward dead."""
     from trusted_router.services import settle_outbox_drain
 
     store, database, key = _seed()
@@ -731,12 +731,13 @@ def test_the_drain_parks_an_undecided_leased_intent_without_spending_an_attempt(
     assert row["last_error"] == "fast path undecided"
     assert row["next_attempt_at"] > "2020-01-01T00:00:00Z"
     assert not (store.get_gateway_authorization(authorized["authorization_id"]) or authorization_absent()).settled
-    # Older than the fast path's longest decision: the attempts count as today.
+    # Older than three hours: no attempt either, and a note of its own.
     row["created_at"] = "2020-01-01T00:00:00Z"
     row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     settle_outbox_drain.drain_settle_outbox(10)
     row = _pending_intents(database, authorized["authorization_id"])[0]
-    assert row["status"] == "pending" and (row.get("attempts") or 0) == attempts_before + 1
+    assert row["status"] == "pending" and (row.get("attempts") or 0) == attempts_before
+    assert row["last_error"] == "fast path undecided for over three hours"
 
 
 @pytest.mark.parametrize(
@@ -828,7 +829,12 @@ def test_unreadable_creation_time_turns_undecided_leased_apply_into_error(
     from dataclasses import replace
 
     from trusted_router import config as tr_config
-    from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.services.settle_outbox_apply import (
+        ApplyOutcome,
+        LeasedUndecidedExpiredOutcome,
+        apply_frozen_settle,
+    )
     from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 
     store, database, key = _seed()
@@ -837,14 +843,255 @@ def test_unreadable_creation_time_turns_undecided_leased_apply_into_error(
     gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
     raw_row = _pending_intents(database, authorized["authorization_id"])[0]
     raw_row["created_at"] = "" if bad_created_at is None else bad_created_at
-    persisted = SpannerSettleOutbox(database, store._param_types).get(authorized["authorization_id"], "settle")
+    raw_row["attempts"] = 7
+    outbox = SpannerSettleOutbox(database, store._param_types)
+    persisted = outbox.get(authorized["authorization_id"], "settle")
     assert persisted is not None
     if bad_created_at is None:
         persisted = replace(persisted, created_at=bad_created_at)
     monkeypatch.setattr(tr_config, "get_settings", _pilot)
-    assert apply_frozen_settle(persisted) == ApplyOutcome.ERROR
+    outcome = apply_frozen_settle(persisted)
+    assert outcome == ApplyOutcome.ERROR
+    assert isinstance(outcome, LeasedUndecidedExpiredOutcome)
     auth = store.get_gateway_authorization(authorized["authorization_id"])
     assert auth is not None and auth.settled is False
+
+    # The overdue alert cannot report it, so it is not kept waiting: this was its last attempt.
+    settle_outbox_drain._resolve_row(outbox, persisted, outcome, error_note=None)
+    after = outbox.get(authorized["authorization_id"], "settle")
+    assert after is not None
+    assert (after.status, after.attempts, after.lease_owner) == ("dead", 8, None)
+
+
+@pytest.mark.parametrize("frontdoor_mode", ["recorded", "failed", "unreachable"])
+def test_an_old_undecided_leased_intent_keeps_its_last_attempt(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, frontdoor_mode: str,
+) -> None:
+    """It is asked again five minutes later, however the front door failed to decide it."""
+    from trusted_router import storage_gcp_settle_outbox
+    from trusted_router.services import settle_outbox_apply, settle_outbox_drain
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+
+    pinned_now = dt.datetime(2026, 10, 6, 4, 0, 0, tzinfo=dt.UTC)
+    pinned_now_iso = pinned_now.isoformat().replace("+00:00", "Z")
+    expected_next_iso = (pinned_now + dt.timedelta(seconds=300)).isoformat().replace("+00:00", "Z")
+    created_iso = (pinned_now - dt.timedelta(seconds=3 * 3600 + 60)).isoformat().replace("+00:00", "Z")
+
+    class _PinnedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return pinned_now if tz is not None else pinned_now.replace(tzinfo=None)
+
+    pinned_dt_mod = SimpleNamespace(datetime=_PinnedDateTime, UTC=dt.UTC)
+    monkeypatch.setattr(settle_outbox_apply, "dt", pinned_dt_mod)
+    monkeypatch.setattr(settle_outbox_drain, "dt", pinned_dt_mod)
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: pinned_now_iso)
+
+    if frontdoor_mode == "failed":
+        door.answers["/v1/settle"] = {"Status": "failed"}
+    elif frontdoor_mode == "unreachable":
+        monkeypatch.setattr(gateway, "_fastpath_front_door", lambda _s: None)
+
+    row = _pending_intents(database, auth_id)[0]
+    row["created_at"] = created_iso
+    row["attempts"] = 7
+    row["last_error"] = "fast path undecided"
+    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    row["lease_owner"] = None
+    row["leased_until"] = None
+
+    asked = len(door.seen)
+    settle_outbox_drain.drain_settle_outbox(10)
+    assert len(door.seen) == asked + (frontdoor_mode != "unreachable")
+    row = _pending_intents(database, auth_id)[0]
+    assert (row["status"], row["attempts"], row["lease_owner"], row["leased_until"]) == ("pending", 7, None, None)
+    assert row["last_error"] == "fast path undecided for over three hours"
+    assert row["next_attempt_at"] == expected_next_iso
+    assert not (store.get_gateway_authorization(auth_id) or authorization_absent()).settled
+
+
+def test_leased_try_that_had_decision_and_then_failed_spends_an_attempt(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When forward_terminal returns a decision and finalization fails after it,
+    the try still spends an attempt and moves an eighth attempt to dead."""
+    from trusted_router import storage_gcp
+    from trusted_router.services import settle_outbox_drain
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+
+    row = _pending_intents(database, auth_id)[0]
+    charge = int(row["actual_cost_micro"])
+    row["created_at"] = "2020-01-01T00:00:00Z"
+    row["attempts"] = 7
+    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    row["lease_owner"] = None
+    row["leased_until"] = None
+
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": charge}
+
+    finalized: list[str] = []
+
+    def fail_finalize(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
+        finalized.append(authorization_id)
+        raise RuntimeError("post-decision finalize failure")
+
+    monkeypatch.setattr(storage_gcp.SpannerStore, "typed_finalize_leased_result", fail_finalize)
+    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+
+    settle_outbox_drain.drain_settle_outbox(10)
+    assert finalized == [auth_id]
+    row = database.settle_outbox[(auth_id, "settle")]
+    assert row["status"] == "dead"
+    assert row["attempts"] == 8
+    assert len(alerts) == 1
+    assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
+
+
+def test_an_old_undecided_leased_intent_settles_once_it_is_decided(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """However often it was asked before: more than the eight attempts of a failing one."""
+    from trusted_router import storage_gcp_settle_outbox
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.services.settle_outbox_apply import ApplyOutcome
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    row = database.settle_outbox[(auth_id, "settle")]
+    expected_charge = int(row["actual_cost_micro"])
+    assert expected_charge > 0
+    row["created_at"] = "2020-01-01T00:00:00Z"
+    due = "2020-01-01T00:00:00Z"
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: "2100-01-01T00:00:00Z")
+    for asked in range(12):
+        door.answers["/v1/settle"] = {"Status": "failed"} if asked % 2 else {"Status": "recorded"}
+        row["next_attempt_at"] = due
+        sent = len(door.seen)
+        settle_outbox_drain.drain_settle_outbox(10)
+        assert len(door.seen) == sent + 1
+        row = database.settle_outbox[(auth_id, "settle")]
+        # Put back for the next try, with nothing for this test to clear.
+        assert (row["status"], row["attempts"], row["lease_owner"], row["leased_until"]) == ("pending", 0, None, None)
+        assert row["last_error"] == "fast path undecided for over three hours"
+        assert row["next_attempt_at"] == "2100-01-01T00:05:00Z"
+
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": expected_charge}
+    row["next_attempt_at"] = due
+    drained = settle_outbox_drain.drain_settle_outbox(10)
+    assert drained["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
+    assert drained["recovered_micro"] == expected_charge
+    row = database.settle_outbox[(auth_id, "settle")]
+    assert row["status"] == "done" and row["settle_body"] is None
+    auth = store.get_gateway_authorization(auth_id)
+    assert auth is not None and auth.settled is True
+    assert auth.finalized_cost_microdollars == expected_charge
+
+
+def test_a_leased_intent_is_asked_with_the_charge_it_has_once_claimed(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two drains read one intent. One finds no decision and puts it back, a later
+    delivery corrects the charge, and then the other claims what it read before. The
+    first terminal that a lease records decides the charge, so it must not be the old one."""
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    row = database.settle_outbox[(auth_id, "settle")]
+    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    corrected = int(row["actual_cost_micro"]) - 1
+    assert corrected > 0
+    claim = SpannerSettleOutbox._claim_one
+
+    def corrected_before_it(outbox: Any, candidate: Any, **kwargs: Any) -> bool:
+        database.settle_outbox[(auth_id, "settle")]["actual_cost_micro"] = corrected
+        return claim(outbox, candidate, **kwargs)
+
+    asked = len(door.seen)
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", corrected_before_it)
+        assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
+    assert len(door.seen) == asked
+    row = database.settle_outbox[(auth_id, "settle")]
+    assert (row["status"], row["attempts"], row["lease_owner"]) == ("pending", 0, None)
+
+    # The next drain can have it at once.
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": corrected}
+    settle_outbox_drain.drain_settle_outbox(10)
+    assert door.seen[-1][1]["Charge"] == corrected
+    auth = store.get_gateway_authorization(auth_id)
+    assert auth is not None and auth.finalized_cost_microdollars == corrected
+
+
+def test_a_lease_is_not_asked_for_an_intent_that_another_drain_has_claimed(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    _store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    database.settle_outbox[(auth_id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    claim = SpannerSettleOutbox._claim_one
+
+    def claimed_after_it(outbox: Any, candidate: Any, **kwargs: Any) -> bool:
+        won = claim(outbox, candidate, **kwargs)
+        database.settle_outbox[(auth_id, "settle")]["lease_owner"] = "another"
+        return won
+
+    monkeypatch.setattr(SpannerSettleOutbox, "_claim_one", claimed_after_it)
+    asked = len(door.seen)
+    assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
+    assert len(door.seen) == asked
+    assert database.settle_outbox[(auth_id, "settle")]["lease_owner"] == "another"
+
+
+@pytest.mark.parametrize("created", [None, "1970-01-01T00:00:00Z", "1969-12-31T00:00:00Z"])
+def test_an_undecided_intent_with_no_creation_time_spends_its_attempts(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, created: str | None,
+) -> None:
+    """The overdue alert goes by a row's age and cannot report one that has none, so
+    such a row is not kept waiting: its eighth try makes it dead, which is told of."""
+    from trusted_router.services import settle_outbox_drain
+
+    _store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    row = database.settle_outbox[(auth_id, "settle")]
+    row["created_at"] = created
+    alerts: list[Any] = []
+    monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda _text, **kw: alerts.append(kw["fingerprint"]))
+
+    for tried in range(1, 9):
+        assert alerts == []
+        row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        settle_outbox_drain.drain_settle_outbox(10)
+        row = database.settle_outbox[(auth_id, "settle")]
+        assert (row["status"], row["attempts"]) == ("dead" if tried == 8 else "pending", tried)
+    assert len(alerts) == 1
 
 
 def test_a_failed_insert_after_admission_gives_the_hold_back(door: _Door, monkeypatch: pytest.MonkeyPatch) -> None:
