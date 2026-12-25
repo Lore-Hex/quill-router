@@ -62,6 +62,7 @@ _TAGGED_SIGN_IN_PATHS = frozenset({"/auth/google/login", "/auth/github/login"})
 # home page, which would otherwise be recorded as where they landed. /console
 # redirects to the keys page, so it is recorded as itself.
 _CONSOLE_ENTRY_PATHS = frozenset({"/console", "/console/api-keys"})
+_CONSOLE_REDIRECT_SECONDS = 60
 _GOOGLE_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid")
 _CLICK_FINGERPRINT_FIELDS = tuple(f"{name}_fingerprint" for name in _RAW_CLICK_ID_FIELDS)
 _AUTOMATED_USER_AGENT_TOKENS = (
@@ -154,7 +155,7 @@ def prepare_request_attribution(
         )
         changed = True
     elif _has_explicit_campaign_touch(request) or (
-        ai_referral_platform(_external_referer_host(request)) and not _is_console_sign_in_redirect(request, context)
+        ai_referral_platform(_external_referer_host(request)) and not _follows_console_redirect(request, context)
     ):
         first_touch = dict(context.first_touch)
         # The experiment redirect happens after the first landing. Freeze its
@@ -1098,12 +1099,18 @@ def _should_capture_request(request: Request) -> bool:
     return True
 
 
-def _is_console_sign_in_redirect(request: Request, context: AttributionContext) -> bool:
-    """The home page reached by a console entry's redirect, which keeps the original referrer."""
+def _follows_console_redirect(request: Request, context: AttributionContext) -> bool:
+    """The next hop of a console entry's own redirect, which repeats the original referrer."""
+    landing = context.last_touch.get("landing_path")
+    if request.url.path == "/":
+        next_hop = request.query_params.get("reason") == "signin" and landing in _CONSOLE_ENTRY_PATHS
+    else:
+        next_hop = request.url.path == "/console/api-keys" and landing == "/console"
     return (
-        request.url.path == "/"
-        and request.query_params.get("reason") == "signin"
-        and context.last_touch.get("landing_path") in _CONSOLE_ENTRY_PATHS
+        next_hop
+        and _external_referer_host(request) == context.last_touch.get("referer_host")
+        # A later visit from the same place is a new touch.
+        and _age_seconds(context.last_touch.get("captured_at", ""), iso_now()) <= _CONSOLE_REDIRECT_SECONDS
     )
 
 

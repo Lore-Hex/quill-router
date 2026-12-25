@@ -944,6 +944,41 @@ def test_an_ai_answer_linking_to_the_keys_page_survives_the_redirect(
     assert (completed.landing_path, completed.utm_source) == ("/console/api-keys", "chatgpt.com")
 
 
+def test_an_ai_answer_linking_to_console_keeps_console_through_both_redirects(client: TestClient) -> None:
+    chatgpt = {"referer": "https://chatgpt.com/"}
+    arrival = _open_keys_page(client, chatgpt, "/console")
+    assert arrival is not None
+    assert arrival.last_touch["landing_path"] == "/console"
+    assert _open_keys_page(client, chatgpt) is None, "the redirect sets no new cookie"
+    assert client.get("/?reason=signin", headers=chatgpt).status_code == 200
+    stored = decode_attribution_cookie(client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert stored == arrival
+
+
+@pytest.mark.parametrize(("earlier_referrer", "age"), [
+    ({}, dt.timedelta(0)),
+    ({"referer_host": "chatgpt.com"}, dt.timedelta(hours=1)),
+])
+@pytest.mark.parametrize(("landing", "path"), [
+    ("/console/api-keys", "/?reason=signin"),
+    ("/console", "/console/api-keys"),
+])
+def test_a_later_ai_visit_is_not_mistaken_for_the_redirect(
+    client: TestClient, landing: str, path: str, earlier_referrer: dict[str, str], age: dt.timedelta,
+) -> None:
+    captured = (dt.datetime.now(dt.UTC) - age).isoformat()
+    touch = {"utm_source": "direct", "utm_medium": "none", "landing_path": landing,
+             "captured_at": captured, **earlier_referrer}
+    earlier = AttributionContext("a" * 32, touch, touch, captured)
+    client.cookies.set(ATTRIBUTION_COOKIE_NAME, encode_attribution_cookie(earlier, client.app.state.settings))
+    response = client.get(path, headers={"referer": "https://chatgpt.com/"}, follow_redirects=False)
+    context = decode_attribution_cookie(response.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert context is not None
+    assert context.first_touch == touch
+    assert context.last_touch["utm_source"] == "chatgpt.com"
+    assert context.last_touch["landing_path"] == path.split("?")[0]
+
+
 def test_a_later_ai_visit_to_the_home_page_is_still_a_new_touch(client: TestClient) -> None:
     _open_keys_page(client)
     assert client.get("/", headers={"referer": "https://chatgpt.com/"}).status_code == 200
