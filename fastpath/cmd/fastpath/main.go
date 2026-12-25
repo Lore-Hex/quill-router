@@ -17,8 +17,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -278,9 +280,12 @@ func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
 }
 
 // nameLogs gives cfg its topics and subscriptions: the region's own, or the
-// two that topics or subs names.
+// two that topics or subs names. A node that is told its region's range has
+// other regions beside it, and opens no log but its own region's: another's
+// auditors book nothing of its leases.
 func nameLogs(cfg *service.Config, project, topics, subs string) error {
 	topicNames, subNames := settlelog.Names(cfg.Region)
+	ownTopics, ownSubs := topicNames, subNames
 	if topics != "" {
 		topicNames = strings.Split(topics, ",")
 	}
@@ -289,6 +294,10 @@ func nameLogs(cfg *service.Config, project, topics, subs string) error {
 	}
 	if len(topicNames) != 2 || len(subNames) != 2 {
 		return errors.New("-topics and -subscriptions name two each")
+	}
+	if cfg.RegionRange != (netip.Prefix{}) && !(slices.Equal(topicNames, ownTopics) && slices.Equal(subNames, ownSubs)) {
+		return fmt.Errorf("with -region-range the topics and subscriptions are region %s's own: %s and %s",
+			cfg.Region, strings.Join(ownTopics, ","), strings.Join(ownSubs, ","))
 	}
 	cfg.SettleTopic = "projects/" + project + "/topics/" + topicNames[0]
 	cfg.RecordTopic = "projects/" + project + "/topics/" + topicNames[1]

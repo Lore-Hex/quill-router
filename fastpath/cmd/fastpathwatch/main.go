@@ -32,7 +32,7 @@
 // the nodes' journal in Cloud Logging, summed, with the E2 I2 gates' figures
 // (edge.go):
 //
-//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z]
+//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z] [-region us-central1]
 package main
 
 import (
@@ -84,7 +84,7 @@ type target struct {
 // edge report's log entries.
 type deps struct {
 	open    func(ctx context.Context, t target) (watch.Sources, *store.Store, func(), error)
-	entries func(ctx context.Context, project string, since, until time.Time, each func(logEntry) error) error
+	entries func(ctx context.Context, project, region string, since, until time.Time, each func(logEntry) error) error
 	term    func(pid int) error
 	kill    func(pid int) error
 	alive   func(pid int) bool

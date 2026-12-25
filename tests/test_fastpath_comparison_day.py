@@ -1236,6 +1236,7 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\
@@ -1243,6 +1244,7 @@ NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 """
 PASSED_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\

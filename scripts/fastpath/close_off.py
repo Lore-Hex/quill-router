@@ -3,17 +3,18 @@ from the logs and answers taken from the store and the monitor
 (docs/design/fast-admission-terminals.md, section 8, step 7 and section 8.1;
 docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
 
-    close_off.py age --end E [--project P] FILE
+    close_off.py age --end E [--project P] [--region R] FILE
     close_off.py waiting FIRST LAST
     close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
     close_off.py held-back --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
-`age` reads Cloud Monitoring's answer for the `auditor` subscription's
-`oldest_unacked_message_age` in the given project (production by default), and
-passes when a sample taken at some time T after E is less than the time from E
-to T, to the fraction: the auditor has by then taken everything that the settle
-log had at E.
+`age` reads Cloud Monitoring's answer for the `oldest_unacked_message_age` of
+the auditor's subscription in the given project (production by default) and
+region (us-central1 by default), and passes when a sample taken at some time T
+after E is less than the time from E to T, to the fraction: the auditor has by
+then taken everything that the settle log had at E. Each region with nodes has a
+settle log of its own, and is read by itself.
 
 `waiting` reads two answers of the close-off's read of the store, as gcloud
 printed them with `--format=json`: the first one that was whole with no
@@ -212,6 +213,9 @@ AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
 AGE_UNIT = "s"
 # docs/runbooks/fastpath-deploy.md: production project in the monitoring URL.
 AGE_PROJECT = "quill-cloud-proxy"
+# The first region, whose auditor's subscription has no region in its name
+# (fastpath/internal/settlelog/settlelog.go, Names).
+AGE_REGION = "us-central1"
 # The close-off's read of the store: its columns, their Spanner type codes, and
 # what a row says (docs/runbooks/fastpath-deploy.md, step 2).
 READ_COLUMNS = (
@@ -3212,10 +3216,20 @@ def close_heartbeat_apart(
     return {**counts, "faults": faults}
 
 
-def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dict[str, Any]:
+def auditor_of(region: str) -> str:
+    """The name of a region's auditor's subscription."""
+    if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
+        raise Refused(f"not a region: {region!r}")
+    return "auditor" if region == AGE_REGION else f"auditor-{region}"
+
+
+def close_age(
+    data: Any, *, end: dt.datetime, project: str = AGE_PROJECT, region: str = AGE_REGION,
+) -> dict[str, Any]:
     """The first sample after the end that is less than the time since it."""
     if not project:
         raise Refused("the project name is empty")
+    subscription = auditor_of(region)
     if not isinstance(data, dict):
         raise Refused("the answer is not a JSON object")
     for name, empty in zip(NOT_WHOLE, NOT_WHOLE_EMPTY, strict=True):
@@ -3240,9 +3254,9 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         not isinstance(resource, dict)
         or not isinstance(labels, dict)
         or resource.get("type") != "pubsub_subscription"
-        or labels.get("subscription_id") != "auditor"
+        or labels.get("subscription_id") != subscription
     ):
-        raise Refused("the time series is not of the auditor's subscription")
+        raise Refused(f"the time series is not of the auditor's subscription, {subscription!r}")
     if labels.get("project_id") != project:
         raise Refused(f"the time series is not of project {project!r}")
     # The query names one subscription and sums nothing, so its series has
@@ -3325,6 +3339,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     age = commands.add_parser("age")
     age.add_argument("--end", required=True)
     age.add_argument("--project", default=AGE_PROJECT)
+    age.add_argument("--region", default=AGE_REGION)
     age.add_argument("file")
     waiting = commands.add_parser("waiting")
     waiting.add_argument("first")
@@ -3362,6 +3377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _json(text(args.file), "the answer"),
                 end=_boundary_datetime(args.end, error=f"not a time: {args.end!r}"),
                 project=args.project,
+                region=args.region,
             )
         elif args.command == "waiting":
             result = close_waiting(
