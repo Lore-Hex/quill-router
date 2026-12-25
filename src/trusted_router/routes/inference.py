@@ -292,7 +292,7 @@ def register_inference_routes(router: APIRouter) -> None:
         _local_routes_meeting_privacy_floor(
             [model], _required_privacy_postures(provider_route_preferences(body)), None
         )
-        _filter_low_cost_local_models(
+        _, usage_type = _filter_low_cost_local_models(
             [model],
             requested_model=str(body.get("model") or model.id),
             principal=principal,
@@ -311,6 +311,7 @@ def register_inference_routes(router: APIRouter) -> None:
                         principal,
                         settings,
                         app_name=app_name,
+                        usage_type=usage_type,
                         request=request,
                     )
                 ),
@@ -323,6 +324,7 @@ def register_inference_routes(router: APIRouter) -> None:
             principal,
             settings,
             app_name=app_name,
+            usage_type=usage_type,
             request=request,
         )
         return JSONResponse(
@@ -341,7 +343,7 @@ def register_inference_routes(router: APIRouter) -> None:
     ) -> JSONResponse:
         body = await json_body(request)
         model = _require_embeddings_model(body)
-        _filter_low_cost_local_models(
+        _, usage_type = _filter_low_cost_local_models(
             [model],
             requested_model=str(body.get("model") or model.id),
             principal=principal,
@@ -355,6 +357,7 @@ def register_inference_routes(router: APIRouter) -> None:
             principal,
             settings,
             app_name=_app_name(request),
+            usage_type=usage_type,
             request=request,
         )
         # The provider envelope is already OpenAI-shaped; attach the TR
@@ -387,7 +390,7 @@ def register_inference_routes(router: APIRouter) -> None:
         _local_routes_meeting_privacy_floor(
             [model], _required_privacy_postures(provider_route_preferences(body)), None
         )
-        _filter_low_cost_local_models(
+        _, usage_type = _filter_low_cost_local_models(
             [model],
             requested_model=str(body.get("model") or model.id),
             principal=principal,
@@ -401,6 +404,7 @@ def register_inference_routes(router: APIRouter) -> None:
             principal,
             settings,
             app_name=_app_name(request),
+            usage_type=usage_type,
             request=request,
         )
         return JSONResponse(

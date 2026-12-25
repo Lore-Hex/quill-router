@@ -7170,7 +7170,7 @@ def _llms_agent_key(domain: str) -> list[str]:
     return [
         "## Get an API key in one command",
         f"If `TRUSTEDROUTER_API_KEY` is not set, run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
-        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env`. It may spend $0.03 and works with low-cost models; use `{AGENT_KEY_DEFAULT_MODEL}`.",
+        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env`. Unless your user changes it, the key may spend $0.03 on low-cost models such as `{AGENT_KEY_DEFAULT_MODEL}`.",
         f"Then load it into the shell without printing it: `{AGENT_LOAD_KEY_COMMAND}`",
         f"Without Node, or for full rules: [Agent auth guide](https://{domain}/auth.md)",
         "",

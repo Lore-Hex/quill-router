@@ -5,7 +5,7 @@
 <p class="claim-warning"><strong>Only continue if your own agent gave you this link.</strong></p>
 <ul class="consent-facts">
   <li>The program calls itself <strong>{{ key_label }}</strong>. We can't check that.</li>
-  <li>It will spend from <strong>{{ workspace_name }}</strong>, which has {{ available_display }}.{% if needs_funding %} The key works once you <a href="/console/credits">add credit</a>.{% endif %}</li>
+  <li>It will spend from <strong>{{ workspace_name }}</strong>, which has {{ available_display }}.{% if needs_funding %} The key works once you <a href="/console/credits" target="_blank" rel="noopener">add credit</a>.{% endif %}</li>
 </ul>
 <section class="auth-section emphasized" aria-labelledby="approve-heading">
   <h2 id="approve-heading">Choose this key's limits</h2>
@@ -19,7 +19,7 @@
     </div>
     <label class="claim-checkbox">
       <input type="checkbox" name="low_cost_only" value="1" checked>
-      <span>Low-cost models only: list price up to $0.50 per million tokens in and $2.00 out. Untick to allow every model, for example for Claude Code.</span>
+      <span>Low-cost models only: list price up to $0.50 per million tokens in and $2.00 out. Untick to allow every model, for example Claude.</span>
     </label>
     <div class="actions">
       <button class="btn" type="submit">Approve API key</button>

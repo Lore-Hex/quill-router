@@ -22,6 +22,7 @@ import httpx
 import pytest
 import uvicorn
 from bs4 import BeautifulSoup
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
@@ -82,6 +83,7 @@ from trusted_router.storage import (
     configure_store,
 )
 from trusted_router.typed_balance import live_credit_summary
+from trusted_router.types import UsageType
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -1173,8 +1175,11 @@ def test_low_cost_enforced_at_every_execution_path(
         assert refused.json()["error"]["type"] == "provider_not_supported"
 
     # Cheap models and auto (filtered) and fallback to cheap succeed.
+    # In every API: the gateway translates Messages and Responses for chat models.
     for model_id in (AGENT_KEY_DEFAULT_MODEL, cheap_model):
-        assert _gw_authorize(client, low_hash, model=model_id).status_code == 200
+        for route_type in ("chat.completions", "messages", "responses"):
+            allowed = _gw_authorize(client, low_hash, model=model_id, route_type=route_type)
+            assert allowed.status_code == 200, (model_id, route_type)
     auto_low = _gw_authorize(client, low_hash, model="trustedrouter/auto")
     assert auto_low.status_code == 200
     low_auto_cands = auto_low.json()["data"]["route_candidates"]
@@ -1356,6 +1361,28 @@ def test_low_cost_enforced_at_every_execution_path(
         json={"model": exp_embed_id, "input": "hi"},
     )
     assert emb_resp.status_code == 403 and emb_resp.json()["error"]["type"] == "insufficient_scope"
+
+    # A cheap model is answered from prepaid credits, never through BYOK.
+    billed: list[UsageType | None] = []
+
+    async def record_usage_type(*_args: Any, usage_type: UsageType | None = None, **_kwargs: Any) -> Any:
+        billed.append(usage_type)
+        raise HTTPException(status_code=418)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(inference_routes, "run_chat", record_usage_type)
+        patched.setattr(inference_routes, "run_embeddings", record_usage_type)
+        for require in ("_require_messages_model", "_require_embeddings_model"):
+            patched.setattr(inference_routes, require, lambda _body: catalog.MODELS[cheap_model])
+        messages = [{"role": "user", "content": "hi"}]
+        for path, extra in (
+            ("/v1/responses", {"input": "hi"}),
+            ("/v1/messages", {"max_tokens": 16, "messages": messages}),
+            ("/v1/embeddings", {"input": "hi"}),
+        ):
+            answer = client.post(path, headers=_bearer(raw_low), json={"model": cheap_model, **extra})
+            assert answer.status_code == 418, path
+    assert billed == [UsageType.CREDITS] * 3
 
     # 3. chat_proxy.py
     proxy_resp = client.post(
