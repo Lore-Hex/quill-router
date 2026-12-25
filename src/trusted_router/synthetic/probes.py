@@ -33,7 +33,7 @@ from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.probed_routes import SINGLE_TOKEN_ROUTES
-from trusted_router.probed_routes import rotation_candidates as rotation_candidates
+from trusted_router.probed_routes import rotation_candidates as _provider_routes
 from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
     ProviderErrorDetail,
@@ -52,6 +52,7 @@ from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
 )
+from trusted_router.synthetic import peanut
 from trusted_router.synthetic.components import PRIVACY_ALIAS_PROBES, is_router_origin_error
 from trusted_router.synthetic.inference_sdk import (
     DEFAULT_CONTROL_PLANE_BASE_URL,
@@ -2051,6 +2052,16 @@ def choose_rotation_target(
     return provider, rng.choice(sorted(set(pool[provider])))
 
 
+def rotation_candidates(
+    *, include_task_input: bool = True, extra_featherless_models: frozenset[str] = frozenset(),
+) -> dict[str, list[str]]:
+    pool = _provider_routes(
+        include_task_input=include_task_input, extra_featherless_models=extra_featherless_models,
+    )
+    peanut.include_local_route(pool)
+    return pool
+
+
 def _provider_display_name(provider: str) -> str:
     from trusted_router.catalog import PROVIDERS
 
@@ -2456,8 +2467,9 @@ class _StreamErrorTap:
     Lines are split and decoded exactly as _observe_provider_stream does.
     """
 
-    def __init__(self, response: httpx.Response) -> None:
+    def __init__(self, response: httpx.Response, receipt: peanut.Receipt | None = None) -> None:
         self._response = response
+        self.receipt = receipt
         self.error: dict[str, Any] | None = None
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -2474,6 +2486,13 @@ class _StreamErrorTap:
             if self.error is not None:
                 return
             payload = _sse_line_payload(line)
+            if self.receipt is not None:
+                if line.strip() == "data: [DONE]":
+                    if self.receipt.done:
+                        self.receipt.invalid = True
+                    self.receipt.done = True
+                elif payload is not None:
+                    self.receipt.observe(payload)
             error = payload.get("error") if payload is not None else None
             if isinstance(error, dict):
                 self.error = error
@@ -2523,6 +2542,8 @@ async def provider_rotation_probe(
         "metadata": {"trustedrouter_synthetic": "true"},
     }
     body.update(_rotation_sampling_parameters(provider, model))
+    if (provider, model) == peanut.ROUTE:
+        peanut.configure(body)
     deadline = model_deadlines(
         model,
         provider=provider,
@@ -2556,6 +2577,7 @@ async def provider_rotation_probe(
         isinstance(attempt, _RotationStream)
         and _rotation_budget_exhausted(attempt.observation)
         and (provider, model) not in SINGLE_TOKEN_ROUTES
+        and (provider, model) != peanut.ROUTE
         and max_tokens < _ROTATION_ESCALATED_MAX_TOKENS
     ):
         first_max_tokens = max_tokens
@@ -2723,6 +2745,10 @@ async def _rotation_stream_attempt(
     sample for an HTTP error, an SSE error frame or a transport failure, and
     otherwise the stream observation, timed from this attempt's start."""
     started = clock()
+    receipt = peanut.Receipt() if (provider, model) == peanut.ROUTE else None
+    headers = _auth_headers(api_key)
+    if receipt is not None:
+        headers["X-OpenRouter-Metadata"] = "enabled"
     served_provider = provider
     served_model = model
     try:
@@ -2739,7 +2765,7 @@ async def _rotation_stream_attempt(
                 "POST",
                 url,
                 json=body,
-                headers=_auth_headers(api_key),
+                headers=headers,
                 timeout=httpx.Timeout(deadline.first_token_seconds),
             ) as response:
                 served_provider = response.headers.get("x-trustedrouter-provider") or provider
@@ -2759,7 +2785,7 @@ async def _rotation_stream_attempt(
                         error_message=message,
                         error_detail=_response_error_detail(response),
                     )
-                tap = _StreamErrorTap(response)
+                tap = _StreamErrorTap(response, receipt)
                 observation = await _observe_provider_stream(
                     # _observe_provider_stream reads only aiter_bytes, which the tap has.
                     cast(httpx.Response, tap),
@@ -2803,6 +2829,15 @@ async def _rotation_stream_attempt(
             error_type=exc.__class__.__name__,
             error_message=str(exc),
         )
+    if receipt is not None:
+        if not receipt.matches(served_provider, served_model, observation.finish_reason) or receipt.tokens is None:
+            return _rotation_error_sample(
+                provider, model, region=monitor_region, elapsed_ms=observation.elapsed_milliseconds,
+                error_status=None, error_type="invalid_peanut_receipt",
+            )
+        # An extra settlement frame may contain only metadata, not token counts.
+        observation.usage.input_tokens, observation.usage.output_tokens = receipt.tokens
+        served_provider = provider
     return _RotationStream(served_provider, served_model, observation)
 
 
@@ -2855,13 +2890,18 @@ async def provider_throughput_probe(
     }
     body.update(_rotation_sampling_parameters(provider, model))
 
+    headers = _auth_headers(api_key)
+    receipt = peanut.Receipt() if (provider, model) == peanut.ROUTE else None
+    if receipt is not None:
+        peanut.configure(body)
+        headers["X-OpenRouter-Metadata"] = "enabled"
     started = clock()
     served_provider = provider
     served_model = model
     try:
         async with asyncio.timeout(total_timeout_seconds):
             async with client.stream(
-                "POST", url, json=body, headers=_auth_headers(api_key)
+                "POST", url, json=body, headers=headers
             ) as response:
                 served_provider = response.headers.get("x-trustedrouter-provider") or provider
                 served_model = response.headers.get("x-trustedrouter-served-model") or model
@@ -2881,7 +2921,7 @@ async def provider_throughput_probe(
                         source="synthetic_throughput",
                     )
                 observation = await _observe_provider_stream(
-                    response,
+                    response if receipt is None else cast(httpx.Response, _StreamErrorTap(response, receipt)),
                     started=started,
                     clock=clock,
                 )
@@ -2911,6 +2951,14 @@ async def provider_throughput_probe(
             source="synthetic_throughput",
         )
 
+    if receipt is not None:
+        if not receipt.matches(served_provider, served_model, observation.finish_reason) or receipt.tokens is None:
+            return _rotation_error_sample(
+                provider, model, region=monitor_region, elapsed_ms=observation.elapsed_milliseconds,
+                error_status=None, error_type="invalid_peanut_receipt", source="synthetic_throughput",
+            )
+        observation.usage.input_tokens, observation.usage.output_tokens = receipt.tokens
+        served_provider = provider
     usage = observation.usage
     first_token_ms = observation.first_token_milliseconds
     # The cap is not a target. Count all nonempty answers at their actual
