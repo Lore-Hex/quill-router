@@ -192,9 +192,10 @@ with its cause, and is not run again until something was changed.
 - **The rows are there.** For every full settle the authorization is settled with
   the winner's charge, and the generation is there once with the same charge. The
   reservation is settled too, with nothing reserved and nothing booked, since the
-  lease books the money. No settle is in quarantine and none was passed over. Without
-  this line a run could finish every pack and never write a customer's settle: the
-  auditor puts one whose rows are missing in quarantine and calls its work done.
+  lease books the money. No settle is in quarantine and none was passed over.
+  Without this line a run could finish every pack and never write a customer's
+  settle: the auditor puts one whose rows are missing in quarantine and calls its
+  work done.
 - **It is fast.** An admitted authorize takes under 5 ms at the median and under
   10 ms for nine in ten, over all generators together, before its rows. This is the
   front door's part of the design's target (section 3 there), which counts the
@@ -230,10 +231,10 @@ with its cause, and is not run again until something was changed.
    goes up to its rate over a set time. It can send full generations. It asks for
    each terminal until it has its final answer. It reports each minute what was
    planned, started, admitted, busy and failed, the terminals that fell due and
-   those first sent within a second of it, and its latencies as counts by step, since several
-   machines' percentiles cannot be joined. It writes a file of its authorizations:
-   id, workspace, kind, charge, when the terminal fell due and was first sent, and
-   the time and the text of the last answer.
+   those first sent within a second of it, and its latencies as counts by step,
+   since several machines' percentiles cannot be joined. It writes a file of its
+   authorizations: id, workspace, kind, charge, when the terminal fell due and was
+   first sent, and the time and the text of the last answer.
 3. **The comparison** of those files with the packs and the rows, by id, sorted on
    both sides, and each pack's time.
 4. **The measurements**, one reading a minute, kept with the run: both topics and
@@ -272,9 +273,10 @@ production but the first, which ships as any release does.
   a limit of 200 packs and settles a second together, so at such a load it has to
   read a sample.
 - **What Python does**: the settles of requests that do not stream, as long as it
-  writes them, and after a settle the follow-ups that it takes from their queue, the balancer, the gateways and Python itself at this rate, a second
-  region, and a day of it. What a day at 20,000 a second leaves in the database is
-  decided when the load is near.
+  writes them, and after a settle the follow-ups that it takes from their queue,
+  the balancer, the gateways and Python itself at this rate, a second region, and
+  a day of it. What a day at 20,000 a second leaves in the database is decided
+  when the load is near.
 
 ## 8. What it costs
 
