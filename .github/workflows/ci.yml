@@ -785,7 +785,7 @@ jobs:
   #
   # No service containers and no enclave source: none of these files reads a
   # database DSN, TR_ENCLAVE_SOURCE_ROOT or TEST_SHARDS. The same checkout,
-  # markers, xdist grouping (gate_window's xdist_group) and split weights
+  # markers, xdist grouping and split weights
   # (.test_durations) as `test`, so each test runs as it did there.
   test-heavy:
     needs: scope
