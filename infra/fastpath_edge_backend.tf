@@ -19,11 +19,10 @@
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
   # Each node of infra/fastpath.tf has a group here and is a backend, but a
-  # retiring one's group is not a backend. 21 and 22 serve in the place of 19
-  # and 20, without root. The hand-over ("A flag the unit passes" in
-  # docs/runbooks/fastpath-deploy.md) drained 19 and 20 and switched them off,
-  # and their groups left the backend. 19 is removed and 20 is next.
-  fastpath_edge_retiring = ["tr-fastpath-20"]
+  # retiring one's group is not a backend. None is retiring: 21 and 22 serve
+  # in the place of 19 and 20, which are removed ("A flag the unit passes" in
+  # docs/runbooks/fastpath-deploy.md).
+  fastpath_edge_retiring = []
   # The share, in percent, of the enclave's authorize calls the control load
   # balancer sends through the edge (infra/control_lb_url_map.tf). 1 once
   # Python counted every comparison of the edge's verdict (#1904) on the

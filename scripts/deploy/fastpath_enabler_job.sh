@@ -139,9 +139,9 @@ set_env_vars="$(IFS='|'; echo "^|^${env_vars[*]}")"
 # plane's own secrets, each where it exists: the job keeps only their lookup
 # hashes, to leave their workspaces out (section 4(c)). Named outside the
 # TR_ prefix, since the control surface's settings may not hold them. The
-# async settle shadow's probe key stays confined to its own job; its
-# workspace is left out by TR_FASTPATH_PILOT_EXCLUDE, which names it
-# since WS2. The inventory lists names only, never a value; a failure to
+# async settle shadow's probe key stays confined to its own job, and its
+# workspace is not left out: it is on the include list (fastpath_lists.sh)
+# since that probe stopped. The inventory lists names only, never a value; a failure to
 # list stops the deploy.
 if ! secret_names="$(gc secrets list --format='value(name)')"; then
   log "refusing fast path enabler deploy: cannot list the secret inventory"

@@ -557,6 +557,50 @@ def drain_budgets_stand_still():
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def patched_safe_egress_resolve_has_no_wall_clock_timeout() -> Iterator[None]:
+    """Tests that patch `socket.getaddrinfo` must not trip `safe_egress`'s
+    wall-clock `RESOLVE_TIMEOUT_SECONDS` when a starved runner delays the
+    `asyncio.to_thread` worker. Unpatched lookups keep the real timeout, as do
+    lookups whose caller gave a shorter one, and `asyncio.to_thread` stays real;
+    timeout refusal is tested with a deadline signal in
+    `tests/test_user_model_rules.py`."""
+    import asyncio
+    import socket
+    import types
+    from typing import Any
+
+    from trusted_router.services import safe_egress
+
+    if getattr(safe_egress.asyncio, "_safe_egress_no_wall_clock_timeout", False):
+        yield  # A session that a test runs inside this one: its pin holds here.
+        return
+
+    def _is_real_getaddrinfo(fn: object) -> bool:
+        return (
+            isinstance(fn, types.FunctionType)
+            and fn.__code__.co_filename == socket.__file__
+            and fn.__name__ == "getaddrinfo"
+        )
+
+    class _SafeEgressAsyncio:
+        _safe_egress_no_wall_clock_timeout = True
+
+        async def wait_for(self, fut: Any, timeout: float | None) -> Any:
+            if timeout == safe_egress.RESOLVE_TIMEOUT_SECONDS and not _is_real_getaddrinfo(
+                safe_egress.socket.getaddrinfo
+            ):
+                return await fut
+            return await asyncio.wait_for(fut, timeout=timeout)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(safe_egress, "asyncio", _SafeEgressAsyncio())
+        yield
+
+
 @pytest.fixture(autouse=True)
 def deterministic_shadow_budgets(request, monkeypatch):
     """Fake shadow I/O and TestClient bodies consume only injected time.

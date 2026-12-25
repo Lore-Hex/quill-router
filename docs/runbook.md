@@ -1812,7 +1812,11 @@ revert merge's hot-region rollout completes so cold regions also return to
 flag-off.
 
 Emergency rollback in the same minute: move traffic to the previous pinned
-revision in every affected region, then pause the scheduler:
+revision in every affected region, then pause the scheduler. A revision without
+the network tag `tr-fastpath-client` cannot reach the fast path's nodes, and its
+leased calls time out. `docs/runbooks/fastpath-deploy.md`, "The nodes' internal
+port", says how to see the tag, and how to open the port first where it is
+missing:
 
 ```bash
 gcloud run services update-traffic trusted-router --region=<r> \

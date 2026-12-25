@@ -263,10 +263,11 @@ type walker struct {
 	lastTick int64
 	// grant is the lease's grant and expiry its answer's; released is what
 	// the close returned, and closedAt when its statement ran.
-	grant    GrantRequest
-	expiry   time.Time
-	released int64
-	closedAt within
+	grant     GrantRequest
+	expiry    time.Time
+	grantedAt within
+	released  int64
+	closedAt  within
 	// stamps are the writes' commit timestamps; moved, the holds whose
 	// stored snapshot a later commit moved on; script, the steps a walk
 	// takes, in order, before it chooses its own.
@@ -335,8 +336,8 @@ func newWalker(t *testing.T, s *Store, seed int64) *walker {
 	return &walker{t: t, s: s, c: c, ref: LeaseRef{req.Workspace, req.LeaseID}, rng: rng, aux: aux, seed: seed,
 		credits: credits[0] + credits[1] + credits[2],
 		state:   c.Init(), seen: map[string]int{}, tries: map[string]int{}, rows: map[string]DrainRow{}, grant: req,
-		expiry: got.Expiry, ids: rand.New(rand.NewSource(seed ^ 0x1d5)), drainIDs: map[int8]string{},
-		drainIdx: map[string]int8{}}
+		expiry: got.Expiry, grantedAt: within{start, got.CommitTS}, ids: rand.New(rand.NewSource(seed ^ 0x1d5)),
+		drainIDs: map[int8]string{}, drainIdx: map[string]int8{}}
 }
 
 // landed requires a write's commit timestamp after the walk's last.
@@ -1254,7 +1255,7 @@ func decoded(l Lease) map[string]any {
 
 // notDecoded are tr_lease's columns Lease does not carry: the store reads
 // them where it needs them.
-var notDecoded = []string{"revoked_at", "retire_at", "admit_floor"}
+var notDecoded = []string{"revoked_at", "retire_at", "admit_floor", "granted_at"}
 
 // checkDecoded holds a decoded lease to the walk's expectations for its
 // row, every field of it the test reads (decoded), and requires those to
@@ -1726,7 +1727,7 @@ func (w *walker) leaseWant() leaseWant {
 		"boundary_publish_time": spanner.NullTime{},
 		"drained_by":            spanner.NullString{StringVal: w.drainedBy, Valid: w.drainedBy != ""},
 		"closed_at":             spanner.NullTime{}, "close_kind": spanner.NullString{}, "retire_at": spanner.NullTime{},
-		"admit_floor": spanner.NullTime{},
+		"admit_floor": spanner.NullTime{}, "granted_at": w.grantedAt,
 	}
 	// An audit fault's commit revokes the lease's renewal; revoked_at is the
 	// time of a front door's revocation, which the walk never makes, so it
