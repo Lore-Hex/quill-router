@@ -135,16 +135,18 @@ def test_pool_pause_emails_are_off_unless_switched_on(monkeypatch) -> None:
 @pytest.mark.parametrize("revision", ["c07628b", "not-a-commit", "G" * 40, "A" * 40, "a" * 41])
 def test_a_source_revision_is_a_whole_commit_id(revision):
     """It is signed into the routing snapshot, so a short one names nothing for sure."""
-    with pytest.raises(ValidationError):
-        Settings(environment="test", source_revision=revision)
+    with pytest.raises(ValidationError, match="source_revision"):
+        Settings(_env_file=None, environment="test", source_revision=revision)
 
 
-def test_a_source_revision_is_a_commit_id_or_empty():
-    assert Settings(environment="test", source_revision="c07628b" + "0" * 33).source_revision == "c07628b" + "0" * 33
-    assert Settings(environment="test").source_revision == ""
+def test_a_source_revision_is_a_commit_id_or_empty(monkeypatch):
+    monkeypatch.delenv("TR_SOURCE_REVISION", raising=False)
+    assert Settings(_env_file=None, environment="test").source_revision == ""
+    monkeypatch.setenv("TR_SOURCE_REVISION", "c07628b" + "0" * 33)
+    assert Settings(_env_file=None, environment="test").source_revision == "c07628b" + "0" * 33
 
 
 @pytest.mark.parametrize("workspaces", ["two words", "w" * 65, ",".join(f"ws-{i}" for i in range(33))])
 def test_the_reserved_shadow_list_takes_only_what_the_edge_policy_can_hold(workspaces):
     with pytest.raises(ValidationError, match="shadow workspace set"):
-        Settings(environment="test", async_settle_shadow_workspaces=workspaces)
+        Settings(_env_file=None, environment="test", async_settle_shadow_workspaces=workspaces)

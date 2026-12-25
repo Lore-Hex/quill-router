@@ -2531,8 +2531,10 @@ def test_clickhouse_benchmark_samples_bind_every_filter(filters: dict[str, str],
     client = OperationalAnalyticsClient(
         base_url="http://clickhouse.invalid:8123", user="reader", password="sec" + "ret", transport=httpx.MockTransport(handler))
     [sample] = client.benchmark_samples(**filters, limit=0)
-    assert (sample.id, sample.streamed, sample.error_type) == ("bench-1", True, None)
+    assert (sample.id, sample.error_type) == ("bench-1", None)
+    assert sample.streamed is True
     [request] = asked
-    assert where in request.content.decode()
+    sql = request.content.decode()
+    assert where in sql and "LIMIT {limit:UInt32}\n" in sql
     bound = {name.removeprefix("param_"): value for name, value in request.url.params.items() if name.startswith("param_")}
     assert bound == {**filters, "limit": "1"}

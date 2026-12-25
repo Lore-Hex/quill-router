@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
-from google.api_core.exceptions import DeadlineExceeded, InternalServerError
+from google.api_core.exceptions import DeadlineExceeded, InternalServerError, ServiceUnavailable
 from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import _helpers as sdk_helpers
 from google.cloud.spanner_v1.session import Session
@@ -248,3 +248,102 @@ def test_wrapper_transport_reset_retains_no_private_error(sdk_database, method, 
         assert message not in rendered
         assert private_text not in rendered
         assert 'private' not in rendered
+
+
+@pytest.mark.parametrize('method', ['commit', 'begin_transaction', 'rollback'])
+@pytest.mark.parametrize('message', [None, 'missing', 'rst_stream',
+                                    'received unexpected EOS on DATA frame from server'])
+def test_wrapper_leaves_nonmatching_or_missing_reset_message_unchanged(sdk_database, method, message):
+    db, clock, _ = sdk_database
+    error = InternalServerError(message)
+    if message == 'missing':
+        del error.message
+    {'commit': db.errors, 'begin_transaction': db.begin_errors,
+     'rollback': db.rollback_errors}[method].append(error)
+    # Exercise the wrapper directly: the upstream SDK itself assumes a string
+    # message, so its checker is intentionally outside this wrapper witness.
+    with io.spanner_rpc_deadline(clock.monotonic()+TOTAL_SECONDS,
+                                max_rpc_seconds=PER_CALL_SECONDS):
+        with pytest.raises(InternalServerError) as caught:
+            getattr(db.spanner_api, method)()
+    assert caught.value is error
+
+
+@pytest.mark.parametrize('method', ['commit', 'begin_transaction', 'rollback'])
+def test_wrapper_requires_exact_error_class_and_shared_deadline(sdk_database, method):
+    db, clock, _ = sdk_database
+    errors = {'commit': db.errors, 'begin_transaction': db.begin_errors,
+              'rollback': db.rollback_errors}[method]
+
+    class DerivedInternalServerError(InternalServerError):
+        pass
+
+    error = DerivedInternalServerError('RST_STREAM')
+    errors.append(error)
+    with io.spanner_rpc_deadline(clock.monotonic()+TOTAL_SECONDS,
+                                max_rpc_seconds=PER_CALL_SECONDS):
+        with pytest.raises(DerivedInternalServerError) as caught:
+            getattr(db.spanner_api, method)()
+    assert caught.value is error
+    error = InternalServerError('RST_STREAM')
+    errors.append(error)
+    token = io._SPANNER_RPC_MAX_SECONDS.set(PER_CALL_SECONDS)
+    try:
+        assert io._SPANNER_RPC_DEADLINE.get() is None
+        with pytest.raises(InternalServerError) as caught:
+            getattr(db.spanner_api, method)()
+        assert caught.value is error
+    finally:
+        io._SPANNER_RPC_MAX_SECONDS.reset(token)
+
+
+def test_a_reset_read_is_left_to_the_sdk_even_under_a_cap(sdk_database):
+    """Only the three calls whose reset the SDK sleeps on are converted."""
+    db, clock, _ = sdk_database
+    error = InternalServerError('RST_STREAM')
+    db.read_errors = [error]
+    with io.spanner_rpc_deadline(clock.monotonic()+TOTAL_SECONDS, max_rpc_seconds=PER_CALL_SECONDS):
+        with pytest.raises(InternalServerError) as caught:
+            db.spanner_api.execute_streaming_sql()
+    assert caught.value is error
+
+
+@pytest.mark.parametrize('operation', ['admission', 'drain_health'])
+@pytest.mark.parametrize('error_type', [ServiceUnavailable, InternalServerError])
+@pytest.mark.parametrize('during_iteration', [False, True])
+def test_admission_snapshot_restarts_share_one_budget(
+        sdk_database, monkeypatch, operation, error_type, during_iteration):
+    from trusted_router import storage_gcp_async_admission as admission
+
+    db, clock, sleeps = sdk_database
+    monkeypatch.setattr(admission, 'time', clock, raising=False)
+    db.snapshot = lambda: nullcontext(db.session.snapshot())
+    db.read_duration = .2
+    db.read_errors = [error_type('RST_STREAM private SQL parameters') for _ in range(4)]
+    if during_iteration:
+        original = db.query
+
+        def query(**kwargs):
+            # Exercise a reset after the RPC returned its iterator as well.
+            yield from original(**kwargs)
+
+        db.spanner_api.execute_streaming_sql = query
+        db._trusted_router_rpc_deadlines = False
+        io.configure_spanner_rpc_deadlines(db)
+    started = clock.monotonic()
+    failure = None
+    try:
+        if operation == 'admission':
+            admission.read_admission(db, 'private-workspace')
+        else:
+            admission.read_health(db)
+    except Exception as error:
+        failure = error
+    # Before the repair, the real SDK retries all four failures with a fresh
+    # 500 ms budget each, consuming a full second before returning a result.
+    assert clock.monotonic()-started <= .5
+    assert type(failure) is DeadlineExceeded
+    assert db.calls == [('read', .5), ('read', pytest.approx(.3)), ('read', pytest.approx(.1))]
+    assert sleeps == []
+    assert io._SPANNER_RPC_DEADLINE.get() is None
+    assert io._SPANNER_RPC_MAX_SECONDS.get() is None

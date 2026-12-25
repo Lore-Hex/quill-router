@@ -203,8 +203,8 @@ def configure_spanner_rpc_deadlines(
     The API wrappers cap each RPC and its generated retry policy to the
     remaining budget. A ContextVar isolates concurrent request threads and also
     stops Transaction.commit's private RST_STREAM retry loop from receiving a
-    fresh budget on every attempt. Shadow's per-RPC-capped contexts fail
-    closed on a transport reset instead of taking the SDK's two-second backoff.
+    fresh budget on every attempt. Under a per-RPC cap a transport reset is an
+    error at once, instead of the SDK's two-second backoff.
     """
     if max_seconds <= 0:
         raise ValueError("Spanner RPC deadline must be positive")
