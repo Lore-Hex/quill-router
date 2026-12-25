@@ -40,6 +40,16 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
   queue: ${{ github.ref == 'refs/heads/main' && 'max' || 'single' }}
 
+# Without a floor git waits for a silent server as long as it takes. On
+# 2026-12-25, 11 of about 7,400 checkouts sat 8 to 19 minutes in their fetch
+# (1 second is usual); one used up its shard's 35 minutes and failed a price
+# refresh. With this, git gives up after a minute under 1,000 bytes a second
+# and actions/checkout, which passes its environment on, fetches again (three
+# attempts).
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 # Independent jobs instead of one serial pipeline: wall time becomes the
 # slowest job, not the sum. deploy.yml's gate and refresh-prices.yml's
 # publication gate require this WORKFLOW RUN's conclusion for the SHA. GitHub
