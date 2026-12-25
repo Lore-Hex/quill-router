@@ -1045,7 +1045,7 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     assert config.async_settle_pilot_workspace_ids == frozenset()
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].split(","))
-    assert len(reserved) == 2
+    assert len(reserved) == 3
     assert admission_workspaces(config) == {"admission_excluded_workspaces": sorted(reserved)}
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
