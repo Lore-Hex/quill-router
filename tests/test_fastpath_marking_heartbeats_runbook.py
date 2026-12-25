@@ -240,7 +240,7 @@ def test_marking_heartbeats_close_off_examples_match_comparison_windows() -> Non
 
 def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutoffs() -> None:
     """The six-hour size example ending at 16:30 exports its own logs through
-    16:40 and served timestamps before 16:30 instead of reusing the full-day
+    16:42 and served timestamps before 16:30 instead of reusing the full-day
     export, because comparison_day.py takes each process's first complete
     post-end line."""
     import shlex

@@ -963,6 +963,12 @@ def day(
 
     if passes is not None:
         faults += passes_faults(passes, totals, start, end)
+        # A difference near the end may be of one that started in the ten minutes
+        # after it, whose totals are wanted from past them too (differed_near).
+        for process, said_of in passes.items():
+            last = totals.get(process, [])[-1:]
+            if end <= said_of.began < end + SILENT and not any(one.last or one.at >= end + SILENT for one in last):
+                forced[process] = last[0].at if last else said_of.began
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
     reports: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -997,21 +1003,16 @@ def day(
         had = before_line.totals if before_line is not None else {}
 
         if close.at < start:
-            if whole:
-                faults += faults_of(process, said, start, end, of=of, gaps=False)
-                continue
             # The balancer's sample may have none of what it answered after its
             # last line, so at the edge it is no sign that it did not.
             passed = passes[process].at if passes is not None and process in passes else []
             may_have_served = passes is not None and max([close.at, *passed]) >= start - SILENT
-            if not (inst in served_in_day or close.open or may_have_served):
-                continue
             if close.open:
                 faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
-            if not close.last:
+            if not close.last and (inst in served_in_day or close.open or may_have_served):
                 forced[process] = close.at
                 forced_by_instance[inst].append((process, close.at))
-            faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
+            faults += faults_of(process, said, start, end, of=of, gaps=False)
             continue
 
         within = [line for line in said if start <= line.at < end]

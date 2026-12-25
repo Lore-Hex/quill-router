@@ -1790,11 +1790,11 @@ To stop routing settles through the edge at any point:
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
    `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and in
-   `tests/test_fastpath_lists.py`, both in one change ("To stop" of "Answering
-   settles"), and deploy through `.github/workflows/deploy-production.yml`. If
-   its billing gate (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a
-   5xx of the edge's own, do 2 to 4 first and then this: at weight `0` no new settle
-   reaches the edge, and one that it had won is won for Python's retry too.
+   `tests/test_fastpath_lists.py`, both in one change, and deploy through
+   `.github/workflows/deploy-production.yml`. If its billing gate
+   (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
+   edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
+   the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
    change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
@@ -3456,9 +3456,10 @@ these is so:
    down.
 
 **A deploy that ended on the way** can leave a region's traffic on two
-revisions, or the tag `staged-drain` on the one that it was leaving, and the next
-deploy, whatever it sets, refuses to start while either is so in a region that is
-not held. If the edge has to answer none, the settle route goes to weight `0`
+revisions, or the tag `staged-drain` on the one that it was leaving. The next
+deploy, whatever it sets, refuses to start while a region that is not held has
+either of these: two revisions with traffic, or the tag on one that has none. If
+the edge has to answer none, the settle route goes to weight `0`
 first, which needs no deploy ("The way back" of "Raising the settle route
 weight"). Then, with the deploy lock still held by the run that ended:
 
@@ -4451,7 +4452,7 @@ unchanged until close-off finishes).
    up to seven earlier days) were compared.
 
    For a size from S to E, run the same reader with `--size --end` on the
-   size-specific log (`16:40` cutoff) and served (`16:30` cutoff) exports:
+   size-specific log (`16:42` cutoff) and served (`16:30` cutoff) exports:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of heartbeat --size \

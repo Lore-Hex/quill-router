@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -2720,9 +2721,9 @@ def test_a_gate_names_a_process_that_never_wrote_its_totals(of: str) -> None:
 
 @pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
 def test_a_gate_does_not_go_by_totals_that_went_down_just_before_it(of: str) -> None:
-    """The process had ended by the start, and its differences near it are the window's."""
-    for less in (0, 1):
-        lines = [*_gate(of), *(_line(START - at * MINUTE, "b2", last=int(at == 1), of=of, same=5 - less * (at == 1)) for at in (3, 2, 1))]
+    """The process had ended by the start, or said no more, and its differences near it are the window's."""
+    for less, last in itertools.product((0, 1), (1, 0) if of == "heartbeat" else (1,)):
+        lines = [*_gate(of), *(_line(START - at * MINUTE, "b2", last=last * (at == 1), of=of, same=5 - less * (at == 1)) for at in (3, 2, 1))]
         found = _gate_day(lines, of)
         assert found["whole"] is found["counts"] is not less, found
         assert any(f"process b2 counts less at {START - MINUTE} than" in fault for fault in found["first_of_them"]) is bool(less)
@@ -2757,6 +2758,29 @@ def test_a_difference_within_ten_minutes_after_a_gates_window_is_of_it(
     lines = [*_gate("settle"), _diff("gwa-1", at=GATE_END + after)]
     code, found = _read_gate(lines, "settle", tmp_path, capsys)
     assert found["counts"] is counts and code == (0 if counts else 1), found
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("began", "until", "last", "stopped"), [
+    # Its difference of 9:45, whose own line is lost, is first in its totals of 10:30.
+    (8 * MINUTE + MINUTE // 2, 9 * MINUTE + MINUTE // 2, 0, 9 * MINUTE + MINUTE // 2),
+    (8 * MINUTE + MINUTE // 2, 10 * MINUTE + MINUTE // 2, 0, None),
+    (8 * MINUTE + MINUTE // 2, 9 * MINUTE + MINUTE // 2, 1, None),
+    (0, 10 * MINUTE - 1, 0, 10 * MINUTE - 1),
+    (0, 10 * MINUTE, 0, None),
+    # It ended before its first totals.
+    (0, None, 0, 0), (10 * MINUTE - 1, None, 0, 10 * MINUTE - 1), (10 * MINUTE, None, 0, None),
+])
+def test_a_process_that_began_just_after_the_window_has_totals_past_the_ten_minutes_too(
+    of: str, began: int, until: int | None, last: int, stopped: int | None
+) -> None:
+    lines = [*_gate(of), *([] if until is None else [_line(GATE_END + until, "b2", last=last, of=of, same=9)])]
+    passes = {**_passes_for(_gate(of), of), "b2": _passes(GATE_END + began, GATE_END + began, GATE_END + 12 * MINUTE)}
+    for explained in ((), ("b2",)):
+        found, _ = comparison_day.day(
+            lines, of, START, GATE_END, _served_for(_gate(of), of), explained=explained, passes=passes)
+        assert found["counts"] is (stopped is None or bool(explained)), found
+        assert found["ended_by_force"] == ({} if stopped is None else {"b2": GATE_END + stopped})
 
 
 def _passes(began: int, first: int, until: int, ended: int | None = None) -> Any:
@@ -3081,7 +3105,7 @@ def test_what_a_process_writes_after_a_size_is_not_of_it() -> None:
 
 @pytest.mark.parametrize(
     "passes",
-    [_passes(SETTLE_SIZE_END + 1, SETTLE_SIZE_END + 1, SETTLE_SIZE_END + 2),
+    [_passes(SETTLE_SIZE_END + 10 * MINUTE, SETTLE_SIZE_END + 10 * MINUTE, SETTLE_SIZE_END + 12 * MINUTE),
      _passes(START - HOUR, START - 11 * MINUTE, START - 11 * MINUTE + 1, START - 10 * MINUTE - 1)],
     ids=["after it", "before it"],
 )
@@ -3095,16 +3119,16 @@ def test_a_process_that_was_not_there_in_a_size_is_not_of_it(passes: Any) -> Non
 @pytest.mark.parametrize(("began", "right"), [(-1, False), (0, True)])
 def test_what_a_process_that_started_after_a_size_did_is_not_of_it(began: int, right: bool, last: int) -> None:
     """It passed one for want of rules, failed one that its totals do not have yet, and stopped, by itself or not.
-    Of one that started before the end, all that is of the size."""
+    Of one that started before the end, all that is of the size. How it stopped has to be explained of either."""
     at = SETTLE_SIZE_END + 2 * MINUTE
     lines = [*_settle_size(), _line(at, "b2", last=last, of="settle", held_back={}, answered=7, **{"passed.no_rules": 1}),
              _apart(1, "failed.busy", "gwa-1", "b2", "settle")]
     start = SETTLE_SIZE_END + began
     passes = {"a1": A1_PASSES, "b2": _passes(start, start, at + 1, at + 1 if last else None)}
     found = _read_settle_size(lines, passes=passes)
-    assert found["counts"] is right and (found["whole"] or not right), found
+    assert found["counts"] is (right and bool(last)) and (found["whole"] or not found["counts"]), found
     assert found["wrong"] == ({} if right else {"failed.busy": 1, "passed.no_rules": 1})
-    assert found["ended_by_force"] == ({} if right or last else {"b2": at}) and found["ends"]["answered"] == (1000 if right else 1007)
+    assert found["ended_by_force"] == ({} if last else {"b2": at}) and found["ends"]["answered"] == (1000 if right else 1007)
 
 
 @pytest.mark.parametrize(("passed_until", "whole"), [(6, True), (16, True), (17, False), (60, False)])
