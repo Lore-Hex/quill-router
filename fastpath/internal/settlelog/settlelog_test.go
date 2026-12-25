@@ -1096,38 +1096,56 @@ func TestARecordHeldPastMaxExtensionComesBack(t *testing.T) {
 }
 
 // TestARecordLeftToTheLogIsKeptOnce: a member that leaves a record each time
-// that it comes keeps it once, however often that is; it stops at once, and the
-// next member gets the record.
+// that it comes keeps it until maxExtension has passed since, or until it
+// comes again if that is sooner, as after a slow handler. It stops at once, and
+// the next member gets the record. A minute of simulated time is never reached.
 func TestARecordLeftToTheLogIsKeptOnce(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		defer func(was time.Duration) { maxExtension = was }(maxExtension)
 		maxExtension = 2 * time.Second
 		f := newFakeLog(t, true)
-		if err := wait(t, f.log(t).Publish("la", []byte("la#1"), nil)); err != nil {
-			t.Fatal(err)
+		l := f.log(t)
+		publish := func(lease, data string) {
+			if err := wait(t, l.Publish(lease, []byte(data), nil)); err != nil {
+				t.Error(err)
+			}
 		}
-		ctx, cancel := context.WithCancel(context.Background())
+		publish("la", "la#1")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
+		go func() {
+			time.Sleep(2500 * time.Millisecond) // la#1 was left at 1 s, and is let go by 3 s
+			publish("lb", "lb#1")
+			time.Sleep(1500 * time.Millisecond)
+			publish("lb", "lb#2")
+		}()
 		s := Subscribe(f.client, f.sub, -1)
-		kept, left, stopped := []int{}, 0, time.Time{}
+		handlers := []time.Duration{time.Second, 12 * time.Second, 0} // of la#1, each time
+		var got []string
+		var stopped time.Time
 		err := s.Receive(ctx, func(_ context.Context, d *Delivery) {
-			d.Leave()
 			s.mu.Lock()
-			kept, left = append(kept, len(s.outstanding)), len(s.left)
+			got = append(got, fmt.Sprintf("%s %d %d", d.Data, len(s.outstanding), len(s.left)))
 			s.mu.Unlock()
-			if len(kept) == 5 {
+			if d.Lease != "la" {
+				d.Ack()
+				return
+			}
+			took := handlers[0]
+			handlers = handlers[1:]
+			time.Sleep(took)
+			d.Leave()
+			if len(handlers) == 0 {
 				stopped = time.Now()
 				cancel()
 			}
 		})
-		if err != nil || !slices.Equal(kept, []int{1, 1, 1, 1, 1}) || left != 1 {
-			t.Fatalf("Receive: %v; kept at each delivery: %v, want 1; %d left to the log, want 1", err, kept, left)
+		// Each with how many are outstanding, itself among them, and how many left.
+		if want := []string{"la#1 1 0", "lb#1 2 1", "lb#2 1 0", "la#1 1 0", "la#1 1 0"}; err != nil || !slices.Equal(got, want) {
+			t.Fatalf("Receive: %v; got %q, want %q", err, got, want)
 		}
 		if took := time.Since(stopped); took != 0 || len(s.outstanding) != 0 || len(s.left) != 0 {
 			t.Fatalf("stopped after %v, holding %d records, %d of them left to the log", took, len(s.outstanding), len(s.left))
-		}
-		if m := f.srv.Messages(); len(m) != 1 || m[0].Acks != 0 {
-			t.Fatalf("the record left to the log: %+v", m)
 		}
 		if got := f.receive(t, 1, 40*time.Second, nil); !equal(got["la"], []string{"la#1"}) {
 			t.Fatalf("the next member got %v", got)

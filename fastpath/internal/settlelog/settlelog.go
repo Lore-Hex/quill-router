@@ -649,8 +649,8 @@ type Subscription struct {
 	mu          sync.Mutex
 	active      map[string]bool
 	outstanding map[*pubsub.Message]bool
-	// left are the outstanding records that were left to the log, by when the
-	// client library has let go of each.
+	// left are the outstanding records that were left to the log, each until it
+	// comes again or by, when the client library has let go of it.
 	left []leftRecord
 }
 
@@ -704,9 +704,9 @@ func (d *Delivery) Nack() { d.sub.settle(d.msg, false) }
 
 // Leave leaves the record to the log, neither acknowledged nor asked for: it
 // is delivered again, to any member, once the client library has let go of it
-// (maxExtension) or Receive has stopped. Until then it is outstanding, and no
-// longer, so a record left each time that it comes is kept once and not once
-// for each time.
+// (maxExtension) or Receive has stopped. It is outstanding until then, so that
+// a stop gives it back at once. A record left each time that it comes is kept
+// once, and not once for each time.
 func (d *Delivery) Leave() {
 	s := d.sub
 	s.mu.Lock()
@@ -717,14 +717,18 @@ func (d *Delivery) Leave() {
 }
 
 // dropLapsed forgets the records left to the log that the client library has
-// let go of. s.mu is held.
-func (s *Subscription) dropLapsed() {
-	now, n := time.Now(), 0
-	for n < len(s.left) && !now.Before(s.left[n].by) {
-		delete(s.outstanding, s.left[n].msg)
-		n++
-	}
-	s.left = slices.Delete(s.left, 0, n)
+// let go of: the one that comes again now, which the log sends only once it is
+// let go, and any whose time is over, which another member may have. s.mu is
+// held.
+func (s *Subscription) dropLapsed(again string) {
+	now := time.Now()
+	s.left = slices.DeleteFunc(s.left, func(r leftRecord) bool {
+		lapsed := r.msg.ID == again || !now.Before(r.by)
+		if lapsed {
+			delete(s.outstanding, r.msg)
+		}
+		return lapsed
+	})
 }
 
 // settle acknowledges a delivered record, or asks for it again, once. A
@@ -789,7 +793,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 			m.Nack()
 			return
 		}
-		s.dropLapsed()
+		s.dropLapsed(m.ID)
 		s.active[lease] = true
 		s.outstanding[m] = true
 		s.mu.Unlock()
