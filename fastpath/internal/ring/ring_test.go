@@ -1038,3 +1038,105 @@ func TestTheFakeRefusesCancelledCalls(t *testing.T) {
 		t.Error("a cancelled read")
 	}
 }
+
+// TestRankOrdersServingMembersWithRoleAndAgreesWithOwner: Rank counts only
+// live, serving members with the role, orders them by descending Score with
+// the lower address first on a tie, puts any other address after the last,
+// and agrees with Owner at place 0 for OwnerRole.
+func TestRankOrdersServingMembersWithRoleAndAgreesWithOwner(t *testing.T) {
+	if AuditorRole != "auditor" {
+		t.Fatalf("AuditorRole = %q, want auditor", AuditorRole)
+	}
+	if r, of := (View{}).Rank(AuditorRole, "a:1", "lease-1"); r != 0 || of != 0 {
+		t.Fatalf("empty view: got (%d, %d), want (0, 0)", r, of)
+	}
+	members := []store.Member{
+		{Address: "dead:1", Roles: []string{OwnerRole, AuditorRole}, State: store.Serving, Live: false},
+		{Address: "leaving:1", Roles: []string{OwnerRole, AuditorRole}, State: store.Leaving, Live: true},
+		{Address: "withdrawn:1", Roles: []string{OwnerRole, AuditorRole}, State: store.Withdrawn, Live: true},
+		{Address: "owner-only:1", Roles: []string{OwnerRole}, State: store.Serving, Live: true},
+		{Address: "auditor-1:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+		{Address: "both-1:1", Roles: []string{OwnerRole, AuditorRole}, State: store.Serving, Live: true},
+		{Address: "both-2:1", Roles: []string{OwnerRole, AuditorRole}, State: store.Serving, Live: true},
+		{Address: "auditor-2:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+	}
+	v := View{Members: members}
+	auditors := []string{"auditor-1:1", "both-1:1", "both-2:1", "auditor-2:1"}
+	excluded := []string{"dead:1", "leaving:1", "withdrawn:1", "owner-only:1", "absent:1"}
+
+	for _, k := range keys(200) {
+		ordered := slices.Clone(auditors)
+		slices.SortFunc(ordered, func(a, b string) int {
+			sa, sb := Score(a, k), Score(b, k)
+			if sa != sb {
+				if sa > sb {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+		for want, addr := range ordered {
+			if r, of := v.Rank(AuditorRole, addr, k); r != want || of != len(auditors) {
+				t.Fatalf("key %s, %s: got (%d, %d), want (%d, %d)", k, addr, r, of, want, len(auditors))
+			}
+		}
+		for _, addr := range excluded {
+			if r, of := v.Rank(AuditorRole, addr, k); r != len(auditors) || of != len(auditors) {
+				t.Fatalf("key %s, excluded %s: got (%d, %d), want (%d, %d)", k, addr, r, of, len(auditors), len(auditors))
+			}
+		}
+		owner, ok := v.Owner(k)
+		if !ok {
+			t.Fatalf("key %s has no owner", k)
+		}
+		if r, of := v.Rank(OwnerRole, owner.Address, k); r != 0 || of != 3 {
+			t.Fatalf("key %s: Owner is %s, Rank got (%d, %d), want (0, 3)", k, owner.Address, r, of)
+		}
+		for _, m := range v.Owners() {
+			r, of := v.Rank(OwnerRole, m.Address, k)
+			if of != 3 || (r == 0) != (m.Address == owner.Address) {
+				t.Fatalf("key %s, %s: Rank (%d, %d), Owner %s", k, m.Address, r, of, owner.Address)
+			}
+		}
+	}
+
+	// No eligible member for the role returns (0, 0).
+	noAuditors := View{Members: members[:4]}
+	if r, of := noAuditors.Rank(AuditorRole, "leaving:1", "lease-1"); r != 0 || of != 0 {
+		t.Fatalf("no serving auditors: got (%d, %d), want (0, 0)", r, of)
+	}
+	noOwners := View{Members: []store.Member{
+		{Address: "auditor-1:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+	}}
+	if _, ok := noOwners.Owner("ws/0"); ok {
+		t.Fatal("view with no owners named one")
+	}
+	if r, of := noOwners.Rank(OwnerRole, "auditor-1:1", "ws/0"); r != 0 || of != 0 {
+		t.Fatalf("no serving owners: got (%d, %d), want (0, 0)", r, of)
+	}
+}
+
+// TestRankBreaksScoreTiesByLowerAddress: when members have the same score for
+// a key, the lower address comes first.
+func TestRankBreaksScoreTiesByLowerAddress(t *testing.T) {
+	saved := score
+	defer func() { score = saved }()
+	score = func(address, _ string) uint64 {
+		if address == "high:1" {
+			return 200
+		}
+		return 100
+	}
+	v := View{Members: []store.Member{
+		{Address: "c:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+		{Address: "a:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+		{Address: "high:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+		{Address: "b:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+	}}
+	for addr, want := range map[string]int{"high:1": 0, "a:1": 1, "b:1": 2, "c:1": 3, "other:1": 4} {
+		if r, of := v.Rank(AuditorRole, addr, "lease-1"); r != want || of != 4 {
+			t.Fatalf("%s: got (%d, %d), want (%d, 4)", addr, r, of, want)
+		}
+	}
+}

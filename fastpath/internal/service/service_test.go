@@ -3719,3 +3719,360 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
 	}
 }
+
+type viewStub struct {
+	view   ring.View
+	readAt time.Time
+}
+
+func (v viewStub) View() (ring.View, time.Time) { return v.view, v.readAt }
+
+// TestAuditorRankCases checks auditorRank across healthy views, stale or
+// missing views, empty auditor sets, leaving members, missing rows, non-live
+// rows and withdrawn rows.
+func TestAuditorRankCases(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	since := func(read time.Time) time.Duration { return now.Sub(read) }
+	const maxAge = time.Minute
+
+	self, peer1, peer2 := "self:1", "peer1:1", "peer2:1"
+	serving := func(addr string, roles ...string) store.Member {
+		return store.Member{Address: addr, Roles: roles, State: store.Serving, Live: true}
+	}
+	vTwo := ring.View{Members: []store.Member{serving(self, ring.AuditorRole), serving(peer1, ring.AuditorRole)}}
+	var selfFirst, peerFirst string
+	for i := 0; selfFirst == "" || peerFirst == ""; i++ {
+		id := fmt.Sprintf("lease-%d", i)
+		r, _ := vTwo.Rank(ring.AuditorRole, self, id)
+		if r == 0 && selfFirst == "" {
+			selfFirst = id
+		}
+		if r == 1 && peerFirst == "" {
+			peerFirst = id
+		}
+	}
+
+	// Fresh view with two serving auditors divides leases by ring rank.
+	fresh := auditorRank(viewStub{view: vTwo, readAt: now.Add(-maxAge)}, self, maxAge, since)
+	if r, of := fresh(selfFirst); r != 0 || of != 2 {
+		t.Fatalf("fresh selfFirst: got (%d, %d), want (0, 2)", r, of)
+	}
+	if r, of := fresh(peerFirst); r != 1 || of != 2 {
+		t.Fatalf("fresh peerFirst: got (%d, %d), want (1, 2)", r, of)
+	}
+
+	// Untrusted view (too old or zero readAt) falls back to (0, 1).
+	for name, stub := range map[string]viewStub{
+		"stale": {view: vTwo, readAt: now.Add(-maxAge - time.Nanosecond)},
+		"zero":  {view: vTwo, readAt: time.Time{}},
+	} {
+		fn := auditorRank(stub, self, maxAge, since)
+		if r, of := fn(peerFirst); r != 0 || of != 1 {
+			t.Fatalf("%s view: got (%d, %d), want (0, 1)", name, r, of)
+		}
+	}
+
+	// No live serving member with the auditor role falls back to (0, 1), even
+	// when this process is leaving.
+	for name, members := range map[string][]store.Member{
+		"empty":        nil,
+		"owners_only":  {serving(self, ring.OwnerRole), serving(peer1, ring.OwnerRole)},
+		"only_leaving": {{Address: self, Roles: []string{ring.AuditorRole}, State: store.Leaving, Live: true}},
+	} {
+		fn := auditorRank(viewStub{view: ring.View{Members: members}, readAt: now}, self, maxAge, since)
+		if r, of := fn(peerFirst); r != 0 || of != 1 {
+			t.Fatalf("%s: got (%d, %d), want (0, 1)", name, r, of)
+		}
+	}
+
+	// A process that is leaving while other serving auditors are live takes
+	// the place after the last.
+	leavingView := ring.View{Members: []store.Member{
+		{Address: self, Roles: []string{ring.AuditorRole}, State: store.Leaving, Live: true},
+		serving(peer1, ring.AuditorRole),
+		serving(peer2, ring.AuditorRole),
+	}}
+	leavingFn := auditorRank(viewStub{view: leavingView, readAt: now}, self, maxAge, since)
+	if r, of := leavingFn(selfFirst); r != 2 || of != 2 {
+		t.Fatalf("leaving with two serving peers: got (%d, %d), want (2, 2)", r, of)
+	}
+
+	// Not among serving auditors and not leaving (row absent, not live, or
+	// withdrawn) chooses the safe side: (0, 1).
+	for name, members := range map[string][]store.Member{
+		"row_absent": {serving(peer1, ring.AuditorRole), serving(peer2, ring.AuditorRole)},
+		"not_live": {
+			{Address: self, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: false},
+			serving(peer1, ring.AuditorRole),
+		},
+		"withdrawn": {
+			{Address: self, Roles: []string{ring.OwnerRole, ring.AuditorRole}, State: store.Withdrawn, Live: true},
+			serving(peer1, ring.AuditorRole),
+		},
+	} {
+		fn := auditorRank(viewStub{view: ring.View{Members: members}, readAt: now}, self, maxAge, since)
+		if r, of := fn(peerFirst); r != 0 || of != 1 {
+			t.Fatalf("%s: got (%d, %d), want (0, 1)", name, r, of)
+		}
+	}
+}
+
+type countingRing struct {
+	mu        sync.Mutex
+	members   []store.Member
+	reads     int
+	lastState string
+	leftOnce  sync.Once
+	left      chan struct{}
+}
+
+func (r *countingRing) Join(context.Context, string, []string) (int64, time.Time, error) {
+	return 1, time.Now(), nil
+}
+
+func (r *countingRing) Heartbeat(_ context.Context, _ string, _ int64, state string) (bool, time.Time, error) {
+	r.mu.Lock()
+	r.lastState = state
+	r.mu.Unlock()
+	if state == store.Leaving && r.left != nil {
+		r.leftOnce.Do(func() { close(r.left) })
+	}
+	return true, time.Now(), nil
+}
+
+func (r *countingRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reads++
+	return slices.Clone(r.members), time.Now(), nil
+}
+
+// TestAuditorDivisionWiringAndDefaults checks that Defaults sets TakeOver,
+// agreed copies Store.Skew to Ticker.Skew, an admission+auditor process shares
+// one membership watcher, an auditor-alone process starts one, and both wire
+// Rank into Ticker and Pending.
+func TestAuditorDivisionWiringAndDefaults(t *testing.T) {
+	def := Defaults()
+	if def.Pending.TakeOver != auditor.DefaultTakeOver {
+		t.Fatalf("Defaults().Pending.TakeOver = %v, want %v", def.Pending.TakeOver, auditor.DefaultTakeOver)
+	}
+	def.Store.Skew = 3 * time.Second
+	if got := def.agreed(); got.Ticker.Skew != 3*time.Second {
+		t.Fatalf("agreed().Ticker.Skew = %v, want 3s", got.Ticker.Skew)
+	}
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	for _, tc := range []struct {
+		name      string
+		admission bool
+	}{
+		{"admission_and_auditor_share_watcher", true},
+		{"auditor_alone_starts_watcher", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endsWithinAMinute(t)
+			ps := pubSub(t)
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor = tc.admission, true
+			cfg.Region, cfg.Key = "us-central1", key
+			cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+			cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+				"projects/spike/subscriptions/stager"
+			cfg.CompareRecords = false
+			cfg.Ring, cfg.Switch = time.Hour, time.Hour
+			cfg.Ticker.Every, cfg.Pending.Every, cfg.Runtime.CommitEvery = time.Hour, time.Hour, time.Hour
+			cfg.HandOff = 0
+			if tc.admission {
+				ln := listen(t)
+				cfg.Listener, cfg.Address = ln, ln.Addr().String()
+			} else {
+				cfg.Address = "auditor-alone:1"
+			}
+			peer := "peer-auditor:1"
+			ringStore := &countingRing{
+				members: []store.Member{
+					{Address: cfg.Address, Epoch: 1, Roles: roles(cfg), State: store.Serving, Live: true},
+					{Address: peer, Epoch: 1, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+				},
+				left: make(chan struct{}),
+			}
+			cfg.ringStore = ringStore
+			leave := make(chan struct{})
+			cfg.Leave = leave
+
+			var gotRC auditor.Config
+			var gotTC auditor.TickerConfig
+			var gotPC auditor.PendingConfig
+			wired := make(chan struct{})
+			savedRuntime, savedTicker, savedPending := newRuntime, newTicker, newPending
+			defer func() {
+				newRuntime, newTicker, newPending = savedRuntime, savedTicker, savedPending
+			}()
+			newRuntime = func(c auditor.Config) (*auditor.Runtime, error) {
+				gotRC = c
+				return savedRuntime(c)
+			}
+			newTicker = func(c auditor.TickerConfig) (*auditor.Ticker, error) {
+				gotTC = c
+				return savedTicker(c)
+			}
+			newPending = func(c auditor.PendingConfig) (*auditor.Pending, error) {
+				gotPC = c
+				close(wired)
+				return savedPending(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg, Clients{Spanner: shared, PubSub: ps}) }()
+			select {
+			case <-wired:
+			case err := <-done:
+				t.Fatalf("Run ended before auditor wired: %v", err)
+			}
+			close(leave)
+			select {
+			case <-ringStore.left:
+			case err := <-done:
+				t.Fatalf("Run ended before leaving state written: %v", err)
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Run returned %v", err)
+			}
+
+			ringStore.mu.Lock()
+			reads := ringStore.reads
+			lastState := ringStore.lastState
+			ringStore.mu.Unlock()
+			if reads != 1 {
+				t.Fatalf("Members read %d times, want 1 (one shared watcher)", reads)
+			}
+			if lastState != store.Leaving {
+				t.Fatalf("after stop, last ring state = %q, want %q", lastState, store.Leaving)
+			}
+			if gotRC.RetireRank == nil || gotTC.Rank == nil || gotPC.Rank == nil {
+				t.Fatalf("Rank not wired: retire=%v ticker=%v pending=%v",
+					gotRC.RetireRank != nil, gotTC.Rank != nil, gotPC.Rank != nil)
+			}
+			if gotTC.Skew != cfg.Store.Skew {
+				t.Fatalf("ticker Skew = %v, want %v", gotTC.Skew, cfg.Store.Skew)
+			}
+			v := ring.View{Members: ringStore.members}
+			var ownLease, peerLease string
+			for i := 0; ownLease == "" || peerLease == ""; i++ {
+				id := fmt.Sprintf("lease-%d", i)
+				r, _ := v.Rank(ring.AuditorRole, cfg.Address, id)
+				if r == 0 && ownLease == "" {
+					ownLease = id
+				}
+				if r == 1 && peerLease == "" {
+					peerLease = id
+				}
+			}
+			for name, fn := range map[string]func(string) (int, int){
+				"retire":  gotRC.RetireRank,
+				"ticker":  gotTC.Rank,
+				"pending": gotPC.Rank,
+			} {
+				if r, of := fn(ownLease); r != 0 || of != 2 {
+					t.Fatalf("%s Rank(ownLease) = (%d, %d), want (0, 2)", name, r, of)
+				}
+				if r, of := fn(peerLease); r != 1 || of != 2 {
+					t.Fatalf("%s Rank(peerLease) = (%d, %d), want (1, 2)", name, r, of)
+				}
+			}
+		})
+	}
+
+	t.Run("auditor_alone_marks_leaving_on_stop", func(t *testing.T) {
+		endsWithinAMinute(t)
+		ps := pubSub(t)
+		cfg := Defaults()
+		cfg.Admission, cfg.Auditor = false, true
+		cfg.Address, cfg.Region, cfg.Key = "auditor-stop:1", "us-central1", key
+		cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+		cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+			"projects/spike/subscriptions/stager"
+		cfg.CompareRecords = false
+		cfg.Ring, cfg.Switch = time.Hour, time.Hour
+		cfg.Ticker.Every, cfg.Pending.Every, cfg.Runtime.CommitEvery = time.Hour, time.Hour, time.Hour
+		cfg.Alert = func(string, string) {}
+		cfg = cfg.agreed()
+		ringStore := &countingRing{
+			members: []store.Member{{Address: cfg.Address, Epoch: 1, Roles: roles(cfg), State: store.Serving, Live: true}},
+		}
+		cfg.ringStore = ringStore
+		s, err := store.New(shared, cfg.Store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settle, err := settlelog.OpenLog(ps, cfg.SettleTopic, cfg.settle())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer settle.Stop()
+		records, err := settlelog.OpenRecords(ps, cfg.RecordTopic, cfg.publish())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer records.Stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		armed := make(chan (<-chan struct{}), 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- lifecycle(ctx, func(p *parts) {
+				armed <- p.armed
+				p.start(ctx, cfg, Clients{Spanner: shared, PubSub: ps}, s, settle, records)
+			})
+		}()
+		select {
+		case ch := <-armed:
+			<-ch
+		case err := <-done:
+			t.Fatalf("lifecycle ended before armed: %v", err)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("lifecycle returned %v", err)
+		}
+		ringStore.mu.Lock()
+		lastState := ringStore.lastState
+		ringStore.mu.Unlock()
+		if lastState != store.Leaving {
+			t.Fatalf("after stop, last ring state = %q, want %q", lastState, store.Leaving)
+		}
+	})
+}
+
+// TestCheckPendingWorkersBounds checks that CheckPending and valid accept 1 to
+// MaxPendingWorkers (64), including Defaults().Pending.Workers, and refuse 0,
+// negative counts and counts above 64.
+func TestCheckPendingWorkersBounds(t *testing.T) {
+	base := func() Config {
+		cfg := Defaults()
+		cfg.Admission, cfg.Address, cfg.Region, cfg.Key = true, "127.0.0.1:1", "us-central1", key
+		cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+		return cfg
+	}
+	for _, tc := range []struct {
+		workers int
+		ok      bool
+	}{
+		{-1, false},
+		{0, false},
+		{1, true},
+		{auditor.DefaultPendingWorkers, true},
+		{MaxPendingWorkers, true},
+		{MaxPendingWorkers + 1, false},
+	} {
+		cfg := base()
+		cfg.Pending.Workers = tc.workers
+		checkErr := CheckPending(cfg)
+		validErr := cfg.valid()
+		if (checkErr == nil) != tc.ok || (validErr == nil) != tc.ok {
+			t.Fatalf("workers=%d: CheckPending=%v valid=%v, want ok=%v", tc.workers, checkErr, validErr, tc.ok)
+		}
+	}
+}

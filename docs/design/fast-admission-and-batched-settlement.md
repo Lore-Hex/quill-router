@@ -1124,10 +1124,11 @@ synchronous holds, through `settle_atomic`.
   - While a lease is open, only its owner publishes terminals, and never two
     for one authorization. So the stored winners are needed only once the
     lease is draining, and are loaded then.
-- Each auditor node's ticker publishes ticks for the draining leases of its
-  region, whichever member holds them, numbered by its clock's microseconds. A
-  tick at or below the last that a member applied does not change the lease's
-  progress. It can still set off what the drain has left to do.
+- The auditor nodes' tickers publish ticks for the draining leases of their
+  region, whichever member holds them, numbered by the ticker's clock in
+  microseconds. A tick at or below the last that a member applied does not
+  change the lease's progress. It can still set off what the drain has left to
+  do.
 - A gap in an owner's sequence numbers stops the lease's processing and
   alerts. Numbers are given at decision (§4.2), so this is the backstop for
   the lease's order: a later record stored without an earlier one shows as
@@ -1159,6 +1160,38 @@ synchronous holds, through `settle_atomic`.
   - The 7 days outlast the enclave's queue, which holds a settle for at most
     about 52 hours: 1,024 jobs on one worker, each with at most six attempts
     of up to 28 seconds (§4.5).
+
+**Dividing fleet-wide auditor work.** Pending work, retired staged-record
+drops, lease retirement sweeps, expired-lease draining marks and draining-lease
+ticks are divided by lease among the live, serving auditor members, ordered for
+each lease ID by the same rendezvous score the ownership ring uses. Correctness
+does not rest on this division: every write and publish is idempotent or
+conditional on the expiry read, so two members acting on one lease do no harm.
+The only risk is a lease that nobody works, so a process with no fresh
+membership view or no live serving auditor falls back to working every lease at
+once, while a leaving process takes the place after the last live serving
+auditor.
+
+- **Pending work.** Every auditor still reads every page of pending packs,
+  tracks when it first saw each pack and alerts on overdue packs as before,
+  but works a lease's packs only at place 0 or once the oldest pack the sweep
+  read for that lease was first seen by this process at least `rank * 2 min`
+  ago (`TakeOver`). The `-pending-workers` flag sets how many leases a pending
+  sweep works at once (default 2, bounds 1 to 64). Dropping retired leases'
+  staged records runs at the first sweep and then once every `DropEvery` times
+  the count of live serving auditors.
+- **Lease retirement.** Every auditor still pages through all closed leases not
+  yet retired on each sweep, keeping leases left to others in its seen set so
+  kept-lease overdue alerts are not forgotten and repeated, and calls
+  `RetireLease` at place 0 on every sweep and at place `r` on every
+  `r * 10`th.
+- **Ticks and expiry.** A ticker ticks a draining lease at place 0 every round
+  and at place `r` every `r * 10`th, so a lease whose first places are live and
+  stuck still gets its ticks, only more rarely. Place `r` marks an expired
+  lease draining once its expiry is `r * 10 s` past the scan's cutoff, still
+  conditional on the expiry read. All auditors are in one region today. With a
+  second one, a lease's ticks are divided among its own region's auditors
+  (`fast-admission-regions.md`, section 5).
 
 **It audits the owners.**
 

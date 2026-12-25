@@ -23,6 +23,9 @@ import (
 // OwnerRole is the role of a member that holds leases.
 const OwnerRole = "owner"
 
+// AuditorRole is the role of a member that runs the lease auditor.
+const AuditorRole = "auditor"
+
 // Membership is the store's membership, which *store.Store has.
 type Membership interface {
 	Join(ctx context.Context, address string, roles []string) (int64, time.Time, error)
@@ -71,6 +74,35 @@ func (v View) Owner(key string) (store.Member, bool) {
 		}
 	}
 	return best, found
+}
+
+// score is Score; a test replaces it to force equal scores and check tie order.
+var score = Score
+
+// Rank is address's place (0 is first) among the live, serving members with
+// role, ordered by Score for key from the highest down and the lower address
+// first on a tie, and how many such members there are. An address not among
+// them has place of, after the last.
+func (v View) Rank(role, address, key string) (rank, of int) {
+	selfScore := score(address, key)
+	found := false
+	for _, m := range v.Members {
+		if !m.Live || m.State != store.Serving || !slices.Contains(m.Roles, role) {
+			continue
+		}
+		of++
+		if m.Address == address {
+			found = true
+			continue
+		}
+		if s := score(m.Address, key); s > selfScore || (s == selfScore && m.Address < address) {
+			rank++
+		}
+	}
+	if !found {
+		return of, of
+	}
+	return rank, of
 }
 
 // ShardKey is the key of a workspace's shard (design §4.3).

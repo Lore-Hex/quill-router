@@ -133,11 +133,15 @@ type Config struct {
 	// DefaultRetireLimit. RetireClock, when set, is the retirement sweep's
 	// clock (Clock otherwise); RetireTick, when set, wakes the retirement
 	// sweep loop in place of a wall-clock ticker; once it is closed, the loop
-	// waits for its context alone.
+	// waits for its context alone. RetireRank is this process's place (0 is
+	// first) for a lease among the live, serving auditor members and how many
+	// such members there are; place 0 tries a listed lease on every sweep and
+	// place r on every (r * 10)th. Nil tries every listed lease on every sweep.
 	RetireEvery time.Duration
 	RetireLimit int
 	RetireClock func() time.Time
 	RetireTick  <-chan time.Time
+	RetireRank  func(leaseID string) (rank, of int)
 
 	// The tests' own: each Store call's deadline (StoreDeadline), how long
 	// a call may be under way (CommitStall), a slow round's
@@ -218,12 +222,14 @@ type Runtime struct {
 	calls   *inFlight
 	journal *journal
 
-	// The retirement sweep's state: when the last sweep began, which kept
-	// leases have been paged overdue, and cumulative sweep counts.
-	retireMu    sync.Mutex
-	retireLast  time.Time
-	retireTold  map[string]bool
-	retireTotal RetireCounts
+	// The retirement sweep's state: when the last sweep began, how many
+	// sweeps have run, which kept leases have been paged overdue, and
+	// cumulative sweep counts.
+	retireMu     sync.Mutex
+	retireLast   time.Time
+	retireSweeps uint64
+	retireTold   map[string]bool
+	retireTotal  RetireCounts
 
 	// Retained unacknowledged delivery volume across all leases, read without
 	// locking per-lease mutexes.

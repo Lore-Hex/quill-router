@@ -26,6 +26,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -2293,4 +2294,518 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 			}
 		}
 	})
+}
+
+// fleetPendingStore is an in-memory PendingStore shared by one or more Pending
+// instances in division tests. Each pack has one refund winner so it needs no
+// staged record, and MarkPackDone removes the pack from PendingPacks.
+type fleetPendingStore struct {
+	PendingStore
+	mu     sync.Mutex
+	rows   []store.PendingPack
+	done   map[store.PendingPack]bool
+	loads  map[string]int
+	marks  map[store.PendingPack][]string
+	marked []store.PendingPack
+}
+
+func newFleetPendingStore(leases, packs int) *fleetPendingStore {
+	s := &fleetPendingStore{
+		done:  map[store.PendingPack]bool{},
+		loads: map[string]int{},
+		marks: map[store.PendingPack][]string{},
+	}
+	for l := range leases {
+		ref := store.LeaseRef{Workspace: "ws", LeaseID: fmt.Sprintf("lease-%02d", l)}
+		for v := 1; v <= packs; v++ {
+			s.rows = append(s.rows, store.PendingPack{Ref: ref, CommitVersion: int64(v)})
+		}
+	}
+	return s
+}
+
+func (s *fleetPendingStore) forMember(name string) PendingStore {
+	return memberPendingStore{fleetPendingStore: s, member: name}
+}
+
+type memberPendingStore struct {
+	*fleetPendingStore
+	member string
+}
+
+func (m memberPendingStore) PendingPacks(_ context.Context, after store.PendingPack, limit int) ([]store.PendingPack, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var page []store.PendingPack
+	for _, r := range m.rows {
+		if m.done[r] {
+			continue
+		}
+		if keyAfter(r, after) && len(page) < limit {
+			page = append(page, r)
+		}
+	}
+	return page, nil
+}
+
+func (m memberPendingStore) LoadWinners(_ context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loads[m.member+"/"+ref.LeaseID]++
+	var packs []store.Pack
+	for _, r := range m.rows {
+		if r.Ref != ref {
+			continue
+		}
+		packs = append(packs, store.Pack{
+			CommitVersion: r.CommitVersion,
+			Winners: []store.Winner{{
+				AuthorizationID: fmt.Sprintf("%s/%d", ref.LeaseID, r.CommitVersion),
+				Kind:            "refund",
+				Work:            encoded(Work{V: 1, Boot: boot}),
+			}},
+		})
+	}
+	return packs, time.Time{}, nil
+}
+
+func (m memberPendingStore) WriteRecords(context.Context, []store.LeaseRecord) error { return nil }
+func (m memberPendingStore) DropStaged(context.Context, ...store.StagedKey) error    { return nil }
+func (m memberPendingStore) RetiredStaged(context.Context, int) ([]store.StagedKey, error) {
+	return nil, nil
+}
+
+func (m memberPendingStore) MarkPackDone(_ context.Context, ref store.LeaseRef, v int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pp := store.PendingPack{Ref: ref, CommitVersion: v}
+	was := m.done[pp]
+	m.done[pp] = true
+	m.marks[pp] = append(m.marks[pp], m.member)
+	m.marked = append(m.marked, pp)
+	return !was, nil
+}
+
+func auditorView(addresses ...string) ring.View {
+	var v ring.View
+	for _, a := range addresses {
+		v.Members = append(v.Members, store.Member{
+			Address: a, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true,
+		})
+	}
+	return v
+}
+
+// TestPendingDivisionAcrossViews checks that two auditors with the same view
+// divide leases without duplicating work, that split views or missing peers
+// still finish every lease via take-over at rank * TakeOver, and that a
+// negative TakeOver is refused.
+func TestPendingDivisionAcrossViews(t *testing.T) {
+	if DefaultTakeOver != 2*time.Minute {
+		t.Fatalf("DefaultTakeOver = %v, want 2m", DefaultTakeOver)
+	}
+	ctx := context.Background()
+
+	t.Run("same_view", func(t *testing.T) {
+		s := newFleetPendingStore(20, 2)
+		v := auditorView("a:1", "b:1")
+		clock := start
+		newP := func(addr string) *Pending {
+			p, err := NewPending(PendingConfig{
+				Store: s.forMember(addr), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+				Workers: 1, Clock: func() time.Time { return clock },
+				Alert: func(auth, what string) { t.Errorf("%s told %s: %s", addr, auth, what) },
+				Rank:  func(leaseID string) (int, int) { return v.Rank(ring.AuditorRole, addr, leaseID) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		pa, pb := newP("a:1"), newP("b:1")
+		// Sweep both before either removes packs? No, sweep sequentially and
+		// also check each lease was worked by its own rank-0 process alone.
+		pa.sweepPacks(ctx)
+		pb.sweepPacks(ctx)
+		if len(s.marked) != 40 {
+			t.Fatalf("%d packs marked, want 40", len(s.marked))
+		}
+		counts := map[string]int{}
+		for _, r := range s.rows {
+			who := s.marks[r]
+			if len(who) != 1 {
+				t.Fatalf("pack %+v marked by %v, want exactly one process", r, who)
+			}
+			wantAddr := "a:1"
+			if rank, _ := v.Rank(ring.AuditorRole, "a:1", r.Ref.LeaseID); rank != 0 {
+				wantAddr = "b:1"
+			}
+			if who[0] != wantAddr {
+				t.Fatalf("pack %+v marked by %s, want rank-0 %s", r, who[0], wantAddr)
+			}
+			counts[who[0]]++
+		}
+		if counts["a:1"] == 0 || counts["b:1"] == 0 {
+			t.Fatalf("work was not divided between the two processes: %v", counts)
+		}
+		if len(s.loads) != 20 {
+			t.Fatalf("%d lease loads across both processes, want 20", len(s.loads))
+		}
+	})
+
+	t.Run("same_view_concurrent_sweeps_do_not_duplicate", func(t *testing.T) {
+		// Even when both processes read the same pending packs before either
+		// marks them done, they work disjoint leases.
+		s := newFleetPendingStore(20, 1)
+		v := auditorView("a:1", "b:1")
+		// Wrap PendingPacks so marks do not hide packs from the second sweep.
+		fixed := &readOnlyPending{fleetPendingStore: s}
+		clock := start
+		newP := func(addr string) *Pending {
+			p, err := NewPending(PendingConfig{
+				Store: fixedMemberPending{fixed, addr}, Records: &fakeTopic{}, Every: time.Hour, Limit: 5,
+				Wait: time.Second, Workers: 1, Clock: func() time.Time { return clock },
+				Alert: func(auth, what string) { t.Errorf("%s told %s: %s", addr, auth, what) },
+				Rank:  func(leaseID string) (int, int) { return v.Rank(ring.AuditorRole, addr, leaseID) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		newP("a:1").sweepPacks(ctx)
+		newP("b:1").sweepPacks(ctx)
+		if len(s.marked) != 20 {
+			t.Fatalf("%d marks across two sweeps seeing the same page, want 20", len(s.marked))
+		}
+		for _, r := range s.rows {
+			if who := s.marks[r]; len(who) != 1 {
+				t.Fatalf("pack %+v worked by %v, want one process alone", r, who)
+			}
+		}
+	})
+
+	t.Run("each_believes_other_is_first", func(t *testing.T) {
+		s := newFleetPendingStore(1, 1)
+		clock := start
+		newP := func(addr string) *Pending {
+			p, err := NewPending(PendingConfig{
+				Store: s.forMember(addr), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+				Workers: 1, Clock: func() time.Time { return clock },
+				Alert: func(auth, what string) { t.Errorf("%s told %s: %s", addr, auth, what) },
+				// Both processes think the other is rank 0, so each is rank 1 of 2.
+				Rank: func(string) (int, int) { return 1, 2 },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		pa, pb := newP("a:1"), newP("b:1")
+		pa.sweepPacks(ctx)
+		pb.sweepPacks(ctx)
+		if len(s.marked) != 0 {
+			t.Fatalf("worked before TakeOver: %v", s.marked)
+		}
+		clock = start.Add(DefaultTakeOver - time.Nanosecond)
+		pa.sweepPacks(ctx)
+		pb.sweepPacks(ctx)
+		if len(s.marked) != 0 {
+			t.Fatalf("worked 1ns before TakeOver: %v", s.marked)
+		}
+		clock = start.Add(DefaultTakeOver)
+		pa.sweepPacks(ctx)
+		pb.sweepPacks(ctx)
+		if !s.done[s.rows[0]] {
+			t.Fatal("pack was not taken over at TakeOver")
+		}
+	})
+
+	t.Run("one_view_lost_the_other", func(t *testing.T) {
+		s := newFleetPendingStore(10, 1)
+		both := auditorView("a:1", "b:1")
+		onlyB := auditorView("b:1")
+		clock := start
+		pa, err := NewPending(PendingConfig{
+			Store: s.forMember("a:1"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+			Workers: 1, Clock: func() time.Time { return clock },
+			Alert: func(auth, what string) { t.Errorf("a told %s: %s", auth, what) },
+			Rank:  func(leaseID string) (int, int) { return both.Rank(ring.AuditorRole, "a:1", leaseID) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb, err := NewPending(PendingConfig{
+			Store: s.forMember("b:1"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+			Workers: 1, Clock: func() time.Time { return clock },
+			Alert: func(auth, what string) { t.Errorf("b told %s: %s", auth, what) },
+			Rank:  func(leaseID string) (int, int) { return onlyB.Rank(ring.AuditorRole, "b:1", leaseID) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only a sweeps first (works only a's rank-0 leases, leaving b's); then
+		// b (whose view lost a) works all remaining leases immediately.
+		pa.sweepPacks(ctx)
+		if len(s.marked) == 0 || len(s.marked) == len(s.rows) {
+			t.Fatalf("a marked %d of %d leases, want only its share", len(s.marked), len(s.rows))
+		}
+		pb.sweepPacks(ctx)
+		for _, r := range s.rows {
+			if !s.done[r] {
+				t.Fatalf("pack %+v left unworked", r)
+			}
+		}
+	})
+
+	t.Run("staggered_takeover_and_oldest_pack", func(t *testing.T) {
+		// One lease starts with pack v1 at t=0 and gains pack v2 at t=1m.
+		// Rank 1 takes over at 2m (working both in commit order); without rank 1,
+		// rank 2 waits until 4m.
+		s := newFleetPendingStore(1, 1)
+		ref := s.rows[0].Ref
+		clock := start
+		newAtRank := func(name string, rank int) *Pending {
+			p, err := NewPending(PendingConfig{
+				Store: s.forMember(name), Records: &fakeTopic{}, Every: time.Hour, Limit: 1, Wait: time.Second,
+				Workers: 1, Clock: func() time.Time { return clock },
+				Alert: func(auth, what string) { t.Errorf("%s told %s: %s", name, auth, what) },
+				Rank:  func(string) (int, int) { return rank, 3 },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		p1, p2 := newAtRank("r1", 1), newAtRank("r2", 2)
+		p1.sweepPacks(ctx)
+		p2.sweepPacks(ctx)
+
+		clock = start.Add(time.Minute)
+		s.rows = append(s.rows, store.PendingPack{Ref: ref, CommitVersion: 2})
+		p1.sweepPacks(ctx)
+		p2.sweepPacks(ctx)
+		if len(s.marked) != 0 {
+			t.Fatalf("worked at 1m: %v", s.marked)
+		}
+
+		// At 2m, rank 2 still waits; rank 1 works both v1 and v2 in commit order
+		// because the lease's oldest pack (v1) was first seen 2m ago.
+		clock = start.Add(DefaultTakeOver)
+		p2.sweepPacks(ctx)
+		if len(s.marked) != 0 {
+			t.Fatalf("rank 2 worked at 2m: %v", s.marked)
+		}
+		p1.sweepPacks(ctx)
+		want := []store.PendingPack{{Ref: ref, CommitVersion: 1}, {Ref: ref, CommitVersion: 2}}
+		if !slices.Equal(s.marked, want) {
+			t.Fatalf("rank 1 at 2m marked %v, want %v", s.marked, want)
+		}
+
+		// Second lease where rank 0 and rank 1 both stay silent: rank 2 takes
+		// over at 2 * TakeOver (4m), not before.
+		s2 := newFleetPendingStore(1, 1)
+		clock = start
+		p2Only, err := NewPending(PendingConfig{
+			Store: s2.forMember("r2"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+			Workers: 1, Clock: func() time.Time { return clock },
+			Alert: func(auth, what string) { t.Errorf("r2 told %s: %s", auth, what) },
+			Rank:  func(string) (int, int) { return 2, 3 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2Only.sweepPacks(ctx)
+		clock = start.Add(2*DefaultTakeOver - time.Nanosecond)
+		p2Only.sweepPacks(ctx)
+		if len(s2.marked) != 0 {
+			t.Fatalf("rank 2 worked before 2*TakeOver: %v", s2.marked)
+		}
+		clock = start.Add(2 * DefaultTakeOver)
+		p2Only.sweepPacks(ctx)
+		if !s2.done[s2.rows[0]] {
+			t.Fatal("rank 2 did not take over at 2*TakeOver")
+		}
+	})
+
+	t.Run("custom_takeover_and_validation", func(t *testing.T) {
+		if _, err := NewPending(PendingConfig{
+			Store: &droppings{}, Records: &fakeTopic{}, Every: time.Second, Limit: 1, Wait: time.Second,
+			Alert: func(string, string) {}, TakeOver: -time.Second,
+		}); err == nil {
+			t.Fatal("negative TakeOver was accepted")
+		}
+		s := newFleetPendingStore(1, 1)
+		clock := start
+		p, err := NewPending(PendingConfig{
+			Store: s.forMember("r1"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+			Workers: 1, TakeOver: 30 * time.Second, Clock: func() time.Time { return clock },
+			Alert: func(string, string) {}, Rank: func(string) (int, int) { return 1, 2 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.sweepPacks(ctx)
+		clock = start.Add(30*time.Second - time.Nanosecond)
+		p.sweepPacks(ctx)
+		if len(s.marked) != 0 {
+			t.Fatal("worked before custom TakeOver")
+		}
+		clock = start.Add(30 * time.Second)
+		p.sweepPacks(ctx)
+		if !s.done[s.rows[0]] {
+			t.Fatal("did not take over at custom TakeOver")
+		}
+		// Rank returning of=0 falls back to working immediately.
+		sZero := newFleetPendingStore(1, 1)
+		pZero, err := NewPending(PendingConfig{
+			Store: sZero.forMember("z"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+			Workers: 1, Clock: func() time.Time { return clock },
+			Alert: func(string, string) {}, Rank: func(string) (int, int) { return 0, 0 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pZero.sweepPacks(ctx)
+		if !sZero.done[sZero.rows[0]] {
+			t.Fatal("of=0 did not fall back to working immediately")
+		}
+	})
+}
+
+type readOnlyPending struct {
+	*fleetPendingStore
+}
+
+type fixedMemberPending struct {
+	*readOnlyPending
+	member string
+}
+
+func (f fixedMemberPending) PendingPacks(_ context.Context, after store.PendingPack, limit int) ([]store.PendingPack, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var page []store.PendingPack
+	for _, r := range f.rows {
+		if keyAfter(r, after) && len(page) < limit {
+			page = append(page, r)
+		}
+	}
+	return page, nil
+}
+
+func (f fixedMemberPending) LoadWinners(ctx context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error) {
+	return f.fleetPendingStore.forMember(f.member).LoadWinners(ctx, ref)
+}
+
+func (f fixedMemberPending) WriteRecords(ctx context.Context, rs []store.LeaseRecord) error {
+	return f.fleetPendingStore.forMember(f.member).WriteRecords(ctx, rs)
+}
+
+func (f fixedMemberPending) DropStaged(ctx context.Context, ks ...store.StagedKey) error {
+	return f.fleetPendingStore.forMember(f.member).DropStaged(ctx, ks...)
+}
+
+func (f fixedMemberPending) RetiredStaged(ctx context.Context, limit int) ([]store.StagedKey, error) {
+	return f.fleetPendingStore.forMember(f.member).RetiredStaged(ctx, limit)
+}
+
+func (f fixedMemberPending) MarkPackDone(ctx context.Context, ref store.LeaseRef, v int64) (bool, error) {
+	return f.fleetPendingStore.forMember(f.member).MarkPackDone(ctx, ref, v)
+}
+
+// TestPendingLeftToOthersKeepsFirstSightAndAlertsOverdue: a pack left to
+// another process keeps its time of first sight over sweeps and is still told
+// as overdue at Overdue, and again an hour later, without being worked.
+func TestPendingLeftToOthersKeepsFirstSightAndAlertsOverdue(t *testing.T) {
+	ctx := context.Background()
+	s := newFleetPendingStore(1, 1)
+	clock := start
+	var alerts []string
+	// rank 10 with TakeOver 10m means take-over waits 100m, well past Overdue
+	// (10m) and the repeat alert (1h10m).
+	p, err := NewPending(PendingConfig{
+		Store: s.forMember("observer"), Records: &fakeTopic{}, Every: time.Hour, Limit: 5, Wait: time.Second,
+		Workers: 1, Overdue: 10 * time.Minute, TakeOver: 10 * time.Minute,
+		Clock: func() time.Time { return clock },
+		Alert: func(subject, what string) { alerts = append(alerts, subject+": "+what) },
+		Rank:  func(string) (int, int) { return 10, 11 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := packKey(s.rows[0].Ref, s.rows[0].CommitVersion)
+
+	p.sweepPacks(ctx) // first seen at start
+	clock = start.Add(5 * time.Minute)
+	p.sweepPacks(ctx) // still not worked; firstSaw must remain start
+	if got := p.firstSaw[key]; !got.Equal(start) {
+		t.Fatalf("firstSaw changed to %v, want %v", got, start)
+	}
+	clock = start.Add(10 * time.Minute)
+	p.sweepPacks(ctx) // exactly Overdue: not yet past it
+	if len(alerts) != 0 {
+		t.Fatalf("told at Overdue: %v", alerts)
+	}
+	clock = start.Add(10*time.Minute + time.Second)
+	p.sweepPacks(ctx)
+	want := []string{key + ": " + AlertPendingWorkOverdue}
+	if !slices.Equal(alerts, want) {
+		t.Fatalf("told %v, want %v", alerts, want)
+	}
+	clock = start.Add(time.Hour + 10*time.Minute + time.Second)
+	p.sweepPacks(ctx)
+	if len(alerts) != 2 || alerts[1] != want[0] {
+		t.Fatalf("repeat overdue alert: %v", alerts)
+	}
+	if len(s.loads) != 0 || len(s.marked) != 0 {
+		t.Fatalf("observer worked pack left to others: loads=%v marked=%v", s.loads, s.marked)
+	}
+	// Once another process finishes the pack, the next sweep forgets it.
+	s.done[s.rows[0]] = true
+	p.sweepPacks(ctx)
+	if len(p.firstSaw) != 0 || len(p.told) != 0 {
+		t.Fatalf("pack not forgotten once done: firstSaw=%v told=%v", p.firstSaw, p.told)
+	}
+}
+
+// TestDropRetiredScalesWithMemberCount: dropRetired runs on the first sweep,
+// then each DropEvery times the number of members with the role, adjusting
+// when membership changes and dropping at once if the clock moves back.
+func TestDropRetiredScalesWithMemberCount(t *testing.T) {
+	ctx := context.Background()
+	clock := start
+	of := 3
+	d := &droppings{}
+	p, err := NewPending(PendingConfig{
+		Store: d, Records: &fakeTopic{}, Every: time.Second, Limit: 1, Wait: time.Second,
+		DropEvery: 10 * time.Second, Alert: func(string, string) {},
+		Clock: func() time.Time { return clock },
+		Rank:  func(string) (int, int) { return 0, of },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		at    time.Duration
+		of    int
+		drops int
+	}{
+		{0, 3, 1},
+		{10 * time.Second, 3, 1},
+		{20 * time.Second, 3, 1},
+		{30*time.Second - time.Nanosecond, 3, 1},
+		{30 * time.Second, 3, 2},
+		{39 * time.Second, 1, 2}, // shrank to 1 member, 9s < 10s
+		{40 * time.Second, 1, 3}, // 10s >= 1*10s
+		{50 * time.Second, 0, 4}, // of=0 falls back to 1
+		{35 * time.Second, 3, 5}, // clock went back
+	} {
+		clock = start.Add(step.at)
+		of = step.of
+		p.sweep(ctx)
+		if d.retired != step.drops {
+			t.Fatalf("at %v with of=%d: %d drops, want %d", step.at, step.of, d.retired, step.drops)
+		}
+	}
 }

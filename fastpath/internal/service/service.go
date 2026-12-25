@@ -307,7 +307,7 @@ func Defaults() Config {
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
 		Pending: auditor.PendingConfig{Every: 5 * time.Second, Limit: 100, Wait: 5 * time.Second, Overdue: 10 * time.Minute,
-			Workers: auditor.DefaultPendingWorkers, DropEvery: auditor.DefaultDropEvery},
+			Workers: auditor.DefaultPendingWorkers, DropEvery: auditor.DefaultDropEvery, TakeOver: auditor.DefaultTakeOver},
 		// The fleet audit's figures (docs/design/fast-admission-widening.md
 		// §7): a pass an hour, its line written as it begins and every 30
 		// minutes as it goes, so no line for 90 minutes is an audit stopped,
@@ -424,7 +424,23 @@ func (c Config) valid() error {
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
 	}
-	return CheckSpanner(c)
+	if err := CheckSpanner(c); err != nil {
+		return err
+	}
+	return CheckPending(c)
+}
+
+// MaxPendingWorkers bounds -pending-workers: the most leases' pending work a
+// sweep may work at once.
+const MaxPendingWorkers = 64
+
+// CheckPending says what is wrong with the pending work's settings, nil when
+// nothing is: the worker count is 1 to MaxPendingWorkers.
+func CheckPending(c Config) error {
+	if c.Pending.Workers < 1 || c.Pending.Workers > MaxPendingWorkers {
+		return fmt.Errorf("service: pending workers is 1 to %d, not %d", MaxPendingWorkers, c.Pending.Workers)
+	}
+	return nil
 }
 
 // SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
@@ -540,6 +556,7 @@ func (c Config) agreed() Config {
 	// window.
 	c.FrontDoor.HoldLife = st.MaxLife + st.Window
 	c.Runtime.Skew, c.Runtime.Grace, c.Runtime.MaxLife = st.Skew, st.Grace, st.MaxLife
+	c.Ticker.Skew = st.Skew
 	return c
 }
 
@@ -564,6 +581,14 @@ var spannerKeepaliveOption = grpc.WithKeepaliveParams
 
 // newEdge is edge.New; a test reads the edge's config through it.
 var newEdge = edge.New
+
+// newRuntime, newTicker and newPending are auditor.New, auditor.NewTicker and
+// auditor.NewPending; a test reads their configs through them.
+var (
+	newRuntime = auditor.New
+	newTicker  = auditor.NewTicker
+	newPending = auditor.NewPending
+)
 
 // SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
 // when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
@@ -1022,6 +1047,9 @@ type parts struct {
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
+	// members is the process's membership watcher, shared between admission
+	// and auditor when both run in one process.
+	members *ring.Watcher
 	// edgeStarted is the edge's PassTotalsStarted channel, set once the edge
 	// is made so start waits for its start lines before admission joins the
 	// ring.
@@ -1364,6 +1392,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		return err
 	}
 	p.stop(members.Stop)
+	p.members = members
 
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
@@ -1563,7 +1592,7 @@ func roles(cfg Config) []string {
 		out = append(out, ring.OwnerRole, "frontdoor")
 	}
 	if cfg.Auditor {
-		out = append(out, "auditor")
+		out = append(out, ring.AuditorRole)
 	}
 	if cfg.Edge.Address != "" {
 		out = append(out, "edge")
@@ -1571,10 +1600,47 @@ func roles(cfg Config) []string {
 	return out
 }
 
+// auditorViewMaxAge is how old a membership view may be before an auditor
+// stops dividing fleet work by it and does everything as one member.
+// frontdoor.go discards View's second result and checks no view age; one
+// minute matches auditor.Comparer's maxCompareView, scaled up when Ring is
+// longer.
+const auditorViewMaxAge = time.Minute
+
+// auditorRank divides auditor work by lease across the live, serving members
+// with the auditor role from members. When the view is missing or older than
+// maxAge, or has no live serving auditor, it returns (0, 1) so this process
+// works every lease at once. When this process is not among the live serving
+// auditors, it takes the place after the last only if its row says leaving;
+// otherwise it falls back to (0, 1) so no lease is left unworked.
+func auditorRank(members interface{ View() (ring.View, time.Time) }, self string, maxAge time.Duration,
+	since func(time.Time) time.Duration) func(string) (int, int) {
+	return func(leaseID string) (int, int) {
+		view, readAt := members.View()
+		if readAt.IsZero() || since(readAt) > maxAge {
+			return 0, 1
+		}
+		rank, of := view.Rank(ring.AuditorRole, self, leaseID)
+		if of == 0 {
+			return 0, 1
+		}
+		if rank < of {
+			return rank, of
+		}
+		for _, m := range view.Members {
+			if m.Address == self && m.State == store.Leaving {
+				return of, of
+			}
+		}
+		return 0, 1
+	}
+}
+
 // auditor starts an auditor member: the runtime on the settle log's
 // subscription, the ticker, the pending work and the record topic's stager.
 // One of its own joins the membership with the auditor role, so that a
-// deploy sees it live; one beside an admission node is on the node's row.
+// deploy sees it live, and watches the members to divide fleet-wide ticker
+// and pending work; one beside an admission node shares its row and watcher.
 func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog.Log, records *settlelog.Records) error {
 	if !cfg.Admission {
 		node, err := p.join(cfg, s)
@@ -1582,10 +1648,41 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 			return err
 		}
 		p.stop(node.Stop)
+		leave := func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(ctx, cfg.Store.LiveFor)
+			defer cancel()
+			if err := node.SetState(ctx, store.Leaving); err != nil {
+				log.Printf("fastpath: marking %s leaving: %v", cfg.Address, err)
+			}
+		}
+		if cfg.Leave != nil {
+			p.run("leaving", func(ctx context.Context) error {
+				select {
+				case <-cfg.Leave:
+					lctx, cancel := context.WithCancel(p.caller)
+					defer context.AfterFunc(ctx, cancel)()
+					leave(lctx)
+					cancel()
+				case <-ctx.Done():
+				}
+				return nil
+			})
+		}
+		p.whenLeaving(func() { leave(p.ctx) })
 	}
+	if p.members == nil {
+		members, err := p.watchMembers(cfg, s)
+		if err != nil {
+			return err
+		}
+		p.stop(members.Stop)
+		p.members = members
+	}
+	rank := auditorRank(p.members, cfg.Address, max(auditorViewMaxAge, 3*cfg.Ring), time.Since)
 	rc := cfg.Runtime
 	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
-	rt, err := auditor.New(rc)
+	rc.RetireRank = rank
+	rt, err := newRuntime(rc)
 	if err != nil {
 		return err
 	}
@@ -1613,7 +1710,8 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	tc := cfg.Ticker
 	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, orNow(cfg.auditorClock)
-	ticker, err := auditor.NewTicker(tc)
+	tc.Rank = rank
+	ticker, err := newTicker(tc)
 	if err != nil {
 		return err
 	}
@@ -1621,10 +1719,11 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
+	pc.Rank = rank
 	if cfg.WriteSettles {
 		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
 	}
-	pending, err := auditor.NewPending(pc)
+	pending, err := newPending(pc)
 	if err != nil {
 		return err
 	}

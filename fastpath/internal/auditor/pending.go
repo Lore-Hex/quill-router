@@ -54,8 +54,19 @@ type PendingConfig struct {
 	Workers int
 	// DropEvery is how often, at most, a sweep drops the staged records of
 	// leases that have retired or gone (store.RetiredStaged), timed by
-	// Clock; 0 is DefaultDropEvery.
+	// Clock and multiplied by the number of members Rank reports; 0 is
+	// DefaultDropEvery.
 	DropEvery time.Duration
+	// Rank is this process's place (0 is first) for a lease among the live,
+	// serving auditor members and how many such members there are; it may be
+	// called with an empty lease ID when only the member count is needed.
+	// Nil works every lease at once and drops retired staged records every
+	// DropEvery.
+	Rank func(leaseID string) (rank, of int)
+	// TakeOver is how long past when this process first saw a lease's oldest
+	// pending pack each next rank waits before working the lease's packs;
+	// 0 is DefaultTakeOver.
+	TakeOver time.Duration
 	// Settles, unless nil, has the work write the rows of the settles whose
 	// authorization is marked (settleWriter). Nil leaves every settle's to
 	// Python, and is right only while no authorization is marked.
@@ -90,6 +101,11 @@ const DefaultPendingWorkers = 2
 // rows' room.
 const DefaultDropEvery = time.Minute
 
+// DefaultTakeOver is how long each next rank waits after first seeing a
+// lease's oldest pending pack before taking over its work when
+// PendingConfig.TakeOver is 0.
+const DefaultTakeOver = 2 * time.Minute
+
 // Pending does the winners' pending work (§4.8, §4.9): for each pack whose
 // work is not done, every winner's outcome is published to the record topic,
 // and then its records are written: a settle's or a reap's generation and
@@ -99,13 +115,17 @@ const DefaultDropEvery = time.Minute
 // not there or a write that failed, waits for the next sweep, and holds up
 // none after it. A staged record no pack drops, such as one a crash left
 // between a mark and its drop, goes once its lease retires, at a sweep at
-// most DropEvery later. Every write is idempotent on its authorization, and an outcome
-// published twice is the same message, so members that sweep at once, or a
-// sweep after a crash, do no harm; members that mark one lease's packs at
-// once queue for the lease's locks in Spanner rather than abort one another
-// (store.MarkPackDone). Packs share no winner, so a sweep works
-// several leases' packs at once (Workers); a lease's own packs it works one
-// at a time, in commit order, as one sweep did all of them.
+// most DropEvery times the member count later. Every write is idempotent on
+// its authorization, and an outcome published twice is the same message, so
+// members that sweep at once, or a sweep after a crash, do no harm; members
+// that mark one lease's packs at once queue for the lease's locks in Spanner
+// rather than abort one another (store.MarkPackDone). Packs share no winner,
+// so a sweep works several leases' packs at once (Workers); a lease's own
+// packs it works one at a time, in commit order, as one sweep did all of
+// them. When Rank is set, every sweep still reads every page, remembers when
+// it first saw each pack and tells of overdue packs as before, but works a
+// lease only at rank 0 or once the oldest pack this sweep read for the lease
+// was first seen by this process at least rank * TakeOver ago.
 //
 // Only the sweep's goroutine reads and writes firstSaw, told and dropped;
 // its workers write under, each the packs of the leases that it works.
@@ -131,16 +151,17 @@ type Pending struct {
 // NewPending is the pending work with its configuration.
 func NewPending(cfg PendingConfig) (*Pending, error) {
 	if cfg.Store == nil || cfg.Records == nil || cfg.Every <= 0 || cfg.Limit < 1 || cfg.Wait <= 0 || cfg.Alert == nil ||
-		cfg.Overdue < 0 || cfg.Workers < 0 || cfg.DropEvery < 0 {
+		cfg.Overdue < 0 || cfg.Workers < 0 || cfg.DropEvery < 0 || cfg.TakeOver < 0 {
 		return nil, errors.New("auditor: pending work needs a store, the record topic, an interval, a page size, " +
-			"a publish wait, someone to tell, a non-negative overdue allowance, a non-negative number of workers " +
-			"and a non-negative drop interval")
+			"a publish wait, someone to tell, a non-negative overdue allowance, a non-negative number of workers, " +
+			"a non-negative drop interval and a non-negative take-over allowance")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
 	cfg.Workers = cmp.Or(cfg.Workers, DefaultPendingWorkers)
 	cfg.DropEvery = cmp.Or(cfg.DropEvery, DefaultDropEvery)
+	cfg.TakeOver = cmp.Or(cfg.TakeOver, DefaultTakeOver)
 	// The workers tell from their own goroutines and the sweep from its;
 	// whoever is told still hears one alert at a time, as from one sweep.
 	var telling sync.Mutex
@@ -180,11 +201,25 @@ func (p *Pending) Run(ctx context.Context) error {
 	}
 }
 
-// sweep does the work of every pack not done, then drops the staged records
-// of leases that have retired, at the first sweep and then once DropEvery
-// has passed since the last drop began, whether or not it finished: a scan
-// that failed waits as one that did not. A clock that went back drops at
-// once rather than wait for it to come round again.
+// rankOf returns this process's place for leaseID and the member count,
+// defaulting to (0, 1) when rank is nil or reports no member.
+func rankOf(rank func(string) (int, int), leaseID string) (int, int) {
+	if rank == nil {
+		return 0, 1
+	}
+	r, of := rank(leaseID)
+	if of <= 0 || r < 0 {
+		return 0, 1
+	}
+	return r, of
+}
+
+// sweep does the work of every pack due to this process, then drops the
+// staged records of leases that have retired, at the first sweep and then
+// once DropEvery times the member count has passed since the last drop began,
+// whether or not it finished: a scan that failed waits as one that did not.
+// A clock that went back drops at once rather than wait for it to come round
+// again.
 func (p *Pending) sweep(ctx context.Context) {
 	p.sweepPacks(ctx)
 	if p.settles != nil {
@@ -193,7 +228,8 @@ func (p *Pending) sweep(ctx context.Context) {
 		}
 	}
 	now := p.cfg.Clock()
-	if p.dropped.IsZero() || now.Sub(p.dropped) >= p.cfg.DropEvery || now.Before(p.dropped) {
+	_, of := rankOf(p.cfg.Rank, "")
+	if p.dropped.IsZero() || now.Before(p.dropped) || now.Sub(p.dropped)/p.cfg.DropEvery >= time.Duration(of) {
 		p.dropped = now
 		p.dropRetired(ctx)
 	}
@@ -246,12 +282,18 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 		// began: a sweep's earlier pages can take long.
 		now := p.cfg.Clock()
 		for _, pp := range page {
-			p.overdue(pp, now, seen)
+			first := p.overdue(pp, now, seen)
 			if len(held.versions) > 0 && pp.Ref != held.ref {
-				w.start(ctx, held, p.work)
+				if p.shouldWork(held) {
+					w.start(ctx, held, p.work)
+				}
 				held = leaseWork{}
 			}
+			if len(held.versions) == 0 || first.Before(held.oldest) {
+				held.oldest = first
+			}
 			held.ref = pp.Ref
+			held.readAt = now
 			held.versions = append(held.versions, pp.CommitVersion)
 		}
 		if len(page) < p.cfg.Limit {
@@ -261,16 +303,31 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 		// The page's last lease is held: the next page may carry it on.
 		after = page[len(page)-1]
 	}
-	if len(held.versions) > 0 {
+	if len(held.versions) > 0 && p.shouldWork(held) {
 		w.start(ctx, held, p.work)
 	}
 }
 
 // leaseWork is a lease's packs a sweep read together, by commit version,
-// in the order it read them.
+// in the order it read them, with the earliest time this process saw any of
+// them and the clock reading when the lease's last pack was read.
 type leaseWork struct {
 	ref      store.LeaseRef
 	versions []int64
+	oldest   time.Time
+	readAt   time.Time
+}
+
+// shouldWork reports whether this process should work lw: always at rank 0,
+// and at rank r > 0 once lw's oldest pack was first seen at least
+// r * TakeOver ago.
+func (p *Pending) shouldWork(lw leaseWork) bool {
+	rank, _ := rankOf(p.cfg.Rank, lw.ref.LeaseID)
+	if rank == 0 {
+		return true
+	}
+	age := lw.readAt.Sub(lw.oldest)
+	return age >= 0 && age/p.cfg.TakeOver >= time.Duration(rank)
 }
 
 // work does a lease's packs' work: it reads the lease's packs once, and
@@ -333,10 +390,11 @@ func packKey(ref store.LeaseRef, version int64) string {
 // overdueAgain is how long after a pack's being overdue was told it is told again.
 const overdueAgain = time.Hour
 
-// overdue tells of a pack pending longer than Overdue, from when the sweep first
-// saw it, and again each overdueAgain while it is: a settle whose record never
-// comes keeps its pack there until a person has found it.
-func (p *Pending) overdue(pp store.PendingPack, now time.Time, seen map[string]time.Time) {
+// overdue records when a pack was first seen, returns that time, and tells of
+// a pack pending longer than Overdue, and again each overdueAgain while it is:
+// a settle whose record never comes keeps its pack there until a person has
+// found it.
+func (p *Pending) overdue(pp store.PendingPack, now time.Time, seen map[string]time.Time) time.Time {
 	key := packKey(pp.Ref, pp.CommitVersion)
 	first, ok := p.firstSaw[key]
 	if !ok {
@@ -348,6 +406,7 @@ func (p *Pending) overdue(pp store.PendingPack, now time.Time, seen map[string]t
 		p.told[key] = now
 		p.cfg.Alert(key, AlertPendingWorkOverdue)
 	}
+	return first
 }
 
 // dropRetired drops the staged records of leases that have retired or gone

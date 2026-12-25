@@ -357,7 +357,7 @@ func TestRetireSweepCountsAndErrorHandling(t *testing.T) {
 		t.Fatalf("attempted %+v, want every lease %+v despite error on ls-2", attempted, refs)
 	}
 	summaries := l.with("auditor: retire sweep:")
-	if len(summaries) != 1 || summaries[0] != "auditor: retire sweep: listed=6 retired=2 pending_pack=1 open_row=1 skipped=1 failed=1 overdue=0 complete=true" {
+	if len(summaries) != 1 || summaries[0] != "auditor: retire sweep: listed=6 retired=2 pending_pack=1 open_row=1 skipped=1 failed=1 overdue=0 left_to_others=0 complete=true" {
 		t.Fatalf("logged summaries: %q", summaries)
 	}
 	for _, line := range l.got {
@@ -600,5 +600,187 @@ func TestRetireSweepEndToEndOnEmulator(t *testing.T) {
 	}
 	if done, why := st.Done(); !done || len(why) != 0 || st.ClosedUnretired != 0 {
 		t.Fatalf("workspace status after retire: %+v done=%v why=%q", st, done, why)
+	}
+}
+
+// TestRetireSweepDivisionAndBackup checks that a sweep pages through every
+// closed lease, tries place 0 on every sweep and place r on every (r * 10)th,
+// and tries them all without RetireRank.
+func TestRetireSweepDivisionAndBackup(t *testing.T) {
+	ctx := context.Background()
+	clock := &fakeClock{t: start}
+	r0 := store.LeaseRef{Workspace: "ws-1", LeaseID: "ls-rank-0"}
+	r1 := store.LeaseRef{Workspace: "ws-2", LeaseID: "ls-rank-1"}
+	r2 := store.LeaseRef{Workspace: "ws-3", LeaseID: "ls-rank-2"}
+	all := []store.LeaseRef{r0, r1, r2}
+
+	// Nil RetireRank tries all three leases on sweep 1.
+	stNil := &fakeRetireStore{
+		blocking: &blocking{},
+		pages:    [][]store.LeaseRef{all},
+		results: map[store.LeaseRef]store.RetireResult{
+			r0: {Outcome: store.RetirePendingPack, ClosedAt: start},
+			r1: {Outcome: store.RetirePendingPack, ClosedAt: start},
+			r2: {Outcome: store.RetirePendingPack, ClosedAt: start},
+		},
+	}
+	rtNil, lNil, _, _ := newRetireTestRuntime(t, stNil, clock, func(c *Config) { c.RetireLimit = 1 })
+	cNil, okNil := rtNil.sweepRetire(ctx)
+	if !okNil || cNil.Listed != 3 || cNil.PendingPack != 3 || cNil.LeftToOthers != 0 {
+		t.Fatalf("nil rank: ok=%v counts=%+v", okNil, cNil)
+	}
+	if got := stNil.attempts(); !slices.Equal(got, all) {
+		t.Fatalf("nil rank attempted %+v, want %+v", got, all)
+	}
+	if s := lNil.with("auditor: retire sweep:"); len(s) != 1 || !strings.Contains(s[0], "left_to_others=0 complete=true") {
+		t.Fatalf("nil rank summary: %q", s)
+	}
+
+	// With RetireRank set, all three leases are paged on every sweep, rank 0
+	// is tried on every sweep, rank 1 on sweeps 10 and 20, and rank 2 on 20.
+	ranks := map[string]int{r0.LeaseID: 0, r1.LeaseID: 1, r2.LeaseID: 2}
+	st := &fakeRetireStore{
+		blocking: &blocking{},
+		pages:    [][]store.LeaseRef{all},
+		results: map[store.LeaseRef]store.RetireResult{
+			r0: {Outcome: store.RetirePendingPack, ClosedAt: start},
+			r1: {Outcome: store.RetirePendingPack, ClosedAt: start},
+			r2: {Outcome: store.RetirePendingPack, ClosedAt: start},
+		},
+	}
+	rt, l, _, _ := newRetireTestRuntime(t, st, clock, func(c *Config) {
+		c.RetireLimit = 1
+		c.RetireRank = func(leaseID string) (int, int) { return ranks[leaseID], 3 }
+	})
+	for sweep := 1; sweep <= 20; sweep++ {
+		st.mu.Lock()
+		st.retired = nil
+		st.mu.Unlock()
+		c, ok := rt.sweepRetire(ctx)
+		if !ok || c.Listed != 3 {
+			t.Fatalf("sweep %d: ok=%v counts=%+v", sweep, ok, c)
+		}
+		attempted := st.attempts()
+		want := []store.LeaseRef{r0}
+		switch sweep {
+		case 10:
+			want = []store.LeaseRef{r0, r1}
+		case 20:
+			want = all
+		}
+		if !slices.Equal(attempted, want) || c.PendingPack != len(want) || c.LeftToOthers != 3-len(want) {
+			t.Fatalf("sweep %d: attempted=%+v counts=%+v, want %+v", sweep, attempted, c, want)
+		}
+	}
+	total := rt.RetireCounts()
+	if total.Sweeps != 20 || total.Listed != 60 || total.PendingPack != 23 || total.LeftToOthers != 37 {
+		t.Fatalf("cumulative counts = %+v, want sweeps=20 listed=60 pending_pack=23 left_to_others=37", total)
+	}
+	summaries := l.with("auditor: retire sweep:")
+	if len(summaries) != 20 {
+		t.Fatalf("logged %d summaries, want 20", len(summaries))
+	}
+	if !strings.Contains(summaries[0], "listed=3 retired=0 pending_pack=1 open_row=0 skipped=0 failed=0 overdue=0 left_to_others=2 complete=true") {
+		t.Fatalf("ordinary sweep summary: %q", summaries[0])
+	}
+	if !strings.Contains(summaries[9], "listed=3 retired=0 pending_pack=2 open_row=0 skipped=0 failed=0 overdue=0 left_to_others=1 complete=true") {
+		t.Fatalf("backup sweep summary: %q", summaries[9])
+	}
+}
+
+// TestRetireSweepLeftToOthersKeepsSeenAndDoesNotAlertTwice checks that a kept
+// lease listed and left to others remains in seen across complete sweeps, so
+// its overdue alert is not forgotten and raised again when this process later
+// tries it.
+func TestRetireSweepLeftToOthersKeepsSeenAndDoesNotAlertTwice(t *testing.T) {
+	ctx := context.Background()
+	refOpen := store.LeaseRef{Workspace: "ws-open", LeaseID: "ls-kept-shared"}
+	authID := "gwa-open-1"
+	clock := &fakeClock{t: start.Add(15 * time.Minute)}
+	st := &fakeRetireStore{
+		blocking: &blocking{},
+		pages:    [][]store.LeaseRef{{refOpen}},
+		results: map[store.LeaseRef]store.RetireResult{
+			refOpen: {Outcome: store.RetireOpenRow, OpenAuthorizationID: authID, ClosedAt: start},
+		},
+	}
+	var curRank atomic.Int32
+	rt, _, alerts, amu := newRetireTestRuntime(t, st, clock, func(c *Config) {
+		c.DrainOverdue = 10 * time.Minute
+		c.RetireRank = func(string) (int, int) { return int(curRank.Load()), 3 }
+	})
+	alertCount := func() int {
+		amu.Lock()
+		defer amu.Unlock()
+		return len(*alerts)
+	}
+
+	// Sweep 1 at rank 0: tries RetireLease and raises AlertRetireOverdue once.
+	curRank.Store(0)
+	if c, ok := rt.sweepRetire(ctx); !ok || c.OpenRow != 1 || c.Overdue != 1 || c.LeftToOthers != 0 {
+		t.Fatalf("sweep 1: ok=%v counts=%+v", ok, c)
+	}
+	if got := alertCount(); got != 1 {
+		t.Fatalf("after sweep 1: %d alerts, want 1", got)
+	}
+
+	// Sweeps 2 through 9 at rank 2 (and rank 1): lease is listed and left to
+	// others on complete sweeps, so it must stay in retireTold.
+	curRank.Store(2)
+	for sweep := 2; sweep <= 8; sweep++ {
+		st.mu.Lock()
+		st.retired = nil
+		st.mu.Unlock()
+		if c, ok := rt.sweepRetire(ctx); !ok || c.Listed != 1 || c.LeftToOthers != 1 || len(st.attempts()) != 0 {
+			t.Fatalf("sweep %d at rank 2: ok=%v counts=%+v attempts=%+v", sweep, ok, c, st.attempts())
+		}
+	}
+	curRank.Store(1)
+	st.mu.Lock()
+	st.retired = nil
+	st.mu.Unlock()
+	if c, ok := rt.sweepRetire(ctx); !ok || c.Listed != 1 || c.LeftToOthers != 1 || len(st.attempts()) != 0 {
+		t.Fatalf("sweep 9 at rank 1: ok=%v counts=%+v attempts=%+v", ok, c, st.attempts())
+	}
+	rt.retireMu.Lock()
+	stillTold := rt.retireTold[refOpen.LeaseID]
+	rt.retireMu.Unlock()
+	if !stillTold {
+		t.Fatal("retireTold forgot a lease left to others")
+	}
+
+	// Sweep 10 at rank 1 (backup sweep) tries RetireLease again and must not
+	// raise a second overdue alert.
+	st.mu.Lock()
+	st.retired = nil
+	st.mu.Unlock()
+	if c, ok := rt.sweepRetire(ctx); !ok || c.OpenRow != 1 || c.Overdue != 0 || c.LeftToOthers != 0 || len(st.attempts()) != 1 {
+		t.Fatalf("sweep 10 backup: ok=%v counts=%+v attempts=%+v", ok, c, st.attempts())
+	}
+	if got := alertCount(); got != 1 {
+		t.Fatalf("after sweep 10 backup: %d alerts, want 1", got)
+	}
+
+	// Sweep 11 back at rank 0 also must not raise a second overdue alert.
+	curRank.Store(0)
+	if c, ok := rt.sweepRetire(ctx); !ok || c.OpenRow != 1 || c.Overdue != 0 {
+		t.Fatalf("sweep 11 at rank 0: ok=%v counts=%+v", ok, c)
+	}
+	if got := alertCount(); got != 1 {
+		t.Fatalf("after sweep 11: %d alerts, want 1", got)
+	}
+
+	// Once gone from ScanUnretired, a complete sweep forgets it.
+	st.mu.Lock()
+	st.pages = nil
+	st.mu.Unlock()
+	if _, ok := rt.sweepRetire(ctx); !ok {
+		t.Fatal("expected complete empty sweep")
+	}
+	rt.retireMu.Lock()
+	remaining := len(rt.retireTold)
+	rt.retireMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("retireTold still holds %d entries after lease disappeared", remaining)
 	}
 }

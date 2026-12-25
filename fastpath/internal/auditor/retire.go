@@ -21,14 +21,15 @@ const (
 // RetireCounts counts what retirement sweeps did to the closed leases not yet
 // retired that they listed.
 type RetireCounts struct {
-	Sweeps      int
-	Listed      int
-	Retired     int
-	PendingPack int
-	OpenRow     int
-	Skipped     int
-	Failed      int
-	Overdue     int
+	Sweeps       int
+	Listed       int
+	Retired      int
+	PendingPack  int
+	OpenRow      int
+	Skipped      int
+	Failed       int
+	Overdue      int
+	LeftToOthers int
 }
 
 // keptLeaseSubject is the alert subject for a closed lease kept past
@@ -99,12 +100,20 @@ func (rt *Runtime) retireIfDue(ctx context.Context) (RetireCounts, bool) {
 }
 
 // sweepRetire pages through closed leases not yet retired and tries to retire
-// each in its own transaction. One lease's error is counted and does not stop
-// the others' turn. A closed lease still kept by an open row past its
-// closed_at plus DrainOverdue raises AlertRetireOverdue once per lease, naming
-// the lease and the authorization id of the row that keeps it. It returns the
-// sweep's counts and whether it read every page without error or cancellation.
+// each due to this process in its own transaction. When Config.RetireRank is
+// set, every sweep still lists every page, tries place 0 on each sweep and
+// place r on every (r * 10)th (turn), and leaves the rest to others while
+// keeping them in seen so their overdue alerts are not forgotten. Nil
+// RetireRank tries every listed lease. One lease's error is counted and does not stop the
+// others' turn. A closed lease still kept by an open row past its closed_at
+// plus DrainOverdue raises AlertRetireOverdue once per lease, naming the lease
+// and the authorization id of the row that keeps it. It returns the sweep's
+// counts and whether it read every page without error or cancellation.
 func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
+	rt.retireMu.Lock()
+	rt.retireSweeps++
+	sweep := rt.retireSweeps
+	rt.retireMu.Unlock()
 	counts := RetireCounts{Sweeps: 1}
 	seen := map[string]bool{}
 	var after store.LeaseRef
@@ -119,6 +128,12 @@ func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
 				break
 			}
 			counts.Listed++
+			rank, _ := rankOf(rt.cfg.RetireRank, ref.LeaseID)
+			if !turn(rank, sweep) {
+				counts.LeftToOthers++
+				seen[ref.LeaseID] = true
+				continue
+			}
 			got, err := rt.cfg.Store.RetireLease(ctx, ref)
 			if err != nil {
 				counts.Failed++
@@ -173,10 +188,11 @@ func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
 	rt.retireTotal.Skipped += counts.Skipped
 	rt.retireTotal.Failed += counts.Failed
 	rt.retireTotal.Overdue += counts.Overdue
+	rt.retireTotal.LeftToOthers += counts.LeftToOthers
 	rt.retireMu.Unlock()
 	if complete || counts.Listed > 0 {
-		rt.journal.logf("auditor: retire sweep: listed=%d retired=%d pending_pack=%d open_row=%d skipped=%d failed=%d overdue=%d complete=%t",
-			counts.Listed, counts.Retired, counts.PendingPack, counts.OpenRow, counts.Skipped, counts.Failed, counts.Overdue, complete)
+		rt.journal.logf("auditor: retire sweep: listed=%d retired=%d pending_pack=%d open_row=%d skipped=%d failed=%d overdue=%d left_to_others=%d complete=%t",
+			counts.Listed, counts.Retired, counts.PendingPack, counts.OpenRow, counts.Skipped, counts.Failed, counts.Overdue, counts.LeftToOthers, complete)
 	}
 	return counts, complete
 }
