@@ -287,16 +287,13 @@ def configure_spanner_rpc_deadlines(
                 cast(Any, error).tr_spanner_rpc_method = _method_name
                 cast(Any, error).tr_spanner_rpc_elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
                 deadline = _SPANNER_RPC_DEADLINE.get()
-                # Only shadow sets the per-RPC cap. Billing keeps the SDK's
-                # reset retries, including its private, unbounded sleep. The
-                # shadow never takes that sleep, whatever its horizon has room
-                # for: it is a background observer with one worker, and a
-                # dropped, counted observation costs less than a two-second
-                # stall (its transaction budget is four seconds since
-                # docs/incidents/2026-10-11-spanner-commit-latency-minute.md,
-                # so room is the common case). Match _helpers._retry's exact
-                # class and _check_rst_stream_error's two markers; never carry
-                # the transport's text into diagnostics.
+                # Billing sets no per-RPC cap and keeps the SDK's reset
+                # retries, including its private, unbounded sleep. A caller
+                # that caps each call (the starter credit gate) is optional
+                # work that fails open, and never takes that two-second sleep,
+                # whatever its deadline has room for. Match _helpers._retry's
+                # exact class and _check_rst_stream_error's two markers; never
+                # carry the transport's text into diagnostics.
                 transport_reset = (
                     _method_name in ("commit", "begin_transaction", "rollback")
                     and rpc_max is not None
