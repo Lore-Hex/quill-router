@@ -123,6 +123,12 @@ type Config struct {
 	Self     string
 	Peers    Peers
 	PeerWait time.Duration
+	// Elsewhere says whether an owner is another region's
+	// (docs/design/fast-admission-regions.md, section 5). Such an owner is
+	// asked once and through no peer, and one that does not answer is evidence
+	// of nothing: no lease is revoked for it, and this front door does not
+	// withdraw. nil: every owner is this region's.
+	Elsewhere func(owner string) bool
 	// Node is this node's row in the ring. Once calls to two or more owners
 	// fail here within WithdrawWithin while a peer reaches them, the front
 	// door withdraws and takes no new request; every ProbeEvery it tries
