@@ -12,6 +12,7 @@ from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import scaledown
 from scripts.pricing.refresh import PROVIDER_SLUGS
 from tests.pinned_manifests import serve_manifest_rows
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import GATEWAY_PREPAID_PROVIDER_SLUGS, PROVIDERS
 from trusted_router.catalog_ingest import _supplemental_provider_models_and_endpoints
 from trusted_router.money import token_cost_microdollars
@@ -895,10 +896,8 @@ def test_scaledown_still_charges_its_input_price():
 def test_scaledown_serves_its_four_task_routes():
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    from trusted_router.catalog import MODEL_ENDPOINTS
-
     for task in scaledown.TASKS:
-        assert f"scaledown/{task}@scaledown/prepaid" in MODEL_ENDPOINTS
+        assert_still_served(f"scaledown/{task}@scaledown/prepaid")
 
 
 @pytest.mark.usefixtures("task_routes")

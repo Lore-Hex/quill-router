@@ -18,14 +18,27 @@ failed the refresh's own snapshot.
 from __future__ import annotations
 
 import json
+import re
+import warnings
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
+from trusted_router.catalog_ingest import (
+    _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS,
+    _PROVIDER_MODELS_DIR,
+)
 from trusted_router.provider_contracts import provider_route_reviewed_hold
 from trusted_router.provider_manifest_policy import (
     _CANARY_QUARANTINE_REASONS,
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
+    UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
+)
+from trusted_router.unserved_route_hold_plan import (
+    MAX_CLOCK_SKEW,
+    _hold_count,
+    _parse_time,
+    unserved_hold_hours,
 )
 
 
@@ -107,9 +120,14 @@ def row_taken_down_by_refresh(row: dict[str, Any]) -> bool:
     )
 
 
+def committed_rows(provider: str, model_id: str) -> list[dict[str, Any]]:
+    """The provider's committed manifest rows for the model: one, as a rule."""
+    return [row for row in manifest_rows(provider) if row["id"] == model_id]
+
+
 def committed_row(provider: str, model_id: str) -> dict[str, Any] | None:
     """The provider's committed manifest row for the model, if it lists one."""
-    return next((row for row in manifest_rows(provider) if row["id"] == model_id), None)
+    return next(iter(committed_rows(provider, model_id)), None)
 
 
 def committed_route_taken_down(endpoint_id: str) -> bool:
@@ -118,3 +136,90 @@ def committed_route_taken_down(endpoint_id: str) -> bool:
     model_id, _, rest = endpoint_id.rpartition("@")
     row = committed_row(rest.split("/", 1)[0], model_id)
     return row is not None and row_taken_down_by_refresh(row)
+
+
+# A hold ends in the first refresh after its time. The refresh runs every hour
+# and may miss a few.
+HOLD_OVERRUN = timedelta(hours=6)
+ROUTE_ID = re.compile(r"(?P<model>.+)@(?P<provider>[a-z0-9-]+)/(?P<kind>prepaid|byok)")
+
+
+def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
+    """Why the refresh itself keeps this row dark, until it brings the row back
+    by itself: the provider delisted the model, or the route is held as
+    unserved. None when nothing on record explains it, or the hold should have
+    ended by now, or it lies on a row that was dark before it and stays so
+    after. A failed canary does not count: at some providers only a person may
+    lift it. A row that is wrong in any way explains nothing, by the
+    same rules as the refresh reads it with
+    (trusted_router.unserved_route_hold_plan)."""
+    now = now or datetime.now(UTC)
+    reason = row.get("routable_reason")
+    if row.get("routable") is not False:
+        return None
+    if reason == DELISTED_REASON:
+        since = row.get("missing_since")
+        try:
+            day = date.fromisoformat(since)
+        except (TypeError, ValueError):
+            return None
+        return f"{reason} since {since}" if day.isoformat() == since and day <= now.date() else None
+    if reason != UNSERVED_ROUTE_HOLD_REASON or row.get(UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD) is False:
+        return None
+    try:
+        held_at = _parse_time(row.get(UNSERVED_ROUTE_HELD_AT_FIELD))
+    except OverflowError:  # a time of year 1 in another zone
+        return None
+    if held_at is None or held_at > now + MAX_CLOCK_SKEW:
+        return None
+    ends = held_at + timedelta(hours=unserved_hold_hours(_hold_count(row)))
+    if now > ends + HOLD_OVERRUN:
+        return None
+    return f"{reason}, held until {ends:%Y-%m-%d %H:%MZ}"
+
+
+def assert_still_served(endpoint_id: str) -> bool:
+    """For a provider_health test that names a route: true when it is served
+    now (and not only listed in a file that has expired), false when the
+    refresh took it down and says why, which the report shows as a warning.
+    Anything else fails.
+
+    A test that wanted the route served whatever happened stayed red from the
+    hour a provider dropped the model until someone edited the test. In
+    December 2026 the hourly report was red for days over seven such names, and
+    a new failure in it would have looked like the old ones."""
+    route = ROUTE_ID.fullmatch(endpoint_id)
+    assert route, f"{endpoint_id} is no route: model@provider/prepaid or /byok"
+    from trusted_router.catalog import endpoints_for_model
+
+    endpoints = {endpoint.id: endpoint for endpoint in endpoints_for_model(route["model"])}
+    if endpoint_id in endpoints:
+        usage = endpoints[endpoint_id].usage_type
+        assert usage == {"prepaid": "Credits", "byok": "BYOK"}[route["kind"]], f"{endpoint_id} is a {usage} route"
+        return True
+    # A hold takes the prepaid route down. The provider's BYOK route goes with it
+    # only where its file decides about every route. Where the model has several
+    # rows, each one must be explained: a listed one should have a route.
+    rows = committed_rows(route["provider"], route["model"])
+    reasons = [
+        why_dark(row) for row in rows
+        if route["kind"] == "prepaid" or row.get("routable_reason") == DELISTED_REASON
+        or route["provider"] in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
+    ]
+    reason = ", ".join(filter(None, reasons)) if len(reasons) == len(rows) and all(reasons) else None
+    assert reason, f"{endpoint_id} is not served, and the refresh recorded no reason that still holds"
+    warnings.warn(f"{endpoint_id} is not served: {reason}", stacklevel=2)
+    return False
+
+
+def assert_provider_still_serves(model_id: str, provider: str) -> bool:
+    """The same for a test that wants the model at the provider, paid either
+    way. A hold explains only the prepaid route: the one with the customer's own
+    key stays up during it, so where the provider takes such keys, that one must
+    be there or have a reason of its own. For models the provider sells both ways."""
+    from trusted_router.catalog import PROVIDERS
+
+    served = assert_still_served(f"{model_id}@{provider}/prepaid")
+    if not served and PROVIDERS[provider].supports_byok:
+        assert_still_served(f"{model_id}@{provider}/byok")
+    return served

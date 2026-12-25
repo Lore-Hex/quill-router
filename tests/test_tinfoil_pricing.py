@@ -14,6 +14,7 @@ from tests.pinned_manifests import (
     TINFOIL_KIMI_K3,
     serve_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
 
@@ -370,7 +371,7 @@ def test_tinfoil_maps_kimi_k31_pro_replacement(monkeypatch) -> None:  # noqa: AN
 # (test_tinfoil_maps_kimi_k31_pro_replacement).
 @pytest.mark.parametrize("model_id", ["deepseek/deepseek-v4.1-flash", "moonshotai/kimi-k3.1-pro"])
 def test_tinfoil_still_serves_its_confidential_route(model_id: str) -> None:
-    assert f"{model_id}@tinfoil/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{model_id}@tinfoil/prepaid")
 
 
 def test_tinfoil_deepseek_route_is_confidential_and_uses_live_prices(

@@ -23,6 +23,7 @@ from trustedrouter import AsyncTrustedRouter
 
 from tests.fixture_routes import serve_on_fixture_route
 from tests.loop_clock import skip_waits
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     CHEAP_MODEL_ID,
     E2E_MODEL_ID,
@@ -3689,17 +3690,19 @@ def test_rotation_candidates_cover_the_routes_we_probe() -> None:
     # Both a snapshot provider and a supplemental-manifest provider are reachable.
     assert "openai" in pool
     assert "novita" in pool
-    assert "moonshotai/kimi-k2.7-code" in pool.get("kimi", [])
-    assert "moonshotai/kimi-k2.7-code-highspeed" in pool.get("kimi", [])
-    assert "z-ai/glm-5.3" in pool.get("tinfoil", [])
-    assert "z-ai/glm-5.3-flash" in pool.get("fireworks", [])
-    assert "z-ai/glm-5.3-fast" in pool.get("fireworks", [])
+    probed = [
+        ("moonshotai/kimi-k2.7-code", "kimi"), ("moonshotai/kimi-k2.7-code-highspeed", "kimi"),
+        ("z-ai/glm-5.3", "tinfoil"), ("google/gemma-4-31b-it", "tinfoil"),
+        ("z-ai/glm-5.3-flash", "fireworks"), ("z-ai/glm-5.3-fast", "fireworks"),
+    ]
     # A provider on a reviewed hold is not probed at all.
     if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
         assert "wandb" not in pool
     else:
-        assert "z-ai/glm-5.3-flash" in pool.get("wandb", [])
-    assert "google/gemma-4-31b-it" in pool.get("tinfoil", [])
+        probed.append(("z-ai/glm-5.3-flash", "wandb"))
+    for model_id, provider in probed:
+        if assert_still_served(f"{model_id}@{provider}/prepaid"):
+            assert model_id in pool.get(provider, []), (model_id, provider)
 
 
 def test_choose_rotation_target_two_stage_pick() -> None:
