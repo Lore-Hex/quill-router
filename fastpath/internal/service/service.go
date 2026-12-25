@@ -640,9 +640,6 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 	if c.Spanner == nil || c.PubSub == nil {
 		return errors.New("service: a Spanner client and a Pub/Sub client")
 	}
-	if err := readsItsTopics(ctx, cfg, c.PubSub); err != nil {
-		return err
-	}
 	if cfg.Alert == nil {
 		cfg.Alert = func(subject, what string) { writeAlert(alertOutput, subject, what) }
 	}
@@ -671,23 +668,10 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 	return lifecycle(ctx, func(p *parts) { p.start(ctx, cfg, c, s, settle, records) })
 }
 
-// readsItsTopics refuses a node with a RegionRange whose auditor would read
-// other topics than it publishes to: with two regions, a subscription made on
-// the other's topic has its name right and leaves its own region's records
-// unread (docs/design/fast-admission-regions.md, section 5, point 3).
-func readsItsTopics(ctx context.Context, cfg Config, client *pubsub.Client) error {
-	if cfg.RegionRange == (netip.Prefix{}) || !cfg.Auditor {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, StartDeadline)
-	defer cancel()
-	return cmp.Or(settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic),
-		settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic))
-}
-
 // start starts the process's parts, ctx being Run's: the Spanner client's
-// session under WarmStall, then under StartStall the edge and its pass
-// totals start lines, then the admission node and the auditor member. A
+// session under WarmStall, then under StartStall what its subscriptions
+// read, the edge and its pass totals start lines, then the admission node
+// and the auditor member. A
 // watchdog that fires fails the process, which arms its exit (FailStop).
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
@@ -719,6 +703,10 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		// reads) have the other three: one held longer, by its lines or
 		// anything else, fails before it takes its ring row, not after.
 		p.joinWithin, p.joinBy = stall/4, began.Add(stall/4)
+	}
+	if err := p.readsItsTopics(cfg, c.PubSub); err != nil {
+		p.startFailed(ctx, err)
+		return
 	}
 	// The edge and its pass totals start lines come before the admission node:
 	// one that cannot listen, has no upstream or stalls writing its start
@@ -1179,7 +1167,8 @@ func (p *parts) fail(err error) {
 
 // StartDeadline bounds each Spanner call a process makes as it starts,
 // before its parts run: its ring row's join, the first read of the members
-// and the first read of the switch. Run's context has no deadline, nor have
+// and the first read of the switch. It bounds the two questions of
+// readsItsTopics together, too. Run's context has no deadline, nor have
 // Spanner's reads, so one that stalled would hold the start for good: the
 // auditor would never start, nor the admission node serve, while the edge,
 // which serves before them, answered the balancer serving all the while.
@@ -1271,7 +1260,7 @@ func (p *parts) watch(stall time.Duration, why error, f func() error) error {
 	return f()
 }
 
-// startCall runs one of the start's Spanner calls under StartDeadline.
+// startCall runs one of the start's calls under StartDeadline.
 func startCall[T any](p *parts, cfg Config, what string, f func(context.Context) (T, error)) (T, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, cmp.Or(cfg.startDeadline, StartDeadline))
 	defer cancel()
@@ -1280,6 +1269,25 @@ func startCall[T any](p *parts, cfg Config, what string, f func(context.Context)
 		err = fmt.Errorf("service: %s as the process started: %w", what, err)
 	}
 	return v, err
+}
+
+// readsItsTopics refuses a node with a RegionRange whose auditor would read
+// other topics than it publishes to: with two regions, a subscription made on
+// the other's topic has its name right and leaves its own region's records
+// unread (docs/design/fast-admission-regions.md, section 5, point 3). It asks
+// before the edge serves and the node takes its ring row, both of its
+// questions under StartDeadline.
+func (p *parts) readsItsTopics(cfg Config, client *pubsub.Client) error {
+	if cfg.RegionRange == (netip.Prefix{}) || !cfg.Auditor {
+		return nil
+	}
+	_, err := startCall(p, cfg, "asking what its subscriptions read", func(ctx context.Context) (struct{}, error) {
+		if err := settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic)
+	})
+	return err
 }
 
 // join takes the process's ring row, its join under StartDeadline; its

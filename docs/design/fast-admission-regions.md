@@ -185,9 +185,9 @@ has it.
    cell's topic has its name right, and would leave its own cell's records
    unread. So such a node also asks Pub/Sub which topic each of its two
    subscriptions reads, and does not start unless they are the two that it
-   publishes to (`settlelog.Reads`). Its account has to be allowed to ask, for
-   those two alone. A subscription keeps its topic for good, so the answer holds while
-   the node runs.
+   publishes to (`settlelog.Reads`). Its account has to be allowed to ask. A
+   subscription keeps its topic for good; one that is made again under its name
+   while the node runs is not asked about until the next start.
 
    **A subscription is not made again by hand while its cell has leases.** The
    new one has only what is published from then on. An auditor that reads it
@@ -352,7 +352,7 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, 3, the two policies below, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
