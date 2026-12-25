@@ -1623,7 +1623,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:1": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1634,7 +1634,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:2": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1645,7 +1645,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:3": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1656,7 +1656,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:4": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1667,7 +1667,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:5": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1678,7 +1678,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:6": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1689,7 +1689,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:1": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -1700,7 +1700,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:2": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -1711,7 +1711,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:3": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -5646,10 +5646,10 @@
     "storage_gcp_counter_reconcile:audit_typed_invariants": "2964007b3cf3afa91603dcacadb47b7b71ba2ad83d519cba18d0607381bfe264",
     "storage_gcp_counter_reconcile:_confirm_behind_ledger": "91d2c2b41fc9622e4babb3a065c0a9d816d476b7c82204397b3496ac55ea869f",
     "storage_gcp_counter_reconcile:propose_usage_baselines": "2bb179d8803ff549d950f0d2fbb683a70120de9b72138dcd132dc9947f9dfff5",
-    "storage_gcp_counter_reconcile:repair_typed_reserved": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
-    "storage_gcp_counter_reconcile:repair_typed_reserved._txn": "9f7d1cd83b19cb5318be6b3bac878ece0b0058287f4e97f89c5d8abcb1e17cab",
-    "storage_gcp_counter_reconcile:repair_typed_usage": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
-    "storage_gcp_counter_reconcile:repair_typed_usage._txn": "8244f1803714d981fd12109e7831ddaf91365d632f18fe150048938a40658e2d",
+    "storage_gcp_counter_reconcile:repair_typed_reserved": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
+    "storage_gcp_counter_reconcile:repair_typed_reserved._txn": "84ca0567a346076bf37bfb5045ae77e70266ae87d6f3f8fbd6d570981eda69b9",
+    "storage_gcp_counter_reconcile:repair_typed_usage": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
+    "storage_gcp_counter_reconcile:repair_typed_usage._txn": "bc15cf97df17fb1b95b7c92d4b40ea7504c8eedd1fe4602416d03fa1307523dc",
     "storage_gcp_counter_reconcile:record_usage_baseline._txn": "6edab65e3359a87ca7664372a250b2e2402417632c0931229dbd2cfcfe584d8b",
     "storage_gcp_credit_debt:read_credit_rows": "265eb91cc06b8f0d0148cf74f25dd27002f71f6113fe5627a484bc655a6c6305",
     "storage_gcp_credit_debt:write_credit_rows": "838ea86390b66f42f90dea765136326596a5c5b3ecb6c85f627717e27c7c7ad8",

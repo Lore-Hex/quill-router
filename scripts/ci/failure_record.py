@@ -55,8 +55,7 @@ class Record:
         self.failed: set[str] = set()
         self.collection: set[str] = set()
         self.reported: set[str] = set()   # tests whose outcome is known
-        self.group = _option(config, "group")
-        self.splits = _option(config, "splits")
+        self.group, self.splits = _shard(config)
         self.broken = False
 
     def write(self, *, complete: bool, exitstatus: int | None = None, collected: int | None = None) -> None:
@@ -98,7 +97,9 @@ class Record:
         try:
             if self.config_ref() is not session.config:
                 return
-            status = int(exitstatus)
+            # Not the argument: a shard with no test for it has passed, and
+            # shard_plugin.py says so in the session.
+            status = int(getattr(session, "exitstatus", exitstatus))
             collected = int(getattr(session, "testscollected", -1))
             ran_everything = status in (0, 1) and len(self.reported) == collected
             self.write(complete=ran_everything, exitstatus=status, collected=collected)
@@ -119,6 +120,17 @@ def _option(config: Any, name: str) -> int | None:
     except Exception:
         return None
     return value if isinstance(value, int) else None
+
+
+def _shard(config: Any) -> tuple[int | None, int | None]:
+    """Which shard of how many: shard_files.py's option, or pytest-split's."""
+    try:
+        shard = config.getoption("ci_shard")
+    except Exception:
+        shard = None
+    if isinstance(shard, tuple):
+        return shard
+    return _option(config, "group"), _option(config, "splits")
 
 
 def _claim(path: str) -> bool:

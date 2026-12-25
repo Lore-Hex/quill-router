@@ -57,10 +57,16 @@ def test_every_ci_suite_shard_fetches_and_scans_the_enclave() -> None:
     assert len(suites) == 2
     for job in suites:
         steps = job["steps"]
-        checkout = next(i for i, step in enumerate(steps) if step.get("with", {}).get("repository") == "Lore-Hex/quill-cloud-proxy")
+        first, checkout = (i for i, step in enumerate(steps)
+                           if step.get("with", {}).get("repository") == "Lore-Hex/quill-cloud-proxy")
         guard = next(i for i, step in enumerate(steps) if "python -m scripts.check_enclave_sentry" in step.get("run", ""))
         suite = next(i for i, step in enumerate(steps) if "uv run pytest" in step.get("run", ""))
         assert checkout < guard < suite
+        # The first may give up on a transfer that crawls. Then the next one,
+        # right after it, takes the same source, and that may not fail.
+        assert checkout == first + 1 and "if" not in steps[first]
+        assert steps[checkout]["if"] == f"steps.{steps[first]['id']}.outcome == 'failure'"
+        assert (steps[checkout]["uses"], steps[checkout]["with"]) == (steps[first]["uses"], steps[first]["with"])
         assert not steps[checkout].get("continue-on-error")
         assert not steps[guard].get("continue-on-error")
         assert "GITHUB_ENV" in steps[guard]["run"]

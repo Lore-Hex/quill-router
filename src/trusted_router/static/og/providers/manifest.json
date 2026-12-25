@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 123,
+    "model_count": 124,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 227,
+    "route_count": 229,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
