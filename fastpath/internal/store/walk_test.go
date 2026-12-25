@@ -189,19 +189,20 @@ func TestTheStoreWalksWithAuditorCommit(t *testing.T) {
 	}
 	t.Logf("store calls:%s", b.String())
 	required := []string{"shortfall-write", "owner-mark-draining", "auditor-mark-draining", "append", "load",
-		"load-winners", "read-drain-since", "stop-for-gap", "reap", "commit", "close", "a reap past its time",
+		"load-winners", "read-drain-since", "stop-for-gap", "stop-for-age", "reap", "commit", "close", "a reap past its time",
 		"a close past its time", "a stored hold's snapshot moved on", "a reap at a snapshot moved on",
 		"a commit of a tick's number", "S committed again with another time", "a later audit fault",
 		"drain rows whose IDs sort before an earlier row's", "drain rows whose IDs sort after an earlier row's",
 		"an empty drain read", "a winner beside an open hold", "a stored hold left unsent", "an audit fault answered",
-		"append retry", "append other body"}
+		"append retry", "append other body", "a commit of a too old lease with S"}
 	// Each guard the store has, refused at least once for its own reason.
 	for kind, reasons := range map[string][]Refusal{
-		"commit":         {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary},
+		"commit":         {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary, RefusedTooOld},
 		"commit below S": {RefusedBoundary},
 		"commit ahead":   {RefusedVersion},
 		"gap": {RefusedVersion, "the version alone", RefusedGap, RefusedBoundary,
 			"the record is the next after the stored progress"},
+		"stop-for-age": {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary, "the lease is not too old"},
 		"reap": {RefusedVersion, RefusedGap, RefusedNotDraining, RefusedNoBoundary, RefusedTerminal, RefusedNoHold,
 			RefusedNotDue},
 		"close": {RefusedVersion, RefusedGap, RefusedNotDraining, RefusedNoBoundary, RefusedTooSoon, RefusedHoldsOpen,
@@ -699,6 +700,26 @@ func (w *walker) gap(m, seq int8, taken bool) {
 	}
 }
 
+func (w *walker) withOldClock(f func()) {
+	prev := w.s.ageNow
+	w.s.ageNow = func() time.Time { return w.grantedAt.hi.Add(MaxLeaseAge) }
+	defer func() { w.s.ageNow = prev }()
+	f()
+}
+
+func (w *walker) stopForAge(m int8, taken bool) {
+	w.t.Helper()
+	w.seen["stop-for-age"]++
+	ok, ts, err := w.s.StopForAge(context.Background(), w.ref, int64(w.state.Mem[m].Ver))
+	if err != nil || ok != taken {
+		w.fatalf("member %s's stop-for-age: took it %v, want %v, %v", w.c.Members[m], ok, taken, err)
+	}
+	if taken {
+		w.gapSeq = int64(w.state.Prog) + 1
+		w.landed("stop-for-age", ts)
+	}
+}
+
 func (w *walker) reap(m, a int8, from ac.State, tick time.Time, record string, want Refusal) {
 	w.t.Helper()
 	w.seen["reap"]++
@@ -823,8 +844,18 @@ func (w *walker) commit(m int8, from, to ac.State, want Refusal) {
 	}
 	// The store gets a copy (walkCommit): the ledger below reads req, which
 	// no store call can reach. A refused commit books nothing, so it faults
-	// nothing.
-	result, ts, err := walkCommit(w.s, req, want)
+	// nothing. Once S is stored, a commit still succeeds past MaxLeaseAge.
+	var (
+		result CommitResult
+		ts     time.Time
+		err    error
+	)
+	if want == "" && from.S != ac.NoS {
+		w.withOldClock(func() { result, ts, err = walkCommit(w.s, req, want) })
+		w.seen["a commit of a too old lease with S"]++
+	} else {
+		result, ts, err = walkCommit(w.s, req, want)
+	}
 	if err != nil {
 		w.fatalf("member %s's commit: %v", w.c.Members[m], err)
 	}
@@ -975,6 +1006,10 @@ func (w *walker) probe() bool {
 			if s.S > 0 {
 				try("commit below S", RefusedBoundary, func() { w.commitOff(m, s, -1) })
 			}
+		} else {
+			try("commit", RefusedTooOld, func() {
+				w.withOldClock(func() { w.commit(m, s, s, RefusedTooOld) })
+			})
 		}
 		// A gap past the member's progress, the stored progress's next
 		// record, which is no gap, and a gap past the stored progress, which
@@ -985,6 +1020,15 @@ func (w *walker) probe() bool {
 					why = "the version alone"
 				}
 				try("gap", why, func() { w.gap(m, seq, false) })
+			}
+		}
+		if why := w.stopForAgeRefusal(m); why != "" {
+			if why == "the lease is not too old" {
+				try("stop-for-age", why, func() { w.stopForAge(m, false) })
+			} else {
+				try("stop-for-age", why, func() {
+					w.withOldClock(func() { w.stopForAge(m, false) })
+				})
 			}
 		}
 		// A reap of any authorization, held or not.
@@ -1498,6 +1542,24 @@ func (w *walker) gapRefusal(m, seq int8) Refusal {
 		return "the record is the next after the stored progress"
 	}
 	return ""
+}
+
+// stopForAgeRefusal is why StopForAge refuses member m: version, closed, gap,
+// boundary (each tested past MaxLeaseAge so that guard refuses alone), or the
+// lease being young.
+func (w *walker) stopForAgeRefusal(m int8) Refusal {
+	s, mem := w.state, w.state.Mem[m]
+	switch {
+	case s.Ver != mem.Ver:
+		return RefusedVersion
+	case s.St == ac.Closed:
+		return RefusedClosed
+	case s.Gap:
+		return RefusedGap
+	case s.S != ac.NoS:
+		return RefusedBoundary
+	}
+	return "the lease is not too old"
 }
 
 // reapRefusal is the store's refusal of member m's reap of a, at its

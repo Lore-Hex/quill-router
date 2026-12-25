@@ -427,6 +427,7 @@ func newFakeCommitStore(t *testing.T, ref store.LeaseRef, alloc int64, extra ...
 		storetest.Field("audit_fault_seq", sppb.TypeCode_INT64),
 		storetest.Field("gap_seq", sppb.TypeCode_INT64),
 		storetest.Field("boundary_seq", sppb.TypeCode_INT64),
+		storetest.Field("granted_at", sppb.TypeCode_TIMESTAMP),
 	}
 	donorFields := []*sppb.StructType_Field{
 		storetest.Field("credit_shard", sppb.TypeCode_INT64),
@@ -450,11 +451,17 @@ func newFakeCommitStore(t *testing.T, ref store.LeaseRef, alloc int64, extra ...
 				storetest.NullVal(),
 				storetest.NullVal(),
 				storetest.NullVal(),
+				storetest.TimeVal(time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)),
 			}
 			return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), leaseFields), [][]*structpb.Value{row}, nil)
 		},
 		ExecuteStreamingSql: func(req *sppb.ExecuteSqlRequest, stream sppb.Spanner_ExecuteStreamingSqlServer) error {
 			sql := strings.TrimSpace(req.GetSql())
+			if strings.Contains(sql, "SELECT COALESCE(@age_now, CURRENT_TIMESTAMP())") {
+				fields := []*sppb.StructType_Field{storetest.Field("now", sppb.TypeCode_TIMESTAMP)}
+				return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), fields),
+					[][]*structpb.Value{{storetest.TimeVal(time.Date(2026, 12, 16, 1, 1, 0, 0, time.UTC))}}, nil)
+			}
 			if strings.HasPrefix(sql, "SELECT") && strings.Contains(sql, "tr_lease_donor") {
 				row := []*structpb.Value{
 					storetest.Int64Val(0),

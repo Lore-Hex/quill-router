@@ -647,6 +647,7 @@ func (db *fakeCommitDB) addLease(ref LeaseRef, state string, donorShards []int64
 			Allocation: totalAlloc,
 			Consumed:   totalConsumed,
 			Expiry:     time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC),
+			grantedAt:  spanner.NullTime{Time: time.Date(2026, 10, 8, 11, 0, 0, 0, time.UTC), Valid: true},
 		},
 		donors: donors,
 	}
@@ -773,6 +774,8 @@ func leaseCol(l Lease, name string) (sppb.TypeCode, *structpb.Value) {
 		return sppb.TypeCode_TIMESTAMP, nullTimeVal(l.ClosedAt)
 	case "close_kind":
 		return sppb.TypeCode_STRING, nullStrVal(l.CloseKind)
+	case "granted_at":
+		return sppb.TypeCode_TIMESTAMP, nullTimeVal(l.grantedAt)
 	default:
 		panic("unexpected lease column: " + name)
 	}
@@ -846,6 +849,9 @@ func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream 
 	var dmlRows *int64
 
 	switch {
+	case strings.Contains(sql, "SELECT COALESCE(@age_now, CURRENT_TIMESTAMP())"):
+		fields = []*sppb.StructType_Field{storetest.Field("now", sppb.TypeCode_TIMESTAMP)}
+		rows = append(rows, []*structpb.Value{storetest.TimeVal(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))})
 	case strings.Contains(sql, "FROM tr_lease_donor"):
 		withConsumed := strings.Contains(sql, "consumed")
 		fields = []*sppb.StructType_Field{
@@ -2667,11 +2673,14 @@ func TestRefillCommitValidateAndSQLGuards(t *testing.T) {
 		t.Fatalf("valid gap 1 rejected: %v", err)
 	}
 
-	ordinary := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3}, leaseMoney{})
+	cutoff := spanner.NullTime{Time: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+	ordinary := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3}, leaseMoney{}, cutoff)
 	if _, hasGap := ordinary.Params["gap"]; hasGap {
 		t.Fatalf("ordinary commit set gap param: %v", ordinary.Params)
 	}
-	for _, want := range []string{"state != 'closed'", "gap_seq IS NULL", "(boundary_seq IS NULL OR boundary_seq = @applied)"} {
+	for _, want := range []string{"state != 'closed'", "gap_seq IS NULL",
+		"(boundary_seq IS NULL OR boundary_seq = @applied)",
+		"(boundary_seq IS NOT NULL OR (granted_at IS NOT NULL AND granted_at > @cutoff))"} {
 		if !strings.Contains(ordinary.SQL, want) {
 			t.Fatalf("ordinary commit SQL missing %q: %s", want, ordinary.SQL)
 		}
@@ -2680,7 +2689,7 @@ func TestRefillCommitValidateAndSQLGuards(t *testing.T) {
 		t.Fatalf("ordinary commit SQL mentions refill gap clauses: %s", ordinary.SQL)
 	}
 
-	mid := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3, Gap: ptr(int64(5))}, leaseMoney{})
+	mid := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3, Gap: ptr(int64(5))}, leaseMoney{}, spanner.NullTime{})
 	if mid.Params["gap"] != int64(5) {
 		t.Fatalf("mid refill commit gap param: %v", mid.Params["gap"])
 	}
@@ -2695,7 +2704,7 @@ func TestRefillCommitValidateAndSQLGuards(t *testing.T) {
 
 	at := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 	final := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 5, Gap: ptr(int64(5)),
-		Boundary: &Boundary{S: 5, T: at}}, leaseMoney{})
+		Boundary: &Boundary{S: 5, T: at}}, leaseMoney{}, spanner.NullTime{})
 	for _, want := range []string{"gap_seq = NULL", "commit_version = @read", "state = 'draining'", "gap_seq = @gap", "boundary_seq IS NULL"} {
 		if !strings.Contains(final.SQL, want) {
 			t.Fatalf("final refill commit SQL missing %q: %s", want, final.SQL)
@@ -3107,5 +3116,367 @@ func TestTwoPartialRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
 	identityHolds(t, s, ref.Workspace)
 	if problems, err := s.CheckWinners(ctx, ref.Workspace); err != nil || len(problems) > 0 {
 		t.Fatalf("CheckWinners: %v %v", problems, err)
+	}
+}
+
+func TestCommitRefusesTooOldLeaseWithoutBoundary(t *testing.T) {
+	if MaxLeaseAge != 25*24*time.Hour {
+		t.Fatalf("MaxLeaseAge = %v, want 25 days", MaxLeaseAge)
+	}
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	s.ageNow = func() time.Time { return fixedNow }
+
+	// One microsecond under MaxLeaseAge commits.
+	under := grantLease(t, s, 30, 100)
+	setGrantedAt(t, under, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+	got := commitOne(t, s, CommitRequest{Ref: under, AppliedSeq: 1, Money: []MoneyOp{Book(5, 0)}})
+	if got.Refused != "" || got.NewVersion != 1 || readLease(t, s, under).Consumed != 5 {
+		t.Fatalf("one microsecond under MaxLeaseAge did not commit: %+v", got)
+	}
+	identityHolds(t, s, under.Workspace)
+
+	// At MaxLeaseAge, ordinary commit without boundary is refused and writes nothing.
+	atAge := grantLease(t, s, 30, 100)
+	setGrantedAt(t, atAge, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+	beforeAtAge, err := everyRow(atAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = commitOne(t, s, CommitRequest{Ref: atAge, AppliedSeq: 1, Money: []MoneyOp{Book(5, 0)}})
+	if got.Refused != RefusedTooOld || got.NewVersion != 0 || got.State != "" || len(got.Faults) != 0 || got.AuditFault != nil {
+		t.Fatalf("at MaxLeaseAge commit result = %+v, want RefusedTooOld", got)
+	}
+	if after, err := everyRow(atAge); err != nil || after != beforeAtAge {
+		t.Fatalf("refused commit at MaxLeaseAge changed rows: %v", err)
+	}
+
+	// NULL granted_at is treated as too old and writes nothing.
+	nullGranted := grantLease(t, s, 30, 100)
+	setGrantedAt(t, nullGranted, spanner.NullTime{})
+	beforeNull, err := everyRow(nullGranted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = commitOne(t, s, CommitRequest{Ref: nullGranted, AppliedSeq: 1, Money: []MoneyOp{Book(5, 0)}})
+	if got.Refused != RefusedTooOld || got.NewVersion != 0 || got.State != "" {
+		t.Fatalf("NULL granted_at commit result = %+v, want RefusedTooOld", got)
+	}
+	if after, err := everyRow(nullGranted); err != nil || after != beforeNull {
+		t.Fatalf("refused commit for NULL granted_at changed rows: %v", err)
+	}
+
+	// Batch with too old, NULL, and young leases refuses only the old ones and commits the young one.
+	young := grantLease(t, s, 30, 100)
+	setGrantedAt(t, young, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+	batch, _, err := s.Commit(ctx, []CommitRequest{
+		{Ref: atAge, AppliedSeq: 1, Money: []MoneyOp{Book(7, 0)}},
+		{Ref: young, AppliedSeq: 1, Money: []MoneyOp{Book(9, 0)}},
+		{Ref: nullGranted, AppliedSeq: 1, Money: []MoneyOp{Book(11, 0)}},
+	})
+	if err != nil || len(batch) != 3 {
+		t.Fatalf("batch commit: %+v %v", batch, err)
+	}
+	if batch[0].Refused != RefusedTooOld || batch[1].Refused != "" || batch[1].NewVersion != 1 || batch[2].Refused != RefusedTooOld {
+		t.Fatalf("batch commit results = %+v", batch)
+	}
+	if after, err := everyRow(atAge); err != nil || after != beforeAtAge {
+		t.Fatalf("too old lease in batch changed rows: %v", err)
+	}
+	if after, err := everyRow(nullGranted); err != nil || after != beforeNull {
+		t.Fatalf("NULL lease in batch changed rows: %v", err)
+	}
+	if readLease(t, s, young).Consumed != 9 {
+		t.Fatalf("young lease in batch did not book: %+v", readLease(t, s, young))
+	}
+	identityHolds(t, s, young.Workspace)
+
+	// Refusal precedence: version, closed, gap, and boundary each answer before RefusedTooOld.
+	precedence := []struct {
+		name  string
+		setup func() (LeaseRef, CommitRequest)
+		want  Refusal
+	}{
+		{
+			name: "version before too old",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 30, 100)
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge - time.Hour), Valid: true})
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 1}
+			},
+			want: RefusedVersion,
+		},
+		{
+			name: "closed before too old",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 30, 100)
+				execLease(t, ref, closeIt)
+				setGrantedAt(t, ref, spanner.NullTime{})
+				return ref, CommitRequest{Ref: ref, ReadVersion: 0, AppliedSeq: 1}
+			},
+			want: RefusedClosed,
+		},
+		{
+			name: "gap before too old",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 30, 100)
+				if ok, _, err := s.StopForGap(ctx, ref, 0, 2); err != nil || !ok {
+					t.Fatalf("StopForGap: %v %v", ok, err)
+				}
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge - time.Hour), Valid: true})
+				return ref, CommitRequest{Ref: ref, ReadVersion: 0, AppliedSeq: 1}
+			},
+			want: RefusedGap,
+		},
+		{
+			name: "boundary before too old",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 30, 100)
+				if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+					t.Fatalf("drain: %v %v", ok, err)
+				}
+				if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 2,
+					Boundary: &Boundary{S: 2, T: fixedNow}}); got.Refused != "" {
+					t.Fatalf("seed boundary: %+v", got)
+				}
+				setGrantedAt(t, ref, spanner.NullTime{})
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 3}
+			},
+			want: RefusedBoundary,
+		},
+	}
+	for _, tc := range precedence {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, req := tc.setup()
+			before, err := everyRow(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := commitOne(t, s, req)
+			if got.Refused != tc.want {
+				t.Fatalf("refusal = %q, want %q", got.Refused, tc.want)
+			}
+			if after, err := everyRow(ref); err != nil || after != before {
+				t.Fatalf("refused commit changed rows: %v", err)
+			}
+		})
+	}
+
+	// A too old lease with a boundary still commits at that boundary, both aged and NULL.
+	for name, g := range map[string]spanner.NullTime{
+		"aged": {Time: fixedNow.Add(-MaxLeaseAge - 24*time.Hour), Valid: true},
+		"null": {},
+	} {
+		t.Run("with_boundary_"+name, func(t *testing.T) {
+			ref := grantLease(t, s, 30, 100)
+			if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+				t.Fatalf("drain: %v %v", ok, err)
+			}
+			if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 2,
+				Boundary: &Boundary{S: 2, T: fixedNow}}); got.Refused != "" {
+				t.Fatalf("seed boundary: %+v", got)
+			}
+			setGrantedAt(t, ref, g)
+			got := commitOne(t, s, CommitRequest{
+				Ref: ref, ReadVersion: 1, AppliedSeq: 2,
+				Money:   []MoneyOp{Book(6, 0)},
+				Winners: []Winner{{AuthorizationID: "a-drain", Kind: "settle", Charge: 6, FromDrain: true, RecordID: "d1"}},
+			})
+			if got.Refused != "" || got.NewVersion != 2 || readLease(t, s, ref).Consumed != 6 {
+				t.Fatalf("too old lease with boundary did not commit: %+v", got)
+			}
+			identityHolds(t, s, ref.Workspace)
+		})
+	}
+
+	// A refill commit (Gap set) of a too old or NULL lease goes through.
+	for name, g := range map[string]spanner.NullTime{
+		"aged": {Time: fixedNow.Add(-MaxLeaseAge - 24*time.Hour), Valid: true},
+		"null": {},
+	} {
+		t.Run("refill_"+name, func(t *testing.T) {
+			ref := grantLease(t, s, 50, 100)
+			if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+				t.Fatalf("drain: %v %v", ok, err)
+			}
+			setGrantedAt(t, ref, g)
+			if ok, _, err := s.StopForAge(ctx, ref, 0); err != nil || !ok {
+				t.Fatalf("StopForAge: %v %v", ok, err)
+			}
+			gap := int64(1)
+			mid := commitOne(t, s, CommitRequest{
+				Ref: ref, ReadVersion: 0, AppliedSeq: 1, Gap: ptr(gap),
+				Money:   []MoneyOp{Book(12, 0)},
+				Winners: []Winner{{AuthorizationID: "a1", Kind: "settle", Charge: 12, RecordID: "o1"}},
+			})
+			if mid.Refused != "" || mid.NewVersion != 1 {
+				t.Fatalf("mid refill commit on too old lease: %+v", mid)
+			}
+			final := commitOne(t, s, CommitRequest{
+				Ref: ref, ReadVersion: 1, AppliedSeq: 2, LastTick: 7, Gap: ptr(gap),
+				Boundary: &Boundary{S: 2, T: fixedNow},
+				Money:    []MoneyOp{Book(8, 0)},
+				Winners:  []Winner{{AuthorizationID: "a2", Kind: "settle", Charge: 8, RecordID: "o2"}},
+			})
+			if final.Refused != "" || final.NewVersion != 2 {
+				t.Fatalf("final refill commit on too old lease: %+v", final)
+			}
+			after := readLease(t, s, ref)
+			if after.GapSeq.Valid || !after.BoundarySeq.Valid || after.BoundarySeq.Int64 != 2 || after.Consumed != 20 {
+				t.Fatalf("lease after refill on too old lease: %+v", after)
+			}
+			identityHolds(t, s, ref.Workspace)
+		})
+	}
+
+	// Real Spanner CURRENT_TIMESTAMP() without the test clock hook.
+	s.ageNow = nil
+	now := spannerNow(t)
+	realYoung := grantLease(t, s, 30, 100)
+	setGrantedAt(t, realYoung, spanner.NullTime{Time: now.Add(-MaxLeaseAge + time.Hour), Valid: true})
+	if got := commitOne(t, s, CommitRequest{Ref: realYoung, AppliedSeq: 1}); got.Refused != "" {
+		t.Fatalf("24-day-old lease refused on Spanner clock: %+v", got)
+	}
+	realOld := grantLease(t, s, 30, 100)
+	setGrantedAt(t, realOld, spanner.NullTime{Time: now.Add(-MaxLeaseAge - time.Hour), Valid: true})
+	if got := commitOne(t, s, CommitRequest{Ref: realOld, AppliedSeq: 1}); got.Refused != RefusedTooOld {
+		t.Fatalf("26-day-old lease on Spanner clock = %+v, want RefusedTooOld", got)
+	}
+}
+
+func TestStopForAgeGuardsAndBehavior(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	s.ageNow = func() time.Time { return fixedNow }
+
+	// Stops a lease at MaxLeaseAge with applied_seq == 0 at gap_seq = 1 without advancing version.
+	atZero := grantLease(t, s, 30, 100)
+	setGrantedAt(t, atZero, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+	if ok, ts, err := s.StopForAge(ctx, atZero, 0); err != nil || !ok || ts.IsZero() {
+		t.Fatalf("StopForAge at applied_seq 0: ok=%v ts=%v err=%v", ok, ts, err)
+	}
+	if l := readLease(t, s, atZero); l.CommitVersion != 0 || l.AppliedSeq != 0 || l.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) {
+		t.Fatalf("lease after StopForAge at 0: %+v", l)
+	}
+
+	// Stops a draining lease at MaxLeaseAge with applied_seq == 4 at gap_seq = 5.
+	atFour := grantLease(t, s, 30, 100)
+	if got := commitOne(t, s, CommitRequest{Ref: atFour, AppliedSeq: 4}); got.Refused != "" || got.NewVersion != 1 {
+		t.Fatalf("seed commit: %+v", got)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, atFour); err != nil || !ok {
+		t.Fatalf("drain: %v %v", ok, err)
+	}
+	setGrantedAt(t, atFour, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+	if ok, ts, err := s.StopForAge(ctx, atFour, 1); err != nil || !ok || ts.IsZero() {
+		t.Fatalf("StopForAge at applied_seq 4: ok=%v ts=%v err=%v", ok, ts, err)
+	}
+	if l := readLease(t, s, atFour); l.CommitVersion != 1 || l.AppliedSeq != 4 || l.GapSeq != (spanner.NullInt64{Int64: 5, Valid: true}) {
+		t.Fatalf("lease after StopForAge at 4: %+v", l)
+	}
+
+	// Stops a lease with NULL granted_at.
+	nullGranted := grantLease(t, s, 30, 100)
+	if got := commitOne(t, s, CommitRequest{Ref: nullGranted, AppliedSeq: 2}); got.Refused != "" {
+		t.Fatalf("seed commit: %+v", got)
+	}
+	setGrantedAt(t, nullGranted, spanner.NullTime{})
+	if ok, _, err := s.StopForAge(ctx, nullGranted, 1); err != nil || !ok {
+		t.Fatalf("StopForAge for NULL granted_at: ok=%v err=%v", ok, err)
+	}
+	if l := readLease(t, s, nullGranted); l.CommitVersion != 1 || l.GapSeq != (spanner.NullInt64{Int64: 3, Valid: true}) {
+		t.Fatalf("lease after StopForAge for NULL: %+v", l)
+	}
+
+	// Refuses for each guard by itself, leaving every row unchanged.
+	refusals := []struct {
+		name  string
+		setup func() (LeaseRef, int64)
+	}{
+		{
+			name: "another version",
+			setup: func() (LeaseRef, int64) {
+				ref := grantLease(t, s, 30, 100)
+				commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+				return ref, 0
+			},
+		},
+		{
+			name: "existing gap",
+			setup: func() (LeaseRef, int64) {
+				ref := grantLease(t, s, 30, 100)
+				if ok, _, err := s.StopForGap(ctx, ref, 0, 3); err != nil || !ok {
+					t.Fatalf("StopForGap: %v %v", ok, err)
+				}
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+				return ref, 0
+			},
+		},
+		{
+			name: "stored boundary",
+			setup: func() (LeaseRef, int64) {
+				ref := grantLease(t, s, 30, 100)
+				if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+					t.Fatalf("drain: %v %v", ok, err)
+				}
+				commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 2, Boundary: &Boundary{S: 2, T: fixedNow}})
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+				return ref, 1
+			},
+		},
+		{
+			name: "closed lease without boundary",
+			setup: func() (LeaseRef, int64) {
+				ref := grantLease(t, s, 30, 100)
+				execLease(t, ref, closeIt)
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+				return ref, 0
+			},
+		},
+		{
+			name: "young lease one microsecond under age",
+			setup: func() (LeaseRef, int64) {
+				ref := grantLease(t, s, 30, 100)
+				setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+				return ref, 0
+			},
+		},
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, ver := tc.setup()
+			before, err := everyRow(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, _, err := s.StopForAge(ctx, ref, ver); err != nil || ok {
+				t.Fatalf("StopForAge(%s): ok=%v err=%v, want false nil", tc.name, ok, err)
+			}
+			if after, err := everyRow(ref); err != nil || after != before {
+				t.Fatalf("refused StopForAge(%s) changed rows: %v", tc.name, err)
+			}
+		})
+	}
+
+	// Real Spanner CURRENT_TIMESTAMP() without the test clock hook.
+	s.ageNow = nil
+	now := spannerNow(t)
+	realYoung := grantLease(t, s, 30, 100)
+	setGrantedAt(t, realYoung, spanner.NullTime{Time: now.Add(-MaxLeaseAge + time.Hour), Valid: true})
+	if ok, _, err := s.StopForAge(ctx, realYoung, 0); err != nil || ok {
+		t.Fatalf("StopForAge on 24-day-old lease: ok=%v err=%v", ok, err)
+	}
+	realOld := grantLease(t, s, 30, 100)
+	setGrantedAt(t, realOld, spanner.NullTime{Time: now.Add(-MaxLeaseAge - time.Hour), Valid: true})
+	if ok, _, err := s.StopForAge(ctx, realOld, 0); err != nil || !ok {
+		t.Fatalf("StopForAge on 26-day-old lease: ok=%v err=%v", ok, err)
+	}
+	if l := readLease(t, s, realOld); l.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) {
+		t.Fatalf("26-day-old lease gap = %v, want 1", l.GapSeq)
 	}
 }

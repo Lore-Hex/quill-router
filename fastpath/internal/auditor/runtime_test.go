@@ -1869,6 +1869,7 @@ func TestRecoveryLoadNonRowNotFound(t *testing.T) {
 
 type memLease struct {
 	lease  store.Lease
+	tooOld bool
 	holds  map[string]store.HoldRow
 	chunks map[int64]store.Chunk
 	packs  []store.Pack
@@ -1889,11 +1890,13 @@ type memStore struct {
 	loadCalls        int
 	readDrainCalls   int
 	stopForGapCalls  int
+	stopForAgeCalls  int
 	loadWinnersCalls int
 	reapCalls        int
 	closeCalls       int
 	onCommit         func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool)
 	onStopForGap     func(ctx context.Context, ref store.LeaseRef, ver, seq int64) (bool, time.Time, error, bool)
+	onStopForAge     func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool)
 	onReadDrain      func(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error, bool)
 }
 
@@ -1953,6 +1956,12 @@ func (m *memStore) getStopForGapCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.stopForGapCalls
+}
+
+func (m *memStore) getStopForAgeCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopForAgeCalls
 }
 
 func (m *memStore) snapshot(ref store.LeaseRef) (store.Lease, []store.Pack, []store.MoneyOp, []store.Chunk) {
@@ -2050,6 +2059,8 @@ func (m *memStore) applyCommitLocked(reqs []store.CommitRequest) ([]store.Commit
 			res.Refused = store.RefusedGap
 		case ml.lease.BoundarySeq.Valid && ml.lease.BoundarySeq.Int64 != r.AppliedSeq:
 			res.Refused = store.RefusedBoundary
+		case !ml.lease.BoundarySeq.Valid && ml.tooOld:
+			res.Refused = store.RefusedTooOld
 		}
 		if res.Refused != "" {
 			out[i] = res
@@ -2132,6 +2143,27 @@ func (m *memStore) StopForGap(ctx context.Context, ref store.LeaseRef, ver, seq 
 		return false, m.now(), nil
 	}
 	ml.lease.GapSeq = spanner.NullInt64{Int64: seq, Valid: true}
+	return true, m.now(), nil
+}
+
+func (m *memStore) StopForAge(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error) {
+	m.mu.Lock()
+	m.stopForAgeCalls++
+	hook := m.onStopForAge
+	m.mu.Unlock()
+	if hook != nil {
+		if ok, ts, err, handled := hook(ctx, ref, ver); handled {
+			return ok, ts, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ml, ok := m.leases[ref]
+	if !ok || ml.lease.CommitVersion != ver || ml.lease.State == "closed" ||
+		ml.lease.GapSeq.Valid || ml.lease.BoundarySeq.Valid || !ml.tooOld {
+		return false, m.now(), nil
+	}
+	ml.lease.GapSeq = spanner.NullInt64{Int64: ml.lease.AppliedSeq + 1, Valid: true}
 	return true, m.now(), nil
 }
 
@@ -5916,6 +5948,7 @@ type barrierStore struct {
 	loadWinnersN int
 	readDrainN   int
 	stopForGapN  int
+	stopForAgeN  int
 	reapN        int
 	closeN       int
 }
@@ -5963,6 +5996,13 @@ func (b *barrierStore) StopForGap(ctx context.Context, ref store.LeaseRef, readV
 	b.stopForGapN++
 	b.mu.Unlock()
 	return b.Store.StopForGap(ctx, ref, readVersion, seq)
+}
+
+func (b *barrierStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error) {
+	b.mu.Lock()
+	b.stopForAgeN++
+	b.mu.Unlock()
+	return b.Store.StopForAge(ctx, ref, readVersion)
 }
 
 func (b *barrierStore) Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tickAt time.Time, r store.ReapRow) (store.Refusal, time.Time, error) {
@@ -10337,5 +10377,427 @@ func TestAuditorRuntimeCountsDrainedSettlesOnce(t *testing.T) {
 			t.Fatalf("auditor counted living-owner settles: (%d, %d, %d, %d)",
 				tl.DrainSettleSeq0, tl.DrainSettleSeq1, tl.DrainSettleSeq2To9, tl.DrainSettleSeq10Plus)
 		}
+	})
+}
+
+func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
+	t.Run("record_and_tick_queued_stop_and_ack_after_gap", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			clk := &fakeClock{t: fence.Add(10 * time.Second)}
+			ms.now = clk.now
+			r := store.LeaseRef{Workspace: "ws-old", LeaseID: "L-old-queued"}
+			ms.addLease(store.Lease{
+				Ref:           r,
+				State:         "draining",
+				Allocation:    1000,
+				Granted:       1000,
+				Expiry:        fence.Add(-7 * time.Second),
+				CommitVersion: 2,
+				AppliedSeq:    3,
+				FenceTime:     spanner.NullTime{Time: fence, Valid: true},
+			})
+			ms.mu.Lock()
+			ms.leases[r].tooOld = true
+			ms.mu.Unlock()
+
+			var evMu sync.Mutex
+			var events []string
+			recordEvent := func(e string) {
+				evMu.Lock()
+				events = append(events, e)
+				evMu.Unlock()
+			}
+
+			rec := settle(4, "a4", 25, 0)
+			rec.Lease = r.LeaseID
+			dRec := on(t, r, rec)
+			dRec.onAck = func() { recordEvent("ack:record") }
+
+			tk := tick(10, fence.Add(3*time.Second))
+			tk.Lease = r.LeaseID
+			dTick := on(t, r, tk)
+			dTick.onAck = func() { recordEvent("ack:tick") }
+
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if ver != 2 {
+					t.Errorf("StopForAge version = %d, want 2", ver)
+				}
+				if dRec.acked() != 0 || dTick.acked() != 0 {
+					t.Errorf("deliveries acked before StopForAge stored gap: %v", acks(dRec, dTick))
+				}
+				recordEvent("stop_for_age")
+				return false, time.Time{}, nil, false
+			}
+
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clk, func(c *Config) {
+				prev := c.Alert
+				c.Alert = func(lease, what string) {
+					recordEvent("alert:" + what)
+					prev(lease, what)
+				}
+			})
+			rt.InitTally(clk.now())
+
+			handleAll(rt, dRec, dTick)
+			if got := acks(dRec, dTick); !slices.Equal(got, []int{0, 0}) {
+				t.Fatalf("acknowledged before commit round: %v", got)
+			}
+			round(rt)
+
+			if ms.getStopForAgeCalls() != 1 || ms.getStopForGapCalls() != 0 {
+				t.Fatalf("stop calls: age=%d gap=%d, want 1 and 0", ms.getStopForAgeCalls(), ms.getStopForGapCalls())
+			}
+			snap, packs, _, _ := ms.snapshot(r)
+			if snap.GapSeq != (spanner.NullInt64{Int64: 4, Valid: true}) || snap.CommitVersion != 2 ||
+				snap.AppliedSeq != 3 || snap.BoundarySeq.Valid || len(packs) != 0 {
+				t.Fatalf("lease after StopForAge: %+v packs=%d", snap, len(packs))
+			}
+			if got := acks(dRec, dTick); !slices.Equal(got, []int{1, 1}) {
+				t.Fatalf("acks after StopForAge = %v, want [1 1]", got)
+			}
+			wantEvents := []string{"stop_for_age", "alert:" + AlertGap, "ack:record", "ack:tick"}
+			evMu.Lock()
+			gotEvents := slices.Clone(events)
+			evMu.Unlock()
+			if !slices.Equal(gotEvents, wantEvents) {
+				t.Fatalf("event order = %v, want %v", gotEvents, wantEvents)
+			}
+			alertsMu.Lock()
+			gotAlerts := slices.Clone(*alerts)
+			alertsMu.Unlock()
+			if len(gotAlerts) != 1 || gotAlerts[0] != (alertEntry{subject: r.LeaseID, what: AlertGap}) {
+				t.Fatalf("alerts = %v, want one AlertGap", gotAlerts)
+			}
+			tl := rt.TakeTally(minuteEnd(clk.now()), clk.now().Add(time.Minute), 60, true)
+			if tl.Refusals != 1 || tl.Malformed != 0 || tl.Successes != 1 || tl.Failures != 0 {
+				t.Fatalf("tally = %+v, want clean refusal", tl)
+			}
+
+			// A later delivery on the same member is acknowledged without a second alert or StopForAge.
+			dLater := on(t, r, tick(11, fence.Add(4*time.Second)))
+			handleAll(rt, dLater)
+			if dLater.acked() != 1 || ms.getStopForAgeCalls() != 1 {
+				t.Fatalf("later delivery: ack=%d stopForAge=%d", dLater.acked(), ms.getStopForAgeCalls())
+			}
+			alertsMu.Lock()
+			gotAlerts = slices.Clone(*alerts)
+			alertsMu.Unlock()
+			if len(gotAlerts) != 1 {
+				t.Fatalf("alerts after later delivery = %v, want 1", gotAlerts)
+			}
+		})
+	})
+
+	t.Run("clean_member_with_ticks_only_reaches_stop_for_age", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			clk := &fakeClock{t: fence.Add(10 * time.Second)}
+			ms.now = clk.now
+			r := store.LeaseRef{Workspace: "ws-old-tick", LeaseID: "L-old-tick"}
+			ms.addLease(store.Lease{
+				Ref:           r,
+				State:         "draining",
+				Allocation:    1000,
+				Granted:       1000,
+				Expiry:        fence.Add(-7 * time.Second),
+				CommitVersion: 1,
+				AppliedSeq:    2,
+				FenceTime:     spanner.NullTime{Time: fence, Valid: true},
+			})
+			ms.mu.Lock()
+			ms.leases[r].tooOld = true
+			ms.mu.Unlock()
+
+			var evMu sync.Mutex
+			var events []string
+			recordEvent := func(e string) {
+				evMu.Lock()
+				events = append(events, e)
+				evMu.Unlock()
+			}
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clk, func(c *Config) {
+				prev := c.Alert
+				c.Alert = func(lease, what string) {
+					recordEvent("alert:" + what)
+					prev(lease, what)
+				}
+			})
+
+			// A pre-fence tick leaves the lease clean and does not commit or store S.
+			pre := tick(5, fence.Add(time.Second))
+			pre.Lease = r.LeaseID
+			dPre := on(t, r, pre)
+			handleAll(rt, dPre)
+			round(rt)
+			if len(ms.getCommits()) != 0 || dPre.acked() != 1 || ms.getStopForAgeCalls() != 0 {
+				t.Fatalf("pre-fence tick: commits=%d ack=%d stopForAge=%d", len(ms.getCommits()), dPre.acked(), ms.getStopForAgeCalls())
+			}
+
+			// A fence tick dirties the clean member with Boundary, driving Commit -> RefusedTooOld -> StopForAge.
+			ft := tick(6, fence.Add(2*time.Second))
+			ft.Lease = r.LeaseID
+			dFence := on(t, r, ft)
+			dFence.onAck = func() { recordEvent("ack:tick") }
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if dFence.acked() != 0 {
+					t.Errorf("fence tick acked before StopForAge stored gap")
+				}
+				recordEvent("stop_for_age")
+				return false, time.Time{}, nil, false
+			}
+			handleAll(rt, dFence)
+			if dFence.acked() != 0 {
+				t.Fatalf("fence tick acked before commit round")
+			}
+			round(rt)
+
+			if len(ms.getCommits()) != 1 || ms.getStopForAgeCalls() != 1 || dFence.acked() != 1 {
+				t.Fatalf("after fence tick: commits=%d stopForAge=%d ack=%d",
+					len(ms.getCommits()), ms.getStopForAgeCalls(), dFence.acked())
+			}
+			snap, _, _, _ := ms.snapshot(r)
+			if snap.GapSeq != (spanner.NullInt64{Int64: 3, Valid: true}) || snap.BoundarySeq.Valid {
+				t.Fatalf("lease after fence tick stop: %+v", snap)
+			}
+			wantEvents := []string{"stop_for_age", "alert:" + AlertGap, "ack:tick"}
+			evMu.Lock()
+			gotEvents := slices.Clone(events)
+			evMu.Unlock()
+			if !slices.Equal(gotEvents, wantEvents) {
+				t.Fatalf("event order = %v, want %v", gotEvents, wantEvents)
+			}
+			alertsMu.Lock()
+			gotAlerts := slices.Clone(*alerts)
+			alertsMu.Unlock()
+			if len(gotAlerts) != 1 || gotAlerts[0] != (alertEntry{subject: r.LeaseID, what: AlertGap}) {
+				t.Fatalf("alerts = %v, want one AlertGap", gotAlerts)
+			}
+		})
+	})
+
+	t.Run("stop_for_age_error_and_noop_leave_unacked_and_reload", func(t *testing.T) {
+		for _, mode := range []string{"error", "stopped_false"} {
+			t.Run(mode, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					ms := newMemStore()
+					clk := &fakeClock{t: fence.Add(10 * time.Second)}
+					ms.now = clk.now
+					r := store.LeaseRef{Workspace: "ws-old-fail", LeaseID: "L-old-" + mode}
+					ms.addLease(store.Lease{
+						Ref:        r,
+						State:      "draining",
+						Allocation: 1000,
+						Granted:    1000,
+						Expiry:     fence.Add(-7 * time.Second),
+						FenceTime:  spanner.NullTime{Time: fence, Valid: true},
+					})
+					ms.mu.Lock()
+					ms.leases[r].tooOld = true
+					ms.mu.Unlock()
+
+					var droppedBeforeRecover bool
+					var rt *Runtime
+					var alerts *[]alertEntry
+					var alertsMu *sync.Mutex
+					rt, alerts, alertsMu = newOfflineRuntime(t, ms, clk, func(c *Config) {
+						c.beforeRecover = func() {
+							h := rt.held(r.LeaseID)
+							h.mu.Lock()
+							droppedBeforeRecover = h.lease == nil && !h.done
+							h.mu.Unlock()
+						}
+					})
+					ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+						if mode == "error" {
+							return false, time.Time{}, errInjected, true
+						}
+						return false, clk.now(), nil, true
+					}
+
+					rec := settle(1, "a1", 20, 0)
+					rec.Lease = r.LeaseID
+					tk := tick(10, fence.Add(3*time.Second))
+					tk.Lease = r.LeaseID
+					dRec, dTick := on(t, r, rec), on(t, r, tk)
+					handleAll(rt, dRec, dTick)
+					loadsBefore := ms.getLoadCalls()
+					round(rt)
+
+					if ms.getStopForAgeCalls() != 1 {
+						t.Fatalf("stopForAgeCalls = %d, want 1", ms.getStopForAgeCalls())
+					}
+					if !droppedBeforeRecover {
+						t.Fatal("lease was not dropped for recovery after failed/noop StopForAge")
+					}
+					if ms.getLoadCalls() <= loadsBefore {
+						t.Fatalf("Load was not called to re-read lease: before=%d after=%d", loadsBefore, ms.getLoadCalls())
+					}
+					if got := acks(dRec, dTick); !slices.Equal(got, []int{0, 0}) {
+						t.Fatalf("deliveries acked when gap was not stored: %v", got)
+					}
+					alertsMu.Lock()
+					gotAlerts := slices.Clone(*alerts)
+					alertsMu.Unlock()
+					if len(gotAlerts) != 0 {
+						t.Fatalf("unexpected alerts when gap was not stored: %v", gotAlerts)
+					}
+					snap, _, _, _ := ms.snapshot(r)
+					if snap.GapSeq.Valid || snap.BoundarySeq.Valid || snap.CommitVersion != 0 {
+						t.Fatalf("lease changed when StopForAge did not store gap: %+v", snap)
+					}
+
+					// Once StopForAge succeeds on the next round, the lease stops and deliveries are acked.
+					ms.onStopForAge = nil
+					round(rt)
+					if got := acks(dRec, dTick); !slices.Equal(got, []int{1, 1}) {
+						t.Fatalf("deliveries not acked after recovery StopForAge succeeded: %v", got)
+					}
+					snap, _, _, _ = ms.snapshot(r)
+					if snap.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) {
+						t.Fatalf("lease gap after retry = %v, want 1", snap.GapSeq)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("second_member_leaves_stopped_lease_alone", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			clk := &fakeClock{t: fence.Add(10 * time.Second)}
+			ms.now = clk.now
+			r := store.LeaseRef{Workspace: "ws-old-m2", LeaseID: "L-old-m2"}
+			ms.addLease(store.Lease{
+				Ref:        r,
+				State:      "draining",
+				Allocation: 1000,
+				Granted:    1000,
+				Expiry:     fence.Add(-7 * time.Second),
+				FenceTime:  spanner.NullTime{Time: fence, Valid: true},
+			})
+			ms.mu.Lock()
+			ms.leases[r].tooOld = true
+			ms.mu.Unlock()
+
+			rt1, _, _ := newOfflineRuntime(t, ms, clk)
+			rt2, alerts2, alerts2Mu := newOfflineRuntime(t, ms, clk)
+			rt3, alerts3, alerts3Mu := newOfflineRuntime(t, ms, clk)
+
+			// Member 2 loads the lease before member 1 stops it.
+			r1 := settle(1, "a1", 20, 0)
+			r1.Lease = r.LeaseID
+			d2Rec := on(t, r, r1)
+			handleAll(rt2, d2Rec)
+
+			// Member 1 stops the lease for age.
+			d1Rec := on(t, r, r1)
+			handleAll(rt1, d1Rec)
+			round(rt1)
+			stoppedSnap, _, _, _ := ms.snapshot(r)
+			if stoppedSnap.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) || d1Rec.acked() != 1 {
+				t.Fatalf("member 1 did not stop lease: %+v ack=%d", stoppedSnap, d1Rec.acked())
+			}
+
+			// Member 2 commits against the already-stopped lease -> RefusedGap -> reloads and finishes without StopForAge.
+			commitsBefore := len(ms.getCommits())
+			round(rt2)
+			if ms.getStopForAgeCalls() != 1 || ms.reapCalls != 0 || ms.closeCalls != 0 || len(ms.getCommits()) != commitsBefore+1 {
+				t.Fatalf("member 2 touched stopped lease: stopForAge=%d reap=%d close=%d",
+					ms.getStopForAgeCalls(), ms.reapCalls, ms.closeCalls)
+			}
+			if d2Rec.acked() != 1 {
+				t.Fatalf("member 2 did not finish lease after seeing gap: ack=%d", d2Rec.acked())
+			}
+			alerts2Mu.Lock()
+			gotAlerts2 := slices.Clone(*alerts2)
+			alerts2Mu.Unlock()
+			if len(gotAlerts2) != 1 || gotAlerts2[0] != (alertEntry{subject: r.LeaseID, what: AlertGap}) {
+				t.Fatalf("member 2 alerts = %v, want one AlertGap", gotAlerts2)
+			}
+
+			// Member 3 loads the lease fresh -> sees gap immediately and makes zero writes.
+			commitsBefore = len(ms.getCommits())
+			d3Rec := on(t, r, r1)
+			tk := tick(10, fence.Add(3*time.Second))
+			tk.Lease = r.LeaseID
+			d3Tick := on(t, r, tk)
+			handleAll(rt3, d3Rec, d3Tick)
+			round(rt3)
+			if len(ms.getCommits()) != commitsBefore || ms.getStopForAgeCalls() != 1 || ms.reapCalls != 0 || ms.closeCalls != 0 {
+				t.Fatalf("member 3 wrote to stopped lease: commits=%d stopForAge=%d reap=%d close=%d",
+					len(ms.getCommits())-commitsBefore, ms.getStopForAgeCalls(), ms.reapCalls, ms.closeCalls)
+			}
+			if got := acks(d3Rec, d3Tick); !slices.Equal(got, []int{1, 1}) {
+				t.Fatalf("member 3 acks = %v, want [1 1]", got)
+			}
+			alerts3Mu.Lock()
+			gotAlerts3 := slices.Clone(*alerts3)
+			alerts3Mu.Unlock()
+			if len(gotAlerts3) != 1 || gotAlerts3[0] != (alertEntry{subject: r.LeaseID, what: AlertGap}) {
+				t.Fatalf("member 3 alerts = %v, want one AlertGap", gotAlerts3)
+			}
+			afterSnap, packs, _, _ := ms.snapshot(r)
+			if afterSnap != stoppedSnap || len(packs) != 0 {
+				t.Fatalf("second members changed lease: before=%+v after=%+v packs=%d", stoppedSnap, afterSnap, len(packs))
+			}
+		})
+	})
+
+	t.Run("dirty_prefix_before_gap_stops_for_age", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			clk := &fakeClock{t: start}
+			ms.now = clk.now
+			r := store.LeaseRef{Workspace: "ws-old-gap", LeaseID: "L-old-gap"}
+			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+			ms.mu.Lock()
+			ms.leases[r].tooOld = true
+			ms.mu.Unlock()
+
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clk)
+			r1 := settle(1, "a1", 20, 0)
+			r1.Lease = r.LeaseID
+			r3 := settle(3, "a3", 10, 0)
+			r3.Lease = r.LeaseID
+			d1, d3 := on(t, r, r1), on(t, r, r3)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ms.onCommit = func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				if len(ms.getCommits()) > 1 {
+					cancel()
+					return nil, time.Time{}, context.Canceled, true
+				}
+				return nil, time.Time{}, nil, false
+			}
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if d1.acked() != 0 || d3.acked() != 0 {
+					t.Errorf("deliveries acked before StopForAge: %v", acks(d1, d3))
+				}
+				return false, time.Time{}, nil, false
+			}
+			noTime(t, "dirty prefix stop for age", func() {
+				rt.handle(ctx, d1)
+				rt.handle(ctx, d3)
+			})
+
+			if ms.getStopForAgeCalls() != 1 || ms.getStopForGapCalls() != 0 {
+				t.Fatalf("stop calls: age=%d gap=%d, want 1 and 0", ms.getStopForAgeCalls(), ms.getStopForGapCalls())
+			}
+			if got := acks(d1, d3); !slices.Equal(got, []int{1, 1}) {
+				t.Fatalf("acks = %v, want [1 1]", got)
+			}
+			snap, packs, _, _ := ms.snapshot(r)
+			if snap.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) || snap.AppliedSeq != 0 || len(packs) != 0 {
+				t.Fatalf("lease after stopAtGap RefusedTooOld: %+v packs=%d", snap, len(packs))
+			}
+			alertsMu.Lock()
+			gotAlerts := slices.Clone(*alerts)
+			alertsMu.Unlock()
+			if len(gotAlerts) != 1 || gotAlerts[0] != (alertEntry{subject: r.LeaseID, what: AlertGap}) {
+				t.Fatalf("alerts = %v, want one AlertGap", gotAlerts)
+			}
+		})
 	})
 }

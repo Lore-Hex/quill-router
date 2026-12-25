@@ -174,7 +174,8 @@ func TestTheMemberWalksWithRealStore(t *testing.T) {
 	}
 	t.Logf("store walk steps:%s", b.String())
 	for _, k := range []string{"Gap", "Load while gap stands", "RefillRead", "RefillRead after partial",
-		"RefillPartial", "RefillFinish", "RefillReread", "Reread after refill", "Close", "Close after refill"} {
+		"RefillPartial", "RefillFinish", "RefillReread", "Reread after refill", "Close", "Close after refill",
+		"StopForAge refused young", "aged lease refilled", "StopForAge refused with S"} {
 		if seen[k] == 0 && walks >= 4 {
 			t.Errorf("no real-store walk made a %s", k)
 		}
@@ -303,6 +304,7 @@ type memberWalk struct {
 	tick            int64
 	refillCommitted bool
 	refillFinished  bool
+	aged            bool
 	history         []string
 	seen            map[string]int
 }
@@ -643,6 +645,12 @@ func (w *memberWalk) step(tr ac.Transition) bool {
 		}
 		w.seen[name]++
 	case "Commit":
+		if w.real != nil && !w.aged && from.S == ac.NoS && !from.Gap {
+			if ok, _, err := w.real.StopForAge(ctx, w.ref, l.version); err != nil || ok {
+				w.fatalf("StopForAge on young lease: ok=%v err=%v", ok, err)
+			}
+			w.seen["StopForAge refused young"]++
+		}
 		w.commit(m, from, tr.To)
 	case "Reread":
 		if l != nil {
@@ -822,6 +830,35 @@ func (w *memberWalk) refillRead(r int8, from ac.State) {
 	if w.refillers[r] != nil {
 		w.fatalf("refiller %s already active", w.c.Refillers[r])
 	}
+	if w.real != nil && !w.aged && w.seed%2 == 0 {
+		ctx := context.Background()
+		_, now, err := w.real.ReadLease(ctx, w.ref)
+		if err != nil {
+			w.fatalf("ReadLease before aging: %v", err)
+		}
+		agedAt := now.Add(-26 * 24 * time.Hour).UTC().Truncate(time.Microsecond)
+		if _, err := shared.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+			_, err := txn.Update(ctx, spanner.Statement{
+				SQL:    `UPDATE tr_lease SET granted_at = @g WHERE workspace_id = @w AND lease_id = @l`,
+				Params: map[string]any{"w": w.ref.Workspace, "l": w.ref.LeaseID, "g": agedAt},
+			})
+			return err
+		}); err != nil {
+			w.fatalf("age granted_at: %v", err)
+		}
+		w.aged = true
+		// While gap_seq stands on an aged lease, StopForAge still refuses and an
+		// ordinary commit answers RefusedGap before RefusedTooOld.
+		if ok, _, err := w.real.StopForAge(ctx, w.ref, int64(from.Ver)); err != nil || ok {
+			w.fatalf("StopForAge with existing gap on aged lease: ok=%v err=%v", ok, err)
+		}
+		res, _, err := w.real.Commit(ctx, []store.CommitRequest{{
+			Ref: w.ref, ReadVersion: int64(from.Ver), AppliedSeq: int64(from.Prog),
+		}})
+		if err != nil || len(res) != 1 || res[0].Refused != store.RefusedGap {
+			w.fatalf("ordinary commit on aged gap-stopped lease: %+v %v", res, err)
+		}
+	}
 	archive, bySeq, top := w.refillArchive(from)
 	gate := &walkGateStore{base: w.refillStore()}
 	ready := make(chan struct{})
@@ -934,6 +971,13 @@ func (w *memberWalk) refillFinish(r int8, from, to ac.State) {
 	w.refillCommitted = true
 	w.refillFinished = true
 	w.seen["RefillFinish"]++
+	if w.aged && w.real != nil {
+		w.seen["aged lease refilled"]++
+		if ok, _, err := w.real.StopForAge(context.Background(), w.ref, int64(to.Ver)); err != nil || ok {
+			w.fatalf("StopForAge on aged lease with stored S: ok=%v err=%v", ok, err)
+		}
+		w.seen["StopForAge refused with S"]++
+	}
 	if to.Alert && !from.Alert {
 		w.seen["Refill with a fault"]++
 	}

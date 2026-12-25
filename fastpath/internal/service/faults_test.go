@@ -2219,6 +2219,7 @@ var dmlFirstCommitSites = map[string]bool{
 	"internal/store:(*Store).OwnerMarkDraining":   true,
 	"internal/store:(*Store).AuditorMarkDraining": true,
 	"internal/store:(*Store).StopForGap":          true,
+	"internal/store:(*Store).StopForAge":          true,
 	"internal/store:(*Store).markOpenPack":        true,
 }
 
@@ -3965,6 +3966,108 @@ func runStopForGap(t *testing.T, ic *abortFirstCommitInterceptor, cfgTemplate Co
 	stopAud()
 }
 
+// runStopForAge exercises Store.StopForAge through a real auditor member over
+// the same abort interceptor so the age-stop commit site is covered without
+// polluting the clean-book lifecycle with an expected AlertGap.
+func runStopForAge(t *testing.T, ic *abortFirstCommitInterceptor, cfgTemplate Config) {
+	t.Helper()
+	ctx := context.Background()
+	dbName := storetest.UniqueID("abage")[:20]
+	adminDB, err := emulator.Database(ctx, dbName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(adminDB.Close)
+	svcDB, err := emulator.Client(ctx, dbName, ic.dialOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svcDB.Close)
+
+	const (
+		ws      = "ws-age-1"
+		leaseID = "L-age-1"
+	)
+	now := time.Now().UTC()
+	if _, err := adminDB.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0), "total_credits": int64(10_000), "reserved": int64(1000), "trust_tier": int64(3),
+		}),
+		storetest.Member("age-owner", 1),
+		spanner.InsertMap("tr_lease", map[string]any{
+			"workspace_id": ws, "lease_id": leaseID, "region": "us-central1",
+			"workspace_shard": int64(0), "owner_node": "age-owner", "owner_epoch": int64(1),
+			"state": "open", "granted": int64(1000), "allocation": int64(1000),
+			"expiry": now.Add(5 * time.Minute), "key_status_version": int64(1),
+			"granted_at": now.Add(-26 * 24 * time.Hour),
+		}),
+		spanner.InsertMap("tr_lease_donor", map[string]any{
+			"workspace_id": ws, "lease_id": leaseID, "credit_shard": int64(0), "allocation": int64(1000),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ps, _ := fakePubSub(t)
+	var alertMu sync.Mutex
+	var alerts []string
+	member := cfgTemplate
+	member.Admission, member.Auditor = false, true
+	member.Address, member.Listener = storetest.UniqueID("ageaud"), nil
+	fixedAgeClock := func() time.Time { return now }
+	member.auditorClock = fixedAgeClock
+	member.Pending.Clock = fixedAgeClock
+	member.Alert = func(subject, what string) {
+		alertMu.Lock()
+		alerts = append(alerts, what+": "+subject)
+		alertMu.Unlock()
+	}
+	stopAud := start(t, member, Clients{Spanner: svcDB, PubSub: ps})
+
+	logPub, err := settlelog.OpenLog(ps, faultSettleTopic, settlelog.Settings{Deadline: 2 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logPub.Stop()
+	// Publish sequence 1 so the auditor tries to commit, receives RefusedTooOld,
+	// and calls StopForAge to store gap_seq = applied_seq + 1 = 1.
+	data, err := record.Encode(record.Record{
+		Version: record.Version, Lease: leaseID, Epoch: 1, Seq: 1, Kind: record.Checkpoint,
+		Checkpoint: &record.CheckpointOf{KeyStatus: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := logPub.Publish(leaseID, data, nil).Wait(ctx); err != nil {
+		t.Fatalf("publish age record: %v", err)
+	}
+
+	eventually(t, 2*time.Minute, "too old lease stopped at sequence 1", func() (bool, error) {
+		row, err := adminDB.Single().ReadRow(ctx, "tr_lease",
+			spanner.Key{ws, leaseID}, []string{"gap_seq", "state", "commit_version"})
+		if err != nil {
+			return false, err
+		}
+		var gap spanner.NullInt64
+		var state string
+		var ver int64
+		if err := row.Columns(&gap, &state, &ver); err != nil {
+			return false, err
+		}
+		if !gap.Valid {
+			return false, nil
+		}
+		if gap.Int64 != 1 || state != "open" || ver != 0 {
+			return false, fmt.Errorf("unexpected aged lease state: gap=%d state=%s ver=%d", gap.Int64, state, ver)
+		}
+		alertMu.Lock()
+		defer alertMu.Unlock()
+		return slices.Contains(alerts, auditor.AlertGap+": "+leaseID), nil
+	})
+	stopAud()
+}
+
 // TestAbortedCommitAtEachCommitSite verifies that every Spanner commit site in
 // fastpath/ is accounted for, injects Aborted on the first mutating Commit at
 // every request-lifecycle commit site (identified by calling function, not by
@@ -3993,6 +4096,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		"internal/store:(*Store).Reap":                      true,
 		"internal/store:(*Store).Commit":                    true,
 		"internal/store:(*Store).StopForGap":                true,
+		"internal/store:(*Store).StopForAge":                true,
 		"internal/store:(*Store).StageRecords":              true,
 		"internal/store:(*Store).DropStaged":                true,
 		"internal/store:(*Store).WriteRecords":              true,
@@ -4567,9 +4671,11 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			vecLive: expLive, vecDrain: expDrain, auth3ID: auth3ID, res3ID: res3ID,
 		})
 
-		// Cover StopForGap over the same interceptor in a separate database so the
-		// expected AlertGap stays isolated from the clean-book lifecycle.
+		// Cover StopForGap and StopForAge over the same interceptor in separate
+		// databases so each expected AlertGap stays isolated from the clean-book
+		// lifecycle.
 		runStopForGap(t, ic, cCfg)
+		runStopForAge(t, ic, cCfg)
 
 		d1 := sha256.Sum256(full1)
 		d2 := sha256.Sum256(full2)

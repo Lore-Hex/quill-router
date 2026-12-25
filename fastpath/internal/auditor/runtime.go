@@ -27,6 +27,7 @@ type Store interface {
 	LoadWinners(ctx context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error)
 	Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error)
 	StopForGap(ctx context.Context, ref store.LeaseRef, readVersion, seq int64) (bool, time.Time, error)
+	StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error)
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tick time.Time, r store.ReapRow) (store.Refusal, time.Time, error)
 	CloseLease(ctx context.Context, ref store.LeaseRef, readVersion int64, drainRead, now time.Time) (store.CloseResult, error)
@@ -926,11 +927,16 @@ func (rt *Runtime) commitSucceeded(h *held, got store.CommitResult, n int) {
 
 func isCommitRefusal(r store.Refusal) bool {
 	switch r {
-	case store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary:
+	case store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary, store.RefusedTooOld:
 		return true
 	default:
 		return false
 	}
+}
+
+type ageStop struct {
+	h       *held
+	version int64
 }
 
 type commitOutcome struct {
@@ -982,7 +988,7 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		})
 		return commitOutcome{err: err}
 	}
-	committed, refused, malformed, drainSeq := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
+	committed, refused, malformed, drainSeq, tooOld := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
 	statMu.Lock()
 	gotStat, gotCalls := stat, statsCalls
 	statMu.Unlock()
@@ -1037,16 +1043,19 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		targetEnd = minuteEnd(commitTs)
 	}
 	rt.recordAttempt(targetEnd, rec)
+	for _, stop := range tooOld {
+		rt.stopForAge(ctx, stop.h, stop.version)
+	}
 	return commitOutcome{committed: committed, refused: refused, malformed: malformed}
 }
 
 func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest, results []store.CommitResult,
-	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int, drainSeq drainSeqCounts) {
+	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int, drainSeq drainSeqCounts, tooOld []ageStop) {
 	if len(results) != len(reqs) || commitTs.IsZero() {
 		for _, h := range batch {
 			rt.dropLease(h)
 		}
-		return 0, 0, len(reqs), drainSeqCounts{}
+		return 0, 0, len(reqs), drainSeqCounts{}, nil
 	}
 	for i, h := range batch {
 		res := results[i]
@@ -1061,6 +1070,9 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 			if isCommitRefusal(res.Refused) && res.NewVersion == 0 && res.State == "" &&
 				len(res.Faults) == 0 && res.AuditFault == nil {
 				refused++
+				if res.Refused == store.RefusedTooOld {
+					tooOld = append(tooOld, ageStop{h: h, version: req.ReadVersion})
+				}
 			} else {
 				malformed++
 			}
@@ -1080,7 +1092,24 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 		rt.commitSucceeded(h, res, ackCount(h))
 		committed++
 	}
-	return committed, refused, malformed, drainSeq
+	return committed, refused, malformed, drainSeq, tooOld
+}
+
+// stopForAge stores the gap of a lease whose commit was refused for age, raises
+// AlertGap once, and finishes the lease so its deliveries are acknowledged only
+// after the gap is stored. If StopForAge stops nothing or fails, the lease was
+// already dropped and nothing is acknowledged, so the caller reloads it as
+// after a refused version.
+func (rt *Runtime) stopForAge(ctx context.Context, h *held, readVersion int64) {
+	if ctx.Err() != nil {
+		return
+	}
+	stopped, _, err := rt.cfg.Store.StopForAge(ctx, h.ref, readVersion)
+	if err != nil || !stopped {
+		return
+	}
+	rt.cfg.Alert(h.id, AlertGap)
+	rt.finish(h)
 }
 
 func (rt *Runtime) claimRecovery(ctx context.Context, h *held) bool {
@@ -1157,6 +1186,9 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 				rt.quarantine(h, errorClass(out.err))
 			}
 			return false
+		}
+		if h.done {
+			return true
 		}
 		if out.committed != 1 {
 			return false

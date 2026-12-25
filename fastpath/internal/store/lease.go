@@ -60,6 +60,9 @@ type Lease struct {
 	DrainedBy           spanner.NullString
 	ClosedAt            spanner.NullTime
 	CloseKind           spanner.NullString
+	// grantedAt is populated only by scanCommit during Commit; ReadLease and
+	// Load leave it zero so their projection stays separate from granted_at.
+	grantedAt spanner.NullTime
 }
 
 var leaseColumns = []string{"region", "workspace_shard", "owner_node", "owner_epoch", "state", "granted", "allocation",
@@ -219,13 +222,15 @@ type RenewResult struct {
 
 // Renew extends the expiries of an owner's leases, in one transaction with a
 // conditional statement for each (§4.2): a lease takes its renewal only while
-// it is open, not revoked and the owner's, epoch and all. Its expiry becomes
-// Config.Window past Spanner's time, never earlier than it was, so a renewal
-// applied twice, or after a later one, extends nothing, and a renewal changes
-// nothing else. A lease that takes none is draining, closed, revoked or
-// another process's; its owner re-reads it and stops using it. The expiries
-// returned are Spanner's, read in the transaction, for the owner to take
-// rather than its own clock. It returns the commit timestamp too.
+// it is open, not revoked, the owner's, epoch and all, and younger than
+// MaxLeaseAge by Spanner's clock (a lease without granted_at is treated as too
+// old). Its expiry becomes Config.Window past Spanner's time, never earlier
+// than it was, so a renewal applied twice, or after a later one, extends
+// nothing, and a renewal changes nothing else. A lease that takes none is
+// draining, closed, revoked, too old or another process's; its owner re-reads
+// it and stops using it. The expiries returned are Spanner's, read in the
+// transaction, for the owner to take rather than its own clock. It returns the
+// commit timestamp too.
 func (s *Store) Renew(ctx context.Context, owner Owner, refs []LeaseRef) ([]RenewResult, time.Time, error) {
 	if len(refs) == 0 {
 		return nil, time.Time{}, nil
@@ -234,14 +239,19 @@ func (s *Store) Renew(ctx context.Context, owner Owner, refs []LeaseRef) ([]Rene
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		out = make([]RenewResult, len(refs))
 		statements := make([]spanner.Statement, len(refs))
+		ageNow := s.ageNowParam()
+		maxAge := MaxLeaseAge.Microseconds()
 		for i, ref := range refs {
 			params := ref.params()
 			params["node"], params["epoch"], params["window"] = owner.Node, owner.Epoch, s.cfg.Window.Microseconds()
+			params["max_age"], params["age_now"] = maxAge, ageNow
 			statements[i] = spanner.Statement{
 				SQL: `UPDATE tr_lease
 				         SET expiry = GREATEST(expiry, TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL @window MICROSECOND))
 				       WHERE workspace_id = @w AND lease_id = @l AND state = 'open' AND NOT revoked
-				         AND owner_node = @node AND owner_epoch = @epoch`,
+				         AND owner_node = @node AND owner_epoch = @epoch
+				         AND granted_at IS NOT NULL
+				         AND granted_at > TIMESTAMP_SUB(COALESCE(@age_now, CURRENT_TIMESTAMP()), INTERVAL @max_age MICROSECOND)`,
 				Params: params,
 			}
 		}

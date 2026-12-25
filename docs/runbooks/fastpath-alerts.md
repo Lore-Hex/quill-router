@@ -922,6 +922,12 @@ applies them by the auditor's own rules, and stores the lease's end
 (`docs/design/fast-admission-and-batched-settlement.md`, section 4.8). The
 auditors then close the lease as any other.
 
+An auditor also stops a lease that was granted 25 days ago or more and has no
+end stored, or that has no `granted_at`, at the number after the last one it
+applied. Nothing may be missing from such a lease. Where `fastpathctl refill`
+then says that the archive ends below the gap, a person decides what becomes of
+it.
+
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
 (`roles/spanner.databaseUser`). One that can only read it gets as far as the
