@@ -288,10 +288,10 @@ func TestTheDrainingWritesStoreTheFence(t *testing.T) {
 	}
 }
 
-// scanFor runs ScanExpired at now and returns what it found of ref.
+// scanFor runs ScanExpired for ref's region at now and returns what it found of ref.
 func scanFor(t *testing.T, s *Store, ref LeaseRef, now time.Time) *Expired {
 	t.Helper()
-	found, _, err := s.ScanExpired(context.Background(), now, 100000)
+	found, _, err := s.ScanExpired(context.Background(), readLease(t, s, ref).Region, now, 100000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,6 +632,44 @@ func TestFoundLeasesKeepTheMostRecentlyUsed(t *testing.T) {
 	wg.Wait()
 	if n := d.len(); n != MaxFoundLeases {
 		t.Fatalf("%d remembered, want the bound %d", n, MaxFoundLeases)
+	}
+}
+
+// TestScanExpiredFindsARegionsLeasesAlone: another region's expired leases
+// are its own auditors' to fence, and take no place of a page.
+func TestScanExpiredFindsARegionsLeasesAlone(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	here, there := storetest.UniqueID("region"), storetest.UniqueID("region")
+	grant := func(region string) LeaseRef {
+		t.Helper()
+		req := grantOf(seedWorkspace(t, 100), 10)
+		req.Region = region
+		if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+			t.Fatalf("the grant: %+v %v", got, err)
+		}
+		return LeaseRef{req.Workspace, req.LeaseID}
+	}
+	earlier := []LeaseRef{grant(there), grant(there)}
+	own := grant(here)
+	now := readLease(t, s, own).Expiry.Add(testConfig().Skew)
+	scan := func(region string) []LeaseRef {
+		t.Helper()
+		found, _, err := s.ScanExpired(ctx, region, now, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var refs []LeaseRef
+		for _, e := range found {
+			refs = append(refs, e.Ref)
+		}
+		return refs
+	}
+	if got := scan(here); !slices.Equal(got, []LeaseRef{own}) {
+		t.Fatalf("the region's scan: %v, want %v", got, own)
+	}
+	if got := scan(there); !slices.Equal(got, earlier) {
+		t.Fatalf("the other region's scan: %v, want %v", got, earlier)
 	}
 }
 

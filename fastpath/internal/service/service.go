@@ -1610,7 +1610,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 		p.stop(node.Stop)
 	}
 	rc := cfg.Runtime
-	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
+	rc.Store, rc.Region, rc.Records, rc.Alert, rc.Clock = s, cfg.Region, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
 	rt, err := auditor.New(rc)
 	if err != nil {
 		return err

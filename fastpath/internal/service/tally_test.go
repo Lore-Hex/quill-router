@@ -387,6 +387,7 @@ func (s *stubAuditorStore) FindLease(context.Context, string) (store.LeaseRef, e
 func (s *stubAuditorStore) Load(context.Context, store.LeaseRef) (store.Loaded, error) {
 	return store.Loaded{
 		Lease: store.Lease{
+			Region:     "us-central1",
 			Ref:        s.ref,
 			State:      "open",
 			Owner:      store.Owner{Node: "n1", Epoch: 1},
@@ -504,6 +505,7 @@ func newTestAuditorRuntime(t *testing.T, st auditor.Store, clock func() time.Tim
 	t.Helper()
 	rt, err := auditor.New(auditor.Config{
 		Store:        st,
+		Region:       "us-central1",
 		Skew:         2 * time.Second,
 		CommitEvery:  commitEvery,
 		MaxBatch:     100,

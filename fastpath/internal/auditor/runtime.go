@@ -87,6 +87,10 @@ func (d delivered) Ack()                 { d.d.Ack() }
 // Config is a runtime's.
 type Config struct {
 	Store Store
+	// Region is the settle log's region. A lease of another region is its
+	// own auditors' alone: the runtime refuses its records and tells a person
+	// (AlertOtherRegion).
+	Region string
 	// Skew is the skew allowance: a tick at or past a lease's fence F plus
 	// it is the fence tick (§4.8).
 	Skew time.Duration
@@ -295,10 +299,10 @@ type handled struct {
 
 // New is a runtime with its configuration.
 func New(cfg Config) (*Runtime, error) {
-	if cfg.Store == nil || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 || cfg.Retry <= 0 ||
-		cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
+	if cfg.Store == nil || cfg.Region == "" || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 ||
+		cfg.Retry <= 0 || cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
 		cfg.Wait <= 0 || cfg.RetireEvery < 0 || cfg.RetireLimit < 0 {
-		return nil, errors.New("auditor: a runtime needs a store, a skew allowance, a commit interval, a batch size, " +
+		return nil, errors.New("auditor: a runtime needs a store, its region, a skew allowance, a commit interval, a batch size, " +
 			"a retry wait, a grace, a hold's maximum life, the record topic and a publish wait")
 	}
 	if cfg.Alert == nil {
@@ -623,14 +627,20 @@ func (rt *Runtime) apply(ctx context.Context, h *held, x *handled) (Outcome, boo
 }
 
 // load reads the lease's member: the row's key from the lease's ID, then the
-// lease as a member keeps it. A lease closed, stopped at a gap, or none is
-// done. It reports false if the lease is done or ctx ended first.
+// lease as a member keeps it. A lease closed, stopped at a gap, of another
+// region, or none is done. It reports false if the lease is done or ctx ended first.
 func (rt *Runtime) load(ctx context.Context, h *held) bool {
 	for {
 		loaded, err := rt.read(ctx, h)
 		switch {
 		case errors.Is(err, store.ErrNoLease):
 			rt.cfg.Alert(h.id, AlertNoSuchLease)
+			rt.finish(h)
+			return false
+		case err == nil && loaded.Lease.Region != rt.cfg.Region:
+			// No node publishes one here, so it is a fault: nothing of it is
+			// booked, and the archive keeps the record.
+			rt.cfg.Alert(h.id, AlertOtherRegion)
 			rt.finish(h)
 			return false
 		case err == nil && (loaded.Lease.State == "closed" || loaded.Lease.GapSeq.Valid):

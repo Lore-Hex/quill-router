@@ -1767,9 +1767,9 @@ difference:
   recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
   Nor does it count with a record that the auditor acknowledged and did not
   apply (the alerts `a record the auditor cannot read`, `a record the auditor
-  cannot apply` and `a record of a lease the store does not have`) until that
-  record is read by hand and what it said is known: if it was its lease's last,
-  no gap shows that it is missing.
+  cannot apply`, `a record of a lease the store does not have` and `a record of a
+  lease of another region`) until that record is read by hand and what it said is
+  known: if it was its lease's last, no gap shows that it is missing.
   At some time T, a sample of `oldest_unacked_message_age` for the
   `auditor` subscription is less than the time from the day's end to T. The
   drain log has no such sample, and no length of time stands in for one: a

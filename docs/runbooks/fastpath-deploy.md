@@ -2910,9 +2910,9 @@ with S the start and E the end:
    there is none, and refuses an answer that is not whole or is of another
    project or subscription. No `gap` page is
    open, and none of `a record the auditor
-   cannot read`, `a record the auditor cannot apply` and `a record of a lease
-   the store does not have`: a day or a size with one waits until that lease is
-   recovered or that record read by hand.
+   cannot read`, `a record the auditor cannot apply`, `a record of a lease
+   the store does not have` and `a record of a lease of another region`: a day or a
+   size with one waits until that lease is recovered or that record read by hand.
 2. **Nothing from before E waits to be decided.** One strong read after T, with
    E in place of the time in it, into a file of its own each time that it is
    made (`closeoff-1.json`, then `closeoff-2.json`, and so on):
@@ -6250,8 +6250,8 @@ pin revert (below).
     the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
-    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
-    in the unfiltered cross-node query (b)). A successful commit can pass
+    `record_of_other_region`, `unreadable_pending_work`, `fleet_audit_fault`, or
+    `other`, including alerts in the unfiltered cross-node query (b)). A successful commit can pass
     `acceptCommitResults` and supply valid `CommitStats` while publishing
     `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
     dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,
