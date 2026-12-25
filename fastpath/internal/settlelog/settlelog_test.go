@@ -474,6 +474,19 @@ func TestTheRecordTopicIsKeyedByAuthorization(t *testing.T) {
 	})
 }
 
+// TestAnArchivesBucketFitsCloudStorage: in each region where the control plane
+// runs, and in Google's longest region name, with the project's own name.
+func TestAnArchivesBucketFitsCloudStorage(t *testing.T) {
+	seen := map[string]bool{}
+	for _, region := range []string{FirstRegion, "us-east4", "europe-west4", "southamerica-east1", "northamerica-northeast1"} {
+		subscription, bucket := Archive(region, "quill-cloud-proxy")
+		if len(bucket) > 63 || seen[bucket] || seen[subscription] {
+			t.Errorf("%s: subscription %s, bucket %s of %d characters", region, subscription, bucket, len(bucket))
+		}
+		seen[bucket], seen[subscription] = true, true
+	}
+}
+
 func TestEndpointIsTheRegions(t *testing.T) {
 	if got := Endpoint("us-central1"); got != "us-central1-pubsub.googleapis.com:443" {
 		t.Fatal(got)

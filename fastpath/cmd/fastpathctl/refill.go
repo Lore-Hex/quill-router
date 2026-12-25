@@ -16,13 +16,12 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/archive"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
 const (
-	archiveBucketPrefix = "tr-fastpath-archive-settle-log-"
 	archivePrefix       = "settle-log/"
-	archiveSubscription = "settle-log-archive"
 	leaseIDLength       = 22
 	maxConfirmLineBytes = 1024
 )
@@ -69,11 +68,23 @@ func sampleArchiveMetric(ctx context.Context, project, subscription string, now 
 	return archive.Sample(ctx, client, project, subscription, now)
 }
 
-// refillCommand refills ref from project's archive. It takes a tick store.MaxSkew
-// after the fence, since it does not know the skew allowance that the nodes run
-// with. More than theirs is safe: a later tick comes after the same records.
-func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRef, project string,
+// refillStore is what a refill reads and writes, and the lease's region.
+type refillStore interface {
+	auditor.RefillStore
+	ReadLease(ctx context.Context, ref store.LeaseRef) (store.Lease, time.Time, error)
+}
+
+// refillCommand refills ref from the archive of its own region, in project. It
+// takes a tick store.MaxSkew after the fence, since it does not know the skew
+// allowance that the nodes run with. More than theirs is safe: a later tick
+// comes after the same records.
+func refillCommand(ctx context.Context, s refillStore, ref store.LeaseRef, project string,
 	e runEnv, out io.Writer) (int, error) {
+	lease, _, err := s.ReadLease(ctx, ref)
+	if err != nil {
+		return 1, err
+	}
+	archiveSubscription, archiveBucket := settlelog.Archive(lease.Region, project)
 	grantedAt, ok, err := s.GrantedAt(ctx, ref)
 	if err != nil {
 		return 1, err
@@ -94,7 +105,7 @@ func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRe
 	}
 	sampledAt = sampledAt.UTC()
 
-	bucket, err := e.openBucket(ctx, archiveBucketPrefix+project)
+	bucket, err := e.openBucket(ctx, archiveBucket)
 	if err != nil {
 		return 1, err
 	}
