@@ -44,13 +44,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("trusted_router.fastpath")
 
 # The fleet's serving front doors, each a host:port the control plane
-# reaches inside the VPC, and whether its heartbeat is recent, by Spanner's
-# clock alone. A node writes one every second. One that stops without leaving
-# keeps a row that says `serving` until somebody changes it.
+# reaches inside the VPC.
 FAST_PATH_FRONT_DOORS = (
-    "/* fastpath_front_doors */ SELECT address, "
-    "heartbeat_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 SECOND) "
-    "FROM tr_fastpath_member "
+    "/* fastpath_front_doors */ SELECT address FROM tr_fastpath_member "
     "WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address"
 )
 FRONT_DOORS_TTL_SECONDS = 30.0
@@ -58,7 +54,10 @@ FRONT_DOORS_TTL_SECONDS = 30.0
 BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 0.25
-# How many front doors one call may ask within its budget.
+# How many front doors one call may ask within its budget. One that its
+# breaker skips is not asked: a node that stopped without leaving keeps its
+# row in the member table, and two of those must not end a call while a third
+# front door serves.
 DOORS_PER_CALL = 2
 # Calls in flight at once; past it a call is today's path at once.
 WORKERS = 64
@@ -237,42 +236,26 @@ class _Breaker:
         self.failures = 0
 
 
-@dataclass(frozen=True)
-class FrontDoors:
-    """The serving front doors: those whose heartbeat is recent, and the others.
-    The others are for when no recent one answers: a node can serve on while it
-    cannot write its heartbeat, and a terminal has nowhere else to go."""
-
-    recent: tuple[str, ...] = ()
-    others: tuple[str, ...] = ()
-
-    def in_turn(self, turn: int) -> tuple[str, ...]:
-        """All of them in the order that call number `turn` asks them: the
-        recent ones first, and each part from a rotating start."""
-        return tuple(
-            part[(turn + i) % len(part)] for part in (self.recent, self.others) for i in range(len(part))
-        )
-
-
 class SpannerFrontDoors:
     """The serving members' addresses, read from Spanner at most every
-    FRONT_DOORS_TTL_SECONDS. A read that fails keeps the last ones: it must not
-    turn the pilot off for a request, and must not turn it on either."""
+    FRONT_DOORS_TTL_SECONDS. An empty read keeps the last addresses: a
+    membership read that fails must not turn the pilot off for a request,
+    and must not turn it on either."""
 
     def __init__(self, database: Any, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._database = database
         self._clock = clock
         self._lock = threading.Lock()
-        self._doors = FrontDoors()
+        self._addresses: tuple[str, ...] = ()
         self._read_at = float("-inf")
 
-    def __call__(self, timeout_seconds: float | None = None) -> FrontDoors:
+    def __call__(self, timeout_seconds: float | None = None) -> tuple[str, ...]:
         """The addresses, read within `timeout_seconds` when the cache is
         stale: the read is part of the caller's budget."""
         with self._lock:
             now = self._clock()
             if now - self._read_at < FRONT_DOORS_TTL_SECONDS:
-                return self._doors
+                return self._addresses
             try:
                 with self._database.snapshot() as snap:
                     rows = (
@@ -280,18 +263,14 @@ class SpannerFrontDoors:
                         if timeout_seconds is not None
                         else snap.execute_sql(FAST_PATH_FRONT_DOORS)
                     )
-                    serving = [(str(address), recent) for address, recent in rows]
+                    found = tuple(str(row[0]) for row in rows)
             except Exception:  # noqa: BLE001 - a membership read is advisory; the request goes on
                 self._read_at = now
-                logger.warning("fastpath front doors: membership read failed; keeping %d",
-                               len(self._doors.recent) + len(self._doors.others))
-                return self._doors
-            self._doors = FrontDoors(
-                recent=tuple(address for address, recent in serving if recent),
-                others=tuple(address for address, recent in serving if not recent),
-            )
+                logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
+                return self._addresses
+            self._addresses = found
             self._read_at = now
-            return self._doors
+            return found
 
 
 # The switch's enabled rows, as each node's switch copy reads them
@@ -410,8 +389,7 @@ class CallersBudget(Protocol):
 class FrontDoorClient:
     """Calls the front doors in turn, with one breaker per address.
 
-    `front_doors` yields the serving addresses, as FrontDoors or, all alike,
-    as a plain sequence; `timeout_seconds` is the
+    `front_doors` yields the serving addresses; `timeout_seconds` is the
     whole budget of one call, spent inline on a customer request.
     `names_every_row` is whether a call says what its row says of its hold also
     for a row with no mark (fastpath_settle.row_of), which a front door from
@@ -420,7 +398,7 @@ class FrontDoorClient:
 
     def __init__(
         self,
-        front_doors: Callable[[float], FrontDoors | Sequence[str]],
+        front_doors: Callable[[float], Sequence[str]],
         *,
         timeout_seconds: float,
         clock: Callable[[], float] = time.monotonic,
@@ -767,7 +745,7 @@ class FrontDoorClient:
         budget: CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
-        breakers allow, in the order of FrontDoors.in_turn, each request given what
+        breakers allow, in turn from a rotating start, each request given what
         remains of the budget. Past the deadline nothing is sent, and an
         answer that comes late changes no breaker: the caller has gone. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
@@ -776,20 +754,19 @@ class FrontDoorClient:
         field that it does not know."""
         if self._clock() >= deadline:
             return None
-        found = self._front_doors(self._budget)
-        doors = found if isinstance(found, FrontDoors) else FrontDoors(tuple(found))
-        with self._lock:
-            turn = self._turn
-            self._turn += 1
-        addresses = doors.in_turn(turn)
+        addresses = tuple(self._front_doors(self._budget))
         if not addresses:
             logger.warning("fastpath %s: no serving front door", path)
             return None
+        with self._lock:
+            start = self._turn % len(addresses)
+            self._turn += 1
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-        tries = 0
-        for address in addresses:
-            if tries == DOORS_PER_CALL:
+        asked = 0
+        for i in range(len(addresses)):
+            if asked == DOORS_PER_CALL:
                 break
+            address = addresses[(start + i) % len(addresses)]
             breaker = self._breakers.setdefault(address, _Breaker())
             now = self._clock()
             if breaker.is_open(now):
@@ -801,7 +778,7 @@ class FrontDoorClient:
             if budget is not None and not budget.ask():
                 logger.warning("fastpath %s: its caller's budget spent before %s", path, address)
                 break
-            tries += 1
+            asked += 1
             try:
                 try:
                     response = self._client.post(
