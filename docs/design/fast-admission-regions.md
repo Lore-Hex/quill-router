@@ -55,43 +55,51 @@ every minute all the same, and carry everything on planned days.
 ## 3. Part one: new requests without us-central1
 
 When the nodes are gone, a gateway's first attempt fails at once, and its
-retries go to `/v1` and the same path, which never leads to the nodes. For an
-authorize that is Python in any region. The rest needs these:
+retries go to `/v1` and the same path, which never leads to the nodes. The rest
+needs these:
 
 | What | Today | What it gets |
 |---|---|---|
-| Front doors, as Python sees them | every row that says `serving`, though the node be dead, and two tries a call | those with a recent heartbeat first, and a skipped one takes no try |
+| Front doors, as Python sees them | every row that says `serving`, though the node be dead. A call asks two, and one that its breaker skips counts as asked | a skipped one takes no try. They are not ordered by heartbeat: a node can serve on while it cannot write one, and every such order starved, in some state, the one that worked |
+| Retried authorizes, and all of the control plane | one backend with Python's four regions. The balancer picks the nearest, and nothing tells it that a region answers with errors. So the gateways next to us-central1 would go on asking it | below |
 | Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
-| The settle outbox | one worker, and a scheduler behind it, both in us-central1. Without them a settle that Python has accepted is not booked | the same worker in us-east4 as well, always on. The rows are claimed with a lease, and two workers overlap at every deploy already. Its health row has one writer today, which the change must settle |
+| The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them a settle that Python has accepted is not booked, and the reservation of a request whose gateway died is not given back. Nothing is lost by it, but the customer's money stays reserved | the same worker and the same schedule in us-east4 as well. The worker is always on: the rows are claimed with a lease, and two workers overlap at every deploy already. Its health row has one writer today, which the change must settle. The schedule is paused, and the runbook below resumes it |
 | The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | reads the region that each request's log names |
 | Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
 
-**The terminals' backend** stays with us-central1 on a normal day: settles
-that us-east4 took were measured to be several times slower, and from Europe
-most failed. So there are two steps.
+**The two backends of Python.** A serverless backend has no health check. The
+one of the terminals stays with us-central1 on a normal day: settles that
+us-east4 took were measured to be several times slower, and from Europe most
+failed. So there are two steps.
 
-1. **By hand, now:** a runbook with the one command that gives the backend
-   us-east4's Python in place of us-central1's, the command that puts it back,
-   and how to tell that it is time. It is tried for an hour on a quiet day. The
+1. **By hand, now:** one runbook. It says how to tell that it is time, and has
+   the commands that take us-central1 out of the backend with four regions,
+   that give the terminals' backend us-east4's Python in place of
+   us-central1's, that resume the schedule, and that put each back. A deploy
+   puts a missing region into the first backend again, so none runs meanwhile.
+   Each is tried for an hour on a quiet day. For the terminals' backend the
    trial is a Terraform change and its revert, so that no other apply undoes it
    part way, and it reads the times of the requests that this backend served,
    not of all settles. The watchdog's change comes before it.
-2. **By itself, later:** both regions in the backend, with the balancer's
-   outlier detection to leave the one that fails. A serverless backend has no
-   health check, and the balancer picks the nearest region, so us-east4 would
-   then take its own gateways' share every day. That is worth it only once the
-   nodes answer settles and heartbeats, and this backend carries retries and
-   refunds.
+2. **By itself, later:** the balancer's outlier detection, which leaves a
+   region that answers with errors. `gateway-billing-edge.md` has what is known
+   of it, and it was never measured here. The backend with four regions gets it
+   first, after a drill on a backend of its own. In the terminals' backend
+   us-east4 would then take its own gateways' share every day, so that waits
+   until the nodes answer settles and heartbeats, and this backend carries
+   retries and refunds.
 
 ### What part one does not save
 
 - **The requests that were open on a lease.** A marked row's settle is decided
-  by its lease, and Python can only ask a front door. With none left it answers
-  503 and keeps nothing, and the gateway's copy ends with its retries. Such a
-  request is charged at its last heartbeat when the region is back, or not at
-  all. The design names this loss (4.8). It is what was open at one moment, and
-  nothing after. The second cell's front doors take most of it: they write such
-  a settle to the drain log.
+  by its lease, and Python can only ask a front door. With none left it keeps
+  nothing. The gateway parks its copy in its bucket and sends it again every
+  minute or two, with no limit of age (`fast-admission-terminals.md`, 4.2). So
+  when the region is back, the copy and the auditor's reap race: the request is
+  charged in full, or at its last heartbeat, or not at all. The design names
+  this loss (4.8). It is what was open at one moment, and nothing after. The
+  second cell's front doors take most of it: they write such a settle to the
+  drain log.
 - **The money that the lost leases hold.** It stays reserved until the region's
   log is read again. An owner asks for about a minute of a workspace's spending
   at a time, ten dollars at most in one lease. It is released or charged when
@@ -121,9 +129,13 @@ is not refused.
   hours after its grant. One that is 25 days old is always a fault.
 - The age is `tr_lease.granted_at`, which the refill's change adds. An expiry
   says nothing about it, since an owner can renew a lease that has holds.
-- **A lease without `granted_at`** was granted before that column. It is
-  judged as today until 25 days after the column came, by a date in the code,
-  and refused from then on.
+- **A lease without `granted_at`** was granted before that column, and nothing
+  tells its age. It is refused at once.
+- So this ships only when one count says that every open or draining lease has
+  `granted_at` and is younger than 25 days. The nodes that run now are replaced
+  before that, and their leases closed. Then no lease has an end that was set
+  too late either, which matters since a reap and a close ask only whether one
+  is set.
 - The release before does not have the rule. Going back to it is safe only
   while no lease is refused for its age, which `fastpathctl` says.
 
@@ -139,10 +151,13 @@ is not refused.
 2. **A node sees its own cell's members.** The member table has no region, so a
    node is told the cells' address ranges and drops the rows outside its own as
    it reads them. Owners and peers then need no change.
-3. **What reads leases reads its own region's.** The scan for expired leases
-   takes the region into its statement, as the scan for draining ones has it,
-   so that neither cell fences the other's leases or fills the other's page.
-   An auditor refuses a lease of another region, and pages.
+3. **A lease is fenced, audited, drained and closed in its own region.** The
+   scan for expired leases takes the region into its statement, as the scan for
+   draining ones has it, so that neither cell fences the other's leases or
+   fills the other's page. An auditor refuses a lease of another region, and
+   pages. A read of one lease by its key is not bound by this: a front door
+   that takes a terminal, the drain log's append and the stager of records all
+   read leases of either region.
 4. **The jobs that look at the whole database run in one cell**, the first of
    the configured ones: the fleet audit, the record comparison, the sweep that
    retires authorizations and the one that cleans up after it. They stop while
@@ -151,15 +166,25 @@ is not refused.
 5. **A terminal or heartbeat whose owner is in the other cell** is sent to it
    once, over the network that both share, and through no peer. When that fails
    it is evidence of nothing: no lease is revoked for it and no front door
-   withdraws. The terminal goes to the drain log.
+   withdraws. The terminal goes to the drain log, except for one kind that goes
+   to no drain log today either: a settle that names an endpoint the catalog no
+   longer lists, which its owner alone can check. That one fails, and the
+   gateway sends it again.
 6. **A node that cannot publish withdraws**, as one that cannot reach the
    owners does today: its member row says so, and its health check fails, until
    a publish succeeds. That covers each topic it needs. So the balancer and
    Python both leave it. Python also takes an answer that says a publish failed
-   for a failure of that front door, and asks the next.
-7. **Python has a list of the cells it may use**, its own region's first. It is
-   the same setting as the regions whose edge may admit. A cell that is on
-   trial is not in it, and taking a cell out of it is how its nodes stop
+   for a failure of that front door, and asks the next. It keeps its list of
+   front doors for up to 30 seconds. When a whole cell withdraws, a call in that
+   time can spend both its tries there, and is then answered as when two nodes
+   die today.
+7. **Two settings, and not one.** *Which edge admits* is in the policy of each
+   region, and us-east4's allows its own edge from the first day. That lets
+   nobody in by itself: until step 11 no balancer leads to that edge, and the
+   firewall lets in the test program of section 6 and no one else. *Which cells
+   Python asks* is a list, its own region's first. A Python whose region is in
+   the first setting, but has no cell in the list, takes its ordinary way. A
+   cell on trial is not in the list, and taking it out is how its nodes stop
    getting work from Python.
 
 ### In Terraform
@@ -188,8 +213,11 @@ So:
   is done only when every one of them answers with the new ones.
 - While a cell cannot be reached, none is made, and the other cell moves by one
   release at most, which has to run beside the one before as always.
-- If one has to be made all the same, the lost cell's machines are stopped
-  first, through Google's API, and read as stopped.
+- If one has to be made all the same, the lost cell's machines are **deleted**
+  first, through Google's API, and read as gone. Stopped is not enough: a
+  machine that starts again runs the release and the settings on its disk
+  before its script has replaced them. A node keeps nothing that the log and
+  the database do not have.
 
 ### The balancer
 
@@ -266,14 +294,14 @@ front door published there may be the one that the other cell's work waits for.
 | Step | What | Before it | The way back |
 |---|---|---|---|
 | 1 | The gateways' retry that goes around the nodes, on GCP, AWS and Azure | merged; the rollouts | the release before |
-| 2 | Python asks the front doors with a recent heartbeat first | | the revert |
-| 3 | The commit's refusal by age, and its page | the refill's column | the release before, while no lease is refused |
-| 4 | The settle outbox's worker in us-east4 as well | a review of two workers at once | delete the second |
-| 5 | The watchdog reads regions from the log. Then the runbook for the terminals' backend, tried once | 1, 4 | the revert, or the second command |
+| 2 | A front door that Python's breaker skips takes no try | | the revert |
+| 3 | The commit's refusal by age, and its page | the refill's column, and the count of section 4 | the release before, while no lease is refused |
+| 4 | The settle outbox's worker in us-east4 as well, and its schedule, paused | a review of two workers at once | delete the second |
+| 5 | The watchdog reads regions from the log. Then the runbook for Python's two backends, each tried once | 1, 4 | the revert, or the command that puts it back |
 | 6 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 7 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 6 on every node, read from each process | nothing uses them yet |
 | 8 | us-east4's topics, archives, grants and NAT gateway | 7 | empty, they cost next to nothing |
-| 9 | The first node there, and then the second: in no backend, and not in Python's list. The program of section 6 | every node of both cells answers with the same release and settings | the cell is given up as section 7 says |
+| 9 | The first node there, and then the second: in no backend, and not in Python's list. Each answers with the release and the settings of the other cell's nodes before us-east4's policy lets its edge admit. Then the program of section 6 | 8, and every node of the first cell answers with the same release and settings | the cell is given up as section 7 says |
 | 10 | The load run | a week of 9 with nothing paged | stop it |
 | 11 | us-east4 in the edge's backend, not preferred, and in Python's list | 10, and the balancer's behaviour measured | out of both |
 | 12 | The first planned day | a week of 11 | turn it round |
