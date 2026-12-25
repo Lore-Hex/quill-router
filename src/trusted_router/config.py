@@ -2205,6 +2205,10 @@ class Settings(BaseSettings):
         if (self.settle_outbox_fast_drain_enabled
                 and self.settle_outbox_pass_budget_seconds >= self.settle_outbox_lease_seconds):
             raise ValueError("fast drain pass budget must be below its lease")
+        if self.settle_outbox_lease_seconds < 2 * (self.fastpath_front_door_timeout_seconds + 1):
+            # The drain asks a lease only under a claim that outlasts the answer
+            # (settle_outbox_apply._claim_ends_too_soon): a shorter one asks nothing.
+            raise ValueError("the settle outbox lease must be at least twice (the front door's timeout + 1 s)")
         if self.service_surface == "settle-drain" and self.settle_outbox_fast_drain_enabled:
             if self.settle_outbox_poll_interval_seconds > 1:
                 raise ValueError("warm drain poll interval must be at most one second")

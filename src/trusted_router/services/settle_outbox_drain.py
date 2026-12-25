@@ -971,6 +971,14 @@ def _resolve_row(
                 guard_zero_reap=True,
                 park_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
             )
+            if _row_age_seconds(row) is None:
+                # The overdue alert goes by a row's age, so it cannot report this one.
+                ops_alert(
+                    f"ALERT settle outbox undecided leased intent has no creation time "
+                    f"authorization_id={row.authorization_id}",
+                    fingerprint=["settle-outbox", "undecided-without-creation-time"],
+                    tags={"authorization_id": row.authorization_id},
+                )
             return
         status = outbox.mark(
             row.authorization_id,
