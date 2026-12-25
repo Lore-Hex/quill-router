@@ -1282,9 +1282,6 @@ func (g *renewalGaps) begin() {
 func (g *renewalGaps) seen() (renewals int, longest time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.begun { // the one under way
-		g.longest = max(g.longest, g.ran-g.since)
-	}
 	return g.renewals, time.Duration(g.longest) * renewalGapStep
 }
 
