@@ -259,12 +259,13 @@
 //
 // refill replays a draining lease stopped at a gap from the settle log's Cloud
 // Storage archive (docs/design/fast-admission-and-batched-settlement.md,
-// section 4.8). The archive bucket (tr-fastpath-archive-settle-log-P), prefix
-// (settle-log/) and subscription (settle-log-archive) follow from the project P
-// in -database. It reads the lease's granted_at, samples
-// oldest_unacked_message_age for settle-log-archive before listing and reading
-// the archive over the lease's window, and runs auditor.Refill with a tick later
-// than any node's skew allowance asks for (store.MaxSkew). Before anything is
+// section 4.8). The archive's bucket (tr-fastpath-archive-settle-log-P) and
+// subscription (settle-log-archive) follow from the project P in -database and
+// the lease's region, which their names have too (settlelog.Archive) unless it
+// is the first; the prefix is settle-log/. It reads the lease's granted_at,
+// samples the subscription's oldest_unacked_message_age before listing and
+// reading the archive over the lease's window, and runs auditor.Refill with a
+// tick later than any node's skew allowance asks for (store.MaxSkew). Before anything is
 // written, it prints the read counts, timestamps and the design's two trust
 // questions to standard error and reads one line from standard input; only a
 // whole line that is yes proceeds, and -yes is refused. It prints one JSON
