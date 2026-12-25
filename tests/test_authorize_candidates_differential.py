@@ -128,6 +128,12 @@ assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c
 )
 _PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
 
+# QCP #1221 keeps the attested decision identities out of its chat auction registry.
+_DECISION_TABLE = (FROZEN.parent / "tinfoil_decisions_e33d8f76.go.txt").read_bytes()
+assert hashlib.sha256(_DECISION_TABLE).hexdigest() == "e33d8f76836cd226cdd5f9f9549db9c79038e5ad5897175532e7f7c21945790d"
+for _model, _upstream in re.findall(r'^\s*"(tinfoil/decision-[a-z]+)":\s+"(decision-[a-z]+)",', _DECISION_TABLE.decode(), re.M):
+    _PRIVATE_IDENTITIES.add(("tinfoil", _model, _upstream, "Credits"))
+
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
     from trusted_router.gateway_confidential_routes import _GATEWAY_ROUTES

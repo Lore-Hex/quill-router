@@ -9973,6 +9973,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     or media
                     or model.supports_embeddings
                     or model.supports_rerank
+                    or (model.supports_decide and not model.supports_chat)
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
