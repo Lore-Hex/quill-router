@@ -241,8 +241,10 @@ func (o *Owner) CloseInDebt(ctx context.Context) {
 	defer cancel()
 	defer context.AfterFunc(o.ctx, cancel)()
 	marked, err := o.cfg.Spanner.InDebt(asking, slices.Sorted(maps.Keys(open)))
-	if err == nil {
-		err = asking.Err() // Spanner's client can finish a read whose time is over
+	// Spanner's client can finish a read whose time is over, and before the
+	// context says that it is.
+	if due, _ := asking.Deadline(); err == nil && !time.Now().Before(due) {
+		err = context.DeadlineExceeded
 	}
 	if err != nil {
 		if ctx.Err() == nil && o.ctx.Err() == nil {

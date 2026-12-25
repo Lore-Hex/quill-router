@@ -1042,7 +1042,8 @@ headroom is unchanged.
 
 **Pause, revoke, trust downgrade, debt, or a switch out of fast mode:**
 
-- Spanner refuses new grants for the workspace.
+- Spanner refuses new grants for the workspace. After a trust downgrade it does
+  so where the new tier or its allowance no longer lets a grant through.
 - Owners learn from the state cache or a pushed control message that a
   workspace was turned off, within the cache's maximum age. They then stop
   admitting and close its leases (§4.2). A pause, a revocation or a trust
@@ -2087,8 +2088,10 @@ Each has a production check.
 **The windows Target 4 allows:**
 
 - the time to an owner's next answer about debt (§4.7);
-- the state cache's maximum age, for pauses, revocation, a
-  trust downgrade and a switch out of fast mode;
+- the state cache's maximum age, for a workspace turned off. A pause, a
+  revocation or a trust downgrade has the time until the enabler's next run
+  before that, a quarter of an hour at most while it runs on its schedule
+  (`fast-admission-widening.md`);
 - a clock wrong, or stepped, by more than the skew allowance, which could let
   an owner admit or decide after its lease drains;
 - overruns: a settle above its hold, by whatever its provider bills (§4.13).
@@ -2243,8 +2246,9 @@ What the table's short names hide:
     enough, so neither looks needed until both are removed. That pair is
     one of nine in its guard table.
 - In `LeaseLifecycle` a pause stands for every stop that reaches owners
-  through the state cache: the debt mark, a trust downgrade and a switch out
-  of fast mode travel the same way. Its mutants are an owner that admits on
+  through the state cache: a trust downgrade and a switch out of fast mode
+  travel the same way. The debt mark does not (§4.7), and the spec has no
+  bound for it. Its mutants are an owner that admits on
   a view older than the cache's maximum age, and one that ignores what the
   view says.
 - `TerminalOrder` does not need the lease to be marked draining after the
