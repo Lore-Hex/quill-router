@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"math"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -48,22 +47,11 @@ type TickerConfig struct {
 	Region string
 	// Every is how often the ticker drains expired leases and ticks.
 	Every time.Duration
-	// Limit bounds the leases one read finds, and the expired leases one
-	// round marks draining.
+	// Limit bounds the leases one read finds.
 	Limit int
 	// Wait bounds how long a tick's publish is waited for.
 	Wait  time.Duration
 	Clock func() time.Time
-	// Rank is this process's place (0 is first) for a lease among the live,
-	// serving auditor members and how many such members there are; it may be
-	// called with an empty lease ID when only the member count is needed.
-	// Nil marks every expired lease and ticks every draining lease each
-	// round.
-	Rank func(leaseID string) (rank, of int)
-	// Skew is the store's clock skew allowance, used with Rank so that place
-	// r marks an expired lease draining once its expiry is r * 10 s past the
-	// cutoff ScanExpired asks for (now minus Skew).
-	Skew time.Duration
 
 	// The tests' own: each Store call's deadline (StoreDeadline), where
 	// the ticker's lines go (the standard logger) and where its calls are
@@ -71,22 +59,6 @@ type TickerConfig struct {
 	deadline time.Duration
 	logf     func(format string, args ...any)
 	calls    *inFlight
-}
-
-const (
-	// expiredTakeOver is how long past ScanExpired's cutoff each next rank
-	// waits before marking an expired lease draining.
-	expiredTakeOver = 10 * time.Second
-	// backupEvery is how many rounds or sweeps pass, times the place, between
-	// two turns of a place after the first (turn).
-	backupEvery = 10
-)
-
-// turn reports whether place rank has its turn at a lease in round n: place 0
-// in every round, place r in every (r * 10)th. So a lease whose first places
-// are live and stuck is still worked, by each later place more rarely.
-func turn(rank int, n uint64) bool {
-	return rank == 0 || n%(uint64(rank)*backupEvery) == 0
 }
 
 // Ticker drains a region's expired leases and ticks its draining ones
@@ -98,25 +70,14 @@ func turn(rank int, n uint64) bool {
 // the close (Runtime). Ticks are numbered by their time, so a later one
 // sorts after an earlier one and a redelivery is skipped; two tickers may
 // tick one lease, and a tick passed over changes nothing the next does not.
-//
-// When Rank is set, a round ticks a draining lease of rank 0 every time, and
-// one of rank r every (r * 10)th (turn); an expired lease is marked draining
-// by rank r once its expiry is r * 10 s past ScanExpired's cutoff.
-// Because ScanExpired bounds its result without a cursor, the scan limit
-// starts at Limit times the member count and doubles while a full page
-// leaves fewer than Limit marks attempted, so leases belonging to others do
-// not hide this process's own.
 type Ticker struct {
-	cfg    TickerConfig
-	rounds uint64
+	cfg TickerConfig
 }
 
 // NewTicker is a ticker with its configuration.
 func NewTicker(cfg TickerConfig) (*Ticker, error) {
-	if cfg.Store == nil || cfg.Log == nil || cfg.Region == "" || cfg.Every <= 0 || cfg.Limit < 1 || cfg.Wait <= 0 ||
-		cfg.Skew < 0 {
-		return nil, errors.New("auditor: a ticker needs a store, a log, a region, an interval, a page size, " +
-			"a publish wait and a non-negative skew allowance")
+	if cfg.Store == nil || cfg.Log == nil || cfg.Region == "" || cfg.Every <= 0 || cfg.Limit < 1 || cfg.Wait <= 0 {
+		return nil, errors.New("auditor: a ticker needs a store, a log, a region, an interval, a page size and a publish wait")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
@@ -140,92 +101,27 @@ func (t *Ticker) Run(ctx context.Context) error {
 	}
 }
 
-// round drains the expired leases due to this process, then ticks the
-// region's draining leases due to this process, a page at a time. What fails
-// is tried at the next round.
+// round drains the expired leases one read finds, then ticks every draining
+// lease of the region, a page at a time. What fails is tried at the next
+// round.
 func (t *Ticker) round(ctx context.Context) {
-	t.rounds++
-	t.drainExpired(ctx)
+	if expired, _, err := t.cfg.Store.ScanExpired(ctx, t.cfg.Clock(), t.cfg.Limit); err == nil {
+		for _, e := range expired {
+			_, _, _ = t.cfg.Store.AuditorMarkDraining(ctx, e.Ref, e.Expiry)
+		}
+	}
 	var after store.LeaseRef
 	for ctx.Err() == nil {
 		refs, err := t.cfg.Store.ScanDraining(ctx, t.cfg.Region, after, t.cfg.Limit)
 		if err != nil {
 			return
 		}
-		var due []store.LeaseRef
-		for _, ref := range refs {
-			rank, _ := rankOf(t.cfg.Rank, ref.LeaseID)
-			if turn(rank, t.rounds) {
-				due = append(due, ref)
-			}
-		}
-		if len(due) > 0 {
-			t.tick(ctx, due)
-		}
+		t.tick(ctx, refs)
 		if len(refs) < t.cfg.Limit {
 			return
 		}
 		after = refs[len(refs)-1]
 	}
-}
-
-// drainExpired scans expired open leases and marks draining those due to this
-// process, conditional on the expiry read. Because ScanExpired has no cursor,
-// it starts at Limit times the member count and doubles the limit while a full
-// page leaves fewer than Limit marks attempted, so leases belonging to others
-// cannot hide this process's own.
-func (t *Ticker) drainExpired(ctx context.Context) {
-	now := t.cfg.Clock()
-	_, of := rankOf(t.cfg.Rank, "")
-	limit := t.cfg.Limit
-	if of > 1 {
-		if limit > math.MaxInt/of {
-			limit = math.MaxInt
-		} else {
-			limit *= of
-		}
-	}
-	seen := map[store.LeaseRef]bool{}
-	tried := 0
-	for ctx.Err() == nil {
-		expired, _, err := t.cfg.Store.ScanExpired(ctx, now, limit)
-		if err != nil {
-			return
-		}
-		for _, e := range expired {
-			if ctx.Err() != nil {
-				return
-			}
-			if seen[e.Ref] {
-				continue
-			}
-			seen[e.Ref] = true
-			if !t.shouldMark(now, e) {
-				continue
-			}
-			_, _, _ = t.cfg.Store.AuditorMarkDraining(ctx, e.Ref, e.Expiry)
-			tried++
-			if tried >= t.cfg.Limit {
-				return
-			}
-		}
-		if len(expired) < limit || limit > math.MaxInt/2 {
-			return
-		}
-		limit *= 2
-	}
-}
-
-// shouldMark reports whether this process should mark e draining at now:
-// always at rank 0, and at rank r > 0 once e.Expiry is at least r * 10 s past
-// ScanExpired's cutoff (now - Skew).
-func (t *Ticker) shouldMark(now time.Time, e store.Expired) bool {
-	rank, _ := rankOf(t.cfg.Rank, e.Ref.LeaseID)
-	if rank == 0 {
-		return true
-	}
-	past := now.Add(-t.cfg.Skew).Sub(e.Expiry)
-	return past >= 0 && past/expiredTakeOver >= time.Duration(rank)
 }
 
 // tick publishes a tick under each lease, and waits for them; a lease whose

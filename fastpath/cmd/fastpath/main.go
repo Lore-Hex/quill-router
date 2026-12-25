@@ -151,7 +151,9 @@ func run() error {
 			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
 			"off leaves every settle's to Python, and is right only while no open authorization is marked")
 	flag.IntVar(&cfg.Pending.Workers, "pending-workers", auditor.DefaultPendingWorkers,
-		"how many leases' pending work a sweep works at once, 1 to 64")
+		"how many leases' pending work the auditor works at once, 1 to 64")
+	flag.IntVar(&cfg.MaxOutstanding, "max-outstanding", cfg.MaxOutstanding,
+		"how many messages each of the auditor's subscriptions has out at once, 1 to 10000")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
@@ -301,7 +303,7 @@ func parsed(args []string, cfg service.Config) error {
 	if err := service.CheckSpanner(cfg); err != nil {
 		return err
 	}
-	return service.CheckPending(cfg)
+	return service.CheckAuditor(cfg)
 }
 
 // newSpannerClient and spannerOptions make the node's Spanner client; tests

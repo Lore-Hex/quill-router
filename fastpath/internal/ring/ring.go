@@ -79,13 +79,11 @@ func (v View) Owner(key string) (store.Member, bool) {
 // score is Score; a test replaces it to force equal scores and check tie order.
 var score = Score
 
-// Rank is address's place (0 is first) among the live, serving members with
-// role, ordered by Score for key from the highest down and the lower address
-// first on a tie, and how many such members there are. An address not among
-// them has place of, after the last.
-func (v View) Rank(role, address, key string) (rank, of int) {
-	selfScore := score(address, key)
-	found := false
+// Rank is address's place (0 is first) for key among the live, serving
+// members with role, the highest Score first and the lower address first on a
+// tie. An address that is not among them comes after the last of them.
+func (v View) Rank(role, address, key string) int {
+	own, rank, of, found := score(address, key), 0, 0, false
 	for _, m := range v.Members {
 		if !m.Live || m.State != store.Serving || !slices.Contains(m.Roles, role) {
 			continue
@@ -93,16 +91,14 @@ func (v View) Rank(role, address, key string) (rank, of int) {
 		of++
 		if m.Address == address {
 			found = true
-			continue
-		}
-		if s := score(m.Address, key); s > selfScore || (s == selfScore && m.Address < address) {
+		} else if s := score(m.Address, key); s > own || (s == own && m.Address < address) {
 			rank++
 		}
 	}
 	if !found {
-		return of, of
+		return of
 	}
-	return rank, of
+	return rank
 }
 
 // ShardKey is the key of a workspace's shard (design §4.3).

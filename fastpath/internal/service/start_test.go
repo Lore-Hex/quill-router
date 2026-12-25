@@ -92,7 +92,6 @@ func TestAStartWhoseRingCallStallsFails(t *testing.T) {
 		what      string
 	}{
 		{"an auditor member's join", false, stallingRing{stallJoin: true}, "joining the ring"},
-		{"an auditor member's read of the members", false, stallingRing{stallMembers: true}, "reading the members"},
 		{"an admission node's join", true, stallingRing{stallJoin: true}, "joining the ring"},
 		{"an admission node's read of the members", true, stallingRing{stallMembers: true}, "reading the members"},
 	} {
