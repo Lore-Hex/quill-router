@@ -18,7 +18,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import httpx
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
@@ -124,7 +123,7 @@ def _tokens(label: str) -> int | None:
     """A card's rounded size in tokens: "1049K" is 1,048,576 and "262K" is
     262,144. Windows are multiples of 8,192 as a rule; one that is not is taken
     at the figure on the card."""
-    match = re.fullmatch(r"([1-9]\d{0,4})K", label.strip())
+    match = re.fullmatch(r"([1-9]\d{0,4})[Kk]", label.strip())
     if match is None:
         return None
     stated = int(match[1]) * 1000
@@ -144,7 +143,7 @@ def stated_windows(html: str) -> dict[str, int]:
             continue
         tokens = _tokens(sizes[0].get_text(" ", strip=True))
         if tokens is not None:
-            name = names[0].get_text(" ", strip=True).casefold()
+            name = names[0].get_text(" ", strip=True).rsplit("/", 1)[-1].casefold()
             windows[name] = min(tokens, windows.get(name, tokens))
     return windows
 
@@ -203,9 +202,16 @@ def fetch() -> ProviderPricingResult:
         live_model_ids,
         _VERSIONED_PRICE_FAMILIES,
     )
+    windows: dict[str, int] = {}
+
+    def capture(page: str) -> str:
+        windows.update(stated_windows(page))
+        return page
+
     result = fetch_provider(
         slug=SLUG,
         url=URL,
+        source_transform=capture,
         expected_models=EXPECTED_MODELS,
         # Kev is priced independently; never send it to the chat parser.
         required_models=(runtime_required_models(SLUG) | frozenset(price_aliases)) - {KEV_DECISION},
@@ -220,10 +226,6 @@ def fetch() -> ProviderPricingResult:
             f"matched pricing against {len(live_model_ids)} authenticated live models"
         )
     if live_rows:
-        try:
-            windows = stated_windows(fetch_html(URL))
-        except (httpx.HTTPError, RuntimeError):
-            windows = {}
         for row in live_rows.values():
             window = windows.get(row["upstream_id"].rsplit("/", 1)[-1].casefold())
             if window:

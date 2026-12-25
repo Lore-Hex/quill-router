@@ -14,7 +14,6 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
 import pytest
 
 from scripts.pricing import base
@@ -105,7 +104,7 @@ def test_kev_hourly_refresh_proves_meter_and_preserves_chat_guard(monkeypatch, t
     monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(siliconflow, "MANIFEST_PATH", path)
     monkeypatch.setattr(siliconflow, "_DISCOVERED_MANIFEST_ROWS", {})
-    pages = {siliconflow.KEV_CARD: _KEV_CARD, siliconflow.KEV_METER: _KEV_SPEC, siliconflow.URL: _FIXTURE.read_text()}
+    pages = {siliconflow.KEV_CARD: _KEV_CARD, siliconflow.KEV_METER: _KEV_SPEC}
     monkeypatch.setattr(siliconflow, "fetch_html", pages.__getitem__)
     monkeypatch.setattr(base, "fetch_html", lambda *a, **k: _FIXTURE.read_text())
     monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
@@ -228,7 +227,6 @@ def test_refresh_publishes_library_priced_rows_and_keeps_non_chat_dark(
     monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(siliconflow, "MANIFEST_PATH", manifest)
     monkeypatch.setattr(base, "fetch_html", lambda *_args, **_kwargs: fixture)
-    monkeypatch.setattr(siliconflow, "fetch_html", {siliconflow.URL: fixture}.__getitem__)
     monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
     monkeypatch.setattr(
         siliconflow,
@@ -281,30 +279,27 @@ def test_two_cards_of_one_name_count_with_the_smaller_window() -> None:
     def card(size: str) -> str:
         return f'<a><p data-framer-name="model_name">M-1</p><p data-framer-name="context_length">{size}</p></a>'
 
-    assert siliconflow.stated_windows(card("1049K") + card("262K")) == {"m-1": 262_144}
+    assert siliconflow.stated_windows(card("1049K") + card("262k")) == {"m-1": 262_144}
+    assert siliconflow.stated_windows(card("262K") + card("1049K")) == {"m-1": 262_144}
     assert siliconflow.stated_windows(card("")) == {}
 
 
-@pytest.mark.parametrize("page", ["read", "without windows", "unreachable"])
-def test_refresh_records_the_stated_window_and_keeps_it_when_the_page_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, page: str,
+@pytest.mark.parametrize("stated", [True, False])
+def test_refresh_records_the_stated_window_and_keeps_it_when_none_is_stated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stated: bool,
 ) -> None:
     fixture = _FIXTURE.read_text(encoding="utf-8")
+    if not stated:
+        fixture = fixture.replace('"context_length"', '"another_name"')
     manifest = tmp_path / "siliconflow.json"
     manifest.write_text(json.dumps({"provider": "siliconflow", "models": [
         {"id": "deepseek/deepseek-r1", "upstream_id": "deepseek-ai/DeepSeek-R1", "context_length": 65_536},
     ]}))
 
-    def library(_url: str) -> str:
-        if page == "unreachable":
-            raise httpx.ConnectTimeout("no answer")
-        return fixture if page == "read" else "<html></html>"
-
     monkeypatch.setenv("SILICON_FLOW_API_KEY", "test-key")
     monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(siliconflow, "MANIFEST_PATH", manifest)
     monkeypatch.setattr(siliconflow, "_DISCOVERED_MANIFEST_ROWS", {})
-    monkeypatch.setattr(siliconflow, "fetch_html", library)
     monkeypatch.setattr(base, "fetch_html", lambda *_args, **_kwargs: fixture)
     monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
     monkeypatch.setattr(siliconflow, "fetch_json", lambda *_args, **_kwargs: {"data": [{"id": "deepseek-ai/DeepSeek-R1"}]})
@@ -314,6 +309,6 @@ def test_refresh_records_the_stated_window_and_keeps_it_when_the_page_fails(
     siliconflow.write_provider_manifest(result)
 
     [row] = json.loads(manifest.read_text())["models"]
-    assert row["context_length"] == (163_840 if page == "read" else 65_536)
+    assert row["context_length"] == (163_840 if stated else 65_536)
     assert row["input_token_price_per_m"] == 500_000
-    assert any("no context window" in note for note in result.notes) is (page != "read")
+    assert any("no context window" in note for note in result.notes) is not stated
