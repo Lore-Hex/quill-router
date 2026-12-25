@@ -48,8 +48,10 @@ _ID_SEQ = itertools.count(1)
 
 @pytest.fixture(autouse=True)
 def _fixed_gate_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fix the script's clock later than every fixture fetched time."""
+    """Fix the script's clock later than every fixture fetched time, and its nodes."""
     monkeypatch.setattr(gate, "utc_now_ns", lambda: DEFAULT_NOW_NS)
+    # The runbook's commands take the nodes from it when the shell has one.
+    monkeypatch.delenv("NODES", raising=False)
 
 
 def _next_id(prefix: str = "id") -> str:
