@@ -128,6 +128,44 @@ func readCreditRows(ctx context.Context, txn rowReader, workspace, operation str
 	return rows, nil
 }
 
+// InDebt reads shard 0 of each workspace given in one strong single-use
+// primary-key read, reporting which are marked in debt (NULL is not marked).
+// It takes no lock. An empty list reads nothing, and a workspace without a
+// shard 0 row is absent from the map.
+func (s *Store) InDebt(ctx context.Context, workspaces []string) (map[string]bool, error) {
+	if len(workspaces) == 0 {
+		return map[string]bool{}, nil
+	}
+	seen := make(map[string]bool, len(workspaces))
+	set := make([]spanner.KeySet, 0, len(workspaces))
+	for _, ws := range workspaces {
+		if seen[ws] {
+			continue
+		}
+		seen[ws] = true
+		set = append(set, spanner.Key{ws, int64(0)})
+	}
+	ro := s.client.Single()
+	defer ro.Close()
+	out := make(map[string]bool, len(set))
+	// Primary key read on tr_credit_balance (workspace_id, shard).
+	err := ro.ReadWithOptions(ctx, "tr_credit_balance", spanner.KeySets(set...),
+		[]string{"workspace_id", "in_debt"}, &spanner.ReadOptions{RequestTag: tag("in-debt")}).Do(
+		func(row *spanner.Row) error {
+			var ws string
+			var marked spanner.NullBool
+			if err := row.Columns(&ws, &marked); err != nil {
+				return err
+			}
+			out[ws] = marked.Valid && marked.Bool
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // writeCreditRows moves credit so each row's headroom goes from before's to
 // after, and sets marked on every row if any row's mark differs.
 func writeCreditRows(ctx context.Context, txn *spanner.ReadWriteTransaction, workspace string, before creditRows,

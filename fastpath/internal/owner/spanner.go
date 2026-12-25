@@ -26,6 +26,7 @@ type Spanner interface {
 	OwnerMarkDraining(ctx context.Context, owner store.Owner, ref store.LeaseRef) (bool, time.Time, error)
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	ReadHoldDrainRows(ctx context.Context, ref store.LeaseRef, authorization string) ([]store.DrainRow, time.Time, error)
+	InDebt(ctx context.Context, workspaces []string) (map[string]bool, error)
 }
 
 // who is the owner as the store's conditions name it.
@@ -71,7 +72,10 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // expiry from Spanner's answer, and only while the owner holds it; one that
 // takes no renewal is draining, revoked or another process's, and the owner
 // stops using it at once, as LeaseLifecycle's OwnerDrops does: it lets it
-// go, and answers what names it as an owner past its cutoff does. With each
+// go, and answers what names it as an owner past its cutoff does. Before
+// checkpointing, the round reads the debt marks of the distinct workspaces
+// whose held leases are not yet closing and closes every lease of a marked
+// workspace, logging a failed read without failing the round. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
 // switch does not enable (W1) is closed, admitting nothing more even once
 // the switch is on again, since it may have been revoked meanwhile and only
@@ -138,6 +142,7 @@ func (o *Owner) Renew(ctx context.Context) error {
 			<-stopped
 		}
 	}
+	o.closeInDebt(ctx, leases)
 	now = o.cfg.Clock()
 	for _, l := range leases {
 		o.adoptDrain(ctx, l)
@@ -197,13 +202,68 @@ func (l *Lease) letIfAbandoned(now time.Time, off bool) bool {
 }
 
 // Close stops admitting under the lease (§4.2): it went idle, reached its
-// maximum life, or its workspace was paused. It keeps serving its holds and
-// renewing; its next checkpoint returns its free room, and once no hold is
-// open a final checkpoint ends it.
+// maximum life, or its workspace was paused or marked in debt. It keeps
+// serving its holds and renewing; its next checkpoint returns its free room,
+// and once no hold is open a final checkpoint ends it.
 func (l *Lease) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closing = true
+}
+
+// closeInDebt reads the debt marks of the distinct workspaces whose leases in
+// leases are still held and not yet closing, and closes every held lease of a
+// marked workspace. A failed read logs once and closes nothing so renewals go
+// on and the next round asks again.
+func (o *Owner) closeInDebt(ctx context.Context, leases []*Lease) {
+	var workspaces []string
+	seen := map[string]bool{}
+	for _, l := range leases {
+		if l.openForDebt() && !seen[l.workspace] {
+			seen[l.workspace] = true
+			workspaces = append(workspaces, l.workspace)
+		}
+	}
+	if len(workspaces) == 0 {
+		return
+	}
+	slices.Sort(workspaces)
+	marked, err := o.cfg.Spanner.InDebt(ctx, workspaces)
+	if err != nil {
+		if o.ctx.Err() == nil {
+			o.logf("fastpath: owner reading debt marks: %v", err)
+		}
+		return
+	}
+	anyMarked := false
+	for _, m := range marked {
+		if m {
+			anyMarked = true
+			break
+		}
+	}
+	if !anyMarked {
+		return
+	}
+	// Close every held lease of each marked workspace, including any lease
+	// taken while renewals or the debt read ran.
+	o.mu.Lock()
+	var toClose []*Lease
+	for _, l := range o.leases {
+		if marked[l.workspace] {
+			toClose = append(toClose, l)
+		}
+	}
+	o.mu.Unlock()
+	for _, l := range toClose {
+		l.Close()
+	}
+}
+
+func (l *Lease) openForDebt() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.let && !l.closing
 }
 
 // checkpoint publishes the lease's checkpoint record (§4.2): its consumed,

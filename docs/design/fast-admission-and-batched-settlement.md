@@ -1046,9 +1046,9 @@ headroom is unchanged.
 - Owners learn of it from the state cache or a pushed control message, within
   the cache's maximum age. They then stop admitting and close the
   workspace's leases (§4.2).
-- A workspace marked in debt (above) is in that list: the state cache
-  carries the mark, so every owner stops admitting for it within the cache's
-  maximum age, as for a pause.
+- A workspace marked in debt (above) is in that list: each owner asks for the
+  mark with each round of renewals, every five seconds by default, and closes
+  the workspace's leases. The Go edge learns the mark from its state cache.
   - The mark is set on headroom, which leaves leased money out. So a
     workspace whose balance is mostly in leases can be marked by a small
     overrun while it is solvent. It heals: owners stop, the leases return

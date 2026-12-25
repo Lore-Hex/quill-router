@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -398,6 +402,188 @@ func TestAWriteToARowThatChangedStopsTheTransaction(t *testing.T) {
 	}
 	if got := headrooms(readRows(t, ws)); !slices.Equal(got, []int64{10, 10}) {
 		t.Fatalf("the stopped transaction wrote %v", got)
+	}
+}
+
+func TestInDebtReadsShardZeroMarks(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	marked := seedWorkspace(t, 100)
+	setRows(t, marked, map[string]any{"in_debt": true})
+	unmarked := seedWorkspace(t, 100)
+	nullMark := storetest.UniqueID("ws")
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": nullMark, "shard": int64(0), "total_credits": int64(100), "in_debt": spanner.NullBool{},
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawRow, err := shared.Single().ReadRow(ctx, "tr_credit_balance", spanner.Key{nullMark, int64(0)}, []string{"in_debt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawNull spanner.NullBool
+	if err := rawRow.Column(0, &rawNull); err != nil || rawNull.Valid {
+		t.Fatalf("nullMark row in_debt = %+v, %v; want NULL", rawNull, err)
+	}
+	twoShard := seedWorkspace(t, 10, 10)
+	if err := inTransaction(t, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := adjust(ctx, txn, twoShard, 0, 30, 0, "test")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := storetest.UniqueID("ws")
+
+	got, err := s.InDebt(ctx, []string{marked, unmarked, nullMark, twoShard, missing, marked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("InDebt returned %v, want 4 entries", got)
+	}
+	if v, ok := got[marked]; !ok || !v {
+		t.Errorf("marked workspace: got (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := got[unmarked]; !ok || v {
+		t.Errorf("unmarked workspace: got (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := got[nullMark]; !ok || v {
+		t.Errorf("NULL in_debt workspace: got (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := got[twoShard]; !ok || !v {
+		t.Errorf("two-shard marked workspace: got (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := got[missing]; ok {
+		t.Errorf("workspace without rows: got (%v, true), want absent", v)
+	}
+
+	// Strong read sees a mark change committed right before it.
+	setRows(t, marked, map[string]any{"in_debt": false})
+	setRows(t, unmarked, map[string]any{"in_debt": true})
+	got, err = s.InDebt(ctx, []string{marked, unmarked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[marked] || !got[unmarked] {
+		t.Fatalf("after flipping marks: %v, want %s false and %s true", got, marked, unmarked)
+	}
+}
+
+func TestInDebtUsesOneStrongTaggedPrimaryKeyRead(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	marked := seedWorkspace(t, 100)
+	setRows(t, marked, map[string]any{"in_debt": true})
+	unmarked := seedWorkspace(t, 100)
+	twoShard := seedWorkspace(t, 10, 10)
+	setRows(t, twoShard, map[string]any{"in_debt": true})
+
+	var mu sync.Mutex
+	var reads []*spannerpb.ReadRequest
+	var sqlCount, beginCount, commitCount int
+	record := func(m any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r := m.(type) {
+		case *spannerpb.ReadRequest:
+			reads = append(reads, r)
+		case *spannerpb.ExecuteSqlRequest:
+			sqlCount++
+		case *spannerpb.BeginTransactionRequest:
+			beginCount++
+		case *spannerpb.CommitRequest:
+			commitCount++
+		}
+	}
+	unary := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+		opts ...grpc.CallOption) error {
+		record(req)
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	stream := storetest.FaultStreamInterceptor(func(_ context.Context, _ string, msg any) error {
+		record(msg)
+		return nil
+	})
+	client, err := emulator.Client(ctx, "spike",
+		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(unary)),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(stream)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty lists make no Spanner call.
+	for _, empty := range [][]string{nil, {}} {
+		got, err := s.InDebt(ctx, empty)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("InDebt(%v) = %v, %v; want empty map, nil", empty, got, err)
+		}
+	}
+	mu.Lock()
+	if len(reads) != 0 || sqlCount != 0 || beginCount != 0 || commitCount != 0 {
+		t.Fatalf("empty InDebt made calls: reads=%d sql=%d begin=%d commit=%d",
+			len(reads), sqlCount, beginCount, commitCount)
+	}
+	mu.Unlock()
+
+	got, err := s.InDebt(ctx, []string{marked, twoShard, unmarked, marked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[marked] || !got[twoShard] || got[unmarked] || len(got) != 3 {
+		t.Fatalf("InDebt = %v", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sqlCount != 0 || beginCount != 0 || commitCount != 0 {
+		t.Fatalf("saw sql=%d begin=%d commit=%d, want all 0", sqlCount, beginCount, commitCount)
+	}
+	if len(reads) != 1 {
+		t.Fatalf("saw %d ReadRequest calls, want 1", len(reads))
+	}
+	req := reads[0]
+	if req.GetTable() != "tr_credit_balance" || req.GetIndex() != "" {
+		t.Fatalf("table=%q index=%q, want tr_credit_balance primary key", req.GetTable(), req.GetIndex())
+	}
+	if tag := req.GetRequestOptions().GetRequestTag(); tag != "fastpath-in-debt" {
+		t.Fatalf("RequestTag = %q, want fastpath-in-debt", tag)
+	}
+	// Matches EnabledWorkspaces, which leaves priority unspecified (Spanner default).
+	if prio := req.GetRequestOptions().GetPriority(); prio != spannerpb.RequestOptions_PRIORITY_UNSPECIFIED {
+		t.Fatalf("Priority = %v, want PRIORITY_UNSPECIFIED", prio)
+	}
+	if !req.GetTransaction().GetSingleUse().GetReadOnly().GetStrong() {
+		t.Fatalf("transaction = %v, want single-use strong read", req.GetTransaction())
+	}
+	if !slices.Equal(req.GetColumns(), []string{"workspace_id", "in_debt"}) {
+		t.Fatalf("columns = %v, want [workspace_id in_debt]", req.GetColumns())
+	}
+	ks := req.GetKeySet()
+	if ks.GetAll() || len(ks.GetRanges()) != 0 {
+		t.Fatalf("key set = %v, want point keys only", ks)
+	}
+	var gotKeys []string
+	for _, k := range ks.GetKeys() {
+		vals := k.GetValues()
+		if len(vals) != 2 || vals[1].GetStringValue() != "0" {
+			t.Fatalf("key = %v, want (workspace_id, 0)", k)
+		}
+		gotKeys = append(gotKeys, vals[0].GetStringValue())
+	}
+	slices.Sort(gotKeys)
+	wantKeys := []string{marked, twoShard, unmarked}
+	slices.Sort(wantKeys)
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Fatalf("key workspaces = %v, want %v", gotKeys, wantKeys)
 	}
 }
 
