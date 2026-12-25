@@ -85,9 +85,9 @@ def test_soc2_observation_status_does_not_claim_an_issued_report(client: TestCli
     assert packet["target_report"]["current_target"] == "SOC 2 Type II"
 
 
-def test_enterprise_brief_is_the_supplied_october_buyer_deck() -> None:
+def test_enterprise_brief_is_the_supplied_december_buyer_deck() -> None:
     assert hashlib.sha256(public_routes._ENTERPRISE_BRIEF.read_bytes()).hexdigest() == (
-        "7b7fb9a872a6130e57894f749c9acbf38bcd880b1d56e68baf9ecb85d5561b2e"
+        "d4ef9d83f3d1c612eca510b65601e589d27b696b3e55230545dcbb9d26c12c71"
     )
 
 
