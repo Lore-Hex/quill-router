@@ -8,7 +8,8 @@ CREDITS_PATH = "/console/credits"
 PAYPAL_CAPTURE_PATH = f"{CREDITS_PATH}/paypal/capture"
 
 # The buyer returns before the money has settled: the page must not say that the
-# payment succeeded, because a bank debit can still fail days later.
+# payment succeeded, because a bank debit can still fail days later. With "auto"
+# the buyer picks the method on Stripe's page, so it is not known here.
 _SETTLES_LATER = frozenset({"adyen", "ach", "bank", "us_bank_account"})
 
 

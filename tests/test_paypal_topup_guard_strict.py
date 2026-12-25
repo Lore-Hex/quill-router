@@ -17,7 +17,6 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from trusted_router.config import Settings
-from trusted_router.errors import api_error
 from trusted_router.main import create_app
 from trusted_router.services import paypal_billing, paypal_topup_guard
 from trusted_router.services.email_typos import email_domain, is_impossible_email
@@ -36,7 +35,6 @@ from trusted_router.services.paypal_topup_guard import (
     checkout_guard_code,
 )
 from trusted_router.storage import STORE, InMemoryStore
-from trusted_router.types import ErrorType
 
 OWNER_EMAIL = "owner@example.com"
 
@@ -844,31 +842,67 @@ def test_console_capture_with_verified_payer_is_credited(monkeypatch: pytest.Mon
     assert calls[-1] == "POST /v2/checkout/orders/ORDER-APPROVED/capture"
 
 
-@pytest.mark.parametrize("named", ["other", "stranger", None])
-def test_console_capture_uses_the_workspace_that_started_the_checkout(
-    monkeypatch: pytest.MonkeyPatch, named: str | None,
-) -> None:
-    """The browser may have another workspace selected when PayPal returns it."""
-    client, user, selected = _console_client(prior_topup=True)
-    other = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+def _named_capture(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient, workspace_id: str
+) -> tuple[list[str], str]:
+    """Return from PayPal for `workspace_id`; the workspaces captured for, and where it led."""
     seen: list[str] = []
 
     def capture(*, order_id: str, workspace_id: str, settings: Settings) -> Any:
         assert order_id == "ORDER-APPROVED"
         seen.append(workspace_id)
-        raise api_error(403, "stop here", ErrorType.FORBIDDEN)
+        return paypal_billing.PayPalCaptureResult(
+            order_id=order_id, capture_id="CAPTURE-1", workspace_id=workspace_id,
+            amount_microdollars=20_000_000, credited=True, status="COMPLETED",
+        )
 
     monkeypatch.setattr(
         "trusted_router.routes.console.credits.capture_paypal_order_for_workspace", capture
     )
-    workspace = {"other": other.id, "stranger": "someone-elses-workspace", None: ""}[named]
-    client.get(
+    response = client.get(
         "/console/credits/paypal/capture",
-        params={"token": "ORDER-APPROVED", "workspace": workspace},
+        params={"token": "ORDER-APPROVED", "workspace": workspace_id},
         follow_redirects=False,
     )
-    # A workspace the user does not belong to is never used.
-    assert seen == [other.id if named == "other" else selected.id]
+    assert response.status_code == 303
+    return seen, response.headers["location"]
+
+
+def _selected_workspace(client: TestClient) -> str:
+    context = STORE.session_auth_context(client.cookies["tr_session"], requested_workspace_id=None)
+    assert context is not None and context.session.workspace_id is not None
+    return context.session.workspace_id
+
+
+def test_console_capture_uses_the_workspace_that_started_the_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The browser may have another workspace selected when PayPal returns it."""
+    client, user, selected = _console_client(prior_topup=True)
+    started = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+    assert _selected_workspace(client) == selected.id
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert seen == [started.id]
+    assert location.startswith("/console/credits?checkout=success")
+    # The credits page then shows the balance that was paid for.
+    assert _selected_workspace(client) == started.id
+
+
+@pytest.mark.parametrize("role", ["none", "member"])
+def test_console_capture_refuses_a_workspace_the_user_cannot_manage(
+    monkeypatch: pytest.MonkeyPatch, role: str,
+) -> None:
+    client, user, selected = _console_client(prior_topup=True)
+    owner = STORE.ensure_user("paypal-owner@example.com")
+    foreign = STORE.create_workspace(owner_user_id=owner.id, name="Someone else's")
+    if role == "member":
+        STORE.add_members(foreign.id, [user.email], role="member")
+    seen, location = _named_capture(monkeypatch, client, foreign.id)
+    # Not tried for the selected workspace instead: that would use up its limits.
+    assert seen == []
+    assert location == "/console/credits?error=paypal_other_workspace"
+    assert _selected_workspace(client) == selected.id
+    assert "Sign in as the person who started it" in client.get(location).text
 
 
 def test_api_capture_with_unverified_payer_never_captures(

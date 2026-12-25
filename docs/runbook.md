@@ -468,11 +468,12 @@ cannot interleave in the middle of GCP convergence.
 `verify-cloud-complete` still gates full-cloud convergence after the follow-on.
 The public-surface companion starts only after the locked convergence job
 finishes and also runs **inside** the gcp reservation: it imports the same
-fence and `public_surface.sh` asserts it. `finalize-cloud` runs last and releases
-the lease when every job succeeded. After a failed rollout it keeps the
-reservation, so the queue stays blocked until someone recovers it (above). The
-companion cannot move outside the lease, because it
-switches live traffic on the service behind `trustedrouter.com`
+fence and `public_surface.sh` asserts it. `finalize-cloud` runs after all of them
+and releases the lease when they succeeded, or when the run stopped before it
+changed anything that serves traffic. After any other failure it keeps the
+reservation, and the queue stays blocked until someone recovers it (above). The
+companion cannot move outside the lease, because it switches live traffic on the
+service behind `trustedrouter.com`
 ([why](design/per-component-leases.md#the-public-surface-step)).
 
 ### Holding regional traffic during an incident

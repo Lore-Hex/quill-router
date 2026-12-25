@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from trusted_router.auth import SettingsDep
+from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep
 from trusted_router.billing_policy import (
     WALLET_EMAIL_ATTACH_PATH,
     is_stablecoin_checkout_method,
@@ -136,6 +136,10 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     "stablecoin_only": "This account adds credits with USDC only.",
     "paypal_missing_order": "PayPal sent you back without an order to confirm.",
     "paypal_capture_failed": "The PayPal payment failed to complete.",
+    "paypal_other_workspace": (
+        "This PayPal payment was started for a workspace this account can't manage. "
+        "Sign in as the person who started it to finish."
+    ),
     "checkout_unavailable": "Checkout is temporarily unavailable.",
     # The amount depends on settings, so the line is filled in at render time.
     GUARD_CODE_AMOUNT_CAP: "",
@@ -536,6 +540,7 @@ def register(app: FastAPI) -> None:
 
     @app.get(PAYPAL_CAPTURE_PATH)
     def console_paypal_capture(
+        request: Request,
         ctx: ConsoleDep,
         settings: SettingsDep,
         token: str = "",
@@ -543,14 +548,15 @@ def register(app: FastAPI) -> None:
     ) -> Response:
         if is_wallet_only_user(ctx.user):
             return _wallet_only_redirect()
-        # The order belongs to the workspace that started the checkout. Use that
-        # one when this user is a member of it, whichever one the console has
-        # selected; the capture itself still checks the order's owner.
-        workspace_id = next(
-            (member.id for member in ctx.workspaces if member.id == workspace), ctx.workspace.id
-        )
         if not token:
             return RedirectResponse(url="/console/credits?error=paypal_missing_order", status_code=303)
+        # The order belongs to the workspace that started the checkout, whichever
+        # one the console has selected. Starting a checkout needs the manager role,
+        # so finishing one does too. Never try another workspace instead: a refused
+        # attempt still counts against that workspace's daily PayPal limits.
+        workspace_id = workspace or ctx.workspace.id
+        if workspace_id not in ctx.manageable_workspace_ids:
+            return RedirectResponse(url="/console/credits?error=paypal_other_workspace", status_code=303)
         try:
             result = capture_paypal_order_for_workspace(
                 order_id=token,
@@ -562,6 +568,10 @@ def register(app: FastAPI) -> None:
             if guard_code is not None:
                 return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
             return RedirectResponse(url="/console/credits?error=paypal_capture_failed", status_code=303)
+        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+        if cookie_token and workspace_id != ctx.workspace.id:
+            # Show the balance that was paid for, not another workspace's.
+            STORE.set_auth_session_workspace(cookie_token, workspace_id)
         if result.status == "PENDING":
             return RedirectResponse(url="/console/credits?checkout=paypal_pending", status_code=303)
         if result.held:

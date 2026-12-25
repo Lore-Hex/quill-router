@@ -642,7 +642,7 @@ fingerprint from that release's own commit of `verified-release.json` and compar
 with the enclave's live PCR0. A release accepts its own reproduced build and, like
 Maple's own apps, every fingerprint Maple has signed into its production history. So
 the panel says the gateway accepts the running enclave when it is the release's own
-build, or NYTE's newer rebuild when NYTE's record states that Maple's signature on
+build, or the build in NYTE's record when NYTE's record states that Maple's signature on
 that fingerprint was verified (`evidence.history_verified`). When it matches only a
 record without that statement, such as Maple's published approval file, the panel says
 the release accepts it if Maple's signed history lists it; otherwise, that it accepts

@@ -55,6 +55,8 @@ class ConsoleContext:
     workspaces: list[Workspace]
     can_manage: bool
     api_base_url: str
+    # Every workspace this user may manage; `can_manage` answers for the selected one.
+    manageable_workspace_ids: frozenset[str] = frozenset()
 
 
 def require_console_context(request: Request, settings: SettingsDep) -> ConsoleContext:
@@ -111,6 +113,7 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
         workspaces=workspaces,
         can_manage=workspace.id in context.management_workspace_ids,
         api_base_url=request_api_base_url(request, settings),
+        manageable_workspace_ids=frozenset(context.management_workspace_ids),
     )
 
 
