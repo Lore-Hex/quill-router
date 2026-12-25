@@ -113,6 +113,21 @@ def _body(reported: int, read: int, written: int) -> SimpleNamespace:
     return SimpleNamespace(input_count=reported, cache_read_count=read, cache_creation_count=written)
 
 
+def test_prompt_accounting_bounds_only_inclusive_cache_components() -> None:
+    for total in (0, 4, 100):
+        for read in (0, 3, 100, 101):
+            for written in (0, 4, 100, 101):
+                usage = _body(total, read, written)
+                uncached, prompt, hit, write = gateway.normalized_prompt_accounting("openai", usage)
+                assert 0 <= hit <= read and 0 <= write <= written
+                assert uncached + hit + write == prompt == total
+                assert hit == min(read, total)
+                assert write == min(written, total - hit)
+                assert gateway.normalized_prompt_accounting("anthropic", usage) == (
+                    total, total + read + written, read, written,
+                )
+
+
 def _settle_cost(endpoint: ModelEndpoint, at: datetime, reported: int, output: int, read: int,
                  written: int, *, tier_basis: int | None = None) -> tuple[int, int, int]:
     """The synchronous settle's arithmetic for an ordinary Credits request,
@@ -168,13 +183,16 @@ def test_frozen_price_is_the_settle_price_for_every_credits_endpoint() -> None:
             assert effective.request_price_microdollars == 0, endpoint.id
             candidate = snapshot.candidates[0]
             # One rule decides the convention, for the snapshot and the settle
-            # path: the anthropic slug, and the two resellers relaying
+            # path: the anthropic slug, Bedrock, Vertex and two Foundry IDs relaying
             # Anthropic-native usage for an anthropic/ model.
             excludes = provider_input_excludes_cache(endpoint.provider, endpoint.model_id)
             assert candidate.prompt_convention == ("excludes_cache" if excludes else "includes_cache")
             assert excludes == (endpoint.provider in CACHE_EXCLUSIVE_INPUT_PROVIDERS or (
                 endpoint.provider in CACHE_EXCLUSIVE_INPUT_RESELLERS
-                and endpoint.model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX)))
+                and endpoint.model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX)) or (
+                endpoint.provider == "azure" and endpoint.model_id in {
+                    "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6",
+                }))
             for reported, output, read, written in _grid(candidate):
                 cost, uncached, total = _settle_cost(endpoint, at, reported, output, read, written)
                 frozen = billing.evaluate(snapshot, endpoint.id, billing.RawUsage(
@@ -262,9 +280,9 @@ def test_the_comparison_sees_a_wrong_convention_and_a_private_tier_basis() -> No
     assert billing.evaluate(billing.build_snapshot([bedrock], ORDINARY), bedrock.id, billing.RawUsage(
         input_tokens=40_000, output_tokens=10, cache_read_tokens=60_000), ORDINARY).charge_micro == cost
     by_slug = gateway.normalized_prompt_accounting(bedrock.provider, _body(40_000, 60_000, 0))
-    assert by_slug == (0, 40_000, 60_000, 0)
+    assert by_slug == (0, 40_000, 40_000, 0)
     assert gateway._endpoint_cost_microdollars(
-        bedrock, by_slug[0], 10, cache_read_tokens=60_000, cache_creation_tokens=0, price_tier_input_tokens=None,
+        bedrock, by_slug[0], 10, cache_read_tokens=by_slug[2], cache_creation_tokens=0, price_tier_input_tokens=None,
         effective_at=CATALOG_RESOLVED_AT, service_tier=None) < cost
 
     assert PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS

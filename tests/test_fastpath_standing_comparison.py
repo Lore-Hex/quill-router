@@ -1,0 +1,166 @@
+"""The alerts that watch the edge's comparisons all the time
+(infra/fastpath_alerts.tf; docs/design/fast-admission-terminals.md section 8.1,
+"The standing comparison"), held to the lines that the Go code writes."""
+
+import json
+import re
+
+import pytest
+
+from tests.test_fastpath_alerts import POLICIES, _read, _resource, _tf
+from tests.test_logging_sampling import EXCLUSIONS, _filter, journal, matches, matches_either_way
+
+RUNBOOK = _read("docs", "runbooks", "fastpath-alerts.md")
+LOG, UNIT = "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"", 'labels.unit="fastpath.service"'
+KINDS = {"settle": "settles", "heartbeat": "heartbeats"}
+LOGGED = "2026/12/24 21:30:00 "
+
+
+def _joined(block: str, name: str) -> list[str]:
+    """The parts of a filter as Cloud Logging gets them."""
+    found = re.search(rf'{name}\s*= join\(" AND ", \[\n(.*?)\n\s+\]\)', block, re.S)
+    assert found
+    parts = [json.loads(line.strip().rstrip(",")) for line in found[1].splitlines()]
+    return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
+
+
+# How many arrived and how many the edge answered by itself, in a minute.
+COUNTS = ((0, 0), (7, 7), (12, 0), (0, 3), (1234, 56))
+
+
+def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -> str:
+    """A node's minute line, by the format that the Go code has for it. The Go
+    logger puts the date and the time before it. The maps beside its ends are
+    empty, or, when one arrived, have the ends' names in them; one that it
+    answered by itself is among the ends too."""
+    go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
+    (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
+    assert form.count("ends=%s") == 1
+    arrived, answered = counts
+    if answered:
+        ends = {"answered": answered, **ends, "unanswered": 1}
+    said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
+    said = said.replace("arrived=%d answered=%d", f"arrived={arrived} answered={answered}")
+    assert "%d" not in said
+    return LOGGED + said.replace("%s", '{"differs":7,"same":7}' if arrived else "{}")
+
+
+def test_each_heartbeat_difference_pages() -> None:
+    compare = _read("fastpath", "internal", "edge", "heartbeat_compare.go")
+    forms = re.findall(r'"(fastpath\.heartbeat_differs [^"]*)"', compare)
+    assert len(forms) == compare.count("fastpath.heartbeat_differs") == 2
+    service = _read("fastpath", "internal", "service", "service.go")
+    config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
+    assert config and "LogDiff: func(line string) { writeError(alertOutput, line) }," in config[1]
+
+    tf = _tf(POLICIES)
+    parts = _joined(tf, "fastpath_heartbeat_differs_filter")
+    assert parts[:2] == [LOG, UNIT] and len(parts) == 3
+    query = " AND ".join(parts)
+    kinds = re.findall(r'^\s+hbDiff\w+\s*=\s*"(\w+)"$', compare, re.M)
+    assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
+    for form in forms:
+        for what in kinds:
+            for edge, python in (("200", "200"), ("409", "200"), ("503", "200"), ("200", "409"), ("503", "0"), ("200", "0")):
+                said = form.replace("what=%s", f"what={what}").replace("edge_status=%d", f"edge_status={edge}")
+                said = said.replace("python_status=%d", f"python_status={python}")
+                for number, word in (("2", "word"), ("0", "-"), ("1735084800123", "0af7651916cd43dd8448eb211c80319c")):
+                    line = journal(said.replace("%d", number).replace("%s", word), severity="ERROR")
+                    assert matches(query, line), line
+                    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+    for other in (journal(said), journal(said, unit="other.service", severity="ERROR"),
+                  journal(said.replace("differs", "differs_more", 1), severity="ERROR"),
+                  journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
+        assert not matches(query, other), other
+
+    # A line that a node dropped is in its minute's counts.
+    for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
+                          ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
+        for counts in COUNTS:
+            minute = journal(_minute("heartbeats", ends, counts))
+            assert matches(query, minute) is counted, (ends, counts)
+            assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
+    assert not matches(query, journal(_minute("settles", {"differs": 1})))
+    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
+    # The totals of a process keep a difference until it ends.
+    for prefix in ("heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1", "heartbeats: arrived=1 answered=0 ends={}"):
+        assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"differs":1}} held_back={{}}'))
+
+    # It reads its own filter, and all but the names and the words are the settle's.
+    for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
+        block = _resource(tf, kind, "fastpath_heartbeat_differs")
+        assert re.findall(r"^\s+filter\s+= (.*)$", block, re.M) == ["local.fastpath_heartbeat_differs_filter"]
+    for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
+        mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
+                     for what in ("heartbeat", "settle"))
+        assert "settle" not in mine and "heartbeat" not in its and "disabled" not in mine
+        assert mine.replace("heartbeat", "settle").replace(" line or counted one", " line") == its
+
+
+@pytest.mark.parametrize(("kind", "what"), KINDS.items())
+def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> None:
+    tf = _tf(POLICIES)
+    block = _resource(tf, "google_logging_metric", "fastpath_compared")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", block, re.M)
+    assert re.search(r'^  name\s+= "fastpath_\$\{each\.key\}_compared"$', block, re.M)
+    assert re.search(rf'^    {kind}\s+= \{{ line = "{what}", on = local\.terminal_c1_route_enabled && local\.fastpath_edge_{kind}_weight == 100 \}}$', tf, re.M)
+    assert "disabled" not in block  # it counts at every weight, and only the policy waits for 100
+    parts = _joined(block, "filter")
+    assert parts[:2] == [LOG, UNIT] and len(parts) == 3
+    query = " AND ".join(parts).replace("${each.value.line}", what)
+    for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
+                          ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
+                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
+        for counts in COUNTS:
+            assert matches(query, journal(_minute(what, ends, counts))) is counted, (ends, counts)
+    other = next(word for word in KINDS.values() if word != what)
+    assert not matches(query, journal(_minute(other, {"same": 1})))
+    for prefix in (f"{what} total: metric=edge_{what} process=a last=1 at_ms=1", f"{what}: arrived=1 answered=0 ends={{}}"):
+        assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"same":1,"differs":1}} held_back={{}}'))
+    for before in (LOGGED + "x", "fastpath.heartbeat_differs authorization_id=a ", LOGGED + "a "):  # a caller's own text in a line
+        assert not matches(query, journal(f'{before}fastpath edge {what}: arrived=1 ends={{"same":1}}'))
+    line = journal(_minute(what, {"same": 1}))
+    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+
+
+def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything() -> None:
+    policy = _resource(_tf(POLICIES), "google_monitoring_alert_policy", "fastpath_compared_absent")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", policy, re.M)
+    assert re.search(r"^  enabled\s+= each\.value\.on$", policy, re.M)
+    condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
+    assert condition and policy.count("conditions {") == 1
+    assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
+        'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
+        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
+        ' duration = "6600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
+        ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
+    )
+    assert "notification_channels = local.fastpath_alert_channels" in policy
+    assert 'display_name = "TR Fast path: no ${each.key} compared"' in policy
+
+
+def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
+    listed = " ".join(RUNBOOK.split("\n## ")[0].split())
+    for name in ("heartbeat_differs", "no settle compared", "no heartbeat compared"):
+        assert f"**TR Fast path: {name}**" in listed, name
+    for heading in ("Edge heartbeat differences (`heartbeat_differs`)", "Nothing compared"):
+        assert RUNBOOK.count(f"\n## {heading}\n") == 1
+    section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
+    (query,) = re.findall(r"gcloud logging read '([^']*)'", section)
+    assert "--limit" not in section  # two nodes and more write one line a minute each
+    for what in KINDS.values():
+        its = query.replace("edge settles:", f"edge {what}:")
+        for ends in ({}, {"passed": 7}, {"same": 1}):
+            for counts in COUNTS:
+                assert matches(its, journal(_minute(what, ends, counts))), (ends, counts)
+        assert not matches(its, journal(f"{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))
+
+    # The heartbeat differences' entry sends here for its lines and their counts.
+    (section,) = [part for part in RUNBOOK.split("\n## ") if "fastpath edge heartbeats( total)?: " in part]
+    (command,) = [part for part in section.split("```") if "fastpath edge heartbeats( total)?: " in part and part.startswith("bash\n")]
+    (query,) = re.findall(r"gcloud logging read '([^']*)'", command)
+    assert "--limit" not in command
+    for line in (journal("fastpath.heartbeat_differs authorization_id=gwa-1 seq=2 what=seq", severity="ERROR"),
+                 journal(_minute("heartbeats", {"differs": 1})),
+                 journal(f"{LOGGED}fastpath edge heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1 totals={{}} held_back={{}}")):
+        assert matches(query, line), line

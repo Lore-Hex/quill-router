@@ -182,6 +182,16 @@ def test_known_reseller_routes_are_absent(endpoint_id: str) -> None:
     assert endpoint_id not in MODEL_ENDPOINTS
 
 
+def test_only_foundry_claude_56_is_admitted_on_azure() -> None:
+    from trusted_router.closed_weight_routes import authorized_closed_weight_providers
+
+    for family in ("opus", "sonnet"):
+        model = f"anthropic/claude-{family}-5.6"
+        assert authorized_closed_weight_providers(model) == frozenset(AUTHORIZED["anthropic"]) | {"azure"}
+        for suffix in ("-fast", "0", "-future"):
+            assert authorized_closed_weight_providers(model + suffix) == frozenset(AUTHORIZED["anthropic"])
+
+
 @pytest.mark.parametrize("endpoint_id", [
     # Argon's AI Studio route retires 2026-12-15 (redirected to Carbon).
     "google/gemini-4-carbon@google-ai-studio/byok",

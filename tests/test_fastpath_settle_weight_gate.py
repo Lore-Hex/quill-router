@@ -35,7 +35,8 @@ END_MS = gate.parse_utc_ms(END_ISO)
 HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
-NODES = ("tr-fastpath-19", "tr-fastpath-20")
+# The pair the runbook's commands name when NODES is not set.
+NODES = ("tr-fastpath-21", "tr-fastpath-22")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
@@ -47,8 +48,10 @@ _ID_SEQ = itertools.count(1)
 
 @pytest.fixture(autouse=True)
 def _fixed_gate_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fix the script's clock later than every fixture fetched time."""
+    """Fix the script's clock later than every fixture fetched time, and its nodes."""
     monkeypatch.setattr(gate, "utc_now_ns", lambda: DEFAULT_NOW_NS)
+    # The runbook's commands take the nodes from it when the shell has one.
+    monkeypatch.delenv("NODES", raising=False)
 
 
 def _next_id(prefix: str = "id") -> str:
@@ -118,8 +121,14 @@ def _url_map_json(
     *,
     timeout_seconds: Any = "24",
     host_rules: list[dict[str, Any]] | None = None,
+    zero_left_out: bool = True,
 ) -> dict[str, Any]:
+    """As the live map is read, a weight of 0 is left out."""
     c1_weight = 100 - edge_weight if other_weight is None else other_weight
+
+    def weight(value: int) -> dict[str, int]:
+        return {} if zero_left_out and value == 0 else {"weight": value}
+
     rules = (
         [{"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"}]
         if host_rules is None
@@ -142,14 +151,14 @@ def _url_map_json(
                                         "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/"
                                         "global/backendServices/trusted-router-control-terminal-c1-backend"
                                     ),
-                                    "weight": c1_weight,
+                                    **weight(c1_weight),
                                 },
                                 {
                                     "backendService": (
                                         "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/"
                                         "global/backendServices/tr-fastpath-edge-backend"
                                     ),
-                                    "weight": edge_weight,
+                                    **weight(edge_weight),
                                 },
                             ],
                         },
@@ -978,12 +987,19 @@ def test_configured_weight_replaces_measured_traffic_share(
     weight_block = next(b for b in blocks if "url-maps describe trusted-router-control-map" in b)
     assert "--global --project=quill-cloud-proxy --format=json" in weight_block
 
-    for ok_w in (0, 1, 5, 50, 100):
-        sub = tmp_path / f"um_ok_{ok_w}"
+    for ok_w, left_out, edge_first in (
+        (0, True, False), (0, False, False), (1, True, False), (5, True, False), (50, True, False),
+        (100, True, False), (100, False, False), (0, True, True), (5, True, True), (100, True, True),
+    ):
+        sub = tmp_path / f"um_ok_{ok_w}_{left_out}_{edge_first}"
         sub.mkdir()
         sbin = sub / "bin"
         sbin.mkdir()
-        payload = json.dumps(_url_map_json(ok_w))
+        url_map = _url_map_json(ok_w, zero_left_out=left_out)
+        if edge_first:
+            [ok_rule] = url_map["pathMatchers"][0]["pathRules"]
+            ok_rule["routeAction"]["weightedBackendServices"].reverse()
+        payload = json.dumps(url_map)
         (sbin / "gcloud").write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
         (sbin / "gcloud").chmod(0o755)
         (sbin / "python3").symlink_to(sys.executable)
@@ -1001,6 +1017,19 @@ def test_configured_weight_replaces_measured_traffic_share(
     # Bad URL maps (weights not summing to 100, wrong timeout, wrong backend) fail closed.
     bad_maps = {
         "sum_not_100": _url_map_json(50, 40),
+        "no_weight": _url_map_json(0, 0),
+        "one_left_out_of_50": _url_map_json(50, 0),
+        "null_weight": _url_map_json(100, None, zero_left_out=False),
+        "bool_weight": _url_map_json(True, 99),  # type: ignore[arg-type]
+        "float_weight": _url_map_json(50.0, 50),  # type: ignore[arg-type]
+        "false_weight": _url_map_json(100, False, zero_left_out=False),
+        "float_zero_weight": _url_map_json(100, 0.0, zero_left_out=False),  # type: ignore[arg-type]
+        "below_0": _url_map_json(-1, 101),
+        "over_100": _url_map_json(101, -1),
+        "sum_over_100": _url_map_json(50, 51),
+        "extra_key": _url_map_json(100),
+        "extra_key_beside_weight": _url_map_json(50),
+        "no_backend": _url_map_json(100),
         "bad_timeout": _url_map_json(50, timeout_seconds="8"),
         "wrong_backend": {
             "hostRules": [{"hosts": list(GATEWAY_HOSTS), "pathMatcher": "trusted-router-service-surfaces"}],
@@ -1023,6 +1052,13 @@ def test_configured_weight_replaces_measured_traffic_share(
             ],
         },
     }
+    [null_rule] = bad_maps["null_weight"]["pathMatchers"][0]["pathRules"]
+    null_rule["routeAction"]["weightedBackendServices"][0]["weight"] = None
+    for label in ("extra_key", "extra_key_beside_weight"):
+        [extra_rule] = bad_maps[label]["pathMatchers"][0]["pathRules"]
+        extra_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    [no_backend_rule] = bad_maps["no_backend"]["pathMatchers"][0]["pathRules"]
+    no_backend_rule["routeAction"]["weightedBackendServices"][0] = {"weight": 0}
     for label, obj in bad_maps.items():
         sub = tmp_path / f"um_bad_{label}"
         sub.mkdir()
@@ -9224,7 +9260,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     full_rj = tmp_path / "full_rj.json"
     one_valid = (
         '{"insertId":"rj-%d","timestamp":"2026-12-22T09:50:00Z",'
-        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-19"},'
+        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-21"},'
         '"jsonPayload":{"MESSAGE":"Started fastpath.service"}}'
     )
     full_rj.write_text("[" + ",".join(one_valid % i for i in range(100_000)) + "]", encoding="utf-8")
@@ -10084,7 +10120,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
 
     for msg in (
         exact_release_msg,
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
     ):
         real_j = _systemd_start_entry(NODES[0], t_mid, message=msg, process="b")
@@ -10102,7 +10138,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
         assert rc_j == 0 and out_j is not None, (msg, err_j)
 
     for non_matching_msg in (
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
         f"Started fastpath.service - TrustedRouter fast admission node ({OLD_RELEASE}).",
     ):

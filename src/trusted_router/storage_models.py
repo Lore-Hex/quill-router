@@ -1296,6 +1296,13 @@ class EarningsCashout:
     created_at: str = field(default_factory=iso_now)
     updated_at: str = field(default_factory=iso_now)
 
+    def can_submit_payable(self) -> bool:
+        return self.balance_status == "reserved" and not self.routable_payable_id
+
+    def can_release_rejected_create(self) -> bool:
+        # A rejection on a later attempt says nothing about a prior ambiguous POST.
+        return self.can_submit_payable() and self.attempts == 1 and self.state == "submitting"
+
 
 @dataclass
 class Reservation:
@@ -2490,12 +2497,53 @@ class GatewayBoot:
     image_digest: str
     attestation_kind: str
     registered_at: str
-    # What the enclave declared at its latest registration. A registration
-    # that omits one withdraws it: an absent declaration means undeclared.
+    # What the enclave declared at its latest registration. When neither the
+    # stored boot nor the new registration declares messages_heartbeat, a later
+    # registration replaces the declarations so an absent one withdraws it.
+    # Once either declares messages_heartbeat, all five declarations stay fixed
+    # for that kid.
     declares_usage_heartbeat: bool = False
     declares_stream_open_heartbeat: bool = False
     declares_idempotency_key_source: bool = False
     declares_settle_outbox: bool = False
+    declares_messages_heartbeat: bool = False
+
+
+def merge_gateway_boot(existing: GatewayBoot | None, record: GatewayBoot) -> GatewayBoot:
+    """Validate and merge a gateway boot observation against any stored boot.
+
+    Identity mismatches always collide. Capability declarations stay replaceable
+    for legacy boots, but become immutable under one kid once either the stored
+    boot or the new registration declares messages_heartbeat.
+    """
+    if existing is None:
+        return record
+    if (
+        existing.jwk != record.jwk
+        or existing.image_digest != record.image_digest
+        or existing.attestation_kind != record.attestation_kind
+    ):
+        raise ValueError("spend-lease boot kid collision")
+    if existing.declares_messages_heartbeat or record.declares_messages_heartbeat:
+        if (
+            existing.declares_usage_heartbeat != record.declares_usage_heartbeat
+            or existing.declares_stream_open_heartbeat != record.declares_stream_open_heartbeat
+            or existing.declares_idempotency_key_source != record.declares_idempotency_key_source
+            or existing.declares_settle_outbox != record.declares_settle_outbox
+            or existing.declares_messages_heartbeat != record.declares_messages_heartbeat
+        ):
+            raise ValueError("spend-lease boot kid collision")
+    return dataclasses.replace(
+        existing,
+        approved=existing.approved or record.approved,
+        verified=existing.verified or record.verified,
+        image_digest=record.image_digest or existing.image_digest,
+        declares_usage_heartbeat=record.declares_usage_heartbeat,
+        declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
+        declares_idempotency_key_source=record.declares_idempotency_key_source,
+        declares_settle_outbox=record.declares_settle_outbox,
+        declares_messages_heartbeat=record.declares_messages_heartbeat,
+    )
 
 
 @dataclass(frozen=True)

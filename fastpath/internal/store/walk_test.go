@@ -263,10 +263,11 @@ type walker struct {
 	lastTick int64
 	// grant is the lease's grant and expiry its answer's; released is what
 	// the close returned, and closedAt when its statement ran.
-	grant    GrantRequest
-	expiry   time.Time
-	released int64
-	closedAt within
+	grant     GrantRequest
+	expiry    time.Time
+	grantedAt within
+	released  int64
+	closedAt  within
 	// stamps are the writes' commit timestamps; moved, the holds whose
 	// stored snapshot a later commit moved on; script, the steps a walk
 	// takes, in order, before it chooses its own.
@@ -283,7 +284,7 @@ type walker struct {
 	// what it wrote: the gap's sequence number, who marked the lease
 	// draining, each stored hold's snapshot sequence number, each drain
 	// row as appended or reaped, and each pack's version and winners, one
-	// pack per commit, in order.
+	// pack per commit with winners, in order.
 	gapSeq    int64
 	drainedBy string
 	holdSeq   [ac.MaxAuths]int64
@@ -335,8 +336,8 @@ func newWalker(t *testing.T, s *Store, seed int64) *walker {
 	return &walker{t: t, s: s, c: c, ref: LeaseRef{req.Workspace, req.LeaseID}, rng: rng, aux: aux, seed: seed,
 		credits: credits[0] + credits[1] + credits[2],
 		state:   c.Init(), seen: map[string]int{}, tries: map[string]int{}, rows: map[string]DrainRow{}, grant: req,
-		expiry: got.Expiry, ids: rand.New(rand.NewSource(seed ^ 0x1d5)), drainIDs: map[int8]string{},
-		drainIdx: map[string]int8{}}
+		expiry: got.Expiry, grantedAt: within{start, got.CommitTS}, ids: rand.New(rand.NewSource(seed ^ 0x1d5)),
+		drainIDs: map[int8]string{}, drainIdx: map[string]int8{}}
 }
 
 // landed requires a write's commit timestamp after the walk's last.
@@ -894,8 +895,10 @@ func (w *walker) commit(m int8, from, to ac.State, want Refusal) {
 		}
 		w.holdSeq[a] = h.SnapshotOwnerSeq.Int64
 	}
-	w.packVers = append(w.packVers, got[0].NewVersion)
-	w.packWins = append(w.packWins, req.Winners)
+	if len(req.Winners) > 0 {
+		w.packVers = append(w.packVers, got[0].NewVersion)
+		w.packWins = append(w.packWins, req.Winners)
+	}
 }
 
 // commitOff commits member m's progress off the stored S by off, which the
@@ -1252,7 +1255,7 @@ func decoded(l Lease) map[string]any {
 
 // notDecoded are tr_lease's columns Lease does not carry: the store reads
 // them where it needs them.
-var notDecoded = []string{"revoked_at", "retire_at", "admit_floor"}
+var notDecoded = []string{"revoked_at", "retire_at", "admit_floor", "granted_at"}
 
 // checkDecoded holds a decoded lease to the walk's expectations for its
 // row, every field of it the test reads (decoded), and requires those to
@@ -1706,7 +1709,7 @@ func (w *walker) checkRow(r DrainRow, read string) {
 // checkUnprojected holds the columns the projection leaves out to what the
 // walk wrote: the gap's and the alert's sequence numbers, S's time T, the
 // draining write's author and the fence, the close, the holds' snapshots,
-// and one pack per commit, at its version, none marked done.
+// and one pack per commit with winners, at its version, none marked done.
 // leaseWant is the lease's row as the walk's writes left it, every column.
 func (w *walker) leaseWant() leaseWant {
 	s, g := w.state, w.grant
@@ -1724,7 +1727,7 @@ func (w *walker) leaseWant() leaseWant {
 		"boundary_publish_time": spanner.NullTime{},
 		"drained_by":            spanner.NullString{StringVal: w.drainedBy, Valid: w.drainedBy != ""},
 		"closed_at":             spanner.NullTime{}, "close_kind": spanner.NullString{}, "retire_at": spanner.NullTime{},
-		"admit_floor": spanner.NullTime{},
+		"admit_floor": spanner.NullTime{}, "granted_at": w.grantedAt,
 	}
 	// An audit fault's commit revokes the lease's renewal; revoked_at is the
 	// time of a front door's revocation, which the walk never makes, so it
@@ -1739,7 +1742,8 @@ func (w *walker) leaseWant() leaseWant {
 	if s.St == ac.Closed {
 		want["closed_at"], want["close_kind"] = w.closedAt, spanner.NullString{StringVal: "auditor", Valid: true}
 		// The row may go only once closed with no pack's work pending; the
-		// walk marks none done, and every commit stores a pack.
+		// walk marks none done, so it retires at close only when no commit
+		// stored a pack.
 		if len(w.packVers) == 0 {
 			want["retire_at"] = w.closedAt
 		}
@@ -1758,7 +1762,7 @@ func (w *walker) checkUnprojected(l Lease, holds []HoldRow, packs []Pack) {
 		closeKind = spanner.NullString{StringVal: "auditor", Valid: true}
 	}
 	// The row may go only once closed with no pack's work pending; the walk
-	// marks none done, and every commit stores a pack.
+	// marks none done, so it retires at close only when no commit stored a pack.
 	var retire spanner.NullTime
 	err := single().Query(context.Background(), spanner.Statement{
 		SQL:    `SELECT retire_at FROM tr_lease WHERE workspace_id = @w AND lease_id = @l`,
@@ -1802,8 +1806,8 @@ func (w *walker) checkUnprojected(l Lease, holds []HoldRow, packs []Pack) {
 }
 
 // checkPacks holds packs as a read returned them to the walk's commits:
-// one pack per commit, at its version, none marked done, each with its own
-// commit's winners, work and all.
+// one pack per commit with winners, at its version, none marked done, each
+// with its own commit's winners, work and all.
 func (w *walker) checkPacks(packs []Pack, read string) {
 	w.t.Helper()
 	if len(packs) != len(w.packVers) {

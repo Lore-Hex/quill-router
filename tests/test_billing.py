@@ -40,6 +40,7 @@ def test_stripe_webhook_route_is_idempotent(user_headers: dict[str, str], client
         "data": {
             "object": {
                 "amount_total": 1200,
+                "currency": "usd",
                 "payment_intent": "pi_checkout_1",
                 "payment_status": "paid",
                 "metadata": {"workspace_id": workspace_id},
@@ -743,10 +744,13 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     )
 
 
+@pytest.mark.parametrize("retried_at", ["/v1/internal/gateway/authorize", "/internal/gateway/authorize"])
 def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     user_headers: dict[str, str],
     client,
+    retried_at: str,
 ) -> None:
+    """At either path: the enclave retries at the other one (around_nodes.go)."""
     created = client.post("/v1/keys", headers=user_headers, json={"name": "gateway"}).json()
     key_hash = created["data"]["hash"]
     workspace_id = created["data"]["workspace_id"]
@@ -767,7 +771,7 @@ def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     first_reserved = STORE.credit_money[workspace_id].reserved_microdollars
 
     repeat = client.post(
-        "/v1/internal/gateway/authorize",
+        retried_at,
         headers={"idempotency-key": "idem-gateway-1"},
         json=body,
     )
@@ -1061,6 +1065,7 @@ def test_stripe_webhook_handles_stripe_object_from_construct_event(
                 "id": "cs_test_1",
                 "object": "checkout.session",
                 "amount_total": 100,  # $1.00 == 100_000 microdollars
+                "currency": "usd",
                 "payment_intent": "pi_stripeobj_regression_1",
                 "customer": "cus_regression",
                 "mode": "payment",
@@ -1447,6 +1452,7 @@ def _auto_refill_succeeded_event(workspace_id: str, payment_method: str) -> dict
         "data": {
             "object": {
                 "id": f"pi_auto_refill_{payment_method}",
+                "currency": "usd",
                 "amount": 2137,
                 "customer": "cus_checkout_pm",
                 "payment_method": payment_method,

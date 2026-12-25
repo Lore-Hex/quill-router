@@ -144,8 +144,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
-    for path in ("/leaderboard/ultrafast", "/leaderboard/ultrafast/"):
-        benchmark = [path, ["GET", "HEAD"], "register_public_routes.<locals>.ultrafast_page"]
+    for path, methods, handler in (
+        ("/leaderboard/ultrafast", ["GET", "HEAD"], "ultrafast_page"),
+        ("/leaderboard/ultrafast/", ["GET", "HEAD"], "ultrafast_page"),
+        ("/leaderboard/ultrafast/nominees.json", ["GET"], "ultrafast_nominees"),
+    ):
+        benchmark = [path, methods, f"register_public_routes.<locals>.{handler}"]
         published = evidence_surface in {"combined", "public", "observer"}
         assert routes.count(benchmark) == int(published)
         if published:

@@ -2941,6 +2941,9 @@ func reconstructCommitTx(tx capturedTx) (reconstructedTx, error) {
 				if err := json.Unmarshal(packRaw, &decoded); err != nil {
 					return out, err
 				}
+				if wc == 0 {
+					return out, fmt.Errorf("lease %v inserted empty tr_lease_winners pack", store.LeaseRef{Workspace: ws, LeaseID: leaseID})
+				}
 				if int64(len(decoded.Winners)) != wc {
 					return out, fmt.Errorf("winner_count %d != len(winners) %d", wc, len(decoded.Winners))
 				}
@@ -2988,9 +2991,6 @@ func reconstructCommitTx(tx capturedTx) (reconstructedTx, error) {
 		}
 	}
 	for _, entry := range out.leases {
-		if !entry.hasPack {
-			return out, fmt.Errorf("lease %v missing tr_lease_winners insert", entry.req.Ref)
-		}
 		out.estMut = store.SatAdd(out.estMut, entry.req.WriteMutations())
 		out.estBytes = store.SatAdd(out.estBytes, entry.req.WriteBytes(entry.packBytes))
 	}
@@ -3174,7 +3174,7 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			wantMut := 18*100 + 26 + 12 + btoi(dropChunks)
 			if rec.holdUpserts != 100 || rec.badHoldColCount != 0 || rec.unlistedHoldUpserts != 0 ||
 				rec.leaseUpdates != 1 || rec.revokedLeaseUpdates != 0 || rec.donorUpdates != 0 ||
-				rec.creditUpdates != 0 || rec.winnerInserts != 1 || rec.winnerCount != 0 ||
+				rec.creditUpdates != 0 || rec.winnerInserts != 0 || rec.winnerCount != 0 ||
 				rec.dropChunkDeletes != btoi(dropChunks) || rec.chunkUpserts != 0 {
 				t.Fatalf("unexpected reconstructed counts: %+v", rec)
 			}
@@ -3182,8 +3182,8 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 				t.Fatalf("captured tr_lease SET cols = %v, want %v", rec.leaseSetCols, expectedFaultFreeLeaseSetCols)
 			}
 			leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
-			observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(dropChunks) + 7*rec.chunkUpserts
-			if observedWrites != 18*100+25+12+btoi(dropChunks) || observedWrites > rec.estMut {
+			observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12*rec.winnerInserts + btoi(dropChunks) + 7*rec.chunkUpserts
+			if observedWrites != 18*100+25+btoi(dropChunks) || observedWrites > rec.estMut {
 				t.Fatalf("observedWrites = %d (leaseUpdateWrites=%d) estMut = %d", observedWrites, leaseUpdateWrites, rec.estMut)
 			}
 			if rec.estMut != wantMut || rec.estMut != gotStat.EstMutations || rec.estBytes != gotStat.EstBytes {
@@ -3607,12 +3607,12 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	if rec.donorUpdates != 0 || rec.creditUpdates != 0 {
 		t.Fatalf("manifest donorUpdates=%d creditUpdates=%d, want 0 and 0", rec.donorUpdates, rec.creditUpdates)
 	}
-	if rec.winnerInserts != 1 || rec.winnerCount != 0 || rec.holdDeletes != 0 {
-		t.Fatalf("manifest winnerInserts=%d winnerCount=%d holdDeletes=%d, want 1, 0, 0",
+	if rec.winnerInserts != 0 || rec.winnerCount != 0 || rec.holdDeletes != 0 {
+		t.Fatalf("manifest winnerInserts=%d winnerCount=%d holdDeletes=%d, want 0, 0, 0",
 			rec.winnerInserts, rec.winnerCount, rec.holdDeletes)
 	}
-	if entry, ok := rec.leases[ref]; !ok || entry.packBytes != 20 {
-		t.Fatalf("manifest empty packBytes = %+v, want 20", entry)
+	if entry, ok := rec.leases[ref]; !ok || entry.hasPack {
+		t.Fatalf("manifest lease entry = %+v, want no pack insert", entry)
 	}
 	if (rec.dropChunkDeletes != 0 && rec.dropChunkDeletes != 1) || rec.chunkUpserts != 0 {
 		t.Fatalf("manifest dropChunkDeletes=%d chunkUpserts=%d, want 0|1 and 0",
@@ -3624,9 +3624,9 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	hasDropChunks := rec.dropChunkDeletes == 1
 	// Observed documented write total derives the UPDATE tr_lease mutation count
 	// from the captured SET column list (len + 10 default + 2 PK); the estimator
-	// reserves 26 (14 + 10 + 2).
+	// reserves 26 (14 + 10 + 2) plus 12 for a winner pack as an upper bound.
 	leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
-	observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
+	observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12*rec.winnerInserts + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	wantEstMut := 18*rec.holdUpserts + 26 + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	if rec.estMut != wantEstMut {
 		t.Fatalf("txEstMut = %d, want %d (hasDropChunks=%v)", rec.estMut, wantEstMut, hasDropChunks)
@@ -3717,5 +3717,134 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	alertMu.Unlock()
 	if len(gotAlerts) != 0 {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
+	}
+}
+
+type viewStub struct {
+	view   ring.View
+	readAt time.Time
+}
+
+func (v viewStub) View() (ring.View, time.Time) { return v.view, v.readAt }
+
+// TestAnAuditorDividesOnlyByAFreshView: an auditor leaves a lease to another by a
+// view it read lately, and leaves none by an older one.
+func TestAnAuditorDividesOnlyByAFreshView(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	view := ring.View{Members: []store.Member{
+		{Address: "self:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+		{Address: "peer:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+	}}
+	others := "lease-0"
+	for i := 1; view.Rank(ring.AuditorRole, "self:1", others) == 0; i++ {
+		others = fmt.Sprintf("lease-%d", i)
+	}
+	for _, tc := range []struct {
+		name   string
+		readAt time.Time
+		want   int
+	}{
+		{"fresh", now.Add(-time.Minute), 1},
+		{"old", now.Add(-time.Minute - time.Nanosecond), 0},
+		{"never read", time.Time{}, 0},
+	} {
+		rank := auditorRank(viewStub{view, tc.readAt}, "self:1", time.Minute, now.Sub)
+		if got := rank(others); got != tc.want {
+			t.Errorf("%s: place %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	// The view is read anew for each lease: the peer goes, and its lease is self's.
+	members := &viewStub{view, now}
+	rank := auditorRank(members, "self:1", time.Minute, now.Sub)
+	if got := rank(others); got != 1 {
+		t.Fatalf("beside the peer: place %d, want 1", got)
+	}
+	gone := slices.Clone(view.Members)
+	gone[1].State = store.Leaving
+	members.view = ring.View{Members: gone}
+	if got := rank(others); got != 0 {
+		t.Fatalf("after the peer went: place %d, want 0", got)
+	}
+}
+
+// fixedRing is a membership of a fixed set.
+type fixedRing struct{ members []store.Member }
+
+func (r fixedRing) Join(context.Context, string, []string) (int64, time.Time, error) {
+	return 1, time.Now(), nil
+}
+
+func (r fixedRing) Heartbeat(context.Context, string, int64, string) (bool, time.Time, error) {
+	return true, time.Now(), nil
+}
+
+func (r fixedRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	return slices.Clone(r.members), time.Now(), nil
+}
+
+// TestANodeDividesThePendingWork: a node that admits and audits divides the
+// pending work by its view of the members. One that only audits has no such view
+// and works every lease.
+func TestANodeDividesThePendingWork(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	for _, admission := range []bool{true, false} {
+		t.Run(fmt.Sprintf("admission_%v", admission), func(t *testing.T) {
+			endsWithinAMinute(t)
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor = admission, true
+			cfg.Region, cfg.Key = "us-central1", key
+			cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+			cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+				"projects/spike/subscriptions/stager"
+			cfg.CompareRecords = false
+			cfg.HandOff = 0
+			cfg.Pending.Workers = 5
+			cfg.Address = "auditor-alone:1"
+			if admission {
+				ln := listen(t)
+				cfg.Listener, cfg.Address = ln, ln.Addr().String()
+			}
+			members := []store.Member{
+				{Address: cfg.Address, Epoch: 1, Roles: roles(cfg), State: store.Serving, Live: true},
+				{Address: "peer:1", Epoch: 1, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+			}
+			cfg.ringStore = fixedRing{members}
+			made := make(chan auditor.PendingConfig, 1)
+			saved := newPending
+			defer func() { newPending = saved }()
+			newPending = func(c auditor.PendingConfig) (*auditor.Pending, error) {
+				made <- c
+				return saved(c)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			ps := pubSub(t)
+			go func() { done <- Run(ctx, cfg, Clients{Spanner: shared, PubSub: ps}) }()
+			var pc auditor.PendingConfig
+			select {
+			case pc = <-made:
+			case err := <-done:
+				t.Fatalf("the node ended first: %v", err)
+			}
+			if (pc.Rank != nil) != admission || pc.Workers != 5 {
+				t.Fatalf("divides: %v, want %v; workers %d, want 5", pc.Rank != nil, admission, pc.Workers)
+			}
+			if admission {
+				for i := range 50 {
+					lease := fmt.Sprintf("lease-%d", i)
+					want := ring.View{Members: members}.Rank(ring.AuditorRole, cfg.Address, lease)
+					if got := pc.Rank(lease); got != want {
+						t.Fatalf("%s: place %d, want %d", lease, got, want)
+					}
+				}
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

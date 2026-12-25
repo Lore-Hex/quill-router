@@ -15,6 +15,7 @@ from trusted_router.config import Settings
 from trusted_router.domains import (
     configured_control_domains,
     request_control_origin,
+    safe_next_path,
 )
 from trusted_router.main import create_app
 from trusted_router.routes.billing import _checkout_body_with_first_party_returns
@@ -416,9 +417,10 @@ def test_unknown_host_is_never_reflected_into_absolute_urls() -> None:
         CheckoutRequest(amount="10"),
         _request("attacker.example"),
         settings,
+        workspace_id="ws-1",
     )
-    assert body.success_url == "https://trustedrouter.com/billing/success"
-    assert body.cancel_url == "https://trustedrouter.com/billing"
+    assert body.success_url == "https://trustedrouter.com/console/credits?checkout=success"
+    assert body.cancel_url == "https://trustedrouter.com/console/credits?checkout=cancel"
 
 
 def test_checkout_defaults_follow_allowed_alias() -> None:
@@ -427,17 +429,19 @@ def test_checkout_defaults_follow_allowed_alias() -> None:
         CheckoutRequest(amount="10"),
         _request("allyrouter.com"),
         settings,
+        workspace_id="ws-1",
     )
     paypal_body = _checkout_body_with_first_party_returns(
         CheckoutRequest(amount="20", payment_method="paypal"),
         _request("allyrouter.com"),
         settings,
+        workspace_id="ws-1",
     )
 
-    assert stripe_body.success_url == "https://allyrouter.com/billing/success"
-    assert stripe_body.cancel_url == "https://allyrouter.com/billing"
-    assert paypal_body.success_url == "https://allyrouter.com/billing/paypal/success"
-    assert paypal_body.cancel_url == "https://allyrouter.com/billing/paypal/cancel"
+    assert stripe_body.success_url == "https://allyrouter.com/console/credits?checkout=success"
+    assert stripe_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
+    assert paypal_body.success_url == "https://allyrouter.com/console/credits/paypal/capture?workspace=ws-1"
+    assert paypal_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
 
 
 def test_wallet_challenge_uses_alias_siwe_domain(client: TestClient) -> None:
@@ -797,3 +801,100 @@ def test_console_uses_attested_api_alias(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert "https://api.allyrouter.com/v1" in response.text
+
+
+@pytest.mark.parametrize("payment_method", ["auto", "paypal", "adyen", "stablecoin", "ach"])
+def test_checkout_defaults_are_pages_this_app_serves(client: TestClient, payment_method: str) -> None:
+    """A buyer who pays, or backs out, must land on a page that exists. The
+    defaults were /billing/... addresses that nothing served (404 after paying)."""
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method=payment_method),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    for url in (body.success_url, body.cancel_url):
+        assert url is not None
+        target = urlsplit(url)
+        assert target.netloc == "trustedrouter.com"
+        response = client.get(f"{target.path}?{target.query}", follow_redirects=False)
+        # The console asks a signed-out buyer to sign in; it never answers 404.
+        assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin"), url
+
+
+def test_paypal_default_return_captures_the_order_even_after_a_sign_in(client: TestClient) -> None:
+    """PayPal charges the buyer only when this page captures the order, so a
+    browser without a session must come back to it, with the order, after signing in."""
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method="paypal"),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    assert body.success_url == "https://trustedrouter.com/console/credits/paypal/capture?workspace=ws-1"
+    # PayPal adds the order (token) and the payer to the address it was given.
+    response = client.get(
+        "/console/credits/paypal/capture?workspace=ws-1&token=5O190127TN364715T&PayerID=ABC",
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    signin = urlsplit(response.headers["location"])
+    assert signin.path == "/"
+    assert parse_qs(signin.query) == {
+        "reason": ["signin"],
+        "next": ["/console/credits/paypal/capture?workspace=ws-1&token=5O190127TN364715T"],
+    }
+    next_path = parse_qs(signin.query)["next"][0]
+    assert safe_next_path(next_path) == next_path  # the sign-in routes keep it
+
+
+def test_paypal_return_with_an_unreadable_workspace_does_not_keep_the_order(client: TestClient) -> None:
+    """Keeping only the order would try it for whichever workspace is selected."""
+    response = client.get(
+        "/console/credits/paypal/capture",
+        params={"workspace": "ws 1/../2", "token": "5O190127TN364715T"},
+        follow_redirects=False,
+    )
+    assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin")
+
+
+@pytest.mark.parametrize(
+    ("payment_method", "outcome"),
+    [("auto", "success"), ("card", "success"), ("ach", "processing"), ("bank", "processing"),
+     ("us_bank_account", "processing"), ("adyen", "processing")],
+)
+def test_a_payment_that_settles_later_does_not_return_as_a_success(
+    payment_method: str, outcome: str
+) -> None:
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method=payment_method),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    assert body.success_url == f"https://trustedrouter.com/console/credits?checkout={outcome}"
+
+
+@pytest.mark.parametrize("token", ["", "a/b", "x&next=//evil.example", "..", "%0d%0aSet-Cookie", "A" * 65])
+def test_paypal_return_carries_nothing_but_an_order_id(client: TestClient, token: str) -> None:
+    response = client.get(
+        "/console/credits/paypal/capture", params={"token": token}, follow_redirects=False
+    )
+    assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin")
+
+
+def test_payment_method_setup_returns_to_the_credits_page(
+    client: TestClient, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def create(**kwargs: Any) -> dict[str, str]:
+        seen.update(kwargs)
+        return {"id": "setup", "url": "https://checkout.stripe.com/setup", "mode": "setup"}
+
+    monkeypatch.setattr("trusted_router.routes.billing.create_payment_method_session", create)
+    response = client.post("/v1/billing/payment-methods/setup", headers=user_headers)
+    assert response.status_code == 201, response.text
+    for url, outcome in ((seen["success_url"], "success"), (seen["cancel_url"], "cancel")):
+        target = urlsplit(url)
+        assert (target.path, target.query) == ("/console/credits", f"payment_method={outcome}")

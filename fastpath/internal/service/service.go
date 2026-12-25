@@ -565,6 +565,9 @@ var spannerKeepaliveOption = grpc.WithKeepaliveParams
 // newEdge is edge.New; a test reads the edge's config through it.
 var newEdge = edge.New
 
+// newPending is auditor.NewPending; a test reads its config through it.
+var newPending = auditor.NewPending
+
 // SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
 // when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
 // else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
@@ -964,8 +967,14 @@ func (b storeBoots) Boot(ctx context.Context, kid string) (edge.Boot, bool, erro
 	if err != nil || !found {
 		return edge.Boot{}, false, err
 	}
-	return edge.Boot{Kid: boot.Kid, PublicKey: boot.PublicKey, Verified: boot.Verified, ImageDigest: boot.ImageDigest,
-		DeclaresUsageHeartbeat: boot.DeclaresUsageHeartbeat}, true, nil
+	return edge.Boot{
+		Kid:                       boot.Kid,
+		PublicKey:                 boot.PublicKey,
+		Verified:                  boot.Verified,
+		ImageDigest:               boot.ImageDigest,
+		DeclaresUsageHeartbeat:    boot.DeclaresUsageHeartbeat,
+		DeclaresMessagesHeartbeat: boot.DeclaresMessagesHeartbeat,
+	}, true, nil
 }
 
 // lifecycle starts a process's parts with start and runs them until ctx
@@ -1016,6 +1025,9 @@ type parts struct {
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
+	// members is the admission node's view of the membership, by which its
+	// auditor divides the pending work; nil in a process without admission.
+	members *ring.Watcher
 	// edgeStarted is the edge's PassTotalsStarted channel, set once the edge
 	// is made so start waits for its start lines before admission joins the
 	// ring.
@@ -1358,6 +1370,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		return err
 	}
 	p.stop(members.Stop)
+	p.members = members
 
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
@@ -1557,12 +1570,31 @@ func roles(cfg Config) []string {
 		out = append(out, ring.OwnerRole, "frontdoor")
 	}
 	if cfg.Auditor {
-		out = append(out, "auditor")
+		out = append(out, ring.AuditorRole)
 	}
 	if cfg.Edge.Address != "" {
 		out = append(out, "edge")
 	}
 	return out
+}
+
+// maxAuditorView is how old the view of the membership may be before an
+// auditor no longer leaves work to others by it, or three Ring intervals when
+// that is longer.
+const maxAuditorView = time.Minute
+
+// auditorRank is self's place for a lease among the live, serving auditors
+// members names. It is 0, so that self leaves nothing to the others, when the
+// view is older than maxAge.
+func auditorRank(members interface{ View() (ring.View, time.Time) }, self string, maxAge time.Duration,
+	since func(time.Time) time.Duration) func(leaseID string) int {
+	return func(leaseID string) int {
+		view, readAt := members.View()
+		if since(readAt) > maxAge {
+			return 0
+		}
+		return view.Rank(ring.AuditorRole, self, leaseID)
+	}
 }
 
 // auditor starts an auditor member: the runtime on the settle log's
@@ -1615,10 +1647,13 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
+	if p.members != nil {
+		pc.Rank = auditorRank(p.members, cfg.Address, max(maxAuditorView, 3*cfg.Ring), time.Since)
+	}
 	if cfg.WriteSettles {
 		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
 	}
-	pending, err := auditor.NewPending(pc)
+	pending, err := newPending(pc)
 	if err != nil {
 		return err
 	}

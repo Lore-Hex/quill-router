@@ -7,6 +7,7 @@ from typing import Any
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.spanner_races import run_threads
 from trusted_router.services import trust_recovery
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_gcp_counter_dml import release_credit
@@ -254,19 +255,15 @@ def test_stale_and_illegal_transitions_apply_no_money() -> None:
 
 def test_concurrent_replay_debits_once() -> None:
     store, database, workspace_id = _store_with_payment()
-    database._ready_barrier = threading.Barrier(2)
     results: list[str] = []
+    results_lock = threading.Lock()
 
     def apply() -> None:
-        results.append(store.record_adverse_trust_event(_adverse()).outcome)
+        outcome = store.record_adverse_trust_event(_adverse()).outcome
+        with results_lock:
+            results.append(outcome)
 
-    first = threading.Thread(target=apply)
-    second = threading.Thread(target=apply)
-    first.start()
-    second.start()
-    first.join(timeout=10)
-    second.join(timeout=10)
-    database._ready_barrier = None
+    run_threads([apply, apply], db=database)
 
     assert sorted(results) == ["applied", "replay"]
     assert _balance(database, workspace_id) == 500

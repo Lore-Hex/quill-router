@@ -407,9 +407,13 @@ func TestTheFenceIsKeptToTheMicrosecond(t *testing.T) {
 	}
 	// The largest settings §4.5's ratios allow under a week's grace.
 	cfg = testConfig()
-	cfg.Grace, cfg.Skew, cfg.PublishDeadline = MaxSetting, MaxSetting/8, MaxSetting/2
+	cfg.Grace, cfg.Skew, cfg.PublishDeadline = MaxSetting, MaxSkew, MaxSetting-3*MaxSkew
 	if _, err := New(shared, cfg); err != nil {
 		t.Fatalf("settings near a week are refused: %v", err)
+	}
+	cfg.Skew = MaxSkew + time.Microsecond
+	if _, err := New(shared, cfg); err == nil {
+		t.Fatal("a skew that a refill does not wait for is taken")
 	}
 }
 

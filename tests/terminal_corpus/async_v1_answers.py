@@ -4061,6 +4061,27 @@ def _verify_outbox_row_transition(
                     assert _strict_same(storage_gcp_settle_outbox._ts_str(post_row.get("next_attempt_at")), exp_next), (
                         *ctx, "outbox_mark next_attempt_at mismatch", exp_next, post_row.get("next_attempt_at"),
                     )
+                elif mark.park_seconds is not None:
+                    # storage_gcp_settle_outbox.py: park_seconds keeps pending without spending attempts.
+                    assert post_row.get("status") == "pending", (
+                        *ctx, "outbox_mark park_seconds must keep row pending", post_row.get("status"),
+                    )
+                    assert post_attempts == pre_attempts, (
+                        *ctx, "outbox_mark park_seconds must preserve attempts", pre_attempts, post_attempts,
+                    )
+                    exp_err = (mark.error or "drain failed")[:1000]
+                    assert _strict_same(post_row.get("last_error"), exp_err), (
+                        *ctx, "outbox_mark last_error mismatch", exp_err, post_row.get("last_error"),
+                    )
+                    post_updated = storage_gcp_settle_outbox._ts_str(post_row.get("updated_at"))
+                    assert post_updated is not None, (*ctx, "outbox_mark park_seconds missing updated_at")
+                    exp_next = (
+                        _parse_utc_iso(post_updated, context=(*ctx, "updated_at"))
+                        + dt.timedelta(seconds=mark.park_seconds)
+                    ).isoformat().replace("+00:00", "Z")
+                    assert _strict_same(storage_gcp_settle_outbox._ts_str(post_row.get("next_attempt_at")), exp_next), (
+                        *ctx, "outbox_mark next_attempt_at mismatch", exp_next, post_row.get("next_attempt_at"),
+                    )
                 else:
                     # storage_gcp_settle_outbox.py:915-935
                     exp_attempts = pre_attempts + 1
@@ -5137,6 +5158,7 @@ class _OutboxMarkCall:
     lease_owner: str | None = None
     check_lease_owner: bool = True
     target_key: tuple[str, str] | None = None
+    park_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -7061,6 +7083,7 @@ def _observe_money_bookings(
     def _wrapped_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
         done_flag = bool(kwargs.get("done", False))
         guard_zr = bool(kwargs.get("guard_zero_reap", False))
+        park_seconds = kwargs.get("park_seconds")
         mark_aid = args[0] if args else kwargs.get("authorization_id")
         mark_kind = args[1] if len(args) > 1 else kwargs.get("intent_kind")
         target_key = (str(mark_aid), str(mark_kind)) if (mark_aid is not None and mark_kind is not None) else None
@@ -7073,12 +7096,15 @@ def _observe_money_bookings(
             error=kwargs.get("error"),
             lease_owner=kwargs.get("lease_owner"),
             target_key=target_key,
+            park_seconds=None if park_seconds is None else int(park_seconds),
         )
         tracker = _OutboxCallTracker("outbox_mark", status_field="status", mark_call=mark_call)
         with _tls_attr("mark_iso", storage_gcp_settle_outbox._iso_now()), _tls_attr("outbox_call", tracker):
             res = orig_mark(self, *args, **kwargs)
         if done_flag:
             want: tuple[str, ...] = ("done",)
+        elif park_seconds is not None:
+            want = ("done", "pending") if guard_zr else ("pending",)
         elif guard_zr:
             want = ("done", "pending", "dead")
         else:

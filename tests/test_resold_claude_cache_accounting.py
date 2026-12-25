@@ -307,11 +307,11 @@ def test_normalized_prompt_accounting_reads_the_model_id() -> None:
     body = _settle_body(4, 8)
     for provider in ("amazon-bedrock", "google-vertex"):
         assert normalized_prompt_accounting(provider, body, model_id="anthropic/claude-x") == (4, 12, 8, 0)
-        assert normalized_prompt_accounting(provider, body, model_id="openai/gpt-oss-x") == (0, 4, 8, 0)
-        assert normalized_prompt_accounting(provider, body) == (0, 4, 8, 0)
+        assert normalized_prompt_accounting(provider, body, model_id="openai/gpt-oss-x") == (0, 4, 4, 0)
+        assert normalized_prompt_accounting(provider, body) == (0, 4, 4, 0)
     assert normalized_prompt_accounting("anthropic", body, model_id="anthropic/claude-x") == (4, 12, 8, 0)
     assert normalized_prompt_accounting("anthropic", body) == (4, 12, 8, 0)
-    assert normalized_prompt_accounting("together", body, model_id="anthropic/claude-x") == (0, 4, 8, 0)
+    assert normalized_prompt_accounting("together", body, model_id="anthropic/claude-x") == (0, 4, 4, 0)
     # A cache write counts the same way.
     assert normalized_prompt_accounting("amazon-bedrock", _settle_body(4, 8, 2), model_id="anthropic/claude-x") == (
         4, 14, 8, 2)
@@ -430,8 +430,8 @@ def _settle(client: TestClient, key: dict, model_id: str, provider: str) -> tupl
 # 4 uncached input tokens at $1/M, 8 cache reads at the published $0.10/M
 # and 1 output token at $5/M.
 EXCLUSIVE_COST = 4 + 1 + 5
-# The clamp: 0 uncached (4 - 8 < 0), 8 reads at $0.10/M, 1 output at $5/M.
-INCLUSIVE_COST = 0 + 1 + 5
+# Four reads at $0.10/M round to zero microdollars; one output at $5/M.
+INCLUSIVE_COST = 0 + 0 + 5
 
 
 @pytest.mark.parametrize("model_id,provider,upstream_id", [
@@ -452,21 +452,21 @@ def test_a_resold_claude_settle_bills_the_uncached_input_and_records_the_whole_p
     assert data["cost_microdollars"] == EXCLUSIVE_COST == 10
     assert generation.tokens_prompt == 4 + 8 == 12
     assert generation.cached_input_tokens == 8
-    # The slug-only reading, what the real path used to compute.
-    assert normalized_prompt_accounting(provider, _settle_body(4, 8)) == (0, 4, 8, 0)
-    assert INCLUSIVE_COST == 6
+    assert normalized_prompt_accounting(provider, _settle_body(4, 8)) == (0, 4, 4, 0)
+    assert INCLUSIVE_COST == 5
 
 
-def test_a_non_claude_bedrock_settle_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_non_claude_bedrock_cache_cannot_exceed_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     """amazon-bedrock serving another publisher's model relays an inclusive
     count: 4 input tokens with 8 cached clamp to 0 uncached and a 4-token
     prompt, as before."""
     _serve(monkeypatch, BEDROCK_OTHER, "amazon-bedrock", "openai.gpt-oss-120b")
     client, key = _client_and_key()
     data, generation = _settle(client, key, BEDROCK_OTHER, "amazon-bedrock")
-    assert data["cost_microdollars"] == INCLUSIVE_COST == 6
+    assert data["cost_microdollars"] == INCLUSIVE_COST == 5
+    assert data["cache_read_input_tokens"] == 4
     assert generation.tokens_prompt == 4
-    assert generation.cached_input_tokens == 8
+    assert generation.cached_input_tokens == 4
 
 
 def test_the_anthropic_slug_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3116,19 +3116,6 @@
       ],
       "default_effort": "high"
     },
-    "thinkingmachines/inkling-small": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "medium",
-        "low",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "high"
-    },
     "thinkingmachines/inkling-small:batch": {
       "mandatory": false,
       "default_enabled": true,

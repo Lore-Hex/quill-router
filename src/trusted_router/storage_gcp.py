@@ -276,6 +276,7 @@ from trusted_router.storage_models import (
     can_claim_topup_failure_notice,
     document_pause_causes,
     format_topup_failure_timestamp,
+    merge_gateway_boot,
     owner_workspace_record,
     shard_pause_causes,
     topup_failure_recipient_eligible,
@@ -4931,6 +4932,8 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             link: dict[str, Any] | None = None
             if payable_id:
@@ -5049,6 +5052,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             now = dt.datetime.now(dt.UTC).replace(microsecond=0)
             pt = self._param_types
             updated_rows = transaction.execute_update(
@@ -9004,25 +9009,7 @@ class SpannerStore(OperationalAnalyticsReads):
             existing = self._read_entity_tx(
                 transaction, GATEWAY_BOOT_KIND, record.kid, GatewayBoot
             )
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            merged = record
-            if existing is not None:
-                merged = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=record.image_digest or existing.image_digest,
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
-                )
+            merged = merge_gateway_boot(existing, record)
             self._write_entity_tx(transaction, GATEWAY_BOOT_KIND, record.kid, merged)
             return merged
 

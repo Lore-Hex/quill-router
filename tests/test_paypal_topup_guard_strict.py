@@ -756,7 +756,7 @@ def test_console_paypal_phone_guidance_before_checkout_and_after_refusal(
     before = STORE.get_credit_account(workspace.id)
     assert "data-paypal-phone hidden" in client.get("/console/credits").text
     response = client.post(
-        "/console/credits/checkout", data={"amount": "20", "payment_method": "paypal"},
+        "/console/credits/checkout", headers={"Origin": "http://testserver"}, data={"amount": "20", "payment_method": "paypal"},
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -797,6 +797,7 @@ def test_console_first_topup_with_paypal_points_to_card_checkout() -> None:
     client, _, _ = _console_client(prior_topup=False)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "20", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -810,6 +811,7 @@ def test_console_first_topup_with_a_card_is_unaffected() -> None:
     client, _, _ = _console_client(prior_topup=False)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "20", "payment_method": "auto"},
         follow_redirects=False,
     )
@@ -838,6 +840,103 @@ def test_console_capture_with_verified_payer_is_credited(monkeypatch: pytest.Mon
     assert response.status_code == 303
     assert response.headers["location"].startswith("/console/credits?checkout=success")
     assert calls[-1] == "POST /v2/checkout/orders/ORDER-APPROVED/capture"
+
+
+def _named_capture(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient, workspace_id: str
+) -> tuple[list[str], str]:
+    """Return from PayPal for `workspace_id`; the workspaces captured for, and where it led."""
+    seen: list[str] = []
+
+    def capture(*, order_id: str, workspace_id: str, settings: Settings) -> Any:
+        assert order_id == "ORDER-APPROVED"
+        seen.append(workspace_id)
+        return paypal_billing.PayPalCaptureResult(
+            order_id=order_id, capture_id="CAPTURE-1", workspace_id=workspace_id,
+            amount_microdollars=20_000_000, credited=True, status="COMPLETED",
+        )
+
+    monkeypatch.setattr(
+        "trusted_router.routes.console.credits.capture_paypal_order_for_workspace", capture
+    )
+    response = client.get(
+        "/console/credits/paypal/capture",
+        params={"token": "ORDER-APPROVED", "workspace": workspace_id},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    return seen, response.headers["location"]
+
+
+def _selected_workspace(client: TestClient) -> str:
+    context = STORE.session_auth_context(client.cookies["tr_session"], requested_workspace_id=None)
+    assert context is not None and context.session.workspace_id is not None
+    return context.session.workspace_id
+
+
+def test_console_capture_uses_the_workspace_that_started_the_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The browser may have another workspace selected when PayPal returns it."""
+    client, user, selected = _console_client(prior_topup=True)
+    started = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+    assert _selected_workspace(client) == selected.id
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert seen == [started.id]
+    assert location.startswith("/console/credits?checkout=success")
+    # Other tabs share this session, so their workspace must not change under
+    # them; the page says where the credit went instead.
+    assert _selected_workspace(client) == selected.id
+    elsewhere = "Your PayPal credit went to the workspace that started the payment"
+    assert elsewhere in client.get(location).text
+    # Reloaded after switching to that workspace, the credit is no longer elsewhere.
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], started.id) is not None
+    assert elsewhere not in client.get(location).text
+    # And the other way round: captured while selected, reloaded after switching away.
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert elsewhere not in client.get(location).text
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], selected.id) is not None
+    assert elsewhere in client.get(location).text
+
+
+def test_a_member_of_the_selected_workspace_still_sees_how_the_payment_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member's credits page has no billing controls, but the return can end there."""
+    client, user, started = _console_client(prior_topup=True)
+    owner = STORE.ensure_user("paypal-owner@example.com")
+    joined = STORE.create_workspace(owner_user_id=owner.id, name="Joined")
+    STORE.add_members(joined.id, [user.email], role="member")
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], joined.id) is not None
+
+    seen, location = _named_capture(monkeypatch, client, joined.id)
+    assert seen == []
+    page = client.get(location).text
+    assert "data-billing-manager-note" in page
+    assert "start the payment again if the credit is not there" in page
+
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert seen == [started.id]
+    assert "Your PayPal credit went to the workspace that started the payment" in client.get(location).text
+
+
+@pytest.mark.parametrize("role", ["none", "member"])
+def test_console_capture_refuses_a_workspace_the_user_cannot_manage(
+    monkeypatch: pytest.MonkeyPatch, role: str,
+) -> None:
+    client, user, selected = _console_client(prior_topup=True)
+    owner = STORE.ensure_user("paypal-owner@example.com")
+    foreign = STORE.create_workspace(owner_user_id=owner.id, name="Someone else's")
+    if role == "member":
+        STORE.add_members(foreign.id, [user.email], role="member")
+    seen, location = _named_capture(monkeypatch, client, foreign.id)
+    # Not tried for the selected workspace instead: that would use up its limits.
+    assert seen == []
+    assert location == "/console/credits?error=paypal_other_workspace"
+    assert _selected_workspace(client) == selected.id
+    page = client.get(location).text
+    assert "Sign in as the person who started it" in page
+    assert "start the payment again if the credit is not there" in page
 
 
 def test_api_capture_with_unverified_payer_never_captures(

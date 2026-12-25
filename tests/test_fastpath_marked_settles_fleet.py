@@ -44,7 +44,7 @@ RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
 # Nodes made while the repository's unit passes -write-settles, by name. A
 # change that adds a node while the unit passes the flag adds its name here; a
 # node made without the flag (including during rollback) is never listed here.
-WRITING_NODES = frozenset({"tr-fastpath-19", "tr-fastpath-20"})
+WRITING_NODES = frozenset({"tr-fastpath-21", "tr-fastpath-22"})
 _NODE_ENTRY = re.compile(r'^(?:"(tr-fastpath-\d+)"|(tr-fastpath-\d+))\s*=\s*\{[^{}]*\}(?:\s*(?:#|//).*)?$')
 _LIVE_CMDLINE_PREFIX = "sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline"
 # The flags that the unit passes before -write-settles, in its order. Each

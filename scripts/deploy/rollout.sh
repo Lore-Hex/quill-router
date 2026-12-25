@@ -540,6 +540,30 @@ for gate in "$NEW_SIGNUPS_ENABLED" "$WALLET_SIGNUP_ENABLED"; do
   case "$gate" in true|false) ;; *) echo "Invalid registration gate" >&2; exit 1 ;; esac
 done
 
+# Never collapse public traffic into the shared missing-header bucket. Check
+# both the normal and terminal backends before creating even a staged revision.
+LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
+for backend in "$LB_BACKEND_SERVICE" trusted-router-control-terminal-c1-backend; do
+  if ! gc compute backend-services describe "$backend" --global --format=json | python3 -c '
+import json, sys
+
+backend = json.load(sys.stdin)
+values = [
+    value.strip()
+    for header in backend.get("customRequestHeaders", [])
+    for name, _, value in [header.partition(":")]
+    if name.strip().casefold() == "x-trustedrouter-client-ip"
+]
+if (backend.get("loadBalancingScheme") != "EXTERNAL_MANAGED"
+        or backend.get("securityPolicy", "").split("/")[-1] != "trusted-router-legacy-edge"
+        or values != ["{client_ip_address}"]):
+    raise SystemExit("missing external load balancer, expected policy or client IP overwrite")
+'; then
+    echo "ERROR: cannot verify ingress limiter identity on ${backend}" >&2
+    exit 1
+  fi
+done
+
 ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
@@ -563,11 +587,11 @@ ENV_VARS=(
   "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
-  # The legacy backend does not yet receive a trusted, edge-overwritten client
-  # identity. The #714 process-local limiter would collapse all Internet users
-  # into one 240/min bucket. #712 removes this exception while installing each
-  # split service's edge identity and independent capacity policy.
-  "TR_RATE_LIMIT_ENABLED=false"
+  "TR_RATE_LIMIT_ENABLED=true"
+  "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header"
+  "TR_RATE_LIMIT_IP_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_KEY_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_INTERNAL_PER_WINDOW=12000"
   "TR_SETTLE_PER_KEY_INFLIGHT_LIMIT=16"
   # One workspace's synchronous authorizes, settles and refunds on its single
   # credit row take turns inside each process, settles first, instead of
@@ -1073,8 +1097,10 @@ ENV_VARS=(
   # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
-  # The way back is this one pin: name the R3 pilot set again (the operator
-  # workspace and the probe's, as this line read before 2026-11-10).
+  # The way back is this one pin: name the operator workspace here again. The
+  # R3 pilot set, as this line read before 2026-11-10, had the probe's too. That
+  # one is on the reserved list below since 2026-12-25, and the settings refuse
+  # to start with it here.
   "TR_ASYNC_SETTLE_PILOT_WORKSPACES="
   # Async settle takes no request the fast path takes (G15 section 4.5). With
   # the pilot set empty the rule is per request: Python's own answer to an
@@ -1096,7 +1122,7 @@ ENV_VARS=(
   # below), the edge answers a request it leases itself with no ticket,
   # but for the overlap list's, which pass to Python; with neither, every
   # such authorize passes to Python.
-  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,162e441a-5d13-414f-92bd-7c6cd805faa3"
   # Edge tickets (docs/design/fast-admission-e2-g15-async.md, the edge
   # tickets section): for the workspaces named here the edge answers the
   # async-v1 authorize itself and asks Python's sign-only route for the
@@ -1408,6 +1434,7 @@ deploy_one_region() {
       --timeout "${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}" \
       --network "${TR_CLOUD_RUN_NETWORK:-default}" \
       --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+      --network-tags tr-fastpath-client \
       --vpc-egress private-ranges-only \
       --set-env-vars "${SET_ENV_VARS}|TR_SERVING_REGION=${target}" \
       --update-secrets "$UPDATE_SECRETS" \
@@ -1637,7 +1664,6 @@ done
 # Idempotent: skip-if-exists on every step (NEG create, backend add).
 # Safe to re-run on every deploy.
 # ---------------------------------------------------------------------------
-LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
 LB_NEG_NAME="${LB_NEG_NAME:-trusted-router-control-neg}"
 
 attach_region_to_lb() {

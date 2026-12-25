@@ -202,8 +202,23 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # All nine alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 9
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 11
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
+
+
+def test_no_file_of_the_settle_log_can_go_while_a_refill_may_need_it() -> None:
+    """A refill reads files begun up to ten minutes before the lease's grant, and
+    takes a lease until 31 days after it (design section 4.8)."""
+    fastpath = _tf(FASTPATH)
+    bucket = _resource(fastpath, "google_storage_bucket", "fastpath_archive")
+    rule = re.search(
+        r'^  dynamic "retention_policy" \{\n    for_each = each\.key == "settle-log" \? \[1\] : \[\]\n'
+        r"    content \{\n      retention_period = (\d+) \* 24 \* 60 \* 60\n    \}\n  \}$",
+        bucket,
+        re.M,
+    )
+    assert rule and int(rule[1]) >= 32
+    assert _archive_retentions(fastpath)["settle-log"][1] == 31 * 24 * 60 * 60
 
 
 def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
@@ -270,7 +285,7 @@ def test_the_channels_are_read_not_managed() -> None:
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 8
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 10
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
@@ -328,11 +343,13 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
 
 
-def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> None:
+def test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven() -> None:
     """docs/design/fast-admission-terminals.md section 4.3, step 6: the record
     topic, the stager's subscription and the records archive's subscription
-    keep 31 days (2,678,400 s), while the settle log's three stay at seven
-    days (604,800 s) with fastpath_archive kept as one for_each resource."""
+    keep 31 days (2,678,400 s). So do the settle log's two subscriptions
+    (docs/design/fast-admission-and-batched-settlement.md section 4.8,
+    Retention), while its topic stays at seven (604,800 s). fastpath_archive
+    is one for_each resource."""
     fastpath = _tf(FASTPATH)
     assert sorted(re.findall(r'^resource "google_pubsub_topic" "(\w+)"', fastpath, re.M)) == [
         "fastpath_records",
@@ -350,20 +367,24 @@ def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> N
     assert "fastpath_settle_log" not in stager
     assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_settle_log")) == 604_800
     auditor = _resource(fastpath, "google_pubsub_subscription", "fastpath_auditor")
-    assert _retention_seconds(auditor) == 604_800
+    # Records that expire at the end of a lease's log leave no gap, so nothing would tell of their loss.
+    assert _retention_seconds(auditor) == 2_678_400
     assert _topic_expr(auditor) == "google_pubsub_topic.fastpath_settle_log.id"
     archives = _archive_retentions(fastpath)
     assert archives == {
-        "settle-log": ("google_pubsub_topic.fastpath_settle_log.id", 604_800),
+        "settle-log": ("google_pubsub_topic.fastpath_settle_log.id", 2_678_400),
         "records": ("google_pubsub_topic.fastpath_records.id", 2_678_400),
     }
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     sub_lag_intro = runbook[
         runbook.index("## Subscription lag\n") : runbook.index("### Record subscription lag at one hour\n")
     ]
-    assert "which\n  keeps it seven days" not in sub_lag_intro
-    assert "`settle-log-archive`" in sub_lag_intro and "seven days" in sub_lag_intro
-    assert "`records-archive`" in sub_lag_intro and "31 days" in sub_lag_intro
+    assert "seven days" not in sub_lag_intro
+    keeps = " ".join(sub_lag_intro.split())
+    assert (
+        "- `settle-log-archive`, `records-archive`: the archives are not being written. Nothing is lost while a "
+        "message is in its subscription: these two, `auditor` and `stager` each keep unacknowledged messages 31 days."
+    ) in keeps
 
 
 def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:

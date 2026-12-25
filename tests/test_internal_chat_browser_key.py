@@ -235,7 +235,8 @@ def test_issue_chat_browser_key_secure_flag_in_production() -> None:
     # doesn't need a real Spanner. We exercise just the cookie-shape
     # behavior.
     app = create_app(prod_settings, init_observability=False, configure_store_arg=False)
-    client = TestClient(app)
+    origin = f"https://{configured_control_domains(prod_settings)[0]}"
+    client = TestClient(app, base_url=origin)
     # Build a session against the in-memory store
     user = STORE.ensure_user("chat-browser-prod-test@example.com")
     raw_token, _ = STORE.create_auth_session(
@@ -246,8 +247,7 @@ def test_issue_chat_browser_key_secure_flag_in_production() -> None:
         state="active",
     )
     client.cookies.set("tr_session", raw_token)
-    # Production compares against the control-plane origin, not the Host.
-    origin = f"https://{configured_control_domains(prod_settings)[0]}"
+    # Production requires the configured origin to match the request host.
     resp = client.post("/internal/chat/issue-browser-key", headers={"origin": origin})
     assert resp.status_code == 200, resp.text
     set_cookie = resp.headers.get("set-cookie", "")

@@ -23,6 +23,7 @@ from trusted_router.provider_contracts import (
     PEANUT_NATIVE,
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
+    TINFOIL_DECISIONS,
 )
 
 
@@ -104,6 +105,8 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil", "qwen-embed-text"): True,
     ("tinfoil", "qwen/qwen3-tts", "qwen3-tts"): False,
     ("tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"): False,
+    # QCP #1221: separate decision-only registry. No BYOK or auction grants.
+    **{("tinfoil", mid, mid.removeprefix("tinfoil/")): False for mid in TINFOIL_DECISIONS},
     ("tinfoil", "z-ai/glm-5.3", "glm-5-3"): True,
 }
 

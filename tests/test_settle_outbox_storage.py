@@ -509,3 +509,69 @@ def test_expired_lease_with_stale_owner_is_stolen_and_stale_worker_fenced() -> N
         ob.mark("gwa-crash", "settle", done=True, lease_owner=job_b.lease_owner)
         == "done"
     )
+
+
+def test_mark_with_park_seconds_keeps_the_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """And puts back a row whose inputs changed as any other mark does."""
+    from trusted_router import storage_gcp_settle_outbox as mod
+
+    store, db = make_fake_store()
+    ob = _outbox(store)
+    monkeypatch.setattr(mod, "_iso_now", lambda: "2026-10-06T04:00:00Z")
+
+    ob.enqueue(_row("gwa-park-mark"))
+    db.settle_outbox[("gwa-park-mark", "settle")]["attempts"] = 7
+    [job] = ob.claim(lease_seconds=300)
+    assert job.lease_owner is not None
+
+    with pytest.raises(ValueError, match="parked"):
+        ob.mark("gwa-park-mark", "settle", done=True, lease_owner=job.lease_owner, park_seconds=300)
+    with pytest.raises(ValueError, match="parked"):
+        ob.mark(
+            "gwa-park-mark", "settle", done=False, force_dead=True,
+            lease_owner=job.lease_owner, park_seconds=300,
+        )
+
+    status = ob.mark(
+        "gwa-park-mark",
+        "settle",
+        done=False,
+        error="fast path undecided for over three hours",
+        lease_owner=job.lease_owner,
+        expected_intent_inputs=mod.frozen_intent_inputs(job),
+        park_seconds=300,
+    )
+    assert status == "pending"
+    live = ob.get("gwa-park-mark", "settle")
+    assert live is not None
+    assert live.status == "pending"
+    assert live.attempts == 7
+    assert live.lease_owner is None
+    assert live.leased_until is None
+    assert live.last_error == "fast path undecided for over three hours"
+    assert live.next_attempt_at == "2026-10-06T04:05:00Z"
+
+    # Superseded frozen inputs release as 'pending' and preserve the live note.
+    db.settle_outbox[("gwa-park-mark", "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    [job_b] = ob.claim(lease_seconds=300)
+    assert job_b.lease_owner is not None
+    db.settle_outbox[("gwa-park-mark", "settle")]["last_error"] = "replacement note"
+    superseded_status = ob.mark(
+        "gwa-park-mark",
+        "settle",
+        done=False,
+        error="fast path undecided for over three hours",
+        lease_owner=job_b.lease_owner,
+        expected_intent_inputs=("stale",),
+        park_seconds=300,
+    )
+    assert superseded_status == "pending"
+    after = ob.get("gwa-park-mark", "settle")
+    assert after is not None
+    assert after.status == "pending"
+    assert after.attempts == 7
+    assert after.lease_owner is None
+    assert after.last_error == "replacement note"
+    assert after.next_attempt_at == "2020-01-01T00:00:00Z"

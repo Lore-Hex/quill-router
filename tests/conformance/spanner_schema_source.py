@@ -665,6 +665,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     creates: dict[str, str] = {}
     indexes: dict[str, str] = {}
     additions: dict[tuple[str, str], str] = {}
+    defaults: dict[tuple[str, str], str] = {}
     policies: dict[str, str] = {}
     commit_columns: set[tuple[str, str]] = set()
     retired_indexes: set[str] = set()
@@ -722,6 +723,11 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             table, column, definition = match.groups()
             consume(match)
             additions[table, column] = definition.replace(r"\$", "$")
+        for match in re.finditer(r'"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT ([^"]+)"', source):
+            table, column, default_expr = match.groups()
+            consume(match)
+            assert_no_shell_variables(default_expr, location(match))
+            defaults[table, column] = " ".join(default_expr.split())
         policy_calls = list(re.finditer(r'(?m)^\s*ensure_policy (\w+)\s*$', source))
         assert len(policy_calls) == calls.count("ensure_policy"), f"unparsed ensure_policy call in {path}"
         for match in policy_calls:
@@ -785,6 +791,12 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         # Fresh CREATE wins over additive nullable rolling-upgrade definitions.
         if not re.search(rf"(?:\(|,)\s*{column}\s", creates[table]):
             result.append(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    for (table, column), default_expr in defaults.items():
+        assert table in creates, f"missing default table {table}"
+        assert (table, column) in additions or re.search(rf"(?:\(|,)\s*{column}\s", creates[table]), (
+            f"missing default column {table}.{column}"
+        )
+        result.append(f"ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {default_expr}")
     for table, column in sorted(commit_columns):
         assert table in creates, f"missing commit timestamp table {table}"
         already_set = re.search(rf"\b{column} TIMESTAMP OPTIONS \(allow_commit_timestamp\s*=\s*true\)", creates[table])

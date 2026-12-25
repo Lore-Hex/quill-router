@@ -136,9 +136,9 @@ class LeaseRecordedOutcome(str):
 class LeasedUndecidedExpiredOutcome(str):
     """ERROR from an aged leased intent undecided past the three-hour limit.
 
-    Resolvers pass this outcome to mark() with the zero-reap guard so a
-    competing zero-reap refund committing before mark() commits cannot turn
-    the row dead with unrecorded generation state."""
+    Resolvers pass this outcome to mark() with the zero-reap guard, so a
+    competing zero-reap refund that commits first is reconciled. A row that is
+    still open stays pending and spends no attempt."""
 
 
 class ApplyOutcome:
@@ -171,8 +171,10 @@ class ApplyOutcome:
 # The fast path decides a terminal by the time its lease closes. After an
 # owner crash that is the lease's expiry, the hold's longest life (2h20m) and
 # the grace (fastpath/internal/service/service.go, Defaults), so three hours
-# covers it; an intent undecided past that spends its attempts as today,
-# toward dead and its alert.
+# covers it. An intent undecided past that spends no attempt either, but it has
+# another note, and its age counts from its creation. One with no readable
+# creation time, which no alert on ages reports, spends its attempts, toward
+# dead and its alert.
 _LEASED_UNDECIDED_MAX_AGE_SECONDS = 3 * 3600
 
 
@@ -197,6 +199,10 @@ def normalized_prompt_accounting(
             uncached_input = input_tokens
             total_input = input_tokens + cache_read + cache_creation
         else:
+            # Cache reads and writes partition an inclusive prompt. Preserve
+            # reads first and never charge a write for the same token.
+            cache_read = min(input_tokens, cache_read)
+            cache_creation = min(input_tokens - cache_read, cache_creation)
             uncached_input = max(input_tokens - cache_read - cache_creation, 0)
             total_input = input_tokens
     else:
@@ -732,7 +738,8 @@ def _provider_slug_from_endpoint_id(endpoint_id: str | None) -> str:
 
 def _row_age_seconds(row: SettleOutboxRow) -> float | None:
     """How long ago the intent was enqueued; None for a row with no readable
-    creation time, which is then treated as aged."""
+    creation time, or one that no row can have (at the epoch or before it), which
+    is then treated as aged."""
     if not row.created_at:
         return None
     try:
@@ -741,6 +748,8 @@ def _row_age_seconds(row: SettleOutboxRow) -> float | None:
         return None
     if created.tzinfo is None:
         created = created.replace(tzinfo=dt.UTC)
+    if created.timestamp() <= 0:
+        return None
     return (dt.datetime.now(dt.UTC) - created).total_seconds()
 
 
@@ -767,6 +776,12 @@ def _apply_leased(
 
     if auth.settled:
         return _leased_ended_already(auth, success=success)
+    # The first terminal that a lease records decides the charge, so an unmarked
+    # row's is asked as a marked one's is (apply_frozen_settle), with the charge the
+    # intent has now. One that is already on its way cannot be called back: if a
+    # delivery corrects the charge meanwhile, what the lease recorded first stands.
+    if auth.lease_mark is None and (stale := _superseded(row, held=True)) is not None:
+        return stale
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
     marked = auth.lease_mark is not None

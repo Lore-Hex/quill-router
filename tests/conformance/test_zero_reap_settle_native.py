@@ -26,6 +26,7 @@ from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import emulator_store
 from tests.zero_reap_read_trace import FROZEN_INTENT_INPUT_FIELDS, FROZEN_INTENT_INVALID_INPUTS
+from trusted_router import storage_gcp_settle_outbox
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle_handler, settle_outbox_drain
@@ -6398,7 +6399,7 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
     """Native check (round 15 must-fix 1): _resolve_row with
     LeasedUndecidedExpiredOutcome checks tr_gateway_authorization inside mark()'s
     transaction, releasing an unrecorded zero-reap settle to pending, marking an
-    already-recorded one done, and keeping the dead transition when still open."""
+    already-recorded one done, and keeping an open row pending with its attempts."""
     from tests.test_async_settle_ticket import settings as async_settings
     from trusted_router.services.settle_outbox_apply import (
         ApplyOutcome,
@@ -6454,12 +6455,14 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
             alerts: list[Any] = []
             monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
 
-            settle_outbox_drain._resolve_row(
-                outbox,
-                claimed,
-                LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR),
-                error_note=None,
-            )
+            with monkeypatch.context() as at:
+                at.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: "2026-10-06T04:00:00Z")
+                settle_outbox_drain._resolve_row(
+                    outbox,
+                    claimed,
+                    LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR),
+                    error_note=None,
+                )
 
             live = outbox.get(auth.id, "settle")
             assert live is not None
@@ -6482,10 +6485,11 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
                 assert live.settle_body is None
                 _native_assert_recorded_tokens(database, store, auth, output_tokens=40, expect_done=True)
             else:
-                assert len(alerts) == 1
-                assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
-                assert live.status == "dead"
-                assert live.attempts == 8
+                assert alerts == []
+                assert (live.status, live.attempts, live.lease_owner) == ("pending", 7, None)
+                assert live.last_error == "fast path undecided for over three hours"
+                assert live.settle_body is not None
+                assert (live.updated_at, live.next_attempt_at) == ("2026-10-06T04:00:00Z", "2026-10-06T04:05:00Z")
                 assert _table_counts(database, expected_gid, bench_id) == (0, 0, 0)
         finally:
             _native_cleanup_outbox(database, auth.id)

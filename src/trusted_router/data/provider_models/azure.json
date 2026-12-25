@@ -4,8 +4,58 @@
   "source": "https://management.azure.com/providers/Microsoft.CognitiveServices/locations/eastus2/models",
   "pricing_source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Foundry%20Models%27%20and%20armRegionName%20eq%20%27eastus2%27",
   "price_scale": "microdollars_per_million",
-  "model_count": 11,
+  "model_count": 13,
   "models": [
+    {
+      "id": "anthropic/claude-opus-5.6",
+      "upstream_id": "claude-opus-5-6",
+      "display_name": "claude-opus-5-6",
+      "title": "claude-opus-5-6",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "status": 1,
+      "routable": true,
+      "azure_model_name": "claude-opus-5-6",
+      "azure_model_version": "1",
+      "azure_model_format": "Anthropic",
+      "azure_deployment_sku": "GlobalStandard",
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "id": "anthropic/claude-sonnet-5.6",
+      "upstream_id": "claude-sonnet-5-6",
+      "display_name": "claude-sonnet-5-6",
+      "title": "claude-sonnet-5-6",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "status": 1,
+      "routable": true,
+      "azure_model_name": "claude-sonnet-5-6",
+      "azure_model_version": "2",
+      "azure_model_format": "Anthropic",
+      "azure_deployment_sku": "GlobalStandard",
+      "cached_input_token_price_per_m": 100000
+    },
     {
       "id": "microsoft/microsoft-decision-1",
       "upstream_id": "tr-decision-1",
@@ -282,5 +332,5 @@
       "azure_deployment_sku": "GlobalStandard"
     }
   ],
-  "generated_at": "2026-12-24T09:46:17Z"
+  "generated_at": "2026-12-25T06:36:40Z"
 }

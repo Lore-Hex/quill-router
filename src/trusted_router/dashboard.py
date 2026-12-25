@@ -184,6 +184,7 @@ from trusted_router.provider_contracts import (
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
+    TINFOIL_DECISIONS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -399,6 +400,12 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/hipaa-llm-api",
     "/llm-zero-data-retention",
     "/claude-api-privacy",
+    "/verify-ai-model",
+    "/llm-model-substitution",
+    "/confidential-inference-verification",
+    "/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry",
+    "/multi-cloud-llm-api",
+    "/bedrock-throttling-quota-guide",
     "/litellm-alternative",
     "/portkey-alternative",
     "/confidential-computing-llm",
@@ -2341,6 +2348,132 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "not just a contract clause. Multi-provider routing with the same posture."
         ),
     ),
+    "verify-ai-model": PublicPage(
+        template="public/verify_ai_model.html",
+        title="How to Verify Which AI Model Your API Is Serving",
+        description=(
+            "Verify an LLM API with provider pinning, model precision evidence, signed receipts and confidential-compute attestation. A practical TrustedRouter checklist."
+        ),
+        faq_items=(
+            (
+                "Can I identify an AI model by asking it its name?",
+                "No. A generated self-description is not authenticated evidence. Record the endpoint and route, inspect configuration evidence, and verify relevant attestations and signed records.",
+            ),
+            (
+                "Does a signed receipt prove the exact model weights?",
+                "It authenticates the gateway record and request/response integrity. Exact upstream weights require additional evidence that binds and enforces the model artifacts in the attested inference workload.",
+            ),
+            (
+                "How does TrustedRouter help verify a model API?",
+                "It provides explicit provider routing, published precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
+            ),
+        ),
+    ),
+    "llm-model-substitution": PublicPage(
+        template="public/llm_model_substitution.html",
+        title="LLM Model Substitution: How to Evaluate an AI API",
+        description=(
+            "Understand model substitution, shadow API research and legitimate deployment changes. Learn how to evaluate providers with route controls and verifiable evidence."
+        ),
+        faq_items=(
+            (
+                "What is LLM model substitution?",
+                "It is serving a different model or deployment from the one represented to a buyer. Disclosed routing, version updates and quantization should be distinguished from undisclosed substitution.",
+            ),
+            (
+                "Do different outputs prove that an API is serving a fake model?",
+                "No. Sampling, prompts, quantization, tools and serving settings can all change outputs. Repeated controlled tests can reveal differences but do not alone authenticate the weights.",
+            ),
+            (
+                "Are third-party AI APIs inherently untrustworthy?",
+                "No. Evaluate the individual route, disclosures and verification evidence. Research about sampled shadow APIs should not be generalized to every hosting provider or aggregator.",
+            ),
+        ),
+    ),
+    "confidential-inference-verification": PublicPage(
+        template="public/confidential_inference_verification.html",
+        title="Confidential Inference Verification: Attestation and Model Identity",
+        description=(
+            "Learn what confidential computing proves about AI inference. Check workload attestation, model artifact binding, encrypted channels and signed response receipts."
+        ),
+        faq_items=(
+            (
+                "Does confidential computing prove which AI model is running?",
+                "Only when the verification design also binds and enforces the expected model artifacts in the measured serving workload. Hardware or gateway attestation alone does not prove arbitrary upstream weights.",
+            ),
+            (
+                "What is the difference between a receipt and attestation?",
+                "Attestation provides evidence about a measured execution environment. A signed inference receipt authenticates a request-specific gateway record. Both require verification, and neither should be given a broader scope than its claims.",
+            ),
+            (
+                "Is TrustedRouter precision metadata runtime-verified?",
+                "No. Each record is a dated description marked runtime_verified: false. Some rest on the provider's published serving code, others only on the provider's declaration. Use the sources, evidence type and review date alongside the route-specific attestation evidence.",
+            ),
+        ),
+    ),
+    "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry": PublicPage(
+        template="public/cloud_inference_hub.html",
+        title="Bedrock vs Vertex AI vs Azure AI Foundry: How to Choose",
+        description=(
+            "Compare Amazon Bedrock, Google Vertex AI and Microsoft Foundry by capacity, pricing, deployment and portability. See where TrustedRouter adds independent provider choice."
+        ),
+        faq_items=(
+            (
+                "Which cloud AI platform is best?",
+                "Choose by workload: model quality, available capacity, governance, existing cloud integrations and total cost. TrustedRouter can add eligible provider routes alongside your current cloud rather than replacing its whole platform.",
+            ),
+            (
+                "Are catalog counts directly comparable?",
+                "No. A model catalog can contain hosted APIs, deployments you operate and multiple versions. Compare the exact running route, capacity and terms needed for your workload.",
+            ),
+            (
+                "Can I use TrustedRouter alongside all three clouds?",
+                "You can keep existing cloud integrations and use TrustedRouter for supported inference workloads. Check each model route and your procurement, privacy and jurisdiction requirements before shifting traffic.",
+            ),
+        ),
+    ),
+    "multi-cloud-llm-api": PublicPage(
+        template="public/multi_cloud_llm_api.html",
+        title="Multi-Cloud LLM API: Inference Without One-Cloud Dependence",
+        description=(
+            "Build a portable LLM inference workflow with TrustedRouter. Compare eligible providers, enforce privacy filters and test failover without replacing your cloud platform."
+        ),
+        faq_items=(
+            (
+                "Does an OpenAI-compatible API eliminate vendor lock-in?",
+                "It reduces request-format integration work but does not eliminate model-specific behavior, cloud integrations or commercial commitments. Test tools, outputs and fallback routes before migration.",
+            ),
+            (
+                "Can fallback change the model?",
+                "It depends on the route and request configuration. Separate same-model provider fallback from different-model fallback, and evaluate substitute models before using them in production.",
+            ),
+            (
+                "What should remain fixed during failover?",
+                "Privacy, jurisdiction, model capabilities, price limits and the overall request deadline should remain explicit. Do not loosen hard requirements merely to obtain a response.",
+            ),
+        ),
+    ),
+    "bedrock-throttling-quota-guide": PublicPage(
+        template="public/bedrock_quota_guide.html",
+        title="Bedrock Throttling and Quotas: Diagnose 429s and Add Capacity",
+        description=(
+            "Troubleshoot Amazon Bedrock throttling with quota checks, bounded retries and inference profiles. Evaluate TrustedRouter for approved overflow workloads."
+        ),
+        faq_items=(
+            (
+                "Does a Bedrock 429 always mean AWS has no GPUs?",
+                "No. Diagnose the exact error, account quota, inference profile and traffic pattern. Throttling can reflect a limit or burst rather than a universal shortage of capacity.",
+            ),
+            (
+                "Should I enable cross-region inference first?",
+                "Evaluate it for supported models after checking permissions and processing-boundary requirements. It expands eligible AWS Regions; it is different from routing to an independent provider.",
+            ),
+            (
+                "Can TrustedRouter bypass my AWS quotas?",
+                "No. It can serve an approved workload through a separate eligible provider route. That does not change AWS account limits and depends on model compatibility and available capacity.",
+            ),
+        ),
+    ),
     "claude-api-privacy": PublicPage(
         template="public/seo_claude_api_privacy.html",
         og_card="claude-api-privacy.png",
@@ -2870,7 +3003,7 @@ _POOL_DOCS_PAGE = PublicPage(
     title="Pool: Batch Inference at Auction Prices",
     description=(
         "Send a batch with a capability grade, highest price and deadline. "
-        "Pool runs it when the minute auction meets your limit, or at once "
+        "Pool can run it when the minute auction meets your limit, or at once "
         "with Pool Instant."
     ),
 )
@@ -3866,7 +3999,8 @@ def _json_ld_graph(settings: Settings, *nodes: dict[str, object] | None) -> str:
     else:
         graph = [_organization_node(settings), *graph]
     payload = {"@context": "https://schema.org", "@graph": graph}
-    return json.dumps(payload, separators=(",", ":"))
+    # The HTML parser recognizes an end tag even inside a JSON string.
+    return json.dumps(payload, separators=(",", ":")).replace("<", "\\u003c")
 
 
 def _breadcrumb_node(settings: Settings, crumbs: Sequence[tuple[str, str]]) -> dict[str, object]:
@@ -4167,6 +4301,7 @@ def public_page_html(
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
+            else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
             else _green_tokens_context() if page_key == "green-tokens"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
@@ -5655,16 +5790,62 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     )
 
 
-def public_ultrafast_html(settings: Settings) -> str:
+def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
+    tier = endpoint_privacy_tier(endpoint)
+    if tier == PRIVACY_TIER_TRUSTED:
+        return "Trusted"
+    if tier >= PRIVACY_TIER_CONFIDENTIAL:
+        return "Confidential"
+    return "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
+
+
+def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> str:
+    from trusted_router.synthetic import fast_routes
     from trusted_router.synthetic.long_output import (
         MIN_STREAM_MS,
         MIN_STREAM_TOKENS,
+        ROUTES,
         published_results,
     )
+    from trusted_router.synthetic.long_rounds import TARGET, Sample, public_samples, roster
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
-    rows = published_results()
+    recent = public_samples() if settings.environment == "production" and metric != "archive" else []
+    generation = bool(recent) and metric == "generation"
+    rows = published_results(recent or None, generation=generation)
+    if recent:
+        history = [Sample.model_validate(s) for s in recent if s["outcome"] != "pending"]
+        active = set(roster(history, fast_routes.text_pool(), [], None))
+        for row in rows:
+            pair = row["provider"], row["model"]
+            if pair not in active:
+                trial = pair not in ROUTES and len(row["samples"]) < fast_routes.TRIAL_SAMPLES
+                row["inactive"] = "Trial in progress" if trial else "Outside rotation"
+                row["stream_median"] = None
+    # Some historical catalog labels omit the size or revision being compared.
+    labels = {
+        "cerebras/gpt-oss-120b": "GPT-OSS 120B",
+        "openai/gpt-oss-120b-ultra": "GPT-OSS 120B Ultra",
+        "google/gemma-4-31b-it-ultra": "Gemma 4 31B IT Ultra",
+        "deepseek/deepseek-v4.1-flash-1214-ultra-chat": "DeepSeek V4.1 Flash 1214 Ultra Chat",
+        "deepseek/deepseek-v4.1-flash-1214-ultra": "DeepSeek V4.1 Flash 1214 Ultra",
+        "deepseek/deepseek-v4.1-flash-1214-ultrafast": "DeepSeek V4.1 Flash 1214 Ultra-fast",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
+    }
+    for row in rows:
+        model = MODELS.get(row["model"])
+        name = _hero_model_name(model).removesuffix(" on Fireworks") if model else row["model"]
+        row["display_name"] = labels.get(row["model"], name)
+        # Historical measurements can outlive the exact Credits endpoint.
+        if model and row["href"]:
+            endpoint = next((
+                ep for ep in _credits_endpoints(endpoints_for_model(model.id))
+                if ep.provider == row["provider"] and ep.catalog_is_current()
+            ), None)
+            if endpoint:
+                row["privacy"] = _speed_route_privacy(endpoint)
+    ranked = [row for row in rows if row["stream_median"] is not None]
     samples = [sample for row in rows for sample in row["samples"]]
     days = sorted({sample["started"][:10] for sample in samples})
     description = (
@@ -5675,15 +5856,12 @@ def public_ultrafast_html(settings: Settings) -> str:
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
-        page_kind="ultrafast-leaderboard", rows=rows, days=days,
+        page_kind="ultrafast-leaderboard", rows=ranked, days=days,
+        metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
+        rotation_limit=fast_routes.ACTIVE_LIMIT, min_rate=fast_routes.MIN_RATE,
+        unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
         streams=sum(row["stream_count"] for row in rows),
-        ranked=sum(row["stream_median"] is not None for row in rows),
-        finished=sum(row["count"] for row in rows),
-        no_text=sum(s["outcome"] == "no_text" for s in samples),
-        limited=sum(s["outcome"] in {"capped", "no_text"} for s in samples),
-        short=sum(s["outcome"] == "short" for s in samples),
-        timed_out=sum(s["outcome"] == "timeout" for s in samples),
         json_ld_blob=_json_ld_graph(
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
@@ -6846,15 +7024,9 @@ def _latency_ranking(settings: Settings) -> dict[str, Any]:
                 or sample.get("sample_count", 0) < 10
             ):
                 continue
-            tier = endpoint_privacy_tier(endpoint)
-            privacy = (
-                "Trusted" if tier == PRIVACY_TIER_TRUSTED else
-                "Confidential" if tier >= PRIVACY_TIER_CONFIDENTIAL else
-                "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
-            )
             rows.append({
                 "id": model_id, "name": _hero_model_name(model), "slug": slug,
-                "provider": PROVIDERS[slug].name, "privacy": privacy,
+                "provider": PROVIDERS[slug].name, "privacy": _speed_route_privacy(endpoint),
                 "input": _short_dollars(endpoint.prompt_price_microdollars_per_million_tokens, digits=3),
                 "output": _short_dollars(endpoint.completion_price_microdollars_per_million_tokens, digits=3),
                 "ttft": ttft, "p95": sample.get("p95_ttft_ms"), "samples": sample["ttft_sample_count"],
@@ -7435,7 +7607,10 @@ def _llms_common_objections(domain: str) -> list[str]:
         "the upstream still processes content under its route terms; "
         f"[data visibility and retention]({data}) explains provider.only and provider.min_privacy "
         "restrictions that fail closed, region controls, and Batch's separate encrypted "
-        "retention boundary.",
+        "retention boundary. "
+        f"[Trace a request: provider, route, and charge](https://{domain}/docs#request-audit) "
+        "shows how to look up the gateway request ID, read the billing outcome, and use "
+        "the generation ID to confirm the provider and BYOK status without retrieving content.",
         "- C. Pin one provider with provider.only and provider.allow_fallbacks: false; the "
         "same key supports chat, embeddings, transcription, Batch, and video. "
         "Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
@@ -7817,9 +7992,17 @@ class _ModelPublisher:
         return self.provider.slug if self.provider is not None else None
 
 
+def _sells_only_decisions(model: Model | None) -> bool:
+    """A decision's $0 output is its price. A chat model's may be a missing one."""
+    return model is not None and model.supports_decide and not model.supports_chat
+
+
 def _model_publisher(model: Model) -> _ModelPublisher:
     if model.id == PEANUT_ID:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
+    if model.id in TINFOIL_DECISIONS:
+        # Tinfoil's alias for somebody else's published checkpoint.
+        return _ModelPublisher(TINFOIL_DECISIONS[model.id].split("/", 1)[0])
     author = model.id.split("/", 1)[0]
     key = author.lower()
     if key in AUTHORS_NAMING_NO_MAKER:
@@ -8505,7 +8688,8 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+            include_zero=_sells_only_decisions(model)
+            or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
             format_money_precise(model.minimum_charge_microdollars)
@@ -9084,7 +9268,9 @@ def _model_route_evidence(
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
-                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+                # A decision's output is often free: its $0 is a price, not a gap.
+                include_zero=_sells_only_decisions(model)
+                or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
             else None
@@ -9931,6 +10117,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     or media
                     or model.supports_embeddings
                     or model.supports_rerank
+                    or (model.supports_decide and not model.supports_chat)
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
@@ -10043,7 +10230,13 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             if model.supports_rerank else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
-            f"Output tokens billed separately at the endpoint's published rate."
+            + (
+                "Output tokens are free."
+                if _sells_only_decisions(model)
+                and endpoints
+                and not any(ep.completion_price_microdollars_per_million_tokens for ep in endpoints)
+                else "Output tokens billed separately at the endpoint's published rate."
+            )
         ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),
         "url": site_url,
         "serviceType": "AI model routing API",
@@ -10079,7 +10272,10 @@ def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> lis
         free_output = (
             value == 0
             and attr == "completion_price_microdollars_per_million_tokens"
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            and (
+                (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+                or _sells_only_decisions(MODELS.get(endpoint.model_id))
+            )
         )
         if value > 0 or free_output or (
             value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS

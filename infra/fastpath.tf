@@ -808,7 +808,15 @@ locals {
   #   The nodes, one at a time with the other serving, then the load generator
   #   ("Taking a pinned release"). The way back is a9ddb48ee, in the same order;
   #   a counted day of a comparison begins again after either.
-  fastpath_release        = "867e922096ef83281fe4473e1e0e91b4fad0bed6"
+  # ca3bb5398 (#3897): pass conflicting output limits to the router for
+  # rejection before admission. Includes #3895's Messages capability bit.
+  # No flag or traffic weights change; drain and verify one node at a time.
+  # The way back is 867e92209, one node at a time in either order.
+  # 1c3331c58 (#3911): a lease's commit that has no winner stores no pack, where
+  #   it stored an empty one. The nodes take it as 21 and 22 take the places of 19
+  #   and 20 (below); then the load generator. No flag, policy member,
+  #   permission or table is new. The way back is ca3bb5398, on any node.
+  fastpath_release        = "1c3331c58eef0111d8deb654e00b7c40e96c1ff8"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -826,6 +834,14 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "1c3331c58eef0111d8deb654e00b7c40e96c1ff8" = {
+      fastpath   = "98dfa6c06e85c1c4869af6cce6d7ec59574e555f5381bf9ba5fb1bad513cb853"
+      sha256sums = "b25ee6b09de612404bec8cd225fb94add46057425969f7deed4a61f723969ef9"
+    }
+    "ca3bb5398da6fa77787db78181d6a58e568e6fb5" = {
+      fastpath   = "f4c45b03696d441e84a332805317fdb075627fb25be4b48604967f67c07cfb86"
+      sha256sums = "9f342c938a0075c78e931bd000d3146689ca81f961bb0f8ee746d788afd011dc"
+    }
     "867e922096ef83281fe4473e1e0e91b4fad0bed6" = {
       fastpath   = "566cfed7854070bef2bc1d6a9d053afc98546f18dae28f5a530e4b97c5e4b3df"
       sha256sums = "da21fde838e2ef9ed10773b9f253d051acf9cd46801b8a451fe8a6fddb2b4e4b"
@@ -1171,14 +1187,17 @@ resource "google_pubsub_topic" "fastpath_records" {
 
 # The auditor's ordered subscription to the settle log. The ack deadline is
 # the one the service's tests give it; the client extends it while a
-# message is in hand.
+# message is in hand. It keeps an unacknowledged message 31 days, Pub/Sub's
+# most: a record that expired at the end of a lease's log would leave no gap,
+# and its charge could be lost unseen
+# (docs/design/fast-admission-and-batched-settlement.md section 4.8, Retention).
 resource "google_pubsub_subscription" "fastpath_auditor" {
   project                    = local.gcp_project_id
   name                       = "auditor"
   topic                      = google_pubsub_topic.fastpath_settle_log.id
   enable_message_ordering    = true
   ack_deadline_seconds       = 10
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   expiration_policy {
     ttl = "" # never expires for want of subscribers
@@ -1218,6 +1237,17 @@ resource "google_storage_bucket" "fastpath_archive" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
 
+  # Nobody deletes or replaces a file of the settle log in its first 35 days:
+  # longer than a lease can still be refilled (31 days, design section 4.8). A
+  # refill cannot see that a file is gone. Google's docs of its Cloud Storage
+  # subscriptions say that they write to a bucket with such a rule.
+  dynamic "retention_policy" {
+    for_each = each.key == "settle-log" ? [1] : []
+    content {
+      retention_period = 35 * 24 * 60 * 60
+    }
+  }
+
   lifecycle {
     prevent_destroy = true
   }
@@ -1232,16 +1262,28 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
   member = local.fastpath_pubsub_agent
 }
 
+# The operators' account reads the settle log's archive, and nothing writes or
+# deletes there but Pub/Sub: `fastpathctl refill` replays a lease stopped at a
+# gap from it (docs/design/fast-admission-and-batched-settlement.md section
+# 4.8, Retention). The records' archive stays closed to it.
+resource "google_storage_bucket_iam_member" "fastpath_settle_log_archive_reader" {
+  bucket = google_storage_bucket.fastpath_archive["settle-log"].name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
 resource "google_pubsub_subscription" "fastpath_archive" {
-  # Each archive subscription keeps its topic's retention: settle-log stays
-  # at 7 days; records keeps 31 days (Pub/Sub's most). Today the router writes
+  # Each keeps an unacknowledged message 31 days (Pub/Sub's most). The settle
+  # log's archive is the only way back for a lease stopped at a gap
+  # (docs/design/fast-admission-and-batched-settlement.md section 4.8,
+  # Retention). Of the records: today the router writes
   # generation records and key usage itself in typed_finalize_leased_result;
   # once Stage A's marked settles run, a confirmed marked settle's generation
   # record and key usage are lost only if both the stager and the records
   # archive stay behind 31 days
   # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
-    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "604800s" }
+    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "2678400s" }
     "records"    = { topic = google_pubsub_topic.fastpath_records.id, retention = "2678400s" }
   }
 
@@ -1347,6 +1389,44 @@ resource "google_spanner_database_iam_member" "fastpath_node_database" {
   member   = google_service_account.fastpath_node.member
 }
 
+# What a node does with the database: sessions, reads and writes.
+# roles/spanner.databaseUser, above, also changes the schema, which no node
+# does; its binding goes once every node is seen to work with this one
+# (docs/runbooks/fastpath-deploy.md, "The nodes' database role"). It reaches
+# every table: naming tables takes database roles in Spanner.
+# Bootstrap: the deploy identity has no right to add a custom role, so an owner
+# adds it once (the command is in the runbook), and it is imported here.
+import {
+  to = google_project_iam_custom_role.fastpath_data
+  id = "projects/quill-cloud-proxy/roles/trustedRouterFastpathData"
+}
+
+resource "google_project_iam_custom_role" "fastpath_data" {
+  project     = local.gcp_project_id
+  role_id     = "trustedRouterFastpathData"
+  title       = "TrustedRouter fast path data"
+  description = "Read and write rows of the database; no schema, no IAM, no backups."
+  stage       = "GA"
+  permissions = [
+    "spanner.databases.beginOrRollbackReadWriteTransaction",
+    "spanner.databases.beginReadOnlyTransaction",
+    "spanner.databases.read",
+    "spanner.databases.select",
+    "spanner.databases.write",
+    "spanner.sessions.create",
+    "spanner.sessions.delete",
+    "spanner.sessions.get",
+  ]
+}
+
+resource "google_spanner_database_iam_member" "fastpath_node_data" {
+  project  = local.gcp_project_id
+  instance = google_spanner_instance.trusted_router.name
+  database = "trusted-router"
+  role     = google_project_iam_custom_role.fastpath_data.id
+  member   = google_service_account.fastpath_node.member
+}
+
 # The nodes' project-level roles, roles/logging.logWriter and
 # roles/monitoring.metricWriter, are granted by hand (docs/runbooks/
 # fastpath-p0.md): the deploy identity that applies this does not edit the
@@ -1403,7 +1483,8 @@ resource "google_storage_bucket_iam_member" "fastpath_releases_reader" {
 
 # A node in each of two zones, on the default network's us-central1 subnet
 # behind the project's NAT (tr-nat), no external address; the network's
-# default-allow-internal rule lets the fleet reach port 8080. A node is
+# default-allow-internal rule lets the fleet reach port 8080, and
+# fastpath_door_firewall.tf says who else. A node is
 # replaced, never restarted in place, once it holds leases
 # (docs/runbooks/fastpath-deploy.md); at P0 it holds none. Nothing counts
 # the nodes: front doors find owners and peers in the membership table,
@@ -1463,6 +1544,12 @@ resource "google_compute_instance" "fastpath_node" {
   # 18 are drained, leave the edge backend one apply before their removal,
   # and are removed.
   #
+  # 21 and 22 take the places of 19 and 20 the same way, to run without root
+  # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 was made
+  # first and alone, and 22 by a change of its own, once 21 had been verified
+  # and had served for an hour with nothing paged. 19 and 20 were drained one at a
+  # time, left the edge backend in one apply, and were removed by a change each.
+  #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
   # value or none; "0" or 1ms to 250ms is the node's alone and takes the
@@ -1471,11 +1558,11 @@ resource "google_compute_instance" "fastpath_node" {
   # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
   # cache_wait, so the entries share one shape. 17 carried 100ms first, the
   # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
-  # step 2, read beside 18 for an hour (step 3); both are removed since, and
-  # 19 and 20 serve in their places with the same value.
+  # step 2, read beside 18 for an hour (step 3). The nodes that have taken
+  # their places since carry the same value.
   for_each = {
-    "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
-    "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
@@ -1557,7 +1644,7 @@ resource "google_compute_instance" "fastpath_node" {
   }
 
   depends_on = [
-    google_spanner_database_iam_member.fastpath_node_database,
+    google_spanner_database_iam_member.fastpath_node_data,
     google_pubsub_subscription_iam_member.fastpath_node_subscriber,
     google_storage_bucket_iam_member.fastpath_releases_reader,
   ]
@@ -1569,12 +1656,30 @@ resource "google_compute_instance" "fastpath_node" {
 # not measure a generator beside the front door and owner it drives (P1's
 # results, "Next"). It runs no node unit and joins no membership: its script
 # only installs the pinned release's loadgen, fastpathwatch and load mix, and
-# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md).
-# It takes the nodes' service account for the release bucket and the
-# readiness read loadgen makes, and the default-allow-internal rule for the
-# front doors' port. Off is local.fastpath_loadgen = false, which removes it.
+# the run is started by hand over OS Login (docs/runbooks/fastpath-p1.md),
+# and reaches the front doors' port by the default-allow-internal rule.
+#
+# It has an account of its own, which reads the release bucket and nothing
+# else: what a run needs beyond that is granted for the run, with an end
+# (docs/runbooks/fastpath-p1.md, "Before a run"). It is stopped between
+# runs: local.fastpath_loadgen_running = true starts it, by a reviewed
+# change, and while it is false every apply stops a machine left on.
+# local.fastpath_loadgen = false removes it.
 locals {
-  fastpath_loadgen = true
+  fastpath_loadgen         = true
+  fastpath_loadgen_running = false
+}
+
+resource "google_service_account" "fastpath_loadgen" {
+  project      = local.gcp_project_id
+  account_id   = "tr-fastpath-loadgen"
+  display_name = "TrustedRouter fast path load generator"
+}
+
+resource "google_storage_bucket_iam_member" "fastpath_releases_loadgen_reader" {
+  bucket = google_storage_bucket.fastpath_releases.name
+  role   = "roles/storage.objectViewer"
+  member = google_service_account.fastpath_loadgen.member
 }
 
 resource "google_compute_instance" "fastpath_loadgen" {
@@ -1584,6 +1689,8 @@ resource "google_compute_instance" "fastpath_loadgen" {
   name         = "tr-fastpath-loadgen"
   zone         = "us-central1-c"
   machine_type = "e2-standard-8"
+
+  desired_status = local.fastpath_loadgen_running ? "RUNNING" : "TERMINATED"
 
   boot_disk {
     initialize_params {
@@ -1599,7 +1706,7 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   service_account {
-    email  = google_service_account.fastpath_node.email
+    email  = google_service_account.fastpath_loadgen.email
     scopes = ["cloud-platform"]
   }
 
@@ -1672,6 +1779,6 @@ resource "google_compute_instance" "fastpath_loadgen" {
   }
 
   depends_on = [
-    google_storage_bucket_iam_member.fastpath_releases_reader,
+    google_storage_bucket_iam_member.fastpath_releases_loadgen_reader,
   ]
 }

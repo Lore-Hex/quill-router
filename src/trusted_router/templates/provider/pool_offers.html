@@ -77,7 +77,7 @@
           {% elif offer.paused_for_errors %}
           <p class="warning-note">Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart.</p>
           {% elif offer.status == 'suspended' %}
-          <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support.{% if can_change_offers %} You can still withdraw it.{% endif %}</p>
+          <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support.{% if can_change_offers and offer.manager %} You can still withdraw it.{% endif %}</p>
           {% endif %}
           <div class="metrics">
             <div class="metric">
@@ -106,7 +106,7 @@
             </div>
           </div>
 
-          {% if can_change_offers %}
+          {% if can_change_offers and offer.manager %}
           <div class="key-actions statusline">
             {% if offer.status == 'live' %}
             <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/pause">

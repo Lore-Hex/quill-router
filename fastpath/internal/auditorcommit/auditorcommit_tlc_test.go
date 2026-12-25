@@ -33,6 +33,7 @@ func TestTransitionsMatchTLC(t *testing.T) {
 		"back again":     backAgain,
 		"gap and crash":  gapCrash,
 		"two by two":     twoByTwo,
+		"refill":         refill,
 	} {
 		if err := c.Validate(); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -94,11 +95,11 @@ func TestComparisonSeesADifference(t *testing.T) {
 	// What a review of this package found the first instances could not see:
 	// a step taken only once the lease has come back to a member, or after a
 	// gap and a crash. The instances added for it have such states.
-	for name, inst := range map[string]Config{"back again": backAgain, "gap and crash": gapCrash} {
+	for name, inst := range map[string]Config{"back again": backAgain, "gap and crash": gapCrash, "refill": refill} {
 		inst := inst
 		spurious := func(s State) []Transition {
 			out := inst.Next(s)
-			if s.St == Draining && (s.Assigns >= 2 || s.Gap && s.Crashes > 0) {
+			if s.St == Draining && (s.Assigns >= 2 || s.Gap && s.Crashes > 0 || s.RefillTop != NoS) {
 				out = append(out, Transition{"MarkDraining", s})
 			}
 			return out

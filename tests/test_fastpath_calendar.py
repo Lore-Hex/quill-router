@@ -75,7 +75,7 @@ CASES: dict[str, tuple[str, ...]] = {
         "fastpath/schema TestTheMigrationAppliesTheSchema",
     ),
     "The record topic and its subscriptions keep messages for 31 days without idle expiry, the archive bucket keeps written records, and the stager and archive lag pages fire at one hour and seven days.": (
-        "tests/test_fastpath_alerts.py::test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days",
+        "tests/test_fastpath_alerts.py::test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven",
         "tests/test_fastpath_alerts.py::test_the_record_lag_policies_watch_the_stager_and_records_archive",
         "tests/test_fastpath_alerts.py::test_the_record_lag_policies_match_the_runbook_headings_and_list",
         "tests/test_fastpath_alerts.py::test_the_record_topics_31_days_and_its_two_pages_match_the_calendar",

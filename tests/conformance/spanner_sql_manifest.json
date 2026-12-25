@@ -514,7 +514,7 @@
       ]
     },
     "storage_gcp:txn:19": {
-      "fingerprint": "446039cd7c42b0b03d335359e589f28eefa2697b2cb5b6a231cc775b997c6d33",
+      "fingerprint": "a83df0a1b5bcc5119a2c424d9dc1d3dd4636fd517dd45d7b868e526b52d2337d",
       "scenarios": [
         {
           "bindings": {},
@@ -527,7 +527,7 @@
       ]
     },
     "storage_gcp:txn:20": {
-      "fingerprint": "388a70c4eb9250f38b3c0de6fd47ef656942e170b28cbc44f2aded31a08cbddd",
+      "fingerprint": "798b73004b1b89b98ca585a256b7f283e975ab9f526a2d110de5fdd891b47614",
       "scenarios": [
         {
           "bindings": {},
@@ -2798,7 +2798,7 @@
       ]
     },
     "storage_gcp_settle_outbox:txn:2": {
-      "fingerprint": "5bfbc79104f8b8d86f5d18a25838c85c00172b41236d19cfbb425c52cced59bd",
+      "fingerprint": "2510f243189b7645b0811930b00596c7ea17ac68264ed338f0d910d61bc78d47",
       "scenarios": [
         {
           "bindings": {},
@@ -2810,7 +2810,7 @@
       ]
     },
     "storage_gcp_settle_outbox:txn:3": {
-      "fingerprint": "5bfbc79104f8b8d86f5d18a25838c85c00172b41236d19cfbb425c52cced59bd",
+      "fingerprint": "2510f243189b7645b0811930b00596c7ea17ac68264ed338f0d910d61bc78d47",
       "scenarios": [
         {
           "bindings": {},
@@ -5551,7 +5551,7 @@
     "storage_gcp:SpannerStore.transfer_earnings_to_workspace.txn": "e49d54606767135d65da27c5523a8a88802780567fb64bb217324b736bca7d54",
     "storage_gcp:SpannerStore.transfer_workspace_credits.txn": "a24c106bfe26d891731cd0f9fcef3a65259d8a3a0aa1879d1e9e9f12d0574ccb",
     "storage_gcp:SpannerStore.reserve_earnings_cashout.txn": "c9bb2c5a837c6a90cae7533db1eca0eb04a70fba0690783a89f27bdc7ae22ebc",
-    "storage_gcp:SpannerStore.release_earnings_cashout.txn": "388a70c4eb9250f38b3c0de6fd47ef656942e170b28cbc44f2aded31a08cbddd",
+    "storage_gcp:SpannerStore.release_earnings_cashout.txn": "798b73004b1b89b98ca585a256b7f283e975ab9f526a2d110de5fdd891b47614",
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
     "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "d212acec06c0a7ed03c10a91f0b8993cd1febf70578630e953c84b417444e20d",
     "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "3b6d9f316719ef9cf348c8facd8d2572e3661e992d7fa827744f4d37b2c1f89f",
@@ -5574,7 +5574,7 @@
     "storage_gcp:SpannerStore.gateway_api_key_auth_context": "b98a51cb809aae9d4c187a84d4f800b34560d4795f93093997202cc4eb972d9c",
     "storage_gcp:SpannerStore.api_key_auth_context": "b3ee69cc772186b98793a9073aadf00bebb1ce102dadff151b4446cdc3117f51",
     "storage_gcp:SpannerStore.workspace_owner_usernames.batch": "beb26aae4436137f6613743edbc2476607aaa0874457e122489a7554df57ff26",
-    "storage_gcp:SpannerStore.mark_earnings_cashout.txn": "446039cd7c42b0b03d335359e589f28eefa2697b2cb5b6a231cc775b997c6d33",
+    "storage_gcp:SpannerStore.mark_earnings_cashout.txn": "a83df0a1b5bcc5119a2c424d9dc1d3dd4636fd517dd45d7b868e526b52d2337d",
     "storage_gcp:SpannerStore.earnings_summary": "49f2f9f7f1b71667528f206817321da349f8a713ffae7287288f7b2be7e20ab8",
     "storage_gcp:SpannerStore.list_credit_movements": "d24e5b4d23a1194fa70d1c902573fa3f807e85f5dc8099657f3d80d4182c0504",
     "storage_gcp:SpannerStore.custom_model_earnings_by_model": "3a2db2f528eeca5d6b3217255e086d05bbce8834342234245b8da3a5138ee4a7",
@@ -5674,7 +5674,7 @@
     "storage_gcp_settle_outbox:SpannerSettleOutbox.enqueue.refresh_txn": "c157ed2a8282a3d8fccc627bea6ca45e7e1b79ac473a9c58d5723d3ef27bdcb6",
     "storage_gcp_settle_outbox:SpannerSettleOutbox._claim_one.txn": "f0c353eaf71bd1e39f55d411a4bcca80d2532ae7b3125c915cab981d0a8e777b",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.release_claim.release_txn": "0d512932b164415503a6337c0e0d318e598a8ffb6828c0879df8a6cb41525256",
-    "storage_gcp_settle_outbox:SpannerSettleOutbox.mark.txn": "5bfbc79104f8b8d86f5d18a25838c85c00172b41236d19cfbb425c52cced59bd",
+    "storage_gcp_settle_outbox:SpannerSettleOutbox.mark.txn": "2510f243189b7645b0811930b00596c7ea17ac68264ed338f0d910d61bc78d47",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.park.txn": "cc64cd3d3a3f175b60549a053e8caa7ad1b5ce3811aecef12e28287d304cdbe6",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.attach_auto_refill.txn": "2d57f7ddcaa46d8dc462a815ad5a3d13db3214a9f20bb466e8694da26410d67e",
     "storage_gcp_settle_outbox:SpannerSettleOutbox._claim_auto_refill_one.txn": "14a827d1652ef40abcc9777cf859536a1e8762663b55aaed56e94854c8a3892d",

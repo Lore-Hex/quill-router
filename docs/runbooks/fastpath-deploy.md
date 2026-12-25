@@ -126,13 +126,13 @@ auditor drains and closes it, reaping holds no terminal reached once their
 life and the grace have passed. A stream cut off is charged its last
 snapshot rather than its settle.
 
-That recovery is the auditor's, and it has a limit: a lease stopped at a
-gap in its settle log, a record the auditor never received, or one whose
-log it cannot read, it does not close (`fastpath-turn-off.md`): the lease
-stays open, its holds held against the workspace's allowance, until the
-gap is filled from the log's archive, work item W2b, which is not built
-yet. So after a forced exit, once the process is gone, fence its row and
-check that its leases do close:
+That recovery is the auditor's, and it has a limit: it does not close a lease
+stopped at a gap in its settle log, which is a record that the auditor never
+received (`fastpath-turn-off.md`). The lease stays, its holds held against the
+workspace's allowance, until a person refills it from the log's archive
+(`fastpath-alerts.md`, "Refilling a lease that stopped at a gap"). So after a
+forced exit, once the process is gone, fence its row and check that its leases
+do close:
 
 ```bash
 fastpathctl -database projects/P/instances/I/databases/D leave OLD_ADDRESS
@@ -147,9 +147,8 @@ exits 0 once the node owns no lease open or draining, whatever else its
 row says. Until then it exits 3 and lists each lease left, its workspace,
 ID and state, and `"Gap": true` for one stopped at a gap. `node` is not this check: a draining lease stopped at
 a gap is not open, so `node` says done while the lease is held. One left
-past the bound above is stopped at a gap or unreadable: it is a page to a
-person, and the lease is noted with its workspace and ID for the archive
-rebuild.
+past the bound above is a page to a person: it is refilled if `"Gap"` is true,
+and otherwise the auditor's alerts say why it waits.
 
 ## A record field the auditors must read first
 
@@ -682,7 +681,11 @@ Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
 step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
 merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
 `0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
-with the 24 s route timeout untouched.
+with the 24 s route timeout untouched. A step to 100, or away from it, changes
+one more thing in place: it switches the policy **TR Fast path: no settle
+compared** on or off (`infra/fastpath_alerts.tf`). After a step to 100, confirm
+that `logging.googleapis.com/user/fastpath_settle_compared` has a point later
+than the apply: until then the policy watches nothing.
 
 Before each step:
 
@@ -952,10 +955,11 @@ allowed_prefixes = (
 )
 by_backend = {}
 for item in weighted:
-    if not isinstance(item, dict) or set(item) != {"backendService", "weight"}:
+    # The API leaves a weight of 0 out of what it answers.
+    if not isinstance(item, dict) or set(item) | {"weight"} != {"backendService", "weight"}:
         raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
     raw_backend = item["backendService"]
-    weight = item["weight"]
+    weight = item.get("weight", 0)
     canonical = None
     if isinstance(raw_backend, str):
         for prefix in allowed_prefixes:
@@ -1185,7 +1189,9 @@ COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
 (`B1 + 5 minutes`) to `$HOME/.tr-settle-weight/last_pool_end.txt` and its
 `next_weight` and `next_applied` (`next_weight,B0,B1`) to
 `$HOME/.tr-settle-weight/handoff.txt` beside
-`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`):
+`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`). In each command
+below `NODES` names the nodes that served in the time read; without it that is
+the pair that serves now:
 
 ```bash
 (
@@ -1199,7 +1205,7 @@ COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
@@ -1255,7 +1261,7 @@ on exit `0`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
@@ -1337,7 +1343,7 @@ commit that pinned the release the roll took) in place of `--applied`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
@@ -1737,7 +1743,9 @@ To stop routing settles through the edge at any point:
    the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
-   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
+   to change`, the second being the policy **TR Fast path: no settle compared**,
+   which it switches off). Because
    `trusted-router-control-terminal-c1-backend` remains in the weighted rule
    at weight `0` even when the edge is at `100`, setting
    `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
@@ -1845,10 +1853,14 @@ That is all that is done in a hurry, and it leaves two things as they were:
   watchdog and the URL map script read as they do today's map. Removing the
   weighted settle rule in `infra/control_lb_url_map.tf` (and
   `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
-  accompanied in the same change by reversing the route assertions that pin
+  accompanied in the same change by `on = false` for `settle` in
+  `fastpath_compared` (`infra/fastpath_alerts.tf`), which reads the weight and
+  keeps its entry, as the apply refuses to delete a policy, and in its test
+  (`tests/test_fastpath_standing_comparison.py`,
+  `test_a_minute_in_which_one_was_compared_is_counted`); and by reversing the route assertions that pin
   that weighted rule: `tests/test_control_lb_deadlines.py`
   (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
-  `test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights`),
+  `test_each_weight_accepts_every_runbook_step_and_rejects_other_weights`),
   `tests/test_billing_settle_503.py`
   (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
   `tests/test_control_lb_url_map_parity.py`
@@ -2125,7 +2137,9 @@ What is left out of it, for this route:
   ([fastpath-terminal-counts.md](fastpath-terminal-counts.md), "`edge_heartbeats`").
 - **The route's 24 s at weight 0.** It stays, as the settle route's does, and
   goes only with the weighted rule, whose assertions are in the same four test
-  files.
+  files, and whose weight `fastpath_compared`'s `heartbeat` reads
+  (`infra/fastpath_alerts.tf`): `on = false` in its place, there and in
+  `tests/test_fastpath_standing_comparison.py`.
 - **A release from before step 12's readers** (`f2d71bb2e`) is not given to a
   node by the way back alone: "Stopping heartbeat marks, and going back" comes
   first.
@@ -2424,6 +2438,110 @@ up to the read before the first mark, with its gates and the test that held them
 (`tests/test_fastpath_hand_over.py`). Both are in this file's history, from
 #3754 until their removal, and a hand-over in either direction starts from a
 copy of them read again against the releases of its time.
+
+## The nodes' database role
+
+The nodes read and write rows and never change the schema, so their account
+holds `trustedRouterFastpathData` (`infra/fastpath.tf`) and not
+`roles/spanner.databaseUser`, which also changes it. The role reaches every
+table. It takes the place of the other in three steps, since both nodes have
+one account and a right it lacked would stop both:
+
+1. An owner creates the role, before the change that imports it merges:
+
+   ```bash
+   gcloud iam roles create trustedRouterFastpathData --project=quill-cloud-proxy --title="TrustedRouter fast path data" --description="Read and write rows of the database; no schema, no IAM, no backups." --stage=GA --permissions=spanner.databases.beginOrRollbackReadWriteTransaction,spanner.databases.beginReadOnlyTransaction,spanner.databases.read,spanner.databases.select,spanner.databases.write,spanner.sessions.create,spanner.sessions.delete,spanner.sessions.get
+   ```
+
+   The apply then gives it to the nodes beside the role they have.
+2. **See that it is enough, on an account that has nothing else.** A load run
+   from the load generator's machine is given this role and no other of the
+   database (`fastpath-p1.md`, "Before a run", step 3). A run that ends well
+   only reads: the workspace is turned on from a serving node, and stays on. So
+   make the run that its spend ceiling stops (`-max-spend 1`, among the stops
+   exercised there), since it writes: its watch turns the workspace off and
+   revokes its leases. Go on once that run has ended with exit 3 and an answer
+   with `turned_off_at`, and `fastpathctl status` on a serving node says that
+   the workspace is off.
+3. Remove `google_spanner_database_iam_member.fastpath_node_database` from
+   `infra/fastpath.tf`. An apply refuses a plan that deletes, so an owner
+   applies that one by hand. For ten minutes after it, watch both nodes'
+   journals for `PermissionDenied` and the balancer for `HEALTHY`. **The way
+   back** is the binding again, by hand at once:
+
+   ```bash
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition=None
+   ```
+
+## The nodes' internal port
+
+Port 8080 of a node takes authorizes, settles and refunds without a credential
+of its own. `infra/fastpath_door_firewall.tf` lets the services with the tag
+`tr-fastpath-client`, the nodes and the load generator connect to it, and refuses
+everyone else on the network.
+
+**A service that calls a node needs the tag.** Its deploy script gives it, as
+those of the router and of the settle drain do. Without it each of its calls to a
+node fails by timeout.
+
+**No traffic goes to a revision without the tag.** The routers have it since
+2026-12-24. This prints the tags of a revision:
+
+```bash
+gcloud run revisions describe REVISION --region=REGION --project=quill-cloud-proxy --format='value(metadata.annotations."run.googleapis.com/network-interfaces")'
+```
+
+Where an older one has to serve again, open the port first.
+
+**Opening it, at once:**
+
+```bash
+gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
+```
+
+**Any run of the workflow "Terraform static infrastructure" on main closes it
+again.** A merge starts one if it touches a path in the `push` list of
+`.github/workflows/infra-apply.yml`, which is more than `infra/`, and so does a
+person who starts it by hand. So wait for one that is on its way, open the port
+after it, and have nobody merge or start another until a change has set
+`fastpath_door_closed` to false in `infra/fastpath_door_firewall.tf`, and
+`test_the_port_is_closed_to_everyone_else` with it. That change's own apply
+leaves the port open.
+
+**To see that it works**, this asks a node from two jobs on the network, one with
+the tag and one without. Each first waits until it reaches the node's edge port,
+which no rule here is about, so that a job whose network is not up yet does not
+look like a closed port:
+
+```bash
+NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
+PROBE='import time, urllib.error, urllib.request
+def ask(url, tries):
+    for _ in range(tries):
+        try:
+            return urllib.request.urlopen(url, timeout=5).status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except OSError as error:
+            why = error
+            time.sleep(1)
+    return why
+print("edge", ask("http://NODE:8081/internal/gateway/edge/health", 30), "- internal port", ask("http://NODE:8080/owner/ping", 1))'
+JOB="tr-fastpath-port-probe-$(date -u +%H%M%S)"
+for TAG in --network-tags=tr-fastpath-client --clear-network-tags; do
+  gcloud run jobs deploy "$JOB" --project=quill-cloud-proxy --region=us-central1 --image="$IMAGE" \
+    --network=default --subnet=default --vpc-egress=private-ranges-only "$TAG" --tasks=1 --max-retries=0 --task-timeout=5m \
+    --command=/app/.venv/bin/python --args="^@^-c@${PROBE//NODE/$NODE}" --execute-now --wait --quiet
+done
+gcloud logging read "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND textPayload:\"internal port\"" --project=quill-cloud-proxy --freshness=1h --format='value(timestamp,textPayload)'
+gcloud run jobs delete "$JOB" --project=quill-cloud-proxy --region=us-central1 --quiet
+```
+
+It prints two lines, the newest first. Read the logs again if one is missing.
+The run with the tag, the older line, says `edge 200 - internal port 204`, and
+the one without it `edge 200` and a time-out. An `edge` that is not 200 says
+nothing of the port.
 
 ## Turning the record comparer on
 
@@ -3992,7 +4110,10 @@ its settles marked; any non-zero percent requires
    (`tr-fastpath-loadgen`), which has no `fastpath` systemd unit and installs
    only `loadgen`, `fastpathwatch`, and `load-mix.json` (`infra/fastpath.tf`),
    verify `/opt/fastpath/release` against the pinned commit and check all three
-   installed artifacts against the release's verified `SHA256SUMS`:
+   installed artifacts against the release's verified `SHA256SUMS`. It is off
+   between runs: while it is, it runs no generator and there is nothing to
+   verify, and it is checked when it is next started, before a run
+   (`fastpath-p1.md`, "Before a run"):
 
    ```bash
    (
@@ -4713,7 +4834,7 @@ the other.
 
 The fast path node service account (`tr-fastpath-node`, `infra/fastpath.tf`)
 already holds `roles/secretmanager.secretAccessor` on `fastpath-envelope-key`
-and `roles/spanner.databaseUser` on `trusted-router`, so no new secret or IAM
+and reads and writes rows of `trusted-router`, so no new secret or IAM
 role is required. Before running the commands on a node, confirm the node has
 taken a pinned release whose `/opt/fastpath/fastpathctl` includes
 `lease-id-backfill` and `lease-census` ("Taking a pinned release").
@@ -6222,7 +6343,8 @@ pin revert (below).
 do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
 `fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
 means it may hold an older startup script that skips digest verification,
-checking `/opt/fastpath/release` alone is not enough:
+checking `/opt/fastpath/release` alone is not enough. While it is off, the
+steps below wait until it is next started (`fastpath-p1.md`, "Before a run"):
 
 1. Inspect and quiesce running jobs (`pgrep -af 'loadgen|fastpathwatch'`).
 2. Update the installation after applying the pin (reset the VM, replace via

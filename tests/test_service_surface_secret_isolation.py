@@ -4,6 +4,8 @@ import base64
 import datetime as dt
 
 import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
@@ -15,6 +17,10 @@ from trusted_router.acquisition import (
 )
 from trusted_router.config import SERVICE_SURFACE_SECRET_OWNERS, Settings
 from trusted_router.main import create_app
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    normalized_client_identity,
+)
 
 _ATTRIBUTION_SECRET = "attribution-only-" + "a" * 32
 _ATTRIBUTION_KEY = "aDMnBV9nDwwAD1tr4MpooFMj7i8Kv6lB5Q9LTmrjTfc="
@@ -409,12 +415,35 @@ def test_combined_bridge_preserves_legacy_required_credentials(field_name: str) 
         Settings(**values)
 
 
-def test_combined_bridge_requires_the_legacy_rate_limiter_to_stay_off() -> None:
+@pytest.mark.parametrize("mode", ["untrusted", "edge_header"])
+def test_combined_bridge_requires_scoped_ingress_identity(mode: str) -> None:
     values = _full_combined_bridge_production()
     values["rate_limit_enabled"] = True
+    values["rate_limit_client_ip_mode"] = mode
 
     with pytest.raises(ValidationError, match="TR_RATE_LIMIT_ENABLED=false"):
         Settings(**values)
+
+
+def test_combined_bridge_isolates_sources_without_enabling_attribution() -> None:
+    values = _full_combined_bridge_production()
+    values.update(rate_limit_enabled=True, rate_limit_client_ip_mode="ingress_edge_header",
+                  rate_limit_ip_per_window=1)
+    settings = Settings(**values)
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+    client = TestClient(app, base_url="https://trustedrouter.com")
+    header = "x-trustedrouter-client-ip"
+    for ip in ("192.0.2.16", "192.0.2.17"):
+        headers = {header: ip}
+        request = Request({"type": "http", "headers": [(header.encode(), ip.encode())]})
+        assert normalized_client_identity(request, settings) == UNTRUSTED_LOAD_BALANCER_SUBJECT
+        assert client.post("/v1/signup", headers=headers, json={}).status_code == 400
+        headers["x-forwarded-for"] = "192.0.2.18"
+        assert client.post("/v1/signup", headers=headers, json={}).status_code == 429
+    assert client.post("/v1/signup", json={}).status_code == 400
+    duplicate = [(header, "192.0.2.19"), (header, "192.0.2.20")]
+    assert client.post("/v1/signup", headers=duplicate, json={}).status_code == 429
+    assert client.get("/health").status_code == 200
 
 
 @pytest.mark.parametrize(

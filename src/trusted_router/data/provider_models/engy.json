@@ -120,9 +120,9 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 45000,
-      "output_token_price_per_m": 90000,
-      "cached_input_token_price_per_m": 9000,
+      "input_token_price_per_m": 90000,
+      "output_token_price_per_m": 180000,
+      "cached_input_token_price_per_m": 18000,
       "max_output_tokens": 128000
     },
     {
@@ -281,8 +281,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -397,6 +396,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-24T09:46:17Z",
+  "generated_at": "2026-12-25T06:36:40Z",
   "model_count": 13
 }

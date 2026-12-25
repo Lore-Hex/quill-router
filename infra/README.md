@@ -237,12 +237,31 @@ terraform -chdir=infra validate
 ## After an apply
 
 A metric-absence condition watches only a series it has seen since its policy
-was created or last changed. `google_monitoring_alert_policy.dns_reconciler_stalled`
-(`dns_reconciler_alerts.tf`) is one: if the DNS reconciler job is already
-stalled when an apply creates or edits it, it stays silent until the job writes
-its first completion line. After any apply that creates or changes that policy
+was created or last changed. These policies have one:
+
+- `google_monitoring_alert_policy.dns_reconciler_stalled`
+  (`dns_reconciler_alerts.tf`), on the metric `dns_reconciler_pass_completed`;
+- `google_monitoring_alert_policy.growth_export_stopped`
+  (`growth_export_alerts.tf`), on the metric `growth_checkpoint_committed`;
+- `google_monitoring_alert_policy.fastpath_fleet_audit_absent`
+  (`fastpath_alerts.tf`), on the metric of
+  `google_logging_metric.fastpath_fleet_audit_summary`;
+- `google_monitoring_alert_policy.fastpath_record_compare_absent`
+  (`fastpath_alerts.tf`), on the metric of
+  `google_logging_metric.fastpath_record_compare_window`;
+- `google_monitoring_alert_policy.fastpath_compared_absent`
+  (`fastpath_alerts.tf`), one for settles and one for heartbeats, on the metrics
+  of `google_logging_metric.fastpath_compared`.
+
+If the DNS reconciler job, or what another of them watches, is already stalled
+when an apply creates or edits its policy, the policy stays silent until the job
+writes its first completion line. After any apply that creates or changes that policy
 or its metric, confirm the metric has a point newer than the apply, and do not
-count on the stall alert until it does. In Metrics Explorer, look at
+count on the stall alert until it does. A policy that is switched off
+(`enabled = false`: each of `fastpath_compared_absent` unless its route is there
+at the weight 100) tells no one whatever its metric has: confirm the point after the
+apply that switches it on. The commands are the DNS reconciler's;
+for another policy put its metric's name in. In Metrics Explorer, look at
 `logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,
 with `APPLY_TIME` set to the apply's finish in UTC (for example
 `2026-01-01T00:00:00Z`):
@@ -256,10 +275,11 @@ curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   --data-urlencode view=HEADERS
 ```
 
-A `timeSeries` entry in the answer means the policy is armed. An empty answer,
-or a 404 for a metric made in the last ten minutes, means wait a few minutes and
-look again; still nothing means the job is not finishing passes, which is
-itself the incident the policy exists for.
+A `timeSeries` entry in the answer means that a policy that is on is armed. An empty answer,
+or a 404 for a new metric, means that it is not yet: the metric needs a line
+written after the apply, and shows it some minutes late. Look again later. An
+empty answer alone does not say that the job has stopped: its own lines do, by
+the metric's filter in the log.
 
 ## Existing-resource imports (the 2026 adoption apply)
 

@@ -133,10 +133,11 @@ type debtLease struct {
 	order      []string // the drain rows' record IDs, in the order appended
 	// req is the lease's grant and expiry its answer's; boundary is the S
 	// its commit stored, or 0; closedAt is when the close's statement ran.
-	req      GrantRequest
-	expiry   time.Time
-	boundary int64
-	closedAt within
+	req       GrantRequest
+	expiry    time.Time
+	grantedAt within
+	boundary  int64
+	closedAt  within
 	// holds is the lease's open holds, which S's commit listed, by
 	// authorization: each its row as the commit put it, until a release
 	// winner ends it.
@@ -668,7 +669,6 @@ func (d *debtWalk) commitBeside(ctx context.Context, l *debtLease, money []Money
 	d.shards.settle(changes, releases)
 	l.advance(d, "the commit beside a refused one", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version})
 	_, faults := l.bookedEach(money)
 	if !slices.Equal(got[0].Faults, faults) {
 		d.fatalf("the commit beside a refused one faulted %v, and the walk's ledger %v", got[0].Faults, faults)
@@ -845,7 +845,7 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		"audit_fault_seq": spanner.NullInt64{}, "gap_seq": spanner.NullInt64{}, "fence_time": spanner.NullTime{},
 		"boundary_seq": listed, "boundary_publish_time": spanner.NullTime{Time: walkTick, Valid: l.stored},
 		"drained_by": spanner.NullString{}, "closed_at": spanner.NullTime{}, "close_kind": spanner.NullString{},
-		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{},
+		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{}, "granted_at": l.grantedAt,
 	}
 	if !l.stored {
 		want["boundary_publish_time"] = spanner.NullTime{}
@@ -855,8 +855,8 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		want["fence_time"] = spanner.NullTime{Time: l.expiry.Add(d.s.cfg.Skew + d.s.cfg.PublishDeadline), Valid: true}
 	}
 	if l.state == "closed" {
-		// Every commit stores a pack whose work the walk never marks done,
-		// so a closed lease's row is kept: no retire_at.
+		// The walk never marks a pack done, so a closed lease retires at its
+		// close only when none of its commits had winners.
 		want["closed_at"], want["close_kind"] = l.closedAt, spanner.NullString{StringVal: "auditor", Valid: true}
 		if len(l.packs) == 0 {
 			want["retire_at"] = l.closedAt
@@ -984,7 +984,8 @@ func (d *debtWalk) grantAmount(ctx context.Context, amount int64) bool {
 	// A grant reserves L on donor shards in ascending order, each up to its
 	// headroom.
 	l := &debtLease{ref: ref, state: "open", granted: req.Amount, req: req, expiry: got.Expiry,
-		rows: map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
+		grantedAt: within{start, got.CommitTS},
+		rows:      map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
 		committed: map[string]bool{}}
 	left := req.Amount
 	for shard, h := range headrooms(rows) {
@@ -1103,7 +1104,9 @@ func (d *debtWalk) commit(ctx context.Context, l *debtLease, money []MoneyOp, bo
 	}
 	l.advance(d, "the commit", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	if len(req.Winners) > 0 {
+		l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	}
 	d.checkPacks(l)
 	if boundary {
 		l.boundary = seq

@@ -2136,8 +2136,11 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			estBuf = SatAdd(estBuf, r.BufferedWriteBytes(len(body)))
 			estBytes = SatAdd(estBytes, r.WriteBytes(len(body)))
 			estMut = SatAdd(estMut, r.WriteMutations())
-			winnerIndexBytes += len(r.Ref.Workspace) + len(r.Ref.LeaseID) + 128
-			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations + 12
+			if len(r.Winners) > 0 {
+				winnerIndexBytes += len(r.Ref.Workspace) + len(r.Ref.LeaseID) + 128
+				bufMut += 12
+			}
+			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations
 			if r.DropChunks {
 				bufMut++
 			}
@@ -2244,6 +2247,28 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			ops := []MoneyOp{Book(0, 20), Return(10), Return(10), Return(10)}
 			return []CommitRequest{{Ref: ref, AppliedSeq: 4, Money: ops}}, 3, 3
 		})
+	})
+
+	t.Run("a commit with winners stores its pack", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			db.setCreditRows(ws256, []fakeCredit{{shard: 0, credits: 100, reserved: 50}})
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", []int64{0}, 50, 0)
+			winners := make([]Winner, 3)
+			for i := range winners {
+				winners[i] = Winner{AuthorizationID: fmt.Sprintf("%064d", i), Kind: "refund", RecordID: fmt.Sprintf("o%d", i+1)}
+			}
+			return []CommitRequest{{Ref: ref, AppliedSeq: 3, Winners: winners}}, 0, 0
+		})
+		var packs int
+		for _, m := range fake.Commits()[0].GetMutations() {
+			if ins := m.GetInsert(); ins != nil && ins.GetTable() == "tr_lease_winners" {
+				packs++
+			}
+		}
+		if packs != 1 {
+			t.Fatalf("%d packs in the commit, want 1", packs)
+		}
 	})
 
 	t.Run("multi-lease shared 64-shard workspace", func(t *testing.T) {
@@ -2536,5 +2561,551 @@ func TestCommitWrappedHoldUsageEmulator(t *testing.T) {
 	loaded, err = s.Load(ctx, ref)
 	if err != nil || len(loaded.Holds) != 1 || string(loaded.Holds[0].SnapshotUsage) != `{"tokens":9}` {
 		t.Fatalf("row changed after rejected commit: %+v %v", loaded.Holds, err)
+	}
+}
+
+// TestACommitWithNoWinnerStoresNoPack: a commit without winners advances the
+// lease's version and applied sequence, inserts no row into tr_lease_winners,
+// and leaves PendingPacks and WorkspaceStatus counting none.
+func TestACommitWithNoWinnerStoresNoPack(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 30, 100)
+	got := commitOne(t, s, CommitRequest{
+		Ref:        ref,
+		AppliedSeq: 3,
+		LastTick:   2,
+		PutHolds:   []HoldRow{hold("a1", 10)},
+	})
+	if got.Refused != "" || got.NewVersion != 1 || got.State != "open" {
+		t.Fatalf("commit without winners: %+v", got)
+	}
+	l := readLease(t, s, ref)
+	if l.CommitVersion != 1 || l.AppliedSeq != 3 || l.LastTick != 2 {
+		t.Errorf("lease after commit: %+v", l)
+	}
+	var rows int64
+	err := shared.Single().Query(ctx, spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM tr_lease_winners WHERE workspace_id = @w AND lease_id = @l`,
+		Params: ref.params(),
+	}).Do(func(r *spanner.Row) error { return r.Column(0, &rows) })
+	if err != nil || rows != 0 {
+		t.Errorf("tr_lease_winners rows = %d, err = %v, want 0", rows, err)
+	}
+	packs, _, err := s.LoadWinners(ctx, ref)
+	if err != nil || len(packs) != 0 {
+		t.Errorf("LoadWinners = %+v %v, want none", packs, err)
+	}
+	page, err := s.PendingPacks(ctx, PendingPack{Ref: LeaseRef{Workspace: ref.Workspace}}, 10)
+	if err != nil {
+		t.Fatalf("PendingPacks: %v", err)
+	}
+	for _, p := range page {
+		if p.Ref.Workspace == ref.Workspace {
+			t.Errorf("PendingPacks listed %+v for a lease with no winners", p)
+		}
+	}
+	st, err := s.WorkspaceStatus(ctx, ref.Workspace)
+	if err != nil || st.PendingPacks != 0 {
+		t.Errorf("WorkspaceStatus = %+v %v, want PendingPacks 0", st, err)
+	}
+}
+
+// TestABatchStoresAPackOnlyForTheLeaseWithAWinner: one commit of two leases,
+// one with a winner and one without, advances both leases and inserts a pack
+// only for the first, at its new version.
+func TestABatchStoresAPackOnlyForTheLeaseWithAWinner(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	withWinner := grantLease(t, s, 30, 100)
+	withoutWinner := grantLease(t, s, 30, 100)
+	// Advance withWinner once without winners so its batch commit lands at
+	// version 2 rather than 1.
+	if pre := commitOne(t, s, CommitRequest{Ref: withWinner, AppliedSeq: 1}); pre.Refused != "" || pre.NewVersion != 1 {
+		t.Fatalf("preliminary commit: %+v", pre)
+	}
+	winner := Winner{AuthorizationID: "a1", Kind: "refund", RecordID: "o2"}
+	got, _, err := s.Commit(ctx, []CommitRequest{
+		{Ref: withWinner, ReadVersion: 1, AppliedSeq: 2, Winners: []Winner{winner}},
+		{Ref: withoutWinner, ReadVersion: 0, AppliedSeq: 1},
+	})
+	if err != nil || len(got) != 2 || got[0].Refused != "" || got[0].NewVersion != 2 ||
+		got[1].Refused != "" || got[1].NewVersion != 1 {
+		t.Fatalf("batch commit: %+v %v", got, err)
+	}
+	if l := readLease(t, s, withWinner); l.CommitVersion != 2 || l.AppliedSeq != 2 {
+		t.Fatalf("first lease after batch: %+v", l)
+	}
+	if l := readLease(t, s, withoutWinner); l.CommitVersion != 1 || l.AppliedSeq != 1 {
+		t.Fatalf("second lease after batch: %+v", l)
+	}
+	packs1, _, err := s.LoadWinners(ctx, withWinner)
+	if err != nil || len(packs1) != 1 || packs1[0].CommitVersion != 2 || !reflect.DeepEqual(packs1[0].Winners, []Winner{winner}) {
+		t.Errorf("first lease packs = %+v %v, want one pack at version 2", packs1, err)
+	}
+	packs2, _, err := s.LoadWinners(ctx, withoutWinner)
+	if err != nil || len(packs2) != 0 {
+		t.Errorf("second lease packs = %+v %v, want none", packs2, err)
+	}
+	var rows int64
+	err = shared.Single().Query(ctx, spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM tr_lease_winners WHERE workspace_id = @w AND lease_id = @l`,
+		Params: withoutWinner.params(),
+	}).Do(func(r *spanner.Row) error { return r.Column(0, &rows) })
+	if err != nil || rows != 0 {
+		t.Errorf("second lease tr_lease_winners rows = %d, err = %v, want 0", rows, err)
+	}
+}
+
+func TestRefillCommitValidateAndSQLGuards(t *testing.T) {
+	ref := LeaseRef{Workspace: "ws", LeaseID: "l1"}
+	for _, bad := range []int64{0, -1} {
+		err := (CommitRequest{Ref: ref, Gap: ptr(bad)}).validate()
+		assertLocalSentinel(t, fmt.Sprintf("gap=%d", bad), err, errInvalidCommit)
+	}
+	if err := (CommitRequest{Ref: ref, Gap: ptr(int64(1))}).validate(); err != nil {
+		t.Fatalf("valid gap 1 rejected: %v", err)
+	}
+
+	ordinary := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3}, leaseMoney{})
+	if _, hasGap := ordinary.Params["gap"]; hasGap {
+		t.Fatalf("ordinary commit set gap param: %v", ordinary.Params)
+	}
+	for _, want := range []string{"state != 'closed'", "gap_seq IS NULL", "(boundary_seq IS NULL OR boundary_seq = @applied)"} {
+		if !strings.Contains(ordinary.SQL, want) {
+			t.Fatalf("ordinary commit SQL missing %q: %s", want, ordinary.SQL)
+		}
+	}
+	if strings.Contains(ordinary.SQL, "gap_seq = NULL") || strings.Contains(ordinary.SQL, "gap_seq = @gap") {
+		t.Fatalf("ordinary commit SQL mentions refill gap clauses: %s", ordinary.SQL)
+	}
+
+	mid := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 3, Gap: ptr(int64(5))}, leaseMoney{})
+	if mid.Params["gap"] != int64(5) {
+		t.Fatalf("mid refill commit gap param: %v", mid.Params["gap"])
+	}
+	for _, want := range []string{"commit_version = @read", "state = 'draining'", "gap_seq = @gap", "boundary_seq IS NULL"} {
+		if !strings.Contains(mid.SQL, want) {
+			t.Fatalf("mid refill commit SQL missing %q: %s", want, mid.SQL)
+		}
+	}
+	if strings.Contains(mid.SQL, "gap_seq = NULL") {
+		t.Fatalf("mid refill commit without Boundary clears gap_seq: %s", mid.SQL)
+	}
+
+	at := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	final := commitLeaseStatement(CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 5, Gap: ptr(int64(5)),
+		Boundary: &Boundary{S: 5, T: at}}, leaseMoney{})
+	for _, want := range []string{"gap_seq = NULL", "commit_version = @read", "state = 'draining'", "gap_seq = @gap", "boundary_seq IS NULL"} {
+		if !strings.Contains(final.SQL, want) {
+			t.Fatalf("final refill commit SQL missing %q: %s", want, final.SQL)
+		}
+	}
+}
+
+func TestRefillCommitGuardsByItself(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	at := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	gap := int64(5)
+
+	makeStoppedDraining := func() LeaseRef {
+		t.Helper()
+		ref := grantLease(t, s, 100, 200)
+		if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1}); got.Refused != "" || got.NewVersion != 1 {
+			t.Fatalf("seed commit: %+v", got)
+		}
+		if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+			t.Fatalf("StopForGap: %v %v", ok, err)
+		}
+		if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+			t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+		}
+		return ref
+	}
+
+	cases := []struct {
+		name    string
+		setup   func() (LeaseRef, CommitRequest)
+		wantRef Refusal
+	}{
+		{
+			name: "another gap",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Gap: ptr(int64(4)),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedGap,
+		},
+		{
+			name: "another gap with boundary",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 5, LastTick: 9, Gap: ptr(int64(4)),
+					Boundary: &Boundary{S: 5, T: at}, Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedGap,
+		},
+		{
+			name: "no gap",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 100, 200)
+				commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+				if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+					t.Fatalf("drain: %v %v", ok, err)
+				}
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedGap,
+		},
+		{
+			name: "open lease",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 100, 200)
+				commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+				if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+					t.Fatalf("StopForGap: %v %v", ok, err)
+				}
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedNotDraining,
+		},
+		{
+			name: "lease with S stored",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				execLease(t, ref, `UPDATE tr_lease SET boundary_seq = 1, boundary_publish_time = CURRENT_TIMESTAMP()
+				                    WHERE workspace_id = @w AND lease_id = @l`)
+				// Even when AppliedSeq matches stored S, a refill commit is refused.
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 1, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedBoundary,
+		},
+		{
+			name: "closed lease with gap",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				execLease(t, ref, `UPDATE tr_lease SET state = 'closed', closed_at = CURRENT_TIMESTAMP(), close_kind = 'auditor'
+				                    WHERE workspace_id = @w AND lease_id = @l`)
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedClosed,
+		},
+		{
+			name: "closed lease without gap",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := grantLease(t, s, 100, 200)
+				commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+				execLease(t, ref, closeIt)
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedClosed,
+		},
+		{
+			name: "another version",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 0, AppliedSeq: 2, Gap: ptr(gap),
+					Boundary: &Boundary{S: 2, T: at}, Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedVersion,
+		},
+		{
+			name: "another version without boundary",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 0, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedVersion,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, req := tc.setup()
+			beforeLease := readLease(t, s, ref)
+			beforeCredits := readRows(t, ref.Workspace)
+			got := commitOne(t, s, req)
+			if got.Refused != tc.wantRef {
+				t.Fatalf("got refusal %q, want %q", got.Refused, tc.wantRef)
+			}
+			if afterLease := readLease(t, s, ref); afterLease != beforeLease {
+				t.Fatalf("lease changed on refusal: before %+v, after %+v", beforeLease, afterLease)
+			}
+			if afterCredits := readRows(t, ref.Workspace); !slices.Equal(afterCredits, beforeCredits) {
+				t.Fatalf("credit rows changed on refusal: before %+v, after %+v", beforeCredits, afterCredits)
+			}
+		})
+	}
+}
+
+func TestRefillCommitLeavesAndClearsGap(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 100, 200)
+	h1 := snapped("h1", 20, 10, 1)
+	if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1, PutHolds: []HoldRow{h1}}); got.Refused != "" {
+		t.Fatalf("seed commit: %+v", got)
+	}
+	gap := int64(5)
+	if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+		t.Fatalf("StopForGap: %v %v", ok, err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+
+	// Commit with Gap and no Boundary advances progress and leaves gap_seq set.
+	mid := commitOne(t, s, CommitRequest{
+		Ref: ref, ReadVersion: 1, AppliedSeq: 3, Gap: ptr(gap),
+		Money:   []MoneyOp{Book(15, 0)},
+		Winners: []Winner{{AuthorizationID: "a2", Kind: "settle", Charge: 15, RecordID: "o2"}},
+	})
+	if mid.Refused != "" || mid.NewVersion != 2 || mid.State != "draining" {
+		t.Fatalf("mid refill commit: %+v", mid)
+	}
+	afterMid := readLease(t, s, ref)
+	if afterMid.CommitVersion != 2 || afterMid.AppliedSeq != 3 || afterMid.Consumed != 15 ||
+		!afterMid.GapSeq.Valid || afterMid.GapSeq.Int64 != gap || afterMid.BoundarySeq.Valid {
+		t.Fatalf("lease after mid refill commit: %+v", afterMid)
+	}
+	identityHolds(t, s, ref.Workspace)
+
+	// Ordinary commit, StopForGap, Reap, and CloseLease remain refused while gap_seq stands.
+	if got := commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: 2, AppliedSeq: 4}); got.Refused != RefusedGap {
+		t.Fatalf("ordinary commit while gap stands: %+v", got)
+	}
+	if ok, _, err := s.StopForGap(ctx, ref, 2, 6); err != nil || ok {
+		t.Fatalf("StopForGap while gap stands: ok=%v err=%v", ok, err)
+	}
+	reapAt := h1.Deadline.Add(testConfig().Grace + time.Second)
+	reapRefusal, _, err := s.Reap(ctx, ref, 2, reapAt, ReapRow{
+		AuthorizationID: "h1", RecordID: "reap-h1", Charge: 10, Estimate: 20,
+		SnapshotOwnerSeq: 1, Digest: bytes.Repeat([]byte{0xab}, 32), Money: []byte(`{"charge":10}`),
+	})
+	if err != nil || reapRefusal != RefusedGap {
+		t.Fatalf("Reap while gap stands: refused=%q err=%v", reapRefusal, err)
+	}
+	closeRes, err := s.CloseLease(ctx, ref, 2, time.Time{}, afterMid.Expiry.Add(testConfig().MaxLife+testConfig().Grace+time.Second))
+	if err != nil || closeRes.Refused != RefusedGap {
+		t.Fatalf("CloseLease while gap stands: %+v err=%v", closeRes, err)
+	}
+
+	// Commit with Gap and Boundary stores S and T and clears gap_seq atomically.
+	at := time.Date(2026, 10, 8, 12, 30, 0, 0, time.UTC)
+	final := commitOne(t, s, CommitRequest{
+		Ref: ref, ReadVersion: 2, AppliedSeq: 5, LastTick: 9, Gap: ptr(gap),
+		Boundary:       &Boundary{S: 5, T: at},
+		HoldsListedSeq: ptr(int64(5)),
+		AuditFault:     ptr(int64(4)),
+		Money:          []MoneyOp{Book(25, 0)},
+		Winners:        []Winner{{AuthorizationID: "a5", Kind: "settle", Charge: 25, RecordID: "o5"}},
+	})
+	if final.Refused != "" || final.NewVersion != 3 || final.State != "draining" ||
+		final.AuditFault == nil || *final.AuditFault != 4 {
+		t.Fatalf("final refill commit: %+v", final)
+	}
+	afterFinal := readLease(t, s, ref)
+	if afterFinal.CommitVersion != 3 || afterFinal.AppliedSeq != 5 || afterFinal.LastTick != 9 ||
+		afterFinal.Consumed != 40 || afterFinal.GapSeq.Valid ||
+		!afterFinal.BoundarySeq.Valid || afterFinal.BoundarySeq.Int64 != 5 ||
+		!afterFinal.BoundaryPublishTime.Valid || !afterFinal.BoundaryPublishTime.Time.Equal(at) ||
+		!afterFinal.Revoked || afterFinal.AuditFaultSeq != (spanner.NullInt64{Int64: 4, Valid: true}) ||
+		afterFinal.HoldsListedSeq != (spanner.NullInt64{Int64: 5, Valid: true}) {
+		t.Fatalf("lease after final refill commit: %+v", afterFinal)
+	}
+	identityHolds(t, s, ref.Workspace)
+
+	// An ordinary commit is taken after the gap is cleared.
+	ordinary := commitOne(t, s, CommitRequest{
+		Ref: ref, ReadVersion: 3, AppliedSeq: 5, LastTick: 10,
+	})
+	if ordinary.Refused != "" || ordinary.NewVersion != 4 {
+		t.Fatalf("ordinary commit after gap cleared: %+v", ordinary)
+	}
+	// A later refill commit naming the old gap is refused.
+	late := commitOne(t, s, CommitRequest{
+		Ref: ref, ReadVersion: 4, AppliedSeq: 5, Gap: ptr(gap),
+	})
+	if late.Refused != RefusedGap {
+		t.Fatalf("late refill commit after gap cleared: %+v", late)
+	}
+
+	t.Run("final refill overrun books fault usage", func(t *testing.T) {
+		overRef := grantLease(t, s, 100, 200)
+		if got := commitOne(t, s, CommitRequest{Ref: overRef, AppliedSeq: 1}); got.Refused != "" {
+			t.Fatalf("seed commit: %+v", got)
+		}
+		if ok, _, err := s.StopForGap(ctx, overRef, 1, gap); err != nil || !ok {
+			t.Fatalf("StopForGap: %v %v", ok, err)
+		}
+		if ok, _, err := s.OwnerMarkDraining(ctx, owner, overRef); err != nil || !ok {
+			t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+		}
+		beforeRows := readRows(t, overRef.Workspace)
+		got := commitOne(t, s, CommitRequest{
+			Ref: overRef, ReadVersion: 1, AppliedSeq: 5, LastTick: 9, Gap: ptr(gap),
+			Boundary: &Boundary{S: 5, T: at},
+			Money:    []MoneyOp{Book(130, 0)},
+			Winners:  []Winner{{AuthorizationID: "a5", Kind: "settle", Charge: 130, RecordID: "o5"}},
+		})
+		if got.Refused != "" || got.NewVersion != 2 || got.State != "draining" || !slices.Equal(got.Faults, []int64{30}) {
+			t.Fatalf("overrun final refill commit: %+v", got)
+		}
+		l := readLease(t, s, overRef)
+		if l.Consumed != 100 || l.FaultUsage != 30 || l.GapSeq.Valid ||
+			!l.BoundarySeq.Valid || l.BoundarySeq.Int64 != 5 {
+			t.Fatalf("lease after overrun refill: %+v", l)
+		}
+		afterRows := readRows(t, overRef.Workspace)
+		if len(afterRows) != 1 || afterRows[0].usage-beforeRows[0].usage != 130 {
+			t.Fatalf("credit rows after overrun refill: before %+v, after %+v", beforeRows, afterRows)
+		}
+		identityHolds(t, s, overRef.Workspace)
+	})
+}
+
+func TestTwoRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 100, 200)
+	commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+	gap := int64(4)
+	if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+		t.Fatalf("StopForGap: %v %v", ok, err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+
+	start := make(chan struct{})
+	type outcome struct {
+		res CommitResult
+		err error
+	}
+	ch := make(chan outcome, 2)
+	at := time.Date(2026, 10, 8, 13, 0, 0, 0, time.UTC)
+	for i := range 2 {
+		go func(i int) {
+			<-start
+			res, _, err := s.Commit(ctx, []CommitRequest{{
+				Ref: ref, ReadVersion: 1, AppliedSeq: 4, LastTick: 10, Gap: ptr(gap),
+				Boundary: &Boundary{S: 4, T: at},
+				Money:    []MoneyOp{Book(10, 0)},
+				Winners:  []Winner{{AuthorizationID: fmt.Sprintf("a-%d", i), Kind: "settle", Charge: 10, RecordID: "o4"}},
+			}})
+			if err != nil {
+				ch <- outcome{err: err}
+				return
+			}
+			ch <- outcome{res: res[0]}
+		}(i)
+	}
+	close(start)
+
+	var won, refused int
+	for range 2 {
+		o := <-ch
+		if o.err != nil {
+			t.Fatalf("refill commit error: %v", o.err)
+		}
+		switch o.res.Refused {
+		case "":
+			won++
+			if o.res.NewVersion != 2 {
+				t.Fatalf("winner version %d, want 2", o.res.NewVersion)
+			}
+		case RefusedVersion:
+			refused++
+		default:
+			t.Fatalf("unexpected refusal: %+v", o.res)
+		}
+	}
+	if won != 1 || refused != 1 {
+		t.Fatalf("two refills at same version: won=%d refused=%d, want 1 and 1", won, refused)
+	}
+	after := readLease(t, s, ref)
+	if after.CommitVersion != 2 || after.Consumed != 10 || after.GapSeq.Valid || !after.BoundarySeq.Valid || after.BoundarySeq.Int64 != 4 {
+		t.Fatalf("lease after racing refills: %+v", after)
+	}
+	identityHolds(t, s, ref.Workspace)
+}
+
+func TestTwoPartialRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 100, 200)
+	commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+	gap := int64(5)
+	if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+		t.Fatalf("StopForGap: %v %v", ok, err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+
+	start := make(chan struct{})
+	type outcome struct {
+		res CommitResult
+		err error
+	}
+	ch := make(chan outcome, 2)
+	for i := range 2 {
+		go func(i int) {
+			<-start
+			res, _, err := s.Commit(ctx, []CommitRequest{{
+				Ref: ref, ReadVersion: 1, AppliedSeq: 3, Gap: ptr(gap),
+				Money:   []MoneyOp{Book(10, 0)},
+				Winners: []Winner{{AuthorizationID: fmt.Sprintf("a-%d", i), Kind: "settle", Charge: 10, RecordID: "o3"}},
+			}})
+			if err != nil {
+				ch <- outcome{err: err}
+				return
+			}
+			ch <- outcome{res: res[0]}
+		}(i)
+	}
+	close(start)
+
+	var won, refused int
+	for range 2 {
+		o := <-ch
+		if o.err != nil {
+			t.Fatalf("partial refill commit error: %v", o.err)
+		}
+		switch o.res.Refused {
+		case "":
+			won++
+			if o.res.NewVersion != 2 || o.res.State != "draining" {
+				t.Fatalf("winner result %+v, want version 2 draining", o.res)
+			}
+		case RefusedVersion:
+			refused++
+		default:
+			t.Fatalf("unexpected refusal: %+v", o.res)
+		}
+	}
+	if won != 1 || refused != 1 {
+		t.Fatalf("two partial refills at same version: won=%d refused=%d, want 1 and 1", won, refused)
+	}
+	after := readLease(t, s, ref)
+	if after.CommitVersion != 2 || after.AppliedSeq != 3 || after.Consumed != 10 ||
+		!after.GapSeq.Valid || after.GapSeq.Int64 != gap || after.BoundarySeq.Valid {
+		t.Fatalf("lease after racing partial refills: %+v", after)
+	}
+	packs, _, err := s.LoadWinners(ctx, ref)
+	if err != nil || len(packs) != 1 || packs[0].CommitVersion != 2 || len(packs[0].Winners) != 1 {
+		t.Fatalf("winners after racing partial refills: %+v %v, want 1 pack with 1 winner", packs, err)
+	}
+	identityHolds(t, s, ref.Workspace)
+	if problems, err := s.CheckWinners(ctx, ref.Workspace); err != nil || len(problems) > 0 {
+		t.Fatalf("CheckWinners: %v %v", problems, err)
 	}
 }

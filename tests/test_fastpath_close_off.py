@@ -4063,12 +4063,12 @@ def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files
     assert apart_t.read_text(encoding="utf-8") == "auth-today-a\n"
 
 
-def test_heartbeat_apart_refuses_incomplete_or_gapped_pack_ranges(
+def test_heartbeat_apart_reads_a_commit_with_no_winner_with_or_without_its_empty_pack(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Every commit inserts one pack (commit.go) and auditor closure advances
-    commit_version by one. A lease missing any pack in its contiguous range is
-    refused even if exported pack_count was lowered to match."""
+    """A commit with no winner stores no pack (commit.go); the releases before
+    stored an empty one. The two exports of a lease get one answer, whatever it
+    is. An export that has fewer packs than the lease's count is refused."""
     lease = _make_b64_id(b"lease-packs-0001")
     la = "gwa-" + lease + _make_b64_id(b"rand-packs-00001")
     eol = "2026-12-28T12:00:00Z"
@@ -4097,51 +4097,84 @@ def test_heartbeat_apart_refuses_incomplete_or_gapped_pack_ranges(
         cap = capsys.readouterr()
         return code, cap.out, cap.err
 
-    # 1. Auditor-closed lease at version 3 with only empty pack 1 and
-    # pack_count=1 is refused instead of passing as closed_released.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "1", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z")],
-    )
-    assert code == 2 and "complete pack range" in err
+    settle = {"a": la, "kind": "settle", "charge": 10, "work": _settle_work()}
+    adopted = {"a": "gwa-" + lease + _make_b64_id(b"rand-packs-00002"), "kind": "refund", "charge": 0,
+               "record_id": _drain_refund_id(), "work": _disp_work()}
+    released = _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3")
+    settled = _auth_row("row-1", "ws-packs", lease, env, eol, "open", None, expiry, None, "3")
 
-    # 2. Auditor-closed lease at version 2 with pack_count=0 is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "2"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "2", "0")],
-    )
-    assert code == 2 and "complete pack range" in err
+    def packs(auth: list[Any], stored: list[tuple[str, list[dict[str, Any]], str]]) -> list[list[Any]]:
+        lease_part = auth[-5:]
+        assert lease_part in (["closed", "auditor", expiry, closed_at, "3"], ["open", None, expiry, None, "3"])
+        head = ("ws-packs", lease, *lease_part, str(len(stored)))
+        return [
+            _pack_row(*head, version, str(len(winners)), _pack_bytes(winners), done) for version, winners, done in stored
+        ] or [_pack_row(*head)]
 
-    # 3. Open lease at version 3 with packs 1 and 3 (missing pack 2) and
-    # pack_count=2 is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "open", None, expiry, None, "3"),
-        [
-            _pack_row("ws-packs", lease, "open", None, expiry, None, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:10:00Z"),
-            _pack_row("ws-packs", lease, "open", None, expiry, None, "3", "2", "3", "1", _pack_bytes([{"a": la, "kind": "settle", "charge": 10, "record_id": "o1", "work": _settle_work()}]), "2026-12-28T12:05:00Z"),
-        ],
-    )
-    assert code == 2 and "complete pack range" in err
+    early, late = "2026-12-28T10:30:00Z", "2026-12-28T12:05:00Z"
+    cases: list[tuple[str, list[Any], list[tuple[str, list[dict[str, Any]], str]], int, Any]] = [
+        ("closed with no winner at all", released, [("1", [], early), ("2", [], early)], 0, {"closed_released": 1, "winners": 0}),
+        ("a settle after commits without one", settled,
+         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o3"}], late)], 0, {"closed_released": 0, "winners": 1}),
+        # Each commit without a winner took a number of the owner's at least.
+        ("a settle whose number the commits before it took", settled,
+         [("1", [], early), ("2", [], early), ("3", [{**settle, "record_id": "o2"}], late)], 2, "must strictly increase"),
+        # The adopted refund's number is after those two, so it is 3 at least.
+        ("a settle whose number the winner before it in its pack took", settled,
+         [("1", [], early), ("2", [], early),
+          ("3", [adopted, {**settle, "record_id": "o3"}], late)],
+         2, "must strictly increase within a pack"),
+    ]
+    for name, auth, stored, want, said in cases:
+        whole = run_case(auth, packs(auth, stored))
+        sparse = run_case(auth, packs(auth, [row for row in stored if row[1]]))
+        assert whole == sparse, name
+        code, out_text, err = whole
+        assert code == want, (name, whole)
+        assert said in err if want else said.items() <= json.loads(out_text).items(), (name, whole)
 
-    # 4. Auditor-closed lease at version 3 with pack_count=2 but only pack 1
-    # present is refused.
-    code, _, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [_pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z")],
-    )
-    assert code == 2 and "does not include every pack" in err
+    # Commits without a pack are counted, not listed. The last number that there
+    # is can be adopted, and by one winner only.
+    last = 2**63 - 1
+    other = {**adopted, "a": "gwa-" + lease + _make_b64_id(b"rand-packs-00003")}
+    taking = {**settle, "record_id": _drain_settle_id()}
+    for commits, winners, refused in (
+        (2**62, [{**settle, "record_id": f"o{2**62}"}], None),
+        (last, [{**settle, "record_id": f"o{2**62}"}], "must strictly increase"),
+        (last, [taking], None),
+        (last, [taking, other], "exceed INT64 range"),
+    ):
+        # An adopted winner has its row in the drain log.
+        drained = [_drain_auth_row("ws-packs", lease, w["a"]) for w in winners if not w["record_id"].startswith("o")]
+        row = _pack_row("ws-packs", lease, *settled[-5:-1], str(commits), "1", str(commits), str(len(winners)),
+                        _pack_bytes(winners), late, drain_auth_count=str(len(drained)))
+        code, out_text, err = run_case([*settled[:-1], str(commits)], [row, *drained])
+        assert code == (2 if refused else 0), (commits, winners, out_text, err)
+        assert refused in err if refused else json.loads(out_text)["winners"] == 1, (commits, winners, out_text, err)
 
-    # 5. Control: auditor-closed lease at version 3 with complete packs 1 and 2
-    # passes as closed_released.
-    code, out_text, err = run_case(
-        _auth_row("row-1", "ws-packs", lease, env, eol, "closed", "auditor", expiry, closed_at, "3"),
-        [
-            _pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "1", "0", _pack_bytes([]), "2026-12-28T10:30:00Z"),
-            _pack_row("ws-packs", lease, "closed", "auditor", expiry, closed_at, "3", "2", "2", "0", _pack_bytes([]), "2026-12-28T10:40:00Z"),
-        ],
-    )
-    assert code == 0 and err == ""
-    assert json.loads(out_text)["closed_released"] == 1
+    # A version that the lease has not reached is no commit of its, whoever asks.
+    a_file.write_text(_result_set(close_off.APART_AUTH_COLUMNS, [settled]), encoding="utf-8")
+    auths = close_off.read_apart_auths([("auths", a_file.read_text(encoding="utf-8"))])
+    for reached, code_ok in ((3, True), (2, False), (1, False)):
+        rows = packs(settled, [("3", [{**settle, "record_id": "o3"}], late)])
+        snaps, by_auth, drains = close_off.read_apart_winners(
+            [("winners", _result_set(close_off.APART_WINNER_COLUMNS, rows))])
+        snaps["ws-packs", lease]["lease_commit_version"] = reached
+        for row in auths.values():
+            row["lease_commit_version"] = reached
+        if code_ok:
+            assert close_off.close_heartbeat_apart(["row-1"], auths, snaps, by_auth, drains)["winners"] == 1
+            continue
+        with pytest.raises(close_off.Refused, match="outside its lease_commit_version bound"):
+            close_off.close_heartbeat_apart(["row-1"], auths, snaps, by_auth, drains)
+
+    # The lease's own count says how many packs there are.
+    for auth, stored in ((released, [("1", [], early)]), (settled, [("3", [{**settle, "record_id": "o3"}], late)])):
+        rows = packs(auth, stored)
+        for row in rows:
+            row[[name for name, _ in close_off.APART_WINNER_COLUMNS].index("pack_count")] = "2"
+        code, _, err = run_case(auth, rows)
+        assert code == 2 and "does not include every pack" in err
 
 
 def test_heartbeat_apart_refuses_contradictory_drain_and_closure_evidence(

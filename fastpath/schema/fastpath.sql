@@ -380,6 +380,13 @@ CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at);
 -- table after it was first applied.
 ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP;
 
+-- When the lease was granted, Spanner's time (§4.8, Retention): a refill
+-- refuses a lease older than 31 days less a margin, or one without it. Added
+-- in two statements so leases that already exist keep NULL, while later grants
+-- take the default without naming the column.
+ALTER TABLE tr_lease ADD COLUMN granted_at TIMESTAMP;
+ALTER TABLE tr_lease ALTER COLUMN granted_at SET DEFAULT (CURRENT_TIMESTAMP());
+
 -- The allocation per donor shard (§4.2). The spike's choice of form: a row
 -- per donor, so each of the three writers' arithmetic is one conditional
 -- statement. Donors are in ascending shard order, the first the lowest:
@@ -442,8 +449,8 @@ CREATE TABLE tr_lease_handoff (
 ) PRIMARY KEY (workspace_id, lease_id, chunk_seq),
   INTERLEAVE IN PARENT tr_lease ON DELETE CASCADE;
 
--- The winners (§4.8), one pack per lease per commit, each winner with its
--- pending work, refunds and zero charges included. A pack goes only with its
+-- The winners (§4.8), one pack per lease per commit that has any, each winner
+-- with its pending work, refunds and zero charges included. A pack goes only with its
 -- lease's row, which is kept seven days after the lease has closed with no
 -- pack's work pending: so while the row is kept, every pack is, and an
 -- authorization none of them names had no winner (§4.9).

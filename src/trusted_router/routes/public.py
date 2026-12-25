@@ -1906,6 +1906,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_llm_zero_data_retention() -> str:
         return public_page_html(settings, "llm-zero-data-retention")
 
+    @public_html_route("/verify-ai-model")
+    def seo_verify_ai_model() -> str:
+        return public_page_html(settings, "verify-ai-model")
+
+    @public_html_route("/llm-model-substitution")
+    def seo_llm_model_substitution() -> str:
+        return public_page_html(settings, "llm-model-substitution")
+
+    @public_html_route("/confidential-inference-verification")
+    def seo_confidential_inference_verification() -> str:
+        return public_page_html(settings, "confidential-inference-verification")
+
+    @public_html_route("/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+    def seo_cloud_inference_hub() -> str:
+        return public_page_html(settings, "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+
+    @public_html_route("/multi-cloud-llm-api")
+    def seo_multi_cloud_llm_api() -> str:
+        return public_page_html(settings, "multi-cloud-llm-api")
+
+    @public_html_route("/bedrock-throttling-quota-guide")
+    def seo_bedrock_quota_guide() -> str:
+        return public_page_html(settings, "bedrock-throttling-quota-guide")
+
     @public_html_route("/claude-api-privacy")
     def seo_claude_api_privacy() -> str:
         return public_page_html(settings, "claude-api-privacy")
@@ -2561,16 +2585,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             ).encode(),
         )
 
+    @app.get("/leaderboard/ultrafast/nominees.json", include_in_schema=False)
+    async def ultrafast_nominees(background_tasks: BackgroundTasks) -> Response:
+        def build() -> bytes:
+            from trusted_router.synthetic import fast_routes
+
+            # Reuse the published regular-probe snapshot, never a new analytics query.
+            snapshot = current_public_analytics_snapshot(
+                "leaderboard_evidence", reader=lambda _: _leaderboard_evidence_snapshot(settings),
+            )
+            pool = fast_routes.text_pool()
+            leaders = fast_routes.observed_leaders(
+                row for row in (snapshot or {}).get("models", [])
+                if (row.get("provider"), row.get("model")) in pool
+            )
+            return _json_body({"routes": leaders})
+
+        return await _cached_public_response(
+            settings, key="leaderboard:ultrafast:nominees:v1", media_type="application/json",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS, stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks, build=build,
+        )
+
     @public_html_route("/leaderboard/ultrafast")
-    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+    async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
+        metric = request.query_params.get("metric", "generation")
+        if metric not in {"generation", "answer", "archive"}:
+            metric = "generation"
         return await _cached_public_response(
             settings,
-            key="leaderboard:ultrafast:page",
+            key=f"leaderboard:ultrafast:{metric}",
             media_type="text/html",
             ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
             stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
             background_tasks=background_tasks,
-            build=lambda: public_ultrafast_html(settings).encode(),
+            build=lambda: public_ultrafast_html(settings, metric=metric).encode(),
         )
 
     @public_html_route("/leaderboard/video")

@@ -98,6 +98,7 @@ def test_console_identity_start_uses_shared_dev_flow_and_redirects() -> None:
 
     response = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     updated = STORE.get_user(user.id)
@@ -115,6 +116,7 @@ def test_console_identity_start_maps_prerequisite_and_credit_errors() -> None:
 
     prereqs = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     _fund(user, workspace)
@@ -129,6 +131,7 @@ def test_console_identity_start_maps_prerequisite_and_credit_errors() -> None:
     ) == "accepted"
     insufficient = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -149,6 +152,7 @@ def test_console_identity_start_maps_disabled_provider_to_unavailable() -> None:
 
     response = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -178,6 +182,7 @@ def test_first_rejected_number_carries_block_reason_to_checklist() -> None:
     _fund(user, workspace)
     page = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18761234567", "channel": "voice", "sms_consent": "yes"},
         follow_redirects=True,
     )
@@ -217,6 +222,7 @@ def test_round3_refusal_survives_navigation_and_identity_approval() -> None:
     _fund(user, workspace)
     client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18765550123", "sms_consent": "yes"},
     )
     assert 'data-step="phone" data-step-state="blocked-until-identity"' in client.get(

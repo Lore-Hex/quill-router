@@ -126,6 +126,10 @@ def test_every_router_deploy_sets_http_liveness_and_gen2(
             "httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,"
             "periodSeconds=10,timeoutSeconds=9,failureThreshold=6"
         )
+        # The fast path nodes' internal port is for the tagged services, the public
+        # one not among them (infra/fastpath_door_firewall.tf).
+        tags = [deploy[i + 1] for i, arg in enumerate(deploy) if arg.startswith("--network-tags")]
+        assert tags == ([] if script == "public_surface.sh" else ["tr-fastpath-client"])
         # Preserve Cloud Run's existing TCP startup probe and cold-start budget.
         assert not any(arg.startswith("--startup-probe") for arg in deploy)
 
@@ -1041,7 +1045,7 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     assert config.async_settle_pilot_workspace_ids == frozenset()
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].split(","))
-    assert len(reserved) == 2
+    assert len(reserved) == 3
     assert admission_workspaces(config) == {"admission_excluded_workspaces": sorted(reserved)}
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
@@ -1200,6 +1204,32 @@ def _rollout_harness_with_live_primary(
         ),
     )
     return DeployScriptHarness(tmp_path / "live-primary-rollout")
+
+
+@pytest.mark.parametrize("suffix", ["", "-terminal-c1"])
+def test_rollout_stops_before_staging_without_a_unique_client_ip_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    script = "scripts/deploy/rollout.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    backend = f"trusted-router-control{suffix}-backend"
+    drift = json.dumps({
+        "loadBalancingScheme": "EXTERNAL_MANAGED",
+        "securityPolicy": "global/securityPolicies/trusted-router-legacy-edge",
+        "customRequestHeaders": [
+            "X-TrustedRouter-Client-IP:{client_ip_address}",
+            "x-trustedrouter-client-ip:{client_ip_address}",
+        ],
+    })
+    monkeypatch.setitem(SCRIPT_FIXTURES, script, replace(fixture, responses=(
+        (rf"backend-services describe {backend} --global --format=json", drift),
+        *fixture.responses,
+    )))
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, _LIVE_PRIMARY_ENV)
+    run = isolated.run(script)
+    assert run.returncode != 0
+    assert f"cannot verify ingress limiter identity on {backend}" in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
 
 
 def test_rollout_renders_no_bigtable_analytics_settings(

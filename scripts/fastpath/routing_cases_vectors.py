@@ -356,7 +356,7 @@ def cases() -> list[dict[str, Any]]:
     add("context_prompt_at_the_limit", {"model": FLASH, "estimated_input_tokens": 65_536})
     add("context_prompt_one_over", {"model": FLASH, "estimated_input_tokens": 65_537})
     add("context_max_completion_tokens", {"model": FLASH, "estimated_input_tokens": 65_000, "max_completion_tokens": 537, "output_tokens": 537})
-    add("context_max_tokens_wins", {"model": FLASH, "estimated_input_tokens": 65_000, "max_tokens": 536, "max_completion_tokens": 9_999, "output_tokens": 536})
+    add("context_equal_limits", {"model": FLASH, "estimated_input_tokens": 65_000, "max_tokens": 536, "max_completion_tokens": 536, "output_tokens": 536})
     add("context_max_output_tokens_only_prices", {"model": FLASH, "estimated_input_tokens": 65_536, "max_output_tokens": 9_999, "output_tokens": 9_999})
     add("context_excludes_some_models", {"model": FLASH, "models": [GLM, TENCENT_FLASH], "estimated_input_tokens": 50_000})
     add("context_excludes_the_first_model", {"model": TENCENT_FLASH, "models": [FLASH], "estimated_input_tokens": 40_000})

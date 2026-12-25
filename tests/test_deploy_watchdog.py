@@ -66,6 +66,7 @@ def _routes(watchdog: Any, terminal: Any = "us-central1", unversioned_settle: An
 def _routes_from_terraform(monkeypatch) -> None:
     # Unit tests never call gcloud; live URL map reading has its own tests.
     monkeypatch.setenv("TR_WATCHDOG_LIVE_ROUTES", "0")
+    monkeypatch.delenv("PROJECT_ID", raising=False)
 
 
 def _gw(status: str, region: str = "us-central1", probe: str = "tls_health", target: str | None = None) -> dict:
@@ -363,8 +364,8 @@ def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probe
     url_map = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(), flags=re.MULTILINE)
     matcher = url_map.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
-    assert len(blocks) == 2
-    plain_block, settle_block = blocks
+    assert len(blocks) == 3
+    plain_block, settle_block, heartbeat_block = blocks
     for block in blocks:
         assert "for_each = local.terminal_c1_route_enabled ? [1] : []" in block
         # Authorize is not a terminal path: the probe's /v1 authorize falls to
@@ -374,10 +375,12 @@ def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probe
     assert '"/internal/gateway/settle"' not in plain_block
     assert '"/v1/internal/gateway/settle"' in plain_block
     for path in watchdog.TERMINAL_PATHS[1:]:
-        assert f'"{path}"' in plain_block and f'"/v1{path}"' in plain_block
-    assert 'paths = ["/internal/gateway/settle"]' in settle_block
-    assert "google_compute_backend_service.control_terminal_c1.id" in settle_block
-    assert "google_compute_backend_service.fastpath_edge.id" in settle_block
+        weighted = path == "/internal/gateway/heartbeat"
+        assert (f'"{path}"' in plain_block) is not weighted and f'"/v1{path}"' in plain_block
+    for block, path in ((settle_block, "/internal/gateway/settle"), (heartbeat_block, "/internal/gateway/heartbeat")):
+        assert f'paths = ["{path}"]' in block
+        assert "google_compute_backend_service.control_terminal_c1.id" in block
+        assert "google_compute_backend_service.fastpath_edge.id" in block
     probes = (ROOT / "src" / "trusted_router" / "synthetic" / "probes.py").read_text()
     assert 'f"{base}/v1/internal/gateway/authorize"' in probes
     assert 'f"{base}/v1/internal/gateway/settle"' in probes
@@ -1503,9 +1506,18 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
 
 
 ZONE_IG = "https://compute/projects/p/zones/{}/instanceGroups/tr-fastpath-17-edge"
+SPLIT_LINK = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/global/backendServices/"
 
 
-def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
+def _split_url_map(c1_weight: int, edge_weight: int, *, zero_left_out: bool = True) -> dict:
+    """As the live map is read, a weight of 0 is left out."""
+    weighted: list[dict[str, object]] = [
+        {"backendService": SPLIT_LINK + name, "weight": weight}
+        for name, weight in (
+            ("trusted-router-control-terminal-c1-backend", c1_weight), ("tr-fastpath-edge-backend", edge_weight))
+    ]
+    if zero_left_out:
+        weighted = [{key: value for key, value in entry.items() if value != 0} for entry in weighted]
     return {
         "hostRules": [
             {"hosts": ["trustedrouter.com", "www.trustedrouter.com"], "pathMatcher": "trusted-router-service-surfaces"},
@@ -1517,18 +1529,16 @@ def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
              "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
             {"paths": ["/internal/gateway/settle"], "routeAction": {
                 "timeout": {"seconds": 24},
-                "weightedBackendServices": [
-                    {"backendService": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend", "weight": c1_weight},
-                    {"backendService": "https://compute/projects/p/global/backendServices/tr-fastpath-edge-backend", "weight": edge_weight},
-                ],
+                "weightedBackendServices": weighted,
             }},
         ]}],
     }
 
 
+@pytest.mark.parametrize("zero_left_out", [True, False], ids=["zero-left-out", "zero-written"])
 @pytest.mark.parametrize(("c1_weight", "edge_weight"), [(100, 0), (95, 5), (50, 50), (0, 100)])
 def test_live_split_settle_route_stays_conclusive_at_any_weight(
-    monkeypatch, capsys, c1_weight: int, edge_weight: int,
+    monkeypatch, capsys, c1_weight: int, edge_weight: int, zero_left_out: bool,
 ) -> None:
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
@@ -1536,7 +1546,7 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
         "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
         "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
     }
-    run = _gcloud(_split_url_map(c1_weight, edge_weight), backends)
+    run = _gcloud(_split_url_map(c1_weight, edge_weight, zero_left_out=zero_left_out), backends)
     routes = watchdog.load_routes(run)
     assert routes == watchdog.Routes(
         "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1",
@@ -1553,6 +1563,24 @@ def test_live_split_settle_route_stays_conclusive_at_any_weight(
     for path in ("/v1/internal/gateway/settle", "/internal/gateway/settle"):
         check = _cp("down", "europe-west4", "gateway_settle", target_url=f"https://trustedrouter.com{path}")
         assert watchdog.control_plane_region(check, routes, {"europe-west4"}) == "us-central1"
+        checks = [_cp("up", "europe-west4", "gateway_authorize"), check]
+        assert watchdog.control_plane_per_region(checks, ["us-central1"], routes) == {"us-central1": "down"}
+
+
+def test_a_split_all_on_the_edge_is_served_where_the_edge_is(monkeypatch, capsys) -> None:
+    """The region is read from the edge's own groups, and one that infra/ does
+    not name leaves unversioned settle inconclusive."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    run = _gcloud(_split_url_map(0, 100), {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("europe-west4-a"), ZONE_IG.format("europe-west4-b")],
+    })
+    live = watchdog.live_routes(run)
+    assert (live.terminal, live.unversioned_settle) == ("us-central1", "europe-west4")
+    routes = watchdog.load_routes(run)
+    assert (routes.terminal, routes.unversioned_settle) == ("us-central1", watchdog.UNREADABLE)
+    assert "serves unversioned settle from europe-west4 but infra/ says us-central1" in capsys.readouterr().out
 
 
 def _replace_changed(text: str, old: str, new: str) -> str:
@@ -1603,12 +1631,36 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
 @pytest.mark.parametrize("bad_case", [
     "edge-in-other-region",
     "edge-multi-region",
+    "edge-multi-region-at-100",
     "edge-empty-backends",
     "edge-unparseable-group",
     "edge-describe-error",
     "edge-describe-timeout",
+    "edge-describe-null",
+    "edge-describe-list",
     "zero-total-weight",
     "negative-weight",
+    "null-weight",
+    "bool-weight",
+    "float-weight",
+    "false-weight",
+    "float-zero-weight",
+    "null-entry",
+    "null-backend",
+    "sum-under-100",
+    "sum-over-100",
+    "left-out-beside-50",
+    "extra-key-without-weight",
+    "extra-key-beside-weight",
+    "zero-weight-without-backend",
+    "same-backend-twice",
+    "a-backend-again",
+    "a-backend-again-at-0",
+    "one-backend",
+    "third-backend",
+    "backend-of-another-name",
+    "backend-of-another-project",
+    "zero-weight-of-another-project",
     "missing-weighted-services",
     "only-v1-rule",
 ])
@@ -1620,6 +1672,7 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
     watchdog = _load_watchdog()
     url_map = _split_url_map(50, 50)
+    weighted = url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]
     backends = {
         "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
         "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
@@ -1627,6 +1680,9 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
     if bad_case == "edge-in-other-region":
         backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("europe-west4-a")]
     elif bad_case == "edge-multi-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-multi-region-at-100":
+        url_map = _split_url_map(0, 100)
         backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
     elif bad_case == "edge-empty-backends":
         backends["tr-fastpath-edge-backend"] = []
@@ -1636,6 +1692,50 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         url_map = _split_url_map(0, 0)
     elif bad_case == "negative-weight":
         url_map = _split_url_map(101, -1)
+    elif bad_case == "null-weight":
+        weighted[:] = [{**weighted[0], "weight": None}, {**weighted[1], "weight": 100}]
+    elif bad_case == "bool-weight":
+        weighted[:] = [{**weighted[0], "weight": 99}, {**weighted[1], "weight": True}]
+    elif bad_case == "float-weight":
+        weighted[0]["weight"] = 50.0
+    elif bad_case == "false-weight":
+        weighted[:] = [{**weighted[0], "weight": False}, {**weighted[1], "weight": 100}]
+    elif bad_case == "float-zero-weight":
+        weighted[:] = [{**weighted[0], "weight": 0.0}, {**weighted[1], "weight": 100}]
+    elif bad_case == "null-entry":
+        weighted[:] = [None, {**weighted[1], "weight": 100}]
+    elif bad_case == "null-backend":
+        weighted[:] = [{"backendService": None}, {**weighted[1], "weight": 100}]
+    elif bad_case == "sum-under-100":
+        weighted[0]["weight"] = 49
+    elif bad_case == "sum-over-100":
+        weighted[0]["weight"] = 51
+    elif bad_case == "left-out-beside-50":
+        del weighted[0]["weight"]
+    elif bad_case == "extra-key-without-weight":
+        weighted[:] = [{"backendService": weighted[0]["backendService"], "headerAction": {}}, {**weighted[1], "weight": 100}]
+    elif bad_case == "extra-key-beside-weight":
+        weighted[0]["headerAction"] = {}
+    elif bad_case == "zero-weight-without-backend":
+        weighted[:] = [{"weight": 0}, {**weighted[1], "weight": 100}]
+    elif bad_case == "same-backend-twice":
+        weighted[:] = [{"backendService": weighted[1]["backendService"]}, {**weighted[1], "weight": 100}]
+    elif bad_case == "a-backend-again":
+        weighted.append(dict(weighted[1]))
+    elif bad_case == "a-backend-again-at-0":
+        weighted.append({"backendService": weighted[1]["backendService"]})
+    elif bad_case == "one-backend":
+        weighted[:] = [{**weighted[1], "weight": 100}]
+    elif bad_case == "third-backend":
+        weighted.append({"backendService": SPLIT_LINK + "trusted-router-control-backend"})
+    elif bad_case == "backend-of-another-name":
+        weighted[:] = [{"backendService": SPLIT_LINK + "trusted-router-control-backend"}, {**weighted[1], "weight": 100}]
+    elif bad_case == "backend-of-another-project":
+        other = weighted[1]["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        weighted[:] = [{"backendService": weighted[0]["backendService"]}, {"backendService": other, "weight": 100}]
+    elif bad_case == "zero-weight-of-another-project":
+        other = weighted[0]["backendService"].replace("/quill-cloud-proxy/", "/another/")
+        weighted[:] = [{"backendService": other}, {**weighted[1], "weight": 100}]
     elif bad_case == "missing-weighted-services":
         url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
     elif bad_case == "only-v1-rule":
@@ -1652,13 +1752,27 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
             if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
                 raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
             return base_run(args, **kwargs)
-    else:
+    elif bad_case in ("edge-describe-null", "edge-describe-list"):
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                return subprocess.CompletedProcess(args, 0, "null" if bad_case == "edge-describe-null" else "[]", "")
+            return base_run(args, **kwargs)
+    elif bad_case.startswith("edge-"):
         run = base_run
+    else:
+        # The split itself is wrong, so its edge backend is not asked for: a
+        # gcloud that does not start would send every route to Terraform's.
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                raise OSError("gcloud did not start")
+            return base_run(args, **kwargs)
 
     routes = watchdog.load_routes(run)
     assert routes.terminal == "us-central1"
     assert routes.unversioned_settle == watchdog.UNREADABLE
-    assert "unversioned settle" in capsys.readouterr().out
+    # Not one of two regions that Terraform's happens to differ from.
+    said = "serves unversioned settle from None" if bad_case == "only-v1-rule" else "unversioned settle route is unreadable"
+    assert said in capsys.readouterr().out
     # Versioned settle probe (the synthetic monitor's probe) stays usable and
     # still produces a down verdict alongside a fresh good authorize.
     versioned_settle = _cp("down", "europe-west4", "gateway_settle")
@@ -1674,6 +1788,77 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         target_url="https://trustedrouter.com/internal/gateway/settle",
     )
     assert watchdog.control_plane_region(unversioned_settle, routes, {"europe-west4"}) is None
+
+
+@pytest.mark.parametrize("groups", [[], [NEG.format("us-central1"), NEG.format("europe-west4")]], ids=["none", "two regions"])
+def test_a_split_whose_first_backend_is_not_of_one_region_asks_for_no_other(monkeypatch, groups: list[str]) -> None:
+    """A gcloud that does not start for the second would send every route to
+    Terraform's, and count a failed settle against a region."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    base_run = _gcloud(_split_url_map(50, 50), {"trusted-router-control-terminal-c1-backend": groups})
+
+    def run(args, **kwargs):
+        if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+            raise OSError("gcloud did not start")
+        return base_run(args, **kwargs)
+
+    routes = watchdog.load_routes(run)
+    assert routes.unversioned_settle == watchdog.UNREADABLE
+    # Of two regions, a plain backend serves each monitor from its own: not Terraform's one.
+    assert routes.terminal == watchdog.UNREADABLE
+
+
+def test_a_backend_that_has_no_weight_does_not_matter_to_the_split(monkeypatch) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    routes = watchdog.load_routes(_gcloud(_split_url_map(0, 100), {
+        "trusted-router-control-terminal-c1-backend": [],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a")],
+    }))
+    assert (routes.terminal, routes.unversioned_settle) == (watchdog.UNREADABLE, "us-central1")
+
+
+def test_a_split_that_is_not_whole_has_no_backend_looked_up(monkeypatch) -> None:
+    """With no versioned rule, nothing else has asked for one before."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 49)
+    url_map["pathMatchers"][0]["pathRules"].pop(1)
+    run = _gcloud(url_map, {})
+    assert watchdog.load_routes(run).unversioned_settle == watchdog.UNREADABLE
+    assert [call[2] for call in run.calls] == ["url-maps"]
+
+
+@pytest.mark.parametrize("project", ["quill-cloud-proxy", "another"])
+@pytest.mark.parametrize(
+    ("link", "good"),
+    [
+        ("projects/PROJECT/global/backendServices/NAME", True),
+        ("https://www.googleapis.com/compute/v1/projects/PROJECT/global/backendServices/NAME", True),
+        ("https://compute.googleapis.com/compute/v1/projects/PROJECT/global/backendServices/NAME", True),
+        ("https://compute.example/compute/v1/projects/PROJECT/global/backendServices/NAME", False),
+        ("projects/PROJECT/regions/us-central1/backendServices/NAME", False),
+        ("projects/PROJECT/global/backendServices/x/NAME", False),
+        ("projects/not-PROJECT/global/backendServices/NAME", False),
+        ("NAME", False),
+    ],
+)
+def test_a_split_names_its_backends_in_the_forms_of_the_api(monkeypatch, project: str, link: str, good: bool) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    monkeypatch.setenv("PROJECT_ID", project)
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 50)
+    for entry in url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"]["weightedBackendServices"]:
+        name = entry["backendService"].rsplit("/", 1)[-1]
+        entry["backendService"] = link.replace("PROJECT", project).replace("NAME", name)
+    run = _gcloud(url_map, {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a")],
+    })
+    routes = watchdog.load_routes(run)
+    assert routes.terminal == "us-central1"
+    assert routes.unversioned_settle == ("us-central1" if good else watchdog.UNREADABLE)
 
 
 def test_missing_live_v1_settle_rule_still_makes_versioned_settle_inconclusive(monkeypatch, capsys) -> None:
@@ -1802,12 +1987,8 @@ def test_a_weighted_heartbeat_route_changes_nothing_that_the_watchdog_reads() ->
     watchdog = _load_watchdog()
     for source in (ROOT / "src" / "trusted_router" / "synthetic").rglob("*.py"):
         assert "gateway/heartbeat" not in source.read_text(encoding="utf-8"), source
-    then = ROOT / "tests" / "fixtures" / "heartbeat_route"
-    assert '"/internal/gateway/heartbeat"' in (then / "control_lb_url_map.tf").read_text(encoding="utf-8")
-    paths = {"url_map_path": then / "control_lb_url_map.tf", "edge_backend_path": then / "fastpath_edge_backend.tf"}
-    assert watchdog.terminal_route_region(**paths) == watchdog.terminal_route_region() == "us-central1"
-    assert watchdog.unversioned_settle_route_region(**paths) == watchdog.unversioned_settle_route_region() == "us-central1"
-    assert watchdog.terraform_lb_hosts(then / "control_lb_url_map.tf") == watchdog.terraform_lb_hosts()
+    assert 'paths = ["/internal/gateway/heartbeat"]' in (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    assert watchdog.terminal_route_region() == watchdog.unversioned_settle_route_region() == "us-central1"
 
     now = _split_url_map(95, 5)
     with_route = json.loads(json.dumps(now))

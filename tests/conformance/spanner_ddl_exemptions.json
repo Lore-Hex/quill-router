@@ -26,6 +26,10 @@
       "ExtraStatements: statements,": {
         "count": 1,
         "reason": "Emulator-only test harness: creates a throwaway database on a loopback Spanner emulator (storetest.Start refuses any other host and any GCP credentials) from fastpath/schema/fastpath.sql, the fast path's own schema; it never reaches a deployed database."
+      },
+      "op, err := e.databases.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{": {
+        "count": 1,
+        "reason": "Emulator-only test harness: applies throwaway schema updates on a loopback Spanner emulator (storetest.Start refuses any other host and any GCP credentials) to test multi-step migrations from fastpath/schema/fastpath.sql; it never reaches a deployed database."
       }
     },
     "fastpath/schema/schema_test.go": {
@@ -50,6 +54,12 @@
       "statement=\"${9#--ddl=}\"": {
         "count": 1,
         "reason": "A test double for gcloud in the tests of scripts/deploy/migrate_fastpath.sh (fastpath/schema/migration_test.go): it records the statements the migration gives it in a temporary directory and answers its schema queries from there; it reaches no database and dispatches no DDL."
+      }
+    },
+    "infra/fastpath.tf": {
+      "\"spanner.sessions.create\",": {
+        "count": 1,
+        "reason": "IAM permission name in the fast path nodes' custom role (Terraform); not Spanner DDL."
       }
     },
     "infra/fastpath_deploy_roles.tf": {

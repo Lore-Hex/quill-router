@@ -300,10 +300,11 @@ def _is_valid_terminal_split_rule(
     backends: set[str] = set()
     total_weight = 0
     for entry in weighted:
-        if not isinstance(entry, dict) or set(entry) != {"backendService", "weight"}:
+        # The API leaves a weight of 0 out of what it answers.
+        if not isinstance(entry, dict) or set(entry) | {"weight"} != {"backendService", "weight"}:
             return False
         backend = entry["backendService"]
-        weight = entry["weight"]
+        weight = entry.get("weight", 0)
         if not isinstance(backend, str) or type(weight) is not int or not 0 <= weight <= 100:
             return False
         backends.add(backend)
