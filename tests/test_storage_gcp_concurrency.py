@@ -9,12 +9,22 @@ transactions are no longer part of the GCP backend after C1.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import threading
 
+import pytest
+
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import freeze_spanner_clock, run_threads
+from trusted_router import storage_gcp_wallet_challenges, storage_models
 from trusted_router.storage import ApiKey, CreditAccount
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _seed_credit(store, workspace_id: str, total_microdollars: int) -> None:
@@ -38,23 +48,10 @@ def _credit_account(db, workspace_id: str) -> dict:
     return json.loads(db.rows[("credit", workspace_id)].body)
 
 
-def _run_workers(workers: list[threading.Thread], barrier: threading.Barrier) -> None:
-    for thread in workers:
-        thread.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for thread in workers:
-        thread.join(timeout=10)
-    assert all(not thread.is_alive() for thread in workers), "worker hang"
-
-
 def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
     workspace_id = "ws_stripe"
     n = 8
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, workspace_id, 0)
 
     results: list[bool] = []
@@ -65,10 +62,7 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
         with results_lock:
             results.append(result)
 
-    _run_workers(
-        [threading.Thread(target=credit_once, daemon=True) for _ in range(n)],
-        barrier,
-    )
+    run_threads([credit_once for _ in range(n)], within=10, db=db)
 
     assert results.count(True) == 1, results
     assert results.count(False) == n - 1, results
@@ -80,11 +74,15 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
     assert db.aborts >= n - 1, f"expected >= {n - 1} aborts, got {db.aborts}"
 
 
-def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce() -> None:
+def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    monkeypatch.setattr(storage_models, "utcnow", lambda: fixed_now)
+    monkeypatch.setattr(storage_gcp_wallet_challenges, "utcnow", lambda: fixed_now)
     address = "0x" + "a" * 40
     n = 16
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     nonces: list[str] = []
     results_lock = threading.Lock()
 
@@ -102,15 +100,12 @@ def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce() -> N
         with results_lock:
             nonces.append(nonce)
 
-    _run_workers(
-        [threading.Thread(target=issue, args=(index,), daemon=True) for index in range(n)],
-        barrier,
-    )
-    db._ready_barrier = None
+    run_threads([lambda index=index: issue(index) for index in range(n)], within=10, db=db)
 
     assert len([key for key in db.rows if key[0] == "wallet_challenge"]) == 1
     assert len([key for key in db.rows if key[0] == "wallet_challenge_lookup"]) == 1
     assert len([key for key in db.rows if key[0] == "wallet_challenge_by_scope"]) == 1
+    assert len(nonces) == n
     assert len(set(nonces)) == 1
     assert store.consume_wallet_challenge(nonces[0]) is not None
     assert store.consume_wallet_challenge(nonces[0]) is None
@@ -121,8 +116,7 @@ def test_concurrent_key_limit_reservations_do_not_overspend() -> None:
     workspace_id = "ws_key_limit"
     n = 6
     amount = 200_000  # 5 of 6 should succeed against a 1_000_000 limit.
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
 
     api_key = ApiKey(
         hash="key_1",
@@ -150,10 +144,7 @@ def test_concurrent_key_limit_reservations_do_not_overspend() -> None:
         with lock:
             successes.append(True)
 
-    _run_workers(
-        [threading.Thread(target=reserve_once, daemon=True) for _ in range(n)],
-        barrier,
-    )
+    run_threads([reserve_once for _ in range(n)], within=10, db=db)
 
     assert successes.count(True) == 5, successes
     assert successes.count(False) == 1, successes

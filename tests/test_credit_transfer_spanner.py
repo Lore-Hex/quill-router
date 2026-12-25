@@ -33,18 +33,23 @@ here as "correct logic, unproven dialect", never as "verified against Spanner".
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import freeze_spanner_clock, run_threads
 from trusted_router import credit_transfer
 from trusted_router.credit_transfer import DestinationMismatch, TransferIdReused
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount
 
 WORKSPACE_ID = "ws-xfer"
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _seed(
@@ -336,33 +341,13 @@ def test_concurrent_resolvers_refund_exactly_once() -> None:
     )
     escrowed = _spendable(database)
     aborts_before = database.aborts
-    database._ready_barrier = threading.Barrier(workers + 1)
-    barrier = database._ready_barrier
-
-    errors: list[Exception] = []
-    lock = threading.Lock()
 
     def resolve() -> None:
-        try:
-            store.resolve_credit_transfer(
-                transfer_id="t-race", outcome=credit_transfer.REJECTED
-            )
-        except Exception as exc:  # noqa: BLE001 - recorded and asserted below
-            with lock:
-                errors.append(exc)
+        store.resolve_credit_transfer(
+            transfer_id="t-race", outcome=credit_transfer.REJECTED
+        )
 
-    threads = [threading.Thread(target=resolve, daemon=True) for _ in range(workers)]
-    for thread in threads:
-        thread.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for thread in threads:
-        thread.join(timeout=10)
-    assert all(not thread.is_alive() for thread in threads), "resolver hang"
-
-    assert errors == [], errors
+    run_threads([resolve for _ in range(workers)], within=10, db=database)
     # ANTI-VACUITY: without a conflict this test asserts nothing about
     # concurrency, and a green run would be meaningless. Every loser must have
     # been aborted and re-run at least once.

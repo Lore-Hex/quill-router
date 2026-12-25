@@ -17,11 +17,13 @@ import datetime as dt
 import logging
 import re
 import threading
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import freeze_spanner_clock, run_threads
 from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage import CreditAccount
 from trusted_router.storage_gcp_counter_dml import release_credit, reserve_credit
@@ -29,6 +31,11 @@ from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import GatewayAuthorization, Generation
 from trusted_router.types import UsageType
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _floors() -> dict:
@@ -54,16 +61,8 @@ def _typed(db, ws: str) -> dict:
     return db.typed[CREDIT_BALANCE_TABLE][(ws, 0)]
 
 
-def _run_workers(workers: list[threading.Thread], barrier: threading.Barrier) -> None:
-    for t in workers:
-        t.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for t in workers:
-        t.join(timeout=10)
-    assert all(not t.is_alive() for t in workers), "worker hang"
+def _run_workers(targets: Sequence[Callable[[], object]], db: Any) -> None:
+    run_threads(targets, within=10, db=db)
 
 
 def test_conditional_reserve_accepts_until_exhausted() -> None:
@@ -89,8 +88,7 @@ def test_conditional_reserve_no_overspend_under_concurrency() -> None:
     ws = "ws_hot"
     n = 8
     amount = 250_000  # 4 of 8 fit in 1_000_000
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 1_000_000)
     pt = store._param_types
 
@@ -102,7 +100,7 @@ def test_conditional_reserve_no_overspend_under_concurrency() -> None:
         with lock:
             results.append(ok)
 
-    _run_workers([threading.Thread(target=reserve_once, daemon=True) for _ in range(n)], barrier)
+    _run_workers([reserve_once for _ in range(n)], db)
 
     assert results.count(True) == 4, results
     assert results.count(False) == 4, results
@@ -397,8 +395,7 @@ def test_reserve_key_capped_no_overcap_under_concurrency() -> None:
     ws = "ws_keyhot"
     n = 8
     amount = 250_000  # 4 of 8 fit in a 1_000_000 cap
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     key = _make_key(store, ws, limit=1_000_000)
     pt = store._param_types
 
@@ -412,7 +409,7 @@ def test_reserve_key_capped_no_overcap_under_concurrency() -> None:
         with lock:
             results.append(r)
 
-    _run_workers([threading.Thread(target=reserve_once, daemon=True) for _ in range(n)], barrier)
+    _run_workers([reserve_once for _ in range(n)], db)
     assert results.count(KEY_ACCEPTED) == 4, results
     assert results.count(KEY_INSUFFICIENT) == 4, results
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["reserved"] == 1_000_000
@@ -748,8 +745,7 @@ def test_reserve_key_uncapped_concurrent_no_aborts() -> None:
     """Concurrent reservers on an UNCAPPED key all get no-hold and the 0-row
     classification path does not introduce lock-upgrade contention."""
     n = 6
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     key = _make_key(store, "ws_uncc", limit=None)
     pt = store._param_types
     results: list[str] = []
@@ -762,7 +758,7 @@ def test_reserve_key_uncapped_concurrent_no_aborts() -> None:
         with lock:
             results.append(r)
 
-    _run_workers([threading.Thread(target=once, daemon=True) for _ in range(n)], barrier)
+    _run_workers([once for _ in range(n)], db)
     assert results == [KEY_NO_HOLD] * n, results
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["reserved"] == 0
 
@@ -833,8 +829,7 @@ def test_reservation_concurrent_same_scope_one_wins() -> None:
     """Two concurrent first-calls with the same idempotency scope: exactly one
     INSERT commits, the other raises ALREADY_EXISTS (codex Step-3 #4) — the loser
     is NOT silently retried into a second debit."""
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     outcomes: list[str] = []
     lock = threading.Lock()
 
@@ -847,10 +842,7 @@ def test_reservation_concurrent_same_scope_one_wins() -> None:
             with lock:
                 outcomes.append("already_exists")
 
-    _run_workers(
-        [threading.Thread(target=insert, args=(f"r{i}",), daemon=True) for i in range(2)],
-        barrier,
-    )
+    _run_workers([lambda i=i: insert(f"r{i}") for i in range(2)], db)
     assert outcomes.count("ok") == 1, outcomes
     assert outcomes.count("already_exists") == 1, outcomes
     assert len(db.reservation_idemp) == 1
@@ -882,8 +874,7 @@ def test_reservation_duplicate_id_raises_already_exists() -> None:
 
 
 def test_reservation_claim_race_settles_once() -> None:
-    barrier = threading.Barrier(7)
-    store, _db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _insert_res(store, rid="rr", credit_hold=100_000)
     pt = store._param_types
     wins: list[bool] = []
@@ -898,8 +889,9 @@ def test_reservation_claim_race_settles_once() -> None:
         with lock:
             wins.append(w)
 
-    _run_workers([threading.Thread(target=claim, daemon=True) for _ in range(6)], barrier)
+    _run_workers([claim for _ in range(6)], db)
     assert wins.count(True) == 1, wins  # exactly one claim wins
+    assert wins.count(False) == 5, wins
 
 
 # ── 3b-3: the atomic authorize transaction (keystone) ───────────────────────
@@ -1029,8 +1021,7 @@ def test_authorize_atomic_concurrent_same_scope_one_debit() -> None:
     """Two concurrent first-calls, same idempotency scope: exactly one debits,
     the other replays (ALREADY_EXISTS -> replay) — never a double reservation."""
     ws = "ws_auth_race"
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     outcomes: list[str] = []
@@ -1041,7 +1032,7 @@ def test_authorize_atomic_concurrent_same_scope_one_debit() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(2)], barrier)
+    _run_workers([go for _ in range(2)], db)
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1, outcomes
     assert outcomes.count(AuthorizeOutcome.REPLAY) == 1, outcomes
     assert len(db.reservations) == 1  # exactly one reservation
@@ -1111,8 +1102,7 @@ def test_settle_replay_does_not_double_apply() -> None:
 
 def test_settle_race_settles_once() -> None:
     ws = "ws_settle_race"
-    barrier = threading.Barrier(7)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
@@ -1125,8 +1115,9 @@ def test_settle_race_settles_once() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(6)], barrier)
+    _run_workers([go for _ in range(6)], db)
     assert outcomes.count(SettleOutcome.SETTLED) == 1, outcomes
+    assert outcomes.count(SettleOutcome.ALREADY_SETTLED) == 5, outcomes
     assert _typed(db, ws)["total_usage"] == 900_000  # charged exactly once
     assert _typed(db, ws)["reserved"] == 0
 
@@ -1201,13 +1192,13 @@ def test_reaper_vs_late_settle_one_wins() -> None:
     """A real settle landing as the reaper runs must not double-apply: the claim
     makes exactly one of {settle, reap} win."""
     ws = "ws_reap_race"
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
     rid = auth["reservation_id"]
-    results: list[str] = []
+    results: list[tuple[str, str]] = []
+    reaped: list[int] = []
     lock = threading.Lock()
 
     def settler() -> None:
@@ -1216,27 +1207,19 @@ def test_reaper_vs_late_settle_one_wins() -> None:
             results.append(("settle", r["outcome"]))
 
     def reaper() -> None:
-        try:
-            barrier.wait(timeout=10)
-        except threading.BrokenBarrierError:
-            pass
-        reap_expired_reservations(store._database, store._param_types, now=_NOW)
+        count = reap_expired_reservations(store._database, store._param_types, now=_NOW)
+        with lock:
+            reaped.append(count)
 
-    t_settle = threading.Thread(target=settler, daemon=True)
-    t_reap = threading.Thread(target=reaper, daemon=True)
-    t_settle.start()
-    t_reap.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    t_settle.join(timeout=10)
-    t_reap.join(timeout=10)
+    _run_workers([settler, reaper], db)
 
     # The reservation is settled exactly once; usage is either the real charge
     # (settle won) or 0 (reaper won) — never both, never negative.
+    assert (reaped, results, _typed(db, ws)["total_usage"]) in (
+        ([0], [("settle", SettleOutcome.SETTLED)], 900_000),
+        ([1], [("settle", SettleOutcome.ALREADY_SETTLED)], 0),
+    )
     assert _typed(db, ws)["reserved"] == 0
-    assert _typed(db, ws)["total_usage"] in (0, 900_000)
     assert db.reservations[rid]["settled"] is True
 
 
@@ -1245,8 +1228,7 @@ def test_authorize_atomic_concurrent_same_scope_different_fingerprint() -> None:
     loser hits the unique-index conflict and must get IDEMPOTENCY_MISMATCH (NOT a
     replay of the winner's authorization) — codex keystone review."""
     ws = "ws_auth_race_mm"
-    barrier = threading.Barrier(3)
-    store, _db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     outcomes: list[str] = []
@@ -1257,10 +1239,7 @@ def test_authorize_atomic_concurrent_same_scope_different_fingerprint() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers(
-        [threading.Thread(target=go, args=(f"fp{i}",), daemon=True) for i in range(2)],
-        barrier,
-    )
+    _run_workers([lambda i=i: go(f"fp{i}") for i in range(2)], db)
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1, outcomes
     assert outcomes.count(AuthorizeOutcome.IDEMPOTENCY_MISMATCH) == 1, outcomes
 
@@ -1463,8 +1442,7 @@ def test_typed_finalize_replay_books_once() -> None:
 
 def test_typed_finalize_race_books_once() -> None:
     ws = "ws_tf_race"
-    barrier = threading.Barrier(7)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
@@ -1477,8 +1455,9 @@ def test_typed_finalize_race_books_once() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(6)], barrier)
+    _run_workers([go for _ in range(6)], db)
     assert outcomes.count(SettleOutcome.SETTLED) == 1, outcomes
+    assert outcomes.count(SettleOutcome.ALREADY_SETTLED) == 5, outcomes
     assert _typed(db, ws)["total_usage"] == 900_000  # charged exactly once
 
 
