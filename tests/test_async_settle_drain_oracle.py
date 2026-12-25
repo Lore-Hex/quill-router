@@ -39,11 +39,14 @@ Three intentional SQL differences from frozen main are permitted on flag-off row
      apply_frozen_settle() and immediately before the mark transaction, then
      returns LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR) when still open.
    - services/settle_outbox_drain.py::_resolve_row passes guard_zero_reap=True
-     to SpannerSettleOutbox.mark(done=False, ...) for
+     and park_seconds=300 to SpannerSettleOutbox.mark(done=False, ...) for
      LeasedUndecidedExpiredOutcome, and SpannerSettleOutbox.mark() issues one
      primary-key transactional read via read_gateway_authorization() inside the
      same mark transaction, immediately after the full-row outbox read
-     (read_settle_outbox_row()) and immediately before the mark UPDATE.
+     (read_settle_outbox_row()) and immediately before the mark UPDATE. The
+     mark UPDATE keeps attempts unchanged at 0, sets last_error to
+     'fast path undecided for over three hours', and sets next_attempt_at
+     300 seconds ahead.
 
 The oracle derives the expected current trace from the frozen trace by applying
 only those exact substitutions at their exact positions and transaction
@@ -265,6 +268,7 @@ def _expected_current_aged_leased_expired_reads(
     expected_trace: list[tuple[str, str, tuple[Any, ...], dict[str, Any]]],
     expected_txn_trace: list[tuple[int, str, str, tuple[Any, ...], dict[str, Any]]],
     rpc_counts: list[int],
+    db_state: dict[str, Any],
     *,
     scenario: str,
     parameter_types: Any,
@@ -272,16 +276,20 @@ def _expected_current_aged_leased_expired_reads(
     list[tuple[str, str, tuple[Any, ...], dict[str, Any]]],
     list[tuple[int, str, str, tuple[Any, ...], dict[str, Any]]],
     list[int],
+    dict[str, Any],
 ]:
-    """Insert the two zero-reap authorization PK reads for aged undecided leased
-    scenarios at their exact positions and transaction boundaries:
+    """Adjust the frozen trace and outbox state for aged undecided leased
+    scenarios:
     1. Snapshot PK read immediately after the initial authorization snapshot read
        and immediately before the mark transaction.
     2. Transactional PK read inside the same mark transaction, immediately after
        the full-row outbox SELECT and immediately before the mark UPDATE.
+    3. Mark UPDATE parameters and resulting outbox row keep attempts at 0, set
+       last_error to the over-three-hours note, and schedule next_attempt_at
+       300 seconds ahead instead of 1 second ahead.
     """
     if scenario not in _AGED_LEASED_EXPIRED_SCENARIOS:
-        return expected_trace, expected_txn_trace, rpc_counts
+        return expected_trace, expected_txn_trace, rpc_counts, db_state
 
     claim_positions = [
         pos for pos, (cls, method, args, _kwargs) in enumerate(expected_trace)
@@ -312,6 +320,7 @@ def _expected_current_aged_leased_expired_reads(
         '_FakeTransaction', 'execute_update', (_FROZEN_MARK_UPDATE_SQL,),
     )
     aid = expected_trace[claim_pos][3]['params']['aid']
+    kind = expected_trace[claim_pos][3]['params']['kind']
     auth_kwargs = {
         'params': {'authorization_id': aid},
         'param_types': {'authorization_id': parameter_types.STRING},
@@ -332,6 +341,30 @@ def _expected_current_aged_leased_expired_reads(
 
     updated_trace = copy.deepcopy(expected_trace)
     updated_txn_trace = copy.deepcopy(expected_txn_trace)
+    updated_db_state = copy.deepcopy(db_state)
+
+    mark_params = updated_trace[mark_read_pos + 1][3]['params']
+    txn_mark_params = updated_txn_trace[mark_txn_read_pos + 1][4]['params']
+    now_iso = mark_params['now']
+    assert mark_params['attempts'] == 1 and txn_mark_params['attempts'] == 1
+    assert mark_params['err'] == 'apply_frozen_settle error'
+    assert txn_mark_params['err'] == 'apply_frozen_settle error'
+    parked_next = (
+        dt.datetime.fromisoformat(now_iso.replace('Z', '+00:00'))
+        + dt.timedelta(seconds=drain._LEASED_UNDECIDED_PARK_SECONDS)
+    ).isoformat().replace('+00:00', 'Z')
+    for params in (mark_params, txn_mark_params):
+        params['attempts'] = 0
+        params['err'] = drain._LEASED_UNDECIDED_EXPIRED_NOTE
+        params['next_at'] = parked_next
+
+    outbox_row = updated_db_state['settle_outbox'][(aid, kind)]
+    assert outbox_row['attempts'] == 1
+    assert outbox_row['last_error'] == 'apply_frozen_settle error'
+    outbox_row['attempts'] = 0
+    outbox_row['last_error'] = drain._LEASED_UNDECIDED_EXPIRED_NOTE
+    outbox_row['next_attempt_at'] = parked_next
+
     txn_auth_entry = ('_FakeTransaction', 'execute_sql', (CURRENT_READ_AUTH_SQL,), copy.deepcopy(auth_kwargs))
     snap_auth_entry = ('_FakeSnapshot', 'execute_sql', (CURRENT_READ_AUTH_SQL,), copy.deepcopy(auth_kwargs))
     updated_trace.insert(mark_read_pos + 1, txn_auth_entry)
@@ -340,7 +373,7 @@ def _expected_current_aged_leased_expired_reads(
     updated_counts = list(rpc_counts)
     updated_counts[0] += 1  # one additional snapshot_execute_sql_calls
     updated_counts[1] += 1  # one additional transaction_execute_sql_calls
-    return updated_trace, updated_txn_trace, updated_counts
+    return updated_trace, updated_txn_trace, updated_counts, updated_db_state
 
 
 def test_frozen_drain_ast_pins():
@@ -475,6 +508,7 @@ def _run_flag_off_differential(
             result = function(999 if scenario == 'clamp' else 100,
                               **({} if frozen else {'settings': Settings(environment='test')}))
             rpc_counts = [getattr(db, n)-v for n, v in zip(rpc, before, strict=True)]
+            db_state = {n: copy.deepcopy(getattr(db, n)) for n in names}
             if frozen:
                 trace, txn_trace = _expected_current_mark_trace(
                     trace, txn_trace, scenario=scenario, parameter_types=store._param_types,
@@ -482,8 +516,8 @@ def _run_flag_off_differential(
                 trace, rpc_counts = _expected_current_invalid_apply_read(
                     trace, rpc_counts, scenario=scenario, parameter_types=store._param_types,
                 )
-                trace, txn_trace, rpc_counts = _expected_current_aged_leased_expired_reads(
-                    trace, txn_trace, rpc_counts, scenario=scenario, parameter_types=store._param_types,
+                trace, txn_trace, rpc_counts, db_state = _expected_current_aged_leased_expired_reads(
+                    trace, txn_trace, rpc_counts, db_state, scenario=scenario, parameter_types=store._param_types,
                 )
             else:
                 trace, rpc_counts = normalize_legacy_drain_trace(
@@ -491,7 +525,7 @@ def _run_flag_off_differential(
                     parameter_types=store._param_types,
                 )
             outputs.append((json.dumps(result, separators=(',', ':')),
-                {n: copy.deepcopy(getattr(db, n)) for n in names}, trace, rpc_counts, txn_trace))
+                db_state, trace, rpc_counts, txn_trace))
     return outputs[0], outputs[1], auth
 
 
@@ -542,7 +576,9 @@ def test_flag_off_frozen_drain_sql_state_response(env, monkeypatch, scenario):
         assert len(seen_outcomes) == 1 and isinstance(seen_outcomes[0], LeasedUndecidedExpiredOutcome)
         assert json.loads(actual[0])['outcomes'] == {ApplyOutcome.ERROR: 1}
         assert db.settle_outbox[(auth.id, kind)]['status'] == 'pending'
-        assert db.settle_outbox[(auth.id, kind)]['attempts'] == 1
+        assert db.settle_outbox[(auth.id, kind)]['attempts'] == 0
+        assert db.settle_outbox[(auth.id, kind)]['last_error'] == drain._LEASED_UNDECIDED_EXPIRED_NOTE
+        assert db.settle_outbox[(auth.id, kind)]['next_attempt_at'] == '2026-10-06T00:05:00Z'
         auth_positions = [
             pos for pos, (_cls, method, args, _kwargs) in enumerate(actual[2])
             if method == 'execute_sql' and args == (CURRENT_READ_AUTH_SQL,)

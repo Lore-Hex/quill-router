@@ -87,13 +87,17 @@ _DETERMINISTIC_PARK_SECONDS = 3600
 # wait doubles to the five minutes, so that row is asked a few dozen times.
 # While it is parked with this note its age is the fast path's time, and
 # the published health leaves it out of its percentiles until the park
-# falls due (storage_gcp_async_admission._ages_past_leased_waits). That
+# falls due (storage_gcp_async_admission._ages_past_leased_waits). Past three
+# hours it still keeps its attempts and waits _LEASED_UNDECIDED_PARK_SECONDS,
+# but under _LEASED_UNDECIDED_EXPIRED_NOTE so published health counts it from
+# creation and alerts once. That
 # module keeps its own copy of this note and of the bounds, which a test
 # holds equal to these, so that this module, which the app imports
 # everywhere, does not load the Spanner SDK for a constant.
 _LEASED_UNDECIDED_PARK_FLOOR_SECONDS = 1
 _LEASED_UNDECIDED_PARK_SECONDS = 300
 _LEASED_UNDECIDED_PARK_NOTE = "fast path undecided"
+_LEASED_UNDECIDED_EXPIRED_NOTE = "fast path undecided for over three hours"
 
 _monotonic = time.monotonic
 
@@ -480,8 +484,8 @@ def drain_settle_outbox(
 def _leased_undecided_park_seconds(row: SettleOutboxRow) -> int:
     """The seconds an undecided leased intent is parked before the fast path
     is asked again: the row's age in whole seconds, within the floor and the
-    cap. A row with no readable creation time waits the cap; the drain parks
-    none such (settle_outbox_apply counts its attempt instead)."""
+    cap. A row with no readable creation time waits the cap; settle_outbox_apply
+    treats it as aged, which also waits the cap under the over-three-hours note."""
     age = _row_age_seconds(row)
     if age is None:
         return _LEASED_UNDECIDED_PARK_SECONDS
@@ -956,9 +960,25 @@ def _resolve_row(
                 type(apply_error).__name__,
             )
             return
-        mark_kwargs: dict[str, Any] = {}
         if isinstance(outcome, LeasedUndecidedExpiredOutcome):
-            mark_kwargs["guard_zero_reap"] = True
+            status = outbox.mark(
+                row.authorization_id,
+                row.intent_kind,
+                done=False,
+                error=_LEASED_UNDECIDED_EXPIRED_NOTE,
+                lease_owner=lease_owner,
+                expected_intent_inputs=frozen_intent_inputs(row),
+                guard_zero_reap=True,
+                park_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
+            )
+            if status == "parked" and row.last_error != _LEASED_UNDECIDED_EXPIRED_NOTE:
+                ops_alert(
+                    "ALERT settle outbox leased intent undecided for over three hours "
+                    f"authorization_id={row.authorization_id} intent_kind={row.intent_kind}",
+                    fingerprint=["settle-outbox", "undecided-lease"],
+                    tags={"authorization_id": row.authorization_id, "intent_kind": row.intent_kind},
+                )
+            return
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,
@@ -966,7 +986,6 @@ def _resolve_row(
             error=error_note or "apply_frozen_settle error",
             lease_owner=lease_owner,
             expected_intent_inputs=frozen_intent_inputs(row),
-            **mark_kwargs,
         )
         if status == "dead":
             ops_alert(

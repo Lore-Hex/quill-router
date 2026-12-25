@@ -596,10 +596,16 @@ def test_worker_ops_alert_reaches_configured_sentry_sink(monkeypatch):
         assert ops_alert('lost private-authorization private-reservation',
                          fingerprint=['settle-outbox', 'lost-charge'],
                          tags={'workspace_id': 'private-workspace', 'key_hash': 'private-key'})
+        assert ops_alert('ALERT settle outbox leased intent undecided for over three hours '
+                         'authorization_id=private-authorization intent_kind=settle',
+                         fingerprint=['settle-outbox', 'undecided-lease'],
+                         tags={'authorization_id': 'private-authorization', 'intent_kind': 'settle'})
     assert sentry_sdk.get_global_scope().client is before
-    assert len(captured) == 1
+    assert len(captured) == 2
     assert captured[0]['fingerprint'] == ['ops-alert', 'settle-outbox', 'lost-charge']
     assert captured[0]['message'] == 'ops-alert settle-outbox lost-charge'
+    assert captured[1]['fingerprint'] == ['ops-alert', 'settle-outbox', 'undecided-lease']
+    assert captured[1]['message'] == 'ops-alert settle-outbox undecided-lease'
     assert 'private-' not in str(captured)
 
 

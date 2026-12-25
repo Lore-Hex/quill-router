@@ -152,7 +152,9 @@ policy:
   `finish_unconfirmed` means synchronous `finish` left the terminal
   unsettled for any other reason, such as the front door answering `failed` or
   `invalid`, no front door reachable, losing to the sibling terminal kind, an
-  undecided leased intent past the three-hour age window, a missing
+  undecided leased intent past the three-hour age window (which stays pending
+  without spending attempts under `fast path undecided for over three hours`
+  and sends the `undecided-lease` alert once), a missing
   reservation, or a parked or failed apply; both counters count it and it pages
   the surge alert. The deploy gate (`scripts/deploy/assert_no_billing_5xx.sh`)
   excuses a settle 503 only when paired by trace and request lifetime with

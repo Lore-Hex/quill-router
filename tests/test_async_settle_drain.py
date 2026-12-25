@@ -1017,6 +1017,7 @@ def read_spy(monkeypatch):
     ((30, 200, WAITING), False),             # parked, not yet due: the fast path's time
     ((3600, 250, WAITING), False),           # an owner gone for an hour
     ((3 * 3600 + 200, 100, WAITING), False), # parked just before three hours old, mid-park
+    ((3 * 3600 + 100, 200, drain._LEASED_UNDECIDED_EXPIRED_NOTE), True),  # its note counts from creation
     ((3 * 3600 + 302, 10, WAITING), True),   # older than the drain still parks
     ((30, -2, WAITING), False),              # due 2 s ago: the drain's lag in asking again
     ((30, -6, WAITING), True),               # due 6 s ago: drain lag over the limit
@@ -1027,8 +1028,9 @@ def read_spy(monkeypatch):
     ((30, 200, PARKED), True),               # any other park is drain lag, as before
     ((30, 200, None), True),                 # not parked at all
     ((30, 200, WAITING + ' '), True),        # the note exactly
-], ids=['parked', 'owner-gone', 'near-three-hours', 'past-three-hours', 'just-due', 'overdue', 'parked-too-long',
-        'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note', 'other-note'])
+], ids=['parked', 'owner-gone', 'near-three-hours', 'undecided-over-three-hours', 'past-three-hours', 'just-due',
+        'overdue', 'parked-too-long', 'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note',
+        'other-note'])
 def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatch, spec, closed):
     db = wait_rows(fake_store, spec, frozen=monkeypatch)
     value = publish_health(db)
@@ -1214,6 +1216,42 @@ def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
     # Parked again for another reason, its age stands.
     assert box.park('fast-0', 'settle', lease_owner=None, retry_after_seconds=300)
     assert publish_health(db)['p95_age_seconds'] >= 3600
+
+
+def test_leased_wait_expired_note_counts_from_creation_after_resolve(fake_store, monkeypatch):
+    """A leased row put back past three hours gets the over-three-hours note, so
+    published health counts it from creation even inside the 3 h to 3 h 5 min window."""
+    from trusted_router import storage_gcp_settle_outbox
+    from trusted_router.services.settle_outbox_apply import (
+        ApplyOutcome,
+        LeasedUndecidedExpiredOutcome,
+    )
+
+    store, db = fake_store
+    box = seed(store, 1)
+    now = dt.datetime(2026, 10, 6, 4, 0, 0, tzinfo=dt.UTC)
+    now_iso = now.isoformat().replace('+00:00', 'Z')
+    age_seconds = 3 * 3600 + 10
+    monkeypatch.setattr(time, 'time', now.timestamp)
+    monkeypatch.setattr(storage_gcp_settle_outbox, '_iso_now', lambda: now_iso)
+    monkeypatch.setattr(drain, 'ops_alert', lambda *a, **kw: True)
+    db.settle_outbox[('fast-0', 'settle')].update(
+        created_at=(now - dt.timedelta(seconds=age_seconds)).isoformat().replace('+00:00', 'Z'),
+        last_error=WAITING,
+        next_attempt_at='2020-01-01T00:00:00Z',
+    )
+    row = box.get('fast-0', 'settle')
+    assert row is not None
+    drain._resolve_row(box, row, LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR), error_note=None)
+    after = box.get('fast-0', 'settle')
+    assert after is not None and after.status == 'pending' and after.attempts == 0
+    assert after.last_error == drain._LEASED_UNDECIDED_EXPIRED_NOTE
+
+    value = publish_health(db)
+    assert value['p95_age_seconds'] == pytest.approx(age_seconds)
+    assert value['oldest_unresolved_age_seconds'] == pytest.approx(age_seconds)
+    assert value['dead_count'] == 0
+    assert decode_health(read_health(db), now=time.monotonic(), wall=now.timestamp()) is None
 
 
 def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):

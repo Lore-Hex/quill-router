@@ -136,9 +136,10 @@ class LeaseRecordedOutcome(str):
 class LeasedUndecidedExpiredOutcome(str):
     """ERROR from an aged leased intent undecided past the three-hour limit.
 
-    Resolvers pass this outcome to mark() with the zero-reap guard so a
-    competing zero-reap refund committing before mark() commits cannot turn
-    the row dead with unrecorded generation state."""
+    Resolvers pass this outcome to mark() with the zero-reap guard and a park
+    delay so a competing zero-reap refund committing before mark() commits is
+    reconciled, and an open row stays pending without spending an attempt while
+    alerting once."""
 
 
 class ApplyOutcome:
@@ -171,8 +172,8 @@ class ApplyOutcome:
 # The fast path decides a terminal by the time its lease closes. After an
 # owner crash that is the lease's expiry, the hold's longest life (2h20m) and
 # the grace (fastpath/internal/service/service.go, Defaults), so three hours
-# covers it; an intent undecided past that spends its attempts as today,
-# toward dead and its alert.
+# covers it. An intent undecided past that keeps retrying without spending an
+# attempt, under its own note that counts from creation and alerts once.
 _LEASED_UNDECIDED_MAX_AGE_SECONDS = 3 * 3600
 
 

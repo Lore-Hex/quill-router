@@ -73,7 +73,7 @@ FIXED_FORMATS: dict[tuple[str, str], tuple[Any, ...]] = {
         (_EXCEPTION_CLASS, _MS, bool, _COUNT, _CLIENT),
 }
 _ALERT_CLASSES = frozenset({"activity-repair-expired", "lost-charge", "reservation-missing",
-                            "exhausted-retries"})
+                            "exhausted-retries", "undecided-lease"})
 # Counter events the storage layer writes while the worker applies a settle
 # (storage_gcp_authorize._log_missing_key_releases). The worker's line keeps
 # the counter's name, a fixed word from this set, in the place the full line

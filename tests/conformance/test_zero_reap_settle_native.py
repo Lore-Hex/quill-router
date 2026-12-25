@@ -6398,7 +6398,8 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
     """Native check (round 15 must-fix 1): _resolve_row with
     LeasedUndecidedExpiredOutcome checks tr_gateway_authorization inside mark()'s
     transaction, releasing an unrecorded zero-reap settle to pending, marking an
-    already-recorded one done, and keeping the dead transition when still open."""
+    already-recorded one done, and keeping an open row pending without spending
+    an attempt while alerting once."""
     from tests.test_async_settle_ticket import settings as async_settings
     from trusted_router.services.settle_outbox_apply import (
         ApplyOutcome,
@@ -6483,9 +6484,21 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
                 _native_assert_recorded_tokens(database, store, auth, output_tokens=40, expect_done=True)
             else:
                 assert len(alerts) == 1
-                assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
-                assert live.status == "dead"
-                assert live.attempts == 8
+                assert alerts[0][1]["fingerprint"] == ["settle-outbox", "undecided-lease"]
+                assert alerts[0][0][0].startswith(
+                    "ALERT settle outbox leased intent undecided for over three hours "
+                )
+                assert f"authorization_id={auth.id}" in alerts[0][0][0]
+                assert "intent_kind=settle" in alerts[0][0][0]
+                assert live.status == "pending"
+                assert live.attempts == 7
+                assert live.lease_owner is None
+                assert live.last_error == "fast path undecided for over three hours"
+                assert live.settle_body is not None
+                assert live.updated_at is not None and live.next_attempt_at is not None
+                updated_dt = dt.datetime.fromisoformat(live.updated_at.replace("Z", "+00:00"))
+                next_dt = dt.datetime.fromisoformat(live.next_attempt_at.replace("Z", "+00:00"))
+                assert (next_dt - updated_dt).total_seconds() == 300
                 assert _table_counts(database, expected_gid, bench_id) == (0, 0, 0)
         finally:
             _native_cleanup_outbox(database, auth.id)
