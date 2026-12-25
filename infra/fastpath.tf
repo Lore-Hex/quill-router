@@ -812,7 +812,11 @@ locals {
   # rejection before admission. Includes #3895's Messages capability bit.
   # No flag or traffic weights change; drain and verify one node at a time.
   # The way back is 867e92209, one node at a time in either order.
-  fastpath_release        = "ca3bb5398da6fa77787db78181d6a58e568e6fb5"
+  # 1c3331c58 (#3911): a lease's commit that has no winner stores no pack, where
+  #   it stored an empty one. The nodes take it as 21 and 22 take the places of 19
+  #   and 20 (below); then the load generator. No flag, policy member,
+  #   permission or table is new. The way back is ca3bb5398, on any node.
+  fastpath_release        = "1c3331c58eef0111d8deb654e00b7c40e96c1ff8"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -830,6 +834,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "1c3331c58eef0111d8deb654e00b7c40e96c1ff8" = {
+      fastpath   = "98dfa6c06e85c1c4869af6cce6d7ec59574e555f5381bf9ba5fb1bad513cb853"
+      sha256sums = "b25ee6b09de612404bec8cd225fb94add46057425969f7deed4a61f723969ef9"
+    }
     "ca3bb5398da6fa77787db78181d6a58e568e6fb5" = {
       fastpath   = "f4c45b03696d441e84a332805317fdb075627fb25be4b48604967f67c07cfb86"
       sha256sums = "9f342c938a0075c78e931bd000d3146689ca81f961bb0f8ee746d788afd011dc"
@@ -1515,6 +1523,11 @@ resource "google_compute_instance" "fastpath_node" {
   # 18 are drained, leave the edge backend one apply before their removal,
   # and are removed.
   #
+  # 21 and 22 take the places of 19 and 20 the same way, to run without root
+  # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 is made
+  # first and alone, and 22 by a change of its own, once 21 has been verified
+  # and has served for an hour with nothing paged.
+  #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
   # value or none; "0" or 1ms to 250ms is the node's alone and takes the
@@ -1528,6 +1541,7 @@ resource "google_compute_instance" "fastpath_node" {
   for_each = {
     "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
