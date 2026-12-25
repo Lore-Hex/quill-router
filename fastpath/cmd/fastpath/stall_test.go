@@ -175,6 +175,8 @@ func TestANodeOutsideItsRegionsRangeIsRefused(t *testing.T) {
 		{"10.128.0.35:8080", "10.128.0.0/20", asked.Error()},
 		{"10.142.0.35:8080", "", asked.Error()},
 		{"10.142.0.35:8080", "10.128.0.0/20", `the address "10.142.0.35:8080" is not in region us-central1's range 10.128.0.0/20`},
+		{"10.128.0.35:8080", "10.128.0.0/0", "region us-central1's range 10.128.0.0/0 is every address"},
+		{"[::1]:8080", "::/0", "region us-central1's range ::/0 is every address"},
 		{"node-22:8080", "10.128.0.0/20", `the address "node-22:8080" is not in region us-central1's range 10.128.0.0/20`},
 	} {
 		args := []string{"-roles", "auditor", "-database", "projects/p/instances/i/databases/d", "-project", "p", "-debug-address", "",

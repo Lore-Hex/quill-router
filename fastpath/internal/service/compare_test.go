@@ -16,6 +16,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -63,6 +64,20 @@ func TestTheRecordComparersDefaults(t *testing.T) {
 	}
 }
 
+// listedRing is a ring whose members are the addresses given.
+type listedRing struct {
+	stallingRing
+	addresses []string
+}
+
+func (r *listedRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	var out []store.Member
+	for _, address := range r.addresses {
+		out = append(out, store.Member{Address: address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true})
+	}
+	return out, time.Now(), nil
+}
+
 // aloneRing is a ring of one node, which serves however late its heartbeats.
 type aloneRing struct {
 	stallingRing
@@ -74,21 +89,47 @@ func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) 
 		time.Now(), nil
 }
 
-// TestANodeGivenItsRegionsRangeSeesItsMembersAlone: with none it sees every
-// member, as before the setting.
+// TestANodeGivenItsRegionsRangeSeesItsMembersAlone: the view that the node
+// goes by has them alone. With no range it has every member, whatever its
+// name, as before the setting.
 func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
+	all := []string{"10.128.0.35:8080", "10.142.0.35:8080", "auditor-1"}
 	for _, tc := range []struct {
 		within string
-		sees   int
-	}{{"", 1}, {"10.128.0.0/20", 1}, {"10.142.0.0/20", 0}} {
-		cfg := Config{ringStore: &aloneRing{address: "10.128.0.35:8080"}}
-		if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
-			t.Fatal(err)
-		}
-		members, _, err := cfg.membership(nil).Members(context.Background())
-		if err != nil || len(members) != tc.sees {
-			t.Errorf("within %q: %+v %v, want %d", tc.within, members, err, tc.sees)
-		}
+		want   []string
+	}{{"", all}, {"10.128.0.0/20", all[:1]}, {"10.142.0.0/20", all[1:2]}, {"10.150.0.0/20", nil}} {
+		bubble.Test(t, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.ringStore = &listedRing{addresses: all}
+			if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
+				t.Fatal(err)
+			}
+			w, err := (&parts{ctx: context.Background()}).watchMembers(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+			var got []string
+			view, _ := w.View()
+			for _, m := range view.Members {
+				got = append(got, m.Address)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("within %q: %q, want %q", tc.within, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTheRangeIsOnTheProcesssOwnStore: a process that no test gives a ring
+// reads its members from its store, through the range when it has one.
+func TestTheRangeIsOnTheProcesssOwnStore(t *testing.T) {
+	s, within := new(store.Store), netip.MustParsePrefix("10.128.0.0/20")
+	if got := (Config{}).membership(s); got != ring.Membership(s) {
+		t.Errorf("with no range: %#v, want the store", got)
+	}
+	if got, want := (Config{RegionRange: within}).membership(s), (ring.Cell{Membership: s, Range: within}); got != ring.Membership(want) {
+		t.Errorf("with a range: %#v, want %#v", got, want)
 	}
 }
 

@@ -1,7 +1,8 @@
 # The fast path when a region is lost
 
-Status: proposed. Nothing here is built. The nodes, the settle log and the
-archives are in us-central1 alone.
+Status: the nodes, the settle log and the archives are in us-central1 alone, and
+nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+in pieces that change nothing for one region.
 
 This builds on section 4 of
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)

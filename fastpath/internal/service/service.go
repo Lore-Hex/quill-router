@@ -436,9 +436,13 @@ func (c Config) valid() error {
 }
 
 // CheckRange says what is wrong with the region's address range, nil when
-// nothing is: a node whose own address is outside it would see neither
-// itself nor its region, and its region would not see it.
+// nothing is. A range of every address would let the regions mix. A node
+// whose own address is outside its range would not see itself, and the
+// region's other nodes would not see it.
 func CheckRange(c Config) error {
+	if c.RegionRange.IsValid() && c.RegionRange.Bits() == 0 {
+		return fmt.Errorf("service: region %s's range %s is every address", c.Region, c.RegionRange)
+	}
 	if c.RegionRange.IsValid() && !ring.Within(c.RegionRange, c.Address) {
 		return fmt.Errorf("service: the address %q is not in region %s's range %s", c.Address, c.Region, c.RegionRange)
 	}

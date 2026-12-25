@@ -58,7 +58,8 @@ func run() error {
 	flag.StringVar(&cfg.Region, "region", "", "the settle log's region")
 	flag.TextVar(&cfg.RegionRange, "region-range", cfg.RegionRange,
 		"the address range of the region's nodes, 10.128.0.0/20 say: the node sees the members in it alone, and does not "+
-			"start with an address outside it (docs/design/fast-admission-regions.md section 5); empty sees every member")
+			"start unless -address is an IP address in it and a port, an auditor's too "+
+			"(docs/design/fast-admission-regions.md section 5); empty sees every member")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
 	project := flag.String("project", "", "the Pub/Sub project")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
