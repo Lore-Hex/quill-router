@@ -1,5 +1,9 @@
 const { expect, test } = require("@playwright/test");
 
+// Each test has a page of its own and changes nothing on the server, so CI's
+// shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 for (const width of [1440, 1280, 1201, 1200, 1199, 1024, 1000, 999, 881, 880, 768, 767, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
