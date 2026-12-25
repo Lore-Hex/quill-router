@@ -251,8 +251,9 @@ type Runtime struct {
 // After a refused or failed write the member is read again and they are
 // applied to it again, as Pub/Sub would deliver them again from the first
 // not acknowledged (AuditorCommit's Reread), so the runtime never asks for
-// a record again itself. A lease that is done (closed, stopped at a gap, or
-// none) has its records acknowledged as they come: none is booked.
+// a record again itself. A lease that is done (closed, stopped at a gap, of
+// another region, or none) has its records acknowledged as they come: none
+// is booked.
 type held struct {
 	mu         sync.Mutex
 	id         string

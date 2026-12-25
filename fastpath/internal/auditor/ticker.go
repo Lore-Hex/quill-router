@@ -62,10 +62,11 @@ type TickerConfig struct {
 }
 
 // Ticker drains a region's expired leases and ticks its draining ones
-// (§4.8). Every Every it marks draining each open lease of its region
-// whose expiry plus the skew allowance has passed, conditional on the
-// expiry it read, and publishes a tick under each draining lease of its
-// region, carrying its clock's time. A member that applies a tick past a lease's fence F plus
+// (§4.8). Every Every it marks draining the open leases of its region
+// whose expiry plus the skew allowance has passed, the earliest first and
+// at most Limit of them, each conditional on the expiry it read. Then it
+// publishes a tick under every draining lease of its region, carrying its
+// clock's time. A member that applies a tick past a lease's fence F plus
 // the skew allowance stores S; later ticks drive the drain log, reaps and
 // the close (Runtime). Ticks are numbered by their time, so a later one
 // sorts after an earlier one and a redelivery is skipped; two tickers may

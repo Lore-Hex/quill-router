@@ -1296,8 +1296,8 @@ func TestTheTickerDrainsAndTicks(t *testing.T) {
 }
 
 // TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone: a ticker neither drains
-// nor ticks it, and a runtime that gets its records books none, tells a
-// person once and acknowledges them.
+// an expired one nor ticks a draining one, and a runtime that gets its
+// records books none, tells a person once and acknowledges them.
 func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	f := newRuntimeFixture(t)
 	ctx := context.Background()
@@ -1308,8 +1308,13 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	draining := f.grant()
+	if ok, _, err := f.s.OwnerMarkDraining(ctx, grantee, draining); err != nil || !ok {
+		t.Fatalf("the draining write: %v %v", ok, err)
+	}
 	tk.round(ctx)
-	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.State != "open" || len(log.ticks[f.ref.LeaseID]) != 0 {
+	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.State != "open" || len(log.ticks[f.ref.LeaseID]) != 0 ||
+		len(log.ticks[draining.LeaseID]) != 0 {
 		t.Fatalf("another region's ticker: %+v %v, ticks %v", row, err, log.ticks)
 	}
 	elsewhere := f.runtime(func(c *Config) { c.Region = "us-east4" })
@@ -1330,6 +1335,11 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	round(own)
 	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 1 {
 		t.Fatalf("the lease after its own region's runtime: %+v %v", row, err)
+	}
+	tk.cfg.Region = "us-central1"
+	tk.round(ctx)
+	if len(log.ticks[draining.LeaseID]) != 1 {
+		t.Fatalf("its own region's ticker: ticks %v, want one of %s", log.ticks, draining.LeaseID)
 	}
 }
 
