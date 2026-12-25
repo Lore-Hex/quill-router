@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -127,10 +129,28 @@ def test_too_long() -> None:
 
 def test_a_round_that_ends_before_pytest_began_is_no_failure(repo, monkeypatch, capsys) -> None:
     commit(repo, {"tests/test_new.py": "2"}, {"tests/test_old.py": 2})
-    monkeypatch.setattr(stalls, "run", lambda *_args, **_options: stalls.OUT_OF_TIME)
+    def late(*_args: Any, **_options: Any) -> int:
+        raise stalls.OutOfTime(-signal.SIGINT)
+
+    monkeypatch.setattr(stalls, "run", late)
     monkeypatch.setattr("sys.argv", ["stalls.py", "--minutes", "0", "--changed-since", "HEAD^"])
     assert stalls.main() == 0
     assert "0 tests tried" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+@pytest.mark.parametrize("status", [-signal.SIGHUP, -signal.SIGKILL, 3, 4])
+def test_a_pytest_that_dies_is_a_failure(repo, monkeypatch, status, in_time) -> None:
+    commit(repo, {"tests/test_new.py": "2"}, {"tests/test_old.py": 2})
+
+    def dies(*_args: Any, **_options: Any) -> int:
+        if in_time:
+            return status
+        raise stalls.OutOfTime(status)
+
+    monkeypatch.setattr(stalls, "run", dies)
+    monkeypatch.setattr("sys.argv", ["stalls.py", "--minutes", "60", "--changed-since", "HEAD^"])
+    assert stalls.main() != 0
 
 
 def test_another_seed_begins_with_another_file(repo) -> None:

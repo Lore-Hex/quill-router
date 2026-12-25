@@ -41,8 +41,18 @@ MOST = 12
 # pytest's exit status when it collected without an error and ran no test: the
 # default markers leave out every test of the changed files.
 NOTHING_RAN = 5
-# run() stopped the command because its time was up.
-OUT_OF_TIME = -1
+# How a command ends that run() interrupted because its time was up: pytest with
+# 2 once it ran its last test and wrote its report, any other as by Ctrl-C. It
+# may also just have ended by itself.
+INTERRUPTED = frozenset({0, 1, 2, NOTHING_RAN, -signal.SIGINT})
+
+
+class OutOfTime(Exception):
+    """The time was up; `status` is how the command ended."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"the time was up; the command ended with {status}")
+        self.status = status
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -102,14 +112,15 @@ def run(command: list[str], *, stall: float, every: float, seed: int, seconds: f
             if (left := end - time.monotonic()) <= 0:
                 # As Ctrl-C does: pytest stops its workers and writes its report.
                 child.send_signal(signal.SIGINT)
-                child.wait()
-                return OUT_OF_TIME
+                raise OutOfTime(child.wait())
             try:
                 return child.wait(timeout=min(left, chance.uniform(0.2, 2 * every)))
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGSTOP)
                 time.sleep(stall)
                 os.killpg(child.pid, signal.SIGCONT)
+    except OutOfTime:
+        raise
     except BaseException:
         os.killpg(child.pid, signal.SIGCONT)
         os.killpg(child.pid, signal.SIGTERM)
@@ -144,9 +155,13 @@ def main() -> int:
                        "--timeout=0",  # which counts the time frozen too
                        f"--junitxml={report}", *files]
             print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
-            status = run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
-            if status == OUT_OF_TIME:
+            try:
+                status = run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
+            except OutOfTime as late:
                 print(f"::notice::stopped after {args.minutes:g} minutes, {len(_cases(report))} tests tried")
+                if late.status not in INTERRUPTED:
+                    print(f"::error::pytest ended with {late.status}")
+                    return 1
                 return int(failed(report))
             if status == NOTHING_RAN:
                 status = 0
@@ -156,7 +171,10 @@ def main() -> int:
     if not command:
         parser.error("no command")
     print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
-    return run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
+    try:
+        return run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
+    except OutOfTime as late:
+        return late.status
 
 
 if __name__ == "__main__":

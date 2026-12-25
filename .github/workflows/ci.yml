@@ -1103,7 +1103,9 @@ jobs:
         # Microsoft's package server, and apt fails whenever that one is down.
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
-          scripts/ci/fetch.sh npx playwright install --with-deps chromium
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          npx playwright install-deps chromium
+          scripts/ci/fetch.sh npx playwright install chromium
       # playwright.config.js starts the app itself (uv run uvicorn, memory
       # backend) and waits on /health — no DB service containers needed.
       - name: Homepage JavaScript regression checks
@@ -1146,7 +1148,9 @@ jobs:
         # Microsoft's package server, and apt fails whenever that one is down.
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
-          scripts/ci/fetch.sh npx playwright install --with-deps chromium
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          npx playwright install-deps chromium
+          scripts/ci/fetch.sh npx playwright install chromium
       - name: Pin the lifecycle clock past the latest scheduled cutover
         run: |
           uv run python -c '

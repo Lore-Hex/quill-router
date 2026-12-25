@@ -11,7 +11,7 @@ import pytest
 
 from tests import steady_clock
 from tests.patience import HANG
-from tests.steady_clock import CAP_SECONDS, SECOND, TICK_SECONDS, SteadyClock, clocks
+from tests.steady_clock import CAP_SECONDS, SECOND, TICK_SECONDS, SteadyClock, _offset, clocks
 from trusted_router import serve, storage_gcp_io
 
 
@@ -89,6 +89,21 @@ def test_every_clock_leaves_out_the_same_stops() -> None:
     assert [b - a for a, b in zip(before, after, strict=True)] == pytest.approx(
         [(CAP_SECONDS + 0.1) * SECOND] * len(after), abs=1000)
     assert read["clock_gettime"](time.CLOCK_REALTIME) > 1_700_000_000
+
+
+@pytest.mark.parametrize("stopped", [0, 1, 150, 299])
+def test_a_stop_while_two_clocks_are_compared_does_not_stay_in_them(stopped: int) -> None:
+    # Before, between or after the two readings, in any of the hundred looks.
+    machine, looks = Machine(), iter(range(300))
+
+    def reading(ahead: int) -> int:
+        if next(looks) == stopped:
+            machine.passes(7)
+        machine.now += 50
+        return machine.now + ahead
+
+    assert _offset(lambda: reading(9 * SECOND), lambda: reading(0)) == pytest.approx(9 * SECOND, abs=100)
+    assert next(looks, None) is None
 
 
 def test_a_stop_counts_where_a_test_says_that_every_second_does() -> None:

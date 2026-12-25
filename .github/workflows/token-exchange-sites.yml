@@ -61,7 +61,9 @@ jobs:
       # package server, which the runner image also lists, is down.
       - run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
-          scripts/ci/fetch.sh /tmp/exchange-browser/node_modules/.bin/playwright install --with-deps chromium
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          /tmp/exchange-browser/node_modules/.bin/playwright install-deps chromium
+          scripts/ci/fetch.sh /tmp/exchange-browser/node_modules/.bin/playwright install chromium
       - run: python sites/token-exchange/build.py --output /tmp/token-exchange-build
       - name: Every page, viewport, menu and brochure form state
         env:

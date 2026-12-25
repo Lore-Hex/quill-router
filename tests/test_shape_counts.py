@@ -1928,18 +1928,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         # zero lazy imports and completes cleanly within the shutdown wait.
         written: list[str] = []
         monkeypatch.setattr(shape_counts, "emit", lambda text: (written.append(text), len(text))[1])
-        passes, caller = shape_counts.FLUSHER._passes, threading.current_thread()
-        assert passes is not None
-        real_wait = passes.cond.wait
-        asked: list[float | None] = []
-
-        def wait(timeout: float | None = None) -> bool:
-            if threading.current_thread() is caller:
-                asked.append(timeout)
-                timeout = HANG  # a busy machine may take longer than the caller gives it
-            return real_wait(timeout)
-
-        monkeypatch.setattr(passes.cond, "wait", wait)
+        asked = _give_callers_time(monkeypatch)
         assert shape_counts.FLUSHER.ask(shape_counts.SHUTDOWN_SECONDS) is True
         assert all(timeout is not None and timeout <= shape_counts.SHUTDOWN_SECONDS for timeout in asked)
         assert _lines(written, "settle_shapes") == [{shape_counts.OLDER_NOT_ADMITTED: 1}]
@@ -1949,6 +1938,24 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
+
+
+def _give_callers_time(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """A busy machine may take longer for a pass than its caller waits. Let the
+    callers of the started flusher wait on; what they ask for is in the list."""
+    passes, daemon = shape_counts.FLUSHER._passes, shape_counts.FLUSHER._thread
+    assert passes is not None and daemon is not None
+    real_wait = passes.cond.wait
+    asked: list[float | None] = []
+
+    def wait(timeout: float | None = None) -> bool:
+        if threading.get_ident() != daemon.ident:
+            asked.append(timeout)
+            timeout = HANG
+        return real_wait(timeout)
+
+    monkeypatch.setattr(passes.cond, "wait", wait)
+    return asked
 
 
 def _serving_subprocess_env(surface: str, *, fast_drain: bool = False) -> dict[str, str]:
@@ -2405,7 +2412,9 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         shape_counts.start()
         daemon = shape_counts.FLUSHER._thread
         assert daemon is not None and daemon.is_alive()
+        asked = _give_callers_time(monkeypatch)
         asyncio.run(run())
+        assert asked and all(timeout is not None and timeout <= shape_counts.SHUTDOWN_SECONDS for timeout in asked)
     finally:
         release_first.set()
         shape_counts.FLUSHER.stop(120.0)

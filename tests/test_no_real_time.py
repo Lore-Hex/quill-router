@@ -110,10 +110,17 @@ def _number(node: ast.AST | None) -> float | None:
     return None
 
 
+def _is_true(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
+
+
 def _short_limit(call: ast.Call, name: str) -> bool:
     limit = next((keyword.value for keyword in call.keywords if keyword.arg and LIMIT.match(keyword.arg)), None)
     if limit is None and name in POSITIONS and len(call.args) > POSITIONS[name]:
         limit = call.args[POSITIONS[name]]
+    # queue.get(True, 5), and not mapping.get(key, 5).
+    if limit is None and name == "get" and len(call.args) == 2 and _is_true(call.args[0]):
+        limit = call.args[1]
     # real_wait(5), _read_line_timeout(fd, 5), _wait_until(ready, timeout=2): a wait under another name.
     helper = name not in WAITS and WAITER.search(name) is not None
     limits = [*call.args, limit] if helper else [limit]
@@ -146,6 +153,11 @@ def _stopwatch(node: ast.Assert) -> bool:
         if isinstance(part, ast.Compare) and any(_number(side) is not None for side in (part.left, *part.comparators)):
             text = ast.unparse(part)
             if DURATION.search(text) or (CLOCK.search(text) and " - " in text):
+                return True
+        # time.monotonic() < started + 5
+        if isinstance(part, ast.Compare) and any(CLOCK.fullmatch(ast.unparse(side)) for side in (part.left, *part.comparators)):
+            if any(isinstance(side, ast.BinOp) and isinstance(side.op, ast.Add) and 0 < (_number(side.right) or 0) < MINUTE
+                   for side in (part.left, *part.comparators)):
                 return True
     return False
 
@@ -208,6 +220,8 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert 0.1 <= elapsed < 2", "stopwatch"),
     ("assert waited < 2.5, waited", "stopwatch"),
     ("assert perf_counter() - started < 1", "stopwatch"),
+    ("assert time.monotonic() < started + 5", "stopwatch"),
+    ("item = answers.get(True, 5)", "short limit"),
 ])
 def test_it_recognizes_real_time(line: str, kind: str) -> None:
     assert [what for _, what in real_time(f"async def f():\n    {line}\n")] == [kind]
@@ -230,6 +244,8 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "limit = request_timeout(endpoints, 20.0)",
     "assert ', '.join(names)",
     "assert time.monotonic() >= deadline",
+    "assert time.monotonic() < started + HANG",
+    "count = counts.get(key, 5)",
     "subprocess.run(command, timeout=600)",
 ])
 def test_it_leaves_other_lines_alone(line: str) -> None:

@@ -264,7 +264,7 @@ def test_stalled_or_failing_writes_do_not_hold_the_reply(
 
     def blocked(*args: Any, **kwargs: Any) -> Any:
         entered.set()
-        assert release.wait(HANG), "test did not release stalled write"
+        release.wait()  # without a limit, or its end would let a reply through that waits for this write
         if fail:
             raise TimeoutError("simulated write deadline")
         return original(*args, **kwargs)

@@ -77,13 +77,23 @@ class SteadyClock:
         self.tick()
 
 
+def _offset(other: Callable[[], int], monotonic_ns: Callable[[], int]) -> int:
+    """How far `other` is ahead. Of many looks the shortest counts: a stop in
+    the middle of one would stay in the offset for good."""
+    looks = []
+    for _ in range(100):
+        before, there, after = monotonic_ns(), other(), monotonic_ns()
+        looks.append((after - before, there - before))
+    return min(looks)[1]
+
+
 def clocks(clock: SteadyClock) -> dict[str, Callable[..., float]]:
     """The functions of the time module that measure how long something takes."""
     clock_gettime, clock_gettime_ns = time.clock_gettime, time.clock_gettime_ns
     # Linux and macOS read time.monotonic and time.perf_counter off one clock.
     # The others differ from it by where they start; a suspended machine, which
     # only some of them count, is one more stop.
-    offsets = {number: clock_gettime_ns(number) - time.monotonic_ns()
+    offsets = {number: _offset(lambda number=number: clock_gettime_ns(number), time.monotonic_ns)
                for name in ("CLOCK_MONOTONIC", "CLOCK_BOOTTIME")
                if (number := getattr(time, name, None)) is not None}
     return {
