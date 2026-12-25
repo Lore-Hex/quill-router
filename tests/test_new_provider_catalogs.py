@@ -11,7 +11,7 @@ from scripts.pricing import unserved_route_holds
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers import chutes, cloudflare_workers_ai, digitalocean
 from tests import catalog_vehicles
-from tests.provider_holds import row_taken_down_by_refresh
+from tests.provider_holds import assert_still_served, row_taken_down_by_refresh
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     MODEL_ENDPOINTS,
@@ -330,12 +330,9 @@ def test_new_providers_serve_routes_and_cloudflare_serves_kimi_k3() -> None:
     endpoints = list(MODEL_ENDPOINTS.values())
     assert any(endpoint.provider == "chutes" for endpoint in endpoints)
     assert any(endpoint.provider == "digitalocean" for endpoint in endpoints)
-    assert any(
-        endpoint.provider == "cloudflare-workers-ai"
-        and endpoint.model_id == "moonshotai/kimi-k3"
-        and endpoint.upstream_id == "moonshotai/kimi-k3"
-        for endpoint in endpoints
-    )
+    if assert_still_served("moonshotai/kimi-k3@cloudflare-workers-ai/prepaid"):
+        route = MODEL_ENDPOINTS["moonshotai/kimi-k3@cloudflare-workers-ai/prepaid"]
+        assert route.upstream_id == "moonshotai/kimi-k3"
 
 
 @pytest.mark.live_catalog

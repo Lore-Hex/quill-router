@@ -112,6 +112,35 @@ def _kev_row(card: str, spec: str, now: datetime) -> dict[str, Any]:
     }
 
 
+def _tokens(label: str) -> int | None:
+    """A card's rounded size in tokens: "1049K" is 1,048,576 and "262K" is
+    262,144. Windows are multiples of 8,192 as a rule; one that is not is taken
+    at the figure on the card."""
+    match = re.fullmatch(r"([1-9]\d{0,4})[Kk]", label.strip())
+    if match is None:
+        return None
+    stated = int(match[1]) * 1000
+    exact = round(stated / 8192) * 8192
+    return exact if stated - 500 <= exact < stated + 500 else stated
+
+
+def stated_windows(html: str) -> dict[str, int]:
+    """The window of each model as its card in the model library states it, by
+    the model's name in lower case. /v1/models gives none, and without one the
+    catalog takes the model's own, whatever SiliconFlow serves."""
+    windows: dict[str, int] = {}
+    for card in BeautifulSoup(html, "html.parser").find_all("a"):
+        names = card.select('[data-framer-name="model_name"]')
+        sizes = card.select('[data-framer-name="context_length"]')
+        if len(names) != 1 or len(sizes) != 1:
+            continue
+        tokens = _tokens(sizes[0].get_text(" ", strip=True))
+        if tokens is not None:
+            name = names[0].get_text(" ", strip=True).rsplit("/", 1)[-1].casefold()
+            windows[name] = min(tokens, windows.get(name, tokens))
+    return windows
+
+
 def canonical_model_id(native_id: str) -> str | None:
     if native_id == KEV_NATIVE:
         return KEV_DECISION
@@ -166,9 +195,16 @@ def fetch() -> ProviderPricingResult:
         live_model_ids,
         _VERSIONED_PRICE_FAMILIES,
     )
+    windows: dict[str, int] = {}
+
+    def capture(page: str) -> str:
+        windows.update(stated_windows(page))
+        return page
+
     result = fetch_provider(
         slug=SLUG,
         url=URL,
+        source_transform=capture,
         expected_models=EXPECTED_MODELS,
         # Kev is priced independently; never send it to the chat parser.
         required_models=(runtime_required_models(SLUG) | frozenset(price_aliases)) - {KEV_DECISION},
@@ -182,6 +218,13 @@ def fetch() -> ProviderPricingResult:
         result.notes.append(
             f"matched pricing against {len(live_model_ids)} authenticated live models"
         )
+    if live_rows:
+        for row in live_rows.values():
+            window = windows.get(row["upstream_id"].rsplit("/", 1)[-1].casefold())
+            if window:
+                row.setdefault("context_length", window)
+        if not windows:
+            result.notes.append("read no context window in the model library; kept the last ones")
     _DISCOVERED_MANIFEST_ROWS = live_rows
     return result
 

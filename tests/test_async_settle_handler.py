@@ -20,6 +20,7 @@ from tests.drain_pass_clock import (
     is_real_monotonic,
 )
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.patience import HANG
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
 from tests.test_settle_outbox_drain import (
@@ -762,7 +763,7 @@ def test_concurrent_enqueue_vs_terminal(env, winner, first_commit, monkeypatch):
     # both serializations instead of letting thread scheduling choose coverage.
     def commit(tx):
         if role.name != first_commit:
-            assert committed.wait(timeout=10), 'competing transaction did not commit'
+            assert committed.wait(timeout=HANG), 'competing transaction did not commit'
         result = original_commit(tx)
         if role.name == first_commit:
             assert result, 'the first staged transaction must win its commit'

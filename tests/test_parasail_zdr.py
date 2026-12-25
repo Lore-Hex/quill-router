@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.provider_holds import assert_provider_still_serves
 from trusted_router.catalog import (
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
@@ -80,7 +81,7 @@ def test_parasail_can_satisfy_direct_and_alias_zdr_routing(
 def test_parasail_serves_glm_5_2() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert any(endpoint.provider == "parasail" for endpoint in endpoints_for_model("z-ai/glm-5.2"))
+    assert_provider_still_serves("z-ai/glm-5.2", "parasail")
 
 
 def test_parasail_zdr_is_published_with_policy_source(client: TestClient) -> None:

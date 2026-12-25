@@ -21,6 +21,7 @@ from tests.pinned_manifests import (
     PARASAIL_QWEN_3_5_397B,
     build_manifest_rows,
 )
+from tests.provider_holds import assert_provider_still_serves, assert_still_served
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.catalog import (
     ADVISOR_CATALOG_MODEL_ORDERS,
@@ -470,8 +471,8 @@ def test_native_provider_catalogs_still_serve_their_lineups(
 
     assert len(provider_model_ids) >= min_model_count
     for model_id in sample_ids:
-        assert f"{model_id}@{provider}/prepaid" in MODEL_ENDPOINTS
-        assert f"{model_id}@{provider}/byok" in MODEL_ENDPOINTS
+        assert_still_served(f"{model_id}@{provider}/prepaid")
+        assert_still_served(f"{model_id}@{provider}/byok")
 
 
 @pytest.mark.live_catalog
@@ -2564,9 +2565,10 @@ def test_xiaomi_mimo_provider_models_present_and_routable() -> None:
 
 @pytest.mark.provider_health
 def test_xiaomi_mimo_pro_advertises_its_serving_window() -> None:
-    model = MODELS["xiaomi/mimo-v2.6-pro"]
-    maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
-    assert model.context_length == maker.effective_context_length(model) == 1_048_576
+    if assert_still_served("xiaomi/mimo-v2.6-pro@xiaomi/prepaid"):
+        model = MODELS["xiaomi/mimo-v2.6-pro"]
+        maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
+        assert model.context_length == maker.effective_context_length(model) == 1_048_576
     if _listed_row("atlas-cloud", "xiaomi/mimo-v2.5-pro"):
         assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 1_024_000
 
@@ -3092,7 +3094,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health
@@ -3167,19 +3169,9 @@ def test_inkling_windows_stay_within_their_hosts_verified_range() -> None:
 @pytest.mark.provider_health
 def test_kimi_k3_is_still_served_across_its_hosts() -> None:
     assert MODELS["moonshotai/kimi-k3"].context_length == 1_048_576
-    assert {
-        ("kimi", "Credits"),
-        ("siliconflow", "Credits"),
-        ("baseten", "Credits"),
-        ("atlas-cloud", "Credits"),
-        ("novita", "Credits"),
-        ("nebius", "Credits"),
-        ("fireworks", "Credits"),
-        ("gmi", "BYOK"),
-    } <= {
-        (endpoint.provider, endpoint.usage_type)
-        for endpoint in endpoints_for_model("moonshotai/kimi-k3")
-    }
+    for host in ("kimi", "siliconflow", "baseten", "atlas-cloud", "novita", "nebius", "fireworks"):
+        assert_still_served(f"moonshotai/kimi-k3@{host}/prepaid")
+    assert_still_served("moonshotai/kimi-k3@gmi/byok")
 
 
 @pytest.mark.provider_health
@@ -3203,16 +3195,13 @@ def test_inkling_small_is_served_by_every_host_that_still_lists_it() -> None:
         and not provider_model_retired(path.stem, model_id, row.get("upstream_id"))
     }
 
-    assert {e.usage_type for e in endpoints if e.provider == "thinkingmachines"} == {"Credits", "BYOK"}
+    for kind in ("prepaid", "byok"):
+        assert_still_served(f"{model_id}@thinkingmachines/{kind}")
     assert listing_hosts <= provider_ids, listing_hosts - provider_ids
 
 
 @pytest.mark.provider_health
 def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
-    venice_models = {
-        endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "venice"
-    }
-
     # Keep the privacy contract for the historical rows above. The separate
     # delisting check covers their absence and any later re-admission.
     delisted = {
@@ -3222,8 +3211,8 @@ def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
         # Gone from Venice's own /models list on December 19, 2026.
         "z-ai/glm-5-turbo",
     }
-    required = (_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted
-    assert required <= venice_models, required - venice_models
+    for model_id in sorted((_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted):
+        assert_provider_still_serves(model_id, "venice")
 
 
 @pytest.mark.provider_health

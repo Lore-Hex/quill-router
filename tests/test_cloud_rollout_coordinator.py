@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.deploy import cloud_rollout as rollout
+from tests.patience import HANG
 
 
 class MemoryStore:
@@ -75,7 +76,7 @@ def test_simultaneous_three_cloud_admission_never_exceeds_two(system):
     start = threading.Barrier(3)
 
     def request(cloud):
-        start.wait(timeout=5)
+        start.wait(timeout=HANG)
         try:
             acquire(system, cloud)
             return True

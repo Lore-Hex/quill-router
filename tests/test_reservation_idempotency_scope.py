@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.routes.internal.gateway import _authorize_gateway_sync_impl
 from trusted_router.schemas import GatewayAuthorizeRequest
@@ -450,7 +451,7 @@ def test_postgres_mixed_version_gateway_interleaving_settles_one_hold(
         result = new_reserve(self, *args, **kwargs)
         reservations.append(result)
         new_reserved.set()
-        assert old_authorized.wait(15), "old worker did not finish authorization"
+        assert old_authorized.wait(HANG), "old worker did not finish authorization"
         return result
 
     monkeypatch.setattr(type(pg_store), "reserve", mixed_reserve)
@@ -459,11 +460,11 @@ def test_postgres_mixed_version_gateway_interleaving_settles_one_hold(
     with ThreadPoolExecutor(max_workers=1) as executor:
         new_attempt = executor.submit(_authorize, pg_store, key)
         try:
-            assert new_reserved.wait(15), "new worker did not commit its reservation"
+            assert new_reserved.wait(HANG), "new worker did not commit its reservation"
             old_result = _authorize(pg_store, key)
         finally:
             old_authorized.set()
-        new_result = new_attempt.result(timeout=15)
+        new_result = new_attempt.result(timeout=HANG)
     assert new_result.id == old_result.id
     assert new_result.credit_reservation_id == reservations[0].id
     assert pg_store._run_transaction(lambda conn: conn.count_entities(_GATEWAY_AUTHORIZATION_KIND)) == 1

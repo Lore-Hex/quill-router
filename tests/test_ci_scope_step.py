@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
 from tests.test_refresh_workflow_dispatch import publication_prerequisites
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +72,7 @@ class ScopeRepo:
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(  # noqa: S603 -- isolated local repositories; file protocol only
             [self.env["REAL_GIT"], *args], cwd=cwd or self.clone, env=self.env,
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=HANG,
         )
         assert result.returncode == 0, f"git {args}: {result.stdout}{result.stderr}"
         return result.stdout.strip()
@@ -181,7 +182,7 @@ def scope_repo(tmp_path: Path) -> ScopeRepo:
     bin_dir.mkdir()
     commands = publication_prerequisites()
     git_exec_path = subprocess.run(  # noqa: S603 -- discover installed git locally
-        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=30,
+        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=HANG,
     ).stdout.strip()
     real_git = Path(git_exec_path) / "git"
     commands["git"] = str(real_git.resolve()) if real_git.is_file() else commands["git"]

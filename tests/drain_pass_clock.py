@@ -25,13 +25,17 @@ from typing import Any
 
 import pytest
 
+from tests import steady_clock
 from trusted_router import storage_gcp_settle_outbox
 from trusted_router.services import settle_outbox_drain, settle_outbox_worker
 
 
 def is_real_monotonic(clock: Any) -> bool:
     # Recognize the interpreter's clock by what it is. A reference taken at
-    # import would be a test's patch if one was active then.
+    # import would be a test's patch if one was active then. In the suite that
+    # is the clock conftest installs (tests/steady_clock.py).
+    if clock is steady_clock.monotonic:
+        return True
     return (isinstance(clock, types.BuiltinFunctionType) and clock.__name__ == 'monotonic'
             and getattr(clock, '__self__', None) is time)
 

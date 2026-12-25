@@ -8,6 +8,7 @@ import pytest
 
 from tests import catalog_vehicles
 from tests.pinned_manifests import CEREBRAS_GPT_OSS_120B
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest
 from trusted_router.catalog import (
     _PROVIDER_DEPRECATED_UPSTREAM_MODELS,
@@ -667,7 +668,7 @@ def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_i
     if kind == "prepaid" and provider in PREPAID_PROVIDER_HOLD_REASONS:
         assert endpoint_id not in MODEL_ENDPOINTS
         return
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health

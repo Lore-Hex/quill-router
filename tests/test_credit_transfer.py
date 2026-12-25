@@ -25,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+from tests.patience import HANG
 from trusted_router import credit_transfer
 from trusted_router.config import Settings
 from trusted_router.credit_transfer import CreditTransferConflict
@@ -546,7 +547,7 @@ class TestCancellation:
         barrier = threading.Barrier(5)
 
         def cancel() -> None:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             cancel_credit_transfer(
                 transfer_id="t-cancel-race", client=client, store=source
             )
@@ -555,7 +556,7 @@ class TestCancellation:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=HANG)
 
         assert _spendable(source) == 1_000_000, "concurrent cancels refunded more than once"
         assert _total_value(source, destination) == 1_000_000
@@ -646,7 +647,7 @@ class TestConcurrency:
         barrier = threading.Barrier(4)
 
         def attempt(index: int) -> None:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             try:
                 push_credit_transfer(
                     transfer_id=f"t-race-{index}",
@@ -663,7 +664,7 @@ class TestConcurrency:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=HANG)
 
         assert results.count("moved") == 1, f"double spend: {results}"
         assert _spendable(source) == 0
@@ -678,7 +679,7 @@ class TestConcurrency:
         barrier = threading.Barrier(6)
 
         def deliver() -> None:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             try:
                 push_credit_transfer(
                     transfer_id="t-concurrent",
@@ -694,7 +695,7 @@ class TestConcurrency:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=HANG)
 
         assert _spendable(destination) == 200_000
         assert _spendable(source) == 800_000
@@ -714,7 +715,7 @@ class TestConcurrency:
         barrier = threading.Barrier(2)
 
         def push() -> None:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             push_credit_transfer(
                 transfer_id="t-race-cancel",
                 workspace_id=WORKSPACE,
@@ -724,7 +725,7 @@ class TestConcurrency:
             )
 
         def cancel() -> None:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             cancel_credit_transfer(
                 transfer_id="t-race-cancel", client=client, store=source
             )
@@ -733,7 +734,7 @@ class TestConcurrency:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=HANG)
 
         state = source.get_credit_transfer("t-race-cancel").state
         claim = destination.credit_transfer_claims["t-race-cancel"]["outcome"]

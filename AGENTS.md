@@ -69,6 +69,15 @@ module-global `STORE` proxy that forwards via `__getattr__`, and `monkeypatch.se
 silently poisons later tests (it once broke 136 of them). Patch the backend **class**, not the
 proxy. See issue #333.
 
+**A test never judges by real seconds.** A busy runner stops the whole test process for 2 to 7
+seconds, so a sleep, a 5 second limit or a stopwatch fails now and then on somebody else's pull
+request. Wait for the event itself with `tests/patience.py` (`HANG` only guards against a hang);
+to show that something takes time or runs out of it, give the code a clock and move it. Nor does
+one judge by today's date, the hour, or a port that was free a moment ago.
+`tests/test_no_real_time.py` refuses new ones, and `.github/workflows/stalls.yml` runs a pull
+request's changed tests while freezing them. The same, locally:
+`uv run python scripts/ci/stalls.py -- uv run python -m pytest -q tests/test_x.py`.
+
 **Rebase before you trust a failure.** `main` moves fast (an hourly price-refresh bot commits
 to it). A test failing on your branch and passing on `main` usually means your branch is
 stale, not that you broke it.

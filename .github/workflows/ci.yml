@@ -500,7 +500,7 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: TypeScript build (verify the committed .js matches its .ts)
         run: |
           npx tsc
@@ -1239,9 +1239,15 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        # Chromium's libraries come from Ubuntu. The runner image also lists
+        # Microsoft's package server, and apt fails whenever that one is down.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          npx playwright install-deps chromium
+          scripts/ci/fetch.sh npx playwright install chromium
       # playwright.config.js starts the app itself (uv run uvicorn, memory
       # backend) and waits on /health — no DB service containers needed.
       - name: Homepage JavaScript regression checks
@@ -1288,9 +1294,15 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        # Chromium's libraries come from Ubuntu. The runner image also lists
+        # Microsoft's package server, and apt fails whenever that one is down.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          npx playwright install-deps chromium
+          scripts/ci/fetch.sh npx playwright install chromium
       - name: Pin the lifecycle clock past the latest scheduled cutover
         run: |
           uv run python -c '
@@ -1396,6 +1408,9 @@ jobs:
         with:
           go-version: "1.26.10"
           cache-dependency-path: fastpath/go.sum
+      - name: Fetch the Go modules
+        working-directory: fastpath
+        run: ../scripts/ci/fetch.sh go mod download
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
@@ -1479,6 +1494,9 @@ jobs:
         with:
           go-version: "1.26.10"
           cache-dependency-path: fastpath/go.sum
+      - name: Fetch the Go modules
+        working-directory: fastpath
+        run: ../scripts/ci/fetch.sh go mod download
       - name: Wait for the Spanner emulator (fail if unavailable)
         run: |
           for _ in $(seq 1 120); do
@@ -1541,7 +1559,7 @@ jobs:
       # (tests/conformance/fastpath_nodes.py), from what is fetched here.
       - name: Fetch the Go modules
         working-directory: fastpath
-        run: go mod download
+        run: ../scripts/ci/fetch.sh go mod download
       - name: Sync
         run: uv sync --frozen
       - name: Wait for the Spanner emulator (fail if unavailable)
@@ -1597,6 +1615,9 @@ jobs:
         with:
           go-version: "1.26.10"
           cache-dependency-path: fastpath/go.sum
+      - name: Fetch the Go modules
+        working-directory: fastpath
+        run: ../scripts/ci/fetch.sh go mod download
       - name: Wait for the Spanner emulator (fail if unavailable)
         run: |
           for _ in $(seq 1 120); do

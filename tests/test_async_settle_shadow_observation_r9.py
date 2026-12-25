@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from tests.patience import HOLD
 from tests.shadow_observation_diagnostics import client_history, status
 from tests.shadow_observation_fixtures import observation_service
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
@@ -32,7 +33,7 @@ async def test_admission_after_scope_sample(monkeypatch, revoke):
     def held(*args):
         with scope(*args):
             svc.loop.call_soon_threadsafe(entered.set)
-            assert release.wait(5), "pre-admission scope was never released"
+            assert release.wait(HOLD), "pre-admission scope was never released"
             yield
     monkeypatch.setattr(shell, "rpc_scope", held)
     claim = svc.store.claim
@@ -88,12 +89,12 @@ async def test_revocation_after_admission_and_during_io(monkeypatch):
             lock.release()
             if threading.get_ident() != svc.owner_thread:
                 svc.loop.call_soon_threadsafe(released.set)
-                assert continue_claim.wait(5), "post-admission gate not released"
+                assert continue_claim.wait(HOLD), "post-admission gate not released"
     svc.admission_lock = Gate()
     claim = svc.store.claim
     def held(*args):
         svc.loop.call_soon_threadsafe(inside.set)
-        assert finish.wait(5), "held store I/O not released"
+        assert finish.wait(HOLD), "held store I/O not released"
         return claim(*args)
     monkeypatch.setattr(svc.store, "claim", held)
     svc.submit_publisher(NOW_US//m.SLOT_US, NOW_US)
@@ -151,7 +152,7 @@ async def test_admission_samples_inside_lock(monkeypatch):
         def acquire(self, *, timeout):
             if threading.get_ident() != svc.owner_thread:
                 svc.loop.call_soon_threadsafe(entered.set)
-                assert release.wait(5)
+                assert release.wait(HOLD)
             return lock.acquire(timeout=timeout)
         def release(self):
             lock.release()

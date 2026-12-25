@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from tests.patience import HANG
 from tests.shadow_observation_diagnostics import client_history, status
 from tests.shadow_observation_gate import CommitGate
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
@@ -145,7 +146,7 @@ class SocketPairListener:
 def test_pending_gate_buffers_request_until_after_client_death(deliver):
     client, downstream = socket.socketpair()
     server, upstream_socket = socket.socketpair()
-    gate = CommitGate("127.0.0.1:1", timeout=6, listener=SocketPairListener(downstream),
+    gate = CommitGate("127.0.0.1:1", drain=HANG, listener=SocketPairListener(downstream),
         connect=lambda *args, **kwargs: upstream_socket)
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     def frame(kind, flags, data):
@@ -153,7 +154,7 @@ def test_pending_gate_buffers_request_until_after_client_death(deliver):
     received = bytearray()
     def upstream():
         with server:
-            server.settimeout(3)
+            server.settimeout(HANG)
             while chunk := server.recv(65536):
                 received.extend(chunk)
     with ThreadPoolExecutor(1) as pool:
@@ -165,19 +166,26 @@ def test_pending_gate_buffers_request_until_after_client_death(deliver):
             assert not gate.pending.is_set()  # A control frame is not a commit.
             request = frame(1, 4, b"headers")+frame(0, 1, b"commit-request")
             client.sendall(request)
-            assert gate.pending.wait(2)
+            assert gate.pending.wait(HANG)
             assert request in gate.buffer and b"commit-request" not in received
             client.sendall(frame(3, 0, b"cancel"))
         # The client is dead BEFORE the parent chooses drop versus delivery.
         gate.close(deliver=deliver)
-        result.result(timeout=3)
+        result.result(timeout=HANG)
     assert (b"commit-request" in received) == deliver
     assert b"cancel" not in received
 
 
 def test_pending_gate_has_hard_deadline():
-    gate = CommitGate("127.0.0.1:1", timeout=.01, listener=SocketPairListener())
-    gate.thread.join(timeout=1)
+    now, waits = [100.], []
+    class NobodyCalls(SocketPairListener):
+        def accept(self):
+            waits.append(self.timeout)
+            now[0] += self.timeout
+            raise TimeoutError
+    gate = CommitGate("127.0.0.1:1", timeout=6, listener=NobodyCalls(), clock=lambda: now[0])
+    gate.thread.join(timeout=HANG)
+    assert waits == [2, 2, 2]
     with pytest.raises(AssertionError, match="gate accept deadline"):
         gate.close()
 

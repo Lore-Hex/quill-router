@@ -10,12 +10,13 @@ from uuid import uuid4
 
 import pytest
 
+from tests.patience import HANG
 from tests.shadow_observation_diagnostics import NativeLiveness, client_history, status
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import NOW_US, maximum_rows
 from trusted_router.storage_gcp_shadow_observation import Budget, ObservationStore
 
-pytestmark = [pytest.mark.xdist_group("conformance-spanner-emulator"), pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.xdist_group("conformance-spanner-emulator"), pytest.mark.timeout(2 * HANG)]
 
 
 def _diagnostics():
@@ -320,7 +321,7 @@ def test_shadow_native_exact_miss_then_late_landing(shadow_emulator_resources, b
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(2 * HANG)
 @pytest.mark.parametrize("signum", ["SIGTERM", "SIGKILL"])
 @pytest.mark.parametrize("point", ["before_first_flush", "graceful", "after_result", "before_result", "after_ack", "before_ack", "request_sent", "full_queues", "during_commit", "request_pending_drop"])
 def test_shadow_native_process_restart(shadow_emulator_resources, backend, point, signum, tmp_path):
@@ -355,12 +356,12 @@ def test_shadow_native_process_restart(shadow_emulator_resources, backend, point
                 gate.arm()
                 child.stdin.write(b"1")
                 child.stdin.flush()
-                assert gate.pending.wait(3), child_state()
+                assert gate.pending.wait(HANG), child_state()
                 assert gate.buffer, "commit must be outstanding in the transport gate"
             else:
                 assert wait_boundary(child.stdout, output, time.monotonic()+15), child_state()
             child.send_signal(getattr(signal, signum))
-            code = child.wait(timeout=12)
+            code = child.wait(timeout=HANG)
             output.extend(child.stdout.read().decode().splitlines())
             assert code == (0 if signum == "SIGTERM" else -signal.SIGKILL), child_state()
             if signum == "SIGTERM" and not pending:
@@ -370,13 +371,13 @@ def test_shadow_native_process_restart(shadow_emulator_resources, backend, point
         finally:
             if child.poll() is None:
                 child.kill()
-                child.wait(timeout=3)
+                child.wait(timeout=HANG)
             if gate is not None:
                 gate.close()
             print("CHILD_DIAGNOSTICS", child_state())
     if pending:
         assert not json.loads(Path(manifest).read_text()).get("pending_call_returned", False), child_state()
-    recovered = subprocess.run([*args, "recover", manifest], capture_output=True, text=True, timeout=15)  # noqa: S603
+    recovered = subprocess.run([*args, "recover", manifest], capture_output=True, text=True, timeout=HANG)  # noqa: S603
     diagnostics = child_state()+"\nRECOVERY\n"+recovered.stdout+recovered.stderr
     assert recovered.returncode == 0, diagnostics
     state = json.loads(recovered.stdout.splitlines()[-1])

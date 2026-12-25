@@ -35,7 +35,11 @@ from scripts.pricing.providers._direct_openai import (
 )
 from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
 from tests import catalog_vehicles
-from tests.provider_holds import provider_fully_on_reviewed_hold, row_taken_down_by_refresh
+from tests.provider_holds import (
+    assert_still_served,
+    provider_fully_on_reviewed_hold,
+    row_taken_down_by_refresh,
+)
 from trusted_router import catalog_data, catalog_ingest, refreshed_data
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -1348,10 +1352,7 @@ def test_media_fallback_manifests_receive_provider_scoped_expiry() -> None:
 def test_decart_serves_lucy_2_5() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert any(
-        endpoint.provider == "decart" and endpoint.model_id == "decart/lucy-2.5"
-        for endpoint in MODEL_ENDPOINTS.values()
-    )
+    assert_still_served("decart/lucy-2.5@decart/prepaid")
 
 
 def test_malformed_media_price_expires_entire_provider_manifest() -> None:

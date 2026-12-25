@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.services import async_settle_shadow_launch_descriptor as launch
 from trusted_router.services import async_settle_shadow_startup_records as records
 from trusted_router.services.async_settle_shadow_startup_harness import (
@@ -185,7 +186,7 @@ from trusted_router.services.async_settle_shadow_launch_descriptor import read_f
 assert read_fd().mode == 'fd3'
 '''
     result = subprocess.run([sys.executable, '-c', code], env={**os.environ, 'PYTHONPATH': 'src'},  # noqa: S603 - fixed child script
-                            capture_output=True, timeout=5)
+                            capture_output=True, timeout=HANG)
     assert result.returncode == 0, result.stderr
 
 
@@ -314,7 +315,7 @@ async def test_listener_answers_while_harness_waits():
     from tests.test_async_settle_shadow_startup_harness_round8 import start_serving
     await start_serving(app)
     try:
-        await asyncio.wait_for(entered.wait(), 30)
+        await asyncio.wait_for(entered.wait(), HANG)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             assert (await client.get('/live')).json() == {'live': True}
         assert not h.task.done()

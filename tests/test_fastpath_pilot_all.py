@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from tests.fakes import spanner as spanner_fake
+from tests.patience import HANG
 from tests.test_async_settle_ticket import runtime as async_runtime
 from tests.test_edge_policy_publish import VECTORS
 from tests.test_fastpath_frontdoor import _Door, _transport
@@ -258,7 +259,7 @@ def test_the_refresh_thread_logs_once_by_class_when_it_exits(caplog: pytest.LogC
     with caplog.at_level(logging.ERROR, logger="trusted_router.fastpath"):
         copy.start()
         assert copy._thread is not None
-        copy._thread.join(timeout=5)
+        copy._thread.join(timeout=HANG)
     assert not copy._thread.is_alive()
     exits = [r for r in caplog.records if "refresh thread exited" in r.getMessage()]
     assert len(exits) == 1 and exits[0].levelno == logging.ERROR

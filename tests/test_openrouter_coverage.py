@@ -5,6 +5,7 @@ import os
 import httpx
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from tests.route_inventory import route_methods
 from trusted_router.main import app
 from trusted_router.openrouter_coverage import ROUTE_COVERAGE, coverage_map
@@ -168,7 +169,7 @@ def test_classified_routes_do_not_fall_through_to_generic_404(client: TestClient
 def test_live_openrouter_openapi_has_no_unclassified_methods_when_enabled() -> None:
     if os.environ.get("TR_CHECK_LIVE_OPENROUTER") != "1":
         return
-    spec = httpx.get("https://openrouter.ai/openapi.json", timeout=20).json()
+    spec = httpx.get("https://openrouter.ai/openapi.json", timeout=HANG).json()
     methods = set()
     for path, item in spec["paths"].items():
         if item is None:

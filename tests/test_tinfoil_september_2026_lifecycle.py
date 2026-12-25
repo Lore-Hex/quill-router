@@ -8,6 +8,7 @@ import pytest
 
 from scripts.pricing.providers import tinfoil
 from tests.lifecycle_clock import catalog_predates
+from tests.provider_holds import assert_still_served
 from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS
 
@@ -89,7 +90,7 @@ def test_tinfoil_catalog_matches_glm52_cutover_state() -> None:
 def test_tinfoil_serves_the_glm_5_3_successor() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "z-ai/glm-5.3@tinfoil/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("z-ai/glm-5.3@tinfoil/prepaid")
 
 
 def test_tinfoil_preserves_early_feed_removal_until_cutoff(

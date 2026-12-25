@@ -13,6 +13,7 @@ from tests.pinned_manifests import (
     PHALA_KIMI_K3,
     serve_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router import refreshed_data
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_open_weights
 from trusted_router.catalog_data import PRIVACY_TIER_STANDARD, ModelEndpoint
@@ -300,8 +301,8 @@ def test_gmi_hy4_preview_is_a_verified_prepaid_route(
 def test_gmi_serves_its_verified_kimi_k3_and_hy4_preview() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{KIMI_K3}@gmi/prepaid" in MODEL_ENDPOINTS
-    assert f"{HY4_PREVIEW}@gmi/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{KIMI_K3}@gmi/prepaid")
+    assert_still_served(f"{HY4_PREVIEW}@gmi/prepaid")
 
 
 @pytest.mark.live_catalog
@@ -403,8 +404,8 @@ def test_new_phala_glm_release_is_dynamically_standard_not_confidential() -> Non
 def test_phala_serves_its_kimi_k3_and_glm_52_pass_through_routes() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{KIMI_K3}@phala/prepaid" in MODEL_ENDPOINTS
-    assert "z-ai/glm-5.2@phala/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{KIMI_K3}@phala/prepaid")
+    assert_still_served("z-ai/glm-5.2@phala/prepaid")
 
 
 def test_kimi_k3_public_catalog_reports_route_specific_phala_posture(

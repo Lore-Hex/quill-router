@@ -18,6 +18,10 @@ if os.environ.get("TR_TESTMAP_OUT"):
 # on macOS the `pytest` script leaks kernel memory.
 import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
 
+# Before anything imports a clock by name: seconds when the machine had this
+# process stopped do not run down any time limit.
+import tests.steady_clock  # noqa: E402,F401 - import-time side effect
+
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
 # uploads the record whatever the outcome).

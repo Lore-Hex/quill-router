@@ -5,6 +5,11 @@ import json
 from contextlib import contextmanager
 from unittest.mock import patch
 
+if __package__:
+    from tests.patience import HANG, HOLD
+else:  # In the native child process, which imports only standalone helpers.
+    from patience import HANG, HOLD
+
 STATUS_CODES = frozenset({"OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED",
     "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
     "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"})
@@ -134,8 +139,8 @@ def hold_boundary(svc, history, label, stream, seen, release):
         except BaseException as error:
             delivered.set_exception(error)
     svc.loop.call_soon_threadsafe(announce)
-    delivered.result(timeout=2)
-    if not release.wait(25):
+    delivered.result(timeout=HANG)
+    if not release.wait(HOLD):
         raise TimeoutError("native boundary release deadline")
 
 

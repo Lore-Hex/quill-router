@@ -18,6 +18,7 @@ import yaml
 from scripts.deploy.price_snapshot_deploy import SNAPSHOT_SUBJECT_PREFIX
 from scripts.pricing import accepted_snapshot_ci
 from scripts.pricing.refresh_inputs import QUARANTINE_INPUTS, checked_inputs, refresh_inputs
+from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[1]
 REFRESH_INPUTS = refresh_inputs()
@@ -346,7 +347,7 @@ class PublicationRepo:
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(  # noqa: S603 -- isolated local repositories; file protocol only
             [str(self.root / "bin/git"), *args], cwd=cwd or self.clone,
-            env=self.env, text=True, capture_output=True, timeout=30,
+            env=self.env, text=True, capture_output=True, timeout=HANG,
         )
         assert result.returncode == 0, f"git {args}: {result.stdout}{result.stderr}"
         return result.stdout.strip()
@@ -609,7 +610,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
             # macOS /usr/bin/git is an Xcode launcher; resolve the real binary
             # before stripping the environment to avoid repeated tool discovery.
             git_exec_path = subprocess.run(  # noqa: S603 -- discover installed git locally
-                [executable, "--exec-path"], text=True, capture_output=True, check=True, timeout=30,
+                [executable, "--exec-path"], text=True, capture_output=True, check=True, timeout=HANG,
             ).stdout.strip()
             real_git = Path(git_exec_path) / "git"
             if real_git.is_file():
@@ -2075,7 +2076,7 @@ def bash(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     assert executable is not None
     return subprocess.run(  # noqa: S603 -- the workflow's own shell code, local files only
         [executable, "--noprofile", "--norc", "-c", script], env={"PATH": os.environ.get("PATH", ""), **env},
-        capture_output=True, text=True, timeout=30, check=False)
+        capture_output=True, text=True, timeout=HANG, check=False)
 
 
 def test_the_job_measures_its_time_limits_on_the_uptime_clock_alone() -> None:
@@ -2774,7 +2775,7 @@ def test_requeued_snapshot_cannot_reconcile_published_coverage(tmp_path: Path) -
     result = subprocess.run(  # noqa: S603 - run the actual workflow step without gh or credentials
         ["/bin/bash", "-c", step], cwd=tmp_path, text=True, capture_output=True,
         env={"JOB_STATUS": "success", "COVERAGE_OUTCOME": "success", "VALIDATED": "", "PATH": str(tmp_path)},
-        timeout=10,
+        timeout=HANG,
     )
     assert result.returncode == 0, result.stderr
     assert "Catalog publication deferred" in result.stdout
@@ -3353,7 +3354,7 @@ def test_start_from_mains_head(publication_repo: PublicationRepo, case: str, mov
     script.write_text(job_scripts()["Start from main's head"])
     result = subprocess.run(  # noqa: S603 -- the workflow's own step, local git only
         [str(repo.root / "bin/bash"), "--noprofile", "--norc", str(script)],
-        cwd=repo.clone, env=env, capture_output=True, text=True, timeout=30)
+        cwd=repo.clone, env=env, capture_output=True, text=True, timeout=HANG)
     assert result.returncode == 0, result.stdout + result.stderr
     assert repo.git("rev-parse", "HEAD") == (head if moves else created)
     assert repo.git("status", "--porcelain") == ""

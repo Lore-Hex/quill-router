@@ -1,10 +1,8 @@
 """The September presets are new graphs, never rewrites of published versions."""
 
-import json
-
 import pytest
 
-from trusted_router import refreshed_data
+from tests.provider_holds import assert_still_served, committed_rows
 from trusted_router.catalog import (
     MODELS,
     endpoints_for_model,
@@ -51,26 +49,27 @@ def test_new_combos_are_cataloged(alias: str, version: str, primitive: str, comp
         ]
 
 
+# The hosts the gateway allows for these two panel members
+# (docs/combo-models-september-2026.md); it refuses the model anywhere else,
+# whatever window the host has.
 @pytest.mark.parametrize(
     "model_id,providers",
     [
-        ("qwen/qwen3.8-2.4t-a95b", ("novita", "streamlake")),
+        ("qwen/qwen3.8-2.4t-a95b", ("novita", "siliconflow", "together")),
         ("minimax/minimax-m3", ("minimax", "novita")),
     ],
 )
 @pytest.mark.provider_health
-def test_retained_panel_members_have_two_million_token_routes(model_id: str, providers: tuple[str, ...]) -> None:
-    """Live provider state: which hosts list each panel member today.
+def test_retained_panel_members_have_a_million_token_route(model_id: str, providers: tuple[str, ...]) -> None:
+    """Live provider state: which hosts serve each panel member today.
     provider-catalog-health.yml reports it hourly, and the price refresh does
-    not wait on it."""
-    root = refreshed_data.PROVIDER_MODELS
-    assert len(set(providers)) >= 2
-    for provider in providers:
-        registration = json.loads((root / f"{provider}.json").read_text())
-        model = next(item for item in registration["models"] if item["id"] == model_id)
-        assert model.get("routable") is not False
-        assert model["context_length"] >= 1_000_000
-        assert any(
-            ep.provider == provider and ep.usage_type == "Credits"
-            for ep in endpoints_for_model(model_id)
-        )
+    not wait on it. A host the refresh took down with its reason on record is a
+    warning; with none left the member is out of the panel."""
+    hosts = [provider for provider in providers if assert_still_served(f"{model_id}@{provider}/prepaid")]
+    assert hosts, f"the gateway has no host left for {model_id}"
+    windows = {ep.provider: ep.context_length or 0 for ep in endpoints_for_model(model_id) if ep.usage_type == "Credits"}
+    for provider in hosts:
+        assert windows[provider] >= 1_000_000, f"{model_id} at {provider} takes only {windows[provider]} tokens"
+        # The catalog fills a window the host no longer states with the model's own.
+        stated = [row.get("context_length") or 0 for row in committed_rows(provider, model_id)]
+        assert stated and min(stated) >= 1_000_000, f"{provider} states {stated} tokens for {model_id}"

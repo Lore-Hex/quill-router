@@ -301,7 +301,6 @@ for (const width of [1440, 390]) {
   // Every reload renders the entire catalog. Bound the number per test.
   for (const kinds of [['image', 'video', 'speech'], ['embeddings', 'decision', 'text']]) {
     test(`type filters for ${kinds.join(', ')} at ${width}px`, async ({ page }) => {
-      test.slow();
       await page.setViewportSize({width, height: 900});
       await page.goto('/models');
       const cards = page.locator('[data-model-card]:visible');
@@ -318,7 +317,6 @@ for (const width of [1440, 390]) {
   }
 
   test(`media prices at ${width}px`, async ({ page }) => {
-    test.slow();
     await page.setViewportSize({width, height: 900});
     const cards = page.locator('[data-model-card]:visible');
     for (const [kind, unit] of [['image', '/image'], ['video', '/sec']]) {
@@ -340,7 +338,6 @@ for (const width of [1440, 390]) {
 for (const width of [1440, 390]) {
   test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
     // Two full loads of the 900-model page plus every filter change.
-    test.slow();
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
     const phone = width <= 900;

@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_ZERO_RETENTION,
@@ -39,11 +40,8 @@ def telnyx_glm_5_2(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.provider_health
 def test_telnyx_serves_glm_5_3() -> None:
     # 5.2 left the hosted catalog on Dec 8. Keep its privacy fixture below.
-    assert {
-        endpoint.usage_type
-        for endpoint in endpoints_for_model("z-ai/glm-5.3")
-        if endpoint.provider == "telnyx"
-    } == {"Credits", "BYOK"}
+    for kind in ("prepaid", "byok"):
+        assert_still_served(f"z-ai/glm-5.3@telnyx/{kind}")
 
 
 @pytest.mark.live_catalog

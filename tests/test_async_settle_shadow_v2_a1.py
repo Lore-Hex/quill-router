@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from tests import shadow_v2_a1_fixture_generator as generator
+from tests.patience import HANG
 from tests.test_async_settle_shadow_v2_contract import assert_round_trip, strict_equal
 from tests.test_async_settle_shadow_v2_evidence import (  # noqa: F401 - fixture used by exhaustive
     exhaustive,
@@ -369,6 +370,6 @@ def test_close_kind_row_and_allowlists() -> None:
 def test_pure_a1_imports() -> None:
     root = Path(__file__).parents[1]
     script = 'import importlib, pathlib, sys\nfor p in pathlib.Path("src/trusted_router").glob("async_settle_shadow_v2_a1_*.py"): importlib.import_module("trusted_router." + p.stem)\nassert not any(n.startswith(("trusted_router.services", "trusted_router.storage", "trusted_router.routes")) or n == "trusted_router.main" for n in sys.modules)'
-    result = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True, timeout=30,  # noqa: S603 - local pure import probe
+    result = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True, timeout=HANG,  # noqa: S603 - local pure import probe
         env={**os.environ, "PYTHONPATH": str(root / "src")})
     assert result.returncode == 0, result.stderr

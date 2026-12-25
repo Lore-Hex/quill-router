@@ -9,6 +9,7 @@ import textwrap
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from tests.test_settle_drain_worker import config
 from trusted_router.main import create_app
 from trusted_router.services import settle_drain_observability as output
@@ -104,7 +105,7 @@ def test_real_uvicorn_handlers_drop_worker_access_logs_and_restore_logging(use_c
             assert 'ordinary-service-diagnostic' in streams[name].getvalue()
     ''')
     result = subprocess.run(  # noqa: S603 - fixed local test program
-        [sys.executable, '-c', script, str(use_colors)], capture_output=True, text=True, timeout=30,
+        [sys.executable, '-c', script, str(use_colors)], capture_output=True, text=True, timeout=HANG,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

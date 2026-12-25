@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from tests.patience import HOLD
 from trusted_router.config import Settings
 from trusted_router.detached_jws import JWSError, TrustedKey, b64encode
 from trusted_router.edge_policy import (
@@ -1488,10 +1489,9 @@ def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key, monkeypatch) -
 
     # Release happens only after every poll has returned, so returning proves
     # no poll waited on the worker.
-    HANG = 120.0
     entered, release = threading.Event(), threading.Event()
     resolver = Resolver(frozenset({DIGEST_A}))
-    resolver.on_refresh = lambda: (entered.set(), release.wait(HANG))
+    resolver.on_refresh = lambda: (entered.set(), release.wait(HOLD))
     settings = _settings(key)
     clock = Clock(T0)
     publisher = _publisher(settings, clock, resolver, background=True)
