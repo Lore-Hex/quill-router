@@ -445,8 +445,7 @@ def test_media_providers_are_refreshable_prepaid_gateway_routes() -> None:
 def test_media_provider_serves_its_route(model_id: str, provider: str) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    _models, endpoints = _supplemental_provider_models_and_endpoints()
-    assert_still_served(f"{model_id}@{provider}/prepaid", endpoints)
+    assert_still_served(f"{model_id}@{provider}/prepaid")
 
 
 def test_fixed_media_price_change_fails_before_manifest_write(tmp_path: Path) -> None:

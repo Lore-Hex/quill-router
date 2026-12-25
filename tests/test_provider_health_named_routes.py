@@ -13,21 +13,23 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 from tests import provider_holds
 from tests.provider_holds import assert_still_served, why_dark
-from trusted_router.catalog_data import ModelEndpoint
+from trusted_router import catalog
 
 NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
 ROUTE = "vendor/model@host/prepaid"
 DELISTED = {"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-24"}
 
 
-def _endpoint(usage_type: str) -> ModelEndpoint:
-    return cast(ModelEndpoint, SimpleNamespace(usage_type=usage_type))
+def _serve(monkeypatch: pytest.MonkeyPatch, *usage_types: str) -> None:
+    """What the catalog serves now: ROUTE, paid this way, or nothing."""
+    served = [SimpleNamespace(id=ROUTE, usage_type=usage_type) for usage_type in usage_types]
+    monkeypatch.setattr(catalog, "endpoints_for_model", lambda _model: served)
 
 
 def _held(hours_ago: float, count: int = 1) -> dict[str, Any]:
@@ -88,26 +90,27 @@ def test_a_named_route_is_served_or_explained(monkeypatch: pytest.MonkeyPatch) -
     rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
     monkeypatch.setattr(provider_holds, "committed_rows", lambda provider, model: rows.get((provider, model), []))
 
-    assert assert_still_served(ROUTE, {ROUTE: _endpoint("Credits")})
+    _serve(monkeypatch, "Credits")
+    assert assert_still_served(ROUTE)
+    _serve(monkeypatch, "BYOK")
     with pytest.raises(AssertionError, match="vendor/model@host/prepaid is a BYOK route"):
-        assert_still_served(ROUTE, {ROUTE: _endpoint("BYOK")})
+        assert_still_served(ROUTE)
+    _serve(monkeypatch)
     with pytest.raises(AssertionError, match="vendor/model@host/prepaid is not served"):
-        assert_still_served(ROUTE, {})
+        assert_still_served(ROUTE)
     rows["host", "vendor/model"] = [{"routable": True}]
     with pytest.raises(AssertionError, match="recorded no reason"):
-        assert_still_served(ROUTE, {})
+        assert_still_served(ROUTE)
     rows["host", "vendor/model"] = [DELISTED]
     with pytest.warns(UserWarning, match="vendor/model@host/prepaid is not served: delisted-upstream since 2026-12-24"):
-        assert_still_served(ROUTE, {})
+        assert_still_served(ROUTE)
     # Listed again under another name of the provider's: that row should route.
     rows["host", "vendor/model"] = [DELISTED, {"routable": True}]
     with pytest.raises(AssertionError, match="recorded no reason"):
-        assert_still_served(ROUTE, {})
+        assert_still_served(ROUTE)
 
 
 def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatch) -> None:
-    from trusted_router import catalog
-
     route = next(iter(catalog.MODEL_ENDPOINTS))
     model = catalog.MODEL_ENDPOINTS[route].model_id
     monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [{"routable": True}])
@@ -123,23 +126,24 @@ def test_a_hold_explains_a_byok_route_only_where_the_providers_file_decides(monk
     row = {"now": held}
     monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [row["now"]])
     monkeypatch.setattr(provider_holds, "_AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS", frozenset({"strict"}))
+    _serve(monkeypatch)
 
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@host/prepaid", {})
+        assert not assert_still_served("vendor/model@host/prepaid")
     with pytest.raises(AssertionError, match="recorded no reason"):
-        assert_still_served("vendor/model@host/byok", {})
+        assert_still_served("vendor/model@host/byok")
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@strict/byok", {})
+        assert not assert_still_served("vendor/model@strict/byok")
     row["now"] = DELISTED  # the provider has no such model for anybody
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@host/byok", {})
+        assert not assert_still_served("vendor/model@host/byok")
 
 
 @pytest.mark.parametrize("name", ["vendor/model@host", "vendor/model@host/prepaidd", "vendor/model", "@host/prepaid"])
 def test_a_misspelled_route_is_not_explained(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [DELISTED])
     with pytest.raises(AssertionError, match="is no route"):
-        assert_still_served(name, {})
+        assert_still_served(name)
 
 
 # The id of a route, whole or as an f-string leaves its fixed parts.

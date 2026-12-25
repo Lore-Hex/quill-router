@@ -20,11 +20,9 @@ from __future__ import annotations
 import json
 import re
 import warnings
-from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import (
     _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS,
     _PROVIDER_MODELS_DIR,
@@ -180,7 +178,7 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     return f"{reason}, held until {ends:%Y-%m-%d %H:%MZ}"
 
 
-def assert_still_served(endpoint_id: str, endpoints: Mapping[str, ModelEndpoint] | None = None) -> bool:
+def assert_still_served(endpoint_id: str) -> bool:
     """For a provider_health test that names a route: true when it is served
     now (and not only listed in a file that has expired), false when the
     refresh took it down and says why, which the report shows as a warning.
@@ -192,10 +190,9 @@ def assert_still_served(endpoint_id: str, endpoints: Mapping[str, ModelEndpoint]
     a new failure in it would have looked like the old ones."""
     route = ROUTE_ID.fullmatch(endpoint_id)
     assert route, f"{endpoint_id} is no route: model@provider/prepaid or /byok"
-    if endpoints is None:
-        from trusted_router.catalog import endpoints_for_model
+    from trusted_router.catalog import endpoints_for_model
 
-        endpoints = {endpoint.id: endpoint for endpoint in endpoints_for_model(route["model"])}
+    endpoints = {endpoint.id: endpoint for endpoint in endpoints_for_model(route["model"])}
     if endpoint_id in endpoints:
         usage = endpoints[endpoint_id].usage_type
         assert usage == {"prepaid": "Credits", "byok": "BYOK"}[route["kind"]], f"{endpoint_id} is a {usage} route"

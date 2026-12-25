@@ -206,8 +206,7 @@ def test_stepfun_and_relace_committed_manifests_are_ingested() -> None:
 def test_stepfun_and_relace_serve_their_routes(model_id: str, provider) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    _models, endpoints = _supplemental_provider_models_and_endpoints()
-    assert_still_served(f"{model_id}@{provider.SLUG}/prepaid", endpoints)
+    assert_still_served(f"{model_id}@{provider.SLUG}/prepaid")
 
 
 def test_stepfun_and_relace_refresh_credentials_are_narrowly_wired() -> None:
