@@ -180,9 +180,9 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     ):
         assert deployed[name] == "true", name
     # Step 11: the edge prices marked settles beside Python, and answers those of
-    # a tenth of the workspaces, none of them by name.
+    # a half of the workspaces, none of them by name.
     assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "10"
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "50"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
     uncommented = "\n".join(
@@ -222,7 +222,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
-    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 10
+    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 50
     assert settings.fastpath_edge_heartbeats
     assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
