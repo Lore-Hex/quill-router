@@ -68,7 +68,10 @@ def test_ttft_ranking(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> No
 def test_empty_ranking_and_links(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": []}, "24h"))
     response = client.get(PATH)
-    assert response.status_code == 200 and "Waiting for qualifying" in response.text
+    assert response.status_code == 200
+    latency = BeautifulSoup(response.text, "html.parser").select_one(".ttft")
+    assert latency.select_one('a[href="/leaderboard"]')
+    assert not latency.select("h2, table, .ttft-meta")
     assert "started streaming in" not in response.text
     for path in ("/llm-provider-latency-benchmarks", "/leaderboard", "/choose", "/performance-routing"):
         assert f'href="{PATH}"' in client.get(path).text
