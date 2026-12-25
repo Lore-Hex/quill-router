@@ -2807,6 +2807,15 @@ func TestRefillCommitGuardsByItself(t *testing.T) {
 			},
 			wantRef: RefusedVersion,
 		},
+		{
+			name: "another version without boundary",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 0, AppliedSeq: 2, Gap: ptr(gap),
+					Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedVersion,
+		},
 	}
 
 	for _, tc := range cases {
@@ -2980,4 +2989,76 @@ func TestTwoRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
 		t.Fatalf("lease after racing refills: %+v", after)
 	}
 	identityHolds(t, s, ref.Workspace)
+}
+
+func TestTwoPartialRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 100, 200)
+	commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+	gap := int64(5)
+	if ok, _, err := s.StopForGap(ctx, ref, 1, gap); err != nil || !ok {
+		t.Fatalf("StopForGap: %v %v", ok, err)
+	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+
+	start := make(chan struct{})
+	type outcome struct {
+		res CommitResult
+		err error
+	}
+	ch := make(chan outcome, 2)
+	for i := range 2 {
+		go func(i int) {
+			<-start
+			res, _, err := s.Commit(ctx, []CommitRequest{{
+				Ref: ref, ReadVersion: 1, AppliedSeq: 3, Gap: ptr(gap),
+				Money:   []MoneyOp{Book(10, 0)},
+				Winners: []Winner{{AuthorizationID: fmt.Sprintf("a-%d", i), Kind: "settle", Charge: 10, RecordID: "o3"}},
+			}})
+			if err != nil {
+				ch <- outcome{err: err}
+				return
+			}
+			ch <- outcome{res: res[0]}
+		}(i)
+	}
+	close(start)
+
+	var won, refused int
+	for range 2 {
+		o := <-ch
+		if o.err != nil {
+			t.Fatalf("partial refill commit error: %v", o.err)
+		}
+		switch o.res.Refused {
+		case "":
+			won++
+			if o.res.NewVersion != 2 || o.res.State != "draining" {
+				t.Fatalf("winner result %+v, want version 2 draining", o.res)
+			}
+		case RefusedVersion:
+			refused++
+		default:
+			t.Fatalf("unexpected refusal: %+v", o.res)
+		}
+	}
+	if won != 1 || refused != 1 {
+		t.Fatalf("two partial refills at same version: won=%d refused=%d, want 1 and 1", won, refused)
+	}
+	after := readLease(t, s, ref)
+	if after.CommitVersion != 2 || after.AppliedSeq != 3 || after.Consumed != 10 ||
+		!after.GapSeq.Valid || after.GapSeq.Int64 != gap || after.BoundarySeq.Valid {
+		t.Fatalf("lease after racing partial refills: %+v", after)
+	}
+	packs, _, err := s.LoadWinners(ctx, ref)
+	if err != nil || len(packs) != 1 || packs[0].CommitVersion != 2 || len(packs[0].Winners) != 1 {
+		t.Fatalf("winners after racing partial refills: %+v %v, want 1 pack with 1 winner", packs, err)
+	}
+	identityHolds(t, s, ref.Workspace)
+	if problems, err := s.CheckWinners(ctx, ref.Workspace); err != nil || len(problems) > 0 {
+		t.Fatalf("CheckWinners: %v %v", problems, err)
+	}
 }

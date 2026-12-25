@@ -20,7 +20,7 @@
 set -euo pipefail
 set -f # a query's COUNT(*), echoed, is never a pattern
 state="${FAKE_SPANNER:?}"
-if [[ " $* " != *" database --instance=instance "* ]] || [[ " $* " != *" --project project "* ]]; then
+if { [[ " $* " != *" database --instance=instance "* ]] && [[ " $* " != *" database --instance instance "* ]]; } || [[ " $* " != *" --project project "* ]]; then
   echo "the stand-in for gcloud was not given the configured database: $1 $2 $3 ${4:-}" >&2
   exit 3
 fi
@@ -43,10 +43,17 @@ format=""
 command="$1 $2 $3 $4"
 case "$command" in
   "spanner databases execute-sql database")
-    [ $# -eq 9 ] && [ "$5" = --instance=instance ] && [ "$6" = --project ] && [ "$7" = project ] &&
-      [[ $8 == --sql=* ]] && [[ $9 == --format=* ]] || refuse "the arguments $*"
-    sql="${8#--sql=}"
-    format="${9#--format=}"
+    if [ $# -eq 9 ] && [ "$5" = --instance=instance ] && [ "$6" = --project ] && [ "$7" = project ] &&
+      [[ $8 == --sql=* ]] && [[ $9 == --format=* ]]; then
+      sql="${8#--sql=}"
+      format="${9#--format=}"
+    elif [ $# -eq 11 ] && [ "$5" = --instance ] && [ "$6" = instance ] && [ "$7" = --format=json ] &&
+      [ "$8" = --sql ] && [ "${10}" = --project ] && [ "${11}" = project ]; then
+      sql="$9"
+      format="json"
+    else
+      refuse "the arguments $*"
+    fi
     ;;
   "spanner databases ddl update")
     [ $# -eq 9 ] && [ "$5" = database ] && [ "$6" = --instance=instance ] && [ "$7" = --project ] &&
@@ -58,6 +65,35 @@ case "$command" in
   "spanner databases execute-sql "*)
     query=$(echo $sql)
     echo "Q $query" >> "$state/events"
+    if [ "$format" = 'json' ]; then
+      if fails query; then
+        exit 1
+      fi
+      batch_re="^SELECT c\.table_name, c\.column_name FROM INFORMATION_SCHEMA\.COLUMNS AS c JOIN INFORMATION_SCHEMA\.TABLES AS t USING \(table_catalog, table_schema, table_name\) WHERE c\.table_schema='' AND c\.table_name IN \(([^)]+)\) AND t\.table_type='BASE TABLE' AND t\.spanner_state='COMMITTED' AND c\.spanner_state='COMMITTED'\$"
+      if [[ $query =~ $batch_re ]]; then
+        raw="${BASH_REMATCH[1]}"
+        raw="${raw//\'/}"
+        raw="${raw//,/ }"
+        rows=""
+        sep=""
+        for tbl in $raw; do
+          if [ -e "$state/table/$tbl" ]; then
+            rows="${rows}${sep}[\"${tbl}\",\"present\"]"
+            sep=","
+            for colfile in $(ls -1 "$state/column" 2>/dev/null); do
+              if [[ $colfile == "${tbl}."* ]]; then
+                col="${colfile#"${tbl}."}"
+                rows="${rows}${sep}[\"${tbl}\",\"${col}\"]"
+              fi
+            done
+          fi
+        done
+        printf '{"rows":[%s]}\n' "$rows"
+      else
+        refuse "the json query $query"
+      fi
+      exit 0
+    fi
     [ "$format" = 'value(rows[0])' ] || refuse "the output format $format"
     if fails query; then
       exit 1

@@ -42,7 +42,6 @@ const (
 )
 
 var (
-	walkRefillMargins    = RefillMargins{Retention: time.Hour, Tick: 30 * time.Second}
 	errWalkDone          = errors.New("walk ended before refill committed")
 	errWalkPartial       = errors.New("walk stopped refill after partial commit")
 	errWalkSwitchPartial = errors.New("walk switched paused refill to partial commit")
@@ -745,7 +744,7 @@ func (w *memberWalk) refillArchive(s ac.State) (Archive, map[int64]record.Record
 	}
 	return Archive{
 		Messages:      msgs,
-		SampledAt:     tickPub.Add(2 * time.Minute),
+		SampledAt:     tickPub.Add(RefillTickMargin + time.Minute),
 		OldestUnacked: 30 * time.Second,
 	}, bySeq, top
 }
@@ -829,7 +828,7 @@ func (w *memberWalk) refillRead(r int8, from ac.State) {
 	decide := make(chan error, 1)
 	done := make(chan walkRefillOutcome, 1)
 	go func() {
-		res, err := Refill(context.Background(), gate, w.ref, archive, walkRefillMargins, walkSkew, func(context.Context) error {
+		res, err := Refill(context.Background(), gate, w.ref, archive, walkSkew, func(context.Context) error {
 			close(ready)
 			return <-decide
 		})
@@ -876,7 +875,7 @@ func (w *memberWalk) refillPartial(r int8, k int64, from, to ac.State) {
 		w.shadow.from, w.shadow.to, w.shadow.hasReq = from, to, false
 	}
 	pStore := &walkPartialStore{base: w.refillStore(), loaded: rf.loaded, grantedAt: rf.grantedAt}
-	res, err := refill(context.Background(), pStore, w.ref, rf.archive, walkRefillMargins, walkSkew,
+	res, err := refill(context.Background(), pStore, w.ref, rf.archive, walkSkew,
 		func(context.Context) error { return nil }, limits)
 	if !errors.Is(err, ErrRefillCommitUnknown) || !errors.Is(err, errWalkPartial) {
 		w.fatalf("refiller %s RefillPartial(%d): got (%+v, %v), want ErrRefillCommitUnknown wrapping errWalkPartial",

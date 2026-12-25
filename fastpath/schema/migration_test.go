@@ -168,14 +168,19 @@ func (d database) readinessChecked(t *testing.T) map[string]int {
 // first on the path, and reports whether it succeeded.
 func migrate(t *testing.T, d database) (bool, string) {
 	t.Helper()
+	return migrateWithEnv(t, d)
+}
+
+func migrateWithEnv(t *testing.T, d database, extraEnv ...string) (bool, string) {
+	t.Helper()
 	testdata, err := filepath.Abs("testdata")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("bash", migration)
-	cmd.Env = []string{"PATH=" + testdata + string(os.PathListSeparator) + os.Getenv("PATH"),
+	cmd.Env = append([]string{"PATH=" + testdata + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"GCP_PROJECT_ID=project", "SPANNER_INSTANCE_ID=instance", "SPANNER_DATABASE_ID=database",
-		"FAKE_SPANNER=" + d.dir}
+		"FAKE_SPANNER=" + d.dir}, extraEnv...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err = cmd.Run()
@@ -386,4 +391,83 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 	if defaults != 1 {
 		t.Fatalf("fastpath.sql sets %d column defaults later, and the test expects tr_lease.granted_at.default", defaults)
 	}
+}
+
+// TestBatchedSchemaChecksStillSetGrantedAtDefault: with
+// TR_BATCH_SCHEMA_CHECKS=true, the batched presence snapshot answers
+// column_exists for tr_lease.granted_at, while column_has_default still asks
+// the database so a run stopped between ADD COLUMN granted_at and SET DEFAULT
+// sets the default when started again.
+func TestBatchedSchemaChecksStillSetGrantedAtDefault(t *testing.T) {
+	want, names, _ := ownStatements(t)
+	defIdx := slices.Index(names, "tr_lease.granted_at.default")
+	if defIdx < 0 {
+		t.Fatal("fastpath.sql does not set tr_lease.granted_at default")
+	}
+
+	const (
+		colQuery = "Q SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema='' AND table_name='tr_lease' AND column_name='granted_at'"
+		defQuery = "Q SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema='' AND table_name='tr_lease' AND column_name='granted_at' AND column_default IS NOT NULL"
+	)
+	checkBatchQueries := func(t *testing.T, events []string, out string) {
+		t.Helper()
+		if strings.Contains(out, "Schema snapshot unavailable") {
+			t.Fatalf("batched schema snapshot fell back:\n%s", out)
+		}
+		var sawBatch, sawCol, sawDef bool
+		for _, e := range events {
+			if strings.HasPrefix(e, "Q SELECT c.table_name, c.column_name FROM INFORMATION_SCHEMA.COLUMNS AS c JOIN INFORMATION_SCHEMA.TABLES AS t") {
+				sawBatch = true
+			}
+			if e == colQuery {
+				sawCol = true
+			}
+			if e == defQuery {
+				sawDef = true
+			}
+		}
+		if !sawBatch {
+			t.Fatalf("batched schema snapshot query did not run; events=%q", events)
+		}
+		if sawCol {
+			t.Fatalf("column_exists queried tr_lease.granted_at instead of using batched snapshot")
+		}
+		if !sawDef {
+			t.Fatalf("column_has_default did not query the database for tr_lease.granted_at default")
+		}
+	}
+
+	t.Run("resumes after ADD COLUMN granted_at", func(t *testing.T) {
+		d := newDatabase(t, names[:defIdx]...)
+		ok, out := migrateWithEnv(t, d, "TR_BATCH_SCHEMA_CHECKS=true")
+		if !ok {
+			t.Fatalf("batched migration failed:\n%s", out)
+		}
+		checkBatchQueries(t, d.events(t), out)
+		if got := d.applied(t); strings.Join(got, "\n") != strings.Join(want[defIdx:], "\n") {
+			t.Fatalf("applied:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want[defIdx:], "\n"))
+		}
+	})
+
+	t.Run("sets missing default on existing schema and skips on rerun", func(t *testing.T) {
+		d := newDatabase(t, slices.Delete(slices.Clone(names), defIdx, defIdx+1)...)
+		ok, out := migrateWithEnv(t, d, "TR_BATCH_SCHEMA_CHECKS=true")
+		if !ok {
+			t.Fatalf("batched migration failed:\n%s", out)
+		}
+		checkBatchQueries(t, d.events(t), out)
+		if got := d.applied(t); len(got) != 1 || got[0] != want[defIdx] {
+			t.Fatalf("applied %q, want [%q]", got, want[defIdx])
+		}
+
+		d.remove(t, "events")
+		ok, out = migrateWithEnv(t, d, "TR_BATCH_SCHEMA_CHECKS=true")
+		if !ok {
+			t.Fatalf("batched rerun failed:\n%s", out)
+		}
+		checkBatchQueries(t, d.events(t), out)
+		if got := d.applied(t); len(got) != 0 {
+			t.Fatalf("rerun applied %q, want nothing", got)
+		}
+	})
 }

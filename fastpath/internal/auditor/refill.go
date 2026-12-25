@@ -11,9 +11,17 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
-// RefillRetention is how long Pub/Sub retains messages on the settle log's
-// subscriptions (design section 4.8, Retention).
-const RefillRetention = 31 * 24 * time.Hour
+const (
+	// RefillRetention is how long Pub/Sub retains messages on the settle log's
+	// subscriptions (design section 4.8, Retention).
+	RefillRetention = 31 * 24 * time.Hour
+	// RefillRetentionMargin covers clock differences between Spanner, Pub/Sub
+	// retention, and the lag sample when checking that no message has expired.
+	RefillRetentionMargin = time.Hour
+	// RefillTickMargin covers clock differences among Pub/Sub's servers and
+	// the whole seconds that the archive lag metric counts in.
+	RefillTickMargin = 5 * time.Minute
+)
 
 // RefillStore is what Refill reads and writes in Spanner. *store.Store
 // implements it.
@@ -36,14 +44,6 @@ type Archive struct {
 	Messages      []ArchivedMessage
 	SampledAt     time.Time
 	OldestUnacked time.Duration
-}
-
-// RefillMargins are the clock and metric margins a refill requires. Retention
-// is subtracted from the 31-day retention window, and Tick is added to the
-// chosen fence tick's publish time when checking archive lag.
-type RefillMargins struct {
-	Retention time.Duration
-	Tick      time.Duration
 }
 
 // RefillResult reports what one refill run applied and committed.
@@ -81,6 +81,7 @@ type refillLimits struct {
 	maxPackCellBytes   int
 	maxCommitBytes     int
 	maxCommitMutations int
+	applyTick          func(*Lease, record.Record, time.Time) (Outcome, error)
 }
 
 type archivedOwner struct {
@@ -111,12 +112,12 @@ func tickBefore(a, b archivedTick) bool {
 // Refill replays a gap-stopped draining lease from its archive messages using
 // the member's own rules, confirms with the caller before writing, and commits
 // with Gap set until the final commit stores S and clears gap_seq together.
-func Refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Archive, margins RefillMargins,
+func Refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Archive,
 	skew time.Duration, confirm func(context.Context) error) (RefillResult, error) {
-	return refill(ctx, s, ref, archive, margins, skew, confirm, refillLimits{})
+	return refill(ctx, s, ref, archive, skew, confirm, refillLimits{})
 }
 
-func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Archive, margins RefillMargins,
+func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Archive,
 	skew time.Duration, confirm func(context.Context) error, limits refillLimits) (RefillResult, error) {
 	if s == nil {
 		return RefillResult{}, errors.New("auditor: refill: store is required")
@@ -124,8 +125,8 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 	if ref.Workspace == "" || ref.LeaseID == "" {
 		return RefillResult{}, errors.New("auditor: refill: lease ref needs workspace and lease ID")
 	}
-	if skew < 0 || margins.Retention < 0 || margins.Tick < 0 {
-		return RefillResult{}, errors.New("auditor: refill: skew and margins cannot be negative")
+	if skew < 0 {
+		return RefillResult{}, errors.New("auditor: refill: skew cannot be negative")
 	}
 	if confirm == nil {
 		return RefillResult{}, errors.New("auditor: refill: confirmation callback is required")
@@ -176,10 +177,10 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 	if !ok {
 		return RefillResult{}, ErrRefillNoGrantedAt
 	}
-	if archive.SampledAt.IsZero() || archive.OldestUnacked < 0 {
+	if archive.SampledAt.IsZero() || archive.SampledAt.Before(grantedAt) || archive.OldestUnacked < 0 {
 		return RefillResult{}, ErrRefillNoSample
 	}
-	retentionLimit := grantedAt.Add(RefillRetention - margins.Retention)
+	retentionLimit := grantedAt.Add(RefillRetention - RefillRetentionMargin)
 	if !archive.SampledAt.Before(retentionLimit) {
 		return RefillResult{}, fmt.Errorf("%w: sampled at %s, limit is %s",
 			ErrRefillExpired, archive.SampledAt.UTC().Format(time.RFC3339Nano),
@@ -190,7 +191,8 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 	gap := loaded.Lease.GapSeq.Int64
 	fenceCutoff := loaded.Lease.FenceTime.Time.Add(skew)
 	bySeq := map[int64]archivedOwner{}
-	highest := applied
+	var highest int64
+	hasOwner := false
 	var chosenTick *archivedTick
 
 	for i, msg := range archive.Messages {
@@ -211,9 +213,6 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 			}
 			continue
 		}
-		if r.Seq <= applied {
-			continue
-		}
 		if prev, exists := bySeq[r.Seq]; exists {
 			if !bytes.Equal(prev.data, msg.Data) {
 				return RefillResult{}, fmt.Errorf("%w: sequence %d", ErrRefillConflictingCopy, r.Seq)
@@ -221,8 +220,9 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 			continue
 		}
 		bySeq[r.Seq] = archivedOwner{rec: r, data: msg.Data, published: msg.Published.UTC()}
-		if r.Seq > highest {
+		if !hasOwner || r.Seq > highest {
 			highest = r.Seq
+			hasOwner = true
 		}
 	}
 
@@ -231,11 +231,14 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 			ErrRefillNoFenceTick, fenceCutoff.UTC().Format(time.RFC3339Nano), loaded.Lease.LastTick)
 	}
 	covered := archive.SampledAt.Add(-archive.OldestUnacked)
-	need := chosenTick.published.Add(margins.Tick)
+	need := chosenTick.published.Add(RefillTickMargin)
 	if !covered.After(need) {
 		return RefillResult{}, fmt.Errorf("%w: covered through %s, need after %s",
 			ErrRefillArchiveIncomplete, covered.UTC().Format(time.RFC3339Nano),
 			need.UTC().Format(time.RFC3339Nano))
+	}
+	if !hasOwner {
+		return RefillResult{}, fmt.Errorf("%w: archive has no owner records, gap_seq is %d", ErrRefillBelowGap, gap)
 	}
 	if highest < gap {
 		return RefillResult{}, fmt.Errorf("%w: highest is %d, gap_seq is %d", ErrRefillBelowGap, highest, gap)
@@ -312,8 +315,12 @@ func refill(ctx context.Context, s RefillStore, ref store.LeaseRef, archive Arch
 		}
 	}
 
+	applyTick := (*Lease).Apply
+	if limits.applyTick != nil {
+		applyTick = limits.applyTick
+	}
 	for {
-		out, err := lease.Apply(chosenTick.rec, chosenTick.published)
+		out, err := applyTick(lease, chosenTick.rec, chosenTick.published)
 		if err != nil {
 			return result, fmt.Errorf("auditor: refill: apply fence tick %d: %w", chosenTick.rec.TickNumber, err)
 		}
