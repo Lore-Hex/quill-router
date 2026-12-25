@@ -217,7 +217,7 @@ from trusted_router.storage_models import (
     utcnow,
 )
 from trusted_router.synthetic.fleet import fleet_peers, fleet_snapshot
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
 from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
@@ -2614,7 +2614,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/leaderboard/ultrafast")
     async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
         metric = request.query_params.get("metric", "generation")
-        if metric not in {"generation", "answer", "archive"}:
+        if metric not in {"generation", "answer"}:
             metric = "generation"
         return await _cached_public_response(
             settings,
@@ -3566,6 +3566,7 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
 
 
 def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, Any]:
+    samples = current_leaderboard_samples(samples)
     payload = aggregate_leaderboard(
         samples,
         min_samples=LEADERBOARD_MIN_SAMPLES,

@@ -24,7 +24,7 @@ from trusted_router.storage_models import (
     SyntheticProbeSample,
     SyntheticRollup,
 )
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 
 SAMPLE_LIMIT = 10_000
@@ -455,8 +455,10 @@ def build_snapshots(
     client_reliability_signals: dict[str, Any] | None = None,
     client_reliability_all_traffic_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    recent = current_leaderboard_samples(samples)
+    evidence_samples = current_leaderboard_samples(evidence_samples or [])
     leaderboard = aggregate_leaderboard(
-        samples,
+        recent,
         min_samples=1,
         model_rank_min_samples=10,
         provider_rank_min_samples=30,
@@ -465,7 +467,7 @@ def build_snapshots(
     leaderboard.update(
         {
             "generated_at": generated_at,
-            "sample_window_count": len(samples),
+            "sample_window_count": len(recent),
             "sample_limit": SAMPLE_LIMIT,
             "window_label": (f"rolling benchmark set of up to {SAMPLE_LIMIT:,} samples"),
             "rank_minimums": {
@@ -476,7 +478,7 @@ def build_snapshots(
         }
     )
     evidence = aggregate_leaderboard(
-        evidence_samples or [],
+        evidence_samples,
         min_samples=1,
         model_rank_min_samples=10,
         provider_rank_min_samples=30,
@@ -486,7 +488,7 @@ def build_snapshots(
     # own first-token observations can still fill gaps in the picker, without
     # a second probe or another ClickHouse query.
     starts: dict[tuple[str, str], list[int]] = {}
-    for sample in evidence_samples or ():
+    for sample in evidence_samples:
         first = sample.first_token_milliseconds
         if (
             sample.source == "synthetic_throughput" and sample.status == "success"
@@ -502,7 +504,7 @@ def build_snapshots(
     evidence.update(
         {
             "generated_at": generated_at,
-            "sample_window_count": len(evidence_samples or []),
+            "sample_window_count": len(evidence_samples),
             "sample_limit": SAMPLE_LIMIT,
             "window": "7d",
             "window_label": "7-day evidence sample, balanced across providers and models",
