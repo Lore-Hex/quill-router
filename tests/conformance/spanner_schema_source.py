@@ -380,7 +380,31 @@ def assert_no_shell_variables(statement: str, location: str) -> None:
     # Quoted SQL JSON paths ('$.expires_at' in a generated column, '$.name' in
     # a view) are not shell variables. No other dollar syntax (including
     # $DEFINITION or ${VAR}) is accepted.
-    assert "$" not in re.sub(r"'\$\.\w+'", "''", statement), f"{location}: unresolved shell variable: {statement}"
+    assert "$" not in re.sub(r"'\$(\.\w+)+'", "''", statement), f"{location}: unresolved shell variable: {statement}"
+
+
+# Views applied by hand from a file of plain SQL, with the grants on them.
+VIEW_FILES = ("ops/welcome/infra/welcome.sql",)
+
+
+_SQL_LITERAL_OR_COMMENT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|--[^\n]*|\#[^\n]*|/\*.*?\*/""", re.S)
+
+
+def without_comments(text: str) -> str:
+    return _SQL_LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0][0] in "'\"" else " ", text)
+
+
+def view_file_ddl(text: str) -> list[str]:
+    """The views of such a file. Its grants are not in the metadata the audit reads."""
+    statements = [part.strip() for part in without_comments(text).split(";") if part.strip()]
+    for statement in statements:
+        # A lost semicolon would hide a statement in the one before it.
+        whole = len(re.findall(r"\b(?:CREATE|GRANT|DROP|ALTER)\b", _SQL_LITERAL_OR_COMMENT.sub("''", statement), flags=re.I)) == 1
+        assert whole and (
+            re.match(r"CREATE VIEW \w+ SQL SECURITY DEFINER AS\s", statement)
+            or re.fullmatch(r"GRANT SELECT ON VIEW \w+(?:,\s*\w+)* TO ROLE \w+", statement)
+        ), f"not one definer-rights view or a grant on one: {statement[:80]}"
+    return [statement for statement in statements if statement.startswith("CREATE VIEW ")]
 
 
 def schema_sources(root: Path = ROOT) -> list[Path]:
@@ -395,8 +419,8 @@ def schema_sources(root: Path = ROOT) -> list[Path]:
 def source_digests(root: Path = ROOT) -> dict[str, str]:
     # Also guard shell idioms the intentionally narrow extractor cannot expand.
     # A new migration or changed helper must be reviewed before regeneration.
-    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in schema_sources(root)}
+    paths = [*schema_sources(root), *(root / name for name in VIEW_FILES if (root / name).is_file())]
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
 
 def assert_schema_matches(ddl: tuple[str, ...], digests: dict[str, str], root: Path = ROOT) -> None:
@@ -804,6 +828,9 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             result.append(f"ALTER TABLE {table} ALTER COLUMN {column} SET OPTIONS (allow_commit_timestamp=true)")
     result.extend(indexes.values())
     result.extend(f"ALTER TABLE {table} ADD ROW DELETION POLICY ({policy})" for table, policy in policies.items())
+    for name in VIEW_FILES:
+        if (root / name).is_file():
+            views += view_file_ddl((root / name).read_text(encoding="utf-8"))
     result.extend(views)  # Last: a view may read any table above.
     assert len(creates) >= 15 and len(indexes) >= 10, "schema extraction unexpectedly empty"
     for statement in result:
