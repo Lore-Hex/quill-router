@@ -35,7 +35,6 @@ def _held(hours_ago: float, count: int = 1) -> dict[str, Any]:
 
 @pytest.mark.parametrize(("row", "reason"), [
     (DELISTED, "delisted-upstream since 2026-12-24"),
-    ({"routable": False, "routable_reason": "provider-canary-failed"}, "provider-canary-failed"),
     (_held(1), "provider-route-unserved, held until 2026-12-26 11:00Z"),
     # The refresh ends a hold in its first run after the hold's time.
     (_held(24 + 5.9), "provider-route-unserved, held until 2026-12-25 06:06Z"),
@@ -59,9 +58,11 @@ def test_the_refreshs_own_reasons_explain_a_dark_route(row: dict[str, Any], reas
     {**DELISTED, "missing_since": True},
     {**DELISTED, "missing_since": "unknown"},
     {**DELISTED, "missing_since": "2099-01-01"},
+    {**DELISTED, "missing_since": "2026-W52"},  # on which day?
     {**DELISTED, "routable": True},
     {"routable": False, "routable_reason": ["delisted-upstream"]},
     {"routable": False, "routable_reason": "upstream-output-limit-unenforced"},  # given by hand
+    {"routable": False, "routable_reason": "provider-canary-failed"},  # lifted by hand at some providers
     {"routable": False, "routable_reason": "provider-route-unserved"},
     {**_held(1), "unserved_held_at": "yesterday"},
     {**_held(1), "unserved_held_at": "2026-12-25T11:00:00"},  # in which zone?
@@ -89,6 +90,19 @@ def test_a_named_route_is_served_or_explained(monkeypatch: pytest.MonkeyPatch) -
     }
     with pytest.warns(UserWarning, match="vendor/model@host/prepaid is not served: delisted-upstream since 2026-12-24"):
         assert_still_served(ROUTE, set())
+
+
+def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router import catalog
+
+    route = next(iter(catalog.MODEL_ENDPOINTS))
+    model = catalog.MODEL_ENDPOINTS[route].model_id
+    monkeypatch.setattr(provider_holds, "committed_row", lambda *_: {"routable": True})
+    monkeypatch.setattr(catalog, "endpoints_for_model", lambda model_id: {model: [catalog.MODEL_ENDPOINTS[route]]}[model_id])
+    assert assert_still_served(route)
+    monkeypatch.setattr(catalog, "endpoints_for_model", lambda _: [])
+    with pytest.raises(AssertionError, match="recorded no reason"):
+        assert_still_served(route)
 
 
 def test_a_hold_explains_a_byok_route_only_where_the_providers_file_decides(monkeypatch: pytest.MonkeyPatch) -> None:

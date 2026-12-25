@@ -3183,10 +3183,6 @@ def test_inkling_small_is_served_by_every_host_that_still_lists_it() -> None:
 
 @pytest.mark.provider_health
 def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
-    venice_models = {
-        endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "venice"
-    }
-
     # Keep the privacy contract for the historical rows above. The separate
     # delisting check covers their absence and any later re-admission.
     delisted = {
@@ -3196,8 +3192,8 @@ def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
         # Gone from Venice's own /models list on December 19, 2026.
         "z-ai/glm-5-turbo",
     }
-    required = (_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted
-    assert required <= venice_models, required - venice_models
+    for model_id in sorted((_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted):
+        assert_still_served(f"{model_id}@venice/prepaid")
 
 
 @pytest.mark.provider_health

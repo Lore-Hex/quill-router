@@ -136,30 +136,28 @@ def committed_route_taken_down(endpoint_id: str) -> bool:
 # A hold ends in the first refresh after its time. The refresh runs every hour
 # and may miss a few.
 HOLD_OVERRUN = timedelta(hours=6)
-# The one quarantine reason that only a failed check of the refresh writes. The
-# others in _CANARY_QUARANTINE_REASONS are given by hand as well.
-CANARY_FAILED_REASON = "provider-canary-failed"
 ROUTE_ID = re.compile(r"(?P<model>.+)@(?P<provider>[a-z0-9-]+)/(?P<kind>prepaid|byok)")
 
 
 def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
-    """Why the refresh itself keeps this row dark, or None when nothing on
-    record explains it: no reason of the refresh's own, one without its day or
-    time, or a hold that should have ended by now. A row that is wrong in any
-    way explains nothing, by the same rules as the refresh reads it with
+    """Why the refresh itself keeps this row dark, until it brings the row back
+    by itself: the provider delisted the model, or the route is held as
+    unserved. None when nothing on record explains it, or the hold should have
+    ended by now. A failed canary does not count: at some providers only a
+    person may lift it. A row that is wrong in any way explains nothing, by the
+    same rules as the refresh reads it with
     (trusted_router.unserved_route_hold_plan)."""
     now = now or datetime.now(UTC)
     reason = row.get("routable_reason")
     if row.get("routable") is not False:
         return None
-    if reason == CANARY_FAILED_REASON:
-        return CANARY_FAILED_REASON
     if reason == DELISTED_REASON:
+        since = row.get("missing_since")
         try:
-            since = date.fromisoformat(row["missing_since"])
-        except (KeyError, TypeError, ValueError):
+            day = date.fromisoformat(since)
+        except (TypeError, ValueError):
             return None
-        return f"{reason} since {since}" if since <= now.date() else None
+        return f"{reason} since {since}" if day.isoformat() == since and day <= now.date() else None
     if reason != UNSERVED_ROUTE_HOLD_REASON:
         return None
     held_at = _parse_time(row.get(UNSERVED_ROUTE_HELD_AT_FIELD))
@@ -172,20 +170,21 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
 
 
 def assert_still_served(endpoint_id: str, endpoints: Container[str] | None = None) -> bool:
-    """For a provider_health test that names a route: true when it is served,
-    false when the refresh took it down and says why, which the report shows as
-    a warning. Anything else fails.
+    """For a provider_health test that names a route: true when it is served
+    now (and not only listed in a file that has expired), false when the
+    refresh took it down and says why, which the report shows as a warning.
+    Anything else fails.
 
     A test that wanted the route served whatever happened stayed red from the
     hour a provider dropped the model until someone edited the test. In
     December 2026 the hourly report was red for days over seven such names, and
     a new failure in it would have looked like the old ones."""
-    if endpoints is None:
-        from trusted_router.catalog import MODEL_ENDPOINTS
-
-        endpoints = MODEL_ENDPOINTS
     route = ROUTE_ID.fullmatch(endpoint_id)
     assert route, f"{endpoint_id} is no route: model@provider/prepaid or /byok"
+    if endpoints is None:
+        from trusted_router.catalog import endpoints_for_model
+
+        endpoints = {endpoint.id for endpoint in endpoints_for_model(route["model"])}
     if endpoint_id in endpoints:
         return True
     row = committed_row(route["provider"], route["model"]) or {}

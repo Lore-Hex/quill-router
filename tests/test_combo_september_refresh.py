@@ -8,6 +8,7 @@ import pytest
 from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     MODELS,
+    endpoints_for_model,
     meta_candidate_models,
     model_to_openrouter_shape,
 )
@@ -71,3 +72,9 @@ def test_retained_panel_members_have_two_million_token_routes(model_id: str, pro
             model = next(item for item in registration["models"] if item["id"] == model_id)
             assert model.get("routable") is not False
             assert model["context_length"] >= 1_000_000
+    # Whichever hosts those are today, the panel member needs two of them.
+    hosts = {
+        ep.provider for ep in endpoints_for_model(model_id)
+        if ep.usage_type == "Credits" and ep.effective_context_length(MODELS[model_id]) >= 1_000_000
+    }
+    assert len(hosts) >= 2, f"{model_id} has a window of a million tokens only at {sorted(hosts)}"
