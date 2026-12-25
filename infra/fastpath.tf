@@ -1547,8 +1547,9 @@ resource "google_compute_instance" "fastpath_node" {
   # 21 and 22 take the places of 19 and 20 the same way, to run without root
   # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 was made
   # first and alone, and 22 by a change of its own, once 21 had been verified
-  # and had served for an hour with nothing paged. 19 and 20 leave after that,
-  # one at a time.
+  # and had served for an hour with nothing paged. 19 and 20 were drained one at a
+  # time, left the edge backend in one apply, and are removed by a change each, 19
+  # first.
   #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
@@ -1558,10 +1559,9 @@ resource "google_compute_instance" "fastpath_node" {
   # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
   # cache_wait, so the entries share one shape. 17 carried 100ms first, the
   # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
-  # step 2, read beside 18 for an hour (step 3); both are removed since, and
-  # 19 and 20 serve in their places with the same value.
+  # step 2, read beside 18 for an hour (step 3). The nodes that have taken
+  # their places since carry the same value.
   for_each = {
-    "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }

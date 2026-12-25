@@ -35,7 +35,8 @@ END_MS = gate.parse_utc_ms(END_ISO)
 HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
-NODES = ("tr-fastpath-19", "tr-fastpath-20")
+# The pair the runbook's commands name when NODES is not set.
+NODES = ("tr-fastpath-21", "tr-fastpath-22")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
@@ -9257,7 +9258,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     full_rj = tmp_path / "full_rj.json"
     one_valid = (
         '{"insertId":"rj-%d","timestamp":"2026-12-22T09:50:00Z",'
-        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-19"},'
+        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-21"},'
         '"jsonPayload":{"MESSAGE":"Started fastpath.service"}}'
     )
     full_rj.write_text("[" + ",".join(one_valid % i for i in range(100_000)) + "]", encoding="utf-8")
@@ -10117,7 +10118,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
 
     for msg in (
         exact_release_msg,
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
     ):
         real_j = _systemd_start_entry(NODES[0], t_mid, message=msg, process="b")
@@ -10135,7 +10136,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
         assert rc_j == 0 and out_j is not None, (msg, err_j)
 
     for non_matching_msg in (
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
         f"Started fastpath.service - TrustedRouter fast admission node ({OLD_RELEASE}).",
     ):
