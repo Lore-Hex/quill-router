@@ -30,28 +30,30 @@ rests on four things nobody has measured:
 
 These need no run to be seen.
 
-- **Four indexes are ordered by time.** Their newest rows all go to one place, so
-  one server takes all of an index's writes, however many nodes there are:
+- **Four indexes are ordered by time.** Their newest rows all go to one place, or
+  to two, and one server takes all the writes of a place, however many nodes there
+  are:
 
   | Index | Its order | Writes at 5,000 a second |
   |---|---|---|
   | `tr_reservation_by_expiry` | settled, expiry | 5,000 at the authorize, and 5,000 rows moved at the settle |
   | `tr_reservation_by_terminal` | settled, time of the end | 5,000 |
   | `tr_generation_by_terminal_at` | time of the end, with the whole payload | 5,000 |
-  | `tr_lease_winners_by_work` | when a pack was finished | about 470 |
+  | `tr_lease_winners_by_work` | when a pack was finished | about 470 as a pack is written, and 470 rows moved as it is finished |
 
-  The first index has two such places, one for the open reservations and one for
-  the settled. Stage 1 shows whether any of these places fills its server on the
-  way to 5,000 a second. One that does not holds at least the writes that it got in
-  the run, which is what is written down: fewer than in the table if the run fell
-  short, and refunds have no rows anyway. If one does, it can be that
-  no single index is to blame: Spanner's statistics are of splits, with the names
-  of the indexes in each, and one split can hold parts of several. Then the run
-  names those that it can be and those that it cannot, and what would tell them
-  apart. At which higher rate the others would fill it does not show. The settle
-  queue has the known way out: a column that spreads the rows over a number of
-  ranges comes first in the index. Each change is one to production's schema and
-  is designed and asked for by itself, with what was measured.
+  The first and the last have two such places: one for the open reservations and one
+  for the settled, one for the packs that wait and one for the finished. Stage 1
+  shows whether any of these places fills its server on the way to 5,000 a second.
+  One that does not holds at least the writes that it got in the run, which is what
+  is written down: fewer than in the table if the run fell short, and refunds have
+  no rows anyway. If one does, it can be that no single index is to blame: Spanner's
+  statistics are of splits, with the names of the indexes in each, and one split can
+  hold parts of several. Then the run names those that it can be and those that it
+  cannot, and what would tell them apart. At which higher rate the others would fill
+  it does not show. The settle queue has the known way out: a column that spreads
+  the rows over a number of ranges comes first in the index. Each change is one to
+  production's schema and is designed and asked for by itself, with what was
+  measured.
 - **Python writes most settles today.** The auditors write a settle's rows only for
   a stream that froze its prices when it was admitted
   (`fast-admission-terminals.md`, 4.1). For a request that does not stream Python
@@ -73,7 +75,8 @@ These need no run to be seen.
   about 470 packs a second, and at 20,000 about 1,900. The time is spent waiting
   for the database, so more workers cost the node little, but eight on each of two
   nodes once pushed the database's processor time from 33% to 47% while they
-  cleared a backlog. The number becomes a flag.
+  cleared a backlog. The number becomes a flag. It does not help one busy lease,
+  whose packs one worker does in turn.
 - **An auditor commits its leases one after another, with a fixed number of
   messages out.** It gives a message back when the commit that has it is done. It
   commits all leases with something new in rounds, and each lease takes several
@@ -138,7 +141,7 @@ is not here, and an open row keeps its lease from retiring.
 | Run | Rate | Workspaces | Spanner nodes | Go nodes | Before the count | Counted |
 |---|---|---|---|---|---|---|
 | 0a | 1,000 | 1 | 1 | 2 | 10 min, short | 5 min, short |
-| 0b | 1,000 | 1 | 1 | 2 | 5 min, full | 5 min, full |
+| 0b | 1,000 | 1 | 1 | 2 | 10 min, full | 5 min, full |
 | 1 | 5,000 | 500 | 3 | 10 | 20 min from 1,000 up, 10 min at 5,000, full | 10 min, full |
 | 2 | 5,000 | 500 | 3 | 5 | 5 min from 1,000 up, 5 min at 5,000, full | 10 min, full |
 
@@ -193,7 +196,10 @@ with its cause, and is not run again until something was changed.
   of the generations planned for it were started in it, and at least 99% of them
   admitted. The plan is the measure and not what the generators that reported had
   scheduled, so one that never starts fails the run, and one that falls behind
-  cannot make it good in the next minute. Busy answers are under one in 200, as in
+  cannot make it good in the next minute. And in each counted minute the terminals
+  that fall due, of generations that were admitted, are at least 98.5% of the
+  rate. Those of the first minutes started before the count, so a gap in the
+  warm-up shows here. Busy answers are under one in 200, as in
   run 20, and other errors under one in 1,000. Of the admitted ones' terminals at
   least 99.9% were first sent within a second of the moment they were due, and at
   least 99% had their final answer within ten.
@@ -212,11 +218,14 @@ with its cause, and is not run again until something was changed.
   without fails the run. Then, for the whole run and not only the counted time, each
   admitted authorization is compared by its id with the winner that the database
   holds, both ways. What the generator sent, what its final answer said and what the
-  database holds are the same kind and the same charge, without an exception. None is
-  missing, none is there twice, and none is there
-  that no generator had. Counts by workspace would let one lost decision and one
-  unexpected one hide each other. The booked charges are the sum of the winners',
-  to the microdollar, and the audit has no problem and no fault usage.
+  database holds are the same kind and the same charge, without an exception. None
+  is missing, none is there twice, and none is there that no generator had. The
+  lease's own record of the decision, from which a later question is answered when
+  the packs are gone, is there once for each with the same kind and charge, and a
+  settle's names the digest that its winner has. Counts by workspace would let one
+  lost decision and one unexpected one hide each other. The booked charges are the
+  sum of the winners', to the microdollar, and the audit has no problem and no fault
+  usage.
 - **The rows are there.** For every full settle the authorization is settled with
   the winner's charge, and the generation is there once with the same charge. The
   reservation is settled too, with nothing reserved and nothing booked, since the
@@ -266,9 +275,10 @@ with its cause, and is not run again until something was changed.
    for each node). Of the rounds of commits: their time, leases and batches, and how
    many leases had only a checkpoint. The time of an owner's renewal with the drain
    logs that it reads, of the staging, and of each kind of transaction. Packs
-   written and finished, and leases open. The database's processor time by priority
-   and by statement tag, its bytes replicated to other regions, and its split
-   statistics.
+   written and finished, and leases open, for each node and for the busiest leases.
+   Each Go node's processor time, and how many of its workers are busy. The
+   database's processor time by priority and by statement tag, its bytes replicated
+   to other regions, and its split statistics.
 5. **One command** that joins the reports, the comparison and the measurements and
    gives the verdict of section 5, line by line.
 6. **The workspaces.** A command that writes funded ones and their keys into the
@@ -318,11 +328,11 @@ $1.50.
 | Spanner | 1 node for 1 h and 3 for 3 h | $41 |
 | Spanner for the last trial of the tools | a tenth of a node for a day | $10 |
 | Go nodes and generators | about 60 machine hours, at $0.13 to $0.27 | $15 |
-| Generations | 15.6 million full, 0.9 million short | $120 to $150 |
+| Generations | 15.9 million full, 0.9 million short | $120 to $155 |
 | Traffic between zones, storage, logs | | $15 |
-| **Together** | | **about $200 to $230** |
+| **Together** | | **about $200 to $235** |
 
-The full ones are 0.6 million in run 0b, 9.6 million in run 1 and 5.4 million in
+The full ones are 0.9 million in run 0b, 9.6 million in run 1 and 5.4 million in
 run 2. Run 1 again costs about $100 and run 2 again about $60.
 
 Stage 2 by the same reckoning is about $420 to $500: ten Spanner nodes for two and
