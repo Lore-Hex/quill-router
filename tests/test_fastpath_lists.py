@@ -179,15 +179,15 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         "TR_FASTPATH_MARKED_HEARTBEATS",
     ):
         assert deployed[name] == "true", name
-    # Step 10: the edge prices marked settles beside Python, and answers none
-    # until step 11 names whose.
+    # Step 11: the edge prices marked settles beside Python, and answers those of
+    # a tenth of the workspaces, none of them by name.
     assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "10"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
-    assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
     uncommented = "\n".join(
         line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_(?:WORKSPACES|PERCENT)", uncommented, re.I)
+    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", uncommented, re.I)
     # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
     assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", uncommented, re.I)
@@ -222,7 +222,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
-    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 0
+    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 10
     assert settings.fastpath_edge_heartbeats
     assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]

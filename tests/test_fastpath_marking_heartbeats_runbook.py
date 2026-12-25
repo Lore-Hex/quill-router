@@ -240,7 +240,7 @@ def test_marking_heartbeats_close_off_examples_match_comparison_windows() -> Non
 
 def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutoffs() -> None:
     """The six-hour size example ending at 16:30 exports its own logs through
-    16:40 and served timestamps before 16:30 instead of reusing the full-day
+    16:42 and served timestamps before 16:30 instead of reusing the full-day
     export, because comparison_day.py takes each process's first complete
     post-end line."""
     import shlex
@@ -259,7 +259,7 @@ def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutof
     ]
     assert len(size_rules_blocks) == 1, size_rules_blocks
     assert len(size_served_blocks) == 1, size_served_blocks
-    assert 'timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' in size_rules_blocks[0]
+    assert 'timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:42:00Z"' in size_rules_blocks[0]
     assert 'timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-28T16:30:00Z"' in size_served_blocks[0]
 
     size_comp_blocks = [

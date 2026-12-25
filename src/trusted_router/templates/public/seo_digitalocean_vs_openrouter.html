@@ -1,0 +1,48 @@
+{% extends "public/_base.html" %}
+{% block body %}
+<section class="panel" aria-labelledby="direct-or-router">
+  <div class="panel-head"><h2 id="direct-or-router">Do you need a cloud provider or a model router?</h2></div>
+  <div class="panel-body">
+    <p><strong>Choose DigitalOcean Gradient AI</strong> if it serves the model you need and you want to manage inference alongside your DigitalOcean infrastructure. <strong>Choose OpenRouter</strong> if you want to compare providers for the same model or switch between model families through one API.</p>
+    <p>You can host an app on a Droplet and use either API. The decision is where your app sends each prompt. For a third option, <a href="/providers/digitalocean">see which DigitalOcean models TrustedRouter offers</a> and compare them with other providers under one set of routing rules.</p>
+  </div>
+</section>
+<section class="seo-two-col">
+  <div class="panel">
+    <div class="panel-head"><h2>DigitalOcean serverless inference</h2></div>
+    <div class="panel-body">
+      <p>For an OpenAI-compatible chat client, use <code>https://inference.do-ai.run/v1</code> and a DigitalOcean inference key. Pick the model ID from the inference catalog. The URL you use to manage Droplets is a separate API.</p>
+      <p>Start here if your team has already picked a model. Test what your application does when it hits a rate limit. A support bot might queue the request, while a live assistant might need a second inference service.</p>
+      <a href="https://docs.digitalocean.com/products/inference/reference/api/serverless-inference/">DigitalOcean inference API reference</a>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="panel-head"><h2>OpenRouter provider routing</h2></div>
+    <div class="panel-body">
+      <p>Use <code>https://openrouter.ai/api/v1</code> and an OpenRouter key. Choose the model ID from its catalog, then check which providers can serve it. A shared model name alone does not tell you which host will process the request.</p>
+      <p>Use <code>provider.order</code> to express a preference and <code>provider.only</code> to restrict the eligible hosts. If a backup must use a different model, test its answers and tool calls separately.</p>
+      <a href="https://openrouter.ai/docs/quickstart">OpenRouter quickstart</a> · <a href="https://openrouter.ai/docs/guides/routing/provider-selection">Provider selection rules</a>
+    </div>
+  </div>
+</section>
+<section class="panel" aria-labelledby="token-cost">
+  <div class="panel-head"><h2 id="token-cost">What would 10,000 chat requests cost?</h2></div>
+  <div class="panel-body">
+    <p>Suppose each support ticket uses 1,000 uncached input tokens and the reply averages 200 output tokens. That adds up to 10 million input and 2 million output tokens. For each quote, multiply the input rate per million by 10 and the output rate by 2, then add them.</p>
+    {% if quote %}
+    <p id="route-estimate">For <a href="/models/{{ quote.id }}">{{ quote.id }}</a> on DigitalOcean through TrustedRouter Credits, the listed rates give <strong>10 × {{ quote.input }} + 2 × {{ quote.output }} ≈ {{ quote.total }}</strong>. This estimate covers the TrustedRouter route only, before retries or optional services.</p>
+    {% endif %}
+    <p>Use the same model version and token counts with the <a href="https://docs.digitalocean.com/products/inference/">DigitalOcean catalog</a> and <a href="https://openrouter.ai/models">OpenRouter model listings</a>. Check <a href="/pricing">TrustedRouter pricing</a> for fees already included in Credits rates. Count each platform’s fees once. If one configuration requires more retries, divide the total bill by the number of usable replies.</p>
+  </div>
+</section>
+<section class="panel" aria-labelledby="test-route">
+  <div class="panel-head"><h2 id="test-route">How to compare speed and fallback before switching</h2></div>
+  <div class="panel-body">
+    <p>Replay the same set of public sample tickets from your app’s region. Keep the output limit and streaming setting fixed. Record the model version, serving provider, time to first token, time to finish and whether the reply passed review.</p>
+    <p>For chat, check the <a href="/ultra-low-latency-llm-api">median and p95 first-token times</a>. For long reports, compare completed answers per minute. A route that starts first can still finish last.</p>
+    <p>Decide which hosts may receive a ticket before enabling fallback. With TrustedRouter you can <a href="/trust">verify the gateway</a> and <a href="/docs/provider-routing">limit downstream providers</a> separately. Check the recorded provider on a test request.</p>
+    <p><a class="btn primary" href="/docs/simple-start">Try a request</a> <a class="btn" href="/openrouter-alternative">Compare OpenRouter alternatives</a></p>
+    <p>Already using OpenRouter? Read the <a href="/compare/openrouter">TrustedRouter vs OpenRouter comparison</a> or <a href="/docs/migrate-from-openrouter">check your migration steps</a>.</p>
+  </div>
+</section>
+{% endblock %}

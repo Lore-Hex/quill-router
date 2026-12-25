@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -670,6 +671,14 @@ type Subscription struct {
 	mu          sync.Mutex
 	active      map[string]bool
 	outstanding map[*pubsub.Message]bool
+	// left are the outstanding records that were left to the log, each until it
+	// comes again or by, when the client library has let go of it.
+	left []leftRecord
+}
+
+type leftRecord struct {
+	msg *pubsub.Message
+	by  time.Time
 }
 
 // Subscribe opens it. maxOutstanding sets the client library's
@@ -715,6 +724,35 @@ func (d *Delivery) Ack() { d.sub.settle(d.msg, true) }
 // Nack asks for the record again now.
 func (d *Delivery) Nack() { d.sub.settle(d.msg, false) }
 
+// Leave leaves the record to the log, neither acknowledged nor asked for: it
+// is delivered again, to any member, once the client library has let go of it
+// (maxExtension) or Receive has stopped. It is outstanding until then, so that
+// a stop gives it back at once. A record left each time that it comes is kept
+// once, and not once for each time.
+func (d *Delivery) Leave() {
+	s := d.sub
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outstanding[d.msg] {
+		s.left = append(s.left, leftRecord{msg: d.msg, by: time.Now().Add(maxExtension)})
+	}
+}
+
+// dropLapsed forgets the records left to the log that the client library has
+// let go of: the one that comes again now, which the log sends only once it is
+// let go, and any whose time is over, which another member may have. s.mu is
+// held.
+func (s *Subscription) dropLapsed(again string) {
+	now := time.Now()
+	s.left = slices.DeleteFunc(s.left, func(r leftRecord) bool {
+		lapsed := r.msg.ID == again || !now.Before(r.by)
+		if lapsed {
+			delete(s.outstanding, r.msg)
+		}
+		return lapsed
+	})
+}
+
 // settle acknowledges a delivered record, or asks for it again, once. A
 // record its member's stop has asked for again already stays so: its
 // handler's acknowledgement after the stop does nothing, and the record
@@ -758,7 +796,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		s.mu.Lock()
 		done = true
 		left := s.outstanding
-		s.outstanding = map[*pubsub.Message]bool{}
+		s.outstanding, s.left = map[*pubsub.Message]bool{}, nil
 		s.mu.Unlock()
 		for m := range left {
 			m.Nack()
@@ -781,6 +819,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 			m.Nack()
 			return
 		}
+		s.dropLapsed(m.ID)
 		s.active[lease] = true
 		s.outstanding[m] = true
 		s.mu.Unlock()

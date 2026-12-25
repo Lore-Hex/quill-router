@@ -414,6 +414,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
     'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
     'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'digitalocean-vs-openrouter',
     'ultra-low-latency-llm-api',
     'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
     'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
@@ -502,20 +503,37 @@ def build_journeys(events, daily, end):
         spend = [r for r in observed if r['event']=='acquisition.credit_purchase_completed']
         # First-touch values on signup were frozen before OAuth. Historical
         # enrichment is evidence, not a second observed conversion.
-        referrer = domain(acquisition.get('first_referrer_domain')) or next(
-            (domain(r.get('first_referrer_domain')) for r in group if domain(r.get('first_referrer_domain'))),
-            domain(first.get('referrer_domain')))
+        touch_basis = acquisition.get('first_touch_basis') or (
+            'stored_first_touch' if acquisition.get('first_utm_source') else 'first_retained_event')
+        # The earliest event we kept may be a later visit, so it may only fill
+        # gaps in the first touch when it is that touch. A stored cookie has no
+        # gaps: a direct visit really has no referrer or campaign. Older rows
+        # stored the source, medium and campaign, but not always the referrer or ad.
+        referrer = domain(acquisition.get('first_referrer_domain'))
+        fallback = first
+        if touch_basis == 'stored_cookie':
+            fallback = {}
+        elif touch_basis == 'stored_first_touch':
+            stored = (canonical_source(acquisition['first_utm_source'], referrer),
+                      acquisition.get('first_utm_medium') or '', acquisition.get('first_utm_campaign') or '')
+            kept = (canonical_source(first.get('utm_source'), first.get('referrer_domain')),
+                    first.get('utm_medium') or '', first.get('utm_campaign') or '')
+            # Different hidden labels read the same, so they never show a match.
+            if stored != kept or '(redacted)' in stored:
+                fallback = {}
+        if not referrer and touch_basis != 'stored_cookie':
+            referrer = next(
+                (domain(r.get('first_referrer_domain')) for r in group if domain(r.get('first_referrer_domain'))),
+                domain(fallback.get('referrer_domain')))
         evidence = next((r for r in reversed(group) if domain(r.get('customer_domain'))), {})
         purchase_times = [stamp(r['first_purchase_at']) for r in group if r.get('first_purchase_at')]
         purchase_times.extend(stamp(r['_time']) for r in spend)
-        first_source = canonical_source(acquisition.get('first_utm_source') or first.get('utm_source'), referrer)
-        touch_basis = acquisition.get('first_touch_basis') or (
-            'stored_first_touch' if acquisition.get('first_utm_source') else 'first_retained_event')
+        first_source = canonical_source(acquisition.get('first_utm_source') or fallback.get('utm_source'), referrer)
         if touch_basis == 'missing_pre_auth_touch':
             first_source = '(unknown)'
         first_path = acquisition.get('first_landing_path')
         if first_path in (None, '', '(other)', '(unknown)', '(unclassified)', '(account flow)'):
-            first_path = first.get('landing_path')
+            first_path = fallback.get('landing_path') or first_path
         item = {
             '_time':stamp(first['_time']), 'event':'growth.journey', 'event_id':digest('journey:'+anon),
             'record_type':'journey_snapshot', 'schema_version':5, 'anonymous_fingerprint':anon,
@@ -527,12 +545,12 @@ def build_journeys(events, daily, end):
             'landing_path':safe_landing(acquisition.get('landing_path')),
             'first_source':first_source,
             'first_utm_source':first_source,
-            'first_utm_medium':acquisition.get('first_utm_medium') or first.get('utm_medium') or '',
-            'first_utm_campaign':acquisition.get('first_utm_campaign') or first.get('utm_campaign') or '',
-            'first_creative_id':acquisition.get('first_creative_id') or first.get('creative_id') or '',
+            'first_utm_medium':acquisition.get('first_utm_medium') or fallback.get('utm_medium') or '',
+            'first_utm_campaign':acquisition.get('first_utm_campaign') or fallback.get('utm_campaign') or '',
+            'first_creative_id':acquisition.get('first_creative_id') or fallback.get('creative_id') or '',
             'experiment_id':acquisition.get('first_experiment_id') or next((r.get('experiment_id') for r in observed if r.get('experiment_id')), ''),
             'experiment_cell_id':acquisition.get('first_experiment_cell_id') or next((r.get('experiment_cell_id') for r in observed if r.get('experiment_cell_id')), ''),
-            'first_medium':acquisition.get('first_utm_medium') or first.get('utm_medium') or '(unknown)',
+            'first_medium':acquisition.get('first_utm_medium') or fallback.get('utm_medium') or '(unknown)',
             'first_landing_path':safe_landing(first_path),
             'first_touch_basis':touch_basis,
             'last_source':canonical_source(observed[-1].get('utm_source'), observed[-1].get('referrer_domain')),

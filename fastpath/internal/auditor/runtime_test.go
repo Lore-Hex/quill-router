@@ -2,6 +2,7 @@ package auditor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -199,7 +200,14 @@ type fakeDelivery struct {
 	at    time.Time
 	mu    sync.Mutex
 	acks  int
+	left  int
 	onAck func()
+}
+
+func (d *fakeDelivery) Leave() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.left++
 }
 
 func (d *fakeDelivery) Lease() string        { return d.lease }
@@ -311,7 +319,7 @@ func (f *runtimeFixture) grant() store.LeaseRef {
 
 func (f *runtimeFixture) runtime(changes ...func(*Config)) *Runtime {
 	f.t.Helper()
-	cfg := Config{Store: f.store, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+	cfg := Config{Store: f.store, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: time.Minute, MaxLife: 5 * time.Minute, Records: f.records, Wait: time.Second,
 		Alert: func(lease, what string) {
 			f.mu.Lock()
@@ -1294,6 +1302,56 @@ func TestTheTickerDrainsAndTicks(t *testing.T) {
 	}
 }
 
+// TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone: a ticker neither drains
+// an expired one nor ticks a draining one, and a runtime that gets its
+// records books none, acknowledges none and tells a person once, so that the
+// lease's own region's runtime books them.
+func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
+	f := newRuntimeFixture(t)
+	ctx := context.Background()
+	log := &fakeLog{ticks: map[string][]record.Record{}}
+	now := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
+	tk, err := NewTicker(TickerConfig{Store: f.s, Log: log, Region: "us-east4", Every: time.Hour, Limit: 1000,
+		Wait: time.Second, Clock: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draining := f.grant()
+	if ok, _, err := f.s.OwnerMarkDraining(ctx, grantee, draining); err != nil || !ok {
+		t.Fatalf("the draining write: %v %v", ok, err)
+	}
+	tk.round(ctx)
+	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.State != "open" || len(log.ticks[f.ref.LeaseID]) != 0 ||
+		len(log.ticks[draining.LeaseID]) != 0 {
+		t.Fatalf("another region's ticker: %+v %v, ticks %v", row, err, log.ticks)
+	}
+	elsewhere := f.runtime(func(c *Config) { c.Region = "us-east4" })
+	first, second := on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))
+	handleAll(elsewhere, first, second)
+	round(elsewhere)
+	if got := acks(first, second); !slices.Equal(got, []int{0, 0}) || first.left != 1 || second.left != 1 || elsewhere.pendingCount.Load() != 0 || elsewhere.pendingBytes.Load() != 0 {
+		t.Fatalf("acknowledged: %v, want none; left %d and %d times, want once; kept %d records, %d bytes", got, first.left, second.left, elsewhere.pendingCount.Load(), elsewhere.pendingBytes.Load())
+	}
+	if got := f.alerted(); !slices.Equal(got, []string{AlertOtherRegion}) {
+		t.Fatalf("alerts = %v, want %q once", got, AlertOtherRegion)
+	}
+	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 0 || row.State != "open" {
+		t.Fatalf("the lease after another region's runtime: %+v %v", row, err)
+	}
+	own := f.runtime()
+	handleAll(own, first, second)
+	round(own)
+	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 1 || row.Consumed != 47 ||
+		!slices.Equal(acks(first, second), []int{1, 1}) || first.left != 1 || second.left != 1 {
+		t.Fatalf("the lease after its own region's runtime: %+v %v, acknowledged %v", row, err, acks(first, second))
+	}
+	tk.cfg.Region = "us-central1"
+	tk.round(ctx)
+	if len(log.ticks[draining.LeaseID]) != 1 {
+		t.Fatalf("its own region's ticker: ticks %v, want one of %s", log.ticks, draining.LeaseID)
+	}
+}
+
 // TestAMemberReadAgainReadsTheDrainLogFromItsFirstRow: rows a dropped
 // member applied and never committed are applied again by the member read
 // in its place, the first for an authorization winning still.
@@ -1914,6 +1972,7 @@ func (m *memStore) addLease(l store.Lease) {
 	if l.Expiry.IsZero() {
 		l.Expiry = start.Add(time.Hour)
 	}
+	l.Region = cmp.Or(l.Region, "us-central1")
 	m.leases[l.Ref] = &memLease{
 		lease:  l,
 		holds:  map[string]store.HoldRow{},
@@ -2240,6 +2299,7 @@ type lapsingDelivery struct {
 func (d *lapsingDelivery) Lease() string        { return d.lease }
 func (d *lapsingDelivery) Data() []byte         { return d.data }
 func (d *lapsingDelivery) Published() time.Time { return d.at }
+func (d *lapsingDelivery) Leave()               {}
 func (d *lapsingDelivery) Ack() {
 	if d.lapsed.Load() {
 		d.lateAcks.Add(1)
@@ -2356,7 +2416,7 @@ func (s *redeliveringSource) Receive(ctx context.Context, handle func(context.Co
 func TestRuntimeConfigBudgetBounds(t *testing.T) {
 	base := func() Config {
 		return Config{
-			Store: &blocking{}, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
+			Store: &blocking{}, Region: "us-central1", CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
 			MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second,
 		}
 	}
@@ -2369,6 +2429,7 @@ func TestRuntimeConfigBudgetBounds(t *testing.T) {
 		t.Fatalf("defaults mismatch: %+v", rt.cfg)
 	}
 	bads := []func(*Config){
+		func(c *Config) { c.Region = "" },
 		func(c *Config) { c.maxPackBytes = -1 },
 		func(c *Config) { c.maxPackBytes = store.MaxPackBytes + 1 },
 		func(c *Config) { c.maxPackCellBytes = -1 },
@@ -3567,7 +3628,7 @@ func TestFanoutQuarantineAndNonLocalFailures(t *testing.T) {
 	var repMu sync.Mutex
 	var rtS *Runtime
 	rtS, err := New(Config{
-		Store: msS, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		Store: msS, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: time.Minute, MaxLife: 5 * time.Minute, Records: &fakeRecords{},
 		Wait: time.Second, Clock: cS.now, calls: newInFlight(),
 		Alert: func(subject, what string) {
@@ -9194,7 +9255,7 @@ func TestRuntimeReapGuardsAndUnwrap(t *testing.T) {
 		var logs []string
 		var logMu sync.Mutex
 		rt, err := New(Config{
-			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+			Store: cs, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
 			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
 			Records: recs, Wait: time.Second,
 			logf: func(format string, args ...any) {
@@ -9395,7 +9456,7 @@ func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 		cs := &captureReapStore{Store: ms}
 		recs := &fakeRecords{}
 		rt, err := New(Config{
-			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+			Store: cs, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
 			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
 			Records: recs, Wait: time.Second, Clock: func() time.Time { return late },
 			Alert: func(subject, what string) { alerts = append(alerts, subject+": "+what) },

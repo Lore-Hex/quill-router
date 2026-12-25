@@ -234,34 +234,45 @@ def test_a_process_that_ended_before_its_first_totals_fails_the_size(tmp_path: P
     ]
 
 
-def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(tmp_path: Path) -> None:
-    """As the totals are, from twelve minutes before S, since one that served at S
-    may have ended before its next line, to twelve after E: the totals of ten
-    minutes before and after are written within a minute. A read that failed, or that reached its limit and has
-    only the newest lines, stops the commands."""
-    block = _block("fastpath edge settle pass total: ")
-    start, end = _written_window()
-    [first] = re.findall(r'timestamp>="([^"]+)"', block)
-    [last] = re.findall(r'timestamp<"([^"]+)"', block)
-    assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (
-        start - 12 * MINUTE, end + 12 * MINUTE)
-    assert "`settles.log` runs from twelve minutes before S to twelve after E" in " ".join(SECTION.split())
+def test_a_sizes_reads_are_those_of_a_gates_window() -> None:
+    """One text for both, whose times and limits tests/test_fastpath_comparison_day.py holds."""
+    [text] = [part for part in re.split(r"\n(?=\d\. )", SECTION) if part.startswith("1. Take ")]
+    said = " ".join(text.split())
+    assert said.startswith(
+        "1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of \"Raising the settle "
+        "route weight\", step 5, with this window's times, and hold each to its limit as there.")
+    step5 = RUNBOOK.split("\n## Raising the settle route weight\n", 1)[1].split("\n## ", 1)[0].split("\n### 5. ", 1)[1].split("\n### ", 1)[0]
+    for name in re.findall(r"`(\w+\.\w+)`", said.split(" by the reads of ")[0]):
+        assert re.search(rf" > {re.escape(name)}\b", step5), name
+    assert "logging read" not in SECTION
 
-    [limit] = re.findall(r"--limit=(\d+)", block)
-    block = block.replace(limit, "3")
-    gcloud, wc = tmp_path / "gcloud", tmp_path / "wc"
 
-    def run(lines: int, code: int, count: int = 0) -> int:
-        gcloud.write_text(f"#!/bin/sh\nyes one | head -n {lines}\nexit {code}\n", encoding="utf-8")
-        # A count that failed on the way has what it had counted.
-        wc.write_text(f'#!/bin/sh\nPATH=/usr/bin:/bin wc "$@"\nexit {count}\n', encoding="utf-8")
-        for stub in (gcloud, wc):
-            stub.chmod(0o755)
-        path = os.pathsep.join([str(tmp_path), "/usr/bin", "/bin"])
-        return subprocess.run(  # noqa: S603
-            ["/bin/bash", "-c", block], cwd=tmp_path, env={"PATH": path}, check=False).returncode
+def test_a_deploy_that_ended_on_the_way_is_undone_before_its_lock_is() -> None:
+    """The next deploy refuses while the lock, two revisions or the drain's tag is
+    there, and the lock is what keeps another deploy off until the rest is done."""
+    said = SECTION.split("**A deploy that ended on the way**", 1)[1].split("\n**", 1)[0]
+    steps = re.split(r"\n(?=\d\. )", said)
+    order = [next(n for n, step in enumerate(steps) if word in step) for word in (
+        'goes to weight `0`', "See that the run is over", "--to-revisions=REVISION=100", "--remove-tags=", "Recover the lock")]
+    assert order == [0, 1, 2, 3, 4] and "deploy again" in steps[5]
+    script = (ROOT / "scripts" / "deploy" / "staged_traffic.sh").read_text(encoding="utf-8")
+    [tag] = re.findall(r'^DRAIN_TAG="(.+)"$', script, flags=re.M)
+    assert f"--remove-tags={tag}\n" in steps[3] and f"`{tag}`" in steps[0]
+    # At the first two stages there is no tag yet, and the run's log alone names the one that served before.
+    assert script.index("\nshift_and_watch 50\n") < script.index("\nif ! prepare_revision_drain; then")
+    assert 'log() { echo "[staged-traffic ${REGION}] $*"; }' in script
+    assert 'log "shifting traffic: ${new_pct}% ${NEW_REV} / ${old_pct}% ${OLD_REV}"' in script
+    assert "`[staged-traffic REGION] shifting traffic: N% NEW / M% OLD`" in steps[2]
 
-    assert (run(2, 0), run(3, 0), run(2, 1), run(2, 0, 1)) == (0, 1, 1, 1)
+
+def test_the_stop_names_both_files_that_have_the_size() -> None:
+    said = " ".join(SECTION.split("**To stop**", 1)[1].split("\n\n", 1)[0].split())
+    # So does the route's way back, which stops the answers too.
+    back = " ".join(RUNBOOK.split("To stop routing settles through the edge at any point:", 1)[1].split("\n2. ", 1)[0].split())
+    for text in (said, back):
+        assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
+    for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
+        assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("flag", "refused"), [("--day-end", True), ("--size-end", False)])

@@ -60,6 +60,7 @@ locals {
     "unreadable_record",
     "unappliable_record",
     "record_of_no_lease",
+    "record_of_other_region",
     "unknown_record_kind",
     "full_record_of_no_authorization",
     "full_record_of_no_lease",

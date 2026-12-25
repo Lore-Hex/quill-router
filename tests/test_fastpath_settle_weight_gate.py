@@ -16984,12 +16984,15 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
     (day,) = [b for b in blocks if "comparison_day.py" in b]
     assert "--of edge_heartbeat " in day and "--apart" not in day and "heartbeats.log" in day
     assert "heartbeat_apart" not in steps and "apart.txt" not in steps
+    assert "each settle that was counted apart or that differs" in settles and "each heartbeat that differs" in steps
     def written(text: str) -> set[str]:
         return set(re.findall(r" > ([a-z_]+[.](?:txt|log))\b", text))
-    assert written(settles) == {"settles.log", "nodes.txt", "served_raw.txt", "served.txt"}
+    assert written(settles) == {"settles.log", "passes.log", "nodes.txt", "served_raw.txt", "served.txt"}
     assert written(steps) == {
-        "heartbeats.log", "heartbeat_nodes.txt", "heartbeat_served_raw.txt", "heartbeat_served.txt",
+        "heartbeats.log", "heartbeat_passes.log", "heartbeat_nodes.txt", "heartbeat_served_raw.txt", "heartbeat_served.txt",
     }
+    assert "--passes heartbeat_passes.log " in day
+    assert 'jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' in steps and "settle pass total" not in steps
     # Both ends of the copy are there, and what holds for settles alone is not.
     assert steps.startswith("### 5. Steps of the weight\n") and "### 6. The way back" in steps
     assert "Hold weight `0` for an hour" in steps and steps.rstrip().endswith("on the release it has.")

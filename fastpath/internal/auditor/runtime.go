@@ -58,6 +58,8 @@ type Delivery interface {
 	Data() []byte
 	Published() time.Time
 	Ack()
+	// Leave leaves the record to the log, which delivers it again.
+	Leave()
 }
 
 // Source delivers a region's settle log to the member: each lease's records
@@ -77,16 +79,20 @@ func (s subscription) Receive(ctx context.Context, handle func(context.Context, 
 	return s.s.Receive(ctx, func(ctx context.Context, d *settlelog.Delivery) { handle(ctx, delivered{d}) })
 }
 
-type delivered struct{ d *settlelog.Delivery }
+// delivered is the settle log's delivery, whose Ack and Leave are its own.
+type delivered struct{ *settlelog.Delivery }
 
-func (d delivered) Lease() string        { return d.d.Lease }
-func (d delivered) Data() []byte         { return d.d.Data }
-func (d delivered) Published() time.Time { return d.d.PublishTime }
-func (d delivered) Ack()                 { d.d.Ack() }
+func (d delivered) Lease() string        { return d.Delivery.Lease }
+func (d delivered) Data() []byte         { return d.Delivery.Data }
+func (d delivered) Published() time.Time { return d.PublishTime }
 
 // Config is a runtime's.
 type Config struct {
 	Store Store
+	// Region is the settle log's region. A lease of another region is its
+	// own auditors' alone: the runtime books none of its records, leaves each
+	// in the log, and tells a person (AlertOtherRegion).
+	Region string
 	// Skew is the skew allowance: a tick at or past a lease's fence F plus
 	// it is the fence tick (§4.8).
 	Skew time.Duration
@@ -248,7 +254,10 @@ type Runtime struct {
 // applied to it again, as Pub/Sub would deliver them again from the first
 // not acknowledged (AuditorCommit's Reread), so the runtime never asks for
 // a record again itself. A lease that is done (closed, stopped at a gap, or
-// none) has its records acknowledged as they come: none is booked.
+// none) has its records acknowledged as they come: none is booked. One of
+// another region is done too, and none of its records is acknowledged: which
+// of the two regions is wrong the runtime cannot tell, and if it is its own,
+// another member books them.
 type held struct {
 	mu         sync.Mutex
 	id         string
@@ -256,6 +265,7 @@ type held struct {
 	lease      *Lease
 	pending    []*handled
 	done       bool
+	elsewhere  bool
 	doneAt     time.Time
 	recovering bool
 	// A draining lease's drain log is read past cursor, the timestamp of
@@ -295,10 +305,10 @@ type handled struct {
 
 // New is a runtime with its configuration.
 func New(cfg Config) (*Runtime, error) {
-	if cfg.Store == nil || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 || cfg.Retry <= 0 ||
-		cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
+	if cfg.Store == nil || cfg.Region == "" || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 ||
+		cfg.Retry <= 0 || cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
 		cfg.Wait <= 0 || cfg.RetireEvery < 0 || cfg.RetireLimit < 0 {
-		return nil, errors.New("auditor: a runtime needs a store, a skew allowance, a commit interval, a batch size, " +
+		return nil, errors.New("auditor: a runtime needs a store, its region, a skew allowance, a commit interval, a batch size, " +
 			"a retry wait, a grace, a hold's maximum life, the record topic and a publish wait")
 	}
 	if cfg.Alert == nil {
@@ -485,7 +495,7 @@ func (rt *Runtime) handle(ctx context.Context, d Delivery) {
 	}
 	defer h.mu.Unlock()
 	if h.done {
-		d.Ack()
+		h.release(d)
 		return
 	}
 	r, err := record.Decode(d.Data())
@@ -623,14 +633,20 @@ func (rt *Runtime) apply(ctx context.Context, h *held, x *handled) (Outcome, boo
 }
 
 // load reads the lease's member: the row's key from the lease's ID, then the
-// lease as a member keeps it. A lease closed, stopped at a gap, or none is
-// done. It reports false if the lease is done or ctx ended first.
+// lease as a member keeps it. A lease closed, stopped at a gap, of another
+// region, or none is done. It reports false if the lease is done or ctx ended first.
 func (rt *Runtime) load(ctx context.Context, h *held) bool {
 	for {
 		loaded, err := rt.read(ctx, h)
 		switch {
 		case errors.Is(err, store.ErrNoLease):
 			rt.cfg.Alert(h.id, AlertNoSuchLease)
+			rt.finish(h)
+			return false
+		case err == nil && loaded.Lease.Region != rt.cfg.Region:
+			// The node that granted it or this one has a wrong region.
+			rt.cfg.Alert(h.id, AlertOtherRegion)
+			h.elsewhere = true
 			rt.finish(h)
 			return false
 		case err == nil && (loaded.Lease.State == "closed" || loaded.Lease.GapSeq.Valid):
@@ -1213,7 +1229,7 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 }
 
 // finish marks a lease done: none of its records is booked, so each is
-// acknowledged, those kept and those to come.
+// acknowledged, those kept and those to come, unless it is another region's.
 func (rt *Runtime) finish(h *held) {
 	h.done, h.lease, h.doneAt = true, nil, time.Now()
 	h.applied = 0
@@ -1225,7 +1241,18 @@ func (rt *Runtime) finish(h *held) {
 	rt.ack(h, len(h.pending))
 }
 
-// ack acknowledges the first n records kept.
+// release acknowledges a record, or leaves one of another region's lease to
+// the log.
+func (h *held) release(d Delivery) {
+	if h.elsewhere {
+		d.Leave()
+		return
+	}
+	d.Ack()
+}
+
+// ack acknowledges the first n records kept, and keeps them no more. Another
+// region's lease has them left to the log.
 func (rt *Runtime) ack(h *held, n int) {
 	if n <= 0 {
 		return
@@ -1233,7 +1260,7 @@ func (rt *Runtime) ack(h *held, n int) {
 	var removedBytes int64
 	for _, x := range h.pending[:n] {
 		removedBytes += int64(len(x.d.Data()))
-		x.d.Ack()
+		h.release(x.d)
 	}
 	h.pending = slices.Delete(h.pending, 0, n)
 	h.applied = max(0, h.applied-n)
