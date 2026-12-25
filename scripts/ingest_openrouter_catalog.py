@@ -28,7 +28,6 @@ from typing import Any
 
 import httpx
 
-from scripts.pricing.checkout import require_own_data
 from trusted_router.model_aliases import merge_openrouter_model_rows
 
 if not __package__:
@@ -364,5 +363,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

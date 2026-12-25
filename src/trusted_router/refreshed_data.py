@@ -45,3 +45,13 @@ def directory(selected: str | None) -> Path:
 
 DIRECTORY = directory(os.environ.get("TR_TEST_CATALOG"))
 PROVIDER_MODELS = DIRECTORY / "provider_models"
+
+
+def require_checkout_of(script: str) -> None:
+    """Stop a script that writes these files (it passes its __file__) unless
+    they are those of its own checkout: not another checkout's or an installed
+    copy, and not the test suite's frozen files."""
+    own = [parent / "src/trusted_router/data" for parent in Path(script).resolve().parents]
+    if DIRECTORY.resolve() not in own:
+        raise SystemExit(f"refusing to run: {script} would read and write {DIRECTORY}, which is not its own "
+                         "checkout's; use `uv run` from that checkout, without TR_TEST_CATALOG")

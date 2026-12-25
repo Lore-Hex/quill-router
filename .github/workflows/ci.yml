@@ -831,7 +831,8 @@ jobs:
     # Cancelled runs must release their concurrency slot. always() kept this
     # job queued after superseding PR runs, blocking the replacement's CI.
     # The floor measures the code's coverage; a data-only commit changes no
-    # code and skips it (its shards still ran and still gate the run).
+    # code and skips it, as it skips the shards: live-catalog, under their
+    # names, gates that commit.
     #
     # The heavy lane (test-heavy) holds part of the suite. When it ran, its
     # shards' coverage is combined with the eight and must all be there; a
@@ -1188,11 +1189,11 @@ jobs:
   # price refresh red that day. A spec that decides from a scheduled date asks
   # tests/browser/lifecycle_clock.js, which reads the same pin.
   #
-  # Always run, like `browser`, not path-scoped: the suite is one unsharded job
-  # of about seven minutes that runs beside the twelve test shards, so it adds
-  # no wall time, and a browser-only change is exactly the change that can add
-  # such a spec. tests/test_ci_workflow.py keeps its steps equal to `browser`'s
-  # plus test-post-cutover's pin.
+  # Run on every commit but a data-only one, like `browser`, not path-scoped:
+  # the suite is one unsharded job of about seven minutes that runs beside the
+  # twelve test shards, so it adds no wall time, and a browser-only change is
+  # exactly the change that can add such a spec. tests/test_ci_workflow.py keeps
+  # its steps equal to `browser`'s plus test-post-cutover's pin.
   browser-post-cutover:
     needs: scope
     if: needs.scope.outputs.data_only != 'true'

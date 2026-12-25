@@ -8,7 +8,6 @@ import pytest
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.parsers import anthropic as parser
-from scripts.pricing.providers import anthropic as provider
 
 HAIKU = "anthropic/claude-haiku-5.5"
 FIXTURES = Path(__file__).parent / "fixtures" / "pricing"
@@ -264,16 +263,22 @@ def test_the_hold_repeats_on_every_refresh_until_released_by_hand(tmp_path: Path
     assert result.price_holds == {}
 
 
-def test_the_anthropic_provider_opts_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("slug", ["anthropic", "general_reasoning", "google_vertex", "openai"])
+def test_the_providers_whose_prices_are_read_off_a_page_opt_in(slug: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    module = importlib.import_module(f"scripts.pricing.providers.{slug}")
     seen: dict = {}
 
     def capture(result: ProviderPricingResult, **kwargs: object) -> list[str]:
         seen.update(kwargs)
         return []
 
-    monkeypatch.setattr(provider, "write_discovered_chat_manifest", capture)
-    provider.write_provider_manifest(
-        ProviderPricingResult(slug="anthropic", source="deterministic", prices={}))
+    monkeypatch.setattr(module, "write_discovered_chat_manifest", capture)
+    if slug == "general_reasoning":  # it publishes only what it has just read
+        monkeypatch.setattr(module, "_DISCOVERED_ROWS", {module.RELIC_MODEL: {}})
+    module.write_provider_manifest(
+        ProviderPricingResult(slug=slug, source="deterministic", prices={}))
     assert seen["hold_tier_removal"] is True
 
 

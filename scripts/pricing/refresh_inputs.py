@@ -304,7 +304,7 @@ def lift_tests() -> list[str] | None:
 
 def live_tests() -> list[str]:
     """The tests every snapshot must pass (ci.yml's live-catalog job), with
-    tests/conftest.py and the helpers in tests/ that they import. When main
+    tests/conftest.py and the modules in tests/ that they import. When main
     changes one, the snapshot has not passed the new one yet. The workflow
     looks for tests that main has marked since. A change further away does not
     stop a carry: the carried commit's own CI run, which every deploy waits
@@ -313,8 +313,7 @@ def live_tests() -> list[str]:
              if "mark.live_catalog" in path.read_text(encoding="utf-8")]
     tests.append(Path("tests/conftest.py"))
     helpers = {found for path in tests for name in imported_modules(path)
-               if name.startswith("tests.") and (found := resolve_module(name)) is not None
-               and not found.name.startswith("test_")}
+               if name.startswith("tests.") and (found := resolve_module(name)) is not None}
     return sorted(path.as_posix() for path in {*tests, *helpers})
 
 

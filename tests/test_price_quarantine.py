@@ -341,7 +341,11 @@ def test_a_failed_shard_whose_record_did_not_arrive_is_named(
     monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(jobs) + "\n"))
     assert quarantine.main(["shards-without-record", str(tmp_path)]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "test (3)", "test-heavy (1)", "live-catalog (1)", "live-catalog (3)"]
+        "test (2)", "test (3)", "test-heavy (1)", "live-catalog (1)", "live-catalog (3)"]
+    # On a data-only commit live-catalog runs as "test (N)".
+    monkeypatch.setattr("sys.stdin", io.StringIO("test (2)\ntest (3)\n"))
+    assert quarantine.main(["shards-without-record", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.splitlines() == ["test (3)"]
 
 
 def test_log_record_and_shard_records_union_without_duplicates(tmp_path: Path) -> None:

@@ -13,7 +13,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from scripts.pricing.checkout import require_own_data
+from trusted_router import refreshed_data
 from trusted_router.catalog import MODELS
 from trusted_router.catalog_data import MODEL_ORIGIN_REQUIRED_MODEL_COUNT, MODEL_ORIGINS
 from trusted_router.catalog_ingest import _INGEST_PATH, _PROVIDER_MODELS_DIR
@@ -123,5 +123,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     main()

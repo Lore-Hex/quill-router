@@ -73,7 +73,6 @@ from typing import Any
 
 import httpx
 
-from scripts.pricing.checkout import require_own_data
 from trusted_router import refreshed_data
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
@@ -362,5 +361,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

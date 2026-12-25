@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.base import (
+    ModelPrice,
     ProviderPricingResult,
     _coerce_to_model_prices,
     guard_manifest_prune,
@@ -93,6 +95,15 @@ def test_markdown_tiers_survive_manifest_write(tmp_path: Path, monkeypatch: pyte
     row = next(row for row in json.loads(path.read_text())["models"] if row["id"] == "minimax/minimax-m3")
     assert [tier["max_prompt_tokens"] for tier in row["price_tiers"]] == [512_000, None]
     assert [tier["cached_input_token_price_per_m"] for tier in row["price_tiers"]] == [64_000, 128_000]
+
+    # A page whose second tier the parser no longer finds does not end it.
+    tiered = path.read_bytes()
+    lost = ProviderPricingResult(slug="minimax", source="api", prices={
+        **prices, "minimax/minimax-m3": ModelPrice(tiers=[
+            replace(prices["minimax/minimax-m3"].tiers[0], max_prompt_tokens=None)])})
+    provider.write_provider_manifest(lost)
+    assert json.loads(path.read_bytes())["models"] == json.loads(tiered)["models"]
+    assert set(lost.price_holds) == {"minimax/minimax-m3"}
 
 
 def test_outer_manifest_gate_accepts_only_reviewed_retirement_tombstones(

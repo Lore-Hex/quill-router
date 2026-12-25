@@ -295,4 +295,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=MODELS_URL,
+        # Read off a page: long-context prices that a parser misses are not gone.
+        hold_tier_removal=True,
     )

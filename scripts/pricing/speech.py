@@ -20,7 +20,6 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
-from scripts.pricing.checkout import require_own_data
 from trusted_router import refreshed_data
 from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE, FISH_SPEECH
@@ -610,5 +609,5 @@ def _print_held(held: dict[str, str]) -> None:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(refresh())

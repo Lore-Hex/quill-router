@@ -181,6 +181,40 @@ def write_discovered_embedding_manifest(
     )
 
 
+def keep_tiers(
+    result: ProviderPricingResult, model_id: str, existing: dict[str, Any] | None, row: dict[str, Any],
+) -> bool:
+    """Whether row keeps the prices of the existing one, because it had a price
+    by prompt length and the new parse found one price.
+
+    For providers whose prices are read from a web page: a page redesign can
+    make the parser see one price where there are two, and the first tier alone
+    under-bills every long prompt. A provider API that stops reporting a tier is
+    taken at its word, and so is a route coming back after being delisted, whose
+    old prices may be stale."""
+    price = result.prices.get(model_id)
+    previous_tiers = existing.get("price_tiers") if existing is not None else None
+    if (existing is None or not isinstance(previous_tiers, list) or len(previous_tiers) < 2
+            or price is None or len(price.tiers) != 1
+            or existing.get("routable_reason") == "delisted-upstream"):
+        return False
+    # Retain every price field, including absence of a cached headline.
+    # Discovery/canary state and final operator holds still apply.
+    for field in ("input_token_price_per_m", "output_token_price_per_m",
+                  "cached_input_token_price_per_m", "price_tiers"):
+        if field in existing:
+            row[field] = existing[field]
+        else:
+            row.pop(field, None)
+    note = (
+        f"kept tiered prices for {model_id}: new parse returned a single price; "
+        "if the tiers are really gone, remove price_tiers from the manifest by hand"
+    )
+    result.notes.append(note)
+    result.price_holds[model_id] = note
+    return True
+
+
 def write_discovered_chat_manifest(
     result: ProviderPricingResult,
     *,
@@ -251,30 +285,7 @@ def write_discovered_chat_manifest(
             row.pop("unresolved_since", None)
 
         price = result.prices.get(model_id)
-        previous_tiers = existing.get("price_tiers") if existing is not None else None
-        # Providers whose prices are read from a web page opt in: a page
-        # redesign can make the parser see one price where there are two, and
-        # the first tier alone under-bills every long prompt. A provider API
-        # that stops reporting a tier is taken at its word, and so is a route
-        # coming back after being delisted, whose old prices may be stale.
-        if (hold_tier_removal and existing is not None
-                and isinstance(previous_tiers, list) and len(previous_tiers) >= 2
-                and price is not None and len(price.tiers) == 1
-                and existing.get("routable_reason") != "delisted-upstream"):
-            # Retain every price field, including absence of a cached headline.
-            # Discovery/canary state and final operator holds still apply.
-            for field in ("input_token_price_per_m", "output_token_price_per_m",
-                          "cached_input_token_price_per_m", "price_tiers"):
-                if field in existing:
-                    row[field] = existing[field]
-                else:
-                    row.pop(field, None)
-            note = (
-                f"kept tiered prices for {model_id}: new parse returned a single price; "
-                "if the tiers are really gone, remove price_tiers from the manifest by hand"
-            )
-            result.notes.append(note)
-            result.price_holds[model_id] = note
+        if hold_tier_removal and keep_tiers(result, model_id, existing, row):
             present_rows[model_id] = row
             continue
         if price is not None:

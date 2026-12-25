@@ -80,7 +80,7 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
         row.get("cached_prompt_text_token_price_long_context")
     )
     long_context = (threshold, long_prompt, long_completion)
-    if any(long_context) and not all(long_context):
+    if any((*long_context, long_cached)) and not all(long_context):
         # Selling long prompts at the short price would charge half of what xAI
         # does. Failing keeps every xAI price as published.
         raise RuntimeError(f"xAI states only part of the long-context tariff of {row.get('id')}")

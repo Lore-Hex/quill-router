@@ -37,7 +37,6 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     read_stale_provider_manifest,
 )
-from scripts.pricing.checkout import require_own_data
 from scripts.pricing.model_ids import (
     canonicalize_native_model_id,
     canonicalize_unqualified_model_id,
@@ -1547,5 +1546,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

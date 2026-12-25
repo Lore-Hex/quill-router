@@ -8,8 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.pricing.checkout import require_own_data
 from scripts.pricing.providers import featherless
+from trusted_router import refreshed_data
 from trusted_router.featherless_listing import listing_rates, valid_native
 
 
@@ -78,5 +78,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    require_own_data()
+    refreshed_data.require_checkout_of(__file__)
     main()
