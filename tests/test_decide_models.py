@@ -21,6 +21,7 @@ import pytest
 
 from tests.fixture_routes import bypass_catalog_caches, serve_on_fixture_route
 from tests.pinned_manifests import TYPESAFE_JEV
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     MODELS,
     NATIVE_DECISION_MODEL_IDS,
@@ -239,7 +240,10 @@ def test_a_name_is_in_the_catalog_exactly_when_its_backing_model_is() -> None:
 def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain() -> None:
     """Named models and their bare backing IDs share the gateway's tuned
     host chains. An announced retirement may advance to the existing next
-    host, but an unannounced loss still fails this availability contract.
+    host, but an unannounced loss still fails this availability contract. A
+    host whose route the refresh took down for a recorded reason that still
+    holds (a timed hold) is a warning, as long as another host of the chain
+    serves the model.
 
     Live provider state: provider-catalog-health.yml reports it hourly, and the
     price refresh does not wait on it (a host delisting a model must not stop
@@ -263,9 +267,10 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
             host for host in expected if not provider_model_retired(host, backing)
         )
         assert expected, f"{model_id} has no unretired host left on its chain"
-        assert set(expected) <= providers, (
-            f"{model_id} lost credits routes: {set(expected) - providers}"
-        )
+        for host in expected:
+            if host not in providers:
+                assert_still_served(f"{backing}@{host}/prepaid")
+        assert set(expected) & providers, f"{model_id} has no host serving on its chain {expected}"
 
 
 def test_the_named_models_are_the_eight_people_were_promised() -> None:
