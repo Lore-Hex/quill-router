@@ -26,6 +26,7 @@
  <div class="panel-body">
  <p><strong>TrustedRouter is a hosted, OpenAI-compatible AI gateway: one API key and endpoint for {{ public_catalog_claim() }} from 100+ providers, with automatic failover.</strong></p>
  <p>If your application calls several model providers and you want one bill, start with the hosted routers in the table below. If you already have provider contracts, compare gateways that accept your own keys. A self-hosted proxy gives your team control over the gateway and responsibility for running it.</p>
+ <p>Already hosting on DigitalOcean? You can keep your app on a Droplet and choose the inference API separately. <a href="/digitalocean-vs-openrouter">DigitalOcean vs OpenRouter</a> compares endpoints, provider fallback and the cost of 10,000 support replies.</p>
  <blockquote class="v2-quote">
  <p>&ldquo;&lsquo;Trust us, we won&rsquo;t peek&rsquo; was never an acceptable answer to give a client.&rdquo;</p>
  <p class="v2-quote-cite">Robot, Robot &amp; Human, a legal AI platform and TrustedRouter customer. <a href="/customers/robot-robot-human">Read the case study</a></p>
@@ -36,6 +37,8 @@
 <section class="panel comparison-article" aria-labelledby="choose-alternative-heading">
  <div class="panel-head"><h2 id="choose-alternative-heading">How to choose an OpenRouter alternative for your workload</h2></div>
  <div class="panel-body">
+ <h3>Which alternatives fit chat, long documents or EU workloads?</h3>
+ <p>For a live assistant, start with <a href="/ultra-low-latency-llm-api">measured time to first token</a> and check how long the slowest turns take. For document review, compare uncached input prices using a full document and a short answer. For a European deployment, check <a href="/eu">EU routing</a> at the gateway and confirm which downstream hosts are eligible.</p>
  <h3 id="how-to-choose-heading">If my preferred provider is unavailable, where can my prompt go?</h3>
  <p>Suppose your app sends a private support ticket to a model and the first provider is offline. With <a href="/docs#trusted-tier"><code>nyte/trusted</code></a>, TrustedRouter can send the ticket only to another eligible provider in the Trusted tier. If none qualifies, the request stops before inference.</p>
  <p>Read the <strong>Attested gateway</strong> column as evidence about the software that routes the request. To find out who can read the ticket during inference, check the <a href="/docs/provider-routing">downstream provider requirements and fallback rules</a> separately. If the ticket must stay in the EU, also check which providers your configuration allows.</p>
