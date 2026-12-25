@@ -239,32 +239,30 @@ func TestReadFiltersWindowCountsAndOrdersByObjectName(t *testing.T) {
 		gotPrefix, gotStart, gotEnd = prefix, startOffset, endOffset
 	}
 
-	// Force reverse completion order deterministically using channels (no sleeps).
-	lastDone := make(chan struct{})
-	midDone := make(chan struct{})
+	// The files are read to their end one at a time, the last one first: none is
+	// opened before the reader has done all that it can with the one before.
+	var res ReadResult
 	var openedGens sync.Map
-	b.onOpen = func(ctx context.Context, obj Object) (io.ReadCloser, error) {
-		openedGens.Store(obj.Name, obj.Generation)
-		switch obj.Name {
-		case nameMid:
-			<-lastDone
-		case nameAtFrom:
-			<-midDone
+	bubble.Test(t, func(t *testing.T) {
+		released := map[string]chan struct{}{
+			nameAtTo: make(chan struct{}), nameMid: make(chan struct{}), nameAtFrom: make(chan struct{}),
 		}
-		rc := io.NopCloser(bytes.NewReader(b.objects[obj.Name].data))
-		switch obj.Name {
-		case nameAtTo:
-			close(lastDone)
-		case nameMid:
-			close(midDone)
+		b.onOpen = func(_ context.Context, obj Object) (io.ReadCloser, error) {
+			openedGens.Store(obj.Name, obj.Generation)
+			<-released[obj.Name]
+			return io.NopCloser(bytes.NewReader(b.objects[obj.Name].data)), nil
 		}
-		return rc, nil
-	}
-
-	res, err := Read(context.Background(), b, "settle-log/", from, to, lease)
-	if err != nil {
-		t.Fatalf("Read: %v", err)
-	}
+		go func() {
+			for _, name := range []string{nameAtTo, nameMid, nameAtFrom} {
+				synctest.Wait()
+				close(released[name])
+			}
+		}()
+		var err error
+		if res, err = Read(t.Context(), b, "settle-log/", from, to, lease); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	})
 	if gotPrefix != "settle-log/" || gotStart != "settle-log/2026-12-24T22:01:00" || gotEnd != "settle-log/2026-12-24T22:03:01" {
 		t.Fatalf("list params = (%q, %q, %q)", gotPrefix, gotStart, gotEnd)
 	}
