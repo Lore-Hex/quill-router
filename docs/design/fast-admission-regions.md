@@ -1,265 +1,248 @@
-# The fast path in more than one region
+# The fast path when a region is lost
 
 Status: proposed. Nothing here is built. The nodes, the settle log and the
 archives are in us-central1 alone.
 
-This says how a second region joins, what happens when one is lost, and what
-has to be true before each step. It builds on section 4 of
+This builds on section 4 of
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)
-("the design" below) and on decision 10 of
-[`fast-admission-terminals.md`](fast-admission-terminals.md): one billing
-region per customer.
+("the design" below), "When an owner's region is lost" among it, and on
+decision 10 of [`fast-admission-terminals.md`](fast-admission-terminals.md):
+one billing region per customer.
 
-## 1. What it is for
+## 1. The decision
 
-1. **The loss of us-central1 does not stop admission.** Today every node is
-   there. Without them an authorize falls to Python, which has other regions,
-   and a settle that Python answers has only us-central1's Python.
-2. **No charge is lost and none is booked twice**, whatever is lost, for how
-   long, and in whatever order it comes back.
-3. **The way there is small steps, each with a way back**, and the second
-   region is in use every day. One that waits for a disaster is not known to
-   work.
-
-It is not for speed in Europe or for more requests a second. One region of
-nodes carries the target of the load runs. Section 9 says what comes later.
+1. **First, Python alone survives the loss of us-central1.** It runs in four
+   regions already. A few routes and tools still end in us-central1, and
+   section 3 frees them. This is small, and today's load needs no more.
+2. **Then a second cell of nodes in us-east4**, for the load that Python could
+   not carry. A cell is everything of the fast path in one region: nodes,
+   settle log, records, archives, auditors. **The two share the database and
+   nothing else.** No node owns, audits or judges anything of the other cell.
+3. **One cell takes the new requests at a time.** The load balancer prefers
+   us-central1 and goes to us-east4 when us-central1 has no healthy node.
 
 **No change to Spanner:** no table, no column, no node.
 
-## 2. What is there already
+### Why cells, and not one fleet over two regions
 
-- **Correctness does not rest on who owns a workspace** (the design, 4.3). A
-  lease is money reserved for one owner. Two owners of one workspace hold two
-  leases, and neither can spend the other's.
-- **A workspace's exposure is counted over all regions.** A grant reads every
-  lease of the workspace in one transaction (`store.Grant`), so the trust
-  tier's allowance is one sum, wherever the leases are.
-- **A terminal names its lease and its owner.** A front door in any region can
-  take it. When the owner does not answer, it writes the terminal to the drain
-  log, which is a Spanner table, and the charge is safe there.
-- **A lease has a region**, and the region's auditor ticks and closes it from
-  the region's settle log. Pub/Sub keeps a lease's records in order only among
-  publishers in one region.
-- **The work after a commit has no region.** Every auditor sweeps every pack
-  whose work is not done, so a second region finishes the first one's.
-- **The load balancer is global.** It sends a request to the nearest region
-  with a healthy node, and to another when there is none.
+The first version of this note gave each workspace a home in one of two
+regions of one fleet. Its review found fourteen ways to go wrong, most of them
+from nodes of two regions working on the same things: a log read by the other
+region's auditor, a cut link that has each side revoke the other's healthy
+leases, one node's setting that decides for both. In a cell, the code that
+picks owners, peers and single jobs is the code that runs today, and sees its
+own nodes alone.
 
-What is missing is in one place: `ring.View.Owner` hashes over every live
-owner and knows no region. Nodes in a second region, started today, would take
-half of the workspaces, and half of the requests would cross regions.
+What it costs: the second cell is idle on most days. Section 6 has it work
+every minute all the same, and carry everything on planned days.
 
-## 3. A home region for each workspace
+## 2. What holds already
 
-**Every node is given the regions, in order, with each one's address range and
-its share of the workspaces:**
+- **Leases do not rest on who owns a workspace** (the design, 4.3). Two owners
+  hold two leases, and neither can spend the other's. So a workspace may have
+  leases in both cells while the traffic moves.
+- **A grant counts every lease of the workspace**, wherever it is, in one
+  transaction (`store.Grant`): what is still allocated, and the open holds. The
+  tier's allowance bounds that sum. It does not bound what was spent and booked
+  already, and an overrun that the auditor has not booked is not in it yet.
+- **A terminal names its lease and its owner.** A front door that cannot reach
+  the owner writes the terminal to the drain log, which is a Spanner table.
+- **A lease has a region**, and only that region's ticker and auditor close it.
 
-```
--regions us-central1=10.128.0.0/20,us-east4=10.150.0.0/20
--region-shares us-east4=1
-```
+What the drain log does not take, today with one node lost as well: a settle
+whose full record the front door could not publish first, and a settle of a
+stream with the second mark whose endpoint has left the catalog
+(`frontdoor.go`, `appendTerminal`). Nothing here makes these more likely, and the second
+mark is given to nobody yet.
 
-- A member's region is the range its address is in. Terraform writes the
-  ranges from the subnets themselves, so nobody types them. A node whose own
-  address is in no range, or whose `-region` is not that range's, does not
-  start.
-- A workspace's home is by a hash of its id, as the share of each step of the
-  rollout is (`fastpath_shares.share`), with a step number of its own. The
-  regions after the first have the shares named; the first has the rest.
-- `Owner` picks the home first, and then the owner among the home's live
-  owners, as today. **When the home has no live owner, the next region in
-  order that has one is the home.**
-- All shards of a workspace have the same home. That is decision 10.
-- The two jobs that one node does for the fleet (`fleet-audit`,
-  `record-compare`) have the first region as their home.
-- With one region, or with every other region's share at 0 and one live owner
-  in the first, `Owner` answers exactly as it does today.
+## 3. Part one: Python survives without us-central1
 
-**Two nodes may disagree for a while**, when a share changes or when one sees
-a member that the other does not. Each then sends a workspace to an owner of
-its own. That is the case the design allows: two leases, more money reserved
-for some seconds, nothing wrong in the books.
+When the nodes are gone, a gateway's first attempt fails at once, and its
+retries go to `/v1` and the same path, which never leads to the nodes. For an
+authorize that is Python in any region. The rest ends in us-central1:
 
-### Why not the other ways
-
-- **One ring over both regions, as the code is.** No change at all, but half
-  of the requests cross regions for as long as it is so, and a hot workspace's
-  shards lie in both.
-- **Each region on its own, leases where the request arrives.** No crossing.
-  But a customer whose requests arrive in two regions holds two sets of
-  leases, and a small balance split in two refuses requests that it could pay
-  for. That happened in October with balances split over shards.
-- **A region column on the member table.** It says the same as the address
-  does. It is a schema change, and an address that said one region while its
-  column said another would be one more fault to find.
-
-## 4. A second region's parts
-
-us-east4, because Python runs there, its settles were measured to fit the
-durable hand-off, and it is near the database's leader.
-
-| Part | In us-east4 |
-|---|---|
-| Nodes | two, in two zones, on that region's subnet, sized to carry everything |
-| Way out | a NAT gateway: there is none in us-east4 |
-| Settle log and record topic | their own, with their own subscriptions |
-| Archives | their own two buckets, in the region |
-| Edge's upstream, snapshot and policy | us-east4's Python, plane `gcp/us-east4` |
-| Edge backend | the zones' two groups, in the backend that is there |
-| Firewall | the same rules: they go by service account and tag, not by region |
-
-They are new resources beside the live ones, with the region in their names.
-The live topics and buckets keep their names and addresses in Terraform: an
-apply refuses a plan that deletes, and a topic made again would lose its
-records.
-
-**Python** takes the front doors from the member table and uses each in turn.
-It gets the same ranges, and prefers those of its own region, then those of
-the first. Without this, us-central1's Python would cross regions for half of
-its calls.
-
-**Settles that Python answers stay in us-central1.** From us-east4 the durable
-hand-off was measured several times slower. The retry path
-(`/v1/internal/gateway/settle`) and the remainder of the settle route go there
-as they do now. Section 5 says what that means when us-central1 is lost.
-
-## 5. When things fail
-
-| What is lost | What happens | What is held until it is back |
+| What | Today | What it needs |
 |---|---|---|
-| One node | as today: its workspaces move to the other owners of the region | its leases, until the auditor closes them |
-| Every node of a region | after 3 s without a heartbeat the region has no live owner; its workspaces' home is the next region, which grants new leases | below |
-| The region's Pub/Sub | its owners cannot confirm a settle; terminals go to the drain log | the same |
-| The region whole | both of the above; the load balancer takes the nodes out after some 13 s | the same |
-| The link between two regions | each region goes on with the workspaces whose home it is; an authorize whose owner is on the other side goes to Python, a terminal to the drain log, and a stream with its owner there stops | nothing: both logs are read |
-| Spanner | as today: no new leases; admission goes on under the leases in hand until their windows end | as today |
+| Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
+| The fast path's front doors, as Python sees them | every row that says `serving`, though the node be dead for days, and two tries a call | the rows whose heartbeat is recent at the time of the read |
+| The deploy watchdog | cannot tell what a backend of two regions served | reads the region that each request's log names |
+| Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
 
-**What is held.** A lost region's leases can be closed only from its settle
-log, and that is in the region. Until it is back, their money stays reserved.
-An owner asks for about a minute of a workspace's spending at a time, ten
-dollars at most in one lease, so this is a customer's last minutes and its open
-requests, not its balance. The money is the customer's and is released or
-charged when the region returns.
+**The terminals' backend** stays with us-central1 on a normal day: settles
+that us-east4 took were measured to be several times slower, and from Europe
+most failed. So there are two steps.
 
-- **Open requests** of the lost owners finish. A stream whose heartbeat finds
-  no owner is stopped, as when one node dies, and is charged for what it used.
-- **Their charges are safe at once and booked late.** They wait in the drain
-  log until the lease's auditor is back, so the customer's usage for those
-  minutes is complete only then.
-- **Nobody closes such a lease early.** A lease closed without its log would
-  release money that was spent. If a region's log were gone for good, the
-  archive and the refill command (the design, 4.8) are the way, by hand.
-- A workspace that is near its allowance may be refused a new lease in the
-  other region while the old ones count. Its requests then go to Python, which
-  is slower and correct.
-- A customer whose balance is nearly all in the lost leases gets 503 and not
-  402, by the rule for money that leases hold.
+1. **By hand, now:** a runbook with the one command that gives the backend
+   us-east4's Python in place of us-central1's, the command that puts it back,
+   and how to tell that it is time. Tried once on a quiet day, for an hour, with
+   the settles' times read.
+2. **By itself, later:** both regions in the backend, with the balancer's
+   outlier detection to leave the one that fails. A serverless backend has no
+   health check, and the balancer picks the nearest region, so us-east4 would
+   then take its own gateways' share every day. That is worth it only once the
+   nodes answer settles and heartbeats, and this backend carries retries and
+   refunds.
 
-**When only the nodes are gone**, the log is there and wants a reader. The way
-is new nodes in another zone of the region, not a reader from outside: a second
-kind of auditor would be one more thing to get wrong, for a case that minutes
-of Terraform end.
+**What is held.** The lost cell's leases stay reserved until its log is read
+again. An owner asks for about a minute of a workspace's spending at a time,
+ten dollars at most in one lease, so that is a customer's last minutes and its
+open requests. It is released or charged when the region is back. A customer
+that this leaves too little for a request is refused by today's rules for money
+that leases hold, with 503 where the balance outside the floor would pay.
 
-**When us-central1 is lost whole**, a settle for a workspace on the fast path
-is answered by us-east4's nodes. One that the nodes pass on goes to us-east4's
-Python. A retry around the nodes goes to us-central1 and fails, so a gateway
-has one good attempt in place of three. The operator can point that backend at
-us-east4 by its one group in Terraform. It is not automatic, because a
-serverless backend has no health check to go by, and a backend with both
-groups would send us-east4's settles to the slower hand-off every day.
+## 4. A lease that is too old to judge
 
-**When a region comes back**, its owners are live again and are the homes at
-once. They hold none of their old leases, and ask for new ones. What the other
-region granted meanwhile drains as an idle lease does. A region that comes and
-goes costs a few leases each time, bounded by the allowance.
+This is a fault of today's design, with one region too. A settle that the log
+acknowledged is gone after 31 days unread. If the auditor then comes back, the
+next tick finds no gap, because nothing later is there to show one, and the
+lease closes without that charge. The design leaves it to an operator to
+notice. A machine that starts by itself does not wait for one.
 
-### What a front door may conclude from a call that fails
+**So no ticker ticks a lease that is 25 days old, and it pages.** An owner
+retires a lease within an hour of its grant, so one that old is always a
+fault. It stays reserved until an operator has looked. The age is from
+`tr_lease.granted_at`, which the refill adds; a lease without it is judged by
+its expiry.
 
-Today a front door that cannot reach an owner for 15 s takes away the lease's
-renewal, and one that cannot reach two owners which a peer does reach leaves
-the ring. Both are right within a region. Between regions they are not: when
-the link fails, every front door on one side would revoke the leases of healthy
-owners on the other, one a second.
+## 5. Part two: the second cell
 
-- **A call to an owner in another region is no evidence**, neither for revoking
-  nor for withdrawing. An owner that is dead stops renewing by itself, and the
-  front doors of its own region see one that is alive and unreachable.
-- A terminal whose owner is in another region is tried through a peer in the
-  owner's region first, then through one in its own.
+### What the code gets
 
-## 6. What must be shown
+1. **A node's region decides its cell, and everything of the cell follows from
+   it.** `-region` gives the topics, the subscriptions and the publishing
+   endpoint by one rule in the code: us-central1 keeps its names, any other
+   region's end in the region. The unit no longer names them. A node whose
+   address is not in its region's subnet range does not start.
+2. **A node sees its own cell's members.** The member table has no region, so
+   a node is told the address ranges of the cells and drops the rows outside
+   its own as it reads them. Owners, peers, `fleet-audit` and `record-compare`
+   then need no change.
+3. **An auditor refuses a lease of another region**, and pages. With rule 1
+   none reaches it. This is the lock behind that door.
+4. **A terminal or heartbeat whose owner is in the other cell** is sent to it
+   once, over the network that both share, and through no peer. When that fails
+   it is evidence of nothing: no lease is revoked for it and no front door
+   withdraws. The terminal goes to the drain log.
+5. **A node that cannot publish is unhealthy** to the balancer, once its
+   publishes have failed for some seconds and until one succeeds. Today such a
+   node stays in and refuses each settle. With one cell the gateway then
+   retries at Python, which needs no log.
+6. **Python uses the front doors of its own region's cell**, and those of the
+   other when its own has none alive.
 
-**The same as today with one region.** Over random members, states and keys,
-`Owner` with one region, and with a second at share 0, answers as the function
-it replaces. The old function stays in the test for this.
+The sweep of packs whose work is not done stays as it is, over both cells:
+either finishes the other's. That is safe only between equals (below).
 
-**The rules, each with a test that fails without it:** a home without a live
-owner moves to the next region and back; all shards of a workspace share a
-home; the shares of Go and Python agree on one set of cases in a file both
-read, as the other shares do; a failed call to another region revokes nothing
-and withdraws nobody; an address in no range stops the start.
+### What Terraform gets
 
-**Money across a loss**, on the emulators, with two fleets on one database and
-a settle log each, on a clock the test holds:
+- The nodes of both cells are entries of the one resource, with one startup
+  script and one set of money settings, flags and release. What differs by
+  region is computed from the zone. **So two cells cannot be set differently by
+  Terraform**, and what a node really runs is compared before it may join
+  (section 7).
+- us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
+  as new resources. The live ones keep their names: an apply refuses to delete.
+- The edge of us-east4's nodes has us-east4's Python as its upstream, with the
+  snapshot and the policy of `gcp/us-east4`, and that region among the pilot
+  regions. Without the last, its nodes would pass every request on.
+- The billing port's firewall rules name us-central1's range. They get both.
+- The release bucket is in us-central1. The release job writes a second one in
+  us-east4, and a node reads the one of its region.
 
-1. Requests in both regions, then every node of the first gone and its log
-   unread. Every terminal after that is answered or refused, never lost.
-2. While it is gone: the sum of what the workspace holds and has spent never
-   passes its allowance or its balance.
-3. The first region returns. At the end every authorization has one outcome,
-   the charges are those of a run in which nothing failed, and nothing stays
-   reserved.
-4. The same with the link cut and both regions alive, and with the region gone
-   in the middle of a hand-off.
+### The balancer
 
-**No new model.** `LeaseLifecycle` treats a second owner as the holder of a
-lease of its own, and says so. Nothing here changes how a lease is granted,
-drained, audited or closed.
+us-central1's groups are its **preferred** backends, and us-east4's are not:
+Google's global balancer fills the preferred ones first and sends on what is
+above their capacity. Its documentation does not say what it does when every
+preferred backend is unhealthy. **That is measured before anything rests on
+it**, on a backend service of its own that no customer's request reaches.
 
-**In production** the second region proves itself by its share: it admits,
-settles and closes leases of real workspaces every day, and the comparisons
-that watch the first region read both. Stopping a region's nodes on purpose is
-the operator's to start, never scheduled, and only for the region with the
-small share.
+Overflow is harmless: the workspace has leases in both cells for a while.
 
-## 7. The steps
+## 6. How the second cell is known to work
+
+- **Every minute**, a small program in us-east4 sends its nodes a few requests
+  of our own test workspace: an authorize, heartbeats, a settle, a refund. The
+  cell admits, books, audits and closes, and an alert says when it has not.
+- **On planned days** the preference is turned around, and us-east4 takes every
+  request for some hours. Both cells are healthy, so nothing is lost: new
+  requests get leases in us-east4, and those in us-central1 drain. The way back
+  is to turn it round again. This is the operator's to start.
+- **Before the first of them**, a load run against us-east4 alone, at the rate
+  that us-central1 was shown to carry.
+
+## 7. When things fail
+
+| What is lost | What happens |
+|---|---|
+| One node | as today, inside its cell |
+| Every node of us-central1 | the balancer takes them out after some 13 s and goes to us-east4. Until then a gateway's retry goes to Python. Terminals of the lost leases go to the drain log. New nodes in another zone read the log on |
+| us-central1's Pub/Sub alone | its nodes turn unhealthy (rule 5), and the same follows |
+| us-central1 whole | the same, and its log and its Python are gone too: section 3 |
+| The link between the regions | nothing on a normal day, when one cell has all the work. While traffic moves, terminals for the other cell go to the drain log, and a stream whose owner cannot be reached is stopped |
+| us-east4 | nothing: an alert, and no second cell until it is back |
+| Spanner | as today, and in both. New admission stops within seconds, when the nodes' copy of the workspaces' switches is too old |
+
+**Streams that were open** in a lost cell stop at their next heartbeat, as when
+one node dies, and are charged for what they used.
+
+**Charges in the drain log are booked late**: the lease's own auditor books
+them once it is back. Until then the customer's usage lacks those minutes.
+
+**When us-central1 comes back**, its nodes turn healthy and the balancer
+prefers them again. An owner whose process lived on may still have its leases,
+and goes on with them. One that started again asks for new ones. If it was
+away for weeks, section 4 holds what is too old.
+
+**A cell that is given up** closes before it goes: out of the balancer, no new
+grant, and then its auditors and stager stay until every one of its leases is
+**closed** and its records are staged. "Owns no open lease" is enough for one
+node among others, not for the last.
+
+## 8. What must be shown
+
+- With one cell configured, a node does what it did before: the same names, the
+  same members, the same owner for every key. The old functions stay in the
+  tests for this.
+- Each rule of section 5 and the age of section 4 by a test that fails without
+  it.
+- On the emulators, two cells on one database, with a clock that the test
+  holds: the first cell is lost at each step of a request's life, and with
+  shortfalls that were not yet booked; the second goes on; the first comes back
+  at once, later, and after 31 days. In the end no authorization has two
+  outcomes; each has the charge of a run without the loss, or is one that
+  section 2 or section 4 names, held and paged; and no grant ever took what is
+  allocated and held past the allowance.
+- No new model: `LeaseLifecycle` has a second owner hold a lease of its own,
+  and nothing changes in how one is granted, drained or closed. Section 4 only
+  keeps a tick from being sent.
+
+## 9. The steps
 
 | Step | What | Before it | The way back |
 |---|---|---|---|
-| 1 | The code in Go: regions, homes, the rule on evidence. One region is configured, so nothing changes | section 6's tests; a full review, since the nodes run it | the release before |
-| 2 | Python prefers its region's front doors. With one region, nothing changes | the shared cases | the setting empty |
-| 3 | Every node runs step 1's release, with both ranges and share 0 | 1 | the flags off |
-| 4 | us-east4's NAT gateway, topics, subscriptions, archives and alerts | 3 | they cost next to nothing unused |
-| 5 | Two nodes in us-east4, outside the balancer. They own nothing while us-central1 has an owner | **every** node past step 3: one that knows no regions would send them half of the workspaces | the nodes leave as any node does |
-| 6 | Their groups join the edge's backend. Requests from gateways near them enter there and cross to their owner | an hour of step 5 with nothing paged | the groups leave |
-| 7 | Share 1 | a day of step 6; the hourly comparison reads both regions' nodes | share 0; its leases drain |
-| 8 | Share 10, and stay | a week of step 7 with every comparison met | as 7 |
+| 1 | The gateways' retry that goes around the nodes, on GCP, AWS and Azure | merged; the rollouts | the release before |
+| 2 | Python takes only front doors that are alive | | the revert |
+| 3 | The runbook for the terminals' backend, tried once | 1 | its second command |
+| 4 | No tick for a lease that is too old | the refill's column | the release before |
+| 5 | Section 5's code, with one cell configured | a full review | the release before |
+| 6 | Every node runs it, read from each one's process | 5 | as any release |
+| 7 | The hourly gates, `close_off.py`, the watchdog and the alerts take cells. The firewall and the second release bucket | 6 | nothing uses them yet |
+| 8 | us-east4's topics, archives, grants and NAT gateway | 7 | empty, they cost next to nothing |
+| 9 | The first node there, and then the second, in no backend. The program of section 6 | **the command lines of all nodes of both cells are compared**: release, writers, envelope keys, money settings | the cell is given up as section 7 says |
+| 10 | The load run | a week of 9 with nothing paged | stop it |
+| 11 | us-east4 in the edge's backend, not preferred; its region a pilot region | 10, and the balancer's behaviour measured | its groups leave the backend |
+| 12 | The first planned day | a week of 11 | turn it round |
 
-A share is a flag of the unit, so a change goes node by node, as any flag does.
-In between, the workspaces it moves have an owner in each region.
+Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
+the first cell's own rollout is done, so that two things do not change at once.
 
-Every node of a region must be able to carry all of that region's share, and
-us-east4's two must carry everything, since that is what they are for. Whether
-they do is measured in a load run before step 7, not assumed.
+## 10. Not decided here
 
-## 8. Watching it
-
-- For each region: live owners, its auditor's oldest unread record, draining
-  leases that no tick closes, and its archives' oldest undelivered message. The
-  policies that exist name us-central1's subscriptions; each gets its twin.
-- **Homes by region**, from the owners' counts of workspaces. A share that is
-  set and serves nothing is a fault, and pages after an hour.
-- Requests that crossed regions, and their time to the owner.
-- Workspaces admitted outside their home. It is 0 on a quiet day, and is the
-  first sign that members see each other differently.
-
-## 9. Later, and not decided here
-
-- **Homes by where a customer's requests come from.** A European customer's
-  authorizes would be answered in Europe, which is the one gain in speed that
-  regions can give. It needs a home for each workspace that moves rarely, a
-  region with nodes there, and grants from far away from the database's leader.
-- **More than one region of owners for one hot workspace.** Decision 10 says
-  no. One region's nodes have to be its limit first.
-- **AWS and Azure** stay on Python (decision 6). Their gateways already reach
-  the nearest region through the same balancer.
+- **A cell in Europe for European customers.** It is the one way to answer them
+  faster, and needs a customer's home to be chosen and moved. Cells are how it
+  would be built.
+- **Both cells busy at once, by a share of the customers.** It would use the
+  second one's machines, and would need that same choice.
+- **AWS and Azure** stay on Python (decision 6). Their gateways come through
+  the same balancer.
