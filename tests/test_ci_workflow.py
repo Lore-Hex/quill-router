@@ -1017,7 +1017,8 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
     assert '"repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${base}&per_page=100"' in script
     validated = ('select(.status == "completed" and .conclusion == "success" and '
                  '(.event == "push" or .event == "workflow_dispatch"))')
-    assert script.count(validated) == 2
+    # The base, the parent of a commit already on main, and the ten latest.
+    assert script.count(validated) == 3
     assert 'if [ "${validated:-0}" -gt 0 ]; then' in script
     # Twice: a validated base, or a dispatch whose base's own push run is
     # still running (base_pending, which base-ci then requires to succeed).
