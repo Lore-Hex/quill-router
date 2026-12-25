@@ -60,7 +60,7 @@ from trusted_router.signup_gate import (
 )
 from trusted_router.social_rewards import campaign_enabled
 from trusted_router.storage import STORE
-from trusted_router.storage_errors import transient_store_error_types
+from trusted_router.storage_errors import uncertain_store_error_types
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
 
@@ -275,7 +275,7 @@ def _persist_login(
                 if workspaces:
                     try:
                         summary = live_credit_summary(workspaces[0].id)
-                    except transient_store_error_types():
+                    except uncertain_store_error_types():
                         summary = None  # only a statistic; the account exists already
                     attribution = (
                         workspaces[0].id,

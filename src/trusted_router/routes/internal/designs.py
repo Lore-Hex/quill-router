@@ -7,9 +7,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from trusted_router.auth import SettingsDep, is_api_key_expired
-from trusted_router.config import Settings
 from trusted_router.design_jobs import DesignJob
-from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error
 from trusted_router.low_cost import low_cost_scope_error
 from trusted_router.routes.internal._shared import require_internal_gateway
@@ -51,19 +49,13 @@ class _Receipt(_Input):
     usage: _Counts | None = None
 
 
-def _key(
-    body: _Key,
-    *,
-    request: Request,
-    settings: Settings,
-    existing_job: bool = False,
-) -> ApiKey:
+def _key(body: _Key, *, existing_job: bool = False) -> ApiKey:
     key = STORE.get_key_by_lookup_hash(body.api_key_lookup_hash)
     if key is None or key.lookup_hash != body.api_key_lookup_hash or key.disabled or is_api_key_expired(key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
     if low_cost_only(key):
-        raise low_cost_scope_error(control_origin=request_control_origin(request, settings))
+        raise low_cost_scope_error()
     workspace = (
         STORE.get_workspace_for_owner_check(key.workspace_id)
         if existing_job else STORE.get_workspace(key.workspace_id)
@@ -89,7 +81,7 @@ def register(router: APIRouter) -> None:
     @router.post("/internal/gateway/designs/prepare")
     def prepare(request: Request, body: _Prepare, settings: SettingsDep) -> dict[str, Any]:
         require_internal_gateway(request, settings)
-        key = _key(body, request=request, settings=settings)
+        key = _key(body)
         auth = STORE.get_gateway_authorization(body.authorization_id)
         if not auth or (auth.workspace_id, auth.key_hash) != (key.workspace_id, key.hash):
             raise api_error(404, "Design authorization not found", ErrorType.NOT_FOUND)
@@ -107,7 +99,7 @@ def register(router: APIRouter) -> None:
     @router.post("/internal/gateway/designs/{job_id}/lookup")
     def lookup(job_id: str, request: Request, body: _Key, settings: SettingsDep) -> dict[str, Any]:
         require_internal_gateway(request, settings)
-        key = _key(body, request=request, settings=settings, existing_job=True)
+        key = _key(body, existing_job=True)
         job = STORE.design_purchases().owned(job_id, key.workspace_id, key.hash)
         if not job:
             raise api_error(404, "Design not found", ErrorType.NOT_FOUND)
