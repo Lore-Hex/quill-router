@@ -19,8 +19,8 @@ QUOTES: dict[str, dict[str, object]] = {
     },
     "A": {
         "label": "A Advanced",
-        "value": 1173,
-        "change_7d": 18.6
+        "value": 1074,
+        "change_7d": 8.6
     },
     "B": {
         "label": "B Professional",
@@ -85,7 +85,7 @@ GRADES: list[dict[str, object]] = [
 ]
 CHART_ALT: dict[str, str] = {
     "nyte": "Line chart of the NYTE Token Index in US dollars per billion tokens from October 2025 to December 2026, peaking near $918 in January and ending near $271.",
-    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to December 2026, ending with Frontier near $2,058, Advanced near $1,173, Professional near $115, Efficient near $24."
+    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to December 2026, ending with Frontier near $2,058, Advanced near $1,074, Professional near $115, Efficient near $24."
 }
 
 
