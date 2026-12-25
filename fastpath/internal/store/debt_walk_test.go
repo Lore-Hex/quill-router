@@ -99,7 +99,8 @@ func TestTheStoreKeepsCreditDebtsClaims(t *testing.T) {
 		"refused grant: the listed holds alone", "refused close: holds open", "shortfall write: the stored total again",
 		"shortfall write: below the stored total", "shortfall write below a total a booking raised",
 		"a release's excess kept on its shard", "a commit of two leases", "a commit of two leases' returns",
-		"a commit of two leases' holds", "a commit of a lease beside a refused one"} {
+		"a commit of two leases' holds", "a commit of a lease beside a refused one",
+		"refused commit: " + string(RefusedTooOld)} {
 		if seen[k] == 0 {
 			t.Errorf("no walk made a %s", k)
 		}
@@ -1221,7 +1222,8 @@ func (d *debtWalk) book(ctx context.Context, l *debtLease) {
 		}
 	}
 	d.note("book %s %v", l.ref.LeaseID, money)
-	if d.probes.Intn(4) == 0 {
+	switch d.probes.Intn(4) {
+	case 0:
 		// A member that read a later version than the lease's, its
 		// progress past the stored one: the store refuses its commit and
 		// changes nothing, every row read at once after it, and the check
@@ -1233,6 +1235,21 @@ func (d *debtWalk) book(ctx context.Context, l *debtLease) {
 			}
 		})
 		d.seen["refused commit"]++
+	case 1:
+		if !l.stored {
+			// A lease with no stored boundary that has reached MaxLeaseAge is
+			// refused with RefusedTooOld and changes no row.
+			d.unchanged(l.ref, "commit", func() {
+				prev := d.s.ageNow
+				d.s.ageNow = func() time.Time { return l.grantedAt.hi.Add(MaxLeaseAge) }
+				defer func() { d.s.ageNow = prev }()
+				if _, _, err := walkCommit(d.s, CommitRequest{Ref: l.ref, ReadVersion: l.version, AppliedSeq: l.seq + 1,
+					Money: money}, RefusedTooOld); err != nil {
+					d.fatalf("a commit of a too old lease: %v", err)
+				}
+			})
+			d.seen["refused commit: "+string(RefusedTooOld)]++
+		}
 	}
 	back := slices.Clone(money)
 	slices.Reverse(back)

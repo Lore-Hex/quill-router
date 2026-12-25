@@ -202,6 +202,8 @@ func fakeLeaseCol(l store.Lease, name string) (sppb.TypeCode, *structpb.Value) {
 		return sppb.TypeCode_INT64, nullI64(l.GapSeq)
 	case "boundary_seq":
 		return sppb.TypeCode_INT64, nullI64(l.BoundarySeq)
+	case "granted_at":
+		return sppb.TypeCode_TIMESTAMP, storetest.TimeVal(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))
 	default:
 		panic("unexpected fakeLeaseCol: " + name)
 	}
@@ -244,6 +246,11 @@ func (db *fakeAuditorDB) handleExecuteStreamingSQL(req *sppb.ExecuteSqlRequest, 
 	params := req.GetParams().GetFields()
 	ws := params["w"].GetStringValue()
 	switch {
+	case strings.Contains(sql, "SELECT COALESCE(@age_now, CURRENT_TIMESTAMP())"):
+		fields := []*sppb.StructType_Field{storetest.Field("now", sppb.TypeCode_TIMESTAMP)}
+		return storetest.SendRows(stream, db.fake.BeginMetadata(req.GetTransaction(), fields),
+			[][]*structpb.Value{{storetest.TimeVal(time.Date(2026, 10, 8, 12, 1, 0, 0, time.UTC))}}, nil)
+
 	case strings.Contains(sql, "FROM tr_lease_donor"):
 		ref := store.LeaseRef{Workspace: ws, LeaseID: params["l"].GetStringValue()}
 		db.mu.Lock()

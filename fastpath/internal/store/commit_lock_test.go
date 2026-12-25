@@ -4,18 +4,21 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/spanner"
 )
 
 func TestCommitReadDoesNotLockRenewalColumns(t *testing.T) {
 	want := []string{"state", "allocation", "consumed", "shortfall_total", "returned", "fault_usage",
-		"commit_version", "audit_fault_seq", "gap_seq", "boundary_seq"}
+		"commit_version", "audit_fault_seq", "gap_seq", "boundary_seq", "granted_at"}
 	if !slices.Equal(commitLeaseColumns, want) {
 		t.Fatalf("commit projection %v, want only money and commit guards %v", commitLeaseColumns, want)
 	}
+	granted := spanner.NullTime{Time: time.Date(2026, 10, 8, 11, 0, 0, 0, time.UTC), Valid: true}
 	row, err := spanner.NewRow(want, []any{"open", int64(100), int64(10), int64(2), int64(3), int64(4),
-		int64(5), spanner.NullInt64{Int64: 6, Valid: true}, spanner.NullInt64{}, spanner.NullInt64{Int64: 7, Valid: true}})
+		int64(5), spanner.NullInt64{Int64: 6, Valid: true}, spanner.NullInt64{}, spanner.NullInt64{Int64: 7, Valid: true},
+		granted})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +28,7 @@ func TestCommitReadDoesNotLockRenewalColumns(t *testing.T) {
 	}
 	wantLease := Lease{State: "open", Allocation: 100, Consumed: 10, ShortfallTotal: 2, Returned: 3,
 		FaultUsage: 4, CommitVersion: 5, AuditFaultSeq: spanner.NullInt64{Int64: 6, Valid: true},
-		BoundarySeq: spanner.NullInt64{Int64: 7, Valid: true}}
+		BoundarySeq: spanner.NullInt64{Int64: 7, Valid: true}, grantedAt: granted}
 	if got != wantLease {
 		t.Fatalf("commit projection decoded %+v, want %+v", got, wantLease)
 	}
@@ -33,17 +36,19 @@ func TestCommitReadDoesNotLockRenewalColumns(t *testing.T) {
 
 func TestCommitOnlyTouchesRevocationForAnAuditFault(t *testing.T) {
 	r := CommitRequest{Ref: LeaseRef{Workspace: "w", LeaseID: "l"}, ReadVersion: 3, AppliedSeq: 4}
-	normal := commitLeaseStatement(r, leaseMoney{})
+	cutoff := spanner.NullTime{Time: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+	normal := commitLeaseStatement(r, leaseMoney{}, cutoff)
 	if strings.Contains(normal.SQL, "revoked") || strings.Contains(normal.SQL, "expiry") {
 		t.Fatalf("ordinary commit locks renewal fields: %s", normal.SQL)
 	}
 	r.AuditFault = ptr(int64(4))
-	fault := commitLeaseStatement(r, leaseMoney{})
+	fault := commitLeaseStatement(r, leaseMoney{}, cutoff)
 	if !strings.Contains(fault.SQL, "revoked = TRUE") || strings.Contains(fault.SQL, "expiry") {
 		t.Fatalf("audit fault must revoke atomically without touching expiry: %s", fault.SQL)
 	}
 	for _, statement := range []spanner.Statement{normal, fault} {
-		for _, guard := range []string{"commit_version = @read", "state != 'closed'", "gap_seq IS NULL", "boundary_seq = @applied"} {
+		for _, guard := range []string{"commit_version = @read", "state != 'closed'", "gap_seq IS NULL",
+			"granted_at IS NOT NULL AND granted_at > @cutoff", "boundary_seq = @applied"} {
 			if !strings.Contains(statement.SQL, guard) {
 				t.Errorf("commit lost guard %q", guard)
 			}

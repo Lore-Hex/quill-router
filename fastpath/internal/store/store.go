@@ -99,6 +99,10 @@ type Store struct {
 	// booksAt, nil but in a test, changes the time whose windows WriteSettles
 	// books a batch's key usage in (keyusage.go).
 	booksAt func(now time.Time) time.Time
+	// ageNow, nil but in a test, stands in for Spanner's CURRENT_TIMESTAMP()
+	// when Commit, StopForAge and Renew judge a lease's age against
+	// MaxLeaseAge.
+	ageNow func() time.Time
 	// insertDeadline, 0 in production (using InsertDeadline), overrides the
 	// transaction deadline of InsertLeasedAuthorization in a test.
 	insertDeadline time.Duration
