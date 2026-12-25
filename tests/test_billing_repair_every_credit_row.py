@@ -44,14 +44,15 @@ def _store() -> tuple[Any, Any, dict[Any, dict[str, Any]]]:
 
 @pytest.mark.parametrize("repair", REPAIRS)
 @pytest.mark.parametrize("other", [1, 3])
-@pytest.mark.parametrize("marks", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("credits", [-5_000_000, 0, 5_000_000])
+@pytest.mark.parametrize("marks", [(False, False), (True, False), (False, True), (True, True)])
 def test_a_repair_refuses_a_workspace_with_another_credit_row(
-    repair: Repair, other: int, marks: tuple[bool, bool]
+    repair: Repair, other: int, credits: int, marks: tuple[bool, bool]
 ) -> None:
-    """Whatever either row's mark is: the workspace may be in debt by the other."""
+    """Whatever the other row holds and whatever either is marked."""
     store, _db, rows = _store()
     rows[(WS, 0)]["in_debt"] = marks[0]
-    rows[(WS, other)] = _row(other, credits=-5_000_000, in_debt=marks[1])
+    rows[(WS, other)] = _row(other, credits=credits, in_debt=marks[1])
     before = copy.deepcopy(rows)
     for apply in (False, True):
         result = repair(store, WS, apply=apply)
@@ -64,11 +65,14 @@ def test_a_repair_refuses_a_workspace_with_another_credit_row(
 def test_a_repair_aborts_when_another_credit_row_comes_before_its_write(
     repair: Repair, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The write's own transaction reads the rows, so one that comes later still
+    makes it start again."""
     store, _db, rows = _store()
     run, before = store._run_in_transaction, copy.deepcopy(rows[(WS, 0)])
 
     def row_then_run(fn: Any) -> Any:
         rows[(WS, 1)] = _row(1, credits=-5_000_000, in_debt=True)
+        monkeypatch.setattr(store._database, "snapshot", _no_snapshot)
         return run(fn)
 
     monkeypatch.setattr(store, "_run_in_transaction", row_then_run)
@@ -78,14 +82,26 @@ def test_a_repair_aborts_when_another_credit_row_comes_before_its_write(
     assert rows[(WS, 0)] == before
 
 
-@pytest.mark.parametrize("repair", REPAIRS)
-def test_a_repair_goes_on_with_shard_0_alone(repair: Repair) -> None:
+def _no_snapshot(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("the write reads by a snapshot, which holds nothing")
+
+
+@pytest.mark.parametrize(("repair", "credits", "usage", "after", "in_debt"), [
+    pytest.param(repair_typed_reserved, 0, 0, (0, 0), False, id="reserved, nothing left"),
+    pytest.param(repair_typed_reserved, 99, 100, (0, 100), True, id="reserved, one short"),
+    pytest.param(repair_typed_usage, 950_000, 0, (700_000, 250_000), False, id="usage, nothing left"),
+    pytest.param(repair_typed_usage, 949_999, 0, (700_000, 250_000), True, id="usage, one short"),
+])
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_repair_of_shard_0_alone_marks_what_the_row_then_has(
+    repair: Repair, credits: int, usage: int, after: tuple[int, int], in_debt: bool, marked: bool
+) -> None:
     store, _db, rows = _store()
+    rows[(WS, 0)].update(total_credits=credits, total_usage=usage, in_debt=marked)
     result = repair(store, WS, apply=True)
     assert result.ready and result.applied, result.reasons
-    assert (rows[(WS, 0)]["reserved"], rows[(WS, 0)]["total_usage"]) == (
-        (0, 0) if repair is repair_typed_reserved else (700_000, 250_000)
-    )
+    row = rows[(WS, 0)]
+    assert ((row["reserved"], row["total_usage"]), row["in_debt"]) == (after, in_debt)
 
 
 @pytest.mark.parametrize("repair", REPAIRS)

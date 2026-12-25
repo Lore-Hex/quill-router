@@ -631,7 +631,10 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
     if not cb:
         res.reasons.append("no typed credit row")
     elif not one_row:
-        res.reasons.append("credit rows beside shard 0: consolidate before shard-zero repair")
+        res.reasons.append(
+            "credit rows beside shard 0 in the table: if one shard is configured, "
+            "find out where they come from before anything else"
+        )
     if int(nonzero_shard) != 0:
         res.reasons.append(f"{nonzero_shard} open holds on a nonzero shard — sharded ws not handled")
     res.ready = not res.reasons
@@ -653,8 +656,6 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
         credit = store._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
         if credit is not None and credit_shard_count(credit) != 1:
             return None
-        if not _one_credit_row(transaction, pt, workspace_id):
-            return None
         if int(list(transaction.execute_sql(
             nonzero_shard_sql, params={"ws": workspace_id}, param_types={"ws": pt.STRING},
         ))[0][0]) != 0:
@@ -670,6 +671,8 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
         ))
         if not credit_row:
             return None  # no shard-0 credit row — abort
+        if not _one_credit_row(transaction, pt, workspace_id):
+            return None
         oc = list(transaction.execute_sql(
             open_credit_sql, params={"ws": workspace_id}, param_types={"ws": pt.STRING},
         ))[0][0]
@@ -823,7 +826,10 @@ def repair_typed_usage(
     if not usage_row:
         res.reasons.append("no typed credit row")
     elif not one_row:
-        res.reasons.append("credit rows beside shard 0: consolidate before shard-zero repair")
+        res.reasons.append(
+            "credit rows beside shard 0 in the table: if one shard is configured, "
+            "find out where they come from before anything else"
+        )
     if int(open_holds) != 0:
         res.reasons.append(
             f"{open_holds} holds still open — drain them first, or their actuals "
@@ -898,8 +904,6 @@ def repair_typed_usage(
         credit = store._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
         if credit is not None and credit_shard_count(credit) != 1:
             return None
-        if not _one_credit_row(transaction, pt, workspace_id):
-            return None
         if int(list(transaction.execute_sql(
             open_holds_sql, params=ws_param, param_types=ws_type,
         ))[0][0]) != 0:
@@ -915,6 +919,8 @@ def repair_typed_usage(
         ))
         if not current:
             return None  # typed row vanished — never re-create it as a partial row
+        if not _one_credit_row(transaction, pt, workspace_id):
+            return None
         fresh_booked = int(list(transaction.execute_sql(
             _SETTLED_CREDIT_ACTUALS, params=ws_param, param_types=ws_type,
         ))[0][0]) + int(list(transaction.execute_sql(
