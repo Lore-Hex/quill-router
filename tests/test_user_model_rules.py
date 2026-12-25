@@ -230,6 +230,11 @@ async def test_malformed_urls_are_400_not_500(url: str) -> None:
     assert captured_sync.value.status_code == 400
 
 
+# Only a resolver that is broken so that nobody can release the lookup waits this
+# long; the test then fails instead of hanging. No passing run depends on it.
+HANG_GUARD_SECONDS = 120
+
+
 @pytest.mark.asyncio
 async def test_async_resolve_runs_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
@@ -252,7 +257,7 @@ async def test_async_resolve_runs_off_the_event_loop(
             # Would block the event loop; return fast so `loop_turned` fails.
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         loop.call_soon_threadsafe(in_worker.set)
-        release.wait()
+        release.wait(HANG_GUARD_SECONDS)
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
     monkeypatch.setattr(socket, "getaddrinfo", blocking_getaddrinfo)
@@ -305,7 +310,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
         entered.set()
         loop.call_soon_threadsafe(lookup_started.set)
         try:
-            release.wait()
+            release.wait(HANG_GUARD_SECONDS)
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         finally:
             exited.set()
