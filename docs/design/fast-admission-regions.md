@@ -204,13 +204,24 @@ has it.
    longer lists, which its owner alone can check. That one fails, and the
    gateway sends it again.
 6. **A node that cannot publish withdraws**, as one that cannot reach the
-   owners does today: its member row says so, and its health check fails, until
-   a publish succeeds. That covers each topic it needs. So the balancer and
-   Python both leave it. Python also takes an answer that says a publish failed
-   for a failure of that front door, and asks the next. It keeps its list of
-   front doors for up to 30 seconds. When a whole cell withdraws, a call in that
-   time can spend both its tries there, and is then answered as when two nodes
-   die today.
+   owners does today: its member row says so until a publish succeeds. Its
+   health check fails as well, for either reason. That covers the settle log and
+   the record topic, each by its own calls: a topic is lost once the calls of two
+   leases, or of two requests, have failed that both began after the last call
+   that was answered. A record that is refused for itself counts for neither. While a topic is lost the
+   node publishes a marked message to it every two seconds, which both
+   subscriptions acknowledge and hand to no one, and an answer brings it back.
+   So the balancer and Python both leave the node, and the others give its
+   shards to owners that can publish. Until they have, its own owner answers
+   what they send it that it has no room, and the node revokes no lease. Only a node with `-region-range` does so:
+   with one cell, a fault of the topics leaves every node, and the work has
+   nowhere else to go. The range is given only once every node of the cell has
+   a release with this rule: an older auditor or stager takes a marked message
+   for a record that it cannot place, and pages. Python also takes an answer that says a
+   publish failed for a failure of that front door, and asks the next. It keeps
+   its list of front doors for up to 30 seconds. When a whole cell withdraws, a
+   call in that time can spend both its tries there, and is then answered as
+   when two nodes die today.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the
