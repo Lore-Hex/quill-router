@@ -676,6 +676,11 @@ def test_the_deployed_pins_admit_every_workspace_but_the_reserved_list() -> None
     assert all(named.async_settle_pilot_allows(ws) for ws in overlap)
     assert not any(named.async_settle_pilot_allows(ws) for ws in (*sorted(reserved), *sorted(exclude),
                                                                   "ws-synthetic-anyone"))
+    # Each of the reserved list's is refused there, the former probe's among them.
+    for ws in sorted(reserved):
+        with pytest.raises(ValueError, match="1 TR_ASYNC_SETTLE_PILOT_WORKSPACES on neither"):
+            VECTORS.fixture_settings(async_settle_enabled=True, async_settle_protection=True,
+                                     async_settle_pilot_workspaces=",".join((*sorted(overlap), ws)), **common)
 
 
 def test_the_deployed_pins_publish_edge_tickets_for_every_admitted_workspace() -> None:

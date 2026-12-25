@@ -1097,8 +1097,10 @@ ENV_VARS=(
   # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
-  # The way back is this one pin: name the R3 pilot set again (the operator
-  # workspace and the probe's, as this line read before 2026-11-10).
+  # The way back is this one pin: name the operator workspace here again. The
+  # R3 pilot set, as this line read before 2026-11-10, had the probe's too. That
+  # one is on the reserved list below since 2026-12-25, and the settings refuse
+  # to start with it here.
   "TR_ASYNC_SETTLE_PILOT_WORKSPACES="
   # Async settle takes no request the fast path takes (G15 section 4.5). With
   # the pilot set empty the rule is per request: Python's own answer to an
