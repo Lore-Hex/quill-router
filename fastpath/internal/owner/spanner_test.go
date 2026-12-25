@@ -1053,11 +1053,43 @@ func TestAnOwnerWithNoOpenLeaseAsksForNoDebt(t *testing.T) {
 	}
 }
 
+// asksWithoutALock fails when a question about debt holds a lock while it waits
+// for its answer. A test that leaves a question open begins with it: with a lock
+// held it would stand at that mutex until the bubble's minute is over.
+func asksWithoutALock(t *testing.T) {
+	t.Helper()
+	f, sp := spannerFixture(t, 1000, nil)
+	synctest.Wait() // the fixture's own workers are at rest
+	sp.debtAnswer = make(chan struct{})
+	asked := make(chan struct{})
+	go func() {
+		defer close(asked)
+		f.owner.CloseInDebt(context.Background())
+	}()
+	synctest.Wait()
+	calls, held := len(sp.debtReadCalls()), []string{}
+	for name, mu := range map[string]*sync.Mutex{
+		"the owner's": &f.owner.mu, "the lease's": &f.lease.mu, "the renewals'": &f.owner.round, "the reaper's": &f.owner.reaping,
+	} {
+		if !mu.TryLock() {
+			held = append(held, name)
+			continue
+		}
+		mu.Unlock()
+	}
+	close(sp.debtAnswer)
+	<-asked
+	if calls != 1 || len(held) != 0 {
+		t.Fatalf("%d questions under way, want one, and it holds %v lock, want none", calls, held)
+	}
+}
+
 // TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile: the mark was read, then
 // cleared, and a new lease granted, before the answer came. The lease that the
 // question was about closes and the new one admits.
 func TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
 		f, sp := spannerFixture(t, 1000, nil)
 		key1, _ := inShards(t, f)
 		sp.mark("ws-1", true)
@@ -1090,6 +1122,7 @@ func TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile(t *testing.T) {
 func TestALateDebtAnswerClosesNothing(t *testing.T) {
 	for _, late := range []bool{true, false} {
 		bubble.Test(t, func(t *testing.T) {
+			asksWithoutALock(t)
 			logged := &lines{}
 			f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.RenewEvery, c.Logf = 7*time.Second, logged.logf })
 			key1, _ := inShards(t, f)
@@ -1167,6 +1200,36 @@ func everyFiveSeconds(c *Config) {
 	c.Logf = func(string, ...any) {}
 }
 
+// TestTheDebtQuestionsGoByTheRenewalsTime: one as each such time is over.
+func TestTheDebtQuestionsGoByTheRenewalsTime(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds, func(c *Config) { c.RenewEvery = 7 * time.Second })
+		ctx, cancel := context.WithCancel(context.Background())
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			f.owner.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-ran
+		}()
+		synctest.Wait()
+		for i := range 3 {
+			time.Sleep(7*time.Second - 1)
+			synctest.Wait()
+			if calls := sp.debtReadCalls(); len(calls) != i {
+				t.Fatalf("%d questions just before round %d, want %d", len(calls), i+1, i)
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			if calls := sp.debtReadCalls(); len(calls) != i+1 {
+				t.Fatalf("%d questions at round %d, want %d", len(calls), i+1, i+1)
+			}
+		}
+	})
+}
+
 // TestNothingWaitsForADebtAnswer: while no question is answered the leases are
 // renewed and admit long past the expiry they came with, and the first answer
 // closes the lease. A question that its deadline ends gives way to the next;
@@ -1174,6 +1237,7 @@ func everyFiveSeconds(c *Config) {
 func TestNothingWaitsForADebtAnswer(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		bubble.Test(t, func(t *testing.T) {
+			asksWithoutALock(t)
 			f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
 			key1, key2 := inShards(t, f)
 			sp.mark("ws-1", true)
@@ -1235,6 +1299,7 @@ func stick(sp *fakeSpanner) (end func()) {
 // beside a question that never ends.
 func TestTheReaperWaitsForNoDebtAnswer(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
 		f, sp, _ := adoptFixture(t, everyFiveSeconds)
 		var holds []string
 		var due []time.Time
@@ -1270,6 +1335,7 @@ func TestTheReaperWaitsForNoDebtAnswer(t *testing.T) {
 // context ended has.
 func TestRunEndsWithItsDebtQuestion(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
 		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
 		sp.debtAnswer = make(chan struct{})
 		end := stick(sp)
@@ -1327,12 +1393,12 @@ func TestDebtClosesALeaseWhoseRenewalsFail(t *testing.T) {
 // has ended, and nothing is logged of it.
 func TestStoppingEndsADebtQuestion(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
 		logged := &lines{}
 		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
 		sp.debtAnswer = make(chan struct{})
 		end := stick(sp)
 		defer end()
-		synctest.Wait() // the fixture's own workers are at rest
 		asked := make(chan struct{})
 		go func() {
 			defer close(asked)
@@ -1341,14 +1407,6 @@ func TestStoppingEndsADebtQuestion(t *testing.T) {
 		synctest.Wait()
 		if calls := sp.debtReadCalls(); len(calls) != 1 {
 			t.Fatalf("the questions: %v, want one under way", calls)
-		}
-		for name, mu := range map[string]*sync.Mutex{"owner": &f.owner.mu, "lease": &f.lease.mu} {
-			if !mu.TryLock() {
-				close(sp.debtAnswer)
-				<-asked
-				t.Fatalf("a question holds the %s's lock", name)
-			}
-			mu.Unlock()
 		}
 		began := time.Now()
 		stopped := make(chan struct{})

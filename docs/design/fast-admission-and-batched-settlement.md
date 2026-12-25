@@ -618,7 +618,8 @@ lease's expiry minus a skew allowance.
    most `HOLD_OUTPUT_TOKENS`, 16,384, output tokens). They are what Python
    computes today, so a hold is the same amount on both paths (§4.13).
 3. At the owner, check the workspace's state from a cache with a short maximum
-   age (pause, trust, debt, revocation). Then hold r against the lease; e
+   age (pause, trust, revocation), and that the lease still admits, which debt
+   ends (§4.7). Then hold r against the lease; e
    is the ceiling the rows carry and Python's Stage D heartbeat cuts a
    stream at. The owner's heartbeat bounds a running charge by the lease's
    hold, r, so a stream admitted under a lease would be cut at r: both
@@ -2088,9 +2089,11 @@ Each has a production check.
 **The windows Target 4 allows:**
 
 - the time to an owner's next answer about debt (§4.7);
-- the state cache's maximum age, for a workspace turned off. A pause, a
-  revocation or a trust downgrade has the time until the enabler's next run
-  before that, a quarter of an hour at most while it runs on its schedule
+- the state cache's maximum age, for a workspace turned off. Before that, a
+  pause, a revocation or a trust downgrade has the time until the enabler turns
+  the workspace off: mostly its next run, which its schedule has every quarter of
+  an hour. Where one run would turn off too many workspaces for facts like the
+  trust downgrade, its guard turns off none of those and waits for an operator
   (`fast-admission-widening.md`);
 - a clock wrong, or stepped, by more than the skew allowance, which could let
   an owner admit or decide after its lease drains;
