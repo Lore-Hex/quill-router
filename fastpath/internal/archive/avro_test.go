@@ -381,6 +381,31 @@ func TestDecodeValidFiles(t *testing.T) {
 	}
 }
 
+// brokenAfter gives data, and then err in place of the end.
+type brokenAfter struct {
+	data io.Reader
+	err  error
+}
+
+func (b brokenAfter) Read(p []byte) (int, error) {
+	n, err := b.data.Read(p)
+	if err == io.EOF { //nolint:errorlint // bytes.Reader's own
+		return n, b.err
+	}
+	return n, err
+}
+
+// A reader that fails between two blocks has not reached the file's end, also
+// when its error wraps io.EOF.
+func TestDecodeReaderFailsBetweenBlocks(t *testing.T) {
+	broken := errors.New("stream broken")
+	raw := encodeFile(t, defaultEncodeOpts(), [][]Message{sampleMessages()[:1]})
+	got, err := DecodeAll(brokenAfter{bytes.NewReader(raw), errors.Join(io.EOF, broken)})
+	if !errors.Is(err, broken) {
+		t.Fatalf("DecodeAll: %d messages and %v, want the reader's error", len(got), err)
+	}
+}
+
 func TestDecodeRefusals(t *testing.T) {
 	oneMsg := sampleMessages()[:1]
 	oneMsgBody := encodeMessage(oneMsg[0], false, false)

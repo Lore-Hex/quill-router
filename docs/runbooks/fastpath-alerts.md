@@ -922,10 +922,12 @@ applies them by the auditor's own rules, and stores the lease's end
 (`docs/design/fast-admission-and-batched-settlement.md`, section 4.8). The
 auditors then close the lease as any other.
 
-**Who runs it.** A person, with a login that may read the archive's bucket, the
-subscription's metric in Cloud Monitoring and the database. The nodes' account
-may read neither of the first two, on purpose. Use the `fastpathctl` of the
-release that the nodes run.
+**Who runs it.** A person, with a login that may read the archive's bucket and
+the subscription's metric in Cloud Monitoring, and read and write the database
+(`roles/spanner.databaseUser`). One that can only read it gets as far as the
+question, and fails at the first write. The nodes' account may read neither the
+bucket nor the metric, on purpose. Use the `fastpathctl` of the release that the
+nodes run.
 
 1. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
@@ -936,22 +938,29 @@ release that the nodes run.
 3. Run it. The limit covers the reading and your answer:
 
    ```bash
-   ./fastpathctl -database "$DB" -timeout 30m refill WORKSPACE LEASE
+   ./fastpathctl -database "$DB" -timeout 60m refill WORKSPACE LEASE
    ```
 
 4. It reads, writes nothing yet, and asks you to confirm two things for a time
    that it prints. Establish both before you type `yes`:
    - **Nobody changed the settle log's topic or its archive subscription.** The
      audit logs have each change, and each seek. They keep a seek for 30 days, so
-     for an older lease the answer is no. A login needs the role Private Logs
-     Viewer to see seeks. This prints a line if yours does, since each Terraform
-     run reads the topic. If it prints nothing, the answer is no:
+     for an older lease the answer is no. An entry can also arrive late, and a
+     login needs the role Private Logs Viewer to see a seek. So make an entry of
+     your own first, now that the question is on the screen, and repeat the second
+     command until it prints a time after the first one's. If it never does, the
+     answer is no:
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=30d --limit=1 --format='value(timestamp,protoPayload.methodName)'
+     gcloud pubsub topics get-iam-policy settle-log --project=quill-cloud-proxy
      ```
 
-     Then this must print nothing for the time of the question:
+     ```bash
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
+     ```
+
+     Wait ten minutes more for what arrives out of order. Then this must print
+     nothing for the time of the question:
 
      ```bash
      gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
@@ -964,8 +973,10 @@ release that the nodes run.
      `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
      that time. The first of these gives the rule and since when it holds, which
      has to be 35 days (3024000 seconds) and before the grant. The second prints
-     nothing if nobody changed the bucket since. (The command itself refuses a
-     file that the bucket holds only as an old version.)
+     nothing if nobody changed the bucket since. The command itself
+     refuses a file that the bucket holds only as an old version. A file that goes
+     after it was listed does no harm: the command reads the version that it
+     listed, or fails.
 
      ```bash
      gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy)'

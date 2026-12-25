@@ -459,6 +459,10 @@ func Sample(ctx context.Context, client *monitoring.MetricClient, project, subsc
 			return time.Time{}, 0, fmt.Errorf("%w: incomplete monitoring answer for %s: %s",
 				ErrSampleMissing, subscription, resp.GetExecutionErrors()[0].GetMessage())
 		}
+		if resp, ok := it.Response.(*monitoringpb.ListTimeSeriesResponse); ok && resp.GetUnit() != "" && resp.GetUnit() != "s" {
+			return time.Time{}, 0, fmt.Errorf("%w: the points for %s are in %q, want seconds",
+				ErrSampleMissing, subscription, resp.GetUnit())
+		}
 		seriesCount += len(page)
 		if seriesCount > 1 {
 			return time.Time{}, 0, fmt.Errorf("%w: saw %d series for %s, want 1",
@@ -489,7 +493,7 @@ func Sample(ctx context.Context, client *monitoring.MetricClient, project, subsc
 						ErrSampleMissing, subscription, v.Int64Value)
 				}
 				end := endPB.AsTime().UTC()
-				if end.After(now) || end.Before(now.Add(-SampleWindow)) {
+				if end.After(now) || !end.After(now.Add(-SampleWindow)) {
 					return time.Time{}, 0, fmt.Errorf("%w: point for %s is of %s, outside the %v before %s", ErrSampleMissing,
 						subscription, end.Format(time.RFC3339Nano), SampleWindow, now.UTC().Format(time.RFC3339Nano))
 				}

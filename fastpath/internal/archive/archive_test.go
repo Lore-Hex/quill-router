@@ -868,6 +868,7 @@ func TestSampleNewestPointAndZeroValue(t *testing.T) {
 				Resource: archiveSubscription("my-proj", "settle-log-archive"),
 				Points:   []*monitoringpb.Point{intPoint(tOld, 45), intPoint(tNew, 12), intPoint(tMid, 30)},
 			}},
+			Unit: "s",
 		}},
 	}
 	client := serveMetric(t, srv)
@@ -930,7 +931,7 @@ func TestSampleRefusals(t *testing.T) {
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
 				TimeSeries: []*monitoringpb.TimeSeries{
 					series(intPoint(t1, 5)),
-					series(intPoint(t1, 6)),
+					series(intPoint(t1.Add(time.Second), 6)),
 				},
 			}},
 			wantMissing: true,
@@ -943,15 +944,23 @@ func TestSampleRefusals(t *testing.T) {
 					TimeSeries:    []*monitoringpb.TimeSeries{series(intPoint(t1, 5))},
 				},
 				{
-					TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 6))},
+					TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1.Add(time.Second), 6))},
 				},
 			},
 			wantMissing: true,
 		},
 		{
-			name: "a point from before the window",
+			name: "a point at the start of the window, which is not in it",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(now.Add(-SampleWindow-time.Second), 0))},
+				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(now.Add(-SampleWindow), 0))},
+			}},
+			wantMissing: true,
+		},
+		{
+			name: "points in minutes",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{
+				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 7))},
+				Unit:       "min",
 			}},
 			wantMissing: true,
 		},

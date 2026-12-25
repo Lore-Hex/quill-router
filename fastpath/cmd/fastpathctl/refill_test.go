@@ -131,6 +131,20 @@ type memArchiveBucket struct {
 	objects     map[string][]byte
 	missingOpen map[string]bool
 	onList      func(prefix, startOffset, endOffset string)
+	onClose     func()
+}
+
+// closing calls onClose when a reader of it is closed.
+type closing struct {
+	io.Reader
+	onClose func()
+}
+
+func (c closing) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
 }
 
 func (b *memArchiveBucket) List(_ context.Context, prefix, startOffset, endOffset string) ([]archive.Object, error) {
@@ -165,7 +179,7 @@ func (b *memArchiveBucket) Open(_ context.Context, obj archive.Object) (io.ReadC
 	if !ok {
 		return nil, fmt.Errorf("object %s not found", obj.Name)
 	}
-	return io.NopCloser(bytes.NewReader(data)), nil
+	return closing{bytes.NewReader(data), b.onClose}, nil
 }
 
 type refillFixture struct {
@@ -420,10 +434,23 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		gotPrefix = prefix
 		order = append(order, "list")
 	}
+	// The clock moves a second when each of the two files has been read, so the
+	// end of the reading is right only if it is taken after the second.
+	startedAt := f.readEndAt.Add(-2 * time.Second)
+	clock := startedAt
+	f.bucket.onClose = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		clock = clock.Add(time.Second)
+	}
 
 	var stderr, stdout bytes.Buffer
 	env := runEnv{
-		now:    func() time.Time { return f.readEndAt },
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return clock
+		},
 		getenv: func(string) string { return "" },
 		in:     strings.NewReader("yes\n"),
 		errOut: &stderr,
@@ -456,7 +483,7 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 	}
 	if gotProject != "test-proj" || gotSubscription != "settle-log-archive" ||
 		gotBucketName != "tr-fastpath-archive-settle-log-test-proj" || gotPrefix != "settle-log/" ||
-		!gotNow.Equal(f.readEndAt) {
+		!gotNow.Equal(startedAt) {
 		t.Fatalf("targets = (%q, %q, %q, %q) at %s", gotProject, gotSubscription, gotBucketName, gotPrefix, gotNow)
 	}
 
@@ -485,7 +512,7 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		"5 for this lease",
 		f.grantedAt.Format(time.RFC3339Nano),
 		f.sampledAt.Format(time.RFC3339Nano),
-		f.readEndAt.Format(time.RFC3339Nano),
+		"Reading ended at: " + f.readEndAt.Format(time.RFC3339Nano),
 		"nobody changed the settle log's topic or its archive subscription",
 		"nobody deleted or replaced an object of the archive",
 	} {
@@ -842,12 +869,15 @@ func TestRefillTimeoutCoversOperatorAnswer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// The flag's limit has to reach the refill itself: its first call has it.
+	var deadline time.Time
 	env := runEnv{
 		now:    func() time.Time { return f.readEndAt },
 		getenv: func(string) string { return "" },
 		in:     pr,
 		errOut: errOut,
-		sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
+		sampleMetric: func(ctx context.Context, _, _ string, _ time.Time) (time.Time, time.Duration, error) {
+			deadline, _ = ctx.Deadline()
 			return f.sampledAt, 30 * time.Second, nil
 		},
 		openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -861,6 +891,7 @@ func TestRefillTimeoutCoversOperatorAnswer(t *testing.T) {
 		err  error
 	}
 	done := make(chan outcome, 1)
+	before := time.Now()
 	go func() {
 		var stdout bytes.Buffer
 		code, err := env.run(ctx, []string{"-database", refillTestDB, "-timeout", "10m", "refill", f.ws, f.ref.LeaseID}, &stdout, open)
@@ -873,6 +904,9 @@ func TestRefillTimeoutCoversOperatorAnswer(t *testing.T) {
 	case <-prompted:
 	case got := <-done:
 		t.Fatalf("command returned before the operator answered: %+v", got)
+	}
+	if after := time.Now(); deadline.Before(before.Add(10*time.Minute)) || deadline.After(after.Add(10*time.Minute)) {
+		t.Fatalf("the refill's limit is %v, want ten minutes after a time from %v to %v", deadline, before, after)
 	}
 	cancel()
 

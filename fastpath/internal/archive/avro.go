@@ -158,7 +158,7 @@ func DecodeAll(r io.Reader) ([]Message, error) {
 // caller takes a cut file for a complete one.
 func (d *Decoder) loadBlock() error {
 	count, err := readLong(d.br)
-	if errors.Is(err, io.EOF) {
+	if err == io.EOF { //nolint:errorlint // a wrapped one is a reader's fault, and not the file's end
 		return io.EOF
 	}
 	if err != nil {
