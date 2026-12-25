@@ -6250,8 +6250,8 @@ pin revert (below).
     the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
-    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
-    in the unfiltered cross-node query (b)). A successful commit can pass
+    `record_of_other_region`, `unreadable_pending_work`, `fleet_audit_fault`, or
+    `other`, including alerts in the unfiltered cross-node query (b)). A successful commit can pass
     `acceptCommitResults` and supply valid `CommitStats` while publishing
     `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
     dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,

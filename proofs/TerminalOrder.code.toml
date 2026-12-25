@@ -471,8 +471,8 @@ emulator = true
 action = "MarkDraining"
 text = '''/\ lease = "open"'''
 file = "fastpath/internal/store/lease.go"
-old = '''		       WHERE state = 'open' AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
-new = '''		       WHERE expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+old = '''		       WHERE state = 'open' AND region = @region AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+new = '''		       WHERE region = @region AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
 test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
 emulator = true
 

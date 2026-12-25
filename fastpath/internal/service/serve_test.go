@@ -1214,11 +1214,11 @@ type observedTickStore struct {
 	rounds chan time.Time
 }
 
-func (o *observedTickStore) ScanExpired(ctx context.Context, now time.Time, limit int) ([]store.Expired, time.Time, error) {
+func (o *observedTickStore) ScanExpired(ctx context.Context, region string, now time.Time, limit int) ([]store.Expired, time.Time, error) {
 	o.mu.Lock()
 	o.lastAt = now
 	o.mu.Unlock()
-	return o.TickStore.ScanExpired(ctx, now, limit)
+	return o.TickStore.ScanExpired(ctx, region, now, limit)
 }
 
 func (o *observedTickStore) ScanDraining(ctx context.Context, region string, after store.LeaseRef, limit int) ([]store.LeaseRef, error) {
