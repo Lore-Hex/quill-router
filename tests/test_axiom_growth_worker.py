@@ -470,6 +470,17 @@ def test_backlog_and_retention_fail_closed():
         cycle(original, io, NOW)
 
 
+def test_the_keys_page_is_named_as_a_landing_and_nowhere_else():
+    row = event(landing_path='/console/api-keys', first_landing_path='/console/api-keys',
+                signup_path='/console/api-keys')
+    assert row['landing_path'] == row['first_landing_path'] == '/console/api-keys'
+    assert row['signup_path'] == '(account flow)'
+    [journey] = m.build_journeys([row], [], NOW)
+    assert {journey[f] for f in ('landing_path', 'first_landing_path', 'last_tagged_landing')} == {'/console/api-keys'}
+    for private in ('/console', '/console/api-keys/management', '/console/api-keys?email=x@y.com'):
+        assert event(landing_path=private)['landing_path'] == '(account flow)'
+
+
 def test_raw_content_and_identifiers_never_survive_projection():
     row = event(prompt='private', output='private', body={'text': 'private'},
                 email='x@example.com', workspace_id='real-id',

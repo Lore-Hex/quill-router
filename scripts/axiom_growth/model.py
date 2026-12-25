@@ -205,14 +205,14 @@ def project_event(
         value = row.get(field)
         if field == "landing_path":
             # Dynamic paths can contain account IDs, e-mails, or secrets.
-            output[field] = safe_path(value, exchange=exchange)
+            output[field] = safe_landing(value, exchange=exchange)
         else:
             output[field] = safe_label(value)
     for field in IDENTITY_FIELDS:
         if HASH.fullmatch(str(row.get(field, ""))):
             output[field] = row[field]
     for field in FIRST_FIELDS:
-        output[field] = safe_path(row.get(field)) if field.endswith("path") else safe_label(row.get(field))
+        output[field] = safe_landing(row.get(field)) if field.endswith("path") else safe_label(row.get(field))
     if row.get("signup_path"):
         # The page a sign-up started on; present on signup_completed rows only.
         output["signup_path"] = safe_path(row["signup_path"])
@@ -352,6 +352,11 @@ def date(value):
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def safe_landing(value, exchange=False):
+    # Apps link straight to the keys page, so as a landing it keeps its own name.
+    return value if value == '/console/api-keys' else safe_path(value, exchange)
 
 
 def safe_path(value, exchange=False):
@@ -519,7 +524,7 @@ def build_journeys(events, daily, end):
             'utm_medium':acquisition.get('utm_medium') or '(unknown)',
             'utm_campaign':acquisition.get('utm_campaign') or '',
             'creative_id':acquisition.get('creative_id') or '',
-            'landing_path':safe_path(acquisition.get('landing_path')),
+            'landing_path':safe_landing(acquisition.get('landing_path')),
             'first_source':first_source,
             'first_utm_source':first_source,
             'first_utm_medium':acquisition.get('first_utm_medium') or first.get('utm_medium') or '',
@@ -528,10 +533,10 @@ def build_journeys(events, daily, end):
             'experiment_id':acquisition.get('first_experiment_id') or next((r.get('experiment_id') for r in observed if r.get('experiment_id')), ''),
             'experiment_cell_id':acquisition.get('first_experiment_cell_id') or next((r.get('experiment_cell_id') for r in observed if r.get('experiment_cell_id')), ''),
             'first_medium':acquisition.get('first_utm_medium') or first.get('utm_medium') or '(unknown)',
-            'first_landing_path':safe_path(first_path),
+            'first_landing_path':safe_landing(first_path),
             'first_touch_basis':touch_basis,
             'last_source':canonical_source(observed[-1].get('utm_source'), observed[-1].get('referrer_domain')),
-            'last_tagged_landing':safe_path(observed[-1].get('landing_path')),
+            'last_tagged_landing':safe_landing(observed[-1].get('landing_path')),
             'referrer_domain':domain(acquisition.get('referrer_domain')),
             'first_referrer_domain':referrer, 'first_referrer_host':referrer,
             'exchange_market':next((r['exchange_market'] for r in (acquisition, *observed) if r.get('exchange_market')), ''),

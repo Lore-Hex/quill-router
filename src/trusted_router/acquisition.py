@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Request, Response
 
 from trusted_router.ai_referrals import ai_referral_platform
+from trusted_router.auth import SESSION_COOKIE_NAME
 from trusted_router.config import Settings
 from trusted_router.exchange_analytics import EXCHANGE_MARKET_SLUGS, HOST_RE, PAGE_RE, market_for
 from trusted_router.google_ads_conversions import encrypt_google_ads_click_id
@@ -57,6 +58,10 @@ _RAW_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid", "twclid")
 # Sign-in starts the exchange sites link to directly. Only a tagged visit is
 # captured; every other /auth request stays excluded.
 _TAGGED_SIGN_IN_PATHS = frozenset({"/auth/google/login", "/auth/github/login"})
+# Apps link people straight to the keys page. Signed out, it redirects to the
+# home page, which would otherwise be recorded as where they landed. /console
+# redirects to the keys page, so it is recorded as itself.
+_CONSOLE_ENTRY_PATHS = frozenset({"/console", "/console/api-keys"})
 _GOOGLE_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid")
 _CLICK_FINGERPRINT_FIELDS = tuple(f"{name}_fingerprint" for name in _RAW_CLICK_ID_FIELDS)
 _AUTOMATED_USER_AGENT_TOKENS = (
@@ -134,8 +139,9 @@ def prepare_request_attribution(
     now = iso_now()
     if context is None:
         anonymous_id = uuid.uuid4().hex
-        if (request.url.path == '/' and not _has_explicit_campaign_touch(request)
-                and 'tr_exp' not in request.query_params and 'tr_cell' not in request.query_params):
+        # Console entries reach the home page next, so they stay in the experiment.
+        if ((request.url.path == '/' or request.url.path in _CONSOLE_ENTRY_PATHS)
+                and not _has_explicit_campaign_touch(request)):
             touch['experiment_id'] = ONBOARDING_EXPERIMENT_ID
             touch['experiment_cell_id'] = assigned_onboarding_cell(anonymous_id)
         context = AttributionContext(
@@ -147,7 +153,9 @@ def prepare_request_attribution(
             google_click_id=google_click_id,
         )
         changed = True
-    elif _has_explicit_campaign_touch(request) or ai_referral_platform(_external_referer_host(request)):
+    elif _has_explicit_campaign_touch(request) or (
+        ai_referral_platform(_external_referer_host(request)) and not _is_console_sign_in_redirect(request, context)
+    ):
         first_touch = dict(context.first_touch)
         # The experiment redirect happens after the first landing. Freeze its
         # first actual assignment while retaining the original acquisition touch.
@@ -1073,6 +1081,9 @@ def _should_capture_request(request: Request) -> bool:
         # sign-in provider with campaign tags; keep that touch instead of
         # counting the sign-up as direct.
         return True
+    if path in _CONSOLE_ENTRY_PATHS:
+        # Only an arrival: not a signed-in visit, nor a click from our own pages.
+        return SESSION_COOKIE_NAME not in request.cookies and same_site_referer_path(request) is None
     excluded = (
         "/auth",
         "/console",
@@ -1085,6 +1096,15 @@ def _should_capture_request(request: Request) -> bool:
     if path.startswith(excluded) or path.endswith("_oauth_callback"):
         return False
     return True
+
+
+def _is_console_sign_in_redirect(request: Request, context: AttributionContext) -> bool:
+    """The home page reached by a console entry's redirect, which keeps the original referrer."""
+    return (
+        request.url.path == "/"
+        and request.query_params.get("reason") == "signin"
+        and context.last_touch.get("landing_path") in _CONSOLE_ENTRY_PATHS
+    )
 
 
 def acquisition_request_is_automated(request: Request) -> bool:
