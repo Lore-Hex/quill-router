@@ -7,7 +7,7 @@ from datetime import date
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
-from tests.provider_holds import assert_still_served
+from tests.provider_holds import assert_provider_still_serves
 from trusted_router import provider_precision
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_to_openrouter_shape
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -90,7 +90,7 @@ def test_reviewed_route_is_still_served(record) -> None:
     if provider_model_retired(record.provider, record.model_id, record.upstream_id):
         assert _endpoint(record.provider, record.model_id) is None
     else:
-        assert_still_served(f"{record.model_id}@{record.provider}/prepaid")
+        assert_provider_still_serves(record.model_id, record.provider)
 
 
 def test_provider_and_weight_precision_are_not_inferred_from_model_name_or_tee() -> None:

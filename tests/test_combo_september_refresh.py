@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.provider_holds import assert_still_served
+from tests.provider_holds import assert_still_served, committed_rows
 from trusted_router.catalog import (
     MODELS,
     endpoints_for_model,
@@ -70,3 +70,6 @@ def test_retained_panel_members_have_a_million_token_route(model_id: str, provid
     windows = {ep.provider: ep.context_length or 0 for ep in endpoints_for_model(model_id) if ep.usage_type == "Credits"}
     for provider in hosts:
         assert windows[provider] >= 1_000_000, f"{model_id} at {provider} takes only {windows[provider]} tokens"
+        # The catalog fills a window the host no longer states with the model's own.
+        stated = [row.get("context_length") or 0 for row in committed_rows(provider, model_id)]
+        assert stated and min(stated) >= 1_000_000, f"{provider} states {stated} tokens for {model_id}"

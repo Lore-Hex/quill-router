@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from tests import provider_holds
-from tests.provider_holds import assert_still_served, why_dark
+from tests.provider_holds import assert_provider_still_serves, assert_still_served, why_dark
 from trusted_router import catalog
 
 NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
@@ -137,6 +137,25 @@ def test_a_hold_explains_a_byok_route_only_where_the_providers_file_decides(monk
     row["now"] = DELISTED  # the provider has no such model for anybody
     with pytest.warns(UserWarning):
         assert not assert_still_served("vendor/model@host/byok")
+
+
+def test_a_hold_on_the_prepaid_route_does_not_hide_a_lost_byok_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    held = _held(1) | {"unserved_held_at": datetime.now(UTC).isoformat()}
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [held])
+    both, prepaid_only = SimpleNamespace(supports_byok=True), SimpleNamespace(supports_byok=False)
+    monkeypatch.setattr(catalog, "PROVIDERS", {"host": both, "shop": prepaid_only})
+    byok = SimpleNamespace(id="vendor/model@host/byok", usage_type="BYOK")
+
+    monkeypatch.setattr(catalog, "endpoints_for_model", lambda _: [byok])
+    with pytest.warns(UserWarning):
+        assert not assert_provider_still_serves("vendor/model", "host")
+    monkeypatch.setattr(catalog, "endpoints_for_model", lambda _: [])
+    with pytest.warns(UserWarning), pytest.raises(AssertionError, match="host/byok is not served"):
+        assert_provider_still_serves("vendor/model", "host")
+    with pytest.warns(UserWarning):
+        assert not assert_provider_still_serves("vendor/model", "shop")
+    _serve(monkeypatch, "Credits")
+    assert assert_provider_still_serves("vendor/model", "host")
 
 
 @pytest.mark.parametrize("name", ["vendor/model@host", "vendor/model@host/prepaidd", "vendor/model", "@host/prepaid"])

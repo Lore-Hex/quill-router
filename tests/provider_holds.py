@@ -210,3 +210,16 @@ def assert_still_served(endpoint_id: str) -> bool:
     assert reason, f"{endpoint_id} is not served, and the refresh recorded no reason that still holds"
     warnings.warn(f"{endpoint_id} is not served: {reason}", stacklevel=2)
     return False
+
+
+def assert_provider_still_serves(model_id: str, provider: str) -> bool:
+    """The same for a test that wants the model at the provider, paid either
+    way. A hold explains only the prepaid route: the one with the customer's own
+    key stays up during it, so where the provider takes such keys, that one must
+    be there or have a reason of its own. For models the provider sells both ways."""
+    from trusted_router.catalog import PROVIDERS
+
+    served = assert_still_served(f"{model_id}@{provider}/prepaid")
+    if not served and PROVIDERS[provider].supports_byok:
+        assert_still_served(f"{model_id}@{provider}/byok")
+    return served

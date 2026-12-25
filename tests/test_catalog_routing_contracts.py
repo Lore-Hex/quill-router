@@ -21,7 +21,7 @@ from tests.pinned_manifests import (
     PARASAIL_QWEN_3_5_397B,
     build_manifest_rows,
 )
-from tests.provider_holds import assert_still_served
+from tests.provider_holds import assert_provider_still_serves, assert_still_served
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.catalog import (
     ADVISOR_CATALOG_MODEL_ORDERS,
@@ -3193,7 +3193,7 @@ def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
         "z-ai/glm-5-turbo",
     }
     for model_id in sorted((_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted):
-        assert_still_served(f"{model_id}@venice/prepaid")
+        assert_provider_still_serves(model_id, "venice")
 
 
 @pytest.mark.provider_health
