@@ -387,7 +387,7 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
         assert endpoint_zero_data_retention_scope(ep) == "trustedrouter_prepaid"
         assert endpoint_stores_content(ep) is False
         assert ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
-        assert ep.catalog_is_current(at=datetime(2026, 12, 28, 7, 58, 59, tzinfo=UTC))
+        assert ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT - timedelta(seconds=1))
         assert not ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
         model_shape = model_to_openrouter_shape(model)
         assert "temperature" not in model_shape["supported_parameters"]
@@ -410,7 +410,7 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
     assert endpoint_privacy_tier(snap_ep) == PRIVACY_TIER_ZERO_RETENTION
     assert endpoint_zero_data_retention_scope(snap_ep) == "trustedrouter_prepaid"
     assert snap_ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
-    assert snap_ep.catalog_is_current(at=datetime(2026, 12, 28, 7, 58, 59, tzinfo=UTC))
+    assert snap_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT - timedelta(seconds=1))
     assert not snap_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
 
     # Routing eligibility for min_privacy filters and trustedrouter/zdr.
