@@ -387,12 +387,19 @@ def assert_no_shell_variables(statement: str, location: str) -> None:
 VIEW_FILES = ("ops/welcome/infra/welcome.sql",)
 
 
+_SQL_LITERAL_OR_COMMENT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|--[^\n]*|\#[^\n]*|/\*.*?\*/""", re.S)
+
+
+def without_comments(text: str) -> str:
+    return _SQL_LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0][0] in "'\"" else " ", text)
+
+
 def view_file_ddl(text: str) -> list[str]:
     """The views of such a file. Its grants are not in the metadata the audit reads."""
-    statements = [part.strip() for part in text.split(";") if part.strip()]
+    statements = [part.strip() for part in without_comments(text).split(";") if part.strip()]
     for statement in statements:
         # A lost semicolon would hide a statement in the one before it.
-        whole = len(re.findall(r"^\s*(?:CREATE|GRANT|DROP|ALTER)\b", statement, flags=re.I | re.M)) == 1
+        whole = len(re.findall(r"\b(?:CREATE|GRANT|DROP|ALTER)\b", _SQL_LITERAL_OR_COMMENT.sub("''", statement), flags=re.I)) == 1
         assert whole and (
             re.match(r"CREATE VIEW \w+ SQL SECURITY DEFINER AS\s", statement)
             or re.fullmatch(r"GRANT SELECT ON VIEW \w+(?:,\s*\w+)* TO ROLE \w+", statement)
