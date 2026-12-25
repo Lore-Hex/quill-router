@@ -1326,8 +1326,9 @@ that note exactly (any later failure or other park writes a different one),
 created at most three hours and one park ago, and due at most five minutes
 ahead: the limits within which the drain parks such a row. A row parked for
 longer, due before it was written, or with no due time keeps its creation age,
-and past three hours the drain stops parking the row and spends its attempts,
-so it counts again, toward `dead`. For admission, the publisher reads these rows only when
+and past three hours the drain parks the row under another note, `fast path
+undecided for over three hours`, so it counts again. It spends no attempt then
+either. For admission, the publisher reads these rows only when
 the p95 is over the 5-second admission limit without them (so a healthy drain
 pays nothing), in
 the same snapshot as the covering read, and only when that read was not cut

@@ -27,6 +27,7 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -149,6 +150,10 @@ func run() error {
 		"write the rows of the leased settles whose authorization is marked, with the pending work "+
 			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
 			"off leaves every settle's to Python, and is right only while no open authorization is marked")
+	flag.IntVar(&cfg.Pending.Workers, "pending-workers", auditor.DefaultPendingWorkers,
+		"how many leases' pending work the auditor works at once, 1 to 64")
+	flag.IntVar(&cfg.MaxOutstanding, "max-outstanding", cfg.MaxOutstanding,
+		"how many messages each of the auditor's subscriptions has out at once, 1 to 10000")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
@@ -295,7 +300,16 @@ func parsed(args []string, cfg service.Config) error {
 	if err := service.CheckMoney(cfg); err != nil {
 		return err
 	}
-	return service.CheckSpanner(cfg)
+	if err := service.CheckSpanner(cfg); err != nil {
+		return err
+	}
+	if n := cfg.Pending.Workers; n < 1 || n > 64 {
+		return fmt.Errorf("-pending-workers is 1 to 64, not %d", n)
+	}
+	if n := cfg.MaxOutstanding; n < 1 || n > 10000 {
+		return fmt.Errorf("-max-outstanding is 1 to 10000, not %d", n)
+	}
+	return nil
 }
 
 // newSpannerClient and spannerOptions make the node's Spanner client; tests

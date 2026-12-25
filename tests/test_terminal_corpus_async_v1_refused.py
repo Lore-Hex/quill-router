@@ -2169,7 +2169,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_leased_undecided_past_3h_errors": (
         "settle_outbox_apply._apply_leased",
-        ("10801s", "apply_frozen_settle error", "attempts=1", "+1s"),
+        ("10801s", "fast path undecided for over three hours", "attempts=0", "+300s"),
     ),
     "finish_leased_settle_after_zero_settled_marks_done": (
         "settle_outbox_apply._apply_leased",
@@ -2217,7 +2217,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_leased_frontdoor_recorded_past_3h_errors": (
         "settle_outbox_apply._apply_leased",
-        ("10801 seconds", "ApplyOutcome.ERROR", "503 finish_unconfirmed"),
+        ("10801 seconds", "ApplyOutcome.ERROR", "fast path undecided for over three hours", "attempts=0", "+300s", "503 finish_unconfirmed"),
     ),
     "finish_leased_frontdoor_recorded_no_outbox_row": (
         "async_settle_handler.finish",

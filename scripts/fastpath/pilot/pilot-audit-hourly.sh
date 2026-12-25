@@ -10,7 +10,7 @@
 set -u
 DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
 LOG=/var/tmp/pilot-audit.log
-WORKSPACES="45819281-0ce9-4811-a0cd-c660ab3a116d 84cbb802-e054-486a-9226-e3cda4a799fb 8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+WORKSPACES="45819281-0ce9-4811-a0cd-c660ab3a116d 84cbb802-e054-486a-9226-e3cda4a799fb 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 162e441a-5d13-414f-92bd-7c6cd805faa3"
 while true; do
   for ws in $WORKSPACES; do
     funded=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \

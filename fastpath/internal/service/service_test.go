@@ -3719,3 +3719,132 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
 	}
 }
+
+type viewStub struct {
+	view   ring.View
+	readAt time.Time
+}
+
+func (v viewStub) View() (ring.View, time.Time) { return v.view, v.readAt }
+
+// TestAnAuditorDividesOnlyByAFreshView: an auditor leaves a lease to another by a
+// view it read lately, and leaves none by an older one.
+func TestAnAuditorDividesOnlyByAFreshView(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	view := ring.View{Members: []store.Member{
+		{Address: "self:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+		{Address: "peer:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+	}}
+	others := "lease-0"
+	for i := 1; view.Rank(ring.AuditorRole, "self:1", others) == 0; i++ {
+		others = fmt.Sprintf("lease-%d", i)
+	}
+	for _, tc := range []struct {
+		name   string
+		readAt time.Time
+		want   int
+	}{
+		{"fresh", now.Add(-time.Minute), 1},
+		{"old", now.Add(-time.Minute - time.Nanosecond), 0},
+		{"never read", time.Time{}, 0},
+	} {
+		rank := auditorRank(viewStub{view, tc.readAt}, "self:1", time.Minute, now.Sub)
+		if got := rank(others); got != tc.want {
+			t.Errorf("%s: place %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	// The view is read anew for each lease: the peer goes, and its lease is self's.
+	members := &viewStub{view, now}
+	rank := auditorRank(members, "self:1", time.Minute, now.Sub)
+	if got := rank(others); got != 1 {
+		t.Fatalf("beside the peer: place %d, want 1", got)
+	}
+	gone := slices.Clone(view.Members)
+	gone[1].State = store.Leaving
+	members.view = ring.View{Members: gone}
+	if got := rank(others); got != 0 {
+		t.Fatalf("after the peer went: place %d, want 0", got)
+	}
+}
+
+// fixedRing is a membership of a fixed set.
+type fixedRing struct{ members []store.Member }
+
+func (r fixedRing) Join(context.Context, string, []string) (int64, time.Time, error) {
+	return 1, time.Now(), nil
+}
+
+func (r fixedRing) Heartbeat(context.Context, string, int64, string) (bool, time.Time, error) {
+	return true, time.Now(), nil
+}
+
+func (r fixedRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	return slices.Clone(r.members), time.Now(), nil
+}
+
+// TestANodeDividesThePendingWork: a node that admits and audits divides the
+// pending work by its view of the members. One that only audits has no such view
+// and works every lease.
+func TestANodeDividesThePendingWork(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	for _, admission := range []bool{true, false} {
+		t.Run(fmt.Sprintf("admission_%v", admission), func(t *testing.T) {
+			endsWithinAMinute(t)
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor = admission, true
+			cfg.Region, cfg.Key = "us-central1", key
+			cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+			cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+				"projects/spike/subscriptions/stager"
+			cfg.CompareRecords = false
+			cfg.HandOff = 0
+			cfg.Pending.Workers = 5
+			cfg.Address = "auditor-alone:1"
+			if admission {
+				ln := listen(t)
+				cfg.Listener, cfg.Address = ln, ln.Addr().String()
+			}
+			members := []store.Member{
+				{Address: cfg.Address, Epoch: 1, Roles: roles(cfg), State: store.Serving, Live: true},
+				{Address: "peer:1", Epoch: 1, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+			}
+			cfg.ringStore = fixedRing{members}
+			made := make(chan auditor.PendingConfig, 1)
+			saved := newPending
+			defer func() { newPending = saved }()
+			newPending = func(c auditor.PendingConfig) (*auditor.Pending, error) {
+				made <- c
+				return saved(c)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			ps := pubSub(t)
+			go func() { done <- Run(ctx, cfg, Clients{Spanner: shared, PubSub: ps}) }()
+			var pc auditor.PendingConfig
+			select {
+			case pc = <-made:
+			case err := <-done:
+				t.Fatalf("the node ended first: %v", err)
+			}
+			if (pc.Rank != nil) != admission || pc.Workers != 5 {
+				t.Fatalf("divides: %v, want %v; workers %d, want 5", pc.Rank != nil, admission, pc.Workers)
+			}
+			if admission {
+				for i := range 50 {
+					lease := fmt.Sprintf("lease-%d", i)
+					want := ring.View{Members: members}.Rank(ring.AuditorRole, cfg.Address, lease)
+					if got := pc.Rank(lease); got != want {
+						t.Fatalf("%s: place %d, want %d", lease, got, want)
+					}
+				}
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

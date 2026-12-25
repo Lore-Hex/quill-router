@@ -1690,8 +1690,8 @@ Per-line invariants (checked by the one-node canary gate in
   `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across a
   line missing after `DECISION_UTC`.
 
-Note that `MaxOutstanding = 1000` bounds only unacknowledged, unexpired messages
-inside the Pub/Sub client; once `maxExtension` (5 m) lapses while retained,
+Note that `-max-outstanding`, 1,000 unless it is set, bounds only
+unacknowledged, unexpired messages inside the Pub/Sub client; once `maxExtension` (5 m) lapses while retained,
 retained deliveries are bounded only by time and memory and are monitored via
 `pending_count`, `pending_bytes`, and `oldest_delivery_age_ms`.
 
