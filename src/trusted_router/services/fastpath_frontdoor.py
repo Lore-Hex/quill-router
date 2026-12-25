@@ -55,9 +55,9 @@ BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 0.25
 # How many front doors one call may ask within its budget. One that its
-# breaker skips is not asked: a node that stopped without leaving keeps its
-# row in the member table, and two of those must not end a call while a third
-# front door serves.
+# breaker skips is not asked. A node that stopped without leaving keeps its
+# row in the member table, and once the breakers of two of those are open,
+# they must not end a call while a third front door serves.
 DOORS_PER_CALL = 2
 # Calls in flight at once; past it a call is today's path at once.
 WORKERS = 64
