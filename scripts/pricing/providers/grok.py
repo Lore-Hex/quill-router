@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,20 +16,14 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import positive_int, probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.image_generation import XAI_IMAGE_PRICES, XAI_IMAGINE_2
 
 SLUG = "grok"
 BASE_URL = "https://api.x.ai/v1"
 URL = f"{BASE_URL}/language-models"
 IMAGE_URL = f"{BASE_URL}/image-generation-models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "grok.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "grok.json"
 EXPECTED_MODELS = ["x-ai/grok-4.6", "x-ai/grok-4.5"]
 
 # /language-models currently omits these fields for Grok 4.7.

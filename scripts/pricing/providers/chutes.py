@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,18 +25,12 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import CHUTES_UNAVAILABLE_MODEL_IDS
 
 SLUG = "chutes"
 URL = "https://llm.chutes.ai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "chutes.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "chutes.json"
 EXPECTED_MODELS = ["z-ai/glm-5.2", "moonshotai/kimi-k2.6"]
 
 _NATIVE_TO_MODEL_ID = {

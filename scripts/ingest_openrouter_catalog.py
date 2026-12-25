@@ -35,9 +35,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.pricing.catalog_pages import catalog_get  # noqa: E402
+from trusted_router import refreshed_data
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SNAPSHOT_PATH = REPO_ROOT / "src" / "trusted_router" / "data" / "openrouter_snapshot.json"
+SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 HTTP_TIMEOUT = 30.0

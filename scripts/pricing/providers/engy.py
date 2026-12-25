@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,18 +25,12 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 
 SLUG = "engy"
 BASE_URL = "https://api.engy.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "engy.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "engy.json"
 EXPLICIT_MODEL_MAP = {
     "glm-5.2": "z-ai/glm-5.2",
     "glm-5.3-flash": "z-ai/glm-5.3-flash",

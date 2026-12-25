@@ -13,7 +13,6 @@ import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -21,6 +20,7 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
+from trusted_router import refreshed_data
 from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE, FISH_SPEECH
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
@@ -31,7 +31,7 @@ SOURCES = {
     "x-ai/grok-voice-tts-1.0": "https://docs.x.ai/developers/models/text-to-speech",
     "mistralai/voxtral-mini-tts-2603": "https://docs.mistral.ai/inference/pricing",
 }
-SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/speech_pricing.json"
+SNAPSHOT = refreshed_data.DIRECTORY / "speech_pricing.json"
 GEMINI_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 ELEVENLABS_URL = "https://elevenlabs.io/pricing/api"
 MINIMAX_URL = "https://platform.minimax.io/docs/pricing/overview.md"

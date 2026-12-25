@@ -9,10 +9,11 @@ import pytest
 
 from scripts import check_price_spike
 from scripts.check_price_spike import _load_provider_manifests, _summary_line, check
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 ROOT = Path(__file__).parents[1]
-AZURE_MANIFEST = ROOT / "src" / "trusted_router" / "data" / "provider_models" / "azure.json"
+AZURE_MANIFEST = refreshed_data.PROVIDER_MODELS / "azure.json"
 AZURE_OPENROUTER_ABSENT_IDS = frozenset(
     {
         "cohere/command-a",

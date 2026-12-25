@@ -9,9 +9,9 @@ from collections import defaultdict
 from collections.abc import Callable
 from functools import lru_cache
 from itertools import zip_longest
-from pathlib import Path
 from typing import Any
 
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
 from trusted_router.synthetic import fast_routes, peanut
 from trusted_router.synthetic.probes import rotation_candidates
@@ -459,10 +459,9 @@ def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None
 @lru_cache(maxsize=1)
 def _model_release_epochs() -> dict[str, int]:
     """Read optional release timestamps from catalog snapshot/manifests."""
-    data_root = Path(__file__).resolve().parents[1] / "data"
     paths = [
-        data_root / "openrouter_snapshot.json",
-        *sorted((data_root / "provider_models").glob("*.json")),
+        refreshed_data.DIRECTORY / "openrouter_snapshot.json",
+        *sorted(refreshed_data.PROVIDER_MODELS.glob("*.json")),
     ]
     releases: dict[str, int] = {}
     for path in paths:

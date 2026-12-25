@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
 import httpx
 
+from trusted_router import refreshed_data
+
 SOURCE = "https://openrouter.ai/api/v1/models"
-DATA_PATH = Path(__file__).resolve().parents[2] / "src" / "trusted_router" / "data" / "openrouter_reasoning.json"
+DATA_PATH = refreshed_data.DIRECTORY / "openrouter_reasoning.json"
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 # OpenRouter lists ~340 reasoning models; far fewer means a broken or partial response.
 MIN_MODELS = 100

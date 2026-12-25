@@ -1,10 +1,10 @@
 """The September presets are new graphs, never rewrites of published versions."""
 
 import json
-from pathlib import Path
 
 import pytest
 
+from trusted_router import refreshed_data
 from trusted_router.catalog import (
     MODELS,
     endpoints_for_model,
@@ -63,7 +63,7 @@ def test_retained_panel_members_have_two_million_token_routes(model_id: str, pro
     """Live provider state: which hosts list each panel member today.
     provider-catalog-health.yml reports it hourly, and the price refresh does
     not wait on it."""
-    root = Path(__file__).parents[1] / "src/trusted_router/data/provider_models"
+    root = refreshed_data.PROVIDER_MODELS
     assert len(set(providers)) >= 2
     for provider in providers:
         registration = json.loads((root / f"{provider}.json").read_text())

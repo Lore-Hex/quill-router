@@ -42,6 +42,7 @@ from tests.test_async_settle_proof import catalog, legacy_body
 from tests.test_billing_snapshot import CASES
 from tests.test_settle_outbox_drain import _client
 from trusted_router import billing_snapshot as billing
+from trusted_router import refreshed_data
 from trusted_router.catalog import endpoint_for_id
 from trusted_router.catalog_data import ModelEndpoint, PriceTier
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
@@ -123,7 +124,7 @@ def _enclave_relays_anthropic_native_usage(provider: str, upstream_id: str | Non
     )
 
 
-_BEDROCK_MANIFEST = Path(__file__).resolve().parents[1] / "src/trusted_router/data/provider_models/amazon-bedrock.json"
+_BEDROCK_MANIFEST = refreshed_data.PROVIDER_MODELS / "amazon-bedrock.json"
 
 
 def _bedrock_manifest_rows() -> list[dict[str, Any]]:

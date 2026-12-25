@@ -8,7 +8,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -30,12 +29,13 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "byteplus"
 BASE_URL = "https://ark.ap-southeast.bytepluses.com/api/v3"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.byteplus.com/en/docs/modelark/model-pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/byteplus.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "byteplus.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

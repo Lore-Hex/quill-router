@@ -8,7 +8,6 @@ import os
 import re
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,6 +19,7 @@ from scripts.pricing.manifest import (
     set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
+from trusted_router import refreshed_data
 
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
@@ -108,10 +108,7 @@ class System1Catalog:
         self.tier = tier
         self.slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
         self.key_env = f"SYSTEM1MODELS_{tier.upper()}_API_KEY"
-        self.manifest_path = (
-            Path(__file__).resolve().parents[3]
-            / f"src/trusted_router/data/provider_models/{self.slug}.json"
-        )
+        self.manifest_path = refreshed_data.PROVIDER_MODELS / f"{self.slug}.json"
         self.upstream_id_map: dict[str, str] = {}
         self.rows: dict[str, dict[str, Any]] = {}
 

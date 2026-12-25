@@ -36,7 +36,7 @@ from scripts.pricing.providers._direct_openai import (
 from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
 from tests import catalog_vehicles
 from tests.provider_holds import provider_fully_on_reviewed_hold, row_taken_down_by_refresh
-from trusted_router import catalog_data, catalog_ingest
+from trusted_router import catalog_data, catalog_ingest, refreshed_data
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     MODEL_ENDPOINTS,
@@ -1307,7 +1307,7 @@ def test_malformed_snapshot_tiers_create_no_catalog_route(
 
 
 def test_every_committed_provider_price_tier_is_structurally_safe() -> None:
-    manifests = Path(__file__).parents[1] / "src/trusted_router/data/provider_models"
+    manifests = refreshed_data.PROVIDER_MODELS
     for path in manifests.glob("*.json"):
         raw = json.loads(path.read_text(encoding="utf-8"))
         for row in raw.get("models", []):
@@ -1324,9 +1324,7 @@ def test_media_fallback_manifests_receive_provider_scoped_expiry() -> None:
     for provider_slug in ("bfl", "decart", "recraft"):
         raw = json.loads(
             (
-                Path(__file__).parents[1]
-                / "src/trusted_router/data/provider_models"
-                / f"{provider_slug}.json"
+                refreshed_data.PROVIDER_MODELS / f"{provider_slug}.json"
             ).read_text(encoding="utf-8")
         )
         deadline = _provider_manifest_valid_until(provider_slug, raw)

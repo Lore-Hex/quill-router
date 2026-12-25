@@ -14,7 +14,6 @@ import os
 import re
 from collections.abc import Iterator
 from html.parser import HTMLParser
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
@@ -28,19 +27,13 @@ from scripts.pricing.openai_catalog import (
     positive_int,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 
 SLUG = "zero-g"
 URL = "https://pc.0g.ai/models"
 BASE_URL = "https://router-api.0g.ai/v1"
 PRIVATE_TRUST_HEADERS = {"X-0G-Provider-Trust-Mode": "private"}
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "zero-g.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zero-g.json"
 EXPECTED_MODELS = [
     "zero-g/0gm-1.0-35b-a3b",
     "zero-g/0gm-1.0-35b-a3b-sia",

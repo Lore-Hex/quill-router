@@ -9,6 +9,7 @@ from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.parsers import makora as makora_parser
 from scripts.pricing.providers import makora
+from trusted_router import refreshed_data
 
 
 @pytest.mark.parametrize("existing_chat_row", [False, True])
@@ -509,7 +510,7 @@ def test_makora_manifest_writer_allows_normal_upstream_retirement(
 def test_provider_model_manifests_have_hourly_refresh_path() -> None:
     legacy_manual: set[str] = set()
     manifest_slugs = {
-        path.stem for path in (Path("src/trusted_router/data/provider_models")).glob("*.json")
+        path.stem for path in refreshed_data.PROVIDER_MODELS.glob("*.json")
     }
     provider_modules = {path.stem for path in Path("scripts/pricing/providers").glob("*.py")} - {
         "__init__"

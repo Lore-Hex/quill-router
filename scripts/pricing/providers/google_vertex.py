@@ -22,6 +22,7 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.vertex_prices import cache_write_held, parse
+from trusted_router import refreshed_data
 
 SLUG = "google-vertex"
 URL = "https://cloud.google.com/vertex-ai/generative-ai/pricing"
@@ -29,10 +30,7 @@ URL = "https://cloud.google.com/vertex-ai/generative-ai/pricing"
 # their own page (by 2026-11); the Gemini page now only links to it.
 PARTNER_PRICING_URL = "https://cloud.google.com/model-garden/partner-models/pricing"
 MODELS_URL = "https://aiplatform.googleapis.com/v1beta1/publishers/google/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/google-vertex.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "google-vertex.json"
 _CHAT_ID = re.compile(
     r"^gemini-(?:helium|\d+(?:\.\d+)?-(?:pro|flash(?:-lite)?|argon|carbon)(?:-preview)?)$"
 )

@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ProviderPricingResult, fetch_html, fetch_provider
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import (
     XIAOMI_MIMO_V25_PRO_ULTRASPEED_RETIREMENT_AT,
     provider_model_retired,
@@ -19,14 +19,7 @@ from trusted_router.provider_lifecycle import (
 SLUG = "xiaomi"
 PUBLIC_PRICING_URL = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
 URL = PUBLIC_PRICING_URL
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "xiaomi.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "xiaomi.json"
 
 EXPECTED_MODELS = [
     "xiaomi/mimo-v2.5",

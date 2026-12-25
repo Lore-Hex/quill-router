@@ -10,14 +10,13 @@ the OpenRouter snapshot's per-host `max_completion_tokens` and model
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
-from trusted_router import catalog, catalog_ingest
+from trusted_router import catalog, catalog_ingest, refreshed_data
 from trusted_router.catalog_data import Model, ModelEndpoint
 
-DATA = Path(catalog_ingest.__file__).parent / "data"
+DATA = refreshed_data.DIRECTORY
 
 
 def _model(**overrides: object) -> Model:

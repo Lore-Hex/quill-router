@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,19 +25,13 @@ from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.provider_contract_catalog import (
     discover_provider_contract_catalog,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contract import PROVIDER_MODEL_DOCUMENTATION_EXAMPLE
 
 SLUG = "neurometric"
 BASE_URL = "https://wharf.neurometric.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "neurometric.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "neurometric.json"
 DOCUMENT_STRUCTURED_EXTRACTION_MODEL = "neurometric/document-structured-extraction"
 GROUNDED_DOCUMENT_QA_MODEL = "neurometric/grounded-document-qa"
 CONVERSATION_SUMMARY_MODEL = "neurometric/conversation-summary"

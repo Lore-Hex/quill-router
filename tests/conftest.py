@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import os
 
+# The suite reads a catalog of its own, not the one the price refresh rewrites
+# every hour (tests/frozen_catalog.py). Before anything imports the application.
+os.environ.setdefault("TR_TEST_CATALOG", "frozen")
+
 # The per-test footprint recorder, opt-in (the Test map workflow's shards set
 # TR_TESTMAP_OUT). Imported before anything else so the application's
 # import-time reads and memoized functions are recorded; see the module.

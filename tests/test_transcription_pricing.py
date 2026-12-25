@@ -1,13 +1,12 @@
 import json
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 
 from scripts.pricing.providers import tinfoil
 from scripts.pricing.transcription import parse_price, parse_token_prices
 from tests.provider_holds import row_taken_down_by_refresh
-from trusted_router import catalog_ingest, catalog_registry
+from trusted_router import catalog_ingest, catalog_registry, refreshed_data
 from trusted_router.provider_manifest_policy import request_billed_transcription_price_is_valid
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
@@ -61,7 +60,7 @@ def test_token_audio_snapshot_manifest_and_billing_prices_agree() -> None:
 
     model_id = "mistralai/voxtral-small-24b"
     spec = TRANSCRIPTION_MODELS[model_id]
-    manifest = json.loads((Path(__file__).parents[1] / "src/trusted_router/data/provider_models/tinfoil.json").read_text())
+    manifest = json.loads((refreshed_data.PROVIDER_MODELS / "tinfoil.json").read_text())
     row = next(row for row in manifest["models"] if row["id"] == model_id)
     endpoints = [ep for ep in catalog.endpoints_for_model(model_id) if ep.provider == "tinfoil"]
     if row.get("routable") is False:

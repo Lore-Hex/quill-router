@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from scripts.pricing.providers import greenference as p
+from trusted_router import refreshed_data
 
 
 def catalog(model="greenference/glm-5.3-flash"):
@@ -112,7 +113,7 @@ def test_registration_privacy_and_secret_wiring():
 def test_published_manifest_redacts_contacts_and_preserves_native_routes():
     from trusted_router.catalog import MODEL_ENDPOINTS
 
-    raw = json.loads((Path(__file__).resolve().parents[1] / "src/trusted_router/data/provider_models/greenference.json").read_text())
+    raw = json.loads((refreshed_data.PROVIDER_MODELS / "greenference.json").read_text())
     assert raw["models"]
     assert "support_contact" not in json.dumps(raw)
     assert "incident_contact" not in json.dumps(raw)

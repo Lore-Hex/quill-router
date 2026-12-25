@@ -85,6 +85,7 @@ from scripts.pricing.quarantine import recheck as recheck_quarantine
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ingest_openrouter_catalog import build_snapshot as build_openrouter_snapshot  # noqa: E402
 
+from trusted_router import refreshed_data
 from trusted_router.model_aliases import (  # noqa: E402
     canonical_openrouter_model_id,
     merge_openrouter_model_rows,
@@ -104,7 +105,7 @@ HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 RETIRED_PROVIDER_SLUGS: frozenset[str] = frozenset()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SNAPSHOT_PATH = REPO_ROOT / "src" / "trusted_router" / "data" / "openrouter_snapshot.json"
+SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 PROVIDER_MANIFEST_DIR = SNAPSHOT_PATH.parent / "provider_models"
 
 # Provider modules in order of execution. Together stays first because existing

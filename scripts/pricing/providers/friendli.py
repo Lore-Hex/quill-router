@@ -20,7 +20,6 @@ import json
 import os
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -38,18 +37,12 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "friendli"
 URL = "https://api.friendli.ai/serverless/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "friendli.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "friendli.json"
 DEPRECATED_NATIVE_IDS = {
     # Friendli notified customers that GLM-5 serverless Model APIs stop being
     # supported at 2026-07-03 00:00 UTC. Dedicated endpoints are unaffected, but

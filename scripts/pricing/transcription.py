@@ -6,7 +6,6 @@ import re
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -18,9 +17,10 @@ from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, u
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
 from scripts.pricing.tinfoil_audio import VOXTRAL_ID, token_prices
+from trusted_router import refreshed_data
 from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
-SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/transcription_pricing.json"
+SNAPSHOT = refreshed_data.DIRECTORY / "transcription_pricing.json"
 MISTRAL_MODELS_URL = "https://docs.mistral.ai/models"
 _MISTRAL_DEPRECATED = "mistralai/voxtral-mini-2602"
 # Mistral's models page (checked 2026-11-10) deprecates voxtral-mini-2602 on
