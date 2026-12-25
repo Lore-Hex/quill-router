@@ -303,7 +303,13 @@ func parsed(args []string, cfg service.Config) error {
 	if err := service.CheckSpanner(cfg); err != nil {
 		return err
 	}
-	return service.CheckAuditor(cfg)
+	if n := cfg.Pending.Workers; n < 1 || n > 64 {
+		return fmt.Errorf("-pending-workers is 1 to 64, not %d", n)
+	}
+	if n := cfg.MaxOutstanding; n < 1 || n > 10000 {
+		return fmt.Errorf("-max-outstanding is 1 to 10000, not %d", n)
+	}
+	return nil
 }
 
 // newSpannerClient and spannerOptions make the node's Spanner client; tests

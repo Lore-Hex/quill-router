@@ -188,10 +188,10 @@ func TestTheNodeRefusesInvalidSpannerStallFlags(t *testing.T) {
 		{[]string{"-edge-boot-wait", "400ms"}, "boot read attempt"},
 		{[]string{"-edge-boot-wait", "400ms", "-edge-boot-attempt", "400ms"}, "boot read attempt"},
 		{[]string{"-edge-boot-wait", "-1s", "-edge-boot-attempt", "0"}, "boot wait"},
-		{[]string{"-pending-workers", "0"}, "pending workers"},
-		{[]string{"-pending-workers", "65"}, "pending workers"},
-		{[]string{"-max-outstanding", "0"}, "messages out"},
-		{[]string{"-max-outstanding", "10001"}, "messages out"},
+		{[]string{"-pending-workers", "0"}, "-pending-workers is"},
+		{[]string{"-pending-workers", "65"}, "-pending-workers is"},
+		{[]string{"-max-outstanding", "0"}, "-max-outstanding is"},
+		{[]string{"-max-outstanding", "10001"}, "-max-outstanding is"},
 	} {
 		err := runWith(t, tc.args...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

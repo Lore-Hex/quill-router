@@ -1166,11 +1166,11 @@ synchronous holds, through `settle_atomic`.
   two minutes, the one after that at four. So a node that is alive and stuck
   holds its leases' work up for two minutes, and one that is gone only until
   the others' view of the members says so. An auditor whose own view is over a
-  minute old works every lease, as does a process that only audits. Two that
-  work one lease at once do no harm, as before. Without this division each node
-  did the whole fleet's pending work. Ticks, marks of expired leases and the
-  retirement of closed ones are not divided: they go by lease, not by request,
-  and each is cheap.
+  minute old, or over three readings when that is longer, works every lease, as
+  does a process that only audits. Two that work one lease at once do no harm,
+  as before. Without this division each node did the whole fleet's pending work.
+  Ticks, marks of expired leases and the retirement of closed ones are not
+  divided: they go by lease, not by request, and each is cheap.
 - How many leases' pending work an auditor does at once (`-pending-workers`, 2)
   and how many messages each of its subscriptions has out
   (`-max-outstanding`, 1,000) are flags of the node.

@@ -97,7 +97,8 @@ const DefaultPendingWorkers = 2
 const DefaultDropEvery = time.Minute
 
 // takeOver is how long a pack waits for each auditor that comes before this one
-// in its lease's order (PendingConfig.Rank).
+// in its lease's order (PendingConfig.Rank), by Clock. A Clock that goes back
+// makes it longer by as much. time.Now does not: its times measure what passed.
 const takeOver = 2 * time.Minute
 
 // Pending does the winners' pending work (§4.8, §4.9): for each pack whose

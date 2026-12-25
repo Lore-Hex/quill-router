@@ -421,25 +421,10 @@ func (c Config) valid() error {
 		return errors.New("service: a process needs its region, the settle log's topic and the record topic")
 	case c.Auditor && (c.SettleSubscription == "" || c.RecordSubscription == ""):
 		return errors.New("service: an auditor member needs its subscriptions to the settle log and the record topic")
-	case c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
-		return errors.New("service: a positive ring interval and stopping time, and a hand-off time")
+	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
+		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
 	}
-	if err := CheckSpanner(c); err != nil {
-		return err
-	}
-	return CheckAuditor(c)
-}
-
-// CheckAuditor says what is wrong with how much an auditor does at once, nil
-// when nothing is.
-func CheckAuditor(c Config) error {
-	if c.Pending.Workers < 1 || c.Pending.Workers > 64 {
-		return fmt.Errorf("service: pending workers are 1 to 64, not %d", c.Pending.Workers)
-	}
-	if c.MaxOutstanding < 1 || c.MaxOutstanding > 10000 {
-		return fmt.Errorf("service: the messages out are 1 to 10000, not %d", c.MaxOutstanding)
-	}
-	return nil
+	return CheckSpanner(c)
 }
 
 // SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
@@ -1594,7 +1579,8 @@ func roles(cfg Config) []string {
 }
 
 // maxAuditorView is how old the view of the membership may be before an
-// auditor no longer leaves work to others by it.
+// auditor no longer leaves work to others by it, or three Ring intervals when
+// that is longer.
 const maxAuditorView = time.Minute
 
 // auditorRank is self's place for a lease among the live, serving auditors

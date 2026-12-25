@@ -3753,6 +3753,18 @@ func TestAnAuditorDividesOnlyByAFreshView(t *testing.T) {
 			t.Errorf("%s: place %d, want %d", tc.name, got, tc.want)
 		}
 	}
+	// The view is read anew for each lease: the peer goes, and its lease is self's.
+	members := &viewStub{view, now}
+	rank := auditorRank(members, "self:1", time.Minute, now.Sub)
+	if got := rank(others); got != 1 {
+		t.Fatalf("beside the peer: place %d, want 1", got)
+	}
+	gone := slices.Clone(view.Members)
+	gone[1].State = store.Leaving
+	members.view = ring.View{Members: gone}
+	if got := rank(others); got != 0 {
+		t.Fatalf("after the peer went: place %d, want 0", got)
+	}
 }
 
 // fixedRing is a membership of a fixed set.
@@ -3788,6 +3800,7 @@ func TestANodeDividesThePendingWork(t *testing.T) {
 				"projects/spike/subscriptions/stager"
 			cfg.CompareRecords = false
 			cfg.HandOff = 0
+			cfg.Pending.Workers = 5
 			cfg.Address = "auditor-alone:1"
 			if admission {
 				ln := listen(t)
@@ -3816,8 +3829,8 @@ func TestANodeDividesThePendingWork(t *testing.T) {
 			case err := <-done:
 				t.Fatalf("the node ended first: %v", err)
 			}
-			if (pc.Rank != nil) != admission {
-				t.Fatalf("divides: %v, want %v", pc.Rank != nil, admission)
+			if (pc.Rank != nil) != admission || pc.Workers != 5 {
+				t.Fatalf("divides: %v, want %v; workers %d, want 5", pc.Rank != nil, admission, pc.Workers)
 			}
 			if admission {
 				for i := range 50 {
