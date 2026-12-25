@@ -79,6 +79,8 @@ def test_the_real_sdk_drops_only_the_expected_503() -> None:
         raise api_error(503, "Settlement durability is temporarily unavailable", "service_unavailable")
 
     transport = _Captured()
+    scope = sentry_sdk.get_global_scope()
+    before = scope.client
     sentry_sdk.init(
         dsn="https://public@sentry.invalid/1",
         transport=transport,
@@ -102,7 +104,10 @@ def test_the_real_sdk_drops_only_the_expected_503() -> None:
         sentry_sdk.flush()
     finally:
         sentry_sdk.get_client().close()
-        sentry_sdk.init()  # a disabled client for the rest of the session
+        # Not init() without a DSN: that client traces each later test's
+        # requests in this process, and takes ids from uuid4 for it.
+        scope.set_client(before)
+    assert not sentry_sdk.get_client().is_active()
     values = [
         value["value"]
         for event in transport.events
