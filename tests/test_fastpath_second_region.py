@@ -278,6 +278,167 @@ def test_the_unit_passes_the_range_that_the_node_is_given() -> None:
         assert ran.returncode == 1 and "fastpath-compare-records is false" in ran.stderr, (value, ran.stdout, ran.stderr)
 
 
+def _value(expression: str) -> str:
+    """What an expression of a node's settings comes to, of the few forms that they take."""
+    expression = expression.strip()
+    text = FIRST + SECOND + (ROOT / "infra" / "vpc_flow_logs.tf").read_text(encoding="utf-8")
+    if quoted := re.fullmatch(r'"([^"]*)"', expression):
+        return re.sub(r"\$\{(.+?)\}", lambda found: _value(found[1]), quoted[1])
+    if re.fullmatch(r"\d+|true|false", expression):
+        return expression
+    if choice := re.fullmatch(r'(local\.\w+) \? "(\w+)" : "(\w+)"', expression):
+        return choice[2] if _value(choice[1]) == "true" else choice[3]
+    if chosen := re.fullmatch(r"local\.flow_log_subnets\[(.+)\]", expression):
+        subnets = text[text.index("  flow_log_subnets = {\n"):]
+        (value,) = re.findall(rf'^ +"?{_value(chosen[1])}"? += (".+")$', subnets[:subnets.index("\n  }\n")], re.M)
+        return _value(value)
+    if expression == "local.gcp_project_id":
+        return PROJECT
+    if digest := re.fullmatch(r"local\.fastpath_release_(sha256|sums_sha256)", expression):
+        return ("a" if digest[1] == "sha256" else "b") * 64
+    local = re.fullmatch(r"local\.(\w+)", expression)
+    assert local, expression
+    (value,) = re.findall(rf"^  {local[1]} += (.+)$", text, re.M)
+    return _value(value)
+
+
+def _node_of(region: str) -> tuple[dict[str, str], str]:
+    """A node of the region as infra/fastpath.tf makes it: its metadata, and its
+    startup script, rendered."""
+    node = _block(FIRST, "google_compute_instance", "fastpath_node")
+    given = node[node.index("  metadata = merge({\n"):node.index("  metadata_startup_script")]
+    own, _, rest = given.partition("\n  }, ")
+    metadata = dict(re.findall(r"^    ([a-z0-9-]+) += (.+)$", own, re.M))
+    settings, of_the_region = _cell(region)
+    for name in rest.rstrip().removesuffix(")").split(", local."):
+        name = name.removeprefix("local.")
+        if name == "fastpath_edge_snapshot":
+            start = FIRST.index("  fastpath_edge_snapshot = tomap({\n")
+            metadata |= dict(re.findall(r"^    ([a-z0-9-]+) += (.+)$", FIRST[start:FIRST.index("\n  })\n", start)], re.M))
+        elif name == "fastpath_zones[each.value.zone].metadata":
+            metadata |= of_the_region
+        elif found := re.fullmatch(r"(fastpath_\w+)_metadata(, \{.+\})?", name):
+            # Given only when it is set. The node's own wait (`cache_wait`) is
+            # held to the first region's below.
+            if _value(f"local.{found[1]}"):
+                metadata["-".join(found[1].split("_"))] = f"local.{found[1]}"
+        else:
+            raise AssertionError(name)
+    if region == "fastpath_region":
+        # As they are before the second region has a node (above).
+        assert "fastpath-region-range" not in metadata
+        metadata["fastpath-region-range"] = "local.flow_log_subnets[local.fastpath_region]"
+    # The names of its resources, which the tests above hold to the code's.
+    end = "" if region == "fastpath_region" else "-us-east4"
+    script = SCRIPT
+    call = node[node.index("  metadata_startup_script"):]
+    variables = dict(re.findall(r"^    (\w+) += (.+)$", call[:call.index("\n  })")], re.M))
+    for name, expression in variables.items():
+        if name in ("topics", "subscriptions"):
+            assert expression == f'join(",", local.fastpath_zones[each.value.zone].{name})'
+            value = {"topics": f"settle-log{end},records{end}", "subscriptions": f"auditor{end},stager{end}"}[name]
+        elif name == "release_bucket":
+            assert expression == "local.fastpath_zones[each.value.zone].release_bucket"
+            value = settings[name]
+        elif name == "region":
+            assert expression == "local.fastpath_zones[each.value.zone].region"
+            value = _value(f"local.{region}")
+        elif name == "key_secret":
+            assert "local.fastpath" not in expression
+            value = "the-key"
+        else:
+            value = _value(expression)
+        script = value.join(re.split(rf"(?<!\$)\$\{{{name}\}}", script))
+    assert not re.search(r"(?<!\$)\$\{|(?<!%)%\{", script)
+    return {name: _value(value) for name, value in metadata.items()}, script.replace("$${", "${").replace("%%{", "%{")
+
+
+def _unit_of(metadata: dict[str, str], script: str, at: Path) -> str:
+    """The unit that the script writes on a node with the metadata."""
+    at.mkdir()
+    for name, value in metadata.items():
+        (at / name).write_text(value, encoding="utf-8")
+    flags = script[script.index('edge_upstream="$(attribute '):script.index("\ninstall -d /opt/fastpath\n") + 1]
+    unit = script[script.index("cat > /etc/systemd/system/fastpath.service <<UNIT\n"):]
+    unit = unit[:unit.index("\nUNIT\n") + len("\nUNIT\n")].replace(" > /etc/systemd/system/fastpath.service", "", 1)
+    stub = (
+        'attribute() { if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi; }\n'
+        "systemd-cat() { cat >&2; }\n"
+        'address="10.0.0.1:8080"\nrelease="$(attribute fastpath-release)"\n'
+    )
+    bash = shutil.which("bash")
+    assert bash
+    ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
+        [bash, "-c", "set -euo pipefail\n" + stub + flags + unit],
+        capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin", "NODE": str(at)})
+    assert (ran.returncode, ran.stderr) == (0, ""), ran.stderr
+    return ran.stdout
+
+
+def _flags_of(unit: str) -> tuple[dict[str, str], str]:
+    """The command's flags with their values, and the unit without its command."""
+    (command,) = re.findall(r"^ExecStart=/opt/fastpath/fastpath (.+)$", unit, re.M)
+    flags: dict[str, str] = {}
+    name = ""
+    for word in command.split():
+        if word.startswith("-"):
+            name, _, value = word[1:].partition("=")
+            assert name not in flags, name
+            flags[name] = value
+        else:
+            assert name and not flags[name], word
+            flags[name] = word
+    return flags, unit.replace(command, "")
+
+
+def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(tmp_path: Path) -> None:
+    """The startup script is run for a node of each region, from what
+    infra/fastpath.tf gives it. Both finish the packs of each other's leases, so
+    a setting that one alone had would decide on the other's money."""
+    first_metadata, first_script = _node_of("fastpath_region")
+    second_metadata, second_script = _node_of("fastpath_second_region")
+    first, first_unit = _flags_of(_unit_of(first_metadata, first_script, tmp_path / "first"))
+    second, second_unit = _flags_of(_unit_of(second_metadata, second_script, tmp_path / "second"))
+    assert first_unit == second_unit
+    here, there = "https://trusted-router-vsjf6qu4la-uc.a.run.app", "https://trusted-router-vsjf6qu4la-uk.a.run.app"
+    different = {name: (first.get(name), second.get(name)) for name in first | second if first.get(name) != second.get(name)}
+    assert different == {
+        "region": ("us-central1", "us-east4"),
+        "topics": ("settle-log,records", "settle-log-us-east4,records-us-east4"),
+        "subscriptions": ("auditor,stager", "auditor-us-east4,stager-us-east4"),
+        "region-range": ("10.128.0.0/20", "10.150.0.0/20"),
+        "edge-upstream": (here, there),
+        "edge-snapshot-url": (f"{here}/internal/fastpath/routing-snapshot", f"{there}/internal/fastpath/routing-snapshot"),
+        "edge-snapshot-plane": ("gcp/us-central1", "gcp/us-east4"),
+        "edge-policy-url": (f"{here}/internal/fastpath/edge-policy", f"{there}/internal/fastpath/edge-policy"),
+        # The two audits of the whole database, which one region runs.
+        "fleet-audit": ("", None),
+        "compare-records": (None, "false"),
+    }
+    # And the money's own settings are there to be compared.
+    assert {"required-tier", "allowance", "floor", "allowance-tier2", "allowance-tier1", "write-settles", "edge-decide"} <= set(second)
+    # The rest of the script: where the release comes from, and nothing else.
+    lines = [(one, other) for one, other in zip(first_script.splitlines(), second_script.splitlines(), strict=True) if one != other]
+    buckets = "google_storage_bucket.fastpath_releases.name", "google_storage_bucket.fastpath_second_releases.name"
+    fetched = [(one, other) for one, other in lines if "gs://" in one]
+    assert len(fetched) == 2 and all(one.replace(*buckets) == other for one, other in fetched)
+    assert [one.split()[0] for one, other in lines if (one, other) not in fetched] == ["-region", "-topics", "-subscriptions"]
+    # And what the script reads for more than the unit, the release and its digests.
+    assert {name for name in first_metadata | second_metadata if first_metadata.get(name) != second_metadata.get(name)} == {
+        f"fastpath-{name}" for name in different if name not in ("region", "topics", "subscriptions")}
+    assert {"fastpath-release", "fastpath-release-sha256", "fastpath-release-sums-sha256"} <= set(second_metadata)
+
+
+def test_a_second_regions_node_is_made_as_one_of_the_firsts_is() -> None:
+    """The size of a node and its own wait are said for each node."""
+    node = _block(FIRST, "google_compute_instance", "fastpath_node")
+    entries = re.findall(r'^    "tr-fastpath-\d+" += \{ zone = "([a-z0-9-]+)-[a-c]", (.*) \}$', node, re.M)
+    made = {region: {said for of, said in entries if of == region} for region in ("us-central1", "us-east4")}
+    assert made["us-central1"] and made["us-east4"] <= made["us-central1"]
+    # Nothing else of a node is a region's own.
+    assert set(re.findall(r"each\.value\.(\w+)", node)) == {"zone", "machine_type", "cache_wait"}
+
+
 def test_the_audits_of_the_whole_database_are_the_first_regions_alone() -> None:
     first = SECOND[SECOND.index("    (local.fastpath_region) = {\n"):SECOND.index("    (local.fastpath_second_region) = {\n")]
     assert "audit" not in first.replace("fastpath_auditor", "") and "compare" not in first

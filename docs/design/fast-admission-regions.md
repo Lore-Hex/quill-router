@@ -361,7 +361,8 @@ front door published there may be the one that the other cell's work waits for.
 **Before a node of the second cell is made**, since it finishes the other
 cell's packs from its first minute: every node of the first cell answers with
 the release and the settings that the script renders now, and a test shows that
-what the script renders for the two cells differs in the region's facts alone.
+what the script renders for the two cells differs in the region's facts alone
+(`tests/test_fastpath_second_region.py` runs the script for a node of each).
 The new node's own answer is read as well, but that comes too late to be the
 only check.
 
