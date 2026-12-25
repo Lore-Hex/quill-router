@@ -133,6 +133,10 @@ What is checked:
   have to reach past both. A size of heartbeats is a day at most: a process says
   its held-back ones for the latest HEARTBEAT_HELD_BACK_HOURS hours of admission
   alone, so a longer window would lose the first of them.
+- With --size --tenth, for the first size of a step when it has too few for that:
+  the window is a day or more, the new path served at least 100 within it, and
+  nothing is asked of the hundredth. All else is as of any size, and the size
+  after it is a half and not all (design section 8.1).
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -167,6 +171,7 @@ LEAST = 1000
 WINDOW_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
+TENTH_SERVED_LEAST = 100
 EARLIER_MAX = 7
 FORCED = 5
 DAY_MS = 24 * 3_600_000
@@ -911,11 +916,16 @@ def day(
     earlier: Sequence[int] = (),
     *,
     size: bool = False,
+    tenth: bool = False,
     passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
-    apart."""
+    apart. `tenth` is a first size that has too few for the numbers of a size."""
+    if tenth and not size:
+        raise ValueError("--tenth is for a size")
+    if tenth and end - start < DAY_MS:
+        raise ValueError("a tenth with too few has run a day or more")
     if size:
         if of not in SERVED:
             raise ValueError(f"--size is not for --of {of}")
@@ -1178,18 +1188,21 @@ def day(
         "whole": whole,
     }
     if size:
+        served_least = TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST
+        held_back_least = 0 if tenth else SIZE_HELD_BACK_LEAST
         result.update({
             "size": True,
+            "tenth": tenth,
             "served": size_served,
-            "served_least": SIZE_SERVED_LEAST,
+            "served_least": served_least,
             "held_back_compared": size_held_back_compared,
-            "held_back_least": SIZE_HELD_BACK_LEAST,
+            "held_back_least": held_back_least,
             "held_back_ends": dict(sorted(held_back_ends.items())),
             "counts": (
                 whole
                 and not wrong
-                and size_served >= SIZE_SERVED_LEAST
-                and size_held_back_compared >= SIZE_HELD_BACK_LEAST
+                and size_served >= served_least
+                and size_held_back_compared >= held_back_least
             ),
         })
     else:
@@ -1204,6 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start", type=boundary_milliseconds, required=True)
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
+    parser.add_argument("--tenth", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
@@ -1226,6 +1240,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a size's window is four hours or more")
     if args.size and args.of == "heartbeat" and end - args.start > DAY_MS:
         parser.error("a size of heartbeats is a day at most")
+    if args.tenth and not args.size:
+        parser.error("--tenth is for a size")
+    if args.tenth and end - args.start < DAY_MS:
+        parser.error("a tenth with too few has run a day or more")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
@@ -1250,6 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
             args.explained,
             args.earlier,
             size=args.size,
+            tenth=args.tenth,
             passes=passes,
         )
     if args.apart:

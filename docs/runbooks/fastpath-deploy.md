@@ -3382,13 +3382,14 @@ edge does not answer yet.
    secret's name, and one that is there twice, in capitals or not, shows both:
    either is to be taken out first.
 
-**Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
-`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
-test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few ("A tenth with too few", below), each by
+a change of `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and
+of the test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
 region. No size is one workspace by name, since this file and that one are
 public. Each has a window of its own, four hours or more of the standing
-comparison (section 8.1 of the design), and all is answered only after the
-tenth's window is closed off.
+comparison (section 8.1 of the design), and no size begins before the window of the
+one before it is closed off.
 
 **A size starts at S.** Every node has logged `fastpath edge policy: poll
 status=200 outcome=installed` with an `issued_at` later than the end of the last
@@ -3402,6 +3403,12 @@ has begun, and every region is brought to one percent before one does ("A deploy
 that ended on the way", below). E is a tenth minute four hours or more after
 S, and is written down before anything is read for it. A window whose numbers in
 2 below are too low gets a later E, and everything is read again for that one.
+
+**A tenth with too few.** It is a tenth of the workspaces, of which a dozen or so
+run on leases, so it can be one of them, and a thousand would take days. A tenth
+that has had a day or more is then read with `--size --tenth` in 2 below. That asks
+for a hundred that the edge answered and for none of the hundredth, and for all else
+as of any size. The next size is a half, and not all, and is read without `--tenth`.
 
 **While a size runs**, look at it each hour, and stop (below) at once when any of
 these is so:
@@ -4308,11 +4315,11 @@ its settles marked; any non-zero percent requires
 
 **Then mark**, each size by a change of `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` in
 `scripts/deploy/fastpath_lists.sh` and its deploy to every `trusted-router`
-region: a tenth (`10`), and then all (`100`), with
-`TR_FASTPATH_SETTLE_MARK_PERCENT=100` at both. No size is one workspace by name,
+region: a tenth (`10`), and then all (`100`), with a half (`50`) between them when
+the tenth has too few, and with `TR_FASTPATH_SETTLE_MARK_PERCENT=100` at each. No size is one workspace by name,
 since that file and this one are public. Each has a window of its own, four
-hours or more of the standing comparison (section 8.1 of the design), and all
-are marked only after the tenth's window is closed off. At both sizes, a hundredth
+hours or more of the standing comparison (section 8.1 of the design), and no size
+begins before the window of the one before it is closed off. At each size, a hundredth
 of the marked stream authorizations that step 12 would give the second mark is
 left with `lease_mark = 'settle'` on Python's row path as the reference
 (`fastpath_shares.held_back(authorization_id, 12)`), and its compared heartbeat
@@ -4331,9 +4338,11 @@ owner verdicts (`heartbeat_marked`) and at least 10 compared of its post-S
 hundredth. A window with fewer gets a later E, and everything is read again for
 that one. One that has too few after a day gets a later S: a process says its
 hundredth for the last 28 hours of admission alone, and `comparison_day.py`
-refuses a longer size.
+refuses a longer size. But a tenth with a hundred verdicts or more in its day is
+read with `--size --tenth`, which asks for no more than those and for none of its
+hundredth. The next size is then a half, and not all.
 
-A size is closed off, the tenth before all are marked and that of all before
+A size is closed off, each before the next one begins and that of all before
 step 14, once its `[S, E)` has passed every step of "Closing off a heartbeat gate
 day, or a size" below, the list at its end included. What comes between one
 window's end and the next one's start is in neither. That list holds then too, for

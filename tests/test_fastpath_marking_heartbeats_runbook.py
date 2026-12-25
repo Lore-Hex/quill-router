@@ -103,10 +103,12 @@ def test_marking_heartbeats_sizes_and_gate_commands() -> None:
     flat_gate = " ".join(gate.split())
 
     for required in (
-        "a tenth (`10`), and then all (`100`)",
+        "a tenth (`10`), and then all (`100`), with a half (`50`) between them when the tenth has too few",
+        "a tenth with a hundred verdicts or more in its day is read with `--size --tenth`",
+        "The next size is then a half, and not all",
         "No size is one workspace by name",
         "four hours or more of the standing comparison (section 8.1 of the design)",
-        "only after the tenth's window is closed off",
+        "no size begins before the window of the one before it is closed off",
         "E is four hours or more after S and a day at most",
         "One that has too few after a day gets a later S",
         "A window with fewer gets a later E",
@@ -116,7 +118,7 @@ def test_marking_heartbeats_sizes_and_gate_commands() -> None:
         "at least 60 seconds after S",
         "HELD_BACK_CLOCK_SKEW_MS",
         "12:00",
-        "the tenth before all are marked and that of all before step 14",
+        "each before the next one begins and that of all before step 14",
         "the list at its end included",
         "That list holds then too, for as long as a stream is second-marked",
         "1,000",

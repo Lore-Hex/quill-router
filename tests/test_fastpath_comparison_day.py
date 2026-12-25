@@ -3364,6 +3364,69 @@ def test_a_size_of_heartbeats_is_a_day_at_most(tmp_path: Path, capsys: pytest.Ca
     assert "a size of heartbeats is a day at most" in capsys.readouterr().err
 
 
+def _a_tenth(of: str, served: int, end: int = START + DAY, **more: Any) -> dict[str, Any]:
+    """A size without one compared of its hundredth, read as a tenth."""
+    lines = (_settle_size(answered=served, held=0, end=end) if of == "settle"
+             else _hb_size_lines(end=end, served_delta=served, held_same_delta=0))
+    passes = {"passes": _passes_for(lines, "settle")} if of == "settle" else {}
+    found, _ = _judge(lines, of, START, end, _served_for(lines, of), size=True, **{"tenth": True, **passes, **more})
+    return found
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+def test_a_tenth_with_too_few_counts_after_a_day_with_a_hundred(of: str) -> None:
+    found = _a_tenth(of, 100)
+    assert found["whole"] and found["counts"] and found["tenth"], found
+    assert (found["served"], found["served_least"]) == (100, 100)
+    assert (found["held_back_compared"], found["held_back_least"]) == (0, 0)
+    assert not _a_tenth(of, 99)["counts"]
+    # The same window is no size by itself.
+    assert not _a_tenth(of, 1000, tenth=False)["counts"]
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+def test_a_tenth_with_too_few_has_run_a_day(of: str) -> None:
+    with pytest.raises(ValueError, match="a tenth with too few has run a day or more"):
+        _a_tenth(of, 100, START + DAY - 1)
+
+
+def test_a_wrong_end_fails_a_tenth() -> None:
+    end = START + DAY
+    lines = [*_settle_size(answered=100, held=0, end=end, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
+    found, _ = _judge(lines, "settle", START, end, _served_for(lines, "settle"), size=True, tenth=True,
+                      passes=_passes_for(lines, "settle"))
+    assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"], found
+
+
+def test_only_a_size_is_a_tenth() -> None:
+    with pytest.raises(ValueError, match="--tenth is for a size"):
+        comparison_day.day([], "heartbeat", START, START + DAY, {}, tenth=True)
+
+
+def test_the_command_reads_a_tenth(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    end = START + DAY
+    lines = _hb_size_lines(end=end, served_delta=100, held_same_delta=0)
+    log = tmp_path / "hb_rules.txt"
+    log.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
+    served = _write_served(tmp_path / "hb_served.txt", _served_for(lines, "heartbeat"))
+
+    def read(*words: str, last: int = end) -> int:
+        return comparison_day.main(["--of", "heartbeat", *words, "--start", _iso(START), "--end", _iso(last),
+                                    "--served", str(served), str(log)])
+
+    assert read("--size", "--tenth") == 0
+    assert json.loads(capsys.readouterr().out)["tenth"] is True
+    assert read("--size") == 1
+    assert json.loads(capsys.readouterr().out)["tenth"] is False
+    for words, last, said in (
+        (("--tenth",), end, "--tenth is for a size"),
+        (("--size", "--tenth"), end - 1, "a tenth with too few has run a day or more"),
+    ):
+        with pytest.raises(SystemExit) as refused:
+            read(*words, last=last)
+        assert refused.value.code == 2 and said in capsys.readouterr().err
+
+
 def test_a_size_of_settles_may_be_longer_than_a_day() -> None:
     """The edge counts its held-back settles without their hour, and loses none."""
     end = START + 2 * DAY

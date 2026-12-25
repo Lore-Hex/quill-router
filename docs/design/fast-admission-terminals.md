@@ -1707,7 +1707,8 @@ it (step 5).
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
 and each one's code is written, reviewed and merged ahead of its turn, off
 behind its switch, while the step before it is held. Steps 8, 11, 12 and 14
-each have two sizes, a tenth and then all, with a hundredth of their
+each have two sizes, a tenth and then all, with a half between them when the
+tenth has too few requests (§8.1), and with a hundredth of their
 authorizations left on the path before them as the reference (§8.1). None has
 a size of one workspace, whose id would stand in a public file: step 8 by the
 owner's choice of 2026-12-22, and the others after it. Step 8's two took a day
@@ -2180,6 +2181,11 @@ its own:
   day needs: a thousand compared at a gate; at a size, a thousand served by the
   new path and ten of its hundredth compared. A gate needs no share of an
   earlier day's number.
+- **A tenth may never have those numbers.** It is a tenth of the workspaces, of
+  which a dozen or so run on leases, so it can be one of them. It counts all the
+  same once it has had a whole day, with a hundred served by the new path, and by
+  the rest of the rules. The size after it is then a half and not all, and the
+  half needs the numbers of a size.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.
