@@ -68,7 +68,8 @@ from pathlib import Path
 
 CI_WORKFLOW = "ci.yml"
 POLL_SECONDS: float = 15
-# The accepted SHA is on main, so its run is the complete matrix: 31 minutes
+# The accepted SHA is on main, so its run is the complete matrix, unless the
+# commit under it has passed its own (.github/workflows/ci.yml): 31 minutes
 # at the median and 55 at most on 2026-12-21/25; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.

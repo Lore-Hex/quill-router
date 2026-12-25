@@ -172,9 +172,22 @@ jobs:
                 --jq '.merge_base_commit.sha // empty' || true)
               # Already on main: a price snapshot pushed there with the
               # workflow token, which starts no push run. Its base is the
-              # commit before it, as for a push.
-              if [ "${base}" = "${head}" ]; then
-                base=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head}" --jq '.parents[0].sha // empty' || true)
+              # commit before it, as for a push, if that commit's own run has
+              # passed. If not, the head stays its own base and runs every
+              # test: this run is the one the deploy gate reads, so it does
+              # not depend on a run that is still going or has failed.
+              if [ -n "${base}" ] && [ "${base}" = "${head}" ]; then
+                parent=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head}" --jq '.parents[0].sha // empty' || true)
+                passed=0
+                if [ -n "${parent}" ]; then
+                  passed=$(gh api \
+                    "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${parent}&per_page=100" \
+                    --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch"))] | length' \
+                    || echo 0)
+                fi
+                if [ "${passed:-0}" -gt 0 ]; then
+                  base="${parent}"
+                fi
               fi ;;
           esac
           # Why every path-scoped job runs; empty while the paths decide.
