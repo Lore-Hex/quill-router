@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-12-25T02:40:07Z",
+  "generated_at": "2026-12-25T04:37:08Z",
   "model_count": 13,
   "models": [
     {
@@ -225,7 +225,6 @@
         "frequency_penalty",
         "logit_bias",
         "max_tokens",
-        "min_p",
         "presence_penalty",
         "repetition_penalty",
         "seed",
@@ -486,15 +485,24 @@
       "id": "z-ai/glm-5.4",
       "upstream_id": "z-ai/glm-5.4",
       "context_length": 1048576,
-      "max_output_tokens": 1048576,
+      "max_output_tokens": 131072,
       "supported_features": [
         "json_mode",
+        "logprobs",
         "reasoning",
+        "structured_outputs",
         "tools"
       ],
       "supported_sampling_parameters": [
+        "frequency_penalty",
+        "logit_bias",
         "max_tokens",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
         "temperature",
+        "top_k",
         "top_p"
       ],
       "provider_route_class": "standard_pass_through",
@@ -520,15 +528,24 @@
       "id": "z-ai/glm-5.4-uncensored",
       "upstream_id": "phala/glm-5.4-uncensored",
       "context_length": 1048576,
-      "max_output_tokens": 1048576,
+      "max_output_tokens": 131072,
       "supported_features": [
         "json_mode",
+        "logprobs",
         "reasoning",
+        "structured_outputs",
         "tools"
       ],
       "supported_sampling_parameters": [
+        "frequency_penalty",
+        "logit_bias",
         "max_tokens",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
         "temperature",
+        "top_k",
         "top_p"
       ],
       "provider_route_class": "confidential_ai",
