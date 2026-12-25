@@ -22,8 +22,7 @@ has money, even when an operator has split the balance over several rows. Whethe
 wait for each other there depends on how many auditors book that workspace's leases in
 the same moment, and on how long a booking holds the row. Neither has been measured,
 so nothing is changed for it. The times of the transactions alone do not show it.
-Spanner's lock statistics do, which name the rows that were waited for, together with
-how many leases of one workspace a booking takes from the same row.
+Spanner's lock statistics do: they name the rows that were waited for.
 
 ## 2. The proposal
 
@@ -53,19 +52,28 @@ too, when a node joins. More shards make it likelier, since more of them move. C
 gives back what no open request holds, at the next checkpoint. The same rule serves
 when an operator lowers K.
 
-**4. When two owners have no room, the answer is 503 with `Retry-After`.** 4.4 says so
-already, and that a sharded workspace never takes the synchronous path. The front door
-does ask a second shard. But then the edge passes the request to Python, which asks a
-front door again and holds the money in the credit rows if that fails. At the rate that
-made the workspace sharded, that is the storm at one row that the shards are there to
-prevent.
+**4. What a sharded workspace is told when no owner has room is left open**, until step
+1 below shows how often it happens. Today the front door asks a second shard, and then
+the request goes to Python, which asks a front door again and holds the money in the
+credit rows if that fails. That is right about the money and slow: at the rate that made
+the workspace sharded, it is the storm at one row that the shards are there to prevent.
+4.4 says 503 with `Retry-After` instead. A rule that does so has to hold these:
 
-- Python goes by the number in the switch's row, which it reads already, and not by the
-  front door's answer. An answer can be missing, and with fewer nodes the number of
-  shards in use can be one.
-- A request that needs more than the largest lease, ten dollars, cannot be held by any
-  owner, however often it is tried. It takes the synchronous path, sharded or not, and
-  is not sent to a front door. There are few of those.
+- A repeat of a request that was admitted finds its admission, and a repeat with another
+  body gets its 409. Both come from the path in Python that also makes the hold, so the
+  503 is only for a new hold.
+- A workspace that can pay is not refused for good. With three dollars left and no
+  lease, a request of 60 cents makes an owner ask for $1.20, which would leave less than
+  the two dollars that a grant has to leave. Every repeat ends the same way, and only
+  the synchronous path can admit it.
+- The same when the money lies in leases of several owners, each with too little room
+  for the request. An owner closes its small leases for such a request today, but it
+  counts those of its own shard alone, so each of two can find that closing them would
+  not help.
+- A request that needs more than the largest lease, ten dollars, takes the synchronous
+  path, sharded or not. No owner can hold it.
+- A process of Python whose copy of the switch is empty or old does not know the number.
+  That is not the same as one owner.
 
 A heartbeat, a settle and a refund need no change. They go to the owner and the lease
 in their envelope.
@@ -96,11 +104,12 @@ in their envelope.
 |---|---|---|
 | 1 | A load run with one workspace at 4,000 a second, `-shards 4`, and four owners | A made-up workspace is chosen whose four shards fall on four nodes already, so nothing is built for it. Each of the four admits a fair part; and what the credit rows cost |
 | 2 | The owners of a workspace's shards are different nodes, and an owner closes the leases of a shard that has left it | A test over many made-up fleets: K shards on K nodes, shard 0 as before, and which shards move when a node goes or comes. And one where the room of the left lease is free again after a checkpoint |
-| 3 | A sharded workspace without room is answered 503, by the edge and by Python, with and without an answer from a front door | The tests of both, and that neither writes a hold. One for a request over ten dollars |
+| 3 | What is told when no owner has room, by a design of its own that takes the list in section 2 and step 1's numbers | A test for each point of the list |
 | 4 | The column, and the number in the switch's copy, on the nodes and in Python | Asked for by itself |
 
 Step 1 belongs to the load runs. The others wait until one workspace comes near 500
-requests a second. If step 1 shows waiting at credit row 0, the grant can start at another row for
-each lease. That has its own work: the donors stay in ascending order in what is
+requests a second, and step 3 comes before the column of step 4 sets any workspace's
+number above one. If step 1 shows waiting at credit row 0, the grant can start at another
+row for each lease. That has its own work: the donors stay in ascending order in what is
 written, the model that tests the money has to follow, and Python's rebalancing of the
 rows must not undo it.
