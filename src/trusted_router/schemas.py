@@ -423,6 +423,8 @@ class RequestBillingResponse(BaseModel):
 
 
 class GatewayAuthorizeRequest(_Lenient):
+    # Per-invocation offer in the boot-signed body, not request identity.
+    peanut_open_ms: int | None = Field(default=None, strict=True, ge=1, le=2**63-1, exclude=True)
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
     speech_input_bytes: int | None = Field(default=None, strict=True, ge=1, le=1024)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)

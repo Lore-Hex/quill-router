@@ -146,6 +146,9 @@ func (b *blocking) Commit(ctx context.Context, _ []store.CommitRequest) ([]store
 func (b *blocking) StopForGap(ctx context.Context, _ store.LeaseRef, _, _ int64) (bool, time.Time, error) {
 	return false, time.Time{}, b.block(ctx, "StopForGap")
 }
+func (b *blocking) StopForAge(ctx context.Context, _ store.LeaseRef, _ int64) (bool, time.Time, error) {
+	return false, time.Time{}, b.block(ctx, "StopForAge")
+}
 func (b *blocking) ReadDrainSince(ctx context.Context, _ store.LeaseRef, _ time.Time) ([]store.DrainRow, time.Time, error) {
 	return nil, time.Time{}, b.block(ctx, "ReadDrainSince")
 }
@@ -234,6 +237,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			"runtime LoadWinners":    func() error { _, _, err := rs.LoadWinners(ctx, ref); return err },
 			"runtime Commit":         func() error { _, _, err := rs.Commit(ctx, nil); return err },
 			"runtime StopForGap":     func() error { _, _, err := rs.StopForGap(ctx, ref, 1, 2); return err },
+			"runtime StopForAge":     func() error { _, _, err := rs.StopForAge(ctx, ref, 1); return err },
 			"runtime ReadDrainSince": func() error { _, _, err := rs.ReadDrainSince(ctx, ref, time.Time{}); return err },
 			"runtime Reap": func() error {
 				_, _, err := rs.Reap(ctx, ref, 1, time.Time{}, store.ReapRow{})
@@ -269,7 +273,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			},
 		}
 		// Every method of every store interface is called.
-		if n := 11 + 3 + 8 + 6 + 2; len(calls) != n {
+		if n := 12 + 3 + 8 + 6 + 2; len(calls) != n {
 			t.Fatalf("%d calls, of %d", len(calls), n)
 		}
 		for name, call := range calls {

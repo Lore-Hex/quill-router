@@ -103,6 +103,16 @@ jobs:
           # Need full history so the auto-commit can push.
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+        # Without a floor git waits for a silent server as long as it takes: on
+        # 2026-12-25 between 06:00Z and 10:00Z, 11 ci.yml checkouts took 8 to 19
+        # minutes. With this it gives up after a minute under 1,000 bytes a
+        # second, and actions/checkout, which passes its environment to git,
+        # fetches again (three attempts; this checkout takes 15 to 24 seconds).
+        # Only here: the pushes below have timeouts of their own, and a push can
+        # be silent while GitHub checks it.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
 
       - name: Start from main's head
         # The checkout above is the commit main had when this run was created.
@@ -722,17 +732,26 @@ jobs:
           #      every module that loads or builds the catalog is unchanged;
           #   3. alias vectors move only if main gained nothing under fastpath/,
           #      the vectors' one reader outside the refresh inputs;
-          #   4. main's head has its own green ci.yml run. In run 50186817172
-          #      the new parent's pending CI failed just after the push;
+          #   4. main's head has a ci.yml run of its own that is green or still
+          #      going, not one that failed. Waiting for green cost 12 of 27
+          #      runs on 2026-12-24/25 one to three more half-hour rounds, and
+          #      6 of them then lost the checked snapshot to a new refresh
+          #      input. If the parent's run then fails (6 of 299 on main did),
+          #      rule 5 still decides on the same code: its run does not wait
+          #      for the parent's, it runs every test itself;
           #   5. after the push, the carried SHA's own exact-SHA ci.yml run is
-          #      dispatched. deploy.yml's gate-on-ci deploys no SHA without a
-          #      green run of that exact SHA, and the job's next step waits for
-          #      this run and fails the refresh loudly unless it is green. The
-          #      combination is fully tested before it can reach production.
+          #      dispatched. The SHA is on main by then, its own merge base, so
+          #      ci.yml runs the complete matrix and takes no skip that stands
+          #      on the parent (31 minutes, 55 at most, on 2026-12-21/25). If
+          #      the compare API still shows main without the SHA, the skips
+          #      apply only with the parent's own success (base-ci);
+          #      deploy.yml's gate-on-ci deploys no SHA without a green run of
+          #      that exact SHA, and the job's next step waits for this run and
+          #      fails the refresh loudly unless it is green. The combination
+          #      is fully tested before it can reach production.
           # So a merge during snapshot CI no longer cancels the run: it
-          # finishes, and the snapshot is carried onto main's head and pushed
-          # once that head is green, its statuses naming the run that checked
-          # its data.
+          # finishes, and the snapshot is carried onto main's head and pushed,
+          # its statuses naming the run that checked its data.
           # A snapshot that changes a parser, or whose acceptance is refused,
           # keeps the exact-SHA path: a superseded run is cancelled at once and
           # the next round carries (with its own CI run) or recomputes.
@@ -742,7 +761,7 @@ jobs:
           REFRESH_BASE=$(git rev-parse HEAD^)
           PUBLISH_BASE="${REFRESH_BASE}"
           MAX_ROUNDS=6
-          # Shared bound for pending parent checks and raced pushes.
+          # The bound for raced pushes.
           MAX_ACCEPT_TRIES=5
           # The time limits count from the job's first step
           # (REFRESH_STARTED_UPTIME), so the minutes everything before this
@@ -1506,16 +1525,10 @@ jobs:
                 echo "  not accepting ci run ${ci_run_id} of ${TESTED_SHA} for main ${main_sha}"
                 break
               fi
-              # Give concurrent CI a short grace. Re-fetch main and check
-              # inputs every try. Fall back to pre-push exact-SHA validation
-              # even on an empty or failed listing.
+              # Fall back to pre-push exact-SHA validation on a main whose CI
+              # failed, and on an empty or failed listing.
               parent_ci=$(main_ci_state "${main_sha}") || parent_ci=unreadable
-              if [ "${parent_ci}" = pending ] && [ "${accept_try}" -lt "${MAX_ACCEPT_TRIES}" ]; then
-                echo "  waiting for main ${main_sha} CI (try ${accept_try}/${MAX_ACCEPT_TRIES})"
-                sleep 15
-                continue
-              fi
-              if [ "${parent_ci}" != green ]; then
+              if [ "${parent_ci}" != green ] && [ "${parent_ci}" != pending ]; then
                 echo "  not accepting ci run ${ci_run_id} for main ${main_sha}: parent CI ${parent_ci:-unknown}; require exact snapshot CI"
                 break
               fi
@@ -1523,7 +1536,7 @@ jobs:
                 break
               fi
               SNAPSHOT_SHA=$(git rev-parse HEAD)
-              echo "  accepting the data-only snapshot onto ${main_sha} as ${SNAPSHOT_SHA}: ci run ${ci_run_id} passed it on ${TESTED_BASE}"
+              echo "  accepting the data-only snapshot onto ${main_sha} (CI ${parent_ci}) as ${SNAPSHOT_SHA}: ci run ${ci_run_id} passed it on ${TESTED_BASE}"
               # The branch names the carried SHA for its own CI run (rule 5).
               timeout -k 10 120 git push --force origin "${SNAPSHOT_SHA}:refs/heads/${BRANCH}"
               publish_snapshot "Snapshot CI passed on ${TESTED_SHA:0:12}; data-only carry onto main"

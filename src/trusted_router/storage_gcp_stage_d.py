@@ -227,11 +227,21 @@ def heartbeat_gateway_atomic(
         cap_micro = _cap_micro(authorization)
         if running_micro > ceiling_micro:
             return reject("usage_exceeds_cap", held_seq=stored_seq)
+        confirm_open = False
+        if stored_seq == 1 and authorization.started_at is None and seq > 1:
+            from trusted_router.peanut_open import opening_hash
+            from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID
+
+            if (selected_endpoint_id == PEANUT_ENDPOINT and authorization.fastpath_envelope is None
+                    and selected_endpoint_identity(authorization, selected_endpoint_id) == ("trustedrouter", PEANUT_ID)):
+                if authorization.heartbeat_hash != opening_hash(authorization, _epoch_millis(started_at)):
+                    return reject("stale_seq", held_seq=stored_seq)
+                confirm_open = True
         updated = transaction.execute_update(
             "UPDATE tr_gateway_authorization SET heartbeat_seq=@seq, "
             "heartbeat_at=@heartbeat_at, heartbeat_hash=@heartbeat_hash, "
             "delivered_usage=@delivered_usage, "
-            "started_at=IF(@seq=1 AND started_at IS NULL,@started_at,started_at), "
+            "started_at=IF((@seq=1 OR @confirm_open) AND started_at IS NULL,@started_at,started_at), "
             "selected_endpoint_id=IF(@seq=1 AND selected_endpoint_id IS NULL,"
             "@selected_endpoint_id,selected_endpoint_id) "
             "WHERE authorization_id=@authorization_id AND settled=false "
@@ -243,6 +253,7 @@ def heartbeat_gateway_atomic(
                 "heartbeat_hash": heartbeat_hash,
                 "delivered_usage": delivered_usage,
                 "started_at": _utc(started_at),
+                "confirm_open": confirm_open,
                 "selected_endpoint_id": selected_endpoint_id,
             },
             param_types={
@@ -252,6 +263,7 @@ def heartbeat_gateway_atomic(
                 "heartbeat_hash": param_types.STRING,
                 "delivered_usage": param_types.STRING,
                 "started_at": param_types.TIMESTAMP,
+                "confirm_open": param_types.BOOL,
                 "selected_endpoint_id": param_types.STRING,
             },
         )

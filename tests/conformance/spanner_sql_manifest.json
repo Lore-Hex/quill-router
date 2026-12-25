@@ -1623,7 +1623,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:1": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1634,7 +1634,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:2": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1645,7 +1645,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:3": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1656,7 +1656,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:4": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1667,7 +1667,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:5": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1678,7 +1678,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_reserved:6": {
-      "fingerprint": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
+      "fingerprint": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
       "scenarios": [
         {
           "bindings": {},
@@ -1689,7 +1689,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:1": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -1700,7 +1700,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:2": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -1711,7 +1711,7 @@
       ]
     },
     "storage_gcp_counter_reconcile:repair_typed_usage:3": {
-      "fingerprint": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
+      "fingerprint": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
       "scenarios": [
         {
           "bindings": {},
@@ -2972,7 +2972,7 @@
       ]
     },
     "storage_gcp_stage_d:txn:1": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
@@ -2983,12 +2983,13 @@
       ]
     },
     "storage_gcp_stage_d:txn:2": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
           "types": {
             "authorization_id": "STRING",
+            "confirm_open": "BOOL",
             "delivered_usage": "STRING",
             "heartbeat_at": "TIMESTAMP",
             "heartbeat_hash": "STRING",
@@ -2996,11 +2997,28 @@
             "seq": "INT64",
             "started_at": "TIMESTAMP"
           }
+        },
+        {
+          "bindings": {},
+          "types": {
+            "authorization_id": "STRING",
+            "confirm_open": "BOOL",
+            "delivered_usage": "STRING",
+            "heartbeat_at": "TIMESTAMP",
+            "heartbeat_hash": "STRING",
+            "selected_endpoint_id": "STRING",
+            "seq": "INT64",
+            "started_at": "TIMESTAMP"
+          },
+          "values": {
+            "confirm_open": true,
+            "seq": 2
+          }
         }
       ]
     },
     "storage_gcp_stage_d:txn:3": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
@@ -5628,10 +5646,10 @@
     "storage_gcp_counter_reconcile:audit_typed_invariants": "2964007b3cf3afa91603dcacadb47b7b71ba2ad83d519cba18d0607381bfe264",
     "storage_gcp_counter_reconcile:_confirm_behind_ledger": "91d2c2b41fc9622e4babb3a065c0a9d816d476b7c82204397b3496ac55ea869f",
     "storage_gcp_counter_reconcile:propose_usage_baselines": "2bb179d8803ff549d950f0d2fbb683a70120de9b72138dcd132dc9947f9dfff5",
-    "storage_gcp_counter_reconcile:repair_typed_reserved": "431b828955121aaefa4b214e81074dd3e276375bb942cb8b26c6dd4f685b5369",
-    "storage_gcp_counter_reconcile:repair_typed_reserved._txn": "9f7d1cd83b19cb5318be6b3bac878ece0b0058287f4e97f89c5d8abcb1e17cab",
-    "storage_gcp_counter_reconcile:repair_typed_usage": "a2f1c29b0f23cd97e3049160b331098840927b550a6f4eb7d73b7fa50938be2b",
-    "storage_gcp_counter_reconcile:repair_typed_usage._txn": "8244f1803714d981fd12109e7831ddaf91365d632f18fe150048938a40658e2d",
+    "storage_gcp_counter_reconcile:repair_typed_reserved": "efc0a22fe69025446bde844481cf2b9cfcc9a786341d41fd15d8b13711af8a14",
+    "storage_gcp_counter_reconcile:repair_typed_reserved._txn": "84ca0567a346076bf37bfb5045ae77e70266ae87d6f3f8fbd6d570981eda69b9",
+    "storage_gcp_counter_reconcile:repair_typed_usage": "985d6cb9135419a735ddaa94fd68d06bf908ca2d64f1605015af03097b6538e3",
+    "storage_gcp_counter_reconcile:repair_typed_usage._txn": "bc15cf97df17fb1b95b7c92d4b40ea7504c8eedd1fe4602416d03fa1307523dc",
     "storage_gcp_counter_reconcile:record_usage_baseline._txn": "6edab65e3359a87ca7664372a250b2e2402417632c0931229dbd2cfcfe584d8b",
     "storage_gcp_credit_debt:read_credit_rows": "265eb91cc06b8f0d0148cf74f25dd27002f71f6113fe5627a484bc655a6c6305",
     "storage_gcp_credit_debt:write_credit_rows": "838ea86390b66f42f90dea765136326596a5c5b3ecb6c85f627717e27c7c7ad8",
@@ -5691,7 +5709,7 @@
     "storage_gcp_shadow_observation:ObservationStore.snapshot_query": "3ba01c37908cd1a6cb113ac4bb5302961cc207a7d9b0c1ea8a4405999e1988b5",
     "storage_gcp_shadow_v2_export:open_page": "9f96c5fe6fb1fa21be6fe58d56f4c8dffed10a376870b43a940086010b0773e1",
     "storage_gcp_speculation_shadow:SpannerSpeculationShadow.resolve": "60b4164bcc55c1a951cc255c39ead135495fc8040f1a2543c71d0a487eb143b6",
-    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
     "storage_gcp_stage_d_policy:advance_stage_d_policy_watermark.txn": "f8692a3d8d16677e42220de0981b22ff0872777f5a80f690e3a91236d0874df8",
     "storage_gcp_stage_d_policy:get_stage_d_policy_watermark": "8a15b7d23674a778d0b3a0267e0a8ed3080f8e99d94c926c79bbcee32f13839d",
     "storage_gcp_strict_budget:reserve_strict_key": "e04729c0c164a2da9412ae17ed4709c8f5bcda80e84d4eb82750a5741dbced62",

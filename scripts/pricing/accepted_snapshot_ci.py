@@ -68,7 +68,8 @@ from pathlib import Path
 
 CI_WORKFLOW = "ci.yml"
 POLL_SECONDS: float = 15
-# A data-only run takes 13-28 minutes; a rerun of one shard about 12 more.
+# The accepted SHA is on main, so its run is the complete matrix: 31 minutes
+# at the median and 55 at most on 2026-12-21/25; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.
 # A requested rerun is looked for as long.

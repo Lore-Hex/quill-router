@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1854,4 +1855,256 @@ type errGrantedStore struct {
 
 func (e *errGrantedStore) GrantedAt(context.Context, store.LeaseRef) (time.Time, bool, error) {
 	return time.Time{}, false, e.err
+}
+
+// TestTooOldLeaseStopsBeforeLostSettleAndRefillChargesIt proves the full rule
+// on the real Spanner store: a lease 26 days old with an open hold, a settle
+// that never arrived at the auditor, and ticks past its fence and reap
+// deadline. Without the age rule, the auditor would store S below the lost
+// settle, reap the hold at its earlier heartbeat, and close the lease; with
+// it, nothing is booked or reaped, the lease stops at gap_seq = applied_seq+1,
+// and a refill that finds the settle in the archive charges it.
+func TestTooOldLeaseStopsBeforeLostSettleAndRefillChargesIt(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	ws := storetest.UniqueID("ws-age-refill")
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member(grantee.Node, grantee.Epoch),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0), "total_credits": int64(1000), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Config{
+		LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+		PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute,
+		Allowance: 1_000_000, RequiredTier: 3,
+	}
+	s, err := store.New(shared, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseID := store.NewLeaseID()
+	ref := store.LeaseRef{Workspace: ws, LeaseID: leaseID}
+	if got, err := s.Grant(ctx, store.GrantRequest{
+		Workspace: ws, LeaseID: leaseID, Region: "us-central1", Owner: grantee,
+		Amount: 200, KeyStatusVersion: 7,
+	}); err != nil || got.Refused != "" {
+		t.Fatalf("Grant: %+v %v", got, err)
+	}
+
+	// While the lease is young, commit heartbeat seq 1 for authorization a1
+	// (estimate 50, running charge 10). Settle seq 2 (charge 45) was
+	// acknowledged by the log and archived, but never reaches the auditor.
+	hb1 := hb(1, "a1", 1, 10)
+	hb1.Estimate = 50
+	hb1.Lease = leaseID
+	settle2 := settle(2, "a1", 45, 0)
+	settle2.Estimate = 50
+	settle2.Lease = leaseID
+
+	var alerts1 []string
+	var a1Mu sync.Mutex
+	now := time.Now().UTC()
+	recs := &fakeRecords{}
+	rt1, err := New(Config{
+		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
+		Clock: func() time.Time { return now },
+		Alert: func(lease, what string) {
+			a1Mu.Lock()
+			alerts1 = append(alerts1, lease+": "+what)
+			a1Mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dHB := on(t, ref, hb1)
+	handleAll(rt1, dHB)
+	round(rt1)
+	if dHB.acked() != 1 {
+		t.Fatalf("heartbeat seq 1 not acked: %d", dHB.acked())
+	}
+
+	if ok, _, err := s.OwnerMarkDraining(ctx, grantee, ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+	row, spannerNow, err := s.ReadLease(ctx, ref)
+	if err != nil || !row.FenceTime.Valid {
+		t.Fatalf("ReadLease after drain: %+v %v", row, err)
+	}
+
+	// Age the lease to 26 days old by Spanner's clock.
+	agedGrant := spannerNow.Add(-26 * 24 * time.Hour).UTC().Truncate(time.Microsecond)
+	if _, err := shared.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL:    `UPDATE tr_lease SET granted_at = @g WHERE workspace_id = @w AND lease_id = @l`,
+			Params: map[string]any{"w": ref.Workspace, "l": ref.LeaseID, "g": agedGrant},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fence tick and a later reap/close tick arrive while settle seq 2 is missing.
+	fenceAt := row.FenceTime.Time.Add(cfg.Skew).UTC().Truncate(time.Microsecond)
+	tickPub := fenceAt.Add(time.Second).UTC().Truncate(time.Microsecond)
+	reapAt := row.Expiry.Add(cfg.MaxLife + cfg.Grace + time.Minute).UTC().Truncate(time.Microsecond)
+	if d := hb1.Snapshot.Deadline.Add(cfg.Grace + time.Minute); d.After(reapAt) {
+		reapAt = d.UTC().Truncate(time.Microsecond)
+	}
+	now = reapAt
+	fenceTick := tick(10, fenceAt)
+	fenceTick.Lease = leaseID
+	reapTick := tick(11, reapAt)
+	reapTick.Lease = leaseID
+
+	dFence := on(t, ref, fenceTick)
+	dFence.at = tickPub
+	dReap := on(t, ref, reapTick)
+	dReap.at = reapAt
+	handleAll(rt1, dFence, dReap)
+	if got := acks(dFence, dReap); !slices.Equal(got, []int{0, 0}) {
+		t.Fatalf("ticks acked before StopForAge: %v", got)
+	}
+	round(rt1)
+
+	if got := acks(dFence, dReap); !slices.Equal(got, []int{1, 1}) {
+		t.Fatalf("ticks not acked after StopForAge: %v", got)
+	}
+	a1Mu.Lock()
+	gotAlerts1 := slices.Clone(alerts1)
+	a1Mu.Unlock()
+	if len(gotAlerts1) != 1 || gotAlerts1[0] != leaseID+": "+AlertGap {
+		t.Fatalf("member 1 alerts = %v, want one AlertGap", gotAlerts1)
+	}
+
+	// A second member seeing another reap/close tick leaves the lease alone.
+	var alerts2 []string
+	var a2Mu sync.Mutex
+	rt2, err := New(Config{
+		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
+		Clock: func() time.Time { return reapAt.Add(cfg.Skew + time.Second) },
+		Alert: func(lease, what string) {
+			a2Mu.Lock()
+			alerts2 = append(alerts2, lease+": "+what)
+			a2Mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateTick := tick(12, reapAt.Add(cfg.Skew+time.Second))
+	lateTick.Lease = leaseID
+	dLate := on(t, ref, lateTick)
+	handleAll(rt2, dLate)
+	round(rt2)
+	if dLate.acked() != 1 {
+		t.Fatalf("member 2 did not ack tick on gap-stopped lease")
+	}
+	a2Mu.Lock()
+	gotAlerts2 := slices.Clone(alerts2)
+	a2Mu.Unlock()
+	if len(gotAlerts2) != 1 || gotAlerts2[0] != leaseID+": "+AlertGap {
+		t.Fatalf("member 2 alerts = %v, want one AlertGap", gotAlerts2)
+	}
+
+	// Verify nothing was booked, nothing was reaped, boundary_seq is unset, and gap_seq = 2.
+	loaded, err := s.Load(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Lease.State != "draining" || loaded.Lease.AppliedSeq != 1 ||
+		loaded.Lease.GapSeq != (spanner.NullInt64{Int64: 2, Valid: true}) ||
+		loaded.Lease.BoundarySeq.Valid || loaded.Lease.Consumed != 0 ||
+		loaded.Lease.FaultUsage != 0 || loaded.Lease.Returned != 0 {
+		t.Fatalf("stopped lease state = %+v", loaded.Lease)
+	}
+	if len(loaded.Holds) != 1 || loaded.Holds[0].AuthorizationID != "a1" || len(loaded.Packs) != 0 {
+		t.Fatalf("stopped lease holds=%+v packs=%+v", loaded.Holds, loaded.Packs)
+	}
+	drainRows, _, err := s.ReadDrainSince(ctx, ref, time.Time{})
+	if err != nil || len(drainRows) != 0 {
+		t.Fatalf("drain rows after age stop = %+v (err=%v), want none", drainRows, err)
+	}
+	if pub := recs.published(); len(pub) != 0 {
+		t.Fatalf("reap record published on age-stopped lease: %v", pub)
+	}
+
+	// Now refill finds seq 1 and the missing settle seq 2 in the archive and charges 45.
+	archive := Archive{
+		Messages: []ArchivedMessage{
+			encodeMsg(t, leaseID, hb1, agedGrant.Add(time.Second)),
+			encodeMsg(t, leaseID, settle2, agedGrant.Add(2*time.Second)),
+			encodeMsg(t, leaseID, fenceTick, tickPub),
+		},
+		SampledAt:     tickPub.Add(RefillTickMargin + time.Minute),
+		OldestUnacked: 30 * time.Second,
+	}
+	res, err := Refill(ctx, s, ref, archive, cfg.Skew, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatalf("Refill: %v", err)
+	}
+	if res.FromSeq != 2 || res.ToSeq != 2 || res.Boundary.S != 2 || res.Booked != 1 || res.Winners != 1 || res.Commits != 1 {
+		t.Fatalf("Refill result = %+v", res)
+	}
+
+	afterRefill, err := s.Load(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRefill.Lease.GapSeq.Valid || afterRefill.Lease.BoundarySeq != (spanner.NullInt64{Int64: 2, Valid: true}) ||
+		afterRefill.Lease.AppliedSeq != 2 || afterRefill.Lease.Consumed != 45 || len(afterRefill.Holds) != 0 {
+		t.Fatalf("lease after refill = %+v holds=%+v", afterRefill.Lease, afterRefill.Holds)
+	}
+	if len(afterRefill.Packs) != 1 || len(afterRefill.Packs[0].Winners) != 1 ||
+		afterRefill.Packs[0].Winners[0].AuthorizationID != "a1" ||
+		afterRefill.Packs[0].Winners[0].Kind != "settle" ||
+		afterRefill.Packs[0].Winners[0].Charge != 45 {
+		t.Fatalf("winners after refill = %+v, want settle a1 charging 45", afterRefill.Packs)
+	}
+	for name, check := range map[string]func(context.Context, string) ([]string, error){
+		"CheckIdentity":    s.CheckIdentity,
+		"CheckWinners":     s.CheckWinners,
+		"CheckBookedUsage": s.CheckBookedUsage,
+	} {
+		if problems, err := check(ctx, ws); err != nil || len(problems) > 0 {
+			t.Fatalf("%s after refill: %v %v", name, problems, err)
+		}
+	}
+
+	// Once S is stored, a 26-day-old lease still closes cleanly and releases the remaining 155.
+	closeClock := reapAt
+	rt3, err := New(Config{
+		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
+		Clock: func() time.Time { return closeClock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeT1 := tick(20, closeClock)
+	closeT1.Lease = leaseID
+	closeT2 := tick(21, closeClock.Add(cfg.Skew+time.Second))
+	closeT2.Lease = leaseID
+	handleAll(rt3, on(t, ref, closeT1))
+	closeClock = closeClock.Add(cfg.Skew + time.Second)
+	handleAll(rt3, on(t, ref, closeT2))
+	round(rt3)
+	closed, err := s.Load(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.Lease.State != "closed" || closed.Lease.Consumed != 45 || closed.Lease.Returned != 155 {
+		t.Fatalf("lease after close = %+v, want closed consumed=45 returned=155", closed.Lease)
+	}
+	if problems, err := s.CheckIdentity(ctx, ws); err != nil || len(problems) > 0 {
+		t.Fatalf("CheckIdentity after close: %v %v", problems, err)
+	}
 }
