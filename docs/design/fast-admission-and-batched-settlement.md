@@ -1043,12 +1043,15 @@ headroom is unchanged.
 **Pause, revoke, trust downgrade, debt, or a switch out of fast mode:**
 
 - Spanner refuses new grants for the workspace.
-- Owners learn of it from the state cache or a pushed control message, within
-  the cache's maximum age. They then stop admitting and close the
-  workspace's leases (§4.2).
-- A workspace marked in debt (above) is in that list: each owner asks for the
-  mark with each round of renewals, every five seconds by default, and closes
-  the workspace's leases. The Go edge learns the mark from its state cache.
+- Owners learn of all but debt from the state cache or a pushed control
+  message, within the cache's maximum age. They then stop admitting and close
+  the workspace's leases (§4.2).
+- A workspace marked in debt (above) is in that list: each owner asks Spanner
+  for the marks of the workspaces whose leases it has open, beside its renewals
+  and as often, every five seconds by default, and closes the leases of those
+  that are marked. A question that fails, or that has no answer by the next one,
+  closes nothing. While none is answered, a lease goes on to the end of its
+  maximum life. The Go edge learns the mark from its state cache.
   - The mark is set on headroom, which leaves leased money out. So a
     workspace whose balance is mostly in leases can be marked by a small
     overrun while it is solvent. It heals: owners stop, the leases return

@@ -405,7 +405,9 @@ func TestAWriteToARowThatChangedStopsTheTransaction(t *testing.T) {
 	}
 }
 
-func TestInDebtReadsShardZeroMarks(t *testing.T) {
+// TestInDebtIsTheGrantsReading: a mark on any row, the first or not, is the
+// workspace's, as it is a grant's refusal, and a NULL is none.
+func TestInDebtIsTheGrantsReading(t *testing.T) {
 	s := spikeStore(t)
 	ctx := context.Background()
 	marked := seedWorkspace(t, 100)
@@ -435,6 +437,20 @@ func TestInDebtReadsShardZeroMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing := storetest.UniqueID("ws")
+	// A repair that wrote its first row alone leaves the mark on another.
+	secondOnly, firstOnly := seedWorkspace(t, 10, 10, 10), seedWorkspace(t, 10, 10, 10)
+	for ws, shard := range map[string]int64{secondOnly: 1, firstOnly: 0} {
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": shard, "in_debt": true})}); err != nil {
+			t.Fatal(err)
+		}
+		if refused, err := s.GrantReadiness(ctx, ws); err != nil || refused != RefusedInDebt {
+			t.Fatalf("the grant's reading: %q %v", refused, err)
+		}
+		if got, err := s.InDebt(ctx, []string{ws}); err != nil || !got[ws] {
+			t.Fatalf("a mark on row %d alone: %v %v, want marked", shard, got, err)
+		}
+	}
 
 	got, err := s.InDebt(ctx, []string{marked, unmarked, nullMark, twoShard, missing, marked})
 	if err != nil {
@@ -567,17 +583,18 @@ func TestInDebtUsesOneStrongTaggedPrimaryKeyRead(t *testing.T) {
 	if !slices.Equal(req.GetColumns(), []string{"workspace_id", "in_debt"}) {
 		t.Fatalf("columns = %v, want [workspace_id in_debt]", req.GetColumns())
 	}
+	// Each workspace's rows once, by the primary key's first part.
 	ks := req.GetKeySet()
-	if ks.GetAll() || len(ks.GetRanges()) != 0 {
-		t.Fatalf("key set = %v, want point keys only", ks)
+	if ks.GetAll() || len(ks.GetKeys()) != 0 {
+		t.Fatalf("key set = %v, want a range for each workspace", ks)
 	}
 	var gotKeys []string
-	for _, k := range ks.GetKeys() {
-		vals := k.GetValues()
-		if len(vals) != 2 || vals[1].GetStringValue() != "0" {
-			t.Fatalf("key = %v, want (workspace_id, 0)", k)
+	for _, r := range ks.GetRanges() {
+		first, last := r.GetStartClosed().GetValues(), r.GetEndClosed().GetValues()
+		if len(first) != 1 || len(last) != 1 || first[0].GetStringValue() != last[0].GetStringValue() {
+			t.Fatalf("range = %v, want one workspace's rows", r)
 		}
-		gotKeys = append(gotKeys, vals[0].GetStringValue())
+		gotKeys = append(gotKeys, first[0].GetStringValue())
 	}
 	slices.Sort(gotKeys)
 	wantKeys := []string{marked, twoShard, unmarked}

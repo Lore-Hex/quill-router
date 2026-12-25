@@ -336,9 +336,9 @@ func TestTheOwnerAdoptsAgainstTheStore(t *testing.T) {
 }
 
 // TestDebtMarkClosesLeaseAndReturnClearsMark: a workspace marked in debt by an
-// overrun that leaves its signed headroom negative has its open lease closed
-// on the next renewal round, and booking that round's checkpoint return through
-// the auditor's commit clears the debt mark.
+// overrun that leaves its signed headroom negative has its open lease closed,
+// and booking what the lease's next checkpoint returns through the auditor's
+// commit clears the debt mark.
 func TestDebtMarkClosesLeaseAndReturnClearsMark(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -400,7 +400,8 @@ func TestDebtMarkClosesLeaseAndReturnClearsMark(t *testing.T) {
 		t.Fatalf("InDebt after overrun: %v, %v; want marked", marked, err)
 	}
 
-	// One renewal round closes lease 1 and checkpoints its 70 of free room.
+	// The answer about its debt closes lease 1, whose next checkpoint returns its 70 of free room.
+	o.CloseInDebt(ctx)
 	if err := o.Renew(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package owner
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -35,18 +36,15 @@ func (o *Owner) who() store.Owner { return store.Owner{Node: o.cfg.Node, Epoch: 
 func (l *Lease) ref() store.LeaseRef { return store.LeaseRef{Workspace: l.workspace, LeaseID: l.id} }
 
 // Run renews the owner's leases every RenewEvery until ctx ends or the
-// owner stops, and, given the record topic, runs its reaper as often,
-// apart, so neither waits for the other. A round or a pass that fails is
-// tried again at the next.
+// owner stops. As often it closes those of workspaces in debt and, given the
+// record topic, runs its reaper, each apart, so none waits for another. A
+// round or a pass that fails is tried again at the next.
 func (o *Owner) Run(ctx context.Context) {
-	var reaper sync.WaitGroup
-	defer reaper.Wait()
+	var apart sync.WaitGroup
+	defer apart.Wait()
+	apart.Go(func() { o.every(ctx, func() { o.CloseInDebt(ctx) }) })
 	if o.cfg.Records != nil {
-		reaper.Add(1)
-		go func() {
-			defer reaper.Done()
-			o.every(ctx, func() { _ = o.Reap(ctx) })
-		}()
+		apart.Go(func() { o.every(ctx, func() { _ = o.Reap(ctx) }) })
 	}
 	o.every(ctx, func() { _ = o.Renew(ctx) })
 }
@@ -72,10 +70,7 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // expiry from Spanner's answer, and only while the owner holds it; one that
 // takes no renewal is draining, revoked or another process's, and the owner
 // stops using it at once, as LeaseLifecycle's OwnerDrops does: it lets it
-// go, and answers what names it as an owner past its cutoff does. Before
-// checkpointing, the round reads the debt marks of the distinct workspaces
-// whose held leases are not yet closing and closes every lease of a marked
-// workspace, logging a failed read without failing the round. With each
+// go, and answers what names it as an owner past its cutoff does. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
 // switch does not enable (W1) is closed, admitting nothing more even once
 // the switch is on again, since it may have been revoked meanwhile and only
@@ -142,7 +137,6 @@ func (o *Owner) Renew(ctx context.Context) error {
 			<-stopped
 		}
 	}
-	o.closeInDebt(ctx, leases)
 	now = o.cfg.Clock()
 	for _, l := range leases {
 		o.adoptDrain(ctx, l)
@@ -211,52 +205,54 @@ func (l *Lease) Close() {
 	l.closing = true
 }
 
-// closeInDebt reads the debt marks of the distinct workspaces whose leases in
-// leases are still held and not yet closing, and closes every held lease of a
-// marked workspace. A failed read logs once and closes nothing so renewals go
-// on and the next round asks again.
-func (o *Owner) closeInDebt(ctx context.Context, leases []*Lease) {
-	var workspaces []string
-	seen := map[string]bool{}
-	for _, l := range leases {
-		if l.openForDebt() && !seen[l.workspace] {
-			seen[l.workspace] = true
-			workspaces = append(workspaces, l.workspace)
-		}
-	}
-	if len(workspaces) == 0 {
+// CloseInDebt asks the store which workspaces of the owner's open leases are
+// marked in debt (§4.7), and closes those leases. A lease that comes while it
+// asks is left alone: its grant read the mark itself, perhaps after this answer
+// was made, and the next question is about it too. A question that fails is
+// logged and closes nothing, and so does one still unanswered after RenewEvery,
+// when the next is due. It holds no lock while it asks: no renewal and no
+// request waits for it.
+func (o *Owner) CloseInDebt(ctx context.Context) {
+	if o.cfg.Spanner == nil {
 		return
 	}
-	slices.Sort(workspaces)
-	marked, err := o.cfg.Spanner.InDebt(ctx, workspaces)
+	o.mu.Lock()
+	if o.stopped {
+		o.mu.Unlock()
+		return
+	}
+	o.rounds.Add(1)
+	leases := make([]*Lease, 0, len(o.leases))
+	for _, l := range o.leases {
+		leases = append(leases, l)
+	}
+	o.mu.Unlock()
+	defer o.rounds.Done()
+	open := map[string][]*Lease{}
+	for _, l := range leases {
+		if l.openForDebt() {
+			open[l.workspace] = append(open[l.workspace], l)
+		}
+	}
+	if len(open) == 0 {
+		return
+	}
+	asking, cancel := context.WithTimeout(ctx, o.cfg.RenewEvery)
+	defer cancel()
+	defer context.AfterFunc(o.ctx, cancel)()
+	marked, err := o.cfg.Spanner.InDebt(asking, slices.Sorted(maps.Keys(open)))
 	if err != nil {
-		if o.ctx.Err() == nil {
+		if ctx.Err() == nil && o.ctx.Err() == nil {
 			o.logf("fastpath: owner reading debt marks: %v", err)
 		}
 		return
 	}
-	anyMarked := false
-	for _, m := range marked {
-		if m {
-			anyMarked = true
-			break
+	for workspace, held := range open {
+		if marked[workspace] {
+			for _, l := range held {
+				l.Close()
+			}
 		}
-	}
-	if !anyMarked {
-		return
-	}
-	// Close every held lease of each marked workspace, including any lease
-	// taken while renewals or the debt read ran.
-	o.mu.Lock()
-	var toClose []*Lease
-	for _, l := range o.leases {
-		if marked[l.workspace] {
-			toClose = append(toClose, l)
-		}
-	}
-	o.mu.Unlock()
-	for _, l := range toClose {
-		l.Close()
 	}
 }
 

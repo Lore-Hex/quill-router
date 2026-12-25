@@ -128,10 +128,11 @@ func readCreditRows(ctx context.Context, txn rowReader, workspace, operation str
 	return rows, nil
 }
 
-// InDebt reads shard 0 of each workspace given in one strong single-use
-// primary-key read, reporting which are marked in debt (NULL is not marked).
-// It takes no lock. An empty list reads nothing, and a workspace without a
-// shard 0 row is absent from the map.
+// InDebt reports which of the workspaces are marked in debt, as a grant finds
+// it: a mark on any of a workspace's credit rows counts, and a NULL is none. It
+// is one strong single-use read of their rows by the primary key's first part,
+// and takes no lock. An empty list reads nothing, and a workspace without a
+// row is absent from the map.
 func (s *Store) InDebt(ctx context.Context, workspaces []string) (map[string]bool, error) {
 	if len(workspaces) == 0 {
 		return map[string]bool{}, nil
@@ -143,7 +144,7 @@ func (s *Store) InDebt(ctx context.Context, workspaces []string) (map[string]boo
 			continue
 		}
 		seen[ws] = true
-		set = append(set, spanner.Key{ws, int64(0)})
+		set = append(set, spanner.Key{ws}.AsPrefix())
 	}
 	ro := s.client.Single()
 	defer ro.Close()
@@ -157,7 +158,7 @@ func (s *Store) InDebt(ctx context.Context, workspaces []string) (map[string]boo
 			if err := row.Columns(&ws, &marked); err != nil {
 				return err
 			}
-			out[ws] = marked.Valid && marked.Bool
+			out[ws] = out[ws] || (marked.Valid && marked.Bool)
 			return nil
 		})
 	if err != nil {

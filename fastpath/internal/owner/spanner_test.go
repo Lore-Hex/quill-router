@@ -8,8 +8,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -63,15 +65,16 @@ type fakeSpanner struct {
 	readsWait bool
 	// readEnded, when set, hears of each such read's end.
 	readEnded chan struct{}
-	// debt marks workspaces in debt; debtCalls records each InDebt call's
-	// workspace list; failDebt fails that many InDebt calls; debtReading,
-	// debtGate and debtWaitCancel synchronize a blocked debt read in tests.
-	debt           map[string]bool
-	debtCalls      [][]string
-	failDebt       int
-	debtReading    chan struct{}
-	debtGate       chan struct{}
-	debtWaitCancel bool
+	// debt marks workspaces in debt. debtCalls has each question's workspaces,
+	// failDebt fails that many of them, and with debtAnswer set an answer, once
+	// read, waits for it. One whose context ended meanwhile waits for debtReturn,
+	// when set. failRenewals fails every renewal.
+	debt         map[string]bool
+	debtCalls    [][]string
+	failDebt     int
+	debtAnswer   chan struct{}
+	debtReturn   chan struct{}
+	failRenewals bool
 }
 
 func (f *fakeSpanner) Grant(ctx context.Context, req store.GrantRequest) (store.GrantResult, error) {
@@ -180,6 +183,9 @@ func (f *fakeSpanner) ReadHoldDrainRows(ctx context.Context, ref store.LeaseRef,
 func (f *fakeSpanner) Renew(ctx context.Context, owner store.Owner, refs []store.LeaseRef) ([]store.RenewResult, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRenewals {
+		return nil, time.Time{}, errors.New("unavailable")
+	}
 	var round []string
 	out := make([]store.RenewResult, len(refs))
 	for i, ref := range refs {
@@ -260,32 +266,28 @@ func (f *fakeSpanner) state() (rounds [][]string, writes, landed []int64, draine
 
 func (f *fakeSpanner) InDebt(ctx context.Context, workspaces []string) (map[string]bool, error) {
 	f.mu.Lock()
-	reading, gate, wait := f.debtReading, f.debtGate, f.debtWaitCancel
-	f.mu.Unlock()
-	if reading != nil {
-		reading <- struct{}{}
-	}
-	if gate != nil {
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if wait {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.debtCalls = append(f.debtCalls, slices.Clone(workspaces))
-	if f.failDebt > 0 {
+	fails, answer := f.failDebt > 0, f.debtAnswer
+	if fails {
 		f.failDebt--
-		return nil, errors.New("debt read failed")
 	}
 	out := make(map[string]bool, len(workspaces))
 	for _, ws := range workspaces {
 		out[ws] = f.debt[ws]
+	}
+	f.mu.Unlock()
+	if fails {
+		return nil, errors.New("debt read failed")
+	}
+	if answer != nil {
+		select {
+		case <-answer:
+		case <-ctx.Done():
+			if f.debtReturn != nil {
+				<-f.debtReturn
+			}
+			return nil, ctx.Err()
+		}
 	}
 	return out, nil
 }
@@ -904,282 +906,301 @@ func TestAbandonmentAndARenewalRace(t *testing.T) {
 	}
 }
 
-// TestAMarkedWorkspacesLeaseClosesOnRenew: a round after a workspace is marked
-// asks once for the distinct non-closing workspaces, closes every lease of the
-// marked workspace before its checkpoint so the checkpoint returns free room,
-// refuses the next admission for room, keeps serving and renewing open holds
-// until they settle, never reopens the lease, and leaves another workspace's
-// lease untouched.
-func TestAMarkedWorkspacesLeaseClosesOnRenew(t *testing.T) {
-	f, sp := spannerFixture(t, 1000, nil)
-	ctx := context.Background()
-	key1 := ShardKey{Workspace: "ws-1", Region: "us-central1", Shard: 0}
-	key2 := ShardKey{Workspace: "ws-2", Region: "us-central1", Shard: 0}
-
-	// Attach lease-1 to key1, add a second lease for ws-1 and one for ws-2.
+// inShards puts the fixture's lease into its shard, so that a request finds it
+// through the owner, and adds a lease of ws-2 in a shard of its own.
+func inShards(t *testing.T, f *fixture) (key1, key2 ShardKey) {
+	t.Helper()
+	key1 = ShardKey{Workspace: "ws-1", Region: "us-central1", Shard: 0}
+	key2 = ShardKey{Workspace: "ws-2", Region: "us-central1", Shard: 0}
 	f.owner.mu.Lock()
-	sh1 := f.owner.shardLocked(key1)
-	f.lease.shard = sh1
-	sh1.leases = append(sh1.leases, f.lease)
-	sh2 := f.owner.shardLocked(key2)
-	f.owner.mu.Unlock()
-	lease1b, err := f.owner.take("lease-1b", "ws-1", 500, start.Add(time.Minute), sh1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lease2, err := f.owner.take("lease-2", "ws-2", 1000, start.Add(time.Minute), sh2)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	hold1, err := f.owner.Admit(key1, Admission{Estimate: 200, Boot: boot})
-	if err != nil || hold1.Lease != "lease-1" {
-		t.Fatalf("initial ws-1 admit: %+v %v", hold1, err)
-	}
-	if _, err := f.owner.Admit(key2, Admission{Estimate: 100, Boot: boot}); err != nil {
-		t.Fatalf("initial ws-2 admit: %v", err)
-	}
-
-	sp.mu.Lock()
-	sp.debt["ws-1"] = true
-	sp.mu.Unlock()
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	calls := sp.debtReadCalls()
-	if len(calls) != 1 || !slices.Equal(calls[0], []string{"ws-1", "ws-2"}) {
-		t.Fatalf("debt calls after round 1 = %v, want [[ws-1 ws-2]]", calls)
-	}
-	if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("ws-1 admit after debt close: %v, want ErrNoRoom", err)
-	}
-	if _, err := f.lease.Admit(Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrClosing) {
-		t.Fatalf("lease-1 admit after debt close: %v, want ErrClosing", err)
-	}
-	r1 := f.lastRecord(t)
-	if r1.Kind != record.Checkpoint || r1.Checkpoint == nil || r1.Checkpoint.Return != 800 || r1.Checkpoint.Final ||
-		r1.Checkpoint.Open != 1 || r1.Checkpoint.OpenSum != 200 {
-		t.Fatalf("lease-1 round 1 checkpoint = %+v %+v, want Return=800 Final=false Open=1 OpenSum=200", r1, r1.Checkpoint)
-	}
-	// lease-1b had no open holds, so its round 1 checkpoint is final and ends it.
-	r1b := f.log.records(t, "lease-1b")
-	if len(r1b) != 1 || r1b[0].Checkpoint == nil || r1b[0].Checkpoint.Return != 500 || !r1b[0].Checkpoint.Final {
-		t.Fatalf("lease-1b round 1 records = %+v, want final checkpoint returning 500", r1b)
-	}
-	select {
-	case <-lease1b.stopped:
-	case <-time.After(time.Minute):
-		t.Fatal("lease-1b did not stop after its final checkpoint")
-	}
-	// ws-2's lease is untouched.
-	r2 := f.log.records(t, "lease-2")
-	if len(r2) != 1 || r2[0].Checkpoint == nil || r2[0].Checkpoint.Return != 0 || r2[0].Checkpoint.Final {
-		t.Fatalf("lease-2 round 1 records = %+v, want non-closing checkpoint", r2)
-	}
-	if got, err := f.owner.Admit(key2, Admission{Estimate: 50, Boot: boot}); err != nil || got.Lease != lease2.id {
-		t.Fatalf("ws-2 admit after ws-1 marked: %+v %v", got, err)
-	}
-
-	// Clearing the mark does not reopen lease-1, and round 2 does not query ws-1
-	// again while its only lease is already closing, yet still renews lease-1.
-	sp.mu.Lock()
-	sp.debt["ws-1"] = false
-	sp.mu.Unlock()
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	calls = sp.debtReadCalls()
-	if len(calls) != 2 || !slices.Equal(calls[1], []string{"ws-2"}) {
-		t.Fatalf("debt calls after round 2 = %v, want second call [ws-2]", calls)
-	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 2 || !slices.Contains(rounds[1], "lease-1") {
-		t.Fatalf("round 2 renewals = %v, want lease-1 still renewed", rounds)
-	}
-	if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("ws-1 admit after mark cleared: %v, want ErrNoRoom", err)
-	}
-
-	// lease-1's open hold settles and the next round finishes the lease.
-	if _, err := f.lease.Settle(ctx, hold1.Auth, 150, sum("hold1")); err != nil {
-		t.Fatalf("settling open hold on closed lease: %v", err)
-	}
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	last := f.lastRecord(t)
-	if last.Kind != record.Checkpoint || last.Checkpoint == nil || last.Checkpoint.Consumed != 150 ||
-		last.Checkpoint.Return != 50 || !last.Checkpoint.Final {
-		t.Fatalf("lease-1 final checkpoint = %+v %+v, want Consumed=150 Return=50 Final=true", last, last.Checkpoint)
-	}
-	select {
-	case <-f.lease.stopped:
-	case <-time.After(time.Minute):
-		t.Fatal("lease-1 did not stop after its final checkpoint")
-	}
-	if _, held := f.owner.Lease("lease-1"); held {
-		t.Fatal("lease-1 is still held after finishing")
-	}
-}
-
-// TestAFailedDebtReadKeepsRenewingAndClosesNextRound: when InDebt fails, the
-// round logs the error once, closes nothing, still renews its leases, and the
-// next round's read closes the marked workspace's lease.
-func TestAFailedDebtReadKeepsRenewingAndClosesNextRound(t *testing.T) {
-	logged := &lines{}
-	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
-	ctx := context.Background()
-	key1 := ShardKey{Workspace: "ws-1", Region: "us-central1", Shard: 0}
-	f.owner.mu.Lock()
-	sh1 := f.owner.shardLocked(key1)
+	sh1, sh2 := f.owner.shardLocked(key1), f.owner.shardLocked(key2)
 	f.lease.shard = sh1
 	sh1.leases = append(sh1.leases, f.lease)
 	f.owner.mu.Unlock()
-
-	if _, err := f.owner.Admit(key1, Admission{Estimate: 200, Boot: boot}); err != nil {
+	if _, err := f.owner.take("lease-2", "ws-2", 1000, start.Add(time.Minute), sh2); err != nil {
 		t.Fatal(err)
 	}
-	sp.mu.Lock()
-	sp.debt["ws-1"] = true
-	sp.failDebt = 1
-	sp.mu.Unlock()
-
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatalf("round 1 with failed debt read returned %v, want nil", err)
-	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 1 || !slices.Equal(rounds[0], []string{"lease-1"}) {
-		t.Fatalf("round 1 renewals = %v, want [[lease-1]]", rounds)
-	}
-	f.lease.mu.Lock()
-	expiry := f.lease.expiry
-	f.lease.mu.Unlock()
-	if !expiry.Equal(sp.expiry) {
-		t.Fatalf("lease expiry = %v, want %v", expiry, sp.expiry)
-	}
-	logs := logged.all()
-	if len(logs) != 1 || !strings.Contains(logs[0], "debt read failed") {
-		t.Fatalf("logs after failed debt read = %q, want one error line", logs)
-	}
-	if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Return != 0 || r.Checkpoint.Final {
-		t.Fatalf("round 1 checkpoint after failed debt read = %+v, want non-closing", r)
-	}
-	if _, err := f.owner.Admit(key1, Admission{Estimate: 100, Boot: boot}); err != nil {
-		t.Fatalf("admission after failed debt read: %v, want success", err)
-	}
-
-	// Next round asks again, closes the lease, and returns the remaining 700.
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := logged.all(); len(got) != 1 {
-		t.Fatalf("logs after clean round 2 = %q, want no new log", got)
-	}
-	if calls := sp.debtReadCalls(); len(calls) != 2 {
-		t.Fatalf("debt calls = %v, want 2", calls)
-	}
-	if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("admission after round 2 debt close: %v, want ErrNoRoom", err)
-	}
-	if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Return != 700 || r.Checkpoint.Final {
-		t.Fatalf("round 2 checkpoint = %+v, want Return=700 Final=false", r)
-	}
+	return key1, key2
 }
 
-// TestAnOwnerWithNoLeasesDoesNotReadDebt: an owner holding no leases, or only
-// leases already closing, makes no InDebt call.
-func TestAnOwnerWithNoLeasesDoesNotReadDebt(t *testing.T) {
-	sp := newFakeSpanner()
-	sp.expiry = start.Add(10 * time.Minute)
-	c := &clock{now: start}
-	o, err := New(Config{
-		Epoch: 1, Node: "owner-1", Spanner: sp, RenewEvery: time.Hour, Window: 30 * time.Second, KeyStatus: 7,
-		Skew: 2 * time.Second, AnswerWait: time.Second, HoldLife: time.Hour, HeartbeatEvery: 30 * time.Second,
-		Clock: c.Now, Enabled: everyWorkspace, NewAuthorization: store.NewAuthorizationID,
-	}, newFakeLog())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer o.Stop()
-	ctx := context.Background()
-
-	if err := o.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if calls := sp.debtReadCalls(); len(calls) != 0 {
-		t.Fatalf("owner with no leases made debt calls: %v", calls)
-	}
-
-	l, err := o.Take(store.NewLeaseID(), "ws-1", 1000, start.Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.Admit(Admission{Estimate: 100, Boot: boot}); err != nil {
-		t.Fatal(err)
-	}
-	l.Close()
-	if err := o.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if calls := sp.debtReadCalls(); len(calls) != 0 {
-		t.Fatalf("owner with only closing leases made debt calls: %v", calls)
-	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 1 {
-		t.Fatalf("closing lease renewals = %v, want 1", rounds)
-	}
+func (f *fakeSpanner) mark(workspace string, inDebt bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.debt[workspace] = inDebt
 }
 
-// TestDebtReadDoesNotBlockRenewalsOrRequests: renewals finish before the debt
-// read begins, admissions run while the debt read is in flight, and cancelling
-// the round's context cancels the debt read.
-func TestDebtReadDoesNotBlockRenewalsOrRequests(t *testing.T) {
-	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = func(string, ...any) {} })
-	sp.mu.Lock()
-	sp.debtReading = make(chan struct{}, 1)
-	sp.debtGate = make(chan struct{})
-	sp.mu.Unlock()
-
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Renew(context.Background()) }()
-	select {
-	case <-sp.debtReading:
-	case <-time.After(time.Minute):
-		t.Fatal("debt read did not begin")
-	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 1 {
-		t.Fatalf("renewals before debt read returned = %v, want 1", rounds)
-	}
-	if _, err := f.lease.Admit(Admission{Estimate: 10, Boot: boot}); err != nil {
-		t.Fatalf("admission while debt read is in flight: %v", err)
-	}
-	close(sp.debtGate)
-	select {
-	case err := <-done:
+// TestTheLeasesOfAWorkspaceInDebtClose: one question for the workspaces of the
+// open leases, each once. Every lease of the marked one closes: it admits
+// nothing, returns its free room at the next round, serves its open hold until
+// that ends, and does not open again when the mark is gone. The other
+// workspace's lease goes on.
+func TestTheLeasesOfAWorkspaceInDebtClose(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil)
+		ctx := context.Background()
+		key1, key2 := inShards(t, f)
+		lease1b, err := f.owner.take("lease-1b", "ws-1", 500, start.Add(time.Minute), f.lease.shard)
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Minute):
-		t.Fatal("round did not finish")
-	}
-
-	// Cancelling the round's context ends the debt read.
-	sp.mu.Lock()
-	sp.debtGate = nil
-	sp.debtWaitCancel = true
-	sp.mu.Unlock()
-	rctx, rcancel := context.WithCancel(context.Background())
-	go func() { done <- f.owner.Renew(rctx) }()
-	select {
-	case <-sp.debtReading:
-	case <-time.After(time.Minute):
-		t.Fatal("second debt read did not begin")
-	}
-	rcancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("round with cancelled debt read returned %v, want nil", err)
+		hold, err := f.owner.Admit(key1, Admission{Estimate: 200, Boot: boot})
+		if err != nil || hold.Lease != "lease-1" {
+			t.Fatalf("the first request: %+v %v", hold, err)
 		}
-	case <-time.After(time.Minute):
-		t.Fatal("round did not return after context cancellation")
+		round := func() {
+			t.Helper()
+			f.owner.CloseInDebt(ctx)
+			if err := f.owner.Renew(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sp.mark("ws-1", true)
+		round()
+		if calls := sp.debtReadCalls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"ws-1", "ws-2"}) {
+			t.Fatalf("the questions: %v, want one for ws-1 and ws-2", calls)
+		}
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request of a workspace in debt: %v, want ErrNoRoom", err)
+		}
+		if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Return != 800 || r.Checkpoint.Final ||
+			r.Checkpoint.Open != 1 || r.Checkpoint.OpenSum != 200 {
+			t.Fatalf("lease-1's checkpoint: %+v, want 800 returned and the hold of 200 open", r.Checkpoint)
+		}
+		// lease-1b has no hold open, so its checkpoint is its last.
+		if r := f.log.records(t, "lease-1b"); len(r) != 1 || r[0].Checkpoint == nil || r[0].Checkpoint.Return != 500 ||
+			!r[0].Checkpoint.Final {
+			t.Fatalf("lease-1b's records: %+v, want a final checkpoint that returns 500", r)
+		}
+		<-lease1b.stopped
+		if r := f.log.records(t, "lease-2"); len(r) != 1 || r[0].Checkpoint == nil || r[0].Checkpoint.Return != 0 ||
+			r[0].Checkpoint.Final {
+			t.Fatalf("lease-2's records: %+v, want a checkpoint that returns nothing", r)
+		}
+		if got, err := f.owner.Admit(key2, Admission{Estimate: 50, Boot: boot}); err != nil || got.Lease != "lease-2" {
+			t.Fatalf("a request of the other workspace: %+v %v", got, err)
+		}
+
+		sp.mark("ws-1", false)
+		round()
+		if calls := sp.debtReadCalls(); len(calls) != 2 || !slices.Equal(calls[1], []string{"ws-2"}) {
+			t.Fatalf("the questions: %v, want the second for ws-2 alone", calls)
+		}
+		if rounds, _, _, _ := sp.state(); len(rounds) != 2 || !slices.Contains(rounds[1], "lease-1") {
+			t.Fatalf("the renewals: %v, want lease-1, whose hold is open, still renewed", rounds)
+		}
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request once the mark is gone: %v, want ErrNoRoom of the closed lease", err)
+		}
+
+		if _, err := f.lease.Settle(ctx, hold.Auth, 150, sum("hold")); err != nil {
+			t.Fatalf("settling the hold of a closed lease: %v", err)
+		}
+		round()
+		if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Consumed != 150 || r.Checkpoint.Return != 50 ||
+			!r.Checkpoint.Final {
+			t.Fatalf("lease-1's last checkpoint: %+v, want 150 consumed, 50 returned, final", r.Checkpoint)
+		}
+		<-f.lease.stopped
+	})
+}
+
+// TestAFailedDebtQuestionClosesNothing: it is logged once, and the next one
+// closes the lease.
+func TestAFailedDebtQuestionClosesNothing(t *testing.T) {
+	logged := &lines{}
+	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
+	ctx := context.Background()
+	key1, _ := inShards(t, f)
+	sp.mark("ws-1", true)
+	sp.failDebt = 1
+
+	f.owner.CloseInDebt(ctx)
+	if logs := logged.all(); len(logs) != 1 || !strings.Contains(logs[0], "debt read failed") {
+		t.Fatalf("the log after a failed question: %q, want one line", logs)
 	}
+	if _, err := f.owner.Admit(key1, Admission{Estimate: 100, Boot: boot}); err != nil {
+		t.Fatalf("a request after a failed question: %v", err)
+	}
+	f.owner.CloseInDebt(ctx)
+	if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("a request after the next question: %v, want ErrNoRoom", err)
+	}
+	if logs := logged.all(); len(logs) != 1 {
+		t.Fatalf("the log after an answer: %q, want no new line", logs)
+	}
+}
+
+// TestAnOwnerWithNoOpenLeaseAsksForNoDebt: with no lease, with one that is
+// closing already, and once it has stopped.
+func TestAnOwnerWithNoOpenLeaseAsksForNoDebt(t *testing.T) {
+	f, sp := spannerFixture(t, 1000, nil)
+	ctx := context.Background()
+	f.admit(t, 100, false) // keeps the lease, which is closing below
+	f.lease.Close()
+	f.owner.CloseInDebt(ctx)
+	f.owner.Let("lease-1")
+	f.owner.CloseInDebt(ctx)
+	f.owner.Stop()
+	f.owner.CloseInDebt(ctx)
+	if calls := sp.debtReadCalls(); len(calls) != 0 {
+		t.Fatalf("the questions: %v, want none", calls)
+	}
+}
+
+// TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile: the mark was read, then
+// cleared, and a new lease granted, before the answer came. The lease that the
+// question was about closes and the new one admits.
+func TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil)
+		key1, _ := inShards(t, f)
+		sp.mark("ws-1", true)
+		answer := make(chan struct{})
+		sp.debtAnswer = answer
+		asked := make(chan struct{})
+		go func() {
+			defer close(asked)
+			f.owner.CloseInDebt(context.Background())
+		}()
+		synctest.Wait() // the marks are read, and the answer is under way
+		sp.mark("ws-1", false)
+		if _, err := f.owner.take("lease-1b", "ws-1", 500, start.Add(time.Minute), f.lease.shard); err != nil {
+			t.Fatal(err)
+		}
+		close(answer)
+		<-asked
+		if _, err := f.lease.Admit(Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrClosing) {
+			t.Fatalf("the lease that was asked about: %v, want ErrClosing", err)
+		}
+		if got, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); err != nil || got.Lease != "lease-1b" {
+			t.Fatalf("a request on the lease that came meanwhile: %+v %v", got, err)
+		}
+	})
+}
+
+// running starts Run at a round every five seconds, and gives what lets one
+// round's time go by: the owner's clock moves with the bubble's, and Spanner
+// gives a renewal thirty seconds from it.
+func running(t *testing.T, f *fixture, sp *fakeSpanner) (round func()) {
+	t.Helper()
+	ran := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		defer close(ran)
+		f.owner.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ran
+	})
+	synctest.Wait()
+	return func() {
+		f.clock.advance(5 * time.Second)
+		sp.mu.Lock()
+		sp.expiry = f.clock.Now().Add(30 * time.Second)
+		sp.mu.Unlock()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+	}
+}
+
+func everyFiveSeconds(c *Config) {
+	c.RenewEvery = 5 * time.Second
+	c.Logf = func(string, ...any) {}
+}
+
+// TestNothingWaitsForADebtAnswer: while no question is answered the leases are
+// renewed and admit long past the expiry they came with, and each question
+// gives way to the next, so that the first answer closes the lease.
+func TestNothingWaitsForADebtAnswer(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
+		key1, key2 := inShards(t, f)
+		sp.mark("ws-1", true)
+		answer := make(chan struct{})
+		sp.debtAnswer = answer
+		round := running(t, f, sp)
+		for i := range 20 { // 100 seconds: the leases came with 60
+			round()
+			for _, key := range []ShardKey{key1, key2} {
+				if _, err := f.owner.Admit(key, Admission{Estimate: 1, Boot: boot}); err != nil {
+					t.Fatalf("%s's request at round %d, with no answer about debt: %v", key.Workspace, i+1, err)
+				}
+			}
+		}
+		if rounds, _, _, _ := sp.state(); len(rounds) != 20 {
+			t.Fatalf("%d rounds of renewals, want 20", len(rounds))
+		}
+		if calls := sp.debtReadCalls(); len(calls) != 20 {
+			t.Fatalf("%d questions about debt, want 20", len(calls))
+		}
+		sp.mu.Lock()
+		sp.debtAnswer = nil
+		sp.mu.Unlock()
+		round()
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request once a question is answered: %v, want ErrNoRoom", err)
+		}
+	})
+}
+
+// TestDebtClosesALeaseWhoseRenewalsFail: the question does not depend on a
+// renewal, which may fail for as long as the lease has left.
+func TestDebtClosesALeaseWhoseRenewalsFail(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
+		key1, _ := inShards(t, f)
+		sp.failRenewals = true
+		round := running(t, f, sp)
+		round()
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); err != nil {
+			t.Fatalf("a request before the mark: %v", err)
+		}
+		sp.mark("ws-1", true)
+		round()
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request after the mark, the renewals failing: %v, want ErrNoRoom", err)
+		}
+	})
+}
+
+// TestStoppingEndsADebtQuestion: Stop ends the question and returns once it
+// has ended, and nothing is logged of it.
+func TestStoppingEndsADebtQuestion(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		logged := &lines{}
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
+		sp.debtAnswer, sp.debtReturn = make(chan struct{}), make(chan struct{})
+		asked := make(chan struct{})
+		go func() {
+			defer close(asked)
+			f.owner.CloseInDebt(context.Background())
+		}()
+		synctest.Wait()
+		if calls := sp.debtReadCalls(); len(calls) != 1 {
+			t.Fatalf("the questions: %v, want one under way", calls)
+		}
+		began := time.Now()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			f.owner.Stop()
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned with the question still under way")
+		default:
+		}
+		close(sp.debtReturn)
+		<-stopped
+		<-asked
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop took %v, want the question ended at once", took)
+		}
+		if logs := logged.all(); len(logs) != 0 {
+			t.Fatalf("the log: %q, want nothing of a question that Stop ended", logs)
+		}
+	})
 }
