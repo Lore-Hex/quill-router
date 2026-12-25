@@ -400,6 +400,12 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/hipaa-llm-api",
     "/llm-zero-data-retention",
     "/claude-api-privacy",
+    "/verify-ai-model",
+    "/llm-model-substitution",
+    "/confidential-inference-verification",
+    "/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry",
+    "/multi-cloud-llm-api",
+    "/bedrock-throttling-quota-guide",
     "/litellm-alternative",
     "/portkey-alternative",
     "/confidential-computing-llm",
@@ -2340,6 +2346,132 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         description=(
             "Zero data retention as a structural property of the open-source code, "
             "not just a contract clause. Multi-provider routing with the same posture."
+        ),
+    ),
+    "verify-ai-model": PublicPage(
+        template="public/verify_ai_model.html",
+        title="How to Verify Which AI Model Your API Is Serving",
+        description=(
+            "Verify an LLM API with provider pinning, model precision evidence, signed receipts and confidential-compute attestation. A practical TrustedRouter checklist."
+        ),
+        faq_items=(
+            (
+                "Can I identify an AI model by asking it its name?",
+                "No. A generated self-description is not authenticated evidence. Record the endpoint and route, inspect configuration evidence, and verify relevant attestations and signed records.",
+            ),
+            (
+                "Does a signed receipt prove the exact model weights?",
+                "It authenticates the gateway record and request/response integrity. Exact upstream weights require additional evidence that binds and enforces the model artifacts in the attested inference workload.",
+            ),
+            (
+                "How does TrustedRouter help verify a model API?",
+                "It provides explicit provider routing, reviewed precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
+            ),
+        ),
+    ),
+    "llm-model-substitution": PublicPage(
+        template="public/llm_model_substitution.html",
+        title="LLM Model Substitution: How to Evaluate an AI API",
+        description=(
+            "Understand model substitution, shadow API research and legitimate deployment changes. Learn how to evaluate providers with route controls and verifiable evidence."
+        ),
+        faq_items=(
+            (
+                "What is LLM model substitution?",
+                "It is serving a different model or deployment from the one represented to a buyer. Disclosed routing, version updates and quantization should be distinguished from undisclosed substitution.",
+            ),
+            (
+                "Do different outputs prove that an API is serving a fake model?",
+                "No. Sampling, prompts, quantization, tools and serving settings can all change outputs. Repeated controlled tests can reveal differences but do not alone authenticate the weights.",
+            ),
+            (
+                "Are third-party AI APIs inherently untrustworthy?",
+                "No. Evaluate the individual route, disclosures and verification evidence. Research about sampled shadow APIs should not be generalized to every hosting provider or aggregator.",
+            ),
+        ),
+    ),
+    "confidential-inference-verification": PublicPage(
+        template="public/confidential_inference_verification.html",
+        title="Confidential Inference Verification: Attestation and Model Identity",
+        description=(
+            "Learn what confidential computing proves about AI inference. Check workload attestation, model artifact binding, encrypted channels and signed response receipts."
+        ),
+        faq_items=(
+            (
+                "Does confidential computing prove which AI model is running?",
+                "Only when the verification design also binds and enforces the expected model artifacts in the measured serving workload. Hardware or gateway attestation alone does not prove arbitrary upstream weights.",
+            ),
+            (
+                "What is the difference between a receipt and attestation?",
+                "Attestation provides evidence about a measured execution environment. A signed inference receipt authenticates a request-specific gateway record. Both require verification, and neither should be given a broader scope than its claims.",
+            ),
+            (
+                "Is TrustedRouter precision metadata runtime-verified?",
+                "No. Current published precision evidence is a reviewed configuration snapshot marked runtime_verified: false. Use its sources and review date alongside the route-specific attestation evidence.",
+            ),
+        ),
+    ),
+    "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry": PublicPage(
+        template="public/cloud_inference_hub.html",
+        title="Bedrock vs Vertex AI vs Azure AI Foundry: How to Choose",
+        description=(
+            "Compare Amazon Bedrock, Google Vertex AI and Microsoft Foundry by capacity, pricing, deployment and portability. See where TrustedRouter adds independent provider choice."
+        ),
+        faq_items=(
+            (
+                "Which cloud AI platform is best?",
+                "Choose by workload: model quality, available capacity, governance, existing cloud integrations and total cost. TrustedRouter can add eligible provider routes alongside your current cloud rather than replacing its whole platform.",
+            ),
+            (
+                "Are catalog counts directly comparable?",
+                "No. A model catalog can contain hosted APIs, deployments you operate and multiple versions. Compare the exact running route, capacity and terms needed for your workload.",
+            ),
+            (
+                "Can I use TrustedRouter alongside all three clouds?",
+                "You can keep existing cloud integrations and use TrustedRouter for supported inference workloads. Check each model route and your procurement, privacy and jurisdiction requirements before shifting traffic.",
+            ),
+        ),
+    ),
+    "multi-cloud-llm-api": PublicPage(
+        template="public/multi_cloud_llm_api.html",
+        title="Multi-Cloud LLM API: Inference Without One-Cloud Dependence",
+        description=(
+            "Build a portable LLM inference workflow with TrustedRouter. Compare eligible providers, enforce privacy filters and test failover without replacing your cloud platform."
+        ),
+        faq_items=(
+            (
+                "Does an OpenAI-compatible API eliminate vendor lock-in?",
+                "It reduces request-format integration work but does not eliminate model-specific behavior, cloud integrations or commercial commitments. Test tools, outputs and fallback routes before migration.",
+            ),
+            (
+                "Can fallback change the model?",
+                "It depends on the route and request configuration. Separate same-model provider fallback from different-model fallback, and evaluate substitute models before using them in production.",
+            ),
+            (
+                "What should remain fixed during failover?",
+                "Privacy, jurisdiction, model capabilities, price limits and the overall request deadline should remain explicit. Do not loosen hard requirements merely to obtain a response.",
+            ),
+        ),
+    ),
+    "bedrock-throttling-quota-guide": PublicPage(
+        template="public/bedrock_quota_guide.html",
+        title="Bedrock Throttling and Quotas: Diagnose 429s and Add Capacity",
+        description=(
+            "Troubleshoot Amazon Bedrock throttling with quota checks, bounded retries and inference profiles. Evaluate TrustedRouter for approved overflow workloads."
+        ),
+        faq_items=(
+            (
+                "Does a Bedrock 429 always mean AWS has no GPUs?",
+                "No. Diagnose the exact error, account quota, inference profile and traffic pattern. Throttling can reflect a limit or burst rather than a universal shortage of capacity.",
+            ),
+            (
+                "Should I enable cross-region inference first?",
+                "Evaluate it for supported models after checking permissions and processing-boundary requirements. It expands eligible AWS Regions; it is different from routing to an independent provider.",
+            ),
+            (
+                "Can TrustedRouter bypass my AWS quotas?",
+                "No. It can serve an approved workload through a separate eligible provider route. That does not change AWS account limits and depends on model compatibility and available capacity.",
+            ),
         ),
     ),
     "claude-api-privacy": PublicPage(
