@@ -2242,9 +2242,9 @@ day is twenty-four hours in a row, and it counts when:
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
   lines on either side of one counts against the day if it differs or failed
-  (but a settle that found the edge between two routing snapshots, which passes
-  through by §5.1, only when there are more of them than one for each hundred
-  compared or answered),
+  (but not a settle that found the edge between two routing snapshots, which
+  passes through by §5.1: one within a minute of the end that its own node told
+  of),
   and not towards its thousand; and a difference written within ten minutes of
   either end counts against the day whatever the lines say. A process that started within the day is
   counted from nothing, whatever its first line has. Of a process whose totals

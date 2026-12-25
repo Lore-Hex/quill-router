@@ -167,7 +167,7 @@ def test_a_whole_day(of: str) -> None:
         # may have been of other days.
         "of": of, "start": comparison_day._iso_ms(START), "end": comparison_day._iso_ms(END),
         "processes": 2, "arrived": 1209, "compared": 1198 + 4, "least": 1000, "ends": {"same": 1209},
-        "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "apart": 0,
+        "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "between_snapshots": 0, "apart": 0,
         "apart_sha256": hashlib.sha256(b"").hexdigest(),
         "whole": True, "counts": True,
     }
@@ -283,26 +283,89 @@ def test_a_settle_that_failed_by_a_reason_is_wrong_and_told_of() -> None:
     assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"]
 
 
-@pytest.mark.parametrize(("without", "right"), [(11, True), (12, False)])
-def test_a_few_settles_without_a_snapshot_are_right_on_a_day(without: int, right: bool) -> None:
-    """The edge has none between a snapshot's end and the router's next: one for each hundred of the 1,198."""
-    word = "failed.no_snapshot"
-    lines = _served(of="settle", **{word: without})
-    apart = [_apart(n, word, f"gwa-{n}", of="settle") for n in range(1, without + 1)]
-    found = _day([*lines, *apart], "settle")
-    assert found["compared"] == 1198 and found["whole"] and found["counts"] is right, found
-    assert found["wrong"] == ({} if right else {word: without})
-    assert found["ends"][word] == found["apart"] == without
-    # One whose line is lost is still a fault.
-    lost = _day([*lines, *apart[:-1]], "settle")
-    assert not lost["whole"] and not lost["counts"]
+NO_SNAPSHOT = "failed.no_snapshot"
 
 
-def test_no_other_failure_is_let_through_with_those_without_a_snapshot() -> None:
-    lines = _served(of="settle", **{"failed.no_snapshot": 1, "failed.no_admitter": 1})
-    apart = [_apart(1, word, "gwa-1", of="settle") for word in ("failed.no_snapshot", "failed.no_admitter")]
-    found = _day([*lines, *apart], "settle")
+def _snapshot_ended(at: int, instance: str = "inst-a1") -> str:
+    """A node's line of the end of its routing snapshot, which has whole seconds."""
+    assert at % 1000 == 0
+    return (f"{instance} {_iso(at + 2)} 2026/12/23 04:30:00 fastpath edge snapshot: expired "
+            f"sha256={'5e' * 32} not_after={at // 1000}\n")
+
+
+def _without_snapshot(number: int, at: int, process: str = "a1", instance: str = "inst-a1") -> str:
+    """The line of a settle that found its node without a routing snapshot, as the node's journal has it."""
+    said = _apart(number, NO_SNAPSHOT, f"gwa-{process}-{number}", process, "settle", instance="")
+    return f"{instance} {_iso(at)} 2026/12/23 04:30:00 {said}"
+
+
+@pytest.mark.parametrize(("after", "right"), [(-1, False), (0, True), (13_300, True), (60_000, True), (60_001, False)])
+def test_a_settle_just_after_its_nodes_snapshot_ended_is_right(after: int, right: bool) -> None:
+    """The edge has none until the router has compiled the next, and passes the settle on."""
+    ended = START + 3 * HOUR
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 2}), _snapshot_ended(ended),
+             _without_snapshot(1, ended + 500), _without_snapshot(2, ended + after)]
+    found = _day(lines, "settle")
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {NO_SNAPSHOT: 1})
+    assert found["between_snapshots"] == (2 if right else 1)
+    assert found["ends"][NO_SNAPSHOT] == found["apart"] == 2
+
+
+@pytest.mark.parametrize("ended", ["nowhere", "on another node", "before the last end", "without a time"])
+def test_a_settle_without_a_snapshot_is_wrong_when_its_node_told_of_no_end(ended: str) -> None:
+    at = START + 3 * HOUR
+    told = {
+        "nowhere": [],
+        "on another node": [_snapshot_ended(at - 1000, "inst-b2")],
+        # A node that got no other snapshot after that one.
+        "before the last end": [_snapshot_ended(at - HOUR)],
+        "without a time": [_snapshot_ended(at - 1000)],
+    }[ended]
+    apart = _without_snapshot(1, at)
+    if ended == "without a time":
+        apart = _apart(1, NO_SNAPSHOT, "gwa-1", of="settle")
+    found = _day([*_served(of="settle", **{NO_SNAPSHOT: 1}), *told, apart], "settle")
+    assert found["whole"] and not found["counts"], found
+    assert found["wrong"] == {NO_SNAPSHOT: 1} and found["between_snapshots"] == 0
+
+
+def test_a_settle_without_a_snapshot_that_a_process_did_not_count_is_judged_alike() -> None:
+    """One that was ended by force has not said all in its totals; its lines have the rest."""
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1}), _snapshot_ended(END - HOUR), _without_snapshot(1, END - HOUR + 900)]
+    assert _day([*lines, _without_snapshot(2, END - HOUR + 950)], "settle")["wrong"] == {}
+    found = _day([*lines, _without_snapshot(2, END - 30 * MINUTE)], "settle")
+    assert found["wrong"] == {NO_SNAPSHOT: 1} and found["between_snapshots"] == 1 and not found["counts"]
+
+
+def test_one_without_a_snapshot_whose_line_is_lost_is_a_fault() -> None:
+    lost = _day([*_served(of="settle", **{NO_SNAPSHOT: 1}), _snapshot_ended(START + HOUR)], "settle")
+    assert not lost["whole"] and not lost["counts"] and lost["wrong"] == {NO_SNAPSHOT: 1}
+
+
+def test_no_other_failure_is_let_through_just_after_a_snapshots_end() -> None:
+    at = START + HOUR
+    other = _apart(1, "failed.no_admitter", "gwa-1", of="settle", instance="")
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1, "failed.no_admitter": 1}), _snapshot_ended(at),
+             _without_snapshot(1, at + 10), f"inst-a1 {_iso(at + 20)} {other}"]
+    found = _day(lines, "settle")
     assert found["whole"] and not found["counts"] and found["wrong"] == {"failed.no_admitter": 1}
+
+
+def test_another_failure_just_after_a_snapshots_end_does_not_speak_for_one_without_a_snapshot() -> None:
+    """Each kind of failure has a first of its own."""
+    at = START + HOUR
+    other = _apart(1, "failed.busy", "gwa-1", of="settle", instance="")
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1, "failed.busy": 1}), _snapshot_ended(at),
+             f"inst-a1 {_iso(at + 20)} {other}", _without_snapshot(1, at + HOUR)]
+    found = _day(lines, "settle")
+    assert found["whole"] and found["wrong"] == {"failed.busy": 1, NO_SNAPSHOT: 1} and found["between_snapshots"] == 0
+
+
+def test_a_heartbeat_that_failed_without_a_snapshot_is_wrong() -> None:
+    """The edge says "passed" of those, so the word itself is a fault there, whatever ended."""
+    found = _day([*_served(of="edge_heartbeat", **{NO_SNAPSHOT: 1}), _snapshot_ended(START + HOUR)], "edge_heartbeat")
+    assert not found["counts"] and found["wrong"] == {NO_SNAPSHOT: 1}
 
 
 def test_an_empty_day_does_not_count() -> None:
@@ -690,7 +753,8 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # Finding 4 / C2: process A writes an in-day differs after its last totals
     # and stops for an explained reason; process B on the SAME instance reports
     # a clean closing line, then increments differs 5 minutes after the day with
-    # B's individual differs line lost. B's post-day increment must NOT absorb A's.
+    # B's individual differs line lost. A's line may stand for B's there, and the
+    # day does not count either way.
     shared_b = _served("b2", of, got=1200, instance="inst-shared")
     finding4 = [
         *shared_b,
@@ -1144,7 +1208,7 @@ RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
@@ -1158,14 +1222,19 @@ SERVED_LINES = """(set -o pipefail; gcloud logging read 'resource.type="http_loa
 (set -o pipefail; for ip in $(cut -f1 served_raw.txt | sort -u); do for order in asc desc; do
     gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
       AND jsonPayload.connection.dest_ip="'"$ip"'" AND jsonPayload.dest_instance.vm_name:*
-      AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \\
+      AND timestamp>="2026-12-22T23:00:00Z" AND timestamp<"2026-12-24T01:00:00Z"' \\
       --project=quill-cloud-proxy --order="$order" --limit=1 \\
-      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name)' || exit 1
-  done; done | sort -u > nodes.txt) || exit 1
+      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name,jsonPayload.start_time,jsonPayload.end_time)' || exit 1
+  done; done > nodes.txt) || exit 1
 (set -o pipefail; awk -F'\\t' 'FILENAME == ARGV[1] {
-      if ($1 in node) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
-      node[$1] = $2; known++; next }
+      if (($1 in node) && node[$1] != $2) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; a = substr($3, 1, 19); b = substr($4, 1, 19); known++
+      if (!($1 in from) || a < from[$1]) from[$1] = a
+      if (b > to[$1]) to[$1] = b
+      next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { at = substr($2, 1, 19) }
+    at < from[$1] || at > to[$1] { print "the flow log has " $1 " from " from[$1] " to " to[$1] ", and it served at " at > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 """
@@ -1247,6 +1316,11 @@ def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:
     assert read in stopping
 
 
+def _flows(ip: str, node: str, first: int, last: int) -> str:
+    """An address's first flow and its last, as the runbook's second command writes them."""
+    return "".join(f"{ip}\t{node}\t{_iso(a)}\t{_iso(b)}\n" for a, b in ((first, first + MINUTE), (last - MINUTE, last)))
+
+
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
     """The runbook's own awk, over a list of nodes and the balancer log's answer."""
     words = shlex.split(SERVED_LINES[SERVED_LINES.index("awk -F") : SERVED_LINES.index("nodes.txt served_raw.txt")])
@@ -1284,8 +1358,16 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
     assert ten == dt.timedelta(milliseconds=comparison_day.SILENT)  # the first and the last that the tool counts
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
-    # Both the balancer's and the flow log's.
-    assert SERVED_LINES.count(f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"') == 2
+    assert SERVED_LINES.count(f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"') == 1
+    # The flow log's have an hour more on either side, so that a node there all day is in it before and after.
+    hour = dt.timedelta(hours=1)
+    assert SERVED_LINES.count(f'timestamp>="{(start - hour).strftime(stamp)}" AND timestamp<"{(start + day + hour).strftime(stamp)}"') == 1
+    ended = _snapshot_ended(START)
+    assert 'OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")' in NODES_LINES
+    assert "fastpath edge snapshot: expired " in ended and comparison_day.SNAPSHOT_ENDED.search(ended)
+    # As the edge writes it.
+    logged = (RUNBOOK.parents[2] / "fastpath/internal/edge/snapshot.go").read_text(encoding="utf-8")
+    assert 'p.logf("fastpath edge snapshot: expired sha256=%s not_after=%d", h.claims.SHA256, h.claims.NotAfter)' in logged
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
     assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
@@ -1334,7 +1416,7 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
         ]
 
     nodes = tmp_path / "nodes.txt"
-    nodes.write_text("10.0.0.19\ttr-fastpath-19\n10.0.0.20\ttr-fastpath-20\n", encoding="utf-8")
+    nodes.write_text("".join(_flows(f"10.0.0.{n}", f"tr-fastpath-{n}", start - HOUR, end + HOUR) for n in (19, 20)), encoding="utf-8")
     answer = "".join(
         f"10.0.0.{node}\t{_iso(at)}\n" for node in (19, 20) for at in range(start + 2 * MINUTE, end - MINUTE, 7 * MINUTE)
     )
@@ -1364,28 +1446,45 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
 
 def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: Path) -> None:
     nodes = tmp_path / "nodes.txt"
-    nodes.write_text("10.0.0.19\ttr-fastpath-19\n", encoding="utf-8")
-    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n10.0.0.77\t2026-12-23T00:00:02Z\n")
+    day = START, START + DAY
+    nodes.write_text(_flows("10.0.0.19", "tr-fastpath-19", *day), encoding="utf-8")
+    at = _iso(START + MINUTE)
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n10.0.0.77\t{at}\n")
     assert made.returncode == 1
-    assert made.stdout == "tr-fastpath-19 2026-12-23T00:00:01Z\n"
-    assert made.stderr == "no node has 10.0.0.77, which served at 2026-12-23T00:00:02Z\n"
+    assert made.stdout == f"tr-fastpath-19 {at}\n"
+    assert made.stderr == f"no node has 10.0.0.77, which served at {at}\n"
 
     # Nor from an address that two nodes had: whose request it was is not known.
-    nodes.write_text("10.0.0.19\ttr-fastpath-19\n10.0.0.19\ttr-fastpath-21\n", encoding="utf-8")
-    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n")
+    nodes.write_text(_flows("10.0.0.19", "tr-fastpath-19", *day) + _flows("10.0.0.19", "tr-fastpath-21", *day), encoding="utf-8")
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n")
     assert (made.returncode, made.stderr) == (1, "10.0.0.19 was of tr-fastpath-19 and of tr-fastpath-21\n")
 
     # A list with no node in it makes no file either, whatever was served.
     nodes.write_text("", encoding="utf-8")
-    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n")
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n")
     assert made.returncode == 1 and made.stdout == ""
     assert made.stderr.endswith("no node was read\n")
+
+
+@pytest.mark.parametrize(("at", "said"), [(-1000, False), (0, True), (HOUR, True), (HOUR + 999, True), (HOUR + 1000, False)])
+def test_a_request_from_outside_an_addresss_flows_is_of_no_known_node(tmp_path: Path, at: int, said: bool) -> None:
+    """Another node may have had the address then: before the first flow, or after the last that is written yet."""
+    first = START // 1000 * 1000
+    nodes = tmp_path / "nodes.txt"
+    # The first flow and the last, in either order: each has the times of its own first and last packet.
+    for lines in ([(first, first + MINUTE), (first + 50 * MINUTE, first + HOUR)], [(first + 50 * MINUTE, first + HOUR), (first, first + MINUTE)]):
+        nodes.write_text("".join(f"10.0.0.19\ttr-fastpath-19\t{_iso(a)}\t{_iso(b)}\n" for a, b in lines), encoding="utf-8")
+        made = _served_awk(nodes, f"10.0.0.19\t{_iso(first + at)}\n")
+        assert made.returncode == (0 if said else 1)
+        assert made.stdout == (f"tr-fastpath-19 {_iso(first + at)}\n" if said else "")
+        assert ("the flow log has 10.0.0.19 from " in made.stderr) is not said
 
 
 @pytest.mark.parametrize(
     ("fails", "code", "named"),
     [
-        ("", 0, "10.0.0.19\ttr-fastpath-19\n10.0.0.19\ttr-fastpath-21\n10.0.0.20\ttr-fastpath-20\n"),
+        ("", 0, "10.0.0.19\ttr-fastpath-19\tasc\n10.0.0.19\ttr-fastpath-21\tdesc\n"
+                "10.0.0.20\ttr-fastpath-20\tasc\n10.0.0.20\ttr-fastpath-20\tdesc\n"),
         # A read that fails is no address without a node, whichever of them it is.
         ("10.0.0.19 asc", 1, None), ("10.0.0.19 desc", 1, None), ("10.0.0.20 desc", 1, None),
     ],
@@ -1402,9 +1501,9 @@ for word in "$@"; do case "$word" in --order=*) order=${word#--order=} ;; --limi
 echo "$ip $order $one" >> asked.txt
 [ "$ip $order" = "$FAILS" ] && exit 1
 case "$ip $order" in
-  "10.0.0.19 asc") printf '%s\\t%s\\n' "$ip" tr-fastpath-19 ;;
-  "10.0.0.19 desc") printf '%s\\t%s\\n' "$ip" tr-fastpath-21 ;;
-  "10.0.0.20 "*) printf '%s\\t%s\\n' "$ip" tr-fastpath-20 ;;
+  "10.0.0.19 asc") printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-19 "$order" ;;
+  "10.0.0.19 desc") printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-21 "$order" ;;
+  "10.0.0.20 "*) printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-20 "$order" ;;
 esac
 """, encoding="utf-8")
     (tmp_path / "gcloud").chmod(0o755)
@@ -2371,14 +2470,17 @@ def _settle_size(
     ]
 
 
-@pytest.mark.parametrize(("without", "right"), [(12, True), (13, False)])
-def test_a_few_settles_without_a_snapshot_are_right_at_a_size(without: int, right: bool) -> None:
-    """One for each hundred answered or compared: a thousand and 210, of the hundredth and of others."""
-    word = "failed.no_snapshot"
+@pytest.mark.parametrize("held", [0, 2])
+@pytest.mark.parametrize(("late", "right"), [(0, True), (1, False)])
+def test_a_settle_just_after_its_nodes_snapshot_ended_is_right_at_a_size(held: int, late: int, right: bool) -> None:
+    """Of the hundredth as of the others, and one that came a minute later is of neither."""
+    ended = START + 2 * HOUR
+    lines = _settle_size(end_held={"same": 13, NO_SNAPSHOT: held}, **{NO_SNAPSHOT: 3})
+    lines = [line.replace('held_back={"same":13}', f'held_back={{"same":13,"{NO_SNAPSHOT}":{held}}}') for line in lines]
     found = _read_settle_size([
-        *_settle_size(**{word: without}), *(_apart(n, word, f"gwa-{n}", of="settle") for n in range(1, without + 1))])
-    assert found["ends"]["answered"] == 1000 and found["compared"] == 210, found
-    assert found["whole"] and found["counts"] is right and found["wrong"] == ({} if right else {word: without})
+        *lines, _snapshot_ended(ended), *(_without_snapshot(n, ended + n * 1000 + late * MINUTE * (n == 3)) for n in (1, 2, 3))])
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {NO_SNAPSHOT: 1}) and found["held_back_ends"].get(NO_SNAPSHOT, 0) == held
 
 
 GATE_END = START + 4 * HOUR
@@ -2462,6 +2564,36 @@ def test_a_gates_window_is_held_to_what_a_day_is(
     code, found = _read_gate(lines, "settle", tmp_path, capsys)
     assert found["whole"] and found["counts"] is right and code == (0 if right else 1), found
     assert found["wrong"] == ({} if right else {word: 1})
+
+
+@pytest.mark.parametrize(("after", "right"), [(1000, True), (61_000, False)])
+def test_a_gates_window_has_the_settles_between_two_snapshots(
+    after: int, right: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ended = START + HOUR
+    lines = [*_gate("settle", {NO_SNAPSHOT: 1}), _snapshot_ended(ended), _without_snapshot(1, ended + after)]
+    code, found = _read_gate(lines, "settle", tmp_path, capsys)
+    assert found["whole"] and found["counts"] is right and code == (0 if right else 1), found
+    assert (found["wrong"], found["between_snapshots"]) == (({}, 1) if right else ({NO_SNAPSHOT: 1}, 0))
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("after", "counts"), [(7, False), (12, True)])
+def test_a_difference_that_only_later_totals_tell_of_is_of_a_gates_window(
+    after: int, counts: bool, of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The window's own closing line is clean, and the difference's line is lost. What it had
+    before the window counts for nothing, though no totals from ten minutes before are read."""
+    lines = [line for line in _gate(of) if f"at_ms={START - HOUR} " not in line]
+    assert f"at_ms={GATE_END + 2 * MINUTE} " in "".join(lines) and f"at_ms={GATE_END + after * MINUTE} " in "".join(lines)
+    said = [int(line.split("at_ms=")[1].split()[0]) for line in lines]
+    lines = [_line(at, of=of, same=50 if at < START + 5 * MINUTE else 1050, differs=4 + (at >= GATE_END + after * MINUTE)) for at in said]
+    code, found = _read_gate(lines, of, tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+    assert found["wrong"] == ({} if counts else {"differs": 1}) and found["whole"] is counts
+    # With its line there, nothing is lost, and it is one difference and not two.
+    code, found = _read_gate([*lines, _diff("gwa-1", of, at=GATE_END + (after - 1) * MINUTE)], of, tmp_path, capsys)
+    assert found["whole"] and found["counts"] is counts and found["wrong"] == ({} if counts else {"differs": 1})
 
 
 @pytest.mark.parametrize(("after", "counts"), [(-1, False), (10 * MINUTE - 1, False), (10 * MINUTE + 1, True)])
@@ -2801,6 +2933,22 @@ def test_a_process_that_was_not_there_in_a_size_is_not_of_it(passes: Any) -> Non
     """The files have the beginning of the one and the end of the other."""
     found = _read_settle_size(_settle_size(), passes={"a1": A1_PASSES, "b2": passes})
     assert found["whole"] and found["counts"], found
+
+
+@pytest.mark.parametrize("last", [0, 1])
+@pytest.mark.parametrize(("began", "right"), [(-1, False), (0, True)])
+def test_what_a_process_that_started_after_a_size_did_is_not_of_it(began: int, right: bool, last: int) -> None:
+    """It passed one for want of rules, failed one that its totals do not have yet, and stopped, by itself or not.
+    Of one that started before the end, all that is of the size."""
+    at = SETTLE_SIZE_END + 2 * MINUTE
+    lines = [*_settle_size(), _line(at, "b2", last=last, of="settle", held_back={}, answered=7, **{"passed.no_rules": 1}),
+             _apart(1, "failed.busy", "gwa-1", "b2", "settle")]
+    start = SETTLE_SIZE_END + began
+    passes = {"a1": A1_PASSES, "b2": _passes(start, start, at + 1, at + 1 if last else None)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["counts"] is right and (found["whole"] or not right), found
+    assert found["wrong"] == ({} if right else {"failed.busy": 1, "passed.no_rules": 1})
+    assert found["ended_by_force"] == ({} if right or last else {"b2": at}) and found["ends"]["answered"] == (1000 if right else 1007)
 
 
 @pytest.mark.parametrize(("passed_until", "whole"), [(6, True), (16, True), (17, False), (60, False)])

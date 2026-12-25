@@ -108,16 +108,17 @@ What is checked:
   larger of its differs lines timestamped from ten minutes before the day until
   ten minutes after it, as the logs are read (a process ended by force says nothing of what it had in
   flight, so one so near is of both days) and the sum over its active processes
-  of close.totals["differs"] - had["differs"]. Totals also
-  check for lost differs lines both strictly within [start, end) and across the
-  closing span [had, close]. Explaining a stop never clears any of these.
+  of how many more its totals have ten minutes after the day, or at its close if
+  that is later, than before the day. Totals also check for lost differs lines
+  both strictly within [start, end) and across that span. Explaining a stop never clears any of these.
 - For --of heartbeat, every key in totals must belong to the closed heartbeat
   vocabulary; an unknown word is a fault and discards the line.
 - Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
-  failed.<reason> (failed.no_snapshot of a settle only when there are more than
-  one for each hundred compared or answered), for --of settle and
-  --of edge_heartbeat passed.no_rules, for --of edge_heartbeat any gap or
-  gap.<reason>, and for --of heartbeat without --size heartbeat_marked (second
+  failed.<reason> (but for a settle's failed.no_snapshot whose line came within a
+  minute of the end of its own instance's routing snapshot, by that instance's
+  "fastpath edge snapshot: expired" line; "between_snapshots" says how many those
+  were), for --of settle and --of edge_heartbeat passed.no_rules, for
+  --of edge_heartbeat any gap or gap.<reason>, and for --of heartbeat without --size heartbeat_marked (second
   marks may not exist before step 12's sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
@@ -224,8 +225,12 @@ DIFF_LINE = {
     "settle": "fastpath.settle_differs",
     "edge_heartbeat": "fastpath.heartbeat_differs",
 }
-# For each so many settles compared or answered, one may have met an edge without a routing snapshot.
-NO_SNAPSHOT_SHARE = 100
+# A routing snapshot ends when a price or a retirement in it takes effect, and the router compiles the next
+# one only then. For those seconds the edge has none and leaves its settles to Python (section 5.1 of the
+# design), so one that came so soon after the end that its instance told of is no fault of the comparison.
+NO_SNAPSHOT = "failed.no_snapshot"
+NO_SNAPSHOT_MS = 60_000
+SNAPSHOT_ENDED = re.compile(r"(?<!\S)fastpath edge snapshot: expired sha256=\S+ not_after=(\d+)\s*$")
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
@@ -291,6 +296,8 @@ class Parsed(NamedTuple):
     apart: dict[tuple[str, str], dict[int, str]]
     diffs: dict[str, set[tuple[int | None, str]]]
     faults: list[str]
+    # The process and number of each NO_SNAPSHOT that came just after its instance's snapshot had ended.
+    between: frozenset[tuple[str, int]]
 
 
 def _parse_timestamp_token(token: str) -> int | None:
@@ -519,6 +526,8 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
+    snapshot_ends: dict[str, list[int]] = defaultdict(list)
+    without_snapshot: list[tuple[str, int, str, int]] = []
     faults: set[str] = set()
     want_metric = METRIC[of]
     want_apart = APART_LINE.get(of)
@@ -568,6 +577,9 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
             else:
                 faults.add(f"malformed {want_metric} totals line")
 
+        if instance and (ended := SNAPSHOT_ENDED.search(rest)):
+            snapshot_ends[instance].append(int(ended.group(1)) * 1000)
+
         m_apart = ONE_APART.search(rest) if instance else None
         if m_apart and m_apart.group(1) == want_apart:
             _, process, word, num_str, authorization = m_apart.groups()
@@ -583,6 +595,8 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     faults.add(f"process {process} has conflicting authorizations for {word} number {num}")
                 else:
                     apart[process, word][num] = authorization
+                    if word == NO_SNAPSHOT and log_ts is not None:
+                        without_snapshot.append((process, num, instance, log_ts))
         elif want_apart and APART_TAG[of].search(text):
             m_any = ONE_APART.search(text)
             if m_any and m_any.group(1) == want_apart:
@@ -739,7 +753,11 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
             faults.add(f"process {process} appears on more than one instance: {', '.join(sorted(insts))}")
         instances[process] = min(insts)
 
-    return Parsed(valid_totals, instances, dict(apart), dict(diffs), sorted(faults))
+    between = frozenset(
+        (process, number) for process, number, instance, at in without_snapshot
+        if any(0 <= at - ended <= NO_SNAPSHOT_MS for ended in snapshot_ends[instance])
+    )
+    return Parsed(valid_totals, instances, dict(apart), dict(diffs), sorted(faults), between)
 
 
 def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Line, bool]:
@@ -926,7 +944,9 @@ def day(
     forced: dict[str, int] = {}
     explained_set = set(explained)
     processes = arrived = compared = 0
-    size_served = size_held_back_compared = 0
+    size_served = size_held_back_compared = between_snapshots = 0
+    # Those that started at a size's end or later: nothing of theirs is the size's but a difference near it.
+    later = {process for process, said_of in (passes or {}).items() if said_of.began >= end}
 
     served_in_day: dict[str, list[int]] = {}
     for inst, times in served.items():
@@ -963,6 +983,8 @@ def day(
                 span_lo[inst] = min(span_lo.get(inst, lo), lo)
                 span_hi[inst] = max(span_hi.get(inst, hi), hi)
 
+        if process in later:
+            continue
         before_line, close, whole = of_the_day(said, start, end)
         had = before_line.totals if before_line is not None else {}
 
@@ -1018,13 +1040,16 @@ def day(
                     held_back_ends[word] += delta
         came = {word: n - had.get(word, 0) for word, n in close.totals.items() if n > had.get(word, 0)}
         arrived += came.pop("arrived", 0)
-        came_differs = came.pop("differs", 0)
+        came.pop("differs", 0)
+        # One within ten minutes after the end is of the day too, and its own line may be lost.
+        until = next(line for line in reversed(said) if line is close or line.at < end + SILENT)
+        came_differs = max(0, until.totals.get("differs", 0) - had.get("differs", 0))
         processes += bool(came) or bool(came_differs)
         if came_differs > 0 and not (of == "settle" and size):
             totals_differs_by_instance[inst] += came_differs
         lo = before_line.at if before_line is not None else start
         span_lo[inst] = min(span_lo[inst], lo) if inst in span_lo else lo
-        span_hi[inst] = max(span_hi[inst], close.at) if inst in span_hi else close.at
+        span_hi[inst] = max(span_hi.get(inst, until.at), until.at)
         ends.update(came)
         for word, n in came.items():
             if word.split(".")[0] not in APART[of]:
@@ -1033,10 +1058,13 @@ def day(
             for number in range(had.get(word, 0) + 1, had.get(word, 0) + n + 1):
                 if number in told:
                     apart.add(told[number])
+                    between_snapshots += word == NO_SNAPSHOT and (process, number) in parsed.between
                 else:
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
     for (process, word), told in sorted(numbered.items()):
+        if process in later:
+            continue
         if process in totals:
             last_count = totals[process][-1].totals.get(word, 0)
         else:
@@ -1049,6 +1077,7 @@ def day(
             for number in range(last_count + 1, highest + 1):
                 if number in told:
                     apart.add(told[number])
+                    between_snapshots += word == NO_SNAPSHOT and (process, number) in parsed.between
                 else:
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
@@ -1121,14 +1150,9 @@ def day(
     right = SIZE_RIGHT[of] if size else frozenset()
     wrong = {
         word: n
-        for word, n in sorted(ends.items())
+        for word, n in sorted((ends - Counter({NO_SNAPSHOT: between_snapshots})).items())
         if word in WRONG_WORDS[of] - right or word.split(".")[0] in WRONG_PREFIXES[of] - right
     }
-    # A routing snapshot ends when a price or a retirement in it takes effect, and the router compiles the
-    # next one only then. The edge has none for those seconds and leaves their settles to Python (section 5.1
-    # of the design), so a few are no fault of the comparison. Each still has its apart line.
-    if ends["failed.no_snapshot"] * NO_SNAPSHOT_SHARE <= compared + ends["answered"]:
-        wrong.pop("failed.no_snapshot", None)
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)
     apart_sha256 = hashlib.sha256("".join(f"{one}\n" for one in sorted_apart).encode("utf-8")).hexdigest()
@@ -1145,6 +1169,7 @@ def day(
         "ended_by_force": dict(sorted(forced.items())),
         "unexplained": sorted(unexplained),
         "wrong": wrong,
+        "between_snapshots": between_snapshots,
         "apart": len(sorted_apart),
         "apart_sha256": apart_sha256,
         "whole": whole,
