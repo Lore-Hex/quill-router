@@ -8,7 +8,7 @@
     return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
   }
 
-  const DISPLAY_NAMES = ["Unranked", "C: Efficient", "B: Professional", "A: Advanced", "AAA: Frontier"];
+  const DISPLAY_NAMES = ["Unranked", "C: Efficient", "B: Professional", "A: Advanced", "AAA: SOTA"];
   const CURVE = 0.24;
   const VERTICES = {
     quality: { x: 500, y: 74 },
@@ -19,7 +19,7 @@
     { key: "simple", label: "All tiers", detail: "Graded models", floor: 1 },
     { key: "balanced", label: "Balanced", detail: "Professional+", floor: 2 },
     { key: "smart", label: "Smart", detail: "Advanced+", floor: 3 },
-    { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
+    { key: "frontier", label: "SOTA", detail: "SOTA only", floor: 4 },
   ];
   const METRICS = [
     { key: "ttlt", label: "Full answer", detail: "Est. TTLT · 1K tokens" },

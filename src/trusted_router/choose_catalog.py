@@ -97,7 +97,7 @@ _ROUTE_DESCRIPTIONS = {
         "Chooses from the lowest-cost paid candidates. No upstream privacy floor is implied."
     ),
     FRONTIER_MODEL_ID: (
-        "Fixed frontier model pool with ordered fallback. No upstream privacy floor is implied."
+        "Fixed SOTA model pool with ordered fallback. No upstream privacy floor is implied."
     ),
     ADVANCED_MODEL_ID: (
         "Fixed advanced model pool with ordered fallback. No upstream privacy floor is implied."

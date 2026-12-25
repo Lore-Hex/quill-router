@@ -84,8 +84,8 @@ test.describe("/index interactive charts", () => {
     const grades = page.locator('[data-ti-chart="grades"]');
     await expect(grades.locator("path.ti-line")).toHaveCount(5);
     await expectGeometry(grades, data, ["AAA", "A", "B", "C", "ALL"], "log", 0);
-    await grades.getByRole("button", { name: "Frontier" }).click();
-    await expect(grades.getByRole("button", { name: "Frontier" })).toHaveAttribute("aria-pressed", "false");
+    await grades.getByRole("button", { name: "SOTA" }).click();
+    await expect(grades.getByRole("button", { name: "SOTA" })).toHaveAttribute("aria-pressed", "false");
     await expect(grades.locator("path.ti-line")).toHaveCount(4);
     await grades.getByRole("button", { name: "Linear" }).click();
     await expect(grades.locator(".ti-ylabel").first()).toHaveText("$0");
@@ -97,7 +97,7 @@ test.describe("/index interactive charts", () => {
     for (const [key, name] of [["A", "Advanced"], ["B", "Professional"], ["C", "Efficient"], ["ALL", "NYTE"]]) {
       await expect(live).toContainText(`${name} ${money(data.series[key][n - 1])}`);
     }
-    await expect(live).not.toContainText("Frontier");
+    await expect(live).not.toContainText("SOTA");
     expect(errors).toEqual([]);
   });
 

@@ -252,7 +252,7 @@ and the rest are fallbacks. They run one model per attempt, with no synthesis,
 orchestration, or implicit privacy floor. Set `provider.min_privacy` explicitly
 when needed. The live `/v1/models` catalog publishes each pool in `auto_candidates`.
 
-- `trustedrouter/frontier`: fixed frontier model pool.
+- `trustedrouter/frontier`: fixed SOTA model pool.
 - `trustedrouter/advanced`: fixed advanced model pool.
 - `trustedrouter/professional`: fixed professional model pool.
 - `trustedrouter/efficient`: fixed efficient model pool.
