@@ -1190,7 +1190,9 @@ COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
 (`B1 + 5 minutes`) to `$HOME/.tr-settle-weight/last_pool_end.txt` and its
 `next_weight` and `next_applied` (`next_weight,B0,B1`) to
 `$HOME/.tr-settle-weight/handoff.txt` beside
-`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`):
+`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`). In each command
+below `NODES` names the nodes that served in the time read; without it that is
+the pair that serves now:
 
 ```bash
 (
@@ -1204,7 +1206,7 @@ COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
@@ -1260,7 +1262,7 @@ on exit `0`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
@@ -1342,7 +1344,7 @@ commit that pinned the release the roll took) in place of `--applied`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes tr-fastpath-19,tr-fastpath-20 \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?

@@ -1548,8 +1548,8 @@ resource "google_compute_instance" "fastpath_node" {
   # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 was made
   # first and alone, and 22 by a change of its own, once 21 had been verified
   # and had served for an hour with nothing paged. 19 and 20 were drained one at a
-  # time, left the edge backend one apply before their removal, and are removed,
-  # 19 first.
+  # time, left the edge backend in one apply, and are removed by a change each, 19
+  # first.
   #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
