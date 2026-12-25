@@ -39,13 +39,19 @@ def _fixture_git(*args: str, **kwargs):
     )
 
 
+def copy_sources(tree, copy):
+    # Without what Python itself writes there: another test's process may be at
+    # it, and a file it has just renamed is gone when its turn to be copied comes.
+    shutil.copytree(tree, copy, ignore=shutil.ignore_patterns("__pycache__"))
+
+
 def copy_schema_repository(root):
-    shutil.copytree(ROOT / "scripts/deploy", root / "scripts/deploy")
+    copy_sources(ROOT / "scripts/deploy", root / "scripts/deploy")
 
 
 def test_unregistered_sql_fails_in_a_copy(tmp_path):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     assert_complete(source)
     path = source / "storage_gcp.py"
     path.write_text(path.read_text() + '\nUNREGISTERED_SQL = "SELECT id FROM tr_entities"\n')  # noqa: S608 - deliberate mutation in a copy
@@ -55,7 +61,7 @@ def test_unregistered_sql_fails_in_a_copy(tmp_path):
 
 def test_new_builder_fails_in_a_copy(tmp_path):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     path = source / "storage_gcp.py"
     path.write_text(path.read_text() + '\ndef unregistered_statement():\n    return _API_KEY_AUTH_CONTEXT_SQL\n')
     with pytest.raises(AssertionError, match="builder inventory changed"):
@@ -65,7 +71,7 @@ def test_new_builder_fails_in_a_copy(tmp_path):
 @pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
 def test_spanner_call_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     assert_complete(source)
     path = source / relative
     original = path.read_text()
@@ -117,7 +123,7 @@ def test_exclusion_guard_names_every_sql_method_of_the_installed_spanner_sdk():
 @pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
 def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     path = source / relative
     original = path.read_text()
     # Every spelling of an import that reaches the Google Cloud SDK.
@@ -141,7 +147,7 @@ def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
 @pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
 def test_removed_excluded_file_fails_in_a_copy(tmp_path, relative):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     (source / relative).unlink()
     with pytest.raises(AssertionError, match="stale dialect exclusion"):
         assert_complete(source)
@@ -452,7 +458,7 @@ def test_carrier_comments_require_exemptions_in_copies(tmp_path, name):
 ], ids=["insert-or-ignore", "comment", "parenthesized", "split-prefix", "dynamic-prefix"])
 def test_sql_detection_variants_in_new_module_fail_in_copies(tmp_path, expression):
     source = tmp_path / "src"
-    shutil.copytree(SRC, source)
+    copy_sources(SRC, source)
     (source / "new_native_module.py").write_text("SQL = " + expression + "\n")
     with pytest.raises(AssertionError, match="Unregistered SQL.*new_native_module"):
         assert_complete(source)
