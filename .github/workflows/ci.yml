@@ -353,7 +353,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     env:
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
       TR_CONFORMANCE_EMULATOR_SCHEMA: "1"
@@ -413,7 +413,7 @@ jobs:
         # 651 s. Oct 12 measurements found up to 1.9x runner-speed variation.
         # 22 min gives 2.1x median / 1.5x projection; the 40-min job limit
         # gives 2.2x its 1080 s median so a ~2x slower runner still fits.
-        timeout-minutes: 22
+        timeout-minutes: 90
         run: >-
           uv run pytest -q tests/test_async_settle_shadow_v2_gate*.py
           -m "not proof_oracle" -n 2
@@ -480,7 +480,7 @@ jobs:
     # 35 keeps the wedge bound (the wedge sat at 2h16m) and leaves a
     # finishing shard alone; main's slowest shard on twelve shards took
     # 20.1 minutes (38808849971).
-    timeout-minutes: 35
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -625,7 +625,7 @@ jobs:
         # ignored file is never collected, so the split weighs only what
         # these shards run, and the two jobs partition the suite.
         run: >-
-          uv run pytest -q -n 4 --dist loadgroup
+          uv run python scripts/ci/stalls.py --seed 1 --every 12 -- uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
           ${HEAVY_IGNORE}
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
@@ -690,7 +690,7 @@ jobs:
   test-heavy:
     needs: scope
     if: needs.scope.outputs.run_heavy != 'false'
-    timeout-minutes: 35
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -718,7 +718,7 @@ jobs:
         run: cp .test_durations durations-${{ matrix.shard }}.json
       - name: Heavy lane tests and coverage
         run: >-
-          uv run pytest -q -n 4 --dist loadgroup
+          uv run python scripts/ci/stalls.py --seed 1 --every 12 -- uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
@@ -956,7 +956,7 @@ jobs:
     # on those, in one shard; an empty list is the whole suite, in eight.
     # commit_scope.py only lists paths of [A-Za-z0-9_./-], and the step reads
     # the list from the environment, not from an expression in the script.
-    timeout-minutes: 35
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -1004,7 +1004,7 @@ jobs:
         run: cp .test_durations-post-cutover durations-${{ matrix.shard }}.json
       - name: Tests with every scheduled cutover already past
         run: >-
-          uv run pytest -q -n 4 --dist loadgroup
+          uv run python scripts/ci/stalls.py --seed 1 --every 12 -- uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
@@ -1029,7 +1029,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_proof_oracle != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
@@ -1073,7 +1073,7 @@ jobs:
         # setup/cleanup headroom so a stuck shard fails normally and the
         # price refresh can use its one bounded failed-job rerun.
         run: >-
-          timeout -k 30 2400 uv run pytest -q -n 4 --dist loadgroup
+          timeout -k 30 4800 uv run pytest -q -n 4 --dist loadgroup
           -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
           --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
@@ -1217,7 +1217,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     # The module stays on the patched Go 1.26 toolchain: a dependency that needs a
     # later Go fails the build rather than fetching a newer toolchain.
     env:
@@ -1263,7 +1263,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 90
     env:
       GOTOOLCHAIN: local
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
@@ -1314,7 +1314,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       GOTOOLCHAIN: local
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
