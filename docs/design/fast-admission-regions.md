@@ -63,7 +63,7 @@ which never leads to the nodes. The rest needs these:
 |---|---|---|
 | Retried authorizes, and all of the control plane | one backend with Python's four regions. The balancer picks the nearest, and nothing tells it that a region answers with errors. So the gateways next to us-central1 would go on asking it | below |
 | Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
-| The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | the same worker and the same schedule in us-east4 as well. The worker is always on: the rows are claimed with a lease, and two workers overlap at every deploy already. Its health row has one writer today, which the change must settle. And a try that no front door answered must not count towards the eight after which a row is given up: today it does once the row is three hours old, and a long outage would use them up. The schedule is paused, and the runbook below resumes it |
+| The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | the same worker and the same schedule in us-east4 as well. The worker is always on: the rows are claimed with a lease, and two workers overlap at every deploy already. Its health row has one writer today, which the change must settle. And a try whose settle no front door recorded, whether none answered or one said that it failed, must not count towards the eight after which a row is given up: today it does once the row is three hours old, and a long outage would use them up. The schedule is paused, and the runbook below resumes it |
 | The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | reads the region that each request's log names |
 | Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
 
@@ -122,10 +122,10 @@ does not wait for one.
 Spanner's clock, is stopped as one with a missing record is.** The store refuses
 the ordinary commit, and the auditor stores a gap at the number after the last
 one applied, pages, and only then lets go of the lease's deliveries. All else
-exists: every release that runs leaves a lease with a gap alone, whatever tick
-comes, so no end is set on it, and without an end nothing of it is reaped or
-closed. It keeps no slot that another lease needs. Up to day 31 a refill can
-take it, and brings the lost settle back.
+exists: the auditors of every release that runs leave a lease with a gap alone,
+whatever tick comes. So no end is set on it, and without an end no auditor reaps
+or closes anything of it. It keeps no slot that another lease needs. Up to day
+31 a refill can take it, and brings the lost settle back.
 
 **`Renew` refuses such a lease too**, in its own transaction. An owner decides
 only while its lease stands. One that was cut off, and is back after weeks,
@@ -152,8 +152,10 @@ has it.
   `granted_at` and is younger than 25 days. The nodes that run now are replaced
   before that, and their leases closed. Then no lease has an end that was set
   too late either.
-- While some nodes run the release before, those judge an old lease as today. A
-  lease that is stopped stays so for them too, and after going back.
+- While some nodes run the release before, those judge an old lease as today. An
+  auditor there keeps to a stop that is stored, but an owner there can still
+  renew its own old lease and reap a hold of it. So the rule is whole once every
+  node runs it.
 
 ## 5. Part two: what the second cell must meet
 
