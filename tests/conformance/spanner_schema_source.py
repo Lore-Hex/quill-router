@@ -391,9 +391,12 @@ def view_file_ddl(text: str) -> list[str]:
     """The views of such a file. Its grants are not in the metadata the audit reads."""
     statements = [part.strip() for part in text.split(";") if part.strip()]
     for statement in statements:
-        assert re.match(r"CREATE VIEW \w+ SQL SECURITY DEFINER AS\s|GRANT SELECT ON VIEW ", statement), (
-            f"not a definer-rights view or a grant on one: {statement[:80]}"
-        )
+        # A lost semicolon would hide a statement in the one before it.
+        whole = len(re.findall(r"^\s*(?:CREATE|GRANT|DROP|ALTER)\b", statement, flags=re.I | re.M)) == 1
+        assert whole and (
+            re.match(r"CREATE VIEW \w+ SQL SECURITY DEFINER AS\s", statement)
+            or re.fullmatch(r"GRANT SELECT ON VIEW \w+(?:,\s*\w+)* TO ROLE \w+", statement)
+        ), f"not one definer-rights view or a grant on one: {statement[:80]}"
     return [statement for statement in statements if statement.startswith("CREATE VIEW ")]
 
 
