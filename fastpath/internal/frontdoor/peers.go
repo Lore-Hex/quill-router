@@ -200,12 +200,13 @@ func (f *FrontDoor) RelayTerminal(ctx context.Context, owner string, req OwnerTe
 }
 
 // relayed keeps what a relay's call to the owner showed: a reach, or a
-// call that failed here, unless the relay's request ended first.
+// call that failed here, unless the relay's request ended first or the owner
+// is another region's.
 func (f *FrontDoor) relayed(ctx context.Context, owner string, err error) {
 	switch {
 	case err == nil:
 		f.reached(owner)
-	case ctx.Err() == nil:
+	case ctx.Err() == nil && !f.elsewhere(owner):
 		f.failedHere(owner)
 	}
 }

@@ -183,8 +183,9 @@ has it.
    `-compare-records`, which the second cell's nodes have to be given as
    `false`). They stop while that cell is lost, and an alert says so. The sweep
    that retires authorizations and the one that cleans up after it stay with
-   every auditor of both cells, as with every auditor of one today: each write
-   is guarded, a second one finds nothing to do, and nothing stops with a cell.
+   every auditor of both cells, as with every auditor of one today: retiring is
+   one guarded transaction for each lease, the cleanup only deletes what has
+   retired, twice does what once does, and nothing stops with a cell.
    Finishing a pack whose work is not done stays with both too: either finishes
    the other's.
 5. **A terminal or heartbeat whose owner is in the other cell** is sent to it
