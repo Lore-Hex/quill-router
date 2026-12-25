@@ -137,12 +137,17 @@ def test_publish_only_matching_reserved_data():
 
 
 def test_two_metrics_never_mix_or_leak_unpublished_runs(monkeypatch, test_settings):
+    monkeypatch.setattr("trusted_router.dashboard.performance_snapshot", lambda **kw: ({"models": []}, "7d"))
     records = [r.model_dump() for r in [measured(12), measured(13), claim(14)]]
     monkeypatch.setattr(rounds, "public_samples", lambda: records)
     settings = test_settings.model_copy(update={"environment": "production"})
     for metric, speed, title in (("generation", "900", "Generation speed"), ("answer", "400", "Visible answer speed")):
         page = BeautifulSoup(public_ultrafast_html(settings, metric=metric), "html.parser")
         assert page.select_one("#ultra-heading").text == title
+        assert [a.get_text(strip=True) for a in page.select(".ultra-metrics a")] == [
+            "Generation", "Visible answer",
+        ]
+        assert page.select_one("#method") and not page.select_one("#short-output")
         assert len(page.select(".ultra-run")) == 2
         assert page.select_one(".ultra-row strong").get_text().endswith(speed)
         assert "Low reasoning" in page.select_one(".ultra-row summary").get_text()
@@ -150,9 +155,13 @@ def test_two_metrics_never_mix_or_leak_unpublished_runs(monkeypatch, test_settin
     for empty in ([], [claim(15).model_dump()]):
         monkeypatch.setattr(rounds, "public_samples", lambda empty=empty: empty)
         page = BeautifulSoup(public_ultrafast_html(settings), "html.parser")
-        assert "Current results unavailable" in page.text
-        assert not page.select(".ultra-run, .ultra-row, .ultra-results time")
-        assert "Generation speed" in page.text and "Run 15" not in page.text
+        assert not page.select(".ultra-results h2, .ultra-head, .ultra-metrics, .ultra-run, .ultra-row, .ultra-results time")
+        assert "0 routes" not in page.text and "Run 15" not in page.text
+        assert page.select_one('.ultra-results a[href="/leaderboard?view=models&sort=throughput"]')
+    monkeypatch.setattr(rounds, "public_samples", lambda: [measured(15).model_dump()])
+    single = BeautifulSoup(public_ultrafast_html(settings), "html.parser")
+    assert single.select_one(".ultra-unranked .ultra-run")
+    assert not single.select(".ultra-results h2, .ultra-head, .ultra-metrics, .ultra-results > .ultra-row")
 
 
 def test_publication_reader_keeps_last_good_when_data_invalid(monkeypatch):

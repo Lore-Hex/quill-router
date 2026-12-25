@@ -5823,11 +5823,14 @@ def _short_output_routes(settings: Settings, minimum: int) -> list[dict[str, Any
             if slug not in PROVIDERS or PROVIDERS[slug].internal_only:
                 continue
             sample = hosts.get(model_id, {}).get(slug, {})
+            speed = _measured_throughput(sample)
+            if speed is None or speed <= 0:
+                continue
             rows.append({
                 "id": model_id, "provider": PROVIDERS[slug].name, "cap": cap,
-                "speed": _measured_throughput(sample), "samples": sample.get("throughput_sample_count", 0),
+                "speed": speed, "samples": sample["throughput_sample_count"],
             })
-    rows.sort(key=lambda row: (-(row["speed"] or 0), row["id"], row["provider"]))
+    rows.sort(key=lambda row: (-row["speed"], row["id"], row["provider"]))
     return rows
 
 
@@ -5883,12 +5886,13 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
     description = (
         f"Compare sustained text speed for {len(rows)} model and provider pairs across "
         f"{len(samples)} streaming requests targeting 10,000 output tokens each."
-        if samples else "Compare generation speed and visible answer speed for streaming LLM requests."
+        if ranked else "Compare model and provider speeds on TrustedRouter using measured tokens per second "
+        "and time to first token for streaming requests."
     )
     return _env().get_template("public/ultrafast.html").render(
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
-        heading="Long-output LLM speed", description=description,
+        heading="Long-output LLM speed" if ranked else "Model speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
         short_routes=_short_output_routes(settings, MIN_STREAM_TOKENS),
         generation=generation, target=TARGET,

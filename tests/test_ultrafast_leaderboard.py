@@ -230,10 +230,10 @@ def test_benchmark_is_indexable_without_javascript(client, monkeypatch, test_set
     assert page.status_code == 200
     soup = BeautifulSoup(page.text, "html.parser")
     assert soup.select_one('link[rel="canonical"]')["href"] == url
-    assert not soup.select(".ultra-row") and "Current results unavailable" in soup.text
+    assert not soup.select(".ultra-row, .ultra-results h2, .ultra-metrics")
     for suffix in ("?metric=archive", "?metric=answer"):
         empty = BeautifulSoup(client.get(path + suffix).text, "html.parser")
-        assert not empty.select(".ultra-row, .ultra-run, .ultra-results time")
+        assert not empty.select(".ultra-row, .ultra-run, .ultra-results time, .ultra-results h2, .ultra-head")
         assert "archive" not in empty.select_one(".ultra-results").get_text().lower()
     monkeypatch.setattr(rounds, "public_samples", live_results)
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": []}, "7d"))
