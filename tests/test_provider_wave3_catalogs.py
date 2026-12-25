@@ -1306,6 +1306,7 @@ def test_malformed_snapshot_tiers_create_no_catalog_route(
     assert not any(endpoint.model_id == "google/test-tier-model" for endpoint in endpoints.values())
 
 
+@pytest.mark.live_catalog
 def test_every_committed_provider_price_tier_is_structurally_safe() -> None:
     manifests = refreshed_data.PROVIDER_MODELS
     for path in manifests.glob("*.json"):

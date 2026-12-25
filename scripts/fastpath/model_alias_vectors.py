@@ -58,7 +58,7 @@ EDGE_SPELLINGS = (
 def ids() -> list[str]:
     found: set[str] = set(EDGE_SPELLINGS)
     # Alias spelling stays testable after a scheduled retirement removes the
-    # model from the live catalog. The golden file must not depend on the clock.
+    # model from the catalog. The golden file must not depend on the clock.
     model_ids = set(MODELS)
     for retirement in provider_retirements():
         model_ids.update(retirement.model_ids)

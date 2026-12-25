@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from trusted_router.catalog_aliases import (
     MODEL_LISTING_ALIASES,
     canonical_listing_id,
@@ -97,6 +99,7 @@ def test_published_catalog_has_one_qwen_listing_with_all_existing_routes() -> No
                 assert copy.input_modalities == endpoint.input_modalities
 
 
+@pytest.mark.live_catalog
 def test_published_catalog_lists_no_ids_differing_only_in_case() -> None:
     from trusted_router.routes.catalog import _public_catalog_payload
 
@@ -105,6 +108,7 @@ def test_published_catalog_lists_no_ids_differing_only_in_case() -> None:
     assert len(folded) == len(set(folded))
 
 
+@pytest.mark.live_catalog
 def test_published_cache_read_never_exceeds_the_headline_prompt() -> None:
     from trusted_router.routes.catalog import _public_catalog_payload
 

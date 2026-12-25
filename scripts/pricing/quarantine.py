@@ -477,10 +477,10 @@ def failed_tests(failures_dir: Path) -> tuple[list[str], list[str]]:
 # timestamp, tab-separated; pytest's short summary then reads
 # "FAILED <node id> - <message>" or "ERROR <node id or path> - <message>".
 _LOG_LINE_PREFIX = re.compile(r"^([^\t]*)\t[^\t]*\t\S*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ")
-# Only the shards whose records the artifacts carry (ci.yml "test" and
-# "test-heavy"): another job's environment (post-cutover clock, emulator) is
-# not what the diagnosis reproduces.
-_SHARD_JOB = re.compile(r"^test(?:-heavy)? \(\d+\)$")
+# Only the shards whose records the artifacts carry (ci.yml "test",
+# "test-heavy" and "live-catalog"): another job's environment (post-cutover
+# clock, emulator) is not what the diagnosis reproduces.
+_SHARD_JOB = re.compile(r"^(?:test(?:-heavy)?|live-catalog) \(\d+\)$")
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (tests/\S.*?)(?: - .*)?$")
 _FAILED_TEST = re.compile(r"^tests/[\w./-]+\.py::.+$")
 _FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
