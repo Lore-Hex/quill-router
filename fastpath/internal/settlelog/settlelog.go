@@ -201,6 +201,7 @@ type Log struct {
 	senders sync.WaitGroup
 
 	calls hedgeBudget
+	reach reach
 }
 
 // Calls are a Log's Publish calls over a period: the batches sent (each
@@ -287,7 +288,7 @@ func openLog(publish publishFunc, topic string, s Settings, clock func() time.Ti
 		return nil, fmt.Errorf("settlelog: a hedge of %v", s.Hedge)
 	}
 	return &Log{publish: publish, topic: topic, deadline: s.Deadline, hedge: s.Hedge, clock: clock,
-		keys: map[string]*key{}, calls: newHedgeBudget()}, nil
+		keys: map[string]*key{}, calls: newHedgeBudget(), reach: reach{topic: topic}}, nil
 }
 
 // Publish hands a record to its lease's key without waiting. Records handed
@@ -365,6 +366,9 @@ func (l *Log) send(lease string, k *key) {
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
 		ids, err := l.sendBatch(batch)
+		if !errors.Is(err, ErrDeadline) { // which made no call
+			l.reach.ended(lease, err)
+		}
 		if err == nil {
 			for i, p := range batch {
 				p.finish(ids[i], nil)
@@ -523,6 +527,7 @@ type Records struct {
 	mu      sync.Mutex
 	stopped bool
 	calls   sync.WaitGroup
+	reach   reach
 }
 
 // OpenRecords opens the record topic for publishing.
@@ -534,7 +539,7 @@ func openRecords(publish publishFunc, topic string, s Settings, clock func() tim
 	if s.Deadline <= 0 || topic == "" {
 		return nil, fmt.Errorf("settlelog: a topic %q and a deadline of %v", topic, s.Deadline)
 	}
-	return &Records{publish: publish, topic: topic, deadline: s.Deadline, clock: clock}, nil
+	return &Records{publish: publish, topic: topic, deadline: s.Deadline, clock: clock, reach: reach{topic: topic}}, nil
 }
 
 // The record topic's attributes: the authorization a message is keyed by,
@@ -582,6 +587,7 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		if err == nil && len(resp.GetMessageIds()) != 1 {
 			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
 		}
+		r.reach.ended(authorization, err)
 		if err != nil {
 			p.finish("", err)
 			return
@@ -748,6 +754,10 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		if beforeKeeping != nil {
 			beforeKeeping()
 		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
+		}
 		lease := m.OrderingKey
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil || s.active[lease] {
@@ -861,6 +871,10 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 	err := s.sub.Receive(ctx, func(cctx context.Context, m *pubsub.Message) {
 		if beforeKeeping != nil {
 			beforeKeeping()
+		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
 		}
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil {

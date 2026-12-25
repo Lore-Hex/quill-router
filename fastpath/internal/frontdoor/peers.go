@@ -301,7 +301,7 @@ func (f *FrontDoor) unreachedHere(owner string) {
 		}
 	}
 	if n >= 2 && !f.withdrawn {
-		f.withdrawn, f.want = true, store.Withdrawn
+		f.withdrawn = true
 		f.wake()
 	}
 }
@@ -347,16 +347,31 @@ func (f *FrontDoor) wake() {
 func (f *FrontDoor) Withdrawn() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.withdrawn
+	return f.withdrawn || f.unpublished()
+}
+
+// unpublished reports whether a topic does not take this node's records.
+func (f *FrontDoor) unpublished() bool { return slices.ContainsFunc(f.cfg.Topics, Topic.Lost) }
+
+// probeTopics tries each topic that does not take this node's records.
+func (f *FrontDoor) probeTopics(ctx context.Context) {
+	for _, t := range f.cfg.Topics {
+		if t.Lost() {
+			pctx, cancel := context.WithTimeout(ctx, f.cfg.publishMax())
+			_ = t.Probe(pctx)
+			cancel()
+		}
+	}
 }
 
 // Run does the front door's writes, until ctx ends: it hands the node the
 // ring state wanted, and revokes the leases due. Every ProbeEvery it tries
 // the owners a withdrawn front door could not reach, and serves again once
-// it reaches each that is still a live member; it forgets what it kept of
-// leases an hour old. Its goroutine alone writes, so the writes are in the
-// order wanted, a revocation is checked against a withdrawal just before
-// it is made, and none outlives Run.
+// it reaches each that is still a live member, and the topics that do not
+// take the node's records; it forgets what it kept of leases an hour old.
+// Its goroutine alone writes, so the writes are in the order wanted, a
+// revocation is checked against a withdrawal just before it is made, and
+// none outlives Run.
 func (f *FrontDoor) Run(ctx context.Context) error {
 	every := f.cfg.ProbeEvery
 	if every <= 0 {
@@ -372,6 +387,7 @@ func (f *FrontDoor) Run(ctx context.Context) error {
 		case <-f.kick:
 		case <-t.C:
 			f.probe(ctx)
+			f.probeTopics(ctx)
 			f.forget()
 		}
 	}
@@ -386,7 +402,10 @@ func (f *FrontDoor) write(ctx context.Context) {
 	for ctx.Err() == nil {
 		f.mu.Lock()
 		now := f.cfg.Clock()
-		state := f.want
+		state := store.Serving
+		if f.withdrawn || f.unpublished() {
+			state = store.Withdrawn
+		}
 		hand := f.cfg.Node != nil && state != f.handed
 		var ref store.LeaseRef
 		revoke := false
@@ -496,7 +515,7 @@ func (f *FrontDoor) probe(ctx context.Context) {
 		}
 	}
 	if f.withdrawn && len(f.unreached) == 0 {
-		f.withdrawn, f.want = false, store.Serving
+		f.withdrawn = false
 	}
 }
 

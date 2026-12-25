@@ -669,6 +669,118 @@ func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 	}
 }
 
+// lostTopic is a topic that takes no records while lost, until a probe is
+// answered.
+type lostTopic struct{ lost, down, probed bool }
+
+func (l *lostTopic) Lost() bool { return l.lost }
+
+func (l *lostTopic) Probe(ctx context.Context) error {
+	if l.probed = true; l.down {
+		return errors.New("no answer")
+	}
+	l.lost = false
+	return ctx.Err()
+}
+
+// TestAFrontDoorWithdrawsWhileATopicIsLost: either of its topics. Its row says
+// so and it takes no new request, until a probe is answered and its owners are
+// reached too; and it probes no topic that takes its records.
+func TestAFrontDoorWithdrawsWhileATopicIsLost(t *testing.T) {
+	ctx := context.Background()
+	f := newPeers(t)
+	settle, records := &lostTopic{}, &lostTopic{}
+	f.door.cfg.Topics = []Topic{settle, records}
+	_, sealed := envelope(t)
+	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
+	check := func(when string, withdrawn bool, row ...string) {
+		t.Helper()
+		f.door.write(ctx)
+		status := Admitted
+		if withdrawn {
+			status = Busy
+		}
+		got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")})
+		if f.door.Withdrawn() != withdrawn || got.Status != status || !slices.Equal(f.node.written(), row) {
+			t.Errorf("%s: withdrawn %v, an authorize %s, the row %q; want %v, %s, %q", when, f.door.Withdrawn(), got.Status,
+				f.node.written(), withdrawn, status, row)
+		}
+	}
+	check("both topics take records", false)
+	f.door.probeTopics(ctx)
+	if settle.probed || records.probed {
+		t.Error("a topic that takes the node's records was probed")
+	}
+	var row []string
+	for name, topic := range map[string]*lostTopic{"the settle log": settle, "the records": records} {
+		topic.lost, topic.down = true, true
+		row = append(row, store.Withdrawn)
+		check(name+" lost", true, row...)
+		f.door.probe(ctx)
+		f.door.probeTopics(ctx)
+		check(name+" lost, and its probe not answered", true, row...)
+		topic.down = false
+		f.door.probe(ctx)
+		check(name+" lost, and not probed again", true, row...)
+		f.door.probeTopics(ctx)
+		row = append(row, store.Serving)
+		check(name+" back", false, row...)
+	}
+	// Two owners that only a peer reaches, and a topic: it serves with neither.
+	f.door.unreachedHere("node-b")
+	f.door.unreachedHere("node-c")
+	settle.lost = true
+	row = append(row, store.Withdrawn)
+	check("owners and a topic lost", true, row...)
+	f.door.probeTopics(ctx)
+	check("the topic back, the owners not", true, row...)
+	settle.lost = true
+	f.door.probe(ctx)
+	check("the owners back, the topic not", true, row...)
+	f.door.probeTopics(ctx)
+	check("both back", false, append(row, store.Serving)...)
+}
+
+// TestRunTakesANodeOutForItsTopicAndBack: with no request coming, at Run's own
+// probes.
+func TestRunTakesANodeOutForItsTopicAndBack(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newPeers(t)
+		topic := &lostTopic{lost: true}
+		f.door.cfg.Topics = []Topic{topic}
+		ctx, cancel := context.WithCancel(context.Background())
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			_ = f.door.Run(ctx)
+		}()
+		time.Sleep(f.door.cfg.ProbeEvery - 1)
+		synctest.Wait()
+		before := f.node.written()
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		cancel()
+		<-ran
+		if after := f.node.written(); !slices.Equal(before, []string{store.Withdrawn}) ||
+			!slices.Equal(after, []string{store.Withdrawn, store.Serving}) || !topic.probed {
+			t.Fatalf("the row %q before the probe and %q after it, probed %v", before, after, topic.probed)
+		}
+	})
+}
+
+// TestTopicsNeedARow: without one the node could not say that it withdrew.
+func TestTopicsNeedARow(t *testing.T) {
+	cfg := newPeers(t).door.cfg
+	cfg.Topics = []Topic{&lostTopic{}}
+	if _, err := New(cfg); err != nil {
+		t.Error(err)
+	}
+	cfg.Node = nil
+	if _, err := New(cfg); err == nil {
+		t.Error("a front door with topics and no row was made")
+	}
+}
+
 // TestALeaseWhoseOwnerNoOneReachesIsRevoked: a lease whose owner neither
 // this front door nor its peer has reached for RevokeAfter is revoked,
 // once; one lease a RevokeEvery; one reached meanwhile starts over; and a

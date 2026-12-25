@@ -1047,6 +1047,10 @@ type parts struct {
 	leaving []func()
 	// retiring also follows Leave, which keeps the parts running.
 	retiring atomic.Bool
+	// door is the front door of a node that is given its region's range: the
+	// balancer has another region then, so it passes over the node while its
+	// front door is withdrawn.
+	door atomic.Pointer[frontdoor.FrontDoor]
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
@@ -1074,9 +1078,11 @@ type parts struct {
 
 // serving is the edge's answer to the balancer: the node serves until the
 // process begins leaving (Leave, or the caller's context) or a part has
-// failed, which ends the parts without their leaving.
+// failed, which ends the parts without their leaving, and not while door is
+// withdrawn.
 func (p *parts) serving() bool {
-	return !p.retiring.Load() && p.ctx.Err() == nil
+	door := p.door.Load()
+	return !p.retiring.Load() && p.ctx.Err() == nil && (door == nil || !door.Withdrawn())
 }
 
 // defaultStopping is Defaults().Stopping: past the load balancer's 24 s
@@ -1276,14 +1282,26 @@ func (p *parts) watchMembers(cfg Config, s *store.Store) (*ring.Watcher, error) 
 }
 
 // frontDoor is the front door's settings, with what the node's own address
-// and its region's range say: an owner outside the range is another region's.
-func (c Config) frontDoor() frontdoor.Config {
+// and its region's range say: an owner outside the range is another region's,
+// and a node that cannot publish to one of topics withdraws.
+func (c Config) frontDoor(topics ...frontdoor.Topic) frontdoor.Config {
 	fc := c.FrontDoor
 	fc.Self = c.Address
 	if c.RegionRange != (netip.Prefix{}) {
 		fc.Elsewhere = func(owner string) bool { return !ring.Within(c.RegionRange, owner) }
+		fc.Topics = topics
 	}
 	return fc
+}
+
+// openDoor makes the node's front door, and has the health check go by it in a
+// node with its region's range (door).
+func (p *parts) openDoor(cfg Config, fc frontdoor.Config) (*frontdoor.FrontDoor, error) {
+	door, err := frontdoor.New(fc)
+	if err == nil && cfg.RegionRange != (netip.Prefix{}) {
+		p.door.Store(door)
+	}
+	return door, err
 }
 
 // membership is the ring's store: the process's, unless a test gives its
@@ -1467,7 +1485,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
-	fc := cfg.frontDoor()
+	fc := cfg.frontDoor(settle, records)
 	fc.Enabled = sw.Enabled
 	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
@@ -1475,7 +1493,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	fc.Shards = func(string) int64 { return cfg.Shards }
 	fc.Peers, fc.Node = frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
 	fc.Clock = orNow(cfg.frontDoorClock)
-	door, err := frontdoor.New(fc)
+	door, err := p.openDoor(cfg, fc)
 	if err != nil {
 		return err
 	}

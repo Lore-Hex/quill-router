@@ -6,14 +6,20 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/spanner"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
@@ -141,6 +147,104 @@ func TestAnOwnerOutsideTheRangeIsElsewhere(t *testing.T) {
 		if got := elsewhere(owner); got != want {
 			t.Errorf("%s is elsewhere: %v, want %v", owner, got, want)
 		}
+	}
+}
+
+// lostTopic is a topic of the node's that takes its records or not.
+type lostTopic struct{ lost bool }
+
+func (l *lostTopic) Lost() bool                  { return l.lost }
+func (l *lostTopic) Probe(context.Context) error { return nil }
+
+// TestOnlyANodeWithARangeGoesByItsTopics: with the range the node does not
+// serve the balancer while its front door is withdrawn, for either topic.
+// Without it, neither the front door nor the health check asks them.
+func TestOnlyANodeWithARangeGoesByItsTopics(t *testing.T) {
+	for _, within := range []string{"", "10.128.0.0/20"} {
+		cfg := Defaults()
+		cfg.Address = "10.128.0.35:8080"
+		if err := cfg.RegionRange.UnmarshalText([]byte(within)); err != nil {
+			t.Fatal(err)
+		}
+		settle, records := &lostTopic{}, &lostTopic{}
+		fc := cfg.frontDoor(settle, records)
+		fc.Enabled, fc.Shards = func(string) bool { return true }, func(string) int64 { return 1 }
+		fc.Owners, fc.Store, fc.Records = struct{ frontdoor.Owners }{}, struct{ frontdoor.Store }{}, struct{ frontdoor.RecordLog }{}
+		fc.Members, fc.Peers, fc.Node = struct{ frontdoor.Members }{}, struct{ frontdoor.Peers }{}, struct{ frontdoor.States }{}
+		fc.Key, fc.HoldLife = make([]byte, frontdoor.MinKeySize), time.Hour
+		p := &parts{ctx: context.Background()}
+		door, err := p.openDoor(cfg, fc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, topic := range []*lostTopic{settle, records} {
+			if door.Withdrawn() || !p.serving() {
+				t.Errorf("within %q: withdrawn %v, serving %v, with both topics", within, door.Withdrawn(), p.serving())
+			}
+			topic.lost = true
+			if ranged := within != ""; door.Withdrawn() != ranged || p.serving() == ranged {
+				t.Errorf("within %q, a topic lost: withdrawn %v, serving %v", within, door.Withdrawn(), p.serving())
+			}
+			topic.lost = false
+		}
+		if ranged := within != ""; (p.door.Load() == door) != ranged {
+			t.Errorf("within %q: the health check goes by the front door %v", within, !ranged)
+		}
+	}
+}
+
+// TestANodeThatCannotPublishLeavesTheBalancer: a whole node with a range, for
+// each of its topics. Its calls to one are refused, its health check fails once
+// two leases' or two requests' were, and it serves again once they are taken.
+func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	for _, name := range []string{"settle-log", "records"} {
+		t.Run(name, func(t *testing.T) {
+			var refused atomic.Bool
+			ps, _ := fakePubSub(t, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+				cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if p, ok := req.(*pubsubpb.PublishRequest); ok && refused.Load() && p.Topic == "projects/spike/topics/"+name {
+					return status.Error(codes.PermissionDenied, "refused")
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}))
+			ln, edgeLn := listen(t), listen(t)
+			cfg := config(ln)
+			cfg.Auditor, cfg.RegionRange, cfg.FrontDoor.ProbeEvery = false, netip.MustParsePrefix("127.0.0.0/8"), 50*time.Millisecond
+			cfg.Edge = EdgeConfig{Address: edgeLn.Addr().String(), Listener: edgeLn, Upstream: "http://python.invalid", Token: "token-1"}
+			start(t, cfg, Clients{Spanner: shared, PubSub: ps})
+			client := &http.Client{Timeout: 10 * time.Second}
+			gw := frontdoor.Gateway{Client: client, Base: "http://" + ln.Addr().String()}
+			var sealed []string
+			for range 2 {
+				s, _ := admitted(t, gw, ownedBy(t, shared, ln), "r1", ln)
+				sealed = append(sealed, s)
+			}
+			healthy := func() bool {
+				resp, err := client.Get("http://" + edgeLn.Addr().String() + "/internal/gateway/edge/health")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				return resp.StatusCode == http.StatusOK
+			}
+			if !healthy() {
+				t.Fatal("the node does not serve before its topic refuses it")
+			}
+			refused.Store(true)
+			eventually(t, time.Minute, "the health check failing", func() (bool, error) {
+				for _, s := range sealed {
+					_, _ = gw.Settle(ctx, frontdoor.SettleOf{Envelope: s, Charge: 30,
+						Full: []byte(`{"request":"r1","charge":30}`), Money: []byte(`{"cost":30}`)})
+				}
+				return !healthy(), nil
+			})
+			refused.Store(false)
+			eventually(t, time.Minute, "the node serving again", func() (bool, error) { return healthy(), nil })
+		})
 	}
 }
 
