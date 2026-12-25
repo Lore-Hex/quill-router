@@ -44,7 +44,9 @@ from trusted_router.catalog import (
     endpoint_meets_privacy_requirement,
 )
 from trusted_router.config import Settings
+from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error
+from trusted_router.low_cost import endpoint_is_low_cost, low_cost_scope_error
 from trusted_router.retired_models import reject_retired_models
 from trusted_router.routes.helpers import json_body
 from trusted_router.routing import (
@@ -55,6 +57,7 @@ from trusted_router.routing import (
     provider_route_preferences,
     resolve_model_alias,
 )
+from trusted_router.scopes import low_cost_only
 from trusted_router.services.inference import (
     run_chat,
     run_chat_candidates,
@@ -106,6 +109,33 @@ def _local_routes_meeting_privacy_floor(
     return kept
 
 
+def _filter_low_cost_local_models(
+    candidates: list[Model],
+    *,
+    requested_model: str,
+    principal: Principal,
+    usage_type: UsageType | None,
+    request: Request,
+    settings: Settings,
+) -> tuple[list[Model], UsageType | None]:
+    if principal.api_key is None or not low_cost_only(principal.api_key):
+        return candidates, usage_type
+    if usage_type is not None and usage_type.is_byok():
+        raise low_cost_scope_error(
+            requested_model, control_origin=request_control_origin(request, settings)
+        )
+    kept: list[Model] = []
+    for model in candidates:
+        endpoint = _local_dispatch_endpoint(model, UsageType.CREDITS)
+        if endpoint is not None and endpoint_is_low_cost(model, endpoint):
+            kept.append(model)
+    if not kept:
+        raise low_cost_scope_error(
+            requested_model, control_origin=request_control_origin(request, settings)
+        )
+    return kept, UsageType.CREDITS
+
+
 # ---------------------------------------------------------------------------
 # Public registration entrypoint
 # ---------------------------------------------------------------------------
@@ -146,6 +176,14 @@ def register_inference_routes(router: APIRouter) -> None:
             usage_type,
         )
         requested_model = str(body.get("model") or (body.get("models") or [""])[0])
+        candidates, usage_type = _filter_low_cost_local_models(
+            candidates,
+            requested_model=requested_model,
+            principal=principal,
+            usage_type=usage_type,
+            request=request,
+            settings=settings,
+        )
         is_meta_route = len(candidates) > 1 or requested_model == AUTO_MODEL_ID
         app_name = _app_name(request)
 
@@ -254,6 +292,14 @@ def register_inference_routes(router: APIRouter) -> None:
         _local_routes_meeting_privacy_floor(
             [model], _required_privacy_postures(provider_route_preferences(body)), None
         )
+        _filter_low_cost_local_models(
+            [model],
+            requested_model=str(body.get("model") or model.id),
+            principal=principal,
+            usage_type=None,
+            request=request,
+            settings=settings,
+        )
         chat_body = messages_to_chat_body(body, model_id=model.id)
         app_name = _app_name(request)
         if body.get("stream") is True:
@@ -295,6 +341,14 @@ def register_inference_routes(router: APIRouter) -> None:
     ) -> JSONResponse:
         body = await json_body(request)
         model = _require_embeddings_model(body)
+        _filter_low_cost_local_models(
+            [model],
+            requested_model=str(body.get("model") or model.id),
+            principal=principal,
+            usage_type=None,
+            request=request,
+            settings=settings,
+        )
         result, generation = await run_embeddings(
             body,
             model,
@@ -332,6 +386,14 @@ def register_inference_routes(router: APIRouter) -> None:
         model = _require_chat_model(chat_body)
         _local_routes_meeting_privacy_floor(
             [model], _required_privacy_postures(provider_route_preferences(body)), None
+        )
+        _filter_low_cost_local_models(
+            [model],
+            requested_model=str(body.get("model") or model.id),
+            principal=principal,
+            usage_type=None,
+            request=request,
+            settings=settings,
         )
         result, generation = await run_chat(
             chat_body,

@@ -34,7 +34,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router import spend_windows
-from trusted_router.scopes import SCOPE_INFERENCE, batch_only
+from trusted_router.scopes import SCOPE_INFERENCE, batch_only, low_cost_only
 from trusted_router.spend_windows import (
     KeyWindowLimitDecision,
     decide_key_window_limits,
@@ -121,6 +121,7 @@ def _usable(key: ApiKey | None, workspace_id: str, key_hash: str) -> bool:
         key is None or key.hash != key_hash or key.workspace_id != workspace_id
         or key.disabled or is_api_key_expired(key.expires_at)
         or bool(key.app_id) or bool(key.federated_home) or batch_only(key)
+        or low_cost_only(key)
         or bool(key.scopes and SCOPE_INFERENCE not in key.scopes)
     )
 

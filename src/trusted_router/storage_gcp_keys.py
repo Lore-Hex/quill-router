@@ -135,7 +135,9 @@ class SpannerApiKeys:
         app_id: str = "",
         usage_shard_count: int = 1,
     ) -> tuple[str, ApiKey]:
-        validated_scopes = validate_api_key_scopes(scopes, management=management)
+        validated_scopes = validate_api_key_scopes(
+            scopes, management=management, allow_restrictions=True
+        )
         raw = raw_key or new_api_key()
         key_id = new_key_id()
         salt = new_hash_salt()

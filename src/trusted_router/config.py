@@ -878,6 +878,11 @@ class Settings(BaseSettings):
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
 
+    # Advertise the one-command coding-agent login flow (/auth.md, /llms.txt,
+    # homepage block, /docs/agent-setup panel). Off by default until the CLI
+    # command is published; the /auth/agent endpoints themselves stay on.
+    agent_login_public: bool = False
+
     # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
     # sessions across workspaces and first-week single-model spend. Alert
     # only unless abuse_tripwire_auto_latch_linked is on. Needs the

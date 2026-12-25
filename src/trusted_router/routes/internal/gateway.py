@@ -116,6 +116,7 @@ from trusted_router.custom_model_markup_billing import (
     custom_model_markup_owner_share_microdollars,
     custom_model_markup_payout_event_id,
 )
+from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
 from trusted_router.gateway_boot import (
     BootAuthHeader,
@@ -131,6 +132,11 @@ from trusted_router.gateway_timing import (
     timed_gateway_async,
     timed_gateway_sync,
     worker_continuation,
+)
+from trusted_router.low_cost import (
+    LOW_COST_ALLOWED_ROUTE_TYPES,
+    filter_low_cost_candidates,
+    low_cost_scope_error,
 )
 from trusted_router.model_aliases import names_router_model
 from trusted_router.money import format_money_precise, money_pair
@@ -201,7 +207,13 @@ from trusted_router.schemas import (
     GatewaySettleResponse,
     GatewayValidateRequest,
 )
-from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, batch_only
+from trusted_router.scopes import (
+    BATCH_SCOPE,
+    SCOPE_INFERENCE,
+    batch_marked,
+    batch_only,
+    low_cost_only,
+)
 
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
@@ -1556,6 +1568,13 @@ def _authorize_gateway_sync_impl(
     body_dict, attribution = _gateway_authorize_body(body)
     _require_monitor_model_key(body_dict, api_key.lookup_hash, settings)
     requested_model_id = body.model
+    key_low_cost_only = low_cost_only(api_key)
+    control_origin = request_control_origin(request, settings) if key_low_cost_only else None
+    if key_low_cost_only:
+        if body.route_type not in LOW_COST_ALLOWED_ROUTE_TYPES:
+            raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
+        if body.additional_cost_reservation_microdollars:
+            raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
     reject_retired_models(requested_model_id, *(body.models or []))
     # Older enclaves could send a catalog base model plus a creator identity.
     # Refuse that representation too, before replay or any billing hold.
@@ -1814,6 +1833,16 @@ def _authorize_gateway_sync_impl(
             ),
         )
         _workspace_origin_candidates(workspace, api_key, settings, existing_candidates, replay=True)
+        if key_low_cost_only:
+            if existing_authorization.additional_cost_reservation_microdollars:
+                raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
+            replay_allowed = filter_low_cost_candidates(
+                existing_candidates,
+                at=dt.datetime.now(dt.UTC),
+                service_tier=body.service_tier,
+            )
+            if not replay_allowed or len(replay_allowed) != len(existing_candidates):
+                raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
         byok_configs = _byok_configs_for_candidates(
             existing_candidates, workspace.id, folded_rows=folded_byok,
         )
@@ -1932,6 +1961,8 @@ def _authorize_gateway_sync_impl(
     if featherless_request and (body.models or body.service_tier or body.route_type != "chat.completions"):
         raise api_error(400, "Use one Featherless chat model without a service tier", ErrorType.BAD_REQUEST)
     route_preferences = route_plan.preferences
+    if key_low_cost_only and str(route_preferences.usage_type or "").lower() == "byok":
+        raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
     effective_route_preferences = route_preferences
     if not catalog_video_request:
         # Fingerprint before resolution-triggered replay; video requests can
@@ -1974,6 +2005,14 @@ def _authorize_gateway_sync_impl(
     endpoint_candidates = _workspace_origin_candidates(
         workspace, api_key, settings, resolved_candidates.candidates,
     )
+    if key_low_cost_only and endpoint_candidates:
+        endpoint_candidates = filter_low_cost_candidates(
+            endpoint_candidates,
+            at=pricing_effective_at,
+            service_tier=body.service_tier,
+        )
+        if not endpoint_candidates:
+            raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
     byok_configs = _byok_configs_for_candidates(
         endpoint_candidates, workspace.id,
         folded_rows=folded_byok,
@@ -3076,6 +3115,12 @@ def _gateway_validate_sync(
     if api_key is None or api_key.disabled or is_api_key_expired(api_key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
+    if (
+        low_cost_only(api_key)
+        and body.route_type is not None
+        and body.route_type not in LOW_COST_ALLOWED_ROUTE_TYPES
+    ):
+        raise low_cost_scope_error(control_origin=request_control_origin(request, settings))
     workspace = STORE.get_workspace(api_key.workspace_id)
     if workspace is None or workspace.id != api_key.workspace_id:
         raise api_error(403, "Workspace is unavailable", ErrorType.FORBIDDEN)

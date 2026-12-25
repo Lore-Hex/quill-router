@@ -186,3 +186,18 @@
  .trn h3{font-size:19px}
  .trn p{font-size:15px}
 }
+
+/* Coding agent one-command signup strip, directly below the hero. */
+.tra{max-width:1280px;margin-inline:auto;padding:40px 60px 0;background:transparent;color:var(--tr-color-text-primary);font-family:var(--sans)}
+.tra-box{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);align-items:center;gap:20px 36px;padding:24px 28px;border:1px solid var(--tr-color-line-rule);border-radius:var(--tr-square,4px);background:var(--tr-color-surface-panel)}
+.tra-copy{display:flex;flex-direction:column;gap:8px;min-width:0}
+.tra h2{margin:0;font-family:var(--heading-font);font-size:clamp(24px,2.4vw,30px);font-weight:600;letter-spacing:-.03em;line-height:1.18;color:var(--tr-color-text-primary)}
+.tra-lede{margin:0;font-size:15px;line-height:1.5;color:var(--tr-color-text-secondary)}
+.tra-side{display:flex;flex-direction:column;align-items:flex-start;gap:10px;min-width:0}
+#coding-agent .tr-code{width:100%}
+#coding-agent .tr-code pre,#coding-agent pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.tra-side .action-link{min-height:auto;padding:4px 0}
+@media(max-width:880px){
+ .tra{padding:28px 20px 0}
+ .tra-box{grid-template-columns:1fr;gap:16px;padding:20px}
+}

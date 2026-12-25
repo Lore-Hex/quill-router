@@ -44,6 +44,9 @@ from fastapi.responses import StreamingResponse
 
 from trusted_router.auth import InferencePrincipal, Principal, SettingsDep
 from trusted_router.config import Settings
+from trusted_router.domains import request_control_origin
+from trusted_router.low_cost import low_cost_scope_error
+from trusted_router.scopes import low_cost_only
 
 log = logging.getLogger(__name__)
 _STREAM_ERROR = (
@@ -97,6 +100,8 @@ def register_chat_proxy_routes(router: APIRouter | FastAPI) -> None:
         # The auth dependency runs before this function, so invalid traffic
         # cannot read a body, allocate an outbound client, or hold a 300-second
         # upstream stream.
+        if principal.api_key is not None and low_cost_only(principal.api_key):
+            raise low_cost_scope_error(control_origin=request_control_origin(request, settings))
         return await _forward(request, "chat/completions", settings, principal)
 
 

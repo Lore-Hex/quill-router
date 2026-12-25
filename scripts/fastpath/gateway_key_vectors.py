@@ -75,7 +75,7 @@ from trusted_router.routes.internal.gateway import (  # noqa: E402
     _assert_gateway_key_scope,
     _oauth_app_terms_for_key,
 )
-from trusted_router.scopes import batch_marked  # noqa: E402
+from trusted_router.scopes import batch_marked, low_cost_only  # noqa: E402
 from trusted_router.services.fastpath_frontdoor import (  # noqa: E402
     pilot_key_capped,
     pilot_key_python_only,
@@ -109,6 +109,10 @@ ROUTE_READS: dict[str, str] = {
     "api_key.disabled": "key_disabled",
     "api_key.expires_at": "key_expired (is_api_key_expired at the case instant)",
     "_assert_gateway_key_scope": "key_scope (called)",
+    "low_cost_only": (
+        "not an edge fact: a key for low-cost models only is always made with python_admission_only, "
+        "so key_limit keeps it on Python (called; one without that field is an error)"
+    ),
     "api_key.workspace_id": "the key's workspace; returned, and the workspace body's id must equal it",
     "api_key.lookup_hash": "returned; the boot binding and the monitor key are the edge policy's (G10)",
     "api_key.federated_home": "key_federated",
@@ -220,6 +224,13 @@ def _read(value: Any) -> bool:
     return False
 
 
+def _low_cost_stays_on_python(key: Any) -> bool:
+    """The edge knows nothing of low-cost keys: python_admission_only must keep them away."""
+    if low_cost_only(key) and not pilot_key_python_only(key):
+        raise ValueError("a low-cost key the edge could admit")
+    return False
+
+
 def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
     """Python's verdict on a stored key body at an instant.
 
@@ -236,6 +247,7 @@ def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
         ("key_disabled", lambda: bool(key.disabled)),
         ("key_expired", lambda: is_api_key_expired(key.expires_at)),
         ("key_scope", lambda: _refuses(_assert_gateway_key_scope, key, 403)),
+        (None, lambda: _low_cost_stays_on_python(key)),
         # _gateway_authorize_metadata's federated branch; the route reads it
         # again for async settlement.
         ("key_federated", lambda: bool(getattr(key, "federated_home", ""))),
@@ -456,6 +468,9 @@ def key_cases() -> list[dict[str, Any]]:
     add("python_only_strict", _stored(python_admission_only=True, budget_strict=True))
     add("python_only_disabled", _stored(python_admission_only=True, disabled=True))
     add("python_only_app", _stored(python_admission_only=True, app_id="app_synthetic"))
+    add("low_cost", _stored(scopes=["inference", "models:low_cost"], python_admission_only=True,
+                            limit_microdollars=30_000))
+    add("low_cost_without_cap", _stored(scopes=["inference", "models:low_cost"], python_admission_only=True))
     add("python_only_false", _stored(python_admission_only=False))
     add("python_only_absent", _raw(drop=("python_admission_only",)))
     for value in [None, "true", "false", "", "yes", 1, 0, [], {}]:

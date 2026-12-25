@@ -1,0 +1,16 @@
+{% extends "auth/_base.html" %}
+{% block body %}
+{% if cancelled %}
+<h1>Cancelled. You can close this page.</h1>
+<p>This request got no API key.</p>
+<div class="actions">
+  <a class="btn secondary" href="/">Return home</a>
+</div>
+{% else %}
+<h1>Done. Go back to your agent.</h1>
+<p>Your agent can now pick up its API key. You can change the spending limit or revoke the key any time in the console.</p>
+<div class="actions">
+  <a class="btn secondary" href="/console/api-keys">Manage keys in console</a>
+</div>
+{% endif %}
+{% endblock %}

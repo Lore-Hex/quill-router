@@ -3262,8 +3262,9 @@ class PostgresStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
-        raw = new_api_key(prefix="auth_code")
+        raw = raw_code or new_api_key(prefix="auth_code")
         code = OAuthAuthorizationCode(
             hash=new_key_id(prefix="oauth"),
             salt=new_hash_salt(),
@@ -3662,7 +3663,9 @@ class PostgresStore(OperationalAnalyticsReads):
         scopes: list[str] | None = None,
         app_id: str = "",
     ) -> tuple[str, ApiKey]:
-        validated_scopes = validate_api_key_scopes(scopes, management=management)
+        validated_scopes = validate_api_key_scopes(
+            scopes, management=management, allow_restrictions=True
+        )
         raw = raw_key or new_api_key()
         key = ApiKey(
             hash=new_key_id(),

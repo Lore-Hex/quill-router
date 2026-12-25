@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -24,15 +25,23 @@ from trusted_router.billing_policy import WALLET_ONLY_STABLECOIN_MESSAGE, is_wal
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active
+from trusted_router.low_cost import AGENT_KEY_DEFAULT_LIMIT_TEXT, AGENT_KEY_DEFAULT_MODEL
 from trusted_router.money import (
     dollars_to_microdollars,
     format_money_display,
     microdollars_to_decimal,
 )
 from trusted_router.oauth_app_policy import oauth_app_can_authorize, oauth_app_owner_is_blocked
+from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.helpers import enforce_rate_limit, json_body
 from trusted_router.schemas import CheckoutRequest
-from trusted_router.scopes import DEFAULT_DELEGATED_SCOPES, KNOWN_SCOPES, SCOPE_PROFILE
+from trusted_router.scopes import (
+    DEFAULT_DELEGATED_SCOPES,
+    KNOWN_SCOPES,
+    SCOPE_INFERENCE,
+    SCOPE_LOW_COST_MODELS,
+    SCOPE_PROFILE,
+)
 from trusted_router.serialization import key_shape
 from trusted_router.services.stripe_billing import create_checkout_session
 from trusted_router.storage import (
@@ -53,12 +62,38 @@ PKCE_METHODS = {"S256"}
 OAUTH_CONFORMANT_PKCE_METHODS = {"S256"}
 OAUTH_AUTHORIZATION_ENDPOINT_PATH = "/auth"
 OAUTH_KEY_EXCHANGE_ENDPOINT_PATH = "/auth/keys"
+AGENT_AUTH_ENDPOINT_PATH = "/auth/agent"
+AGENT_DONE_ENDPOINT_PATH = "/auth/agent/done"
+AGENT_CODE_PREFIX = "agent_pkce-"
+AGENT_APPROVAL_TTL_SECONDS = 3600
+AGENT_DEFAULT_NAME = "Your coding agent"
+AGENT_NAME_MAX_LENGTH = 60
+AGENT_SIGNUP_COMMAND = "npx -y @lore-hex/trusted-router@latest login"
+AGENT_LOAD_KEY_COMMAND = """export TRUSTEDROUTER_API_KEY="$(sed -n 's/^TRUSTEDROUTER_API_KEY=//p' .env | tail -n 1)\""""
 RESET_INTERVALS = {"daily", "weekly", "monthly"}
 OAUTH_FUNDING_AMOUNTS = {"5", "20", "100"}
 OAUTH_DEFAULT_FUNDING_AMOUNT = "20"
 OAUTH_DEFAULT_KEY_LIMIT = "20"
 OAUTH_TOKEN_RATE_LIMIT = 30
+_AUTH_KEYS_RESPONSES: dict[int | str, dict[str, Any]] = {
+    202: {
+        "description": "Approval is still pending for an agent code_verifier poll.",
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string", "enum": ["pending"]},
+                    },
+                    "required": ["status"],
+                },
+                "example": {"status": "pending"},
+            }
+        },
+    }
+}
 CODE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+CODE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 NATIVE_CALLBACK_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]{1,63}$")
 UNSAFE_CALLBACK_SCHEMES = {"data", "file", "javascript"}
 OAUTH_AUTHORIZATION_FIELDS = (
@@ -104,6 +139,42 @@ def register_oauth_key_routes(router: APIRouter) -> None:
         _deny_scoped_delegator(principal)
         consent = _create_consent(params, principal, settings, oauth_app=oauth_app)
         return HTMLResponse(_consent_html_for_record(consent, principal.workspace.name, oauth_app))
+
+    @router.get(AGENT_AUTH_ENDPOINT_PATH, include_in_schema=False)
+    def agent_authorize_page(request: Request, settings: SettingsDep) -> Response:
+        params = _agent_params_from_query(request, settings)
+        try:
+            principal = principal_from_request(request, settings)
+        except HTTPException as exc:
+            if exc.status_code != 401:
+                raise
+            return HTMLResponse(
+                _signin_html(request, settings, params, oauth_app=None, agent_mode=True),
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        if principal.user is not None and principal.user.disabled:
+            raise api_error(403, "This account is closed.", ErrorType.FORBIDDEN)
+        if not principal.is_management:
+            raise api_error(403, "Only management users can delegate credits", ErrorType.FORBIDDEN)
+        _deny_scoped_delegator(principal)
+        consent = _create_consent(params, principal, settings, oauth_app=None)
+        return HTMLResponse(
+            _consent_html_for_record(consent, principal.workspace.name, None),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get(AGENT_DONE_ENDPOINT_PATH, include_in_schema=False)
+    def agent_authorize_done(request: Request) -> HTMLResponse:
+        cancelled = bool(request.query_params.get("error") or request.query_params.get("cancelled"))
+        return HTMLResponse(
+            render_template(
+                "auth/agent_done.html",
+                page_title="Nothing was shared" if cancelled else "Done",
+                cancelled=cancelled,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.get("/oauth/authorize")
     def oauth_authorize(request: Request, settings: SettingsDep) -> Response:
@@ -193,6 +264,8 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 if exc.status_code != 401:
                     raise
                 raise api_error(401, "Sign in is required", ErrorType.UNAUTHORIZED) from exc
+            if principal.user is not None and principal.user.disabled:
+                raise api_error(403, "This account is closed.", ErrorType.FORBIDDEN)
             if not principal.is_management:
                 raise api_error(403, "Only management users can delegate credits", ErrorType.FORBIDDEN)
             _deny_scoped_delegator(principal)
@@ -221,9 +294,13 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             )
             if consumed is None:
                 raise api_error(400, "Consent request is expired or already used", ErrorType.BAD_REQUEST)
+            agent_consent = _is_agent_consent(consumed)
+            limit_microdollars = consumed.limit_microdollars
+            limit_reset = consumed.limit_reset
+            scopes = list(consumed.scopes)
             if consumed.client_app_id:
-                consumed.limit_microdollars = None if chosen == "none" else dollars_to_microdollars(chosen)
-                consumed.limit_reset = None if chosen == "none" else "monthly"
+                limit_microdollars = None if chosen == "none" else dollars_to_microdollars(chosen)
+                limit_reset = None if chosen == "none" else "monthly"
             else:
                 # The legacy consent page renders "Maximum spend (USD)" and "Limit
                 # resets" as editable fields, but only the app's query-suggested
@@ -235,16 +312,39 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 # consumed); absent fields keep the consent's stored values so
                 # programmatic approvals are unchanged.
                 if posted_limit_present:
-                    consumed.limit_microdollars = posted_limit
-                if posted_reset_present:
-                    consumed.limit_reset = posted_reset
-            raw_code, code = _create_code_from_consent(consumed, settings)
-            callback_url = (
-                _conformant_callback_with_code(code.callback_url, raw_code, state=consumed.state)
-                if consumed.rfc_conformant
-                else _callback_with_code(code.callback_url, raw_code, code.user_id, state=consumed.state)
+                    limit_microdollars = posted_limit
+                if agent_consent:
+                    limit_reset = None
+                    if not str(form.get("low_cost_only") or ""):
+                        scopes = [s for s in scopes if s != SCOPE_LOW_COST_MODELS]
+                elif posted_reset_present:
+                    limit_reset = posted_reset
+            approved_consent = replace(
+                consumed,
+                limit_microdollars=limit_microdollars,
+                limit_reset=limit_reset,
+                scopes=scopes,
             )
-            return RedirectResponse(url=callback_url, status_code=302)
+            raw_code, code = _create_code_from_consent(
+                approved_consent, settings, agent_consent=agent_consent
+            )
+            if agent_consent:
+                redirect_url = AGENT_DONE_ENDPOINT_PATH
+            else:
+                redirect_url = (
+                    _conformant_callback_with_code(
+                        code.callback_url, raw_code, state=approved_consent.state
+                    )
+                    if approved_consent.rfc_conformant
+                    else _callback_with_code(
+                        code.callback_url, raw_code, code.user_id, state=approved_consent.state
+                    )
+                )
+            return RedirectResponse(
+                url=redirect_url,
+                status_code=302,
+                headers={"Cache-Control": "no-store"},
+            )
 
         return await run_in_threadpool(approve)
 
@@ -271,21 +371,43 @@ def register_oauth_key_routes(router: APIRouter) -> None:
 
         return await run_in_threadpool(issue)
 
-    @router.post(OAUTH_KEY_EXCHANGE_ENDPOINT_PATH)
-    async def auth_keys(request: Request) -> JSONResponse:
-        limited = _rate_limit_exchange(request, rfc=False)
+    @router.post(OAUTH_KEY_EXCHANGE_ENDPOINT_PATH, responses=_AUTH_KEYS_RESPONSES)
+    async def auth_keys(request: Request, settings: SettingsDep) -> JSONResponse:
+        body = await json_body(request)
+        has_code = "code" in body
+        limited = _rate_limit_exchange(
+            request,
+            rfc=False,
+            # Agents ask again and again while they wait; ordinary exchanges ask once.
+            poll_ip=None if has_code else normalized_client_identity(request, settings, ingress=True),
+        )
         if limited is not None:
             return limited
-        body = await json_body(request)
-        raw_code = str(body.get("code") or "")
-        if not raw_code:
+        agent_exchange = not has_code and "code_verifier" in body
+        if has_code:
+            raw_code = str(body.get("code") or "")
+            if not raw_code:
+                raise api_error(400, "code is required", ErrorType.BAD_REQUEST)
+            if raw_code.startswith(AGENT_CODE_PREFIX):
+                raise api_error(
+                    400,
+                    "Agent approvals must be exchanged with code_verifier only",
+                    ErrorType.BAD_REQUEST,
+                )
+            lookup_code = raw_code
+        elif agent_exchange:
+            verifier = _validate_agent_verifier(body)
+            lookup_code = f"{AGENT_CODE_PREFIX}{_pkce_challenge(verifier)}"
+        else:
             raise api_error(400, "code is required", ErrorType.BAD_REQUEST)
 
-        def mint() -> tuple[OAuthAuthorizationCode, str, ApiKey, User | None]:
+        def mint() -> tuple[OAuthAuthorizationCode, str, ApiKey, User | None] | None:
             # Code consumption, app/workspace reads, and key creation are
             # synchronous Store IO: worker thread, not the event loop.
-            code = STORE.consume_oauth_authorization_code(raw_code)
+            code = STORE.consume_oauth_authorization_code(lookup_code)
             if code is None:
+                if agent_exchange:
+                    return None
                 raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             _verify_pkce(code, body)
             if code.client_app_id:
@@ -297,7 +419,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             if user is not None and user.disabled:
                 raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
+            # If the workspace is paused at collection time, the approval is used
+            # up (same as the ordinary flow) and the user approves the link again.
             _require_exchange_workspace(code.workspace_id)
+            key_scopes = list(code.scopes) if agent_exchange else DEFAULT_DELEGATED_SCOPES
             raw_key, key = STORE.create_api_key(
                 workspace_id=code.workspace_id,
                 name=code.key_label,
@@ -306,7 +431,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 limit_microdollars=code.limit_microdollars,
                 limit_reset=code.limit_reset,
                 expires_at=code.expires_at,
-                scopes=DEFAULT_DELEGATED_SCOPES,
+                scopes=key_scopes,
+                python_admission_only=(
+                    agent_exchange and SCOPE_LOW_COST_MODELS in key_scopes
+                ),
                 app_id=code.client_app_id,
             )
             # Return the signed-in user's identity alongside the key so the app
@@ -314,15 +442,20 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             # ("Sign in with TrustedRouter" = key + identity).
             return code, raw_key, key, user
 
-        code, raw_key, key, user = await run_in_threadpool(mint)
+        minted = await run_in_threadpool(mint)
+        if minted is None:
+            return JSONResponse(
+                {"status": "pending"},
+                status_code=202,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+        code, raw_key, key, user = minted
+        payload: dict[str, Any] = {"key": raw_key, "data": key_shape(key)}
+        if not agent_exchange:
+            payload["user_id"] = code.user_id
+            payload["identity"] = await enriched_identity_payload(user, code.workspace_id)
         return JSONResponse(
-            {
-                "key": raw_key,
-                "user_id": code.user_id,
-                "identity": await enriched_identity_payload(user, code.workspace_id),
-                "data": key_shape(key),
-            },
-            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            payload, headers={"Cache-Control": "no-store", "Pragma": "no-cache"}
         )
 
     @router.post("/oauth/token")
@@ -341,6 +474,8 @@ def register_oauth_key_routes(router: APIRouter) -> None:
         verifier = str(form["code_verifier"])
         if not CODE_VERIFIER_RE.fullmatch(verifier):
             return _oauth_error("invalid_request", "code_verifier is not valid RFC 7636 syntax")
+        if str(form["code"]).startswith(AGENT_CODE_PREFIX):
+            return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or already used")
 
         def mint() -> JSONResponse | tuple[OAuthAuthorizationCode, str, User | None]:
             # Synchronous Store IO: worker thread, not the event loop.
@@ -413,14 +548,26 @@ def _create_code(
 
 
 def _create_code_from_consent(
-    consent: ConsentRequest, settings: Settings
+    consent: ConsentRequest,
+    settings: Settings,
+    *,
+    agent_consent: bool = False,
 ) -> tuple[str, OAuthAuthorizationCode]:
+    if agent_consent and not consent.code_challenge:
+        raise api_error(400, "code_challenge is required", ErrorType.BAD_REQUEST)
+    # Approving the same link again replaces the earlier approval because the
+    # command asks again when the response with the key was lost; a key is only
+    # made when the holder of the verifier collects it.
     return STORE.create_oauth_authorization_code(
         workspace_id=consent.workspace_id,
         user_id=consent.user_id,
         callback_url=consent.callback_url,
         key_label=consent.key_label,
-        ttl_seconds=settings.oauth_authorization_code_ttl_seconds,
+        ttl_seconds=(
+            AGENT_APPROVAL_TTL_SECONDS
+            if agent_consent
+            else settings.oauth_authorization_code_ttl_seconds
+        ),
         app_id=_app_id(consent.callback_url),
         limit_microdollars=consent.limit_microdollars,
         limit_reset=consent.limit_reset,
@@ -429,6 +576,78 @@ def _create_code_from_consent(
         code_challenge_method=consent.code_challenge_method,
         client_app_id=consent.client_app_id,
         scopes=consent.scopes,
+        raw_code=(f"{AGENT_CODE_PREFIX}{consent.code_challenge}" if agent_consent else None),
+    )
+
+
+def _agent_params_from_query(request: Request, settings: Settings) -> dict[str, Any]:
+    challenge = str(request.query_params.get("code_challenge") or "")
+    if not CODE_CHALLENGE_RE.fullmatch(challenge):
+        raise api_error(
+            400,
+            "code_challenge must be a 43-character base64url S256 challenge",
+            ErrorType.BAD_REQUEST,
+        )
+    raw_name = request.query_params.get("name")
+    if raw_name is None:
+        agent_name = AGENT_DEFAULT_NAME
+    else:
+        if any(not ch.isprintable() for ch in raw_name):
+            raise api_error(
+                400, "name must contain only printable characters", ErrorType.BAD_REQUEST
+            )
+        cleaned = raw_name.strip()
+        if len(cleaned) > AGENT_NAME_MAX_LENGTH:
+            raise api_error(
+                400,
+                f"name must be at most {AGENT_NAME_MAX_LENGTH} characters",
+                ErrorType.BAD_REQUEST,
+            )
+        agent_name = cleaned or AGENT_DEFAULT_NAME
+    return {
+        "callback_url": f"{request_control_origin(request, settings)}{AGENT_DONE_ENDPOINT_PATH}",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "key_label": agent_name,
+        "limit": AGENT_KEY_DEFAULT_LIMIT_TEXT,
+        "usage_limit_type": "",
+        # Only what the page asks for: no profile and no balance.
+        "scopes": [SCOPE_INFERENCE, SCOPE_LOW_COST_MODELS],
+    }
+
+
+def _is_agent_consent(consent: ConsentRequest | None) -> bool:
+    return (
+        consent is not None
+        and not consent.client_app_id
+        and not consent.rfc_conformant
+        and SCOPE_LOW_COST_MODELS in consent.scopes
+        and urlsplit(consent.callback_url).path == AGENT_DONE_ENDPOINT_PATH
+    )
+
+
+def _validate_agent_verifier(body: dict[str, Any]) -> str:
+    if body.get("code_challenge_method") not in (None, "", "S256"):
+        raise api_error(400, "code_challenge_method must be S256", ErrorType.BAD_REQUEST)
+    raw = body.get("code_verifier")
+    if not isinstance(raw, str) or not raw:
+        raise api_error(400, "code_verifier is required", ErrorType.BAD_REQUEST)
+    try:
+        raw.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise api_error(400, "code_verifier must be ASCII", ErrorType.BAD_REQUEST) from exc
+    if not CODE_VERIFIER_RE.fullmatch(raw):
+        raise api_error(
+            400, "code_verifier must be 43-128 RFC 7636 characters", ErrorType.BAD_REQUEST
+        )
+    return raw
+
+
+def _pkce_challenge(verifier: str) -> str:
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .decode("ascii")
+        .rstrip("=")
     )
 
 
@@ -766,6 +985,9 @@ def _create_consent(
 ) -> ConsentRequest:
     callback_url = _validate_callback_url(str(params.get("callback_url") or ""))
     suggested = _suggested_monthly_budget(params.get("suggested_monthly_budget"))
+    # A list comes from our own code; a string is a query parameter, which names
+    # no scopes on this path.
+    scopes = params.get("scopes")
     consent = ConsentRequest(
         id=f"consent_{secrets.token_urlsafe(24)}",
         csrf_token=secrets.token_urlsafe(32),
@@ -773,7 +995,7 @@ def _create_consent(
         workspace_id=principal.workspace.id,
         client_app_id=oauth_app.id if oauth_app else "",
         callback_url=callback_url,
-        scopes=list(params.get("scopes") or DEFAULT_DELEGATED_SCOPES),
+        scopes=list(scopes if isinstance(scopes, list) and scopes else DEFAULT_DELEGATED_SCOPES),
         code_challenge=_optional_str(params.get("code_challenge")),
         code_challenge_method=_pkce_method(params.get("code_challenge_method"), has_challenge=bool(params.get("code_challenge"))),
         key_label=_key_label(params.get("key_label"), callback_url),
@@ -871,19 +1093,25 @@ def _oauth_error(error: str, description: str, *, status: int = 400, headers: di
 
 
 def _pkce_matches(code: OAuthAuthorizationCode, verifier: str) -> bool:
-    expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    expected = _pkce_challenge(verifier)
     # compare_digest(str, str) raises for non-ASCII input. A malformed stored
     # challenge is an authentication failure, not an internal server error.
     challenge = str(code.code_challenge or "")
     return challenge.isascii() and hmac.compare_digest(expected, challenge)
 
 
-def _rate_limit_exchange(request: Request, *, rfc: bool) -> JSONResponse | None:
-    ip = request.client.host if request.client else "unknown"
+def _rate_limit_exchange(
+    request: Request,
+    *,
+    rfc: bool,
+    poll_ip: str | None = None,
+) -> JSONResponse | None:
+    namespace = "oauth_token" if poll_ip is None else "oauth_agent_poll"
+    ip = poll_ip or (request.client.host if request.client else "unknown")
     # App identity keeps independently-created TestClient applications from
     # sharing a bucket; production has one long-lived app per process.
     subject = f"{id(request.app)}:{ip}"
-    hit = enforce_rate_limit("oauth_token", subject, OAUTH_TOKEN_RATE_LIMIT, window_seconds=60)
+    hit = enforce_rate_limit(namespace, subject, OAUTH_TOKEN_RATE_LIMIT, window_seconds=60)
     if hit is None or hit.allowed:
         return None
     headers = {"Retry-After": str(hit.retry_after_seconds)}
@@ -898,11 +1126,17 @@ def _signin_html(
     params: dict[str, Any],
     *,
     oauth_app: OAuthApp | None,
+    agent_mode: bool = False,
 ) -> str:
     next_path = str(request.url.path) + ("?" + str(request.url.query) if request.url.query else "")
+    if agent_mode:
+        # Only the two checked values: anything else in the link could make it too long to return to.
+        query = urlencode({"code_challenge": params["code_challenge"], "name": params["key_label"]})
+        next_path = f"{AGENT_AUTH_ENDPOINT_PATH}?{query}"
     return render_template(
         "auth/oauth_signin.html",
-        page_title="Authorize TrustedRouter",
+        page_title="Approve agent API key" if agent_mode else "Authorize TrustedRouter",
+        agent_mode=agent_mode,
         app_name=(
             oauth_app.name
             if oauth_app is not None
@@ -962,6 +1196,7 @@ def _consent_html(
     checkout_status = str(params.get("checkout") or "")
     if checkout_status not in {"success", "cancel", "mock"}:
         checkout_status = ""
+    agent_mode = _is_agent_consent(consent)
     template_name = (
         "auth/oauth_consent_registered.html"
         if oauth_app is not None
@@ -969,12 +1204,17 @@ def _consent_html(
     )
     return render_template(
         template_name,
-        page_title=f"Authorize {consent_app_name}",
+        page_title="Approve agent API key" if agent_mode else f"Authorize {consent_app_name}",
+        agent_mode=agent_mode,
         key_label=consent_app_name,
-        callback_host=urlsplit(callback_url).hostname or callback_url,
+        callback_host="" if agent_mode else (urlsplit(callback_url).hostname or callback_url),
         app_logo_url=oauth_app.logo_url if oauth_app is not None else None,
         app_owner_line=app_owner_line,
-        cancel_url=_callback_with_error(callback_url, "access_denied"),
+        cancel_url=(
+            f"{AGENT_DONE_ENDPOINT_PATH}?error=access_denied"
+            if agent_mode
+            else _callback_with_error(callback_url, "access_denied")
+        ),
         workspace_name=workspace_name,
         available_display=format_money_display(available),
         needs_funding=available <= 0,
@@ -1026,3 +1266,57 @@ def _callback_with_error(callback_url: str, error: str) -> str:
     query = parse_qsl(parsed.query, keep_blank_values=True)
     query.append(("error", error))
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
+
+
+def agent_auth_md(settings: Settings) -> str:
+    """Short markdown instructions written to a coding agent at /auth.md."""
+    domain = settings.trusted_domain
+    api_base = settings.api_base_url.rstrip("/")
+    keys_url = f"https://{domain}/console/api-keys"
+    # One file per project, so that two waiting logins do not get in each other's way.
+    verifier_file = "file=~/.trustedrouter-login-$(pwd | cksum | cut -d' ' -f1)"
+    return "\n".join(
+        [
+            "# Get a TrustedRouter API key",
+            "",
+            "1. If `TRUSTEDROUTER_API_KEY` is already set in the environment or `.env`, use it and stop.",
+            f"2. Otherwise run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
+            f"3. After they approve in the browser, run `{AGENT_SIGNUP_COMMAND}` again. The key is saved to `.env`.",
+            "",
+            "## Without Node (`openssl` and `curl`)",
+            "",
+            "```bash",
+            verifier_file,
+            '[ -s "$file" ] || (umask 077 && openssl rand -hex 32 > "$file")',
+            r"""challenge=$(tr -d '\n' < "$file" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=\n')""",
+            f'echo "https://{domain}/auth/agent?code_challenge=$challenge&name=my-agent"',
+            "```",
+            "",
+            "Show the link to your user. After they approve:",
+            "",
+            "```bash",
+            verifier_file,
+            f"""answer=$(curl -sS -w '\\n%{{http_code}}' https://{domain}/v1/auth/keys -H 'Content-Type: application/json' -d "{{\\"code_verifier\\":\\"$(cat "$file")\\"}}")""",
+            r"""key=$(printf '%s\n' "$answer" | sed -n 's/.*"key" *: *"\(sk-[^"]*\)".*/\1/p')""",
+            'if [ -n "$key" ]; then',
+            '  (umask 077 && printf \'\\nTRUSTEDROUTER_API_KEY=%s\\n\' "$key" >> .env) && rm "$file" && echo "The key is in .env"',
+            "else",
+            """  echo "No key yet: HTTP $(printf '%s\\n' "$answer" | tail -n 1) (202: not approved in the last hour)\"""",
+            "fi",
+            "```",
+            "",
+            'Before approval, `POST /v1/auth/keys` answers `202` (`{"status":"pending"}`); an approval waits one hour. After that, open the same link and approve it again.',
+            "",
+            "## What the key may do",
+            "",
+            f"- Defaults: `$0.03` maximum spend (no reset), low-cost text models only (list price up to $0.50 per million tokens in and $2.00 out, credits only). Recommended model: `{AGENT_KEY_DEFAULT_MODEL}` on `{api_base}`.",
+            f"- The user can edit the spending limit or untick the low-cost box on the approval page, and change the spending limit or revoke the key later at {keys_url}. For unrestricted models after approval, ask for a regular key at {keys_url}.",
+            "",
+            "## Rules",
+            "",
+            "- Never print or log the API key.",
+            "- Never commit `.env`.",
+            "- Never open the approval link, sign in, or approve on the user's behalf.",
+            "",
+        ]
+    )

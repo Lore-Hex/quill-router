@@ -8,7 +8,9 @@ from starlette.concurrency import run_in_threadpool
 
 from trusted_router.auth import SettingsDep
 from trusted_router.catalog import MODELS, PROVIDERS, endpoint_for_id
+from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error
+from trusted_router.low_cost import low_cost_scope_error
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.schemas import (
     GatewayAuthorizeRequest,
@@ -18,7 +20,7 @@ from trusted_router.schemas import (
     GatewayVideoJobQueuedRequest,
     GatewayVideoJobUpdateRequest,
 )
-from trusted_router.scopes import batch_marked, batch_only
+from trusted_router.scopes import batch_marked, batch_only, low_cost_only
 from trusted_router.storage import STORE
 from trusted_router.storage_custom_models import is_custom_model_id, is_user_provided_model_id
 from trusted_router.storage_models import ProviderBenchmarkSample, VideoJob
@@ -190,6 +192,10 @@ def _replay_lookup(
     if api_key is None or api_key.disabled or is_api_key_expired(api_key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(api_key)
+    if low_cost_only(api_key):
+        raise low_cost_scope_error(
+            body.model, control_origin=request_control_origin(request, settings)
+        )
     workspace = STORE.get_workspace(api_key.workspace_id)
     if workspace is None or workspace.id != api_key.workspace_id or batch_marked(workspace):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)

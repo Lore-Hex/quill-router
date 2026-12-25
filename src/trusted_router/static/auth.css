@@ -364,3 +364,24 @@ body.auth {
 .auth-card .dev-link {
   word-break: break-all;
 }
+
+.claim-warning {
+  margin: 14px 0;
+}
+
+.claim-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 14px;
+  font-size: 14px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.claim-checkbox input[type="checkbox"] {
+  margin-top: 3px;
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
