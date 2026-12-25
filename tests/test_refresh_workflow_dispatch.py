@@ -2747,9 +2747,13 @@ def test_refresh_still_requires_billing_proofs_in_exact_snapshot_ci() -> None:
     assert job["needs"] == "scope"
     assert "continue-on-error" not in job
     matrix = job["strategy"]["matrix"]
-    assert matrix == {"clock": ["default"], "shard": [1, 2, 3, 4, 5, 6, 7, 8]}
+    assert set(matrix) == {"clock", "shard"} and matrix["clock"] == ["default"]
     proof_steps = [step for step in job["steps"] if "-m proof_oracle" in step.get("run", "")]
     assert len(proof_steps) == 1
+    # Every shard of the split runs, once.
+    plan = next(step["run"] for step in job["steps"] if "shard_files.py" in step.get("run", ""))
+    count = int(re.search(r"--shard \$\{\{ matrix\.shard \}\}/(\d+) ", plan)[1])
+    assert matrix["shard"] == list(range(1, count + 1))
     assert "if" not in proof_steps[0]
     assert "continue-on-error" not in proof_steps[0]
 

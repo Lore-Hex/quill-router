@@ -1,5 +1,6 @@
 """Native GoogleSQL coverage for a combined reserve, continuation and final charge."""
 
+import pytest
 from google.cloud.spanner_v1 import KeySet
 
 from tests.conformance.spanner_emulator import emulator_store
@@ -7,8 +8,11 @@ from tests.test_peanut_open import fixture
 from trusted_router.provider_contracts import PEANUT_ENDPOINT
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 
+pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
 
-def test_peanut_single_hold_native(native_emulator_resources):
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+def test_peanut_single_hold_native(backend, native_emulator_resources):
     db, instance_id = native_emulator_resources
     with emulator_store(instance_id) as store:
         store.request_record_write_mode = "typed"

@@ -147,7 +147,7 @@ later push until a run passes it again, and its red holds every deploy.
   run_heavy (test-heavy). The test files in HEAVY_TESTS (scripts/ci/
   heavy_tests.txt: the slowest of the async settle family, 28% of the default
   suite's recorded weight) left the
-  eight `test` shards, which pass each as --ignore (`heavy-tests --ignore`);
+  `test` shards, which leave them out (shard_files.py --without-heavy);
   test-heavy runs them, with coverage, in HEAVY_SHARDS shards, whenever a
   change can reach them:
     - all of src/ (HEAVY_INPUTS), catalog data included: their imports alone
@@ -183,13 +183,14 @@ import argparse
 import ast
 import bisect
 import fnmatch
+import functools
 import json
 import os
 import posixpath
 import re
 import sys
 import tomllib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -263,11 +264,13 @@ def path_condition(flag: str) -> str:
 # a .gitattributes anywhere: it decides what `git diff` shows the rules.
 FULL_MATRIX_PATHS: tuple[str, ...] = (".github/workflows/ci.yml", "scripts/ci/**")
 FULL_MATRIX_NAMES: tuple[str, ...] = (".gitattributes",)
-# What every Python job runs with. A root conftest.py loads into every pytest
+# What every Python job runs with: ci.yml's jobs take setup-uv from their own
+# checkout. A root conftest.py loads into every pytest
 # session, and pytest.ini, tox.ini or setup.cfg take precedence over
 # pyproject.toml's pytest configuration.
 PYTHON_TOOLCHAIN_PATHS: tuple[str, ...] = (
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg",
+    ".github/actions/setup-uv/**",
 )
 
 PROOFS_INPUTS: tuple[str, ...] = ("proofs/**",)
@@ -440,14 +443,15 @@ def header_path(header: str) -> str:
 REPO_MODULE = re.compile(r"(?:tests|scripts)(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 
 
-def imported_modules(path: str, source: str) -> set[str]:
+@functools.lru_cache(maxsize=4096)  # several closures read the same files, and a function of the text is all it is
+def imported_modules(path: str, source: str) -> frozenset[str]:
     """Modules a file imports, and repository module names it writes as strings
     (for importlib calls and lists of modules to load)."""
     tree = ast.parse(source, filename=path)
     names = statement_imports(path, tree)
     names.update(node.value for node in ast.walk(tree)
                  if isinstance(node, ast.Constant) and isinstance(node.value, str) and REPO_MODULE.fullmatch(node.value))
-    return names
+    return frozenset(names)
 
 
 def statement_imports(path: str, tree: ast.AST) -> set[str]:
@@ -697,9 +701,9 @@ def oracle_reason(changes: list[Change], root: Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# The heavy lane (test-heavy): test files moved out of the eight `test`
-# shards, which pass each as --ignore; test-heavy runs them with coverage
-# when run_heavy is set.
+# The heavy lane (test-heavy): test files moved out of the `test` shards,
+# which leave them out (shard_files.py --without-heavy); test-heavy runs them
+# with coverage when run_heavy is set.
 
 # The lane's test files, listed in scripts/ci/heavy_tests.txt (a list, not
 # code: application boundary guards scan scripts/*.py for module names).
@@ -709,7 +713,10 @@ HEAVY_TESTS: tuple[str, ...] = tuple(
     if line.strip() and not line.lstrip().startswith("#"))
 # The heavy lane's shards (ci.yml's test-heavy matrix; test_ci_workflow
 # holds the two together).
-HEAVY_SHARDS = 3
+HEAVY_SHARDS = 8
+# The post-cutover suite's shards when it runs whole; a selection of its files
+# runs in as many as its weight needs (shard_files.shards_for).
+POST_CUTOVER_SHARDS = 44
 # All of src/, catalog data included (the docstring says why), and the
 # lane's split weights.
 HEAVY_INPUTS: tuple[str, ...] = ("src/**", ".test_durations")
@@ -1349,6 +1356,19 @@ def scope_jobs(
     return flags, notes, selected
 
 
+def post_cutover_shards(selected: Sequence[str]) -> int:
+    """How many shards the post-cutover suite runs in; no selection is the whole suite."""
+    if not selected:
+        return POST_CUTOVER_SHARDS
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)  # run as a script, this file's directory is there instead
+    from scripts.ci.merge_shard_durations import read_durations
+    from scripts.ci.shard_files import shards_for
+
+    return shards_for(selected, read_durations(Path(root, ".test_durations-post-cutover")), POST_CUTOVER_SHARDS)
+
+
 def summarize(needs: dict[str, dict[str, object]], data_only: str, event_name: str = "") -> list[str]:
     """Return the reasons the run must fail; an empty list means success."""
     failures: list[str] = []
@@ -1393,16 +1413,11 @@ def main(argv: list[str] | None = None) -> int:
     choice.add_argument("--none", action="store_true", help="every flag false (a draft); stdin is not read")
     sub.add_parser("summarize", help="env NEEDS (JSON), DATA_ONLY, EVENT_NAME; exit 1 on any failure")
     heavy = sub.add_parser("heavy-tests", help="the heavy lane's test files, as one line of pytest arguments")
-    mode = heavy.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--ignore", action="store_true", help="--ignore=<file> for each (the test job)")
-    mode.add_argument("--files", action="store_true", help="each file that exists (the test-heavy job)")
+    heavy.add_argument("--files", action="store_true", required=True, help="each file that exists")
     args = parser.parse_args(argv)
     if args.command == "heavy-tests":
         # The line is word-split into arguments, so every path must be safe.
         assert all(SAFE_PATH.fullmatch(path) for path in HEAVY_TESTS), HEAVY_TESTS
-        if args.ignore:
-            print(" ".join(f"--ignore={path}" for path in HEAVY_TESTS))
-            return 0
         present = [path for path in HEAVY_TESTS if Path(path).is_file()]
         if not present:
             # pytest with no file arguments would run the whole suite.
@@ -1436,6 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         for flag in PATH_FLAGS:
             print(f"{flag}={'true' if flags[flag] else 'false'}")
         print(f"post_cutover_tests={' '.join(selected)}")
+        print(f"post_cutover_shards={json.dumps(list(range(1, post_cutover_shards(selected) + 1)))}")
         return 0
     needs = json.loads(os.environ["NEEDS"])
     data_only = os.environ.get("DATA_ONLY", "")
