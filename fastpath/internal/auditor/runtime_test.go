@@ -200,7 +200,14 @@ type fakeDelivery struct {
 	at    time.Time
 	mu    sync.Mutex
 	acks  int
+	left  int
 	onAck func()
+}
+
+func (d *fakeDelivery) Leave() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.left++
 }
 
 func (d *fakeDelivery) Lease() string        { return d.lease }
@@ -1322,8 +1329,8 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	first, second := on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))
 	handleAll(elsewhere, first, second)
 	round(elsewhere)
-	if got := acks(first, second); !slices.Equal(got, []int{0, 0}) || elsewhere.pendingCount.Load() != 0 || elsewhere.pendingBytes.Load() != 0 {
-		t.Fatalf("acknowledged: %v, want none; kept %d records, %d bytes", got, elsewhere.pendingCount.Load(), elsewhere.pendingBytes.Load())
+	if got := acks(first, second); !slices.Equal(got, []int{0, 0}) || first.left != 1 || second.left != 1 || elsewhere.pendingCount.Load() != 0 || elsewhere.pendingBytes.Load() != 0 {
+		t.Fatalf("acknowledged: %v, want none; left %d and %d times, want once; kept %d records, %d bytes", got, first.left, second.left, elsewhere.pendingCount.Load(), elsewhere.pendingBytes.Load())
 	}
 	if got := f.alerted(); !slices.Equal(got, []string{AlertOtherRegion}) {
 		t.Fatalf("alerts = %v, want %q once", got, AlertOtherRegion)
@@ -1335,7 +1342,7 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	handleAll(own, first, second)
 	round(own)
 	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 1 || row.Consumed != 47 ||
-		!slices.Equal(acks(first, second), []int{1, 1}) {
+		!slices.Equal(acks(first, second), []int{1, 1}) || first.left != 1 || second.left != 1 {
 		t.Fatalf("the lease after its own region's runtime: %+v %v, acknowledged %v", row, err, acks(first, second))
 	}
 	tk.cfg.Region = "us-central1"
@@ -2292,6 +2299,7 @@ type lapsingDelivery struct {
 func (d *lapsingDelivery) Lease() string        { return d.lease }
 func (d *lapsingDelivery) Data() []byte         { return d.data }
 func (d *lapsingDelivery) Published() time.Time { return d.at }
+func (d *lapsingDelivery) Leave()               {}
 func (d *lapsingDelivery) Ack() {
 	if d.lapsed.Load() {
 		d.lateAcks.Add(1)

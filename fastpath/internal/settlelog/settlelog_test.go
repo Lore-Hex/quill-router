@@ -1095,6 +1095,46 @@ func TestARecordHeldPastMaxExtensionComesBack(t *testing.T) {
 	})
 }
 
+// TestARecordLeftToTheLogIsKeptOnce: a member that leaves a record each time
+// that it comes keeps it once, however often that is; it stops at once, and the
+// next member gets the record.
+func TestARecordLeftToTheLogIsKeptOnce(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		defer func(was time.Duration) { maxExtension = was }(maxExtension)
+		maxExtension = 2 * time.Second
+		f := newFakeLog(t, true)
+		if err := wait(t, f.log(t).Publish("la", []byte("la#1"), nil)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s := Subscribe(f.client, f.sub, -1)
+		kept, left, stopped := []int{}, 0, time.Time{}
+		err := s.Receive(ctx, func(_ context.Context, d *Delivery) {
+			d.Leave()
+			s.mu.Lock()
+			kept, left = append(kept, len(s.outstanding)), len(s.left)
+			s.mu.Unlock()
+			if len(kept) == 5 {
+				stopped = time.Now()
+				cancel()
+			}
+		})
+		if err != nil || !slices.Equal(kept, []int{1, 1, 1, 1, 1}) || left != 1 {
+			t.Fatalf("Receive: %v; kept at each delivery: %v, want 1; %d left to the log, want 1", err, kept, left)
+		}
+		if took := time.Since(stopped); took != 0 || len(s.outstanding) != 0 || len(s.left) != 0 {
+			t.Fatalf("stopped after %v, holding %d records, %d of them left to the log", took, len(s.outstanding), len(s.left))
+		}
+		if m := f.srv.Messages(); len(m) != 1 || m[0].Acks != 0 {
+			t.Fatalf("the record left to the log: %+v", m)
+		}
+		if got := f.receive(t, 1, 40*time.Second, nil); !equal(got["la"], []string{"la#1"}) {
+			t.Fatalf("the next member got %v", got)
+		}
+	})
+}
+
 // TestALapsedOrderedDeliveryRedeliversAndIgnoresLateAck holds an ordered
 // delivery d1 unacked past maxExtension until redelivered as d2, calls late
 // d1.Ack() after lapse, and then calls d2.Ack(). It verifies that ordered

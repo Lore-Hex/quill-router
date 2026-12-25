@@ -58,6 +58,8 @@ type Delivery interface {
 	Data() []byte
 	Published() time.Time
 	Ack()
+	// Leave leaves the record to the log, which delivers it again.
+	Leave()
 }
 
 // Source delivers a region's settle log to the member: each lease's records
@@ -77,12 +79,12 @@ func (s subscription) Receive(ctx context.Context, handle func(context.Context, 
 	return s.s.Receive(ctx, func(ctx context.Context, d *settlelog.Delivery) { handle(ctx, delivered{d}) })
 }
 
-type delivered struct{ d *settlelog.Delivery }
+// delivered is the settle log's delivery, whose Ack and Leave are its own.
+type delivered struct{ *settlelog.Delivery }
 
-func (d delivered) Lease() string        { return d.d.Lease }
-func (d delivered) Data() []byte         { return d.d.Data }
-func (d delivered) Published() time.Time { return d.d.PublishTime }
-func (d delivered) Ack()                 { d.d.Ack() }
+func (d delivered) Lease() string        { return d.Delivery.Lease }
+func (d delivered) Data() []byte         { return d.Delivery.Data }
+func (d delivered) Published() time.Time { return d.PublishTime }
 
 // Config is a runtime's.
 type Config struct {
@@ -493,9 +495,7 @@ func (rt *Runtime) handle(ctx context.Context, d Delivery) {
 	}
 	defer h.mu.Unlock()
 	if h.done {
-		if !h.elsewhere {
-			d.Ack()
-		}
+		h.release(d)
 		return
 	}
 	r, err := record.Decode(d.Data())
@@ -1241,8 +1241,18 @@ func (rt *Runtime) finish(h *held) {
 	rt.ack(h, len(h.pending))
 }
 
+// release acknowledges a record, or leaves one of another region's lease to
+// the log.
+func (h *held) release(d Delivery) {
+	if h.elsewhere {
+		d.Leave()
+		return
+	}
+	d.Ack()
+}
+
 // ack acknowledges the first n records kept, and keeps them no more. Another
-// region's lease has its records left to the log, which delivers each again.
+// region's lease has them left to the log.
 func (rt *Runtime) ack(h *held, n int) {
 	if n <= 0 {
 		return
@@ -1250,9 +1260,7 @@ func (rt *Runtime) ack(h *held, n int) {
 	var removedBytes int64
 	for _, x := range h.pending[:n] {
 		removedBytes += int64(len(x.d.Data()))
-		if !h.elsewhere {
-			x.d.Ack()
-		}
+		h.release(x.d)
 	}
 	h.pending = slices.Delete(h.pending, 0, n)
 	h.applied = max(0, h.applied-n)

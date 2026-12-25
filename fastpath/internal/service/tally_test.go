@@ -338,6 +338,7 @@ type stubDelivery struct {
 func (d *stubDelivery) Lease() string        { return d.lease }
 func (d *stubDelivery) Data() []byte         { return d.data }
 func (d *stubDelivery) Published() time.Time { return d.pub }
+func (d *stubDelivery) Leave()               {}
 func (d *stubDelivery) Ack() {
 	d.acks.Add(1)
 	if d.acked != nil {
