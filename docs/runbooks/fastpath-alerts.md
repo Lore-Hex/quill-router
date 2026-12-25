@@ -108,7 +108,7 @@ page names does not change.
 
 | Kind | What happened | What to do |
 |---|---|---|
-| `gap` | A gap in a lease's records stopped it. | Turn the workspace off. The lease is recovered from the settle log's archive (design §4.8). |
+| `gap` | A gap in a lease's records stopped it. | Turn the workspace off. Then [refill the lease from the archive](#refilling-a-lease-that-stopped-at-a-gap). |
 | `audit_fault` | An owner's checkpoint disagrees with its records. | Turn the workspace off and run the audit. |
 | `fault_usage` | A charge went past its lease's allocation. | Turn the workspace off and run the audit. |
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
@@ -912,6 +912,78 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
+
+## Refilling a lease that stopped at a gap
+
+A stopped lease stays reserved until it is refilled. Nothing is lost by
+waiting, up to a month after its grant, so take the time to look first.
+`fastpathctl refill` reads the lease's records from the settle log's archive,
+applies them by the auditor's own rules, and stores the lease's end
+(`docs/design/fast-admission-and-batched-settlement.md`, section 4.8). The
+auditors then close the lease as any other.
+
+**Who runs it.** A person, with a login that may read the archive's bucket, the
+subscription's metric in Cloud Monitoring and the database. The nodes' account
+may read neither of the first two, on purpose. Use the `fastpathctl` of the
+release that the nodes run.
+
+1. Turn the workspace off, and wait until the lease is `draining`
+   (`fastpathctl -database "$DB" status WORKSPACE`). The ticker drains it some
+   minutes after its expiry. An owner that still renews it has to be revoked,
+   which turning the workspace off does.
+2. Wait ten minutes more, so that the archive has a tick after the lease's
+   fence and has passed it by the margin.
+3. Run it. The limit covers the reading and your answer:
+
+   ```bash
+   ./fastpathctl -database "$DB" -timeout 30m refill WORKSPACE LEASE
+   ```
+
+4. It reads, writes nothing yet, and asks you to confirm two things for a time
+   that it prints. Establish both before you type `yes`:
+   - **Nobody changed the settle log's topic or its archive subscription.**
+     Every change is in the audit log. This prints none for that time:
+
+     ```bash
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName,protoPayload.request.updateMask)'
+     ```
+
+     It names what each change set. A Terraform apply that only made the
+     retention longer, say, took nothing from the archive. A seek, another
+     bucket or prefix, or a subscription or topic that was deleted and made
+     again may have, and then the answer is no.
+   - **Nobody deleted or replaced an object of the archive.** The audit log
+     does not hold this. The bucket keeps what was deleted or replaced for
+     seven days, so for a lease granted less than seven days ago this says, for
+     each day of the lease, that it matched no objects:
+
+     ```bash
+     gcloud storage ls --soft-deleted "gs://tr-fastpath-archive-settle-log-quill-cloud-proxy/settle-log/DAY*"
+     ```
+
+     For an older lease, only knowing who had access and what they did can
+     establish it.
+
+   If you cannot establish either, type anything else. Nothing is written, and
+   the lease stays reserved.
+5. Read the answer. `"done":true` with exit 0 is a finished refill. Exit 3
+   says in `why_not` which condition does not hold:
+
+   | `why_not` says | What to do |
+   |---|---|
+   | not draining | Step 1. |
+   | no qualifying fence tick, has not caught up, or below the gap | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
+   | the archive is missing a number | A publish that timed out can be stored later. Run it again after an hour. If the record is still missing, stop: a person decides what the lease is charged. |
+   | a message cannot be decoded, is another lease's, or two copies of one number differ | Stop, and keep the files. This is a fault in the code or in the log. |
+   | no `granted_at`, or not within 31 days of it | Stop. The log may no longer have all of it. |
+   | the lag sample is missing | The metric had no point in the last ten minutes. Run it again. |
+   | declined by operator | You did not type `yes`. |
+   | the lease changed | Run it again. It goes on from what is stored. |
+
+   Any other error is exit 1. Run it again: a refill that ended part way goes
+   on where it stopped, and books nothing twice.
+6. Watch the lease close (`status`), run `audit WORKSPACE`, and turn the
+   workspace on again.
 
 ## Subscription lag
 
