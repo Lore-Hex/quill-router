@@ -1748,8 +1748,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             other_file.unlink()
             (other / "notes").write_text("keep", encoding="utf-8")
             other_file.symlink_to(other / "notes")
-            no_umask = "umask() { :; }\n" + start_cmd
-            renewed = subprocess.run([shell_path, "-c", no_umask], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
+            renewed = subprocess.run([shell_path, "-c", "umask 000; set -C\n" + start_cmd], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
             assert (other / "notes").read_text(encoding="utf-8") == "keep"
             assert stat.S_IMODE(other_file.lstat().st_mode) == 0o600
             assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
