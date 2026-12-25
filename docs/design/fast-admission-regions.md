@@ -63,8 +63,8 @@ which never leads to the nodes. The rest needs these:
 |---|---|---|
 | Retried authorizes, and all of the control plane | one backend with Python's four regions. The balancer picks the nearest, and nothing tells it that a region answers with errors. So the gateways next to us-central1 would go on asking it | below |
 | Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
-| The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | the same worker and the same schedule in us-east4 as well. The worker is always on: the rows are claimed with a lease, and two workers overlap at every deploy already. Its health row has one writer today, which the change must settle. An intent of a leased request is not given up because the fast path has not decided it, however long an outage lasts: such a try does not count towards the eight, unless the intent has no creation time. What else counted before still does. The schedule is paused, and the runbook below resumes it |
-| The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | reads the region that each request's log names |
+| The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | one command in the runbook below, which starts the same schedule in us-east4 every minute, against the router there. Nothing stands by for it on a normal day: a second worker would be on all year, and a paused schedule would keep an old token after the next rotation. An intent of a leased request is not given up because the fast path has not decided it, however long an outage lasts: such a try does not count towards the eight, unless the intent has no creation time. What else counted before still does |
+| The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | nothing for now: it watches deploys, and none runs while the runbook is in use |
 | Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
 
 **The two backends of Python.** A serverless backend has no health check. The
@@ -72,15 +72,14 @@ one of the terminals stays with us-central1 on a normal day: settles that
 us-east4 took were measured to be several times slower, and from Europe most
 failed. So there are two steps.
 
-1. **By hand, now:** one runbook. It says how to tell that it is time, and has
-   the commands that take us-central1 out of the backend with four regions,
-   that give the terminals' backend us-east4's Python in place of
-   us-central1's, that resume the schedule, and that put each back. A deploy
-   puts a missing region into the first backend again, so none runs meanwhile.
-   Each is tried for an hour on a quiet day. For the terminals' backend the
-   trial is a Terraform change and its revert, so that no other apply undoes it
-   part way, and it reads the times of the requests that this backend served,
-   not of all settles. The watchdog's change comes before it.
+1. **By hand, now:** one runbook, `docs/runbooks/region-out.md`. It says how to
+   tell that it is time, and has the commands that take us-central1 out of the
+   backend with four regions, that give the terminals' backend us-east4's Python
+   in place of us-central1's, that start the schedule, and that put each back. A
+   deploy puts a missing region into the first backend again, and an apply undoes
+   the second, so the runbook stops both workflows first. Each part is tried for
+   an hour on a quiet day. For the terminals' backend the trial reads the times
+   of the requests that this backend served, not of all settles.
 2. **By itself, later:** the balancer's outlier detection, which leaves a
    region that answers with errors. `gateway-billing-edge.md` has what is known
    of it, and it was never measured here. The backend with four regions gets it
@@ -313,8 +312,8 @@ front door published there may be the one that the other cell's work waits for.
 |---|---|---|---|
 | 1 | The gateways' retry that goes around the nodes, on GCP, AWS and Azure | merged; the rollouts | the release before |
 | 2 | The stop by age, the refusal in `Renew`, and the page | the refill's column, and the count of section 4 | the release before |
-| 3 | The settle outbox's worker in us-east4 as well, and its schedule, paused | a review of two workers at once and of the tries that count | delete the second |
-| 4 | The watchdog reads regions from the log. Then the runbook for Python's two backends, each tried once | 1, 3 | the revert, or the command that puts it back |
+| 3 | An intent of a leased request is not given up while its lease is undecided | a review of the tries that count | the release before |
+| 4 | The runbook for Python's two backends and the outbox's schedule, each tried once | 1, 3 | the commands that put it back |
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |

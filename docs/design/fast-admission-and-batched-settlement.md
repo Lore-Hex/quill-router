@@ -1159,6 +1159,21 @@ synchronous holds, through `settle_atomic`.
   - The 7 days outlast the enclave's queue, which holds a settle for at most
     about 52 hours: 1,024 jobs on one worker, each with at most six attempts
     of up to 28 seconds (§4.5).
+- The auditors divide the pending work by lease, in the order in which the ring
+  scores them for the lease's ID. Each still reads the list of all packs whose
+  work is not done, and remembers when it first saw each. The first auditor of
+  a lease works its packs at once. The next takes over once a pack has waited
+  two minutes, the one after that at four. So a node that is alive and stuck
+  holds its leases' work up for two minutes, and one that is gone only until
+  the others' view of the members says so. An auditor whose own view is over a
+  minute old, or over three readings when that is longer, works every lease, as
+  does a process that only audits. Two that work one lease at once do no harm,
+  as before. Without this division each node did the whole fleet's pending work.
+  Ticks, marks of expired leases and the retirement of closed ones are not
+  divided: they go by lease, not by request, and each is cheap.
+- How many leases' pending work an auditor does at once (`-pending-workers`, 2)
+  and how many messages each of its subscriptions has out
+  (`-max-outstanding`, 1,000) are flags of the node.
 
 **It audits the owners.**
 

@@ -784,9 +784,10 @@ def test_the_real_tree_scopes_typical_changes() -> None:
         return scope(list(changes), ROOT, lines=lines, now=datetime.now(UTC))
 
     assert flags(raw("docs/design/ci-deploy-latency.md")) == dict.fromkeys(PATH_FLAGS, False)
-    # Terraform naming nothing scheduled: nothing.
-    infra = patch("infra/fastpath.tf", "+  machine_type = \"c3-standard-8\"")
-    assert flags(raw("infra/fastpath.tf"), lines=infra) == dict.fromkeys(PATH_FLAGS, False)
+    # Terraform naming nothing scheduled: nothing, but for the file that a Go test reads.
+    for file, fastpath in (("infra/fastpath_door_firewall.tf", False), ("infra/fastpath.tf", True)):
+        infra = patch(file, "+  machine_type = \"c3-standard-8\"")
+        assert flags(raw(file), lines=infra) == dict.fromkeys(PATH_FLAGS, False) | {"run_fastpath": fastpath}
     # A test file: the post-cutover suite on the tests it reaches.
     test = "tests/test_enclave_security_guard.py"
     flags_, _, tests = scope_jobs([raw(test)], root=ROOT, event="pull_request",

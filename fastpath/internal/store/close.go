@@ -195,10 +195,11 @@ func undecidedRows(ctx context.Context, txn *spanner.ReadWriteTransaction, ref L
 // lease's state, which a close writes, so the two settle in either order.
 // It reports whether this call marked it.
 //
-// Every auditor member sweeps every pack whose work is pending
-// (auditor.Pending), so members mark one lease's packs at once: the same
-// pack, and a closed lease's different packs, whose retire decision reads
-// them all. A statement that reads a row under a shared lock and then
+// Auditor members divide the packs by lease (auditor.Pending), but two can work
+// one lease at once: after a take-over, while their views of the members
+// differ, and beside a release that divides nothing. So members can mark one
+// lease's packs at once: the same pack, and a closed lease's different packs,
+// whose retire decision reads them all. A statement that reads a row under a shared lock and then
 // writes it upgrades the lock, and two transactions that each hold the
 // shared lock on what the other writes abort one of them: two markers of
 // one pack each read its row, and two markers of a closed lease each read
