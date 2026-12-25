@@ -2518,6 +2518,7 @@ def _settle_size(
     *,
     others: int = 200,
     first_open: int = 0,
+    end: int = SETTLE_SIZE_END,
     end_held: Mapping[str, int] | None = None,
     **more: int,
 ) -> list[str]:
@@ -2536,9 +2537,9 @@ def _settle_size(
         line(START - 11 * MINUTE, 0, had, **before),
         line(START - MINUTE, 0, had, **before),
         line(START + MINUTE, first_open, had, **before),
-        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, SETTLE_SIZE_END, 5 * MINUTE)),
-        line(SETTLE_SIZE_END + MINUTE, 0, end_held if end_held is not None else got, **after),
-        line(SETTLE_SIZE_END + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
+        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        line(end + MINUTE, 0, end_held if end_held is not None else got, **after),
+        line(end + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
     ]
 
 
@@ -3322,15 +3323,55 @@ def test_a_size_is_four_hours_or_more(of: str, capsys: pytest.CaptureFixture[str
         _judge(lines, of, START, START + 4 * HOUR - 1, _served_for(lines, of), size=True)
     words = ["--of", of, "--size", "--served", "served.txt", "--start", _iso(START)]
     words += ["--passes", "passes.log"] if of == "settle" else []
-    with pytest.raises(SystemExit):
-        comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - MINUTE)])
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - 1)])
+    assert refused.value.code == 2
     assert "a size's window is four hours or more" in capsys.readouterr().err
 
 
-def test_a_size_of_heartbeats_counts_after_four_hours() -> None:
-    lines = _hb_size_lines(end=START + 4 * HOUR)
-    found, _ = _judge(lines, "heartbeat", START, START + 4 * HOUR, _served_for(lines, "heartbeat"), size=True)
+def _hb_size_as_a_command(tmp_path: Path, end: int) -> int:
+    lines = _hb_size_lines(end=end)
+    log = tmp_path / "hb_rules.txt"
+    log.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
+    served = _write_served(tmp_path / "hb_served.txt", _served_for(lines, "heartbeat"))
+    return comparison_day.main([
+        "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(end), "--served", str(served), str(log),
+    ])
+
+
+@pytest.mark.parametrize("length", [4 * HOUR, DAY])
+def test_a_size_of_heartbeats_counts_from_four_hours_to_a_day(
+    length: int, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    end = START + length
+    lines = _hb_size_lines(end=end)
+    found, _ = _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
     assert found["counts"], found
+    assert _hb_size_as_a_command(tmp_path, end) == 0
+    assert json.loads(capsys.readouterr().out)["counts"]
+
+
+def test_a_size_of_heartbeats_is_a_day_at_most(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A process keeps its held-back ones for 28 hours of admission, so a longer
+    size would lose the first of them and count too few."""
+    end = START + DAY + 1
+    lines = _hb_size_lines(end=end)
+    with pytest.raises(ValueError, match="a size of heartbeats is a day at most"):
+        _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
+    with pytest.raises(SystemExit) as refused:
+        _hb_size_as_a_command(tmp_path, end)
+    assert refused.value.code == 2
+    assert "a size of heartbeats is a day at most" in capsys.readouterr().err
+
+
+def test_a_size_of_settles_may_be_longer_than_a_day() -> None:
+    """The edge counts its held-back settles without their hour, and loses none."""
+    end = START + 2 * DAY
+    lines = _settle_size(end=end)
+    found, _ = _judge(lines, "settle", START, end, _served_for(lines, "settle"), size=True,
+                      passes=_passes_for(lines, "settle"))
+    assert found["whole"] and found["counts"], found
+    assert (found["served"], found["held_back_compared"]) == (1000, 10)
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
@@ -3613,9 +3654,10 @@ def test_heartbeat_vocabulary_and_usable_served_evidence_are_required(
 def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--of heartbeat --size accepts any positive [start, end), requires whole +
-    zero wrong + served >= 1000 + held_back_compared >= 10 after subtracting
-    first.open, and rejects misuse on --of settle or with --earlier/--end."""
+    """--of heartbeat --size accepts [start, end) of four hours to a day, requires
+    whole + zero wrong + served >= 1000 + held_back_compared >= 10 after
+    subtracting first.open, and rejects --of edge_heartbeat, --earlier and an end
+    before the start."""
     end = START + 6 * HOUR
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     served = _served_for(lines, "heartbeat")

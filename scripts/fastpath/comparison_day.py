@@ -128,9 +128,11 @@ What is checked:
   to 24 hours after --start), the window [start, end) is four hours or more,
   --earlier is not accepted, and the size counts when it is whole with no wrong ends, the step's
   new path served at least 1,000 strictly within the window, and at least 10 of
-  the step's hundredth were compared strictly within it. For --of settle a
-  difference that the totals show within ten minutes of either end is a wrong
-  end too, so the lines have to reach past both.
+  the step's hundredth were compared strictly within it. A difference that the
+  totals show within ten minutes of either end is a wrong end too, so the lines
+  have to reach past both. A size of heartbeats is a day at most: a process says
+  its held-back ones for the latest HEARTBEAT_HELD_BACK_HOURS hours of admission
+  alone, so a longer window would lose the first of them.
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -921,6 +923,8 @@ def day(
             raise ValueError("a size end must be after its start")
         if end - start < WINDOW_MS:
             raise ValueError("a size's window is four hours or more")
+        if of == "heartbeat" and end - start > DAY_MS:
+            raise ValueError("a size of heartbeats is a day at most")
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -1220,6 +1224,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--end must be after --start")
     if args.size and end - args.start < WINDOW_MS:
         parser.error("a size's window is four hours or more")
+    if args.size and args.of == "heartbeat" and end - args.start > DAY_MS:
+        parser.error("a size of heartbeats is a day at most")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")

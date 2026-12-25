@@ -107,7 +107,8 @@ def test_marking_heartbeats_sizes_and_gate_commands() -> None:
         "No size is one workspace by name",
         "four hours or more of the standing comparison (section 8.1 of the design)",
         "only after the tenth's window is closed off",
-        "E is four hours or more after S",
+        "E is four hours or more after S and a day at most",
+        "One that has too few after a day gets a later S",
         "A window with fewer gets a later E",
         "TR_FASTPATH_SETTLE_MARK_PERCENT=100",
         "fastpath_shares.held_back(authorization_id, 12)",
@@ -115,17 +116,16 @@ def test_marking_heartbeats_sizes_and_gate_commands() -> None:
         "at least 60 seconds after S",
         "HELD_BACK_CLOCK_SKEW_MS",
         "12:00",
-        "`fastpath.heartbeat_rules_differ` and `fastpath.heartbeat_divergence` watch all the time",
-        "section 4.6",
-        "30 seconds",
-        "over_2m",
-        "untimed",
+        "the tenth before all are marked and that of all before step 14",
+        "the list at its end included",
+        "That list holds then too, for as long as a stream is second-marked",
         "1,000",
         "at least 10",
     ):
         assert required in flat_sizes, required
     assert "UTC hours at or after S" not in flat_sizes
     assert not re.search(r"\b(?:first|second|next|24-hour) (?:day|coverage)\b|\bDay [12]\b", flat_sizes)
+    assert "day that counts" not in flat_gate and "the day or size" not in flat_gate
 
     for required in (
         "comparison_day.py --of heartbeat",

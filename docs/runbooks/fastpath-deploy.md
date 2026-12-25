@@ -4180,10 +4180,10 @@ the row refused by one of those rules.
    started within the day is counted from nothing, also one that has its last line
    alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
    day is no gate. Step 12's
-   asks, beside it, that every heartbeat that arrived in its day has its end, and
+   asks, beside it, that every heartbeat that arrived in its window has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`
-   ended in its lease's books in time. That gate and what a day needs to count
+   ended in its lease's books in time. That gate and what its window needs to count
    are in `docs/design/fast-admission-terminals.md`, section 8 (step 12) and 8.1,
    and nothing here replaces them.
 
@@ -4325,18 +4325,20 @@ credited admission hour is 12:00), excluding streams admitted before the size
 began and failing closed if `created_at` cannot be read. Every node
 takes the new signed edge policy within two minutes of the last region's deploy
 (the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
-written down. E is four hours or more after S, and is written down before
-anything is read for it. A size needs at least 1,000 second-marked owner verdicts
-(`heartbeat_marked`) and at least 10 compared of its post-S hundredth. A window
-with fewer gets a later E, and everything is read again for that one.
+written down. E is four hours or more after S and a day at most, and is written
+down before anything is read for it. A size needs at least 1,000 second-marked
+owner verdicts (`heartbeat_marked`) and at least 10 compared of its post-S
+hundredth. A window with fewer gets a later E, and everything is read again for
+that one. One that has too few after a day gets a later S: a process says its
+hundredth for the last 28 hours of admission alone, and `comparison_day.py`
+refuses a longer size.
 
-Before all are marked, the tenth's `[S, E)` has passed every step of "Closing off
-a heartbeat gate day, or a size" below: its `--size` counts, `heartbeat-apart`,
-no page, and section 4.6's latency checks through `window_of(R)`: 99 percent of
-timed full records under 30 seconds, zero `over_2m` and zero `untimed`. What comes
-between one window's end and the next one's start is in neither. The alerts on
-`fastpath.heartbeat_rules_differ` and `fastpath.heartbeat_divergence` watch
-all the time, and one that fires then stops the step as one within a window does.
+A size is closed off, the tenth before all are marked and that of all before
+step 14, once its `[S, E)` has passed every step of "Closing off a heartbeat gate
+day, or a size" below, the list at its end included. What comes between one
+window's end and the next one's start is in neither. That list holds then too, for
+as long as a stream is second-marked, and an alert of it that fires then stops the
+step as one within a window does.
 
 ### Closing off a heartbeat gate day, or a size
 
@@ -4592,8 +4594,8 @@ unchanged until close-off finishes).
      denominator while any late record in the covering windows counts against
      the size.
 
-**While any stream is second-marked**, all of these hold, and a day or size
-with one that does not is not a day that counts:
+**While any stream is second-marked**, all of these hold, and a size with one
+that does not does not count:
 
 - None of `heartbeat_divergence` (which pages on both
   `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ`),
@@ -4604,7 +4606,7 @@ with one that does not is not a day that counts:
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
   `comparison_day.py --of heartbeat --size` (step 2 above) reports zero
   `differs` and zero `failed`.
-- Section 4.6 latency checks hold over the day or size (step 4 above): delayed
+- Section 4.6 latency checks hold over the size (step 4 above): delayed
   work is closed off through `R`, every covering window from `floor_10m(S)`
   through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and
   99 percent of timed full records (`timed - short_timed` over the complete

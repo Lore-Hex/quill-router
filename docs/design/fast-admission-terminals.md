@@ -56,8 +56,8 @@ in either order, and a switch can move between them at any time.
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
-    gate and, since 2026-12-18, two for each step that cuts over: its first
-    two sizes in one day, then everyone in the next. From step 11 on a window
+    gate and, since 2026-12-18, two for each step that cuts over: a day for a
+    tenth, and one for everyone (§8). From step 11 on a window
     of the standing comparison takes the place of each day (§8.1). Until
     2026-12-12 it was real growth alone, a week at each, with a load test only
     before a customer who would triple our traffic.
@@ -1696,7 +1696,7 @@ it (step 5).
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, 10%, then all (§8: step 11 has no size of one workspace) | router (the policy's workspaces) | the policy's workspaces, then the route |
-| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day begins once step 11 answers all) | | |
+| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its window begins once step 11 answers all) | | |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
@@ -1880,7 +1880,7 @@ difference:
   drain: the expiry, the longest hold's life, the grace and ten minutes
   (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
   not end so is a difference. The comparison runs from
-  step 9, and its day begins once step 11 answers all.
+  step 9, and its window begins once step 11 answers all.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
   accept with its running charge, cap and clamped running total. The owner's
@@ -1910,8 +1910,8 @@ the corpus nor the hundredth shows reaches a tenth after some hours, where it
 had a day to show itself at one workspace. No step goes from one workspace to
 everyone in a day.
 
-Since 2026-12-24 a size from step 11 on has a window in place of a day (the
-standing comparison, below), and none of them is one workspace (§8).
+Since 2026-12-24 a gate or a size from step 11 on has a window in place of a
+day (the standing comparison, below), and no size is one workspace (§8).
 
 #### The corpus
 
@@ -2188,7 +2188,9 @@ A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step.
 `scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11 or 12, over
-four hours or more, and refuses a shorter one.
+four hours or more, and refuses a shorter one. A size of step 12 is a day at
+most, since a process says its hundredth for the last 28 hours of admission
+alone.
 
 #### A day that counts
 
@@ -2203,7 +2205,8 @@ passed before step 8 marks its first request. A release that changes any of
 those starts the match and the day again. One that changes none does not, and a
 node replaced within the day reports for the time it served. So the release that
 brings the comparison of step 10 is on every node before the last day of step 8
-starts, and step 13's before step 12's, or that gate takes a day of its own. The
+starts, or that gate takes a day of its own, and step 13's before all are marked
+at step 12, or that gate takes a window of its own. The
 day is twenty-four hours in a row, and it counts when:
 
 - every count the gate reads was reported for every ten minutes of it, by
