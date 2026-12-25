@@ -2739,6 +2739,15 @@ func TestRefillCommitGuardsByItself(t *testing.T) {
 			wantRef: RefusedGap,
 		},
 		{
+			name: "another gap with boundary",
+			setup: func() (LeaseRef, CommitRequest) {
+				ref := makeStoppedDraining()
+				return ref, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 5, LastTick: 9, Gap: ptr(int64(4)),
+					Boundary: &Boundary{S: 5, T: at}, Money: []MoneyOp{Book(10, 0)}}
+			},
+			wantRef: RefusedGap,
+		},
+		{
 			name: "no gap",
 			setup: func() (LeaseRef, CommitRequest) {
 				ref := grantLease(t, s, 100, 200)

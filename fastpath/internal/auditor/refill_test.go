@@ -379,6 +379,22 @@ func TestRefillCompletenessChecksByItself(t *testing.T) {
 			},
 			wantErr: ErrRefillConflictingCopy,
 		},
+		{
+			name: "conflicting copies with same charge and different shortfall second",
+			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
+				a.Messages = append(a.Messages, encodeMsg(t, l.Ref.LeaseID, settle(2, "a2", 30, 5), start.Add(2*time.Second)))
+			},
+			wantErr: ErrRefillConflictingCopy,
+		},
+		{
+			name: "conflicting copies with same charge and different shortfall first",
+			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
+				a.Messages = append([]ArchivedMessage{
+					encodeMsg(t, l.Ref.LeaseID, settle(2, "a2", 30, 5), start.Add(2*time.Second)),
+				}, a.Messages...)
+			},
+			wantErr: ErrRefillConflictingCopy,
+		},
 	}
 
 	for _, tc := range cases {
@@ -464,6 +480,38 @@ func TestRefillRetentionAndTickMarginLiterals(t *testing.T) {
 		tickPub := archive.Messages[3].Published
 		archive.SampledAt = tickPub.Add(10 * time.Minute)
 		archive.OldestUnacked = archive.SampledAt.Sub(tickPub.Add(5*time.Minute + time.Nanosecond))
+		ms := newRefillMemStore()
+		ms.addRefillLease(lease, grantedAt)
+		if _, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("Refill: %v", err)
+		}
+	})
+
+	t.Run("tick margin at exactly five minutes with empty backlog is refused", func(t *testing.T) {
+		lease, grantedAt, archive, skew := baseRefillCase(t)
+		tickPub := archive.Messages[3].Published
+		archive.SampledAt = tickPub.Add(5 * time.Minute)
+		archive.OldestUnacked = 0
+		ms := newRefillMemStore()
+		ms.addRefillLease(lease, grantedAt)
+		confirmCalls := 0
+		_, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error {
+			confirmCalls++
+			return nil
+		})
+		if !errors.Is(err, ErrRefillArchiveIncomplete) {
+			t.Fatalf("got error %v, want %v", err, ErrRefillArchiveIncomplete)
+		}
+		if confirmCalls != 0 || len(ms.getCommits()) != 0 {
+			t.Fatalf("confirmCalls=%d commits=%d, want 0 and 0", confirmCalls, len(ms.getCommits()))
+		}
+	})
+
+	t.Run("tick margin one nanosecond past five minutes with empty backlog is taken", func(t *testing.T) {
+		lease, grantedAt, archive, skew := baseRefillCase(t)
+		tickPub := archive.Messages[3].Published
+		archive.SampledAt = tickPub.Add(5*time.Minute + time.Nanosecond)
+		archive.OldestUnacked = 0
 		ms := newRefillMemStore()
 		ms.addRefillLease(lease, grantedAt)
 		if _, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil }); err != nil {
@@ -630,6 +678,108 @@ func TestRefillRecordStoredAfterTickIsIncludedInS(t *testing.T) {
 	if !slices.Equal(auths, []string{"a2", "a3", "a4"}) {
 		t.Fatalf("winners %v, want [a2 a3 a4]", auths)
 	}
+}
+
+// TestRefillCountsStoredWinners verifies that winners already stored for the
+// lease remain decided during refill replay, so a later terminal books nothing
+// more and a handoff manifest does not reopen the hold.
+func TestRefillCountsStoredWinners(t *testing.T) {
+	t.Run("second terminal for stored winner books nothing more", func(t *testing.T) {
+		lease, grantedAt, archive, skew := baseRefillCase(t)
+		lease.Consumed = 20
+		lease.AuditOsum = 20
+		archive.Messages[1] = encodeMsg(t, ref.LeaseID, settle(2, "a1", 75, 0), start.Add(2*time.Second))
+
+		ms := newRefillMemStore()
+		ms.addRefillLease(lease, grantedAt)
+		ms.mu.Lock()
+		ms.leases[lease.Ref].packs = []store.Pack{{
+			CommitVersion: lease.CommitVersion,
+			Winners: []store.Winner{{
+				AuthorizationID: "a1",
+				Kind:            "settle",
+				Charge:          20,
+				RecordID:        "o1",
+				Work:            workOf(settle(1, "a1", 20, 0)),
+			}},
+		}}
+		ms.mu.Unlock()
+
+		res, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil })
+		if err != nil {
+			t.Fatalf("Refill: %v", err)
+		}
+		if res.FromSeq != 2 || res.ToSeq != 3 || res.Booked != 2 || res.Winners != 1 || res.Commits != 1 || res.Boundary.S != 3 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		commits := ms.getCommits()
+		if len(commits) != 1 || len(commits[0]) != 1 {
+			t.Fatalf("commits = %d, want 1", len(commits))
+		}
+		req := commits[0][0]
+		if len(req.Winners) != 1 || req.Winners[0].AuthorizationID != "a3" || req.Winners[0].Charge != 40 {
+			t.Fatalf("commit winners = %+v, want only a3 for 40", req.Winners)
+		}
+		if !reflect.DeepEqual(req.Money, []store.MoneyOp{store.Book(40, 0)}) {
+			t.Fatalf("commit money = %+v, want only Book(40, 0)", req.Money)
+		}
+		if req.AuditOsum != 135 {
+			t.Fatalf("commit audit_osum = %d, want 135", req.AuditOsum)
+		}
+	})
+
+	t.Run("handoff manifest does not reopen stored winner", func(t *testing.T) {
+		lease, grantedAt, archive, skew := baseRefillCase(t)
+		lease.Consumed = 20
+		lease.AuditOsum = 20
+		held := []record.HeldHold{
+			{Auth: "a1", Estimate: 100, Deadline: deadline, Boot: boot},
+			{Auth: "a2", Estimate: 50, Deadline: deadline, Boot: boot},
+		}
+		archive.Messages[1] = encodeMsg(t, ref.LeaseID, chunkRec(2, held...), start.Add(2*time.Second))
+		archive.Messages[2] = encodeMsg(t, ref.LeaseID, manifestRec(3, digestOf(t, held...), 2), start.Add(3*time.Second))
+
+		ms := newRefillMemStore()
+		ms.addRefillLease(lease, grantedAt)
+		ms.mu.Lock()
+		ms.leases[lease.Ref].packs = []store.Pack{{
+			CommitVersion: lease.CommitVersion,
+			Winners: []store.Winner{{
+				AuthorizationID: "a1",
+				Kind:            "settle",
+				Charge:          20,
+				RecordID:        "o1",
+				Work:            workOf(settle(1, "a1", 20, 0)),
+			}},
+		}}
+		ms.mu.Unlock()
+
+		res, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil })
+		if err != nil {
+			t.Fatalf("Refill: %v", err)
+		}
+		if res.FromSeq != 2 || res.ToSeq != 3 || res.Booked != 2 || res.Winners != 0 || res.Commits != 1 || res.Boundary.S != 3 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		commits := ms.getCommits()
+		if len(commits) != 1 || len(commits[0]) != 1 {
+			t.Fatalf("commits = %d, want 1", len(commits))
+		}
+		req := commits[0][0]
+		if len(req.PutHolds) != 1 || req.PutHolds[0].AuthorizationID != "a2" || !req.PutHolds[0].Listed {
+			t.Fatalf("commit holds = %+v, want only listed hold a2", req.PutHolds)
+		}
+		if req.HoldsListedSeq == nil || *req.HoldsListedSeq != 3 {
+			t.Fatalf("commit holds_listed_seq = %v, want 3", req.HoldsListedSeq)
+		}
+		loaded, err := ms.Load(context.Background(), lease.Ref)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(loaded.Holds) != 1 || loaded.Holds[0].AuthorizationID != "a2" {
+			t.Fatalf("stored holds = %+v, want only a2", loaded.Holds)
+		}
+	})
 }
 
 func TestRefillRefusedAndErrorCommitStopWithoutRetry(t *testing.T) {
