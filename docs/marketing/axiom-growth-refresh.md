@@ -86,10 +86,9 @@ sent data and a heartbeat and was killed for memory before committing. Subsequen
 executions sometimes exited successfully only because a stale lease was active.
 The worker now shares immutable historical rows, sends at most 500 changed rows
 at once, compresses JSON incrementally, and emits the heartbeat **after** the
-generation-checked save. The job got 2 GiB (now more: "Growth capacity"). Its existing
-row limits, timeout, CPU, network and identity remain unchanged. A failed
-release execution restores the previous image, memory limit and collector
-flags. Verify two advancing committed watermarks and late-day acquisition and
+generation-checked save. The job got 2 GiB. Its row limits, memory, CPU and time
+have been raised since ("Growth capacity"). A failed release execution restores the
+previous image, CPU, memory, time and collector flags. Verify two advancing committed watermarks and late-day acquisition and
 UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 ### Growth capacity
@@ -110,9 +109,34 @@ as the job (the time it takes to pack the checkpoint, against the job's own):
 | 499,000, 150,000 | 3.25 | 294 MB | 3.0 GiB | 23 s | 82 s |
 | 499,000, 100,000 | 1.05 | 297 MB | 4.7 GiB | 44 s | 155 s |
 
-The sources and the bucket add about 25 seconds to a run. That leaves the third
-row some room in 240 seconds and 8 GiB, and no more: the next raise needs a faster
-worker, and not only a larger one. The November incident involved about
+The live job took 51 to 67 seconds at the size of the first row, so the sources and
+the bucket add about 25. The runs leave out what a run can have to do besides: after
+an outage it projects the rows once more for each window of gateway audits that it
+catches up with, and the billing owners add their rows. So the job may take
+540 seconds. Its lease is 600, so a run that is stopped never meets the next one. One
+that takes more than 300 makes the next scheduled run skip, and the export is then ten
+minutes old and not five. The next raise needs a faster worker, and not only a
+larger one.
+
+These go together, and each has a test:
+
+- the limits on the rows and the bytes in `runtime.py`, and `MAX_HASHES` in
+  `checkpoint_index.py`, which has to hold twice the events and the usage rows, and the
+  gateway's attempts besides;
+- the export job's CPU, memory and time in the `deploy-growth-sync` workflow;
+- the memory of each other job that reads the checkpoint: the partition shadow
+  (`ops/growth-partition-shadow/main.tf` and the workflow), the seed inventory and the
+  writer trial (`ops/growth-source-replay`, applied by hand). The trial makes the whole
+  export and compares it, so a step of it takes about twice the export's time. One
+  that takes more than 300 seconds overlaps the next, and one of the two fails: finish
+  the trial well before the limits, or make it faster first.
+
+`max_limit_pct` counts the hashes too, and the 50,000 journeys that may keep a gateway
+milestone. A run that would go over any of them fails, and the export stops.
+
+The way on is the partitioned writer, whose steps are in
+[axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification).
+The November incident involved about
 126,000 retained events. **The single-checkpoint design is not qualified for
 10x sustained volume.** Before reaching a guard, partition event and daily usage
 history, keep identity and attribution indexes across partitions, and recompute
@@ -252,7 +276,8 @@ once more on December 25 ("Growth capacity"), which at that growth is enough unt
 the first days of February. The partitioned writer must have taken over by then. An
 image from before that change reads at most 180 MB of JSON, 60 MB of gzip and
 750,000 hashes: after a larger checkpoint is committed, roll forward, and give the
-seed inventory and the writer trial an image with the change.
+seed inventory and the writer trial an image with the change, and apply
+`ops/growth-source-replay`, which has their memory and time.
 
 ## Dense-source recovery
 

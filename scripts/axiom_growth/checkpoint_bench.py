@@ -1,11 +1,12 @@
 """One run of the live export over a made-up checkpoint; no GCS, ClickHouse or Axiom traffic.
 
     python -m scripts.axiom_growth.checkpoint_bench --events 240000 --daily 38500
-    python -m scripts.axiom_growth.checkpoint_bench --events 500000 --daily 100000 --per-visitor 1.05
+    python -m scripts.axiom_growth.checkpoint_bench --events 499000 --daily 100000 --per-visitor 1.05
 
 A first process makes the checkpoint and a second one runs a cycle over it, so that the
 peak memory is the cycle's: the load, the projection, the check of the bytes and the save.
-Memory follows the JSON. The seconds are this computer's, and leave out every network call.
+Memory follows the JSON. The seconds are this computer's, and leave out every network call,
+the gateway's audits and the billing owners.
 """
 from __future__ import annotations
 
@@ -131,7 +132,7 @@ def main():
     parser.add_argument('--per-visitor', type=float, default=3.25, help='events for each visitor; near 1 is the dearest')
     parser.add_argument('--checkpoint', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    os.environ['GROWTH_GATEWAY_ATTEMPTS_ENABLED'] = 'true'
+    os.environ.update(GROWTH_GATEWAY_ATTEMPTS_ENABLED='true', GROWTH_BILLING_OWNERS_ENABLED='false')
     gateway_attempts.collect = no_audits
     if args.checkpoint:
         print(json.dumps(run(args.checkpoint)))

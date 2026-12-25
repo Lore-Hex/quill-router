@@ -20,11 +20,12 @@ from scripts.axiom_growth import checkpoint_index, gateway_attempts, writer_witn
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import source_windows as windows
 
-# The four limits of the saved state go together, and with the job's 8 GiB and 240
-# seconds: docs/marketing/axiom-growth-refresh.md, "Growth capacity", has the runs
-# at them. checkpoint_index.MAX_HASHES is the fifth.
+# The limits of the saved state go together, and with the memory and the time of the
+# jobs that read it: docs/marketing/axiom-growth-refresh.md, "Growth capacity", names
+# them all and has the runs at them.
 MAX_EVENTS = 500_000
 MAX_DAILY = 150_000
+LEASE = dt.timedelta(minutes=10)  # Longer than the job's own limit: a run that was stopped holds it to its end.
 MAX_GATEWAY_WINDOWS = 12
 MAX_GATEWAY_PAGES = 20
 GATEWAY_SECONDS = 60
@@ -566,7 +567,9 @@ class Sources:
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
             utilization = max(raw_size / MAX_STATE_BYTES, len(data) / MAX_COMPRESSED_BYTES,
-                              events / MAX_EVENTS, daily / MAX_DAILY)
+                              events / MAX_EVENTS, daily / MAX_DAILY,
+                              len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
+                              len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES)
             print(json.dumps({'event': 'growth.checkpoint_committed',
                               'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
                               'observed_through': value['watermark'], 'state_bytes': raw_size,
@@ -594,7 +597,7 @@ def main():
     if m.date(lock['until']) > now:
         print(json.dumps({'event': 'growth.sync_skipped', 'reason': 'lease_active'}))
         return
-    version = io.save('lock.json.gz', {'until': (now + dt.timedelta(minutes=10)).isoformat()}, version)
+    version = io.save('lock.json.gz', {'until': (now + LEASE).isoformat()}, version)
     try:
         state, generation = io.load('state.json.gz')
         reference = writer_witness.Reference(io)

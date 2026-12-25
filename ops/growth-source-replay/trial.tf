@@ -78,7 +78,7 @@ resource "google_cloud_run_v2_job" "trial" {
     parallelism = 1
     template {
       service_account = google_service_account.reader.email
-      timeout         = "240s"
+      timeout         = "540s"
       max_retries     = 0
       vpc_access {
         egress = "PRIVATE_RANGES_ONLY"
