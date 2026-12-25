@@ -414,6 +414,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
     'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
     'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'digitalocean-vs-openrouter',
     'ultra-low-latency-llm-api',
     'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
     'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',

@@ -1003,15 +1003,22 @@ ENV_VARS=(
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
-  # and compares the two. It answers none: TR_FASTPATH_EDGE_SETTLE_WORKSPACES and
-  # TR_FASTPATH_EDGE_SETTLE_PERCENT stay unset until step 11. On once every node
-  # and the load generator run f2d71bb2e (#3802), whose policy reader knows the
-  # member: an older node refuses the whole policy. Way back, before any node
-  # goes back (docs/runbooks/fastpath-deploy.md, "Raising the settle route
-  # weight", step 6): the route at weight 0 first, then false here and in
-  # tests/test_fastpath_lists.py together, deployed in every region until no
-  # older revision is left.
+  # and compares the two. On once every node and the load generator run f2d71bb2e
+  # (#3802), whose policy reader knows the member: an older node refuses the
+  # whole policy. Way back, before any node goes back
+  # (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step
+  # 6): step 11's percent below at 0 first, then the route at weight 0, then
+  # false here and in tests/test_fastpath_lists.py together, deployed in every
+  # region until no older revision is left.
   "TR_FASTPATH_EDGE_SETTLES=true"
+  # Step 11: of this share of the workspaces the edge answers a marked settle by
+  # itself, once the lease's owner has given it the win. One in a hundred of
+  # those stays Python's, and is compared. A size is changed here and in
+  # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
+  # region; should the edge's own 5xx roll that deploy back, the settle route goes
+  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
+  # stop").
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=10"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It answers none:

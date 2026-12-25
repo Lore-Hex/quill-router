@@ -25,6 +25,9 @@
     <p class="pd-lead">BytePlus ModelArk pricing depends on the model and billing unit. Compare text rates per million tokens and media rates per image or second. <a href="#byteplus-models">Browse the price table</a>.</p>
     {% else %}
     <p class="pd-lead">{{ hero_pitch }}</p>
+    {% if provider.id == 'digitalocean' %}
+    <p>Choosing between a direct endpoint and a router? <a href="/digitalocean-vs-openrouter">Compare DigitalOcean vs OpenRouter</a> or explore <a href="/openrouter-alternative">other OpenRouter alternatives</a>.</p>
+    {% endif %}
     {% endif %}
     {% if pricing_example %}<p>{{ pricing_example.name }} costs {{ pricing_example.prompt_price }} input and {{ pricing_example.completion_price }} output tokens. <a href="#model-{{ pricing_example.id }}">See the model pricing row</a>.</p>{% endif %}
     {% if provider_figures %}
@@ -56,7 +59,7 @@
     {% endif %}
   </div>
   <div class="model-table-wrap">
-    <table{% if provider.id == 'byteplus' %} data-reference-table{% endif %}>
+    <table{% if provider.id in ('byteplus', 'digitalocean') %} data-reference-table{% endif %}>
       <thead>
         <tr>
           <th>Model</th>
@@ -115,7 +118,7 @@
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
     {% endif %}
-    <table{% if provider.id == 'byteplus' %} data-reference-table class="byteplus-facts"{% endif %}>
+    <table{% if provider.id in ('byteplus', 'digitalocean') %} data-reference-table class="{{ provider.id }}-facts"{% endif %}>
       <tbody>
         <tr><th>Provider</th><td>{{ provider.name }}</td></tr>
         {% if provider.geography %}

@@ -3988,9 +3988,10 @@ def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files
                     f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t1} "
                     f'held_back={{"same@{hour}":10}}\n'
                 )
-        lines.append(
-            f"inst-1 {comparison_day._iso_ms(end_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={end_ms + 60_000} totals={t1} "
+        lines.extend(
+            f"inst-1 {comparison_day._iso_ms(after)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={after} totals={t1} "
             f'held_back={{"same@{hour}":10}}\n'
+            for after in (end_ms + 60_000, end_ms + 11 * 60_000)
         )
         lines.append(f"inst-1 fastpath.heartbeat_rules_apart process=a1 end=decided number=1 authorization_id={auth_id} seq=2\n")
         log_f = tmp_path / f"{name}.log"
@@ -6954,9 +6955,10 @@ def test_heartbeat_apart_and_comparison_day_agree_on_fractional_window_boundarie
                 f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t1} "
                 f'held_back={{"same@{hour}":10}}\n'
             )
-    lines.append(
-        f"inst-1 {comparison_day._iso_ms(end_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={end_ms + 60_000} totals={t1} "
+    lines.extend(
+        f"inst-1 {comparison_day._iso_ms(after)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={after} totals={t1} "
         f'held_back={{"same@{hour}":10}}\n'
+        for after in (end_ms + 60_000, end_ms + 11 * 60_000)
     )
     log_f = tmp_path / "size.log"
     served_f = tmp_path / "size.served"

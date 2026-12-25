@@ -3,6 +3,7 @@ package settlelog
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -1104,6 +1105,81 @@ func TestARecordHeldPastMaxExtensionComesBack(t *testing.T) {
 		}
 		if n := deliveries.Load(); n != 2 {
 			t.Fatalf("a record held past maxExtension was delivered %d times", n)
+		}
+	})
+}
+
+// TestOnlyTheRecordThatComesAgainIsForgotten: and not another that was left of
+// the same lease, which a stop has to give back.
+func TestOnlyTheRecordThatComesAgainIsForgotten(t *testing.T) {
+	first, second := &pubsub.Message{ID: "1", OrderingKey: "la"}, &pubsub.Message{ID: "2", OrderingKey: "la"}
+	s := &Subscription{outstanding: map[*pubsub.Message]bool{first: true, second: true}}
+	for _, m := range []*pubsub.Message{first, second} {
+		s.left = append(s.left, leftRecord{msg: m, by: time.Now().Add(24 * time.Hour)})
+	}
+	s.dropLapsed("1")
+	if !maps.Equal(s.outstanding, map[*pubsub.Message]bool{second: true}) || len(s.left) != 1 || s.left[0].msg != second {
+		t.Fatalf("outstanding %v, left %v; want the second alone", s.outstanding, s.left)
+	}
+}
+
+// TestARecordLeftToTheLogIsKeptOnce: a member that leaves a record each time
+// that it comes keeps it until maxExtension has passed since, or until it
+// comes again if that is sooner, as after a slow handler. It stops at once, and
+// the next member gets the record. A minute of simulated time is never reached.
+func TestARecordLeftToTheLogIsKeptOnce(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		defer func(was time.Duration) { maxExtension = was }(maxExtension)
+		maxExtension = 2 * time.Second
+		f := newFakeLog(t, true)
+		l := f.log(t)
+		publish := func(lease, data string) {
+			if err := wait(t, l.Publish(lease, []byte(data), nil)); err != nil {
+				t.Error(err)
+			}
+		}
+		publish("la", "la#1")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		go func() {
+			time.Sleep(2500 * time.Millisecond) // la#1 was left at 1 s, and is let go by 3 s
+			publish("lb", "lb#1")
+			time.Sleep(1500 * time.Millisecond)
+			publish("lb", "lb#2")
+		}()
+		s := Subscribe(f.client, f.sub, -1)
+		// The library waits for no handler, so what comes back at once is ours to
+		// give back.
+		s.sub.ReceiveSettings.ShutdownOptions.Timeout = -1
+		handlers := []time.Duration{time.Second, 12 * time.Second, 0} // of la#1, each time
+		var got []string
+		var stopped time.Time
+		err := s.Receive(ctx, func(_ context.Context, d *Delivery) {
+			s.mu.Lock()
+			got = append(got, fmt.Sprintf("%s %d %d", d.Data, len(s.outstanding), len(s.left)))
+			s.mu.Unlock()
+			if d.Lease != "la" {
+				d.Ack()
+				return
+			}
+			took := handlers[0]
+			handlers = handlers[1:]
+			time.Sleep(took)
+			d.Leave()
+			if len(handlers) == 0 {
+				stopped = time.Now()
+				cancel()
+			}
+		})
+		// Each with how many are outstanding, itself among them, and how many left.
+		if want := []string{"la#1 1 0", "lb#1 2 1", "lb#2 1 0", "la#1 1 0", "la#1 1 0"}; err != nil || !slices.Equal(got, want) {
+			t.Fatalf("Receive: %v; got %q, want %q", err, got, want)
+		}
+		if took := time.Since(stopped); took != 0 || len(s.outstanding) != 0 || len(s.left) != 0 {
+			t.Fatalf("stopped after %v, holding %d records, %d of them left to the log", took, len(s.outstanding), len(s.left))
+		}
+		if got := f.receive(t, 1, 40*time.Second, nil); !equal(got["la"], []string{"la#1"}) {
+			t.Fatalf("the next member got %v", got)
 		}
 	})
 }
