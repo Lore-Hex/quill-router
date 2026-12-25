@@ -280,10 +280,12 @@ def test_batch_docs_say_what_execution_and_the_limits_are(client: TestClient) ->
     for title, said in {
         "Resuming after a restart": [
             "In a managed batch, each item has a deterministic idempotency key. Workers can resume "
-            "from stored checkpoints if they still have the keys they need. An item whose answer "
-            "was not stored may run again. TrustedRouter charges an item of a sealed batch at most "
-            "once, even if it runs again. With your own provider key, your provider may bill each "
-            "run."
+            "from stored checkpoints if they still have the keys they need. In a sealed batch, an "
+            "item whose answer was not stored may run again. TrustedRouter charges it at most once, "
+            "even then. With your own provider key, your provider may bill each run. In an unsealed "
+            "batch, such an item can end with the error code idempotency_replay instead, and it may "
+            "already have been charged. To run it again, send it in a new batch. That is a new "
+            "request and may incur a separate charge."
         ],
         "Regional lease safety": [
             "Workers claim jobs with generation-checked leases. One region at a time holds a job's "
