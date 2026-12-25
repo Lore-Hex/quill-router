@@ -196,6 +196,53 @@ def test_the_breaker_skips_a_failing_front_door_and_tries_it_again_after_the_coo
     assert len(bad.seen) == 2 * fd.BREAKER_THRESHOLD
 
 
+def _asked(client: fd.FrontDoorClient) -> bool:
+    return client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is not None
+
+
+def _client_of(found: fd.FrontDoors, doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset()) -> fd.FrontDoorClient:
+    return fd.FrontDoorClient(lambda _budget: found, timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+                              transport=_transport(doors, down=down))
+
+
+def test_a_front_door_with_no_recent_heartbeat_is_asked_last_and_never_left_out() -> None:
+    """While a recent one answers, nobody asks another. When the recent one cannot be
+    reached, another is asked by the same call: its heartbeat alone may have stopped."""
+    doors = {f"10.0.0.{i}:8080": _Door({"/v1/authorize": ADMIT}) for i in range(1, 5)}
+    a, b, c, d = doors
+    found = fd.FrontDoors(recent=(c,), others=(a, b, d))
+    client = _client_of(found, doors)
+    assert all(_asked(client) for _ in range(8))
+    assert [len(door.seen) for door in doors.values()] == [0, 0, 8, 0]
+    for door in doors.values():
+        door.seen.clear()
+    client = _client_of(found, doors, down={c})
+    # The recent one's breaker opens on the way, which changes nothing here.
+    assert all(_asked(client) for _ in range(3 * fd.BREAKER_THRESHOLD))
+    # The others are asked in turn.
+    assert [len(door.seen) for door in doors.values()] == [fd.BREAKER_THRESHOLD, fd.BREAKER_THRESHOLD, 0, fd.BREAKER_THRESHOLD]
+
+
+def test_with_no_recent_heartbeat_at_all_every_front_door_is_asked_in_turn() -> None:
+    doors = {f"10.0.0.{i}:8080": _Door({"/v1/authorize": ADMIT}) for i in (1, 2)}
+    client = _client_of(fd.FrontDoors(others=tuple(doors)), doors)
+    assert all(_asked(client) for _ in range(4))
+    assert [len(door.seen) for door in doors.values()] == [2, 2]
+
+
+def test_a_front_door_that_its_breaker_skips_takes_none_of_a_calls_tries() -> None:
+    """Two that are down would otherwise use up both, whenever the call began with them."""
+    doors = {f"10.0.0.{i}:8080": _Door({"/v1/authorize": ADMIT}) for i in (1, 2, 3)}
+    first, second, third = doors
+    client = _client_of(fd.FrontDoors(recent=tuple(doors)), doors, down={first, second})
+    for address in (first, second):
+        breaker = client._breakers.setdefault(address, fd._Breaker())
+        for _ in range(fd.BREAKER_THRESHOLD):
+            breaker.record_failure(0.0)
+    assert all(_asked(client) for _ in range(6))
+    assert len(doors[third].seen) == 6
+
+
 def test_one_call_tries_at_most_two_front_doors(monkeypatch: pytest.MonkeyPatch) -> None:
     doors = {f"10.0.0.{i}:8080": _Door() for i in range(1, 6)}
     client = _client(doors, down=set(doors))
@@ -723,30 +770,24 @@ def test_front_doors_are_the_serving_members_read_at_most_once_per_ttl() -> None
     db.rows = [("10.0.0.1:8080", True), ("10.0.0.2:8080", True)]
     clock = [100.0]
     doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
-    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080")
-    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080")
+    assert doors(1.5) == fd.FrontDoors(("10.0.0.1:8080", "10.0.0.2:8080"))
+    assert doors(1.5) == fd.FrontDoors(("10.0.0.1:8080", "10.0.0.2:8080"))
     assert db.reads == 1
     # The read is given the call's budget.
     assert db.timeouts == [1.5]
     db.rows = [("10.0.0.3:8080", True)]
     clock[0] += fd.FRONT_DOORS_TTL_SECONDS
-    assert doors(0.7) == ("10.0.0.3:8080",)
+    assert doors(0.7) == fd.FrontDoors(("10.0.0.3:8080",))
     assert db.reads == 2
 
 
-def test_a_front_door_that_died_without_leaving_is_not_called_while_another_lives() -> None:
-    """Two tries a call would both go to the dead, were two of them dead. With no
-    heartbeat recent at all they are all called: a terminal has nowhere else to go."""
+def test_front_doors_with_no_recent_heartbeat_are_kept_apart() -> None:
     db = _Database()
-    clock = [0.0]
-    doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
-    db.rows = [("10.0.0.1:8080", False), ("10.0.0.2:8080", True), ("10.0.0.3:8080", False), ("10.0.0.4:8080", True)]
-    assert doors(1.5) == ("10.0.0.2:8080", "10.0.0.4:8080")
-    clock[0] += fd.FRONT_DOORS_TTL_SECONDS
-    db.rows = [("10.0.0.1:8080", False), ("10.0.0.2:8080", False)]
-    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080") and db.reads == 2
-    # What is kept is what was answered.
-    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080") and db.reads == 2
+    db.rows = [("10.0.0.1:8080", False), ("10.0.0.2:8080", True), ("10.0.0.3:8080", False)]
+    doors = fd.SpannerFrontDoors(db, clock=lambda: 0.0)
+    for _ in range(2):
+        assert doors(1.5) == fd.FrontDoors(recent=("10.0.0.2:8080",), others=("10.0.0.1:8080", "10.0.0.3:8080"))
+    assert db.reads == 1
 
 
 def test_a_failed_membership_read_is_not_made_again_when_its_warning_is_lost(
@@ -762,7 +803,7 @@ def test_a_failed_membership_read_is_not_made_again_when_its_warning_is_lost(
     monkeypatch.setattr(fd.logger, "warning", lost)
     with pytest.raises(OSError, match="no room"):
         doors(1.5)
-    assert doors(1.5) == () and db.reads == 1
+    assert doors(1.5) == fd.FrontDoors() and db.reads == 1
 
 
 def test_a_membership_read_is_as_old_as_itself_not_as_its_wait() -> None:
@@ -793,12 +834,12 @@ def test_a_membership_read_that_fails_keeps_the_last_front_doors() -> None:
     db.rows = [("10.0.0.1:8080", True)]
     clock = [0.0]
     doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
-    assert doors(1.5) == ("10.0.0.1:8080",)
+    assert doors(1.5) == fd.FrontDoors(("10.0.0.1:8080",))
     db.rows = RuntimeError("spanner down")
     clock[0] += fd.FRONT_DOORS_TTL_SECONDS
-    assert doors(1.5) == ("10.0.0.1:8080",)
+    assert doors(1.5) == fd.FrontDoors(("10.0.0.1:8080",))
     # And a failed read is not retried on every request.
-    assert doors(1.5) == ("10.0.0.1:8080",)
+    assert doors(1.5) == fd.FrontDoors(("10.0.0.1:8080",))
     assert db.reads == 2
 
 

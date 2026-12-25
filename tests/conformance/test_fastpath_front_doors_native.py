@@ -22,8 +22,8 @@ def test_only_serving_front_doors_are_called(
     backend: str, native_emulator_resources: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A node can serve with other roles alone: an auditor by itself joins under a
-    name that is no address. One that died without leaving still says `serving`, and
-    is called only when no front door's heartbeat is recent."""
+    name that is no address. One that stopped without leaving still says `serving`,
+    and is told from the others by its heartbeat."""
     assert backend == "spanner-emulator"
     # A day in place of the seconds, so that a heartbeat written in this test is
     # recent however long the test takes.
@@ -46,11 +46,11 @@ def test_only_serving_front_doors_are_called(
                 columns=columns,
                 values=[(at, 1, roles, state, LONG_AGO, LONG_AGO) for at, roles, state in members],
             )
-        assert fd.SpannerFrontDoors(store._database)() == ("10.0.0.1:8080", "10.0.0.2:8080")
+        assert fd.SpannerFrontDoors(store._database)() == fd.FrontDoors(others=("10.0.0.1:8080", "10.0.0.2:8080"))
         with store._database.batch() as batch:
             batch.update(
                 "tr_fastpath_member",
                 columns=("address", "heartbeat_at"),
                 values=[(at, COMMIT_TIMESTAMP) for at, _, _ in members if at != "10.0.0.1:8080"],
             )
-        assert fd.SpannerFrontDoors(store._database)() == ("10.0.0.2:8080",)
+        assert fd.SpannerFrontDoors(store._database)() == fd.FrontDoors(("10.0.0.2:8080",), ("10.0.0.1:8080",))
