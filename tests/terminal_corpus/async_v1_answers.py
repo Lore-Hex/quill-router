@@ -7058,16 +7058,10 @@ def _observe_money_bookings(
             if updates == 0:
                 bad = res is not None
             else:
-                parked_pending = (
-                    tracker.mark_call is not None
-                    and tracker.mark_call.park_seconds is not None
-                    and res == "parked"
-                    and statuses == ("pending",)
-                )
                 bad = (
                     type(res) is not str
                     or len(statuses) != 1
-                    or (res != statuses[0] and not parked_pending)
+                    or res != statuses[0]
                     or (expected_statuses is not None and res not in expected_statuses)
                 )
         else:
@@ -7110,7 +7104,7 @@ def _observe_money_bookings(
         if done_flag:
             want: tuple[str, ...] = ("done",)
         elif park_seconds is not None:
-            want = ("done", "pending", "parked") if guard_zr else ("pending", "parked")
+            want = ("done", "pending") if guard_zr else ("pending",)
         elif guard_zr:
             want = ("done", "pending", "dead")
         else:

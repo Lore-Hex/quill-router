@@ -1126,17 +1126,22 @@ its park falls due (at most five minutes) and count it from then. A record
 with `p95_age_seconds` near zero, `oldest_unresolved_age_seconds` in the
 thousands and admission open is therefore expected while such a row waits; it
 is not a broken publisher. The row still counts in `backlog_count`,
-`sample_count` and `frozen_micro`. The drain parks a row with `fast path
-undecided` only until it is three hours old. Past three hours it keeps the row
-`pending` without spending an attempt (retrying every five minutes), sets
-`last_error = 'fast path undecided for over three hours'`, and sends the
-`undecided-lease` alert once (`ALERT settle outbox leased intent undecided for
-over three hours`). Because the note changes, the exception ends when the last
-`fast path undecided` park falls due, between 3 h and about 3 h 5 min, and the
-row counts from creation until the lease decides it. It is not applied at all
-when more than 100 unresolved rows are between 5 s and about 3 h 5 min old:
-every age then counts, so a fast path deciding nothing for many requests closes
-admission.
+`sample_count` and `frozen_micro`. The drain parks a row with this note only
+until it is three hours old, so the exception ends when the last such park
+falls due, between 3 h and about 3 h 5 min. After that the drain still asks the
+fast path every five minutes and spends no attempt, but the note is `fast path
+undecided for over three hours` and the row counts from its creation. The
+exception is not applied at all when more than 100 unresolved rows are between
+5 s and about 3 h 5 min old: every age then counts, so a fast path deciding
+nothing for many requests closes admission.
+
+With the note `fast path undecided for over three hours`, either no front door
+answers the drain, or the row's lease has not closed because its auditor
+stopped there or none runs. The overdue alert below reports such a row. Its
+charge is not lost and its hold stays. Do not resolve it by hand: find out why
+the fast path has not decided it
+([fastpath-alerts.md](runbooks/fastpath-alerts.md)). Once it has, the next try
+books the charge or the refund.
 If the read behind this fails, the publisher publishes the ages without it.
 
 The worker's logs do not say why such a row waits. Its `settle outbox leased
@@ -1228,10 +1233,8 @@ What the email means: pending settle or refund work has stayed unresolved past
 60 s after inline-grace and leased-wait exclusions. This catches rows parked
 without an attempt limit under `PARK_TYPED_UNAVAILABLE` (so uncertain
 read/write failures or temporary capability outages do not push recoverable
-rows to `dead`), overdue retries, expired leased-wait parks, and leased intents
-undecided past three hours (which stay `pending` under
-`last_error = 'fast path undecided for over three hours'` without spending
-attempts and also emit a one-time `undecided-lease` alert). Note that a
+rows to `dead`), overdue retries, expired leased-wait parks, and intents that
+the fast path has left undecided for over three hours. Note that a
 row leaves the leased-wait exclusion immediately when its `last_error` changes:
 one `PARK_TYPED_UNAVAILABLE` failure (or other non-leased-wait park) after an
 hour-long legitimate leased wait can report roughly `oldest_seconds=3600` at
@@ -1239,9 +1242,8 @@ once, which reflects the row's total age since creation rather than an
 hour-long storage outage. Dead rows do
 not trigger this alert: they remain in the published health record and
 admission accounting, while existing `lost-charge` and `exhausted-retries`
-alerts cover actionable dead transitions, `undecided-lease` alerts once when a
-leased intent stays undecided past three hours, and deterministic invalid rows
-are unpaged (`docs/design/durable-settle-outbox.md`).
+alerts cover actionable dead transitions and deterministic invalid rows are
+unpaged (`docs/design/durable-settle-outbox.md`).
 
 When a winning publication has no confirmed pending row past 60 s but its
 evidence is inconclusive (a skipped, failed, or capped inline-grace or

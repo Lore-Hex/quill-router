@@ -1085,12 +1085,7 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
 
     # An aged existing outbox row (> 3h) returns LeasedUndecidedExpiredOutcome
     # (which equals ApplyOutcome.ERROR, not LeaseRecordedOutcome), so finish
-    # keeps reporting finish_unconfirmed, keeps attempts unchanged, writes the
-    # over-three-hours note, and alerts once.
-    from trusted_router.services import settle_outbox_drain as drain_mod
-
-    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    monkeypatch.setattr(drain_mod, 'ops_alert', lambda *a, **kw: alerts.append((a, kw)))
+    # keeps reporting finish_unconfirmed and keeps the row's attempts.
     assert call(env, body).status_code == 202
     db.settle_outbox[(auth.id, 'settle')]['created_at'] = '2020-01-01T00:00:00Z'
     door.answers['/v1/settle'] = {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
@@ -1110,15 +1105,6 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
     assert persisted['status'] == 'pending'
     assert persisted['attempts'] == 0
     assert persisted['last_error'] == 'fast path undecided for over three hours'
-    assert len(alerts) == 1
-    assert alerts[0][1]['fingerprint'] == ['settle-outbox', 'undecided-lease']
-
-    # A second sync retry keeps attempts unchanged and does not send a second alert.
-    with pytest.raises(HTTPException) as aged_again:
-        call(env, body, synchronous=True)
-    assert aged_again.value.status_code == 503
-    assert db.settle_outbox[(auth.id, 'settle')]['attempts'] == 0
-    assert len(alerts) == 1
 
 
 def test_sync_leased_settle_won_refund_records_and_answers_refund(env, monkeypatch):

@@ -511,12 +511,10 @@ def test_expired_lease_with_stale_owner_is_stolen_and_stale_worker_fenced() -> N
     )
 
 
-def test_mark_with_park_seconds_preserves_attempts_and_distinguishes_supersession(
+def test_mark_with_park_seconds_keeps_the_attempts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """mark(done=False, park_seconds=...) leaves attempts unchanged, schedules
-    next_attempt_at ahead, and returns 'parked', while superseded inputs still
-    release the claim and return 'pending'."""
+    """And puts back a row whose inputs changed as any other mark does."""
     from trusted_router import storage_gcp_settle_outbox as mod
 
     store, db = make_fake_store()
@@ -528,9 +526,9 @@ def test_mark_with_park_seconds_preserves_attempts_and_distinguishes_supersessio
     [job] = ob.claim(lease_seconds=300)
     assert job.lease_owner is not None
 
-    with pytest.raises(ValueError, match="park_seconds"):
+    with pytest.raises(ValueError, match="parked"):
         ob.mark("gwa-park-mark", "settle", done=True, lease_owner=job.lease_owner, park_seconds=300)
-    with pytest.raises(ValueError, match="park_seconds"):
+    with pytest.raises(ValueError, match="parked"):
         ob.mark(
             "gwa-park-mark", "settle", done=False, force_dead=True,
             lease_owner=job.lease_owner, park_seconds=300,
@@ -545,7 +543,7 @@ def test_mark_with_park_seconds_preserves_attempts_and_distinguishes_supersessio
         expected_intent_inputs=mod.frozen_intent_inputs(job),
         park_seconds=300,
     )
-    assert status == "parked"
+    assert status == "pending"
     live = ob.get("gwa-park-mark", "settle")
     assert live is not None
     assert live.status == "pending"

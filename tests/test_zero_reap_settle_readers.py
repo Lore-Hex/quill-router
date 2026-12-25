@@ -7877,8 +7877,8 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
     answer: str,
 ) -> None:
     """Must-fix 1 control: an 11,000 s leased settle with no zero-reap mark
-    stays pending at 7 attempts under the over-three-hours note, sends the
-    undecided-lease alert once, and reports finish_unconfirmed on sync completion."""
+    keeps its seven attempts under the over-three-hours note, and a synchronous
+    completion answers finish_unconfirmed."""
     import logging
 
     env = _setup_env(monkeypatch)
@@ -7909,13 +7909,7 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
     assert stored.attempts == 7
     assert stored.lease_owner is None
     assert stored.last_error == "fast path undecided for over three hours"
-    assert len(alerts) == 1
-    assert alerts[0][1]["fingerprint"] == ["settle-outbox", "undecided-lease"]
-    assert alerts[0][0][0].startswith(
-        "ALERT settle outbox leased intent undecided for over three hours "
-    )
-    assert f"authorization_id={env.auth.id}" in alerts[0][0][0]
-    assert "intent_kind=settle" in alerts[0][0][0]
+    assert alerts == []
 
 
 @pytest.mark.parametrize("answer", ["recorded", "failed"])

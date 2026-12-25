@@ -811,31 +811,28 @@ class SpannerSettleOutbox:
         'pending' with the next attempt time, or 'dead' at max_attempts (which
         FREEZES the hold for a human -- see GUARD_STATUSES). With
         `done=False, force_dead=True`, the row goes straight to `dead` while
-        still incrementing attempts for the audit trail. With `done=False` and
-        `park_seconds` set, an open, unsuperseded row stays `pending` with
-        attempts unchanged, its claim released, `last_error` set to `error`, and
-        `next_attempt_at` moved ahead by `park_seconds`; this returns `"parked"`
-        so callers can tell it apart from a supersession or zero-reap deferral
-        (which return `"pending"`). When `expected_intent_inputs` is supplied
-        (across all six failed-resolution paths: activity-repair expiry, lost
-        charge, reservation missing, invalid row, ordinary apply error, and
-        unknown outcome) and the live pending row's frozen inputs differ from
-        the candidate inputs that produced the failure, release the claim back
-        to 'pending' with attempts and `last_error` preserved instead of
-        advancing attempts or marking it dead. When `guard_zero_reap` is true on
-        a `done=False` call, the transaction also reads the authorization row:
-        if it is settled with a non-null `zero_reap_at`, a refund or
-        already-recorded settle transitions to `done`, and an unrecorded settle
-        is released back to `pending` (due immediately, attempts preserved)
-        instead of failing or parking. Dead FREEZES the hold (GUARD_STATUSES)
-        until a human sets `release_approved`. Returns the new status (`"done"`,
-        `"pending"`, `"dead"`), `"parked"` when `park_seconds` parked the row,
-        or None if the row was not claimable by this owner (lost lease / already
-        resolved). A worker that lost its lease cannot resolve the row; the
-        winner (or next claimant) re-runs the idempotent apply to re-derive the
-        outcome. Only 'pending' rows are marked."""
+        still incrementing attempts for the audit trail. With `done=False,
+        park_seconds=N` the row stays 'pending' with its attempts as they were,
+        its claim released, and is due again in N seconds. When
+        `expected_intent_inputs` is supplied (across all six failed-resolution
+        paths: activity-repair expiry, lost charge, reservation missing,
+        invalid row, ordinary apply error, and unknown outcome) and the live
+        pending row's frozen inputs differ from the candidate inputs that
+        produced the failure, release the claim back to 'pending' with attempts
+        and `last_error` preserved instead of advancing attempts or marking it
+        dead. When `guard_zero_reap` is true on a `done=False` call, the
+        transaction also reads the authorization row: if it is settled with a
+        non-null `zero_reap_at`, a refund or already-recorded settle transitions
+        to `done`, and an unrecorded settle is released back to `pending` (due
+        immediately, attempts preserved) instead of failing toward `dead`.
+        Dead FREEZES the hold (GUARD_STATUSES) until a human sets
+        `release_approved`. Returns the new status, or None if the row was not
+        claimable by this owner (lost lease / already resolved). A worker that
+        lost its lease cannot resolve the row; the winner (or next claimant)
+        re-runs the idempotent apply to re-derive the outcome. Only 'pending'
+        rows are marked."""
         if park_seconds is not None and (done or force_dead):
-            raise ValueError("park_seconds cannot be combined with done or force_dead")
+            raise ValueError("a row that is parked is neither done nor dead")
         now = _iso_now()
 
         def txn(transaction: Any) -> str | None:
@@ -906,7 +903,6 @@ class SpannerSettleOutbox:
                             intent_kind=intent_kind, lease_owner=lease_owner, now=now,
                         ) else None
                     zero_reap_pending = True
-            parked = False
             if inputs_superseded or zero_reap_pending:
                 new_status = "pending"
                 next_attempts = attempts
@@ -922,7 +918,6 @@ class SpannerSettleOutbox:
                 )
                 terminal_at: str | None = None
             elif park_seconds is not None:
-                parked = True
                 new_status = "pending"
                 next_attempts = attempts
                 next_at = _iso_after_seconds(park_seconds)
@@ -987,7 +982,7 @@ class SpannerSettleOutbox:
                 return None
             # Failed/backoff intents must disarm even an already armed TTL.
             self._defer_retention(transaction, authorization_id, reservation_id)
-            return "parked" if parked else new_status
+            return new_status
 
         return run_in_transaction_with_retry(self._database, txn)
 

@@ -280,8 +280,9 @@ def _expected_current_aged_leased_expired_reads(
 ]:
     """Adjust the frozen trace and outbox state for aged undecided leased
     scenarios:
-    1. Snapshot PK read immediately after the initial authorization snapshot read
-       and immediately before the mark transaction.
+    1. Two snapshot PK reads immediately after the initial authorization snapshot
+       read and immediately before the mark transaction: the intent as it is once
+       claimed, before the lease is asked, and the authorization again after it.
     2. Transactional PK read inside the same mark transaction, immediately after
        the full-row outbox SELECT and immediately before the mark UPDATE.
     3. Mark UPDATE parameters and resulting outbox row keep attempts at 0, set
@@ -369,9 +370,14 @@ def _expected_current_aged_leased_expired_reads(
     snap_auth_entry = ('_FakeSnapshot', 'execute_sql', (CURRENT_READ_AUTH_SQL,), copy.deepcopy(auth_kwargs))
     updated_trace.insert(mark_read_pos + 1, txn_auth_entry)
     updated_trace.insert(auth_snap_pos + 1, snap_auth_entry)
+    updated_trace.insert(auth_snap_pos + 1, (
+        '_FakeSnapshot', 'execute_sql', (_EXPECTED_MARK_FULL_ROW_READ_SQL,),
+        {'params': {'aid': aid, 'kind': kind},
+         'param_types': {'aid': parameter_types.STRING, 'kind': parameter_types.STRING}},
+    ))
     updated_txn_trace.insert(mark_txn_read_pos + 1, (mark_txn_id, *copy.deepcopy(txn_auth_entry)))
     updated_counts = list(rpc_counts)
-    updated_counts[0] += 1  # one additional snapshot_execute_sql_calls
+    updated_counts[0] += 2  # two additional snapshot_execute_sql_calls
     updated_counts[1] += 1  # one additional transaction_execute_sql_calls
     return updated_trace, updated_txn_trace, updated_counts, updated_db_state
 
@@ -587,7 +593,9 @@ def test_flag_off_frozen_drain_sql_state_response(env, monkeypatch, scenario):
         p0, p1, p2 = auth_positions
         assert actual[2][p0 - 1][:3] == ('_FakeTransaction', 'execute_update', (_FROZEN_CLAIM_UPDATE_SQL,))
         assert actual[2][p0][:2] == ('_FakeSnapshot', 'execute_sql')
-        assert p1 == p0 + 1 and actual[2][p1][:2] == ('_FakeSnapshot', 'execute_sql')
+        # The intent as it is once claimed, before its lease is asked.
+        assert actual[2][p0 + 1][:3] == ('_FakeSnapshot', 'execute_sql', (_EXPECTED_MARK_FULL_ROW_READ_SQL,))
+        assert p1 == p0 + 2 and actual[2][p1][:2] == ('_FakeSnapshot', 'execute_sql')
         assert actual[2][p1 + 1][:3] == ('_FakeTransaction', 'execute_sql', (_EXPECTED_MARK_FULL_ROW_READ_SQL,))
         assert p2 == p1 + 2 and actual[2][p2][:2] == ('_FakeTransaction', 'execute_sql')
         assert actual[2][p2 + 1][:3] == ('_FakeTransaction', 'execute_update', (_FROZEN_MARK_UPDATE_SQL,))

@@ -136,10 +136,9 @@ class LeaseRecordedOutcome(str):
 class LeasedUndecidedExpiredOutcome(str):
     """ERROR from an aged leased intent undecided past the three-hour limit.
 
-    Resolvers pass this outcome to mark() with the zero-reap guard and a park
-    delay so a competing zero-reap refund committing before mark() commits is
-    reconciled, and an open row stays pending without spending an attempt while
-    alerting once."""
+    Resolvers pass this outcome to mark() with the zero-reap guard, so a
+    competing zero-reap refund that commits first is reconciled. A row that is
+    still open stays pending and spends no attempt."""
 
 
 class ApplyOutcome:
@@ -172,8 +171,8 @@ class ApplyOutcome:
 # The fast path decides a terminal by the time its lease closes. After an
 # owner crash that is the lease's expiry, the hold's longest life (2h20m) and
 # the grace (fastpath/internal/service/service.go, Defaults), so three hours
-# covers it. An intent undecided past that keeps retrying without spending an
-# attempt, under its own note that counts from creation and alerts once.
+# covers it. An intent undecided past that spends no attempt either, but it has
+# another note, and its age counts from its creation.
 _LEASED_UNDECIDED_MAX_AGE_SECONDS = 3 * 3600
 
 
@@ -772,6 +771,10 @@ def _apply_leased(
 
     if auth.settled:
         return _leased_ended_already(auth, success=success)
+    # The first terminal that a lease records decides the charge, so an unmarked
+    # row's is asked as a marked one's is (apply_frozen_settle).
+    if auth.lease_mark is None and (stale := _superseded(row, held=True)) is not None:
+        return stale
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
     marked = auth.lease_mark is not None
