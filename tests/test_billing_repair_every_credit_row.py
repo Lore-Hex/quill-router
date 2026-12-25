@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.fakes.spanner_order import record_statements
 from trusted_router.storage import CreditAccount, Workspace
 from trusted_router.storage_gcp_counter_reconcile import repair_typed_reserved, repair_typed_usage
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -80,6 +81,86 @@ def test_a_repair_aborts_when_another_credit_row_comes_before_its_write(
     assert not result.ready and not result.applied
     assert [reason for reason in result.reasons if "aborted" in reason and "another credit row" in reason], result.reasons
     assert rows[(WS, 0)] == before
+
+
+@pytest.mark.parametrize("repair", REPAIRS)
+def test_the_transaction_that_writes_the_mark_has_read_every_credit_row(
+    repair: Repair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row that another reader saw is not held until the write."""
+    store, _db, _rows = _store()
+    calls = record_statements(monkeypatch)
+    assert repair(store, WS, apply=True).applied
+    [wrote] = [at for at, (_, said) in enumerate(calls) if said == f"mutation:insert_or_update {CREDIT_BALANCE_TABLE}"]
+    read = [said for by, said in calls[:wrote] if by is calls[wrote][0] and f" from {CREDIT_BALANCE_TABLE} " in said]
+    assert [said for said in read if "shard=0" not in said.replace(" ", "")], read
+
+
+@pytest.mark.parametrize("repair", REPAIRS)
+def test_a_repair_refuses_a_workspace_of_two_configured_shards_with_shard_0_alone(repair: Repair) -> None:
+    store, _db, rows = _store()
+    store._write_entity("credit", WS, CreditAccount(workspace_id=WS, shard_count=2))
+    before = copy.deepcopy(rows)
+    result = repair(store, WS, apply=True)
+    assert not result.ready and not result.applied and rows == before
+    assert [reason for reason in result.reasons if reason.startswith("credit ledger is sharded")] == result.reasons != []
+
+
+@pytest.mark.parametrize("repair", REPAIRS)
+def test_a_repair_aborts_when_a_second_shard_is_configured_before_its_write(
+    repair: Repair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _db, rows = _store()
+    before = copy.deepcopy(rows)
+    _before_the_write(store, monkeypatch, lambda: store._write_entity(
+        "credit", WS, CreditAccount(workspace_id=WS, shard_count=2)))
+    result = repair(store, WS, apply=True)
+    assert not result.ready and not result.applied and rows == before
+    assert [reason for reason in result.reasons if reason.startswith("aborted: ")] == result.reasons != []
+
+
+def _before_the_write(store: Any, monkeypatch: pytest.MonkeyPatch, change: Callable[[], Any]) -> None:
+    """Makes `change` once the plan has been read and before the write's transaction begins."""
+    run = store._run_in_transaction
+
+    def change_then_run(fn: Any) -> Any:
+        monkeypatch.setattr(store, "_run_in_transaction", run)
+        change()
+        return run(fn)
+
+    monkeypatch.setattr(store, "_run_in_transaction", change_then_run)
+
+
+@pytest.mark.parametrize(("credits", "in_debt"), [(400_000, False), (399_999, True)])
+def test_the_reserved_repair_marks_with_the_holds_that_are_open(credits: int, in_debt: bool) -> None:
+    store, db, rows = _store()
+    rows[(WS, 0)].update(total_credits=credits, in_debt=not in_debt)
+    db.reservations["r2"] = {"reservation_id": "r2", "workspace_id": WS, "ws_shard": 0, "settled": False,
+                             "settled_usage_type": None, "actual_micro": None, "credit_reserved_micro": 400_000}
+    result = repair_typed_reserved(store, WS, apply=True)
+    assert result.applied, result.reasons
+    assert (rows[(WS, 0)]["reserved"], rows[(WS, 0)]["in_debt"]) == (400_000, in_debt)
+
+
+@pytest.mark.parametrize(("repair", "column", "planned", "written", "in_debt"), [
+    # A payment, and one taken back.
+    pytest.param(repair_typed_reserved, "total_credits", -1, 0, False, id="reserved, paid"),
+    pytest.param(repair_typed_reserved, "total_credits", 0, -1, True, id="reserved, taken back"),
+    pytest.param(repair_typed_usage, "total_credits", 949_999, 950_000, False, id="usage, paid"),
+    pytest.param(repair_typed_usage, "total_credits", 950_000, 949_999, True, id="usage, taken back"),
+    # And the column of each that the repair does not write.
+    pytest.param(repair_typed_reserved, "total_usage", 1_000_000, 1_000_001, True, id="reserved, used"),
+    pytest.param(repair_typed_usage, "reserved", 750_001, 750_000, False, id="usage, let go"),
+])
+def test_a_repair_marks_what_the_row_has_at_the_write_and_not_in_the_plan(
+    repair: Repair, column: str, planned: int, written: int, in_debt: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _db, rows = _store()
+    rows[(WS, 0)].update({column: planned, "in_debt": not in_debt})
+    _before_the_write(store, monkeypatch, lambda: rows[(WS, 0)].update({column: written}))
+    result = repair(store, WS, apply=True)
+    assert result.applied, result.reasons
+    assert (rows[(WS, 0)][column], rows[(WS, 0)]["in_debt"]) == (written, in_debt)
 
 
 def _no_snapshot(*_args: Any, **_kwargs: Any) -> Any:
