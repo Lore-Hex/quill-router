@@ -44,9 +44,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger("trusted_router.fastpath")
 
 # The fleet's serving front doors, each a host:port the control plane
-# reaches inside the VPC.
+# reaches inside the VPC, and whether its heartbeat is recent, by Spanner's
+# clock alone. A node writes one every second. One that died without leaving
+# keeps its row, and says `serving` in it, for good.
 FAST_PATH_FRONT_DOORS = (
-    "/* fastpath_front_doors */ SELECT address FROM tr_fastpath_member "
+    "/* fastpath_front_doors */ SELECT address, "
+    "heartbeat_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 SECOND) "
+    "FROM tr_fastpath_member "
     "WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address"
 )
 FRONT_DOORS_TTL_SECONDS = 30.0
@@ -54,8 +58,7 @@ FRONT_DOORS_TTL_SECONDS = 30.0
 BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 0.25
-# How many front doors one call may try within its budget: the fleet has
-# two, and a stale membership row must not spend the budget on a third.
+# How many front doors one call may try within its budget.
 DOORS_PER_CALL = 2
 # Calls in flight at once; past it a call is today's path at once.
 WORKERS = 64
@@ -236,8 +239,10 @@ class _Breaker:
 
 class SpannerFrontDoors:
     """The serving members' addresses, read from Spanner at most every
-    FRONT_DOORS_TTL_SECONDS. An empty read keeps the last addresses: a
-    membership read that fails must not turn the pilot off for a request,
+    FRONT_DOORS_TTL_SECONDS: of those alive, when any is, and else of all. That
+    no heartbeat is recent says more of the heartbeats than of the nodes, and
+    a terminal has nowhere else to go. A read that fails keeps the last
+    addresses: it must not turn the pilot off for a request,
     and must not turn it on either."""
 
     def __init__(self, database: Any, *, clock: Callable[[], float] = time.monotonic) -> None:
@@ -261,14 +266,15 @@ class SpannerFrontDoors:
                         if timeout_seconds is not None
                         else snap.execute_sql(FAST_PATH_FRONT_DOORS)
                     )
-                    found = tuple(str(row[0]) for row in rows)
+                    serving = [(str(address), alive) for address, alive in rows]
             except Exception:  # noqa: BLE001 - a membership read is advisory; the request goes on
                 self._read_at = now
                 logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
                 return self._addresses
-            self._addresses = found
+            alive_ones = tuple(address for address, alive in serving if alive)
+            self._addresses = alive_ones or tuple(address for address, _ in serving)
             self._read_at = now
-            return found
+            return self._addresses
 
 
 # The switch's enabled rows, as each node's switch copy reads them

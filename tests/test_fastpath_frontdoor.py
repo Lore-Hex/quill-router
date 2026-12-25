@@ -689,7 +689,7 @@ def test_a_malformed_terminal_answer_is_raised() -> None:
 
 
 class _Snapshot:
-    def __init__(self, rows: list[tuple[str]] | Exception, timeouts: list[float | None]) -> None:
+    def __init__(self, rows: list[tuple[str, bool]] | Exception, timeouts: list[float | None]) -> None:
         self.rows = rows
         self.timeouts = timeouts
 
@@ -699,7 +699,7 @@ class _Snapshot:
     def __exit__(self, *_: object) -> None:
         return None
 
-    def execute_sql(self, sql: str, timeout: float | None = None) -> list[tuple[str]]:
+    def execute_sql(self, sql: str, timeout: float | None = None) -> list[tuple[str, bool]]:
         assert sql == fd.FAST_PATH_FRONT_DOORS
         self.timeouts.append(timeout)
         if isinstance(self.rows, Exception):
@@ -709,7 +709,7 @@ class _Snapshot:
 
 class _Database:
     def __init__(self) -> None:
-        self.rows: list[tuple[str]] | Exception = []
+        self.rows: list[tuple[str, bool]] | Exception = []
         self.reads = 0
         self.timeouts: list[float | None] = []
 
@@ -720,7 +720,7 @@ class _Database:
 
 def test_front_doors_are_the_serving_members_read_at_most_once_per_ttl() -> None:
     db = _Database()
-    db.rows = [("10.0.0.1:8080",), ("10.0.0.2:8080",)]
+    db.rows = [("10.0.0.1:8080", True), ("10.0.0.2:8080", True)]
     clock = [100.0]
     doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
     assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080")
@@ -728,10 +728,25 @@ def test_front_doors_are_the_serving_members_read_at_most_once_per_ttl() -> None
     assert db.reads == 1
     # The read is given the call's budget.
     assert db.timeouts == [1.5]
-    db.rows = [("10.0.0.3:8080",)]
+    db.rows = [("10.0.0.3:8080", True)]
     clock[0] += fd.FRONT_DOORS_TTL_SECONDS
     assert doors(0.7) == ("10.0.0.3:8080",)
     assert db.reads == 2
+
+
+def test_a_front_door_that_died_without_leaving_is_not_called_while_another_lives() -> None:
+    """Two tries a call would both go to the dead, were two of them dead. With no
+    heartbeat recent at all they are all called: a terminal has nowhere else to go."""
+    db = _Database()
+    clock = [0.0]
+    doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
+    db.rows = [("10.0.0.1:8080", False), ("10.0.0.2:8080", True), ("10.0.0.3:8080", False), ("10.0.0.4:8080", True)]
+    assert doors(1.5) == ("10.0.0.2:8080", "10.0.0.4:8080")
+    clock[0] += fd.FRONT_DOORS_TTL_SECONDS
+    db.rows = [("10.0.0.1:8080", False), ("10.0.0.2:8080", False)]
+    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080") and db.reads == 2
+    # What is kept is what was answered.
+    assert doors(1.5) == ("10.0.0.1:8080", "10.0.0.2:8080") and db.reads == 2
 
 
 def test_a_failed_membership_read_is_not_made_again_when_its_warning_is_lost(
@@ -775,7 +790,7 @@ def test_a_membership_read_is_as_old_as_itself_not_as_its_wait() -> None:
 
 def test_a_membership_read_that_fails_keeps_the_last_front_doors() -> None:
     db = _Database()
-    db.rows = [("10.0.0.1:8080",)]
+    db.rows = [("10.0.0.1:8080", True)]
     clock = [0.0]
     doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
     assert doors(1.5) == ("10.0.0.1:8080",)
