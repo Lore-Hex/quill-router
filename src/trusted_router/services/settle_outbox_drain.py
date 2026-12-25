@@ -90,10 +90,14 @@ _DETERMINISTIC_PARK_SECONDS = 3600
 # falls due (storage_gcp_async_admission._ages_past_leased_waits). That
 # module keeps its own copy of this note and of the bounds, which a test
 # holds equal to these, so that this module, which the app imports
-# everywhere, does not load the Spanner SDK for a constant.
+# everywhere, does not load the Spanner SDK for a constant. A row that is
+# undecided after three hours waits for a refill of its lease or for a person.
+# It keeps its attempts and is asked every five minutes, under a note of its
+# own, so that its age counts from its creation and the overdue alert tells.
 _LEASED_UNDECIDED_PARK_FLOOR_SECONDS = 1
 _LEASED_UNDECIDED_PARK_SECONDS = 300
 _LEASED_UNDECIDED_PARK_NOTE = "fast path undecided"
+_LEASED_UNDECIDED_EXPIRED_NOTE = "fast path undecided for over three hours"
 
 _monotonic = time.monotonic
 
@@ -481,7 +485,7 @@ def _leased_undecided_park_seconds(row: SettleOutboxRow) -> int:
     """The seconds an undecided leased intent is parked before the fast path
     is asked again: the row's age in whole seconds, within the floor and the
     cap. A row with no readable creation time waits the cap; the drain parks
-    none such (settle_outbox_apply counts its attempt instead)."""
+    none such (_resolve_row counts its attempt instead)."""
     age = _row_age_seconds(row)
     if age is None:
         return _LEASED_UNDECIDED_PARK_SECONDS
@@ -956,9 +960,22 @@ def _resolve_row(
                 type(apply_error).__name__,
             )
             return
-        mark_kwargs: dict[str, Any] = {}
-        if isinstance(outcome, LeasedUndecidedExpiredOutcome):
-            mark_kwargs["guard_zero_reap"] = True
+        undecided = isinstance(outcome, LeasedUndecidedExpiredOutcome)
+        if undecided and _row_age_seconds(row) is not None:
+            outbox.mark(
+                row.authorization_id,
+                row.intent_kind,
+                done=False,
+                error=_LEASED_UNDECIDED_EXPIRED_NOTE,
+                lease_owner=lease_owner,
+                expected_intent_inputs=frozen_intent_inputs(row),
+                guard_zero_reap=True,
+                park_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
+            )
+            return
+        # The overdue alert goes by a row's age and cannot report one that has none:
+        # it spends its attempts, and is told of once it is dead.
+        mark_kwargs: dict[str, Any] = {"guard_zero_reap": True} if undecided else {}
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,

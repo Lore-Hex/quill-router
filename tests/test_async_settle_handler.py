@@ -1083,8 +1083,9 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
         assert other.value.status_code == 503
         assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
 
-    # An aged existing outbox row (> 3h) returns ApplyOutcome.ERROR, not
-    # LeaseRecordedOutcome, so finish keeps reporting finish_unconfirmed.
+    # An aged existing outbox row (> 3h) returns LeasedUndecidedExpiredOutcome
+    # (which equals ApplyOutcome.ERROR, not LeaseRecordedOutcome), so finish
+    # keeps reporting finish_unconfirmed and keeps the row's attempts.
     assert call(env, body).status_code == 202
     db.settle_outbox[(auth.id, 'settle')]['created_at'] = '2020-01-01T00:00:00Z'
     door.answers['/v1/settle'] = {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
@@ -1093,12 +1094,17 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
     assert row is not None
     aged_outcome = apply_mod.apply_frozen_settle(row)
     assert aged_outcome == apply_mod.ApplyOutcome.ERROR
+    assert isinstance(aged_outcome, apply_mod.LeasedUndecidedExpiredOutcome)
     assert not isinstance(aged_outcome, apply_mod.LeaseRecordedOutcome)
     caplog.clear()
     with pytest.raises(HTTPException) as aged:
         call(env, body, synchronous=True)
     assert aged.value.status_code == 503
     assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
+    persisted = db.settle_outbox[(auth.id, 'settle')]
+    assert persisted['status'] == 'pending'
+    assert persisted['attempts'] == 0
+    assert persisted['last_error'] == 'fast path undecided for over three hours'
 
 
 def test_sync_leased_settle_won_refund_records_and_answers_refund(env, monkeypatch):
