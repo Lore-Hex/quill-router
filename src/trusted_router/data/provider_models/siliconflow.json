@@ -1293,6 +1293,7 @@
       "status": 1,
       "id": "qwen/qwen3.8-2.4t-a95b",
       "upstream_id": "Qwen/Qwen3.8-2.4T-A95B",
+      "context_length": 1048576,
       "routable": true,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 6000000,
