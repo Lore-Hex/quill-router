@@ -1,0 +1,39 @@
+# Runs a pull request's changed tests while freezing the process now and then,
+# as a busy runner does. A test that gives something a few real seconds fails
+# here, on the pull request that adds it, instead of once in a while on others.
+name: Changed tests under stalls
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tests/**/test_*.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stalls-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  stalls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TR_ENVIRONMENT: test
+    steps:
+      # The pull request's merge commit; its first parent is the base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Sync
+        run: uv sync --frozen
+      # One round freezes a test that waits two seconds about twice in three times.
+      - name: Run the changed tests three times, freezing them often
+        run: |
+          for round in 1 2 3; do
+            uv run python scripts/ci/stalls.py --every 2 --seed "${{ github.run_number }}${round}" \
+              --changed-since HEAD^1
+          done
