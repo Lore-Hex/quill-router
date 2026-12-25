@@ -659,7 +659,8 @@ def test_settle_worker_follows_router_rollout_and_uses_the_regional_hold() -> No
         "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "",
         "TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES": "45819281-0ce9-4811-a0cd-c660ab3a116d",
         "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES":
-            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8",
+            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,"
+            "162e441a-5d13-414f-92bd-7c6cd805faa3",
     }
     for pin, value in expected.items():
         # Exactly one literal assignment per pin; no caller inheritance or later override.

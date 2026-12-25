@@ -91,15 +91,18 @@ def test_all_mode_empties_the_pilot_set_and_the_include_list_keeps_its_own() -> 
     assert 'TR_FASTPATH_PILOT_WORKSPACES=""' in LISTS.read_text().splitlines()
     include = values["TR_FASTPATH_ENABLER_INCLUDE"].split(",")
     exclude = values["TR_FASTPATH_PILOT_EXCLUDE"].split(",")
-    assert len(include) == len(set(include)) == 3 and all(include)
+    assert len(include) == len(set(include)) == 4 and all(include)
     assert len(exclude) == len(set(exclude)) and all(exclude)
     # Each probe's workspace by name: one dropped is one all mode covers. A
     # superset passes, so stopping a workspace here needs no edit to this test.
     assert set(exclude) >= {
         "91d7810e-93b2-4c37-b1bd-ba9227585416",  # the Stage D probe's
         "d385c399-b245-4147-a528-0a4f6f170c71",  # the synthetic monitor's
-        "162e441a-5d13-414f-92bd-7c6cd805faa3",  # the async settle pilot probe's
     }
+    # The async settle pilot's probe stopped; its workspace is a test workspace
+    # whose batches the fast path takes, by the include list (its tier rests on
+    # an identity bypass, which only that list lets through).
+    assert "162e441a-5d13-414f-92bd-7c6cd805faa3" in include
     assert not set(include) & set(exclude)
     # A literal of its own: no reference left to a list WS2 emptied.
     assert not any(REFERENCE.fullmatch(line) for line in LISTS.read_text().splitlines())
