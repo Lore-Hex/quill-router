@@ -142,6 +142,22 @@ def test_the_reserved_repair_marks_with_the_holds_that_are_open(credits: int, in
     assert (rows[(WS, 0)]["reserved"], rows[(WS, 0)]["in_debt"]) == (400_000, in_debt)
 
 
+@pytest.mark.parametrize(("planned", "written", "in_debt"), [(1, 0, False), (0, 1, True)])
+def test_the_reserved_repair_marks_with_the_holds_at_the_write(
+    planned: int, written: int, in_debt: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hold let go after the plan, and one that came."""
+    store, db, rows = _store()
+    rows[(WS, 0)].update(total_credits=0, in_debt=not in_debt)
+    hold = db.reservations["r2"] = {
+        "reservation_id": "r2", "workspace_id": WS, "ws_shard": 0, "settled": False,
+        "settled_usage_type": None, "actual_micro": None, "credit_reserved_micro": planned}
+    _before_the_write(store, monkeypatch, lambda: hold.update(credit_reserved_micro=written))
+    result = repair_typed_reserved(store, WS, apply=True)
+    assert result.applied, result.reasons
+    assert (rows[(WS, 0)]["reserved"], rows[(WS, 0)]["in_debt"]) == (written, in_debt)
+
+
 @pytest.mark.parametrize(("repair", "column", "planned", "written", "in_debt"), [
     # A payment, and one taken back.
     pytest.param(repair_typed_reserved, "total_credits", -1, 0, False, id="reserved, paid"),
