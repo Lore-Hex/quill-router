@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from trusted_router.storage_gcp_counters import credit_shard_count, key_usage_shard_count
+from trusted_router.storage_gcp_credit_debt import CreditRowsIncomplete, read_credit_rows
 from trusted_router.storage_models import (
     ApiKey,
     CreditAccount,
@@ -545,6 +546,20 @@ class RepairResult:
     keys_repaired: int = 0
 
 
+def _one_credit_row(reader: Any, param_types: Any, workspace_id: str) -> bool:
+    """Whether shard 0 is the workspace's only credit row in the table itself.
+
+    The configured shard count can say one where the table has more. These
+    repairs write shard 0 alone, with a mark taken from it alone, so another row
+    would keep its own mark and its share of the sum (section 4.7).
+    """
+    try:
+        read_credit_rows(reader, param_types, workspace_id, shard_count=1)
+    except CreditRowsIncomplete:
+        return False
+    return True
+
+
 def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False) -> RepairResult:
     """Set typed `reserved` = SUM(open typed holds) for an already-typed PAUSED
     workspace (credit + every key). Read-only when apply=False (reports the before/
@@ -586,6 +601,7 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
         cb = list(snap.execute_sql(
             credit_row_sql, params={"pk": workspace_id}, param_types={"pk": pt.STRING},
         ))
+        one_row = _one_credit_row(snap, pt, workspace_id)
         open_credit = list(snap.execute_sql(
             open_credit_sql, params={"ws": workspace_id}, param_types={"ws": pt.STRING},
         ))[0][0]
@@ -614,6 +630,8 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
         res.reasons.append("API-key usage is sharded — consolidate before shard-zero repair")
     if not cb:
         res.reasons.append("no typed credit row")
+    elif not one_row:
+        res.reasons.append("credit rows beside shard 0: consolidate before shard-zero repair")
     if int(nonzero_shard) != 0:
         res.reasons.append(f"{nonzero_shard} open holds on a nonzero shard — sharded ws not handled")
     res.ready = not res.reasons
@@ -634,6 +652,8 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
             return None
         credit = store._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
         if credit is not None and credit_shard_count(credit) != 1:
+            return None
+        if not _one_credit_row(transaction, pt, workspace_id):
             return None
         if int(list(transaction.execute_sql(
             nonzero_shard_sql, params={"ws": workspace_id}, param_types={"ws": pt.STRING},
@@ -692,7 +712,7 @@ def repair_typed_reserved(store: Any, workspace_id: str, *, apply: bool = False)
     if result is None:
         res.ready = False
         res.reasons.append(
-            "aborted: not paused / nonzero shard / a lease granted / a typed row was "
+            "aborted: not paused / nonzero shard / another credit row / a lease granted / a typed row was "
             "missing (key deleted?)"
         )
         return res
@@ -770,6 +790,7 @@ def repair_typed_usage(
         usage_row = list(snap.execute_sql(
             usage_row_sql, params={"pk": workspace_id}, param_types={"pk": pt.STRING},
         ))
+        one_row = _one_credit_row(snap, pt, workspace_id)
         open_holds = list(snap.execute_sql(
             open_holds_sql, params=ws_param, param_types=ws_type,
         ))[0][0]
@@ -801,6 +822,8 @@ def repair_typed_usage(
         res.reasons.append("credit ledger is sharded — consolidate before shard-zero repair")
     if not usage_row:
         res.reasons.append("no typed credit row")
+    elif not one_row:
+        res.reasons.append("credit rows beside shard 0: consolidate before shard-zero repair")
     if int(open_holds) != 0:
         res.reasons.append(
             f"{open_holds} holds still open — drain them first, or their actuals "
@@ -875,6 +898,8 @@ def repair_typed_usage(
         credit = store._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
         if credit is not None and credit_shard_count(credit) != 1:
             return None
+        if not _one_credit_row(transaction, pt, workspace_id):
+            return None
         if int(list(transaction.execute_sql(
             open_holds_sql, params=ws_param, param_types=ws_type,
         ))[0][0]) != 0:
@@ -936,7 +961,7 @@ def repair_typed_usage(
     if result is None:
         res.ready = False
         res.reasons.append(
-            "aborted: not paused / sharded / a hold opened / a lease booked / typed row "
+            "aborted: not paused / sharded / another credit row / a hold opened / a lease booked / typed row "
             "missing / baseline gone / the ledger moved between plan and write"
         )
         return res
