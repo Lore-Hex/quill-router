@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-25T19:45:27Z",
+  "generated_at": "2026-12-25T20:46:32Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 33,
+  "model_count": 35,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -1035,6 +1035,50 @@
       "output_token_price_per_m": 122300,
       "cached_input_token_price_per_m": 3060,
       "routable": true
+    },
+    {
+      "display_name": "moonshotai/Kimi-K3.1-Pro",
+      "title": "moonshotai/Kimi-K3.1-Pro-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/Kimi-K3.1-Pro-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "tencent/Hy4.1-Flash",
+      "title": "tencent/Hy4.1-Flash-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tencent/hy4.1-flash",
+      "upstream_id": "tencent/Hy4.1-Flash-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 56000,
+      "output_token_price_per_m": 225000,
+      "cached_input_token_price_per_m": 2800
     }
   ]
 }
