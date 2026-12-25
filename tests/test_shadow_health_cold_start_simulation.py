@@ -578,8 +578,8 @@ class HostProbe:
         self.process = subprocess.Popen(  # noqa: S603 - this interpreter and a fixed script
             [sys.executable, "-I", "-c", HOST_PROBE], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
-            # Hang guard on its start, which ends when it prints.
-            assert select.select([self.process.stdout], [], [], 30)[0], "the host probe did not start"
+            # It ends when the probe prints.
+            assert select.select([self.process.stdout], [], [], HANG)[0], "the host probe did not start"
             assert self.process.stdout.readline() == "sampling\n"
         except BaseException:
             self.close()

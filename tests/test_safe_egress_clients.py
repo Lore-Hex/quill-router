@@ -28,6 +28,7 @@ from trusted_router.byok_crypto import encrypt_control_secret
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services import broadcast as broadcast_service
+from trusted_router.services import broadcast_adapters
 from trusted_router.services.broadcast_adapters import (
     _validate_http_endpoint,
     adapter_for,
@@ -442,6 +443,17 @@ async def test_connection_test_cannot_reach_an_internal_listener_in_production(
     )
     adapter = adapter_for(kind)
     assert adapter is not None
+
+    # The adapter's own clients, with more time for the server of this process.
+    def patient(build: Callable[..., Any]) -> Callable[..., Any]:
+        def client(*, timeout: float, **options: Any) -> Any:
+            assert timeout == 5
+            return build(timeout=HANG, **options)
+
+        return client
+
+    for name in ("public_egress_client", "public_egress_async_client"):
+        monkeypatch.setattr(broadcast_adapters, name, patient(getattr(broadcast_adapters, name)))
 
     # Control: in the test environment the loopback collector answers.
     ok, message = await broadcast_service.test_destination(destination, local)

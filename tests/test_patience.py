@@ -6,33 +6,35 @@ import contextlib
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import pytest
 
 from tests.patience import HANG, no_waiting
 
 
-def _join_a_running_thread() -> None:
+@pytest.fixture
+def running() -> Iterator[threading.Thread]:
     done = threading.Event()
-    thread = threading.Thread(target=done.wait)
+    thread = threading.Thread(target=done.wait, daemon=True)
     thread.start()
-    try:
-        thread.join(HANG)
-    finally:
-        done.set()
+    yield thread
+    done.set()
+    thread.join(HANG)
 
 
 @pytest.mark.parametrize("wait", [
-    lambda: time.sleep(0), lambda: threading.Event().wait(0), lambda: queue.Queue().get(timeout=HANG),
-    _join_a_running_thread,
+    lambda _: time.sleep(0), lambda _: threading.Event().wait(0), lambda _: queue.Queue().get(timeout=HANG),
+    lambda running: running.join(HANG),
 ])
 @pytest.mark.parametrize("swallowed", [False, True])
-def test_a_wait_is_refused_also_when_the_code_swallows_the_error(wait: Callable[[], object], swallowed: bool) -> None:
+def test_a_wait_is_refused_also_when_the_code_swallows_the_error(
+    running: threading.Thread, wait: Callable[[threading.Thread], object], swallowed: bool,
+) -> None:
     with pytest.raises(AssertionError, match="^it waited: (sleep|wait|join)"):
         with no_waiting():
             with contextlib.suppress(Exception) if swallowed else contextlib.nullcontext():
-                wait()
+                wait(running)
 
 
 def test_other_threads_may_wait_and_everything_is_put_back() -> None:

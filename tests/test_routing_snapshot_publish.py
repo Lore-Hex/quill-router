@@ -28,7 +28,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from trusted_router import catalog_registry
 from trusted_router.config import Settings
 from trusted_router.detached_jws import TrustedKey, b64encode
@@ -646,7 +646,7 @@ def test_no_secret_appears_in_responses_or_logs(key, caplog: pytest.LogCaptureFi
 # --- the compile's cost ------------------------------------------------------------------------
 
 
-def test_the_live_compile_runs_in_a_worker_within_budget(key) -> None:
+def test_the_live_compile_runs_in_a_worker_within_budget(key, monkeypatch) -> None:
     """The live catalog compiles as of the window's start in a worker process:
     lazily under the publisher's lock, in the threadpool worker of a sync route,
     never on the event loop, once a window, with its CPU outside this process."""
@@ -671,7 +671,12 @@ def test_the_live_compile_runs_in_a_worker_within_budget(key) -> None:
     assert worker_cpu < 120
     # The compile's CPU is the worker's; this process parses, checks and signs.
     assert own_cpu < worker_cpu, (own_cpu, worker_cpu)
-    assert publisher.current() is publication and publisher.compiles == 1
+    # From then on it hands out what it has: no lock, no wait, no other work.
+    monkeypatch.setattr(publisher, "_lock", None)
+    monkeypatch.setattr(publisher, "_current_locked", None)
+    with no_waiting():
+        assert publisher.current() is publication
+    assert publisher.compiles == 1
 
 
 def test_the_publisher_module_holds_no_settings_knob_for_the_window() -> None:

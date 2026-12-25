@@ -141,6 +141,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "report.xml"
             command = [sys.executable, "-m", "pytest", "-q", "-n", "4", "--dist", "loadgroup", "-rf",
+                       "--timeout=0",  # which counts the time frozen too
                        f"--junitxml={report}", *files]
             print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
             status = run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)

@@ -30,6 +30,17 @@ jobs:
       - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
+      # For test_no_sentry_in_enclave_code, as in ci.yml.
+      - name: Check out enclave source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: Lore-Hex/quill-cloud-proxy
+          ref: main
+          path: .security/quill-cloud-proxy
+          sparse-checkout: enclave-go
+          persist-credentials: false
+      - name: Name the enclave source
+        run: echo "TR_ENCLAVE_SOURCE_ROOT=$GITHUB_WORKSPACE/.security/quill-cloud-proxy/enclave-go" >> "$GITHUB_ENV"
       # One round freezes a test that waits two seconds about twice in three
       # times. When many files changed, each round takes another twelve. A round
       # ends after 12 minutes: the slowest files would take hours like this.

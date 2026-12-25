@@ -30,10 +30,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MINUTE = 60
 WAITS = frozenset({
     "Barrier", "HTTPConnection", "acquire", "as_completed", "communicate", "connect", "create_connection",
-    "exception", "get", "join", "result", "run", "settimeout", "timeout", "wait", "wait_for",
+    "exception", "get", "join", "result", "run", "select", "settimeout", "timeout", "wait", "wait_for",
 })
 # Where the limit is, for the calls that take it without a name.
-POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1}
+POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1, "acquire": 1, "select": 3}
 # These hand a function, and its limit, to somebody else who calls it.
 HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
 WAITER = re.compile(r"(?:^|_)wait(?:_|$)|^_\w*_timeout$")
@@ -87,7 +87,7 @@ ALLOWED: dict[str, int] = {
     "tests/test_sealed_budget.py": 2,
     "tests/test_shadow_attachment_deadline.py": 2,
     "tests/test_shadow_health_cold_start_simulation.py": 6,
-    "tests/test_shadow_observation_harness_r12.py": 5,
+    "tests/test_shadow_observation_harness_r12.py": 4,
     "tests/test_shadow_owner_resources.py": 2,
     "tests/test_speculation_shadow.py": 2,
     "tests/test_storage_gcp_transport_watch.py": 2,
@@ -188,6 +188,8 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("await asyncio.sleep(pause)", "sleep"),
     ("assert done.wait(5)", "short limit"),
     ("assert done.wait(timeout=2.5)", "short limit"),
+    ("assert lock.acquire(True, 5)", "short limit"),
+    ("ready, _, _ = select.select([pipe], [], [], 5)", "short limit"),
     ("await asyncio.wait_for(task, 3)", "short limit"),
     ("await asyncio.to_thread(done.wait, 5)", "short limit"),
     ("await asyncio.to_thread(answers.get, timeout=30)", "short limit"),
@@ -214,6 +216,7 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
 @pytest.mark.parametrize("line", [
     "await asyncio.sleep(0)",
     "assert done.wait(HANG)",
+    "ready, _, _ = select.select([pipe], [], [], 0)",
     "thread.join(timeout=HANG)",
     "until(done.is_set)",
     "assert clock.now - started == 5",

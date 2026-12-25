@@ -146,7 +146,7 @@ class SocketPairListener:
 def test_pending_gate_buffers_request_until_after_client_death(deliver):
     client, downstream = socket.socketpair()
     server, upstream_socket = socket.socketpair()
-    gate = CommitGate("127.0.0.1:1", timeout=6, listener=SocketPairListener(downstream),
+    gate = CommitGate("127.0.0.1:1", drain=HANG, listener=SocketPairListener(downstream),
         connect=lambda *args, **kwargs: upstream_socket)
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     def frame(kind, flags, data):
@@ -177,8 +177,15 @@ def test_pending_gate_buffers_request_until_after_client_death(deliver):
 
 
 def test_pending_gate_has_hard_deadline():
-    gate = CommitGate("127.0.0.1:1", timeout=.01, listener=SocketPairListener())
+    now, waits = [100.], []
+    class NobodyCalls(SocketPairListener):
+        def accept(self):
+            waits.append(self.timeout)
+            now[0] += self.timeout
+            raise TimeoutError
+    gate = CommitGate("127.0.0.1:1", timeout=6, listener=NobodyCalls(), clock=lambda: now[0])
     gate.thread.join(timeout=HANG)
+    assert waits == [2, 2, 2]
     with pytest.raises(AssertionError, match="gate accept deadline"):
         gate.close()
 

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, until
 from tests.shadow_observation_diagnostics import NativeLiveness
 from tests.shadow_observation_fixtures import (
     NATIVE_RPC_SECONDS,
@@ -169,7 +169,7 @@ def test_complete_http2_continuation_and_fake_store(deliver):
             chunk = upstream_socket.recv(size)
             drained.extend(chunk)
             return chunk
-    gate = CommitGate("127.0.0.1:1", timeout=3, listener=SocketPairListener(downstream),
+    gate = CommitGate("127.0.0.1:1", drain=HANG, listener=SocketPairListener(downstream),
                       connect=lambda *a, **kw: ObservedUpstream())
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     settings = frame(4, 0, 0, b"")
@@ -180,7 +180,7 @@ def test_complete_http2_continuation_and_fake_store(deliver):
     received = bytearray()
     def fake_server():
         with server:
-            server.settimeout(2)
+            server.settimeout(HANG)
             while chunk := server.recv(65536):
                 received.extend(chunk)
                 if received == preface+settings:
@@ -218,20 +218,52 @@ def test_complete_http2_continuation_and_fake_store(deliver):
     svc.evidence_executor.shutdown(wait=True)
 
 
-def test_gate_forwarding_and_orderly_drain_have_hard_deadlines():
-    for finish in (False, True):
-        client, downstream = socket.socketpair()
-        server, upstream = socket.socketpair()
-        gate = CommitGate("127.0.0.1:1", timeout=.1, listener=SocketPairListener(downstream),
-                          connect=lambda *a, _upstream=upstream, **kw: _upstream)
-        with client, server:
-            if finish:
-                gate.close()  # Server deliberately never replies/closes.
-            else:
-                gate.thread.join(timeout=HANG)
-                with pytest.raises(AssertionError, match="gate forwarding deadline"):
-                    gate.close()
-        assert not gate.thread.is_alive()
+class TimedUpstream(socket.socket):
+    """Notes how long it was asked to wait, and waits no longer than it must."""
+    def settimeout(self, timeout):
+        self.asked = timeout
+        super().settimeout(min(timeout, .01))
+
+
+@contextmanager
+def forwarding_gate(now):
+    client, downstream = socket.socketpair()
+    server, upstream = socket.socketpair()
+    timed = TimedUpstream(fileno=upstream.detach())
+    connected, reads = threading.Event(), []
+    def connect(address, timeout):
+        assert timeout == 2
+        connected.set()
+        return timed
+    def clock():
+        reads.append(now[0])
+        return now[0]
+    gate = CommitGate("127.0.0.1:1", timeout=3, listener=SocketPairListener(downstream),
+                      connect=connect, clock=clock)
+    with client, server:
+        assert connected.wait(HANG)
+        yield gate, timed, reads
+
+
+def test_gate_forwarding_has_a_hard_deadline():
+    now = [100.]
+    with forwarding_gate(now) as (gate, _, reads):
+        now[0] = 102.99
+        until(lambda: reads.count(102.99) > 3 or not gate.thread.is_alive())
+        assert gate.thread.is_alive()
+        now[0] = 103.
+        gate.thread.join(timeout=HANG)
+        with pytest.raises(AssertionError, match="gate forwarding deadline"):
+            gate.close()
+
+
+@pytest.mark.parametrize(("closed_at", "drain"), [(100., .5), (102.75, .25)])
+def test_gate_drains_for_half_a_second_and_never_past_its_deadline(closed_at, drain):
+    now = [100.]
+    with forwarding_gate(now) as (gate, timed, _):
+        now[0] = closed_at
+        gate.close()  # Server deliberately never replies/closes.
+        assert timed.asked == drain
 
 
 def test_connection_refused_probe_uses_one_second_timeout(monkeypatch):

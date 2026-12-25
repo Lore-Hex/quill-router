@@ -90,20 +90,34 @@ def test_pytest_itself_says_what_passes(repo, monkeypatch, capfd, test: str, sta
 @pytest.mark.parametrize(("before", "status"), [("assert True", 0), ("assert False", 1)])
 def test_a_round_out_of_time_fails_only_for_what_failed(repo, monkeypatch, capfd, before: str, status: int) -> None:
     (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "tests" / "conftest.py").write_text("""
+import pathlib, pytest
+
+def pytest_configure(config):
+    config.pluginmanager.register(Reported(hasattr(config, "workerinput")))
+
+class Reported:
+    def __init__(self, worker):
+        self.worker = worker
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_logreport(self, report):
+        if not self.worker and report.when == "teardown" and "test_first" in report.nodeid:
+            pathlib.Path("reported").touch()
+""")
     commit(repo, {"tests/test_new.py": f"""
-import pathlib, time
+import time
 
 def test_first() -> None:
     {before}
 
 def test_too_long() -> None:
-    pathlib.Path("reached").touch()
     while True:
         time.sleep(0.01)
 """}, {"tests/test_old.py": 2})
     monkeypatch.chdir(repo)
-    # Its hour is over when the second test runs.
-    clock = SimpleNamespace(monotonic=lambda: 3600.0 * (repo / "reached").exists(), sleep=time.sleep)
+    # Its hour is over once pytest has the first test's result. The second never ends.
+    clock = SimpleNamespace(monotonic=lambda: 3600.0 * (repo / "reported").exists(), sleep=time.sleep)
     monkeypatch.setattr(stalls, "time", clock)
     monkeypatch.setattr("sys.argv", ["stalls.py", "--every", "0.2", "--stall", "0", "--minutes", "60",
                                      "--seed", "1", "--changed-since", "HEAD^"])
