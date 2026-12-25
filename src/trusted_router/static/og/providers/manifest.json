@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 5,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -910,10 +910,10 @@
   },
   "sambanova": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "SambaNova",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "sambanova"
   },

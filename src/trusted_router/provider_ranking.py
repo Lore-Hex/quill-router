@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import math
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
+
+from trusted_router import refreshed_data
 
 UNKNOWN_RANK = 1_000
 MAX_AGE = timedelta(days=14)
@@ -72,7 +73,7 @@ def validate_snapshot(payload: Any) -> tuple[datetime, dict[str, dict[str, int]]
 
 
 def _load() -> tuple[datetime, dict[str, dict[str, int]]]:
-    path = Path(__file__).with_name("data") / "provider_routing_evidence.json"
+    path = refreshed_data.DIRECTORY / "provider_routing_evidence.json"
     return validate_snapshot(json.loads(path.read_text()))
 
 

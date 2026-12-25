@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -32,6 +31,7 @@ from scripts.pricing.catalog_pages import lists_endpoint
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD, VOXTRAL_ID, token_prices
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     DEEPSEEK_FLASH_1214,
     TINFOIL_DECISIONS,
@@ -41,14 +41,7 @@ from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "tinfoil"
 URL = "https://inference.tinfoil.sh/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "tinfoil.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "tinfoil.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-flash",

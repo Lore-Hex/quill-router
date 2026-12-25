@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,14 +11,13 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "decart"
 BASE_URL = "https://api.decart.ai"
 URL = "https://docs.platform.decart.ai/getting-started/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/decart.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "decart.json"
 IMAGE_MODEL_ID = "decart/lucy-image-2"
 IMAGE_UPSTREAM_ID = "lucy-image-2"
 VIDEO_MODELS: dict[str, tuple[str, str, tuple[str, ...]]] = {

@@ -8,8 +8,8 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 
+from trusted_router import refreshed_data
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import DEEPINFRA_VOXTRAL_NATIVE
 
@@ -91,7 +91,7 @@ class TranscriptionModel:
         return "$" + self.pricing["input_audio_minute"] + "/audio minute"
 
 
-_PRICES = json.loads((Path(__file__).parent / "data/transcription_pricing.json").read_text())
+_PRICES = json.loads((refreshed_data.DIRECTORY / "transcription_pricing.json").read_text())
 if _PRICES["unit"] != "microdollars":
     raise ValueError("Invalid transcription price unit")
 

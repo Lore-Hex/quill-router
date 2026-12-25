@@ -323,6 +323,18 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                     old = "wallet_email_form" if method == "GET" else "wallet_email_submit"
                     routes.append([prefix + path, [method], f"register_wallet_oauth_routes.<locals>.{old}"])
     routes.sort()
+    # Account for exactly the sign-in pages for a coding agent's key (on the
+    # sign-in surfaces) and the page that tells agents about them.
+    for prefix in ("", "/v1"):
+        for path, handler in (("/auth/agent", "agent_authorize_page"), ("/auth/agent/done", "agent_authorize_done")):
+            agent_route = [prefix + path, ["GET"], f"register_oauth_key_routes.<locals>.{handler}"]
+            assert routes.count(agent_route) == int(wallet_email_verify)
+            if wallet_email_verify:
+                routes.remove(agent_route)
+    agent_guide = ["/auth.md", ["GET", "HEAD"], "register_public_routes.<locals>.agent_auth_markdown"]
+    assert routes.count(agent_guide) == int(byok_docs)
+    if byok_docs:
+        routes.remove(agent_guide)
     # Account for exactly the new guarded console POST, only on console surfaces.
     # All other routes, lifecycle hooks and state remain pinned to the baseline.
     management_route = ["/console/api-keys/management", ["POST"],

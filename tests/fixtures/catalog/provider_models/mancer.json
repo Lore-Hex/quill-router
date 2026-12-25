@@ -1,0 +1,223 @@
+{
+  "provider": "mancer",
+  "models": [
+    {
+      "display_name": "DeepSeek V4 Flash",
+      "title": "deepseek-v4-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash",
+      "upstream_id": "deepseek-v4-flash",
+      "routable": true,
+      "input_token_price_per_m": 319360,
+      "output_token_price_per_m": 1197600
+    },
+    {
+      "display_name": "DeepSeek V4 Flash 0731",
+      "title": "deepseek-v4-flash-0731",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash-0731",
+      "upstream_id": "deepseek-v4-flash-0731",
+      "routable": true,
+      "input_token_price_per_m": 319360,
+      "output_token_price_per_m": 1197600
+    },
+    {
+      "display_name": "Gemma 4 31B Instruct",
+      "title": "gemma-4-31b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "gemma-4-31b-it",
+      "routable": false,
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-09-14",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "MythoMax",
+      "title": "mythomax",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "gryphe/mythomax-l2-13b",
+      "upstream_id": "mythomax",
+      "routable": true,
+      "input_token_price_per_m": 479040,
+      "output_token_price_per_m": 798400,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-22T20:58:16Z"
+    },
+    {
+      "display_name": "GPT OSS 120B",
+      "title": "gpt-oss-120b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "gpt-oss-120b",
+      "routable": true,
+      "input_token_price_per_m": 199600,
+      "output_token_price_per_m": 798400
+    },
+    {
+      "display_name": "ReMM-SLerp",
+      "title": "remm-slerp",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "undi95/remm-slerp-l2-13b",
+      "upstream_id": "remm-slerp",
+      "routable": true,
+      "input_token_price_per_m": 479040,
+      "output_token_price_per_m": 798400
+    },
+    {
+      "display_name": "GLM 4.7",
+      "title": "glm-4.7",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-4.7",
+      "upstream_id": "glm-4.7",
+      "routable": true,
+      "input_token_price_per_m": 1197600,
+      "output_token_price_per_m": 3992000
+    },
+    {
+      "display_name": "Magnum 72B v4",
+      "title": "magnum-72b-v4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthracite-org/magnum-v4-72b",
+      "upstream_id": "magnum-72b-v4",
+      "context_length": 32768,
+      "max_output_tokens": 4096,
+      "routable": true,
+      "input_token_price_per_m": 3992000,
+      "output_token_price_per_m": 7984000
+    },
+    {
+      "display_name": "Weaver Alpha",
+      "title": "weaver-alpha",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mancer/weaver-alpha",
+      "upstream_id": "weaver-alpha",
+      "context_length": 8000,
+      "max_output_tokens": 6000,
+      "routable": true,
+      "input_token_price_per_m": 479040,
+      "output_token_price_per_m": 798400,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-22T14:46:58Z"
+    },
+    {
+      "display_name": "DansPE v1.3.0 24B",
+      "title": "dans-pe-1.3-24b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "pocketdoc/dans-personalityengine-v1.3.0-24b",
+      "upstream_id": "dans-pe-1.3-24b",
+      "context_length": 32768,
+      "max_output_tokens": 8192,
+      "routable": true,
+      "input_token_price_per_m": 399200,
+      "output_token_price_per_m": 1996000,
+      "cached_input_token_price_per_m": 199600
+    }
+  ],
+  "source": "https://mancer.tech/oai/v1/models",
+  "pricing_source": "https://mancer.tech/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 10
+}

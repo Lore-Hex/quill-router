@@ -7,7 +7,6 @@ import json
 import os
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,6 +14,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
+from trusted_router import refreshed_data
 
 SLUG = "bfl"
 OPENAPI_URL = "https://api.bfl.ai/openapi.json"
@@ -55,9 +55,7 @@ _OTHER_CARD_TITLE = re.compile(
     r"(FLUX(?! 3\.1 Image(?! Fast\b))[ .][\w.\[\] ]+?)(?:" + _BADGE + ")?", re.IGNORECASE
 )
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "bfl.json"
 MODELS = {
     "FLUX.2 [klein] 4B": ("black-forest-labs/flux-2-klein-4b", "flux-2-klein-4b"),
     "FLUX.2 [klein] 9B": ("black-forest-labs/flux-2-klein-9b", "flux-2-klein-9b"),

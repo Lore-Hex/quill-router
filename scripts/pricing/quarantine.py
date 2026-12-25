@@ -78,6 +78,7 @@ Usage:
   python -m scripts.pricing.quarantine diagnose --baseline DIR --failures DIR \
       --state STATE --out STATE --ci-run ID --spike-holds RECORD
   python -m scripts.pricing.quarantine failures-from-log LOG OUT
+  python -m scripts.pricing.quarantine shards-without-record DIR < failed job names
   python -m scripts.pricing.quarantine reproduce --repo OWNER/NAME --ci-run ID --sha SHA
 """
 
@@ -116,7 +117,9 @@ PROBE_TIMEOUT_SECONDS = 600
 # Environment the local probes keep. The refresh job's environment holds
 # every provider credential; the probes need none of it.
 PROBE_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR")
-PROBE_MARKERS = "not provider_health and not proof_oracle"
+# Only a test of today's prices can blame a provider: every other test reads
+# the frozen catalog (tests/frozen_catalog.py), which no refresh changes.
+PROBE_MARKERS = "live_catalog"
 # A refresh re-checks at most this many entries (one local pytest run each),
 # within RECHECK_BUDGET_SECONDS in all; the rest stay held until they expire,
 # as before.
@@ -475,13 +478,40 @@ def failed_tests(failures_dir: Path) -> tuple[list[str], list[str]]:
 # timestamp, tab-separated; pytest's short summary then reads
 # "FAILED <node id> - <message>" or "ERROR <node id or path> - <message>".
 _LOG_LINE_PREFIX = re.compile(r"^([^\t]*)\t[^\t]*\t\S*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ")
-# Only the shards whose records the artifacts carry (ci.yml "test" and
-# "test-heavy"): another job's environment (post-cutover clock, emulator) is
-# not what the diagnosis reproduces.
-_SHARD_JOB = re.compile(r"^test(?:-heavy)? \(\d+\)$")
+# Only the shards whose records the artifacts carry (ci.yml "test",
+# "test-heavy" and "live-catalog"): another job's environment (post-cutover
+# clock, emulator) is not what the diagnosis reproduces.
+_SHARD_JOB = re.compile(r"^(?:test(?:-heavy)?|live-catalog) \(\d+\)$")
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (tests/\S.*?)(?: - .*)?$")
 _FAILED_TEST = re.compile(r"^tests/[\w./-]+\.py::.+$")
 _FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
+
+
+def shards_without_record(failed_jobs: Iterable[str], records: Path) -> list[str]:
+    """Failed shards with no record of a failure among the downloads: one
+    upload can fail while the others arrive. On a commit that changes only data
+    live-catalog runs under the name "test (N)"; when it runs under its own,
+    a "test (N)" that failed left a record of its own."""
+    def names_a_failure(path: Path) -> bool:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            return bool(record["failed"] or record["collection_errors"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    failed_jobs = list(failed_jobs)
+    alone = not any(job.startswith("live-catalog (") for job in failed_jobs)
+    missing = []
+    for job in failed_jobs:
+        shard = _SHARD_JOB.match(job)
+        if shard is None:
+            continue
+        number = job[job.index("(") + 1:-1]
+        names = {"test-heavy": (f"test-failures-heavy-{number}",), "live-catalog": (f"live-failures-{number}",)}.get(
+            job[:job.index(" ")], (f"test-failures-{number}", *([f"live-failures-{number}"] if alone else [])))
+        if not any(names_a_failure(path) for name in names for path in records.rglob(f"{name}/failures.json")):
+            missing.append(job)
+    return missing
 
 
 def failures_from_log(text: str) -> dict[str, list[str]]:
@@ -820,6 +850,7 @@ def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeRu
     """The tests run on the working tree, offline and without secrets; None
     when they did not finish within TIMEOUT seconds."""
     env = {name: os.environ[name] for name in PROBE_ENV_KEEP if name in os.environ}
+    env["TR_TEST_CATALOG"] = "live"
     env["TR_STORAGE_BACKEND"] = "memory"
     # A fresh home and gcloud configuration: the refresh job's gcloud login
     # and any credential file in the real home stay out of reach. uv keeps
@@ -1100,6 +1131,9 @@ def main(argv: list[str] | None = None) -> int:
                               help="write the failure record pytest's summary in a CI log implies")
     from_log.add_argument("log", type=Path, help="output of gh run view --log-failed")
     from_log.add_argument("out", type=Path, help="failures.json to write")
+    unrecorded = sub.add_parser("shards-without-record",
+                                help="print the failed shards, from job names on stdin, whose record is not in DIR")
+    unrecorded.add_argument("records", type=Path)
     again = sub.add_parser("reproduce", help="exit 0 only if a CI run's failed tests fail again offline")
     again.add_argument("--repo", required=True)
     again.add_argument("--ci-run", required=True)
@@ -1114,6 +1148,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - any error reruns the failed jobs as before
             print(f"Could not reproduce ci run {args.ci_run}: {type(exc).__name__}: {exc}")
             return NOT_CHECKED
+
+    if args.command == "shards-without-record":
+        for job in shards_without_record(sys.stdin.read().splitlines(), args.records):
+            print(job)
+        return 0
 
     if args.command == "failures-from-log":
         record = failures_from_log(args.log.read_text(encoding="utf-8", errors="replace"))
@@ -1167,4 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from trusted_router import refreshed_data
+
+    refreshed_data.require_checkout_of(__file__)
     sys.exit(main())

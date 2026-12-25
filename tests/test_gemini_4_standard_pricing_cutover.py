@@ -22,10 +22,10 @@ from pathlib import Path
 import pytest
 
 from scripts.check_price_spike import route_provider, spiking_providers
-from trusted_router import pricing_approvals
+from trusted_router import pricing_approvals, refreshed_data
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
-DATA = Path(__file__).resolve().parents[1] / "src/trusted_router/data"
+DATA = refreshed_data.DIRECTORY
 SNAPSHOT_TAGS = {"google-ai-studio": "google-ai-studio", "google-vertex": "google-vertex/global"}
 GOOGLE_PROVIDERS = tuple(SNAPSHOT_TAGS)
 MODELS = ("google/gemini-4-argon", "google/gemini-4-carbon")

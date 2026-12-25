@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ProviderPricingResult, fetch_provider
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router import refreshed_data
 
 SLUG = "mistral"
 URL = "https://docs.mistral.ai/inference/pricing"
 MODELS_URL = "https://api.mistral.ai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "mistral.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "mistral.json"
 EXPECTED_MODELS = ["mistralai/mistral-small-2603"]
 _NATIVE_TO_MODEL_ID = {
     "zai-glm-5-4": "z-ai/glm-5.4",

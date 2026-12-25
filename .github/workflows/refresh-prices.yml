@@ -554,9 +554,6 @@ jobs:
       - name: Record model route changes and upcoming schedules
         run: uv run python scripts/update_model_changes.py
 
-      - name: Refresh model alias parity vectors
-        run: uv run python scripts/fastpath/model_alias_vectors.py
-
       - name: Refresh measured provider routing evidence
         id: routing_evidence
         # Keep routing evidence fresh without inventing scores for new hosts.
@@ -603,13 +600,11 @@ jobs:
       # exact generated SHA and publishes only after that run succeeds. ci.yml
       # classifies the commit by its changed paths: a commit that touches only
       # catalog data files runs lint (ruff/mypy/model-changes check), the
-      # production import, every default and post-cutover test shard and the
-      # browser smoke, and skips the jobs that read none of those files
-      # (proof-oracle, fastpath, proofs, spanner conformance, frontend, BYOK
-      # format diff, coverage floor); a commit that also touches a self-healed
-      # parser or the fastpath alias vectors runs every job whose inputs it
-      # changed (scope=paths: ci.yml's path-scoped jobs, commit_scope.py),
-      # the post-cutover suite always. Its `CI` summary job sets the run's
+      # production import and the tests marked live_catalog, and skips every
+      # suite that reads none of those files (the rest of the tests read the
+      # frozen copy in tests/fixtures/catalog); a commit that also touches a
+      # self-healed parser runs every job whose inputs it changed (scope=paths:
+      # ci.yml's path-scoped jobs, commit_scope.py). Its `CI` summary job sets the run's
       # conclusion. A local ruff/mypy/pytest
       # pass duplicated a subset of that run and added ~2 h, during which main
       # usually moved and the validated snapshot was discarded unpublished.
@@ -633,7 +628,6 @@ jobs:
             src/trusted_router/data/model_changes.jsonl \
             src/trusted_router/data/model_changes_state.json \
             src/trusted_router/static/og/providers/ \
-            fastpath/testdata/model_alias_vectors_v1.json \
             scripts/pricing/parsers/
 
           if git diff --cached --quiet; then
@@ -730,19 +724,20 @@ jobs:
           #      and the model-change record holds if main gained a checked
           #      one: the new main's refresh would write the same bytes, and
           #      every module that loads or builds the catalog is unchanged;
-          #   3. alias vectors move only if main gained nothing under fastpath/,
-          #      the vectors' one reader outside the refresh inputs;
-          #   4. main's head has a ci.yml run of its own that is green or still
+          #   3. main's head has a ci.yml run of its own that is green or still
           #      going, not one that failed. Waiting for green cost 12 of 27
           #      runs on 2026-12-24/25 one to three more half-hour rounds, and
           #      6 of them then lost the checked snapshot to a new refresh
           #      input. If the parent's run then fails (6 of 299 on main did),
-          #      rule 5 still decides on the same code: its run does not wait
-          #      for the parent's, it runs every test itself;
-          #   5. after the push, the carried SHA's own exact-SHA ci.yml run is
-          #      dispatched. The SHA is on main by then, its own merge base, so
-          #      ci.yml runs the complete matrix and takes no skip that stands
-          #      on the parent (31 minutes, 55 at most, on 2026-12-21/25). If
+          #      rule 4 still decides on the same code: its run does not wait
+          #      for the parent's, it runs every test itself unless the
+          #      parent's has passed;
+          #   4. after the push, the carried SHA's own exact-SHA ci.yml run is
+          #      dispatched. The SHA is on main by then. If the commit under it
+          #      has passed its own run, only the data is new, and ci.yml runs
+          #      the tests of the data. If not, it runs the complete matrix and
+          #      takes no skip that stands on the parent (31 minutes, 55 at
+          #      most, on 2026-12-21/25). If
           #      the compare API still shows main without the SHA, the skips
           #      apply only with the parent's own success (base-ci);
           #      deploy.yml's gate-on-ci deploys no SHA without a green run of
@@ -873,10 +868,6 @@ jobs:
           if ! git diff --quiet HEAD^ HEAD -- scripts/pricing/parsers/; then
             snapshot_data_only=""
           fi
-          snapshot_vectors=""
-          if ! git diff --quiet HEAD^ HEAD -- fastpath/testdata/model_alias_vectors_v1.json; then
-            snapshot_vectors=1
-          fi
 
           # Whether the snapshot commit (HEAD, whose parent is PUBLISH_BASE) may
           # move onto $1 at all. Changes nothing.
@@ -893,6 +884,16 @@ jobs:
             if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"; then
               echo "main gained changes to refresh inputs:"
               git diff --name-only "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"
+              return 1
+            fi
+            # A test of today's catalog that main has gained since: the
+            # snapshot's CI run did not have it.
+            # (An empty pathspec would compare the whole tree.)
+            local live found=0
+            live=$(git grep -l --fixed-strings mark.live_catalog "${target}" -- 'tests/*.py') || found=$?
+            if [ "${found}" -gt 1 ] || { [ "${found}" = 0 ] && \
+               ! git diff --quiet "${REFRESH_BASE}" "${target}" -- ${live//"${target}:"/}; }; then
+              echo "main gained a test of today's catalog"
               return 1
             fi
           }
@@ -945,7 +946,7 @@ jobs:
             PUBLISH_BASE="${target}"
           }
 
-          # Rules 1-3 above: whether the successful CI run of the snapshot on
+          # Rules 1 and 2 above: whether the successful CI run of the snapshot on
           # TESTED_BASE also covers its carried copy on $1. Changes nothing.
           accept_check() {
             local target=$1
@@ -954,13 +955,9 @@ jobs:
               return 1
             fi
             carry_check "${target}" || return 1
-            if [ -n "${snapshot_vectors}" ] && ! git diff --quiet "${TESTED_BASE}" "${target}" -- fastpath/; then
-              echo "the snapshot changes alias vectors and main gained fastpath changes"
-              return 1
-            fi
           }
 
-          # Rule 4: only the latest push or dispatch on this exact main
+          # Rule 3: only the latest push or dispatch on this exact main
           # commit counts. A green PR or an older success cannot vouch for it.
           main_ci_state() {
             timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --branch main --commit "$1" \
@@ -1497,7 +1494,7 @@ jobs:
             # Never push a checked SHA onto any parent but the one it was
             # checked on: that would publish an untested tree. If main moved
             # during CI, the snapshot is accepted onto the new main below
-            # (rules 1-5) or the next round carries it (checking the carried
+            # (rules 1-4) or the next round carries it (checking the carried
             # SHA from scratch) or recomputes from the new head.
             if ! publish_time_left; then
               queue_recompute "no time remains to publish the checked snapshot"
@@ -1544,11 +1541,11 @@ jobs:
               fi
               SNAPSHOT_SHA=$(git rev-parse HEAD)
               echo "  accepting the data-only snapshot onto ${main_sha} (CI ${parent_ci}) as ${SNAPSHOT_SHA}: ci run ${ci_run_id} passed it on ${TESTED_BASE}"
-              # The branch names the carried SHA for its own CI run (rule 5).
+              # The branch names the carried SHA for its own CI run (rule 4).
               timeout -k 10 120 git push --force origin "${SNAPSHOT_SHA}:refs/heads/${BRANCH}"
               publish_snapshot "Snapshot CI passed on ${TESTED_SHA:0:12}; data-only carry onto main"
               if [ "${push_outcome}" = pushed ]; then
-                # Rule 5. deploy.yml's gate-on-ci needs a green run of this exact
+                # Rule 4. deploy.yml's gate-on-ci needs a green run of this exact
                 # SHA, and the next step waits for this one.
                 # Bounded. A dispatch that failed or timed out may still have
                 # started the run; the next step looks for it either way.
@@ -1571,7 +1568,7 @@ jobs:
       - name: Wait for the accepted snapshot's own CI run
         id: accepted_ci
         # A data-only snapshot accepted onto a newer main (the publication
-        # step's rules 1-5) reached main on its CI run on the earlier main.
+        # step's rules 1-4) reached main on its CI run on the earlier main.
         # The carried SHA's own exact-SHA run was dispatched right after the
         # push: deploy.yml deploys nothing without it, and a red one fails
         # this run loudly with the revert to make
@@ -1615,7 +1612,8 @@ jobs:
           # commit, whose parent holds the published catalog it replaced.
           git reset -q --hard HEAD
           rm -rf /tmp/snapshot-ci-failures /tmp/quarantine-parent /tmp/quarantine-baseline
-          # Each shard uploads its failure record (test-failures-*). Artifact
+          # Each shard uploads its failure record (test-failures-*,
+          # live-failures-*). Artifact
           # downloads can fail for a while and may fetch only some shards
           # (HTTP 503 "Egress is over the account limit", 2026-12-04), so
           # retry, keep whatever arrived, and add the failed tests pytest
@@ -1624,8 +1622,16 @@ jobs:
           downloaded=0
           for attempt in 1 2 3; do
             if timeout 300 gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
-                -p 'test-failures-*' -D "/tmp/snapshot-ci-failures/attempt-${attempt}"; then
-              downloaded=1
+                -p 'test-failures-*' -p 'live-failures-*' -D "/tmp/snapshot-ci-failures/attempt-${attempt}"; then
+              # A shard whose upload failed is not among them.
+              if lost=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.conclusion == "failure") | .name' \
+                  | uv run python -m scripts.pricing.quarantine shards-without-record /tmp/snapshot-ci-failures) \
+                  && [ -z "${lost}" ]; then
+                downloaded=1
+              else
+                echo "::warning title=Snapshot CI failure records::no record of ${lost:-some failed shards}"
+              fi
               break
             fi
             echo "::warning title=Snapshot CI failure records::download attempt ${attempt} failed"

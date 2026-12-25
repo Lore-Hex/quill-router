@@ -15,7 +15,7 @@ from scripts.pricing.manifest import guard_fixed_output_prices
 from scripts.pricing.providers import bfl, fal, krea, recraft
 from tests.lifecycle_clock import catalog_predates
 from tests.provider_holds import assert_still_served
-from trusted_router import provider_lifecycle
+from trusted_router import provider_lifecycle, refreshed_data
 from trusted_router.catalog_data import GATEWAY_PREPAID_PROVIDER_SLUGS
 from trusted_router.catalog_ingest import _supplemental_provider_models_and_endpoints
 from trusted_router.image_generation import (
@@ -24,7 +24,7 @@ from trusted_router.image_generation import (
 )
 
 MANIFEST_DIR = (
-    Path(__file__).resolve().parents[1] / "src" / "trusted_router" / "data" / "provider_models"
+    refreshed_data.PROVIDER_MODELS
 )
 
 

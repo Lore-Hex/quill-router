@@ -478,6 +478,7 @@ def _assert_near_manifest(rows: list[dict[str, Any]]) -> None:
             assert sage["routable"] is False
 
 
+@pytest.mark.live_catalog
 def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest() -> None:
     provider = PROVIDERS["near-ai"]
     assert provider.supports_prepaid is True

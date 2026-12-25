@@ -328,6 +328,26 @@ def test_the_log_fallback_names_the_jobs_ci_yml_runs() -> None:
     assert not quarantine._SHARD_JOB.match("test-post-cutover (3)")
 
 
+def test_a_failed_shard_whose_record_did_not_arrive_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name, failed in {"test-failures-1": ["tests/a.py::t"], "live-failures-2": ["tests/b.py::t"],
+                         "test-failures-3": [], "test-failures-heavy-3": ["tests/c.py::t"]}.items():
+        (tmp_path / "attempt-1" / name).mkdir(parents=True)
+        (tmp_path / "attempt-1" / name / "failures.json").write_text(
+            json.dumps({"failed": failed, "collection_errors": []}))
+    jobs = ["test (1)", "test (2)", "test (3)", "test-heavy (1)", "test-heavy (3)", "live-catalog (1)",
+            "live-catalog (2)", "live-catalog (3)", "lint", "CI", "test-post-cutover (3)"]
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(jobs) + "\n"))
+    assert quarantine.main(["shards-without-record", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "test (2)", "test (3)", "test-heavy (1)", "live-catalog (1)", "live-catalog (3)"]
+    # On a data-only commit live-catalog runs as "test (N)".
+    monkeypatch.setattr("sys.stdin", io.StringIO("test (2)\ntest (3)\n"))
+    assert quarantine.main(["shards-without-record", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.splitlines() == ["test (3)"]
+
+
 def test_log_record_and_shard_records_union_without_duplicates(tmp_path: Path) -> None:
     # On 2026-12-04 the artifact store refused some shards' records (HTTP 503,
     # egress over the account limit): the log record fills the gap.

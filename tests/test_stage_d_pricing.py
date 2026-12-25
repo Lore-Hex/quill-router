@@ -4,6 +4,8 @@ import random
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
+
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     ModelEndpoint,
@@ -129,6 +131,7 @@ def _legacy_catalog_cost(
     return max(cost, 1) if positive else 0
 
 
+@pytest.mark.live_catalog
 def test_pricing_document_is_equivalent_to_every_catalog_endpoint() -> None:
     for raw_endpoint in MODEL_ENDPOINTS.values():
         endpoint = effective_endpoint(raw_endpoint, at=EFFECTIVE_AT)

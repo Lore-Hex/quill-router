@@ -245,6 +245,7 @@ def test_tinfoil_glm_53_uses_published_cached_input_rate(
     assert settle.json()["data"]["cost_microdollars"] == expected
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("provider_slug", ["tinfoil", "featherless"])
 def test_glm_53_routes_publish_the_manifest_cached_input_rate(provider_slug: str) -> None:
     # Each routable row of the committed manifest, with the standard customer

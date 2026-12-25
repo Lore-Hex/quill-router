@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,14 +19,12 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.manifest import models_requiring_canary, write_discovered_embedding_manifest
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int
+from trusted_router import refreshed_data
 
 SLUG = "jina"
 BASE_URL = "https://api.jina.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/jina.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "jina.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = False
 EXPECTED_MODELS = (

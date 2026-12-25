@@ -14,6 +14,8 @@ jobs:
   catalog-health:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TR_TEST_CATALOG: live
     # Split after marker selection. Separate processes keep the live clock
     # check that would be skipped by workers inheriting a lifecycle pin.
     strategy:

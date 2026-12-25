@@ -9,8 +9,10 @@ router_model_aliases spelling of a catalog id, and the system1models,
 nyte/ and auto-routing spellings with and without a variant suffix, to
 fastpath/testdata/model_alias_vectors_v1.json. The Go test holds the port to
 every entry; tests/test_fastpath_model_alias_vectors.py fails when the file
-is not what this script writes now, so a new alias or catalog model reaches
-the port's test before any release.
+is not what this script writes now from the frozen test catalog
+(tests/frozen_catalog.py). So a new alias reaches the port's test in the pull
+request that adds it, and a new model when the copy is next refreshed: the port
+maps ids by rules that no single model changes.
 
     uv run python scripts/fastpath/model_alias_vectors.py [--print]
 """
@@ -28,6 +30,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # defaults.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 
 from trusted_router.catalog import MODELS  # noqa: E402
 from trusted_router.model_aliases import (  # noqa: E402
@@ -57,7 +60,7 @@ EDGE_SPELLINGS = (
 def ids() -> list[str]:
     found: set[str] = set(EDGE_SPELLINGS)
     # Alias spelling stays testable after a scheduled retirement removes the
-    # model from the live catalog. The golden file must not depend on the clock.
+    # model from the catalog. The golden file must not depend on the clock.
     model_ids = set(MODELS)
     for retirement in provider_retirements():
         model_ids.update(retirement.model_ids)

@@ -2,8 +2,11 @@
 """Which release tests fail when a provider delists its models?
 
 The hourly price refresh (.github/workflows/refresh-prices.yml) publishes only
-if the release suite (pytest -m "not provider_health") passes, and providers
-delist models without notice. A release test that assumes a provider still
+if the release suite passes, and providers delist models without notice. For a
+refresh that suite is the tests marked live_catalog, on the files it rewrote
+(TR_TEST_CATALOG=live); every other test reads a frozen catalog, and CI holds it
+to that. This runs those tests: the files it is given, or all of them when none
+of the files has such a test. A release test that assumes a provider still
 serves a model freezes the refresh for every provider the day it is delisted.
 This finds such tests. It is too slow for CI (a full suite run per group of
 providers); tests/test_catalog_survives_any_delisting.py is the fast part that
@@ -189,7 +192,7 @@ def delist(providers: list[str]) -> dict[str, int]:
         model["endpoints"] = remaining
         kept.append(model)
     snapshot["models"] = kept
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -321,7 +324,7 @@ def perturb(providers: list[str], *, down: bool = False, skew: bool = False) -> 
             if changed:
                 counts["endpoints"] += 1
                 counts["fields"] += changed
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -446,7 +449,7 @@ def delist_rows(routes: list[list[str]]) -> dict[str, int]:
         model["endpoints"] = remaining
         kept.append(model)
     snapshot["models"] = kept
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -488,15 +491,19 @@ def hold_routes(routes: list[list[str]]) -> dict[str, Any]:
 def run_pytest(files: list[str], workers: int, log: Path) -> tuple[set[str], str]:
     """Run the release suite (or these files); return exact failed node ids and the summary."""
     failures_file = Path(tempfile.mkstemp(prefix="tombstone-failures-")[1])
+    live = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "tests").glob("test_*.py")
+                  if "mark.live_catalog" in path.read_text(encoding="utf-8"))
     cmd = [
         "uv", "run", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tombstone_sweep_plugin",
-        "-m", "not provider_health", "--tb=line", "-W", "ignore::DeprecationWarning",
-        "-n", str(workers), "--dist", "loadgroup", *files,
+        "-m", "live_catalog", "--tb=line", "-W", "ignore::DeprecationWarning",
+        "-n", str(workers), "--dist", "loadgroup",
+        *([file for file in files if file in live] or live),
     ]
     env = dict(
         os.environ,
         PYTHONPATH=f"{ROOT / 'src'}{os.pathsep}{PLUGIN_DIR}",
         TOMBSTONE_SWEEP_FAILURES=str(failures_file),
+        TR_TEST_CATALOG="live",
         # Every pytest session of a user shares one temp root, and each deletes
         # the oldest trees there at start: under load, one session spent 24
         # minutes deleting another's multi-gigabyte deploy-harness tree before
@@ -730,7 +737,7 @@ def delist_model(model_id: str) -> dict[str, int]:
     counts["snapshot_models"] = len(snapshot.get("models", [])) - len(kept)
     if counts["snapshot_models"]:
         snapshot["models"] = kept
-        SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+        SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 

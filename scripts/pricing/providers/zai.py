@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ProviderPricingResult, fetch_provider
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router import refreshed_data
 
 SLUG = "zai"
 URL = "https://docs.z.ai/guides/overview/pricing.md"
 MODELS_URL = "https://api.z.ai/api/paas/v4/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "zai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zai.json"
 EXPECTED_MODELS = [
     "z-ai/glm-4.6",
     "z-ai/glm-5.2",

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
 from tests.route_inventory import route_paths
+from trusted_router import storage_rate_limits
 from trusted_router.acquisition import (
     AttributionContext,
     decode_attribution_cookie,
@@ -425,7 +426,9 @@ def test_combined_bridge_requires_scoped_ingress_identity(mode: str) -> None:
         Settings(**values)
 
 
-def test_combined_bridge_isolates_sources_without_enabling_attribution() -> None:
+def test_combined_bridge_isolates_sources_without_enabling_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Mid-window, so the bucket cannot roll over between the requests.
+    monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: dt.datetime(2026, 8, 19, 12, 0, 30, tzinfo=dt.UTC))
     values = _full_combined_bridge_production()
     values.update(rate_limit_enabled=True, rate_limit_client_ip_mode="ingress_edge_header",
                   rate_limit_ip_per_window=1)

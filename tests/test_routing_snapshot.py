@@ -151,6 +151,7 @@ def test_the_snapshot_lists_the_catalog_in_catalog_order(live) -> None:
     assert [p.slug for p in snapshot.providers] == sorted(catalog_data.PROVIDERS)
 
 
+@pytest.mark.live_catalog
 def test_live_inputs_exclude_rerank_and_compiler_also_filters_it(live, settings) -> None:
     snapshot, inputs = live
     rerank_models = tuple(model for model in catalog_registry.MODELS.values() if model.supports_rerank)
@@ -353,6 +354,7 @@ def privacy_parameter_catalog(live, settings, monkeypatch):
     return _compile(settings, inputs), model, endpoints
 
 
+@pytest.mark.live_catalog
 def test_privacy_and_parameter_filters_are_what_routing_filters(privacy_parameter_catalog) -> None:
     """Every live chat model's routes, under every min_privacy tier and the
     parameter lists, kept or refused by the snapshot's tables exactly as
@@ -451,6 +453,7 @@ def test_explicit_gateway_contract_before_first_price_refresh() -> None:
     assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL == MODEL_REGIONS
 
 
+@pytest.mark.live_catalog
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}

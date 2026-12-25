@@ -449,6 +449,7 @@ def test_databricks_is_prepaid_standard_privacy_and_not_byok() -> None:
     assert "databricks" in PROVIDER_SLUGS
 
 
+@pytest.mark.live_catalog
 def test_databricks_canaried_manifest_routes_are_in_catalog() -> None:
     active = {
         row["id"]: row
@@ -478,6 +479,7 @@ KIMI_K3 = "moonshotai/kimi-k3"
 CONTROL = "openai/gpt-oss-120b"
 
 
+@pytest.mark.live_catalog
 def test_databricks_routes_held_for_disabled_account_access() -> None:
     assert databricks._OPERATOR_HOLD_REASONS == {
         KIMI_K3: "provider-access-unavailable",

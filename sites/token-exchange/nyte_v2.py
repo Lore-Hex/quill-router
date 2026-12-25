@@ -304,7 +304,7 @@ def index_panel() -> str:
         return f'<span class="idx-change {direction}" aria-label="{label} over seven days">{label} 7d</span>'
 
     grades = (
-        ("AAA", "Frontier", "Frontier research, the hardest reasoning"),
+        ("AAA", "SOTA", "Frontier research, the hardest reasoning"),
         ("A", "Advanced", "Coding agents, complex analysis"),
         ("B", "Professional", "Production assistants, structured work"),
         ("C", "Efficient", "Extraction, summarization, routing"),
@@ -334,7 +334,7 @@ def index_panel_v3() -> str:
         return f'<span class="idx-change {direction}" aria-label="{label} over seven days">{label} 7d</span>'
 
     grades = (
-        ("AAA", "aaa", 4, "Frontier", "Frontier research, the hardest reasoning"),
+        ("AAA", "aaa", 4, "SOTA", "Frontier research, the hardest reasoning"),
         ("A", "a", 3, "Advanced", "Coding agents, complex analysis"),
         ("B", "b", 2, "Professional", "Production assistants, structured work"),
         ("C", "c", 1, "Efficient", "Extraction, summarization, routing"),

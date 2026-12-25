@@ -7,7 +7,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
@@ -16,6 +15,7 @@ from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, f
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
@@ -45,7 +45,7 @@ _BOT_CHALLENGE_MARKER_SETS = (
     ("__tst_status", "EO_Bot_Ssid"),
     ("TEOJsChallengeSdk", "EOJsChallengeSDK"),
 )
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/tencent.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "tencent.json"
 MANIFEST_STALE_FALLBACK = True
 _METADATA: dict[str, dict[str, Any]] = {}
 _MODEL_NAMES: dict[str, str] = {}

@@ -48,29 +48,6 @@ def _us_zdr_providers(model_id: str) -> set[str]:
     }
 
 
-def test_leading_privacy_compatible_auto_candidates_are_us_and_zero_retention() -> None:
-    """After policy filtering, the leading ZDR choices must clear the floor."""
-    qualifying = [
-        model_id for model_id in DEFAULT_AUTO_MODEL_ORDER if _us_zdr_providers(model_id)
-    ][:QUALIFYING_LEAD_MODELS]
-    offenders = {
-        model_id: sorted(
-            {
-                (endpoint.provider, endpoint_privacy_tier(endpoint))
-                for endpoint in MODEL_ENDPOINTS.values()
-                if endpoint.model_id == model_id
-            }
-        )
-        for model_id in qualifying
-        if not _us_zdr_providers(model_id)
-    }
-    assert not offenders, (
-        f"the first {QUALIFYING_LEAD_MODELS} compatible auto candidates must have a "
-        "US-hosted endpoint at or "
-        f"above zero-retention; these do not: {offenders}"
-    )
-
-
 @pytest.mark.provider_health
 def test_auto_ladder_spans_more_than_one_provider() -> None:
     """A single-provider ladder makes one provider outage an `auto` outage.

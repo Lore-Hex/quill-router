@@ -204,6 +204,7 @@ def test_every_decision_spec_route_is_still_served() -> None:
             assert (route["provider"], route["upstream_id"]) in served, route
 
 
+@pytest.mark.live_catalog
 def test_public_shape_marks_hosted_and_native_decision_models() -> None:
     shape: dict[str, Any] = model_to_openrouter_shape(MODELS[JEV])
     assert shape["architecture"]["modality"] == "text->decision"
@@ -1363,6 +1364,7 @@ def test_a_decision_model_is_not_a_base_for_a_custom_chat_model() -> None:
         assert is_allowed_custom_model_base(MODELS[model_id]), model_id
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model_id", OFFERED_NAMED_IDS)
 def test_a_named_model_is_advertised_as_available_exactly_when_authorize_can_serve_it(
     model_id: str,
@@ -1473,6 +1475,7 @@ def test_a_named_model_is_offered_only_where_it_can_be_used(
     assert picker["openai/gpt-oss-20b"]["trustedrouter"]["supports_chat"] is True
 
 
+@pytest.mark.live_catalog
 def test_a_named_model_is_never_drawn_as_a_chat_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     """The meta-routers (auto, cheap, monitor...) draw from pools of regular chat
     models. A name is a chat model INTERNALLY, and the cheapest one (mev) took its
