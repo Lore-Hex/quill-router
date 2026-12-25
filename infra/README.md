@@ -44,8 +44,7 @@ four Cloud Monitoring locations (its first apply needs the uptime-check
 permissions in `scripts/deploy/gateway_reliability_iam.sh`).
 `gateway_attestation_quotas.tf` asks Google for more Confidential Computing
 attestation quota (CreateChallenge and VerifyConfidentialSpace) in each
-gateway region. It is off until an owner has done three steps and a pull
-request turns it on; see "Gateway attestation quotas" below. Google decides
+gateway region. It is on since 2026-12, after an owner's three steps; see "Gateway attestation quotas" below. Google decides
 how much of each request to approve.
 `tls_custody.tf` is one firewall rule: everything inbound is denied to the tag
 that the VM of a gateway release's custody check carries. That check reads the
@@ -388,9 +387,9 @@ small tier. A plan that would pass a limit fails with that reason.
 `CreateChallengePerRegionPerProject` and
 `VerifyConfidentialSpacePerRegionPerProject` at 1,200 a minute, in each
 gateway region. Its switch, `local.gateway_attestation_quotas_enabled`, is
-`false`: while it is, the file declares nothing live and a plan shows no
-change from it. The deploy identity cannot do the three steps an apply with
-it on needs, so an owner does them first.
+`true`; at `false` the file declares nothing live and a plan shows no change
+from it. The deploy identity cannot do the three steps an apply with it on
+needs, so an owner does them first.
 
 1. Enable the Cloud Quotas API:
 
@@ -483,7 +482,10 @@ Then open a pull request that sets the switch to `true` and `ENABLED` in
 `tests/test_gateway_attestation_quotas_terraform.py` to `True` with it. The
 pull request's checks validate the root but do not plan it; the post-merge
 apply job masks the address, then plans (eight preferences and one read of
-the secret) and files the requests. Afterwards, the same `gcloud beta quotas preferences list`
+the secret) and files the requests. One of the eight was filed by hand on
+2026-12-25: `imports.tf` adopts it, while the switch is on, and the first plan
+also shows an update of it, since an import reads neither the contact nor the
+justification. Afterwards, the same `gcloud beta quotas preferences list`
 shows each request's `reconciling`, `grantedValue` and `stateDetail`, and the
 plan of this root warns while a decided request was approved below 1,200.
 
