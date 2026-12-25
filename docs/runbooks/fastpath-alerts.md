@@ -942,14 +942,28 @@ nodes run.
    ```
 
 4. It reads, writes nothing yet, and asks you to confirm two things for a time
-   that it prints. Establish both before you type `yes`:
-   - **Nobody changed the settle log's topic or its archive subscription.** The
-     audit logs have each change, and each seek. They keep a seek for 30 days, so
-     for an older lease the answer is no. An entry can also arrive late, and a
-     login needs the role Private Logs Viewer to see a seek. So make an entry of
-     your own first, now that the question is on the screen, and repeat the second
-     command until it prints a time after the first one's. If it never does, the
-     answer is no:
+   that it prints. Establish both before you type `yes`. FROM is the grant that
+   it printed, and TO the sample.
+   - **Nobody changed the settle log's topic or its archive subscription.** Its
+     settings are still those of `infra/fastpath.tf`. The first command prints
+     the bucket, `maxDuration: 60s`, a retention of 31 days (2678400s), `ACTIVE`
+     and the topic, and neither prints a filter, a transform, a schema or a
+     dead-letter policy:
+
+     ```bash
+     gcloud pubsub subscriptions describe settle-log-archive --project=quill-cloud-proxy --format='yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)'
+     ```
+
+     ```bash
+     gcloud pubsub topics describe settle-log --project=quill-cloud-proxy --format='yaml(messageTransforms,schemaSettings)'
+     ```
+
+     Two records that do not depend on each other have each change and each seek:
+     the audit logs, and the metrics of Pub/Sub. Both can be late. The logs keep
+     a seek for 30 days, so for an older lease the answer is no, and only a login
+     with the role Private Logs Viewer sees one. So, now that the question is on
+     the screen, make an entry of your own, and repeat the second command until
+     it prints a time after the first one's:
 
      ```bash
      gcloud pubsub topics get-iam-policy settle-log --project=quill-cloud-proxy
@@ -959,27 +973,39 @@ nodes run.
      gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
      ```
 
-     Wait ten minutes more for what arrives out of order. Then this must print
-     nothing for the time of the question:
+     Wait ten minutes more. Then the logs must print nothing:
 
      ```bash
      gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
-     If it prints anything, the answer is no, whatever the change was for. A
-     longer retention, say, does not bring back what had expired before it.
+     and the metrics nothing but their three names:
+
+     ```bash
+     for M in 'subscription/seek_request_count subscription_id="settle-log-archive"' 'subscription/config_updates_count subscription_id="settle-log-archive"' 'topic/config_updates_count topic_id="settle-log"'; do
+       echo "${M%% *}:"
+       curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+         --data-urlencode "filter=metric.type=\"pubsub.googleapis.com/${M%% *}\" AND resource.labels.${M#* }" \
+         --data-urlencode "interval.startTime=FROM" --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
+         jq -r '.error.message // (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")'
+     done
+     ```
+
+     Anything else that either prints makes the answer no, whatever the change was
+     for. A longer retention, say, does not bring back what had expired before it.
+     It is also no while https://status.cloud.google.com shows an incident of Cloud
+     Logging, Cloud Monitoring or Pub/Sub that is not over: an empty answer proves
+     nothing then. Run the refill again when it is.
    - **Nobody deleted or replaced an object of the archive.** The bucket refuses
      both for an object's first 35 days (`retention_policy` in
      `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
      that time. The first of these gives the rule and since when it holds, which
-     has to be 35 days (3024000 seconds) and before the grant. The second prints
-     nothing if nobody changed the bucket since. The command itself
-     refuses a file that the bucket holds only as an old version. A file that goes
-     after it was listed does no harm: the command reads the version that it
-     listed, or fails.
+     has to be 35 days (3024000 seconds) and before the grant, and no
+     `versioning_enabled`, with which a delete would go through and leave an old
+     version. The second prints nothing if nobody changed the bucket since:
 
      ```bash
-     gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy)'
+     gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy,versioning_enabled)'
      ```
 
      ```bash
@@ -999,12 +1025,14 @@ nodes run.
    | the archive is missing a number | A publish that timed out can be stored later. Run it again after an hour. If the record is still missing, stop: a person decides what the lease is charged. |
    | a message cannot be decoded, is another lease's, or two copies of one number differ | Stop, and keep the files. This is a fault in the code or in the log. |
    | no `granted_at`, or not within 31 days of it | Stop. The log may no longer have all of it. |
-   | the lag sample is missing | The metric had no point in the last ten minutes. Run it again. |
+   | the lag sample is missing | It says what was wrong. With no point in the last ten minutes, run it again. A wrong unit, or more than one series, does not go away: stop. |
    | declined by operator | You did not type `yes` and Enter. |
    | the lease changed | Run it again. It goes on from what is stored. |
 
    Any other error is exit 1. Run it again: a refill that ended part way goes
-   on where it stopped, and books nothing twice.
+   on where it stopped, and books nothing twice. If the same error comes back,
+   stop. One that names a file which the bucket holds only as an old version
+   means that a record may be gone.
 
    This is the lease's row. With no `gap_seq` and a `boundary_seq`, the refill is
    done: go on with step 6. With neither, the lease did not stop at a gap, and

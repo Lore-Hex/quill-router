@@ -473,6 +473,10 @@ func Sample(ctx context.Context, client *monitoring.MetricClient, project, subsc
 				return time.Time{}, 0, fmt.Errorf("%w: got a series of %q in project %q, want %s in %s",
 					ErrSampleMissing, of["subscription_id"], of["project_id"], subscription, project)
 			}
+			if unit := series.GetUnit(); unit != "" && unit != "s" {
+				return time.Time{}, 0, fmt.Errorf("%w: the series for %s is in %q, want seconds",
+					ErrSampleMissing, subscription, unit)
+			}
 			for _, p := range series.GetPoints() {
 				endPB := p.GetInterval().GetEndTime()
 				if endPB == nil || !endPB.IsValid() || endPB.AsTime().IsZero() {

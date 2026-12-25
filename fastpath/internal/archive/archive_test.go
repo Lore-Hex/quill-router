@@ -957,7 +957,16 @@ func TestSampleRefusals(t *testing.T) {
 			wantMissing: true,
 		},
 		{
-			name: "points in minutes",
+			name: "a series in minutes",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{TimeSeries: []*monitoringpb.TimeSeries{{
+				Resource: archiveSubscription("my-proj", "settle-log-archive"),
+				Points:   []*monitoringpb.Point{intPoint(t1, 7)},
+				Unit:     "min",
+			}}}},
+			wantMissing: true,
+		},
+		{
+			name: "an answer in minutes",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
 				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 7))},
 				Unit:       "min",

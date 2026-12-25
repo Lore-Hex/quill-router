@@ -513,8 +513,10 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		f.grantedAt.Format(time.RFC3339Nano),
 		f.sampledAt.Format(time.RFC3339Nano),
 		"Reading ended at: " + f.readEndAt.Format(time.RFC3339Nano),
-		"nobody changed the settle log's topic or its archive subscription",
-		"nobody deleted or replaced an object of the archive",
+		fmt.Sprintf("from the lease's grant (%s) to the sample (%s), nobody changed the settle log's topic or its archive subscription?",
+			f.grantedAt.Format(time.RFC3339Nano), f.sampledAt.Format(time.RFC3339Nano)),
+		fmt.Sprintf("from the lease's grant (%s) to the end of the reading (%s), nobody deleted or replaced an object of the archive?",
+			f.grantedAt.Format(time.RFC3339Nano), f.readEndAt.Format(time.RFC3339Nano)),
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("confirm stderr missing %q:\n%s", want, prompt)
