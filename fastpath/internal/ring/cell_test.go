@@ -51,8 +51,9 @@ func TestACellSeesItsOwnMembersAlone(t *testing.T) {
 			ranks = append(ranks, view.Rank(AuditorRole, address, ShardKey("w", shard)))
 		}
 		slices.Sort(ranks)
-		if !slices.Equal(ranks, []int{0, 1, 2}) {
-			t.Fatalf("shard %d's auditors have the ranks %v among %v", shard, ranks, addresses)
+		outside := view.Rank(AuditorRole, "10.142.0.2:8080", ShardKey("w", shard))
+		if !slices.Equal(ranks, []int{0, 1, 2}) || outside != 3 {
+			t.Fatalf("shard %d's auditors have the ranks %v among %v, and one outside %d", shard, ranks, addresses, outside)
 		}
 	}
 	// Its writes are the table's, and a read that fails is said to have.

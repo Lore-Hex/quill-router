@@ -64,20 +64,6 @@ func TestTheRecordComparersDefaults(t *testing.T) {
 	}
 }
 
-// listedRing is a ring whose members are the addresses given.
-type listedRing struct {
-	stallingRing
-	addresses []string
-}
-
-func (r *listedRing) Members(context.Context) ([]store.Member, time.Time, error) {
-	var out []store.Member
-	for _, address := range r.addresses {
-		out = append(out, store.Member{Address: address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true})
-	}
-	return out, time.Now(), nil
-}
-
 // aloneRing is a ring of one node, which serves however late its heartbeats.
 type aloneRing struct {
 	stallingRing
@@ -90,17 +76,27 @@ func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) 
 }
 
 // TestANodeGivenItsRegionsRangeSeesItsMembersAlone: the view that the node
-// goes by has them alone. With no range it has every member, whatever its
-// name, as before the setting.
+// goes by has them alone, whole and whatever their role and state. With no
+// range it has every member, whatever its name, as before the setting.
 func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
-	all := []string{"10.128.0.35:8080", "10.142.0.35:8080", "auditor-1"}
+	member := func(address, state string, live bool, roles ...string) store.Member {
+		return store.Member{Address: address, Epoch: 7, Roles: roles, State: state, Live: live}
+	}
+	first := []store.Member{
+		member("10.128.0.35:8080", store.Serving, true, ring.OwnerRole),
+		member("10.128.0.36:8080", store.Serving, true, ring.AuditorRole),
+		member("10.128.0.37:8080", store.Withdrawn, true, ring.OwnerRole, ring.AuditorRole),
+		member("10.128.0.38:8080", store.Leaving, false, ring.OwnerRole),
+	}
+	second := []store.Member{member("10.142.0.35:8080", store.Serving, true, ring.OwnerRole)}
+	all := append(slices.Concat(first, second), member("auditor-1", store.Serving, true, ring.AuditorRole))
 	for _, tc := range []struct {
 		within string
-		want   []string
-	}{{"", all}, {"10.128.0.0/20", all[:1]}, {"10.142.0.0/20", all[1:2]}, {"10.150.0.0/20", nil}} {
+		want   []store.Member
+	}{{"", all}, {"10.128.0.0/20", first}, {"10.142.0.0/20", second}, {"10.150.0.0/20", nil}} {
 		bubble.Test(t, func(t *testing.T) {
 			cfg := Defaults()
-			cfg.ringStore = &listedRing{addresses: all}
+			cfg.ringStore = fixedRing{members: all}
 			if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
 				t.Fatal(err)
 			}
@@ -109,13 +105,8 @@ func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Stop()
-			var got []string
-			view, _ := w.View()
-			for _, m := range view.Members {
-				got = append(got, m.Address)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("within %q: %q, want %q", tc.within, got, tc.want)
+			if view, _ := w.View(); !reflect.DeepEqual(view.Members, tc.want) {
+				t.Errorf("within %q: %+v, want %+v", tc.within, view.Members, tc.want)
 			}
 		})
 	}
@@ -130,6 +121,11 @@ func TestTheRangeIsOnTheProcesssOwnStore(t *testing.T) {
 	}
 	if got, want := (Config{RegionRange: within}).membership(s), (ring.Cell{Membership: s, Range: within}); got != ring.Membership(want) {
 		t.Errorf("with a range: %#v, want %#v", got, want)
+	}
+	// One that is no range, which the command line refuses, is not taken for none.
+	cfg := Config{Region: "us-central1", Address: "10.128.0.35:8080", RegionRange: netip.PrefixFrom(within.Addr(), 33)}
+	if _, own := cfg.membership(s).(ring.Cell); !own || CheckRange(cfg) == nil {
+		t.Errorf("with 33 bits: %#v, %v; want it refused, and no member seen", cfg.membership(s), CheckRange(cfg))
 	}
 }
 

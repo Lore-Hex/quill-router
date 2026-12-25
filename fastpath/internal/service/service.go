@@ -440,10 +440,13 @@ func (c Config) valid() error {
 // whose own address is outside its range would not see itself, and the
 // region's other nodes would not see it.
 func CheckRange(c Config) error {
-	if c.RegionRange.IsValid() && c.RegionRange.Bits() == 0 {
+	if c.RegionRange == (netip.Prefix{}) {
+		return nil
+	}
+	if c.RegionRange.Bits() == 0 {
 		return fmt.Errorf("service: region %s's range %s is every address", c.Region, c.RegionRange)
 	}
-	if c.RegionRange.IsValid() && !ring.Within(c.RegionRange, c.Address) {
+	if !ring.Within(c.RegionRange, c.Address) {
 		return fmt.Errorf("service: the address %q is not in region %s's range %s", c.Address, c.Region, c.RegionRange)
 	}
 	return nil
@@ -1279,7 +1282,7 @@ func (c Config) membership(s *store.Store) ring.Membership {
 	if c.ringStore != nil {
 		m = c.ringStore
 	}
-	if c.RegionRange.IsValid() {
+	if c.RegionRange != (netip.Prefix{}) {
 		m = ring.Cell{Membership: m, Range: c.RegionRange}
 	}
 	return m
