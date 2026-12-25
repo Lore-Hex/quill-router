@@ -241,9 +241,8 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
     """Named models and their bare backing IDs share the gateway's tuned
     host chains. An announced retirement may advance to the existing next
     host, but an unannounced loss still fails this availability contract. A
-    host whose route the refresh took down for a recorded reason that still
-    holds (a timed hold) is a warning, as long as another host of the chain
-    serves the model.
+    host on the refresh's timed hold, which ends by itself, is a warning as
+    long as another host of the chain serves the model.
 
     Live provider state: provider-catalog-health.yml reports it hourly, and the
     price refresh does not wait on it (a host delisting a model must not stop
@@ -269,7 +268,7 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
         assert expected, f"{model_id} has no unretired host left on its chain"
         for host in expected:
             if host not in providers:
-                assert_still_served(f"{backing}@{host}/prepaid")
+                assert_still_served(f"{backing}@{host}/prepaid", timed_hold_only=True)
         assert set(expected) & providers, f"{model_id} has no host serving on its chain {expected}"
 
 
