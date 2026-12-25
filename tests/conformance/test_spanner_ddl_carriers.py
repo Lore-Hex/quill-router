@@ -26,6 +26,9 @@ def repo(tmp_path, migration_files):
         target = tmp_path / original.relative_to(schema.ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original, target)
+    for name in schema.VIEW_FILES:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(schema.ROOT / name, tmp_path / name)
     (tmp_path / "src/trusted_router").mkdir(parents=True, exist_ok=True)
     return tmp_path
 

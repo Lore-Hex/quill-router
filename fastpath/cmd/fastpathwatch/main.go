@@ -4,7 +4,7 @@
 // see: it stops the load generator, then turns the stage's workspace off.
 //
 //	fastpathwatch -database projects/P/instances/I/databases/D -project P \
-//	    -instance I -subscriptions auditor,stager,settle-archive,records-archive \
+//	    -instance I -subscriptions auditor,stager,settle-log-archive,records-archive \
 //	    -workspace WS -max-cpu 0.35 -max-undelivered 1000 -max-oldest 2m \
 //	    -overdue 5m -max-spend 100000 -stop-pid 1234
 //

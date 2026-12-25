@@ -94,11 +94,11 @@
 (* within its cutoff may admit, and a draining lease must admit nothing.     *)
 (*                                                                           *)
 (* A pause here stands for every stop that reaches an owner through its view *)
-(* of the workspace: a revoke of the workspace, the debt mark, a trust       *)
-(* downgrade and a switch out of fast mode travel the same way. The one      *)
-(* pause is never lifted; a stop that comes and goes, as the debt mark can,  *)
-(* is outside the bounds. Revoking one lease's renewal (section 4.3) is      *)
-(* another thing, and is Revoke below.                                       *)
+(* of the workspace: a revoke of the workspace, a trust downgrade and a      *)
+(* switch out of fast mode travel the same way. The debt mark does not       *)
+(* (section 4.7), and has no bound here. The one pause is never lifted; a    *)
+(* stop that comes and goes is outside the bounds. Revoking one lease's      *)
+(* renewal (section 4.3) is another thing, and is Revoke below.              *)
 (*****************************************************************************)
 
 EXTENDS Naturals, FiniteSets

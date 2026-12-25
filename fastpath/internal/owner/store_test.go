@@ -334,3 +334,110 @@ func TestTheOwnerAdoptsAgainstTheStore(t *testing.T) {
 		t.Fatalf("the lease's allocation %d, the owner's books %+v", row.Allocation, b)
 	}
 }
+
+// TestDebtMarkClosesLeaseAndReturnClearsMark: a workspace marked in debt by an
+// overrun that leaves its signed headroom negative has its open lease closed,
+// and booking what the lease's next checkpoint returns through the auditor's
+// commit clears the debt mark.
+func TestDebtMarkClosesLeaseAndReturnClearsMark(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	s, err := store.New(shared, store.Config{LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+		PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute, Allowance: 1_000_000,
+		RequiredTier: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := storetest.UniqueID("ws")
+	who := store.Owner{Node: "owner-1", Epoch: 6}
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member(who.Node, who.Epoch),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0), "total_credits": int64(100), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id1, id2 := store.NewLeaseID(), store.NewLeaseID()
+	granted1, err := s.Grant(ctx, store.GrantRequest{Workspace: ws, LeaseID: id1, Region: "us-central1", Owner: who,
+		Amount: 80, KeyStatusVersion: 7})
+	if err != nil || granted1.Refused != "" {
+		t.Fatalf("first grant: %+v %v", granted1, err)
+	}
+	granted2, err := s.Grant(ctx, store.GrantRequest{Workspace: ws, LeaseID: id2, Region: "us-central1", Owner: who,
+		Amount: 15, KeyStatusVersion: 7})
+	if err != nil || granted2.Refused != "" {
+		t.Fatalf("second grant: %+v %v", granted2, err)
+	}
+	log := newFakeLog()
+	o, err := New(Config{Epoch: who.Epoch, Node: who.Node, Spanner: s, RenewEvery: time.Hour, Window: 30 * time.Second,
+		Enabled: everyWorkspace, KeyStatus: 7, Skew: 2 * time.Second, AnswerWait: time.Second, HoldLife: time.Hour,
+		HeartbeatEvery: 30 * time.Second, Clock: time.Now, NewAuthorization: store.NewAuthorizationID}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Stop()
+	l1, err := o.Take(id1, ws, 80, granted1.Expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := l1.Admit(Admission{Estimate: 10, Boot: boot})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An overrun on the second lease takes headroom from 5 to -5, marking ws in debt.
+	ref1 := store.LeaseRef{Workspace: ws, LeaseID: id1}
+	ref2 := store.LeaseRef{Workspace: ws, LeaseID: id2}
+	if sf, err := s.ShortfallWrite(ctx, who, ref2, 10); err != nil || sf.Refused != "" || sf.Rise != 10 {
+		t.Fatalf("shortfall write: %+v %v", sf, err)
+	}
+	marked, err := s.InDebt(ctx, []string{ws})
+	if err != nil || !marked[ws] {
+		t.Fatalf("InDebt after overrun: %v, %v; want marked", marked, err)
+	}
+
+	// The answer about its debt closes lease 1, whose next checkpoint returns its 70 of free room.
+	o.CloseInDebt(ctx)
+	if err := o.Renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l1.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+		t.Fatalf("admit on lease 1 after debt round: %v, want ErrClosing", err)
+	}
+	recs := log.records(t, id1)
+	if len(recs) != 1 || recs[0].Kind != record.Checkpoint || recs[0].Checkpoint == nil {
+		t.Fatalf("lease 1 records = %+v, want one checkpoint", recs)
+	}
+	cp := recs[0]
+	if cp.Checkpoint.Return != 70 || cp.Checkpoint.Final || cp.Checkpoint.OpenSum != 10 {
+		t.Fatalf("checkpoint = %+v, want Return=70 Final=false OpenSum=10", cp.Checkpoint)
+	}
+
+	// Booking that checkpoint through the auditor's commit releases 70 and clears the mark.
+	res, _, err := s.Commit(ctx, []store.CommitRequest{{
+		Ref:        ref1,
+		AppliedSeq: cp.Seq,
+		Money:      []store.MoneyOp{store.Checkpoint(cp.Seq, cp.Checkpoint.Return, cp.Checkpoint.OpenSum)},
+	}})
+	if err != nil || len(res) != 1 || res[0].Refused != "" || res[0].AuditFault != nil {
+		t.Fatalf("auditor commit: %+v %v", res, err)
+	}
+	marked, err = s.InDebt(ctx, []string{ws})
+	if err != nil || marked[ws] {
+		t.Fatalf("InDebt after return booked: %v, %v; want cleared", marked, err)
+	}
+	standing, err := s.ReadCreditStanding(ctx, ws)
+	if err != nil || standing.Marked || len(standing.Headroom) != 1 || standing.Headroom[0] != 65 {
+		t.Fatalf("credit standing after return booked: %+v %v; want headroom [65] unmarked", standing, err)
+	}
+	if _, err := l1.Settle(ctx, hold.Auth, 10, sum("hold")); err != nil {
+		t.Fatalf("settling open hold after close: %v", err)
+	}
+	if _, err := l1.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+		t.Fatalf("admit after mark cleared: %v, want ErrClosing", err)
+	}
+}

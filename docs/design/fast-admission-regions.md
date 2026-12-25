@@ -1,7 +1,8 @@
 # The fast path when a region is lost
 
-Status: proposed. Nothing here is built. The nodes, the settle log and the
-archives are in us-central1 alone.
+Status: the nodes, the settle log and the archives are in us-central1 alone, and
+nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+in pieces that change nothing for one region.
 
 This builds on section 4 of
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)
@@ -162,12 +163,15 @@ has it.
 
 1. **A node's region decides its cell.** `-region` gives the topics, the
    subscriptions and the publishing endpoint by one rule in the code:
-   us-central1 keeps its names, any other region's end in the region. The unit
-   no longer names them. A node whose address is not in its region's subnet
-   range does not start.
+   us-central1 keeps its names, any other region's end in the region
+   (`settlelog.Names`, and `settlelog.Endpoint` for the endpoint). The refill
+   command goes by its lease's region for the archive that it reads. The unit
+   stops naming them once every node's release has the rule. A node whose
+   address is not in its region's subnet range (`-region-range`) does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
-   node is told the cells' address ranges and drops the rows outside its own as
-   it reads them. Owners and peers then need no change.
+   node is told its own cell's address range (`-region-range`) and drops the rows
+   outside it as it reads them. Owners and peers then need no change. A node
+   without the setting sees every row, as with one cell.
 3. **A lease is fenced, audited, drained and closed in its own region.** The
    scan for expired leases takes the region into its statement, as the scan for
    draining ones has it, so that neither cell fences the other's leases or

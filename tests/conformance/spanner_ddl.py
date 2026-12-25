@@ -4,7 +4,8 @@ Regenerate: python -m tests.conformance.spanner_schema_source
 Do not remove emulator-incompatible DDL; provisioning must report it.
 """
 
-SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408452bc9ebc747b45f3fbe98229fceb8',
+SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4fe75c4c5f6ac6fa4bb2590208298c7445402',
+ 'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408452bc9ebc747b45f3fbe98229fceb8',
  'scripts/deploy/migrate_analytics_outbox.sh': 'ae244118bf4d3266e286e663f99e4907289be8e24dea76d05f4bc0814fd4167a',
  'scripts/deploy/migrate_async_settle_admission.sh': '1fac3e0df16cfa720f4d385a4018e2b350c08a346d4951cf53ca6d8e863aeb1b',
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',
@@ -390,4 +391,39 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  "      JSON_QUERY(e.body, '$.federated_home') AS federated_home,\n"
  "      JSON_QUERY(e.body, '$.created_at') AS created_at\n"
  '    FROM tr_entities AS e\n'
- "    WHERE e.kind = 'workspace'")
+ "    WHERE e.kind = 'workspace'",
+ 'CREATE VIEW tr_welcome_queue SQL SECURITY DEFINER AS\n'
+ "SELECT q.id, JSON_VALUE(q.body,'$.workspace_id') AS workspace_id, "
+ "JSON_VALUE(q.body,'$.stage') AS stage\n"
+ "FROM tr_entities AS q WHERE q.kind='activation_reminder'",
+ 'CREATE VIEW tr_welcome_workspace SQL SECURITY DEFINER AS\n'
+ "SELECT w.id, JSON_VALUE(w.body,'$.owner_user_id') AS owner_user_id,\n"
+ " JSON_VALUE(w.body,'$.deleted') AS deleted, JSON_VALUE(w.body,'$.federated_home') AS "
+ 'federated_home\n'
+ "FROM tr_entities AS w WHERE w.kind='workspace'",
+ 'CREATE VIEW tr_welcome_user SQL SECURITY DEFINER AS\n'
+ "SELECT u.id, JSON_VALUE(u.body,'$.email') AS email,\n"
+ " JSON_VALUE(u.body,'$.created_at') AS created_at,\n"
+ " JSON_VALUE(u.body,'$.email_verified') AS email_verified,\n"
+ " JSON_VALUE(u.body,'$.disabled') AS disabled,\n"
+ " JSON_VALUE(u.body,'$.suspended') AS suspended,\n"
+ " JSON_VALUE(u.body,'$.account_closed_at') AS account_closed_at\n"
+ 'FROM tr_entities AS u\n'
+ "WHERE u.kind='user' AND JSON_VALUE(u.body,'$.email_verified')='true'\n"
+ " AND SAFE_CAST(JSON_VALUE(u.body,'$.created_at') AS TIMESTAMP)\n"
+ '     >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 33 DAY)\n'
+ ' AND EXISTS (SELECT 1 FROM tr_entities AS r\n'
+ "             WHERE r.kind='email_user' AND r.id=LOWER(TRIM(JSON_VALUE(u.body,'$.email')))\n"
+ "               AND JSON_VALUE(r.body,'$.user_id')=u.id)\n"
+ ' AND NOT EXISTS (SELECT 1 FROM tr_entities AS b\n'
+ "                 WHERE b.kind='email_block' AND "
+ "b.id=LOWER(TRIM(JSON_VALUE(u.body,'$.email'))))",
+ 'CREATE VIEW tr_welcome_acquisition_attribution SQL SECURITY DEFINER AS\n'
+ "SELECT a.id, JSON_VALUE(a.body,'$.signup_at') AS signup_at,\n"
+ " JSON_VALUE(a.body,'$.milestones.first_successful_api_call') AS first_successful_api_call,\n"
+ " JSON_VALUE(a.body,'$.first_purchase_at') AS first_purchase_at,\n"
+ " JSON_VALUE(a.body,'$.milestones.retained_api_usage_7d') AS retained_api_usage_7d,\n"
+ " JSON_VALUE(a.body,'$.purchase_count') AS purchase_count\n"
+ "FROM tr_entities AS a WHERE a.kind='acquisition_attribution'\n"
+ " AND SAFE_CAST(JSON_VALUE(a.body,'$.signup_at') AS TIMESTAMP)\n"
+ '     >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 33 DAY)')
