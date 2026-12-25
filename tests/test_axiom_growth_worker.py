@@ -470,6 +470,30 @@ def test_backlog_and_retention_fail_closed():
         cycle(original, io, NOW)
 
 
+def test_console_landings_are_named_as_landings_and_nowhere_else():
+    row = event(landing_path='/console/api-keys', first_landing_path='/console/api-keys',
+                signup_path='/console/api-keys')
+    assert row['landing_path'] == row['first_landing_path'] == '/console/api-keys'
+    assert row['signup_path'] == '(account flow)'
+    [journey] = m.build_journeys([row], [], NOW)
+    assert {journey[f] for f in ('landing_path', 'first_landing_path', 'last_tagged_landing')} == {'/console/api-keys'}
+    for malformed in (['/console'], {'path': '/console'}, 7, None):
+        assert event(landing_path=malformed)['landing_path'] == '(unknown)'
+    for private in ('/console/credits', '/console/api-keys/management', '/console/api-keys?email=x@y.com'):
+        assert event(landing_path=private)['landing_path'] == '(account flow)'
+
+
+def test_a_stored_console_first_landing_is_not_replaced_by_a_later_keys_page_visit():
+    # The visitor's first browser event is missing; only the later visit was seen.
+    later = project({'_time': '2026-09-16T21:50:00Z', 'event': 'acquisition.landing_viewed',
+                     'anonymous_fingerprint': 'a' * 64, 'landing_path': '/console/api-keys'}, 'cloud_logging')
+    signup = event(landing_path='/console/api-keys', first_landing_path='/console',
+                   first_utm_source='direct', first_touch_basis='stored_cookie')
+    assert signup['first_landing_path'] == '/console'
+    [journey] = m.build_journeys([later, signup], [], NOW)
+    assert journey['first_landing_path'] == '/console'
+
+
 def test_raw_content_and_identifiers_never_survive_projection():
     row = event(prompt='private', output='private', body={'text': 'private'},
                 email='x@example.com', workspace_id='real-id',
@@ -959,6 +983,76 @@ def test_shared_browser_with_two_accounts_cannot_assign_usage_or_verified_domain
     assert journey['linked_usage_calls'] == 0
     assert not journey['customer_domain_verified']
     assert journey['customer_domain'] == ''
+
+
+def _journey_with_a_kept_visit(visit=None, **stored):
+    """A sign-up whose earliest kept page view may not be its first visit."""
+    kept = project({'_time': '2026-09-16T21:50:00Z', 'event': 'acquisition.landing_viewed',
+                    'anonymous_fingerprint': 'a'*64, 'landing_path': '/pricing', 'utm_source': 'chatgpt.com',
+                    'utm_medium': 'referral', 'utm_campaign': 'later-campaign', 'creative_id': 'later-ad',
+                    'referer_host': 'chatgpt.com', **(visit or {})}, 'cloud_logging')
+    [journey] = m.build_journeys([kept, event(utm_source='chatgpt.com', referer_host='chatgpt.com', **stored)], [], NOW)
+    return {k: journey[k] for k in ('first_source', 'first_medium', 'first_utm_campaign', 'first_creative_id',
+                                    'first_landing_path', 'first_referrer_domain')}
+
+
+@pytest.mark.parametrize('landing, reported', [('/', '/'), ('/console/credits', '(account flow)')])
+def test_a_stored_direct_first_visit_borrows_nothing_from_a_later_referral(landing, reported):
+    assert _journey_with_a_kept_visit(
+        first_utm_source='direct', first_utm_medium='none', first_landing_path=landing,
+        first_touch_basis='stored_cookie',
+    ) == {'first_source': 'direct', 'first_medium': 'none', 'first_utm_campaign': '', 'first_creative_id': '',
+          'first_landing_path': reported, 'first_referrer_domain': ''}
+
+
+def test_a_stored_campaign_first_visit_does_not_gain_a_later_referrer_or_ad():
+    journey = _journey_with_a_kept_visit(
+        first_utm_source='newsletter', first_utm_medium='email', first_utm_campaign='launch',
+        first_landing_path='/', first_touch_basis='stored_cookie')
+    assert (journey['first_source'], journey['first_utm_campaign']) == ('newsletter', 'launch')
+    assert (journey['first_referrer_domain'], journey['first_creative_id']) == ('', '')
+
+
+def test_an_older_sign_up_does_not_borrow_from_a_different_visit():
+    # No first_touch_basis: the source and campaign were stored, the referrer and ad were not.
+    journey = _journey_with_a_kept_visit(first_utm_source='direct', first_utm_medium='none', first_landing_path='/')
+    assert (journey['first_source'], journey['first_utm_campaign']) == ('direct', '')
+    assert (journey['first_referrer_domain'], journey['first_creative_id']) == ('', '')
+
+
+@pytest.mark.parametrize('stored, kept', [
+    ({'first_utm_campaign': 'launch'}, {'utm_campaign': 'spring'}),
+    ({'first_utm_campaign': 'launch'}, {}),
+    ({}, {'utm_campaign': 'launch'}),
+    # An ordinary Google visit, then a Google ad.
+    ({}, {'utm_source': 'google', 'utm_medium': 'paid_search'}),
+    # Two campaigns that are both hidden are not known to be the same one.
+    ({'first_utm_campaign': 'launch|a'}, {'utm_campaign': 'launch|b'}),
+])
+def test_an_older_sign_up_needs_the_same_source_medium_and_campaign(stored, kept):
+    visit = {'utm_source': 'www.google.com', 'utm_medium': 'referral', 'utm_campaign': '',
+             'referer_host': 'www.google.com', **kept}
+    journey = _journey_with_a_kept_visit(visit, **{
+        'first_utm_source': 'www.google.com', 'first_utm_medium': 'referral', **stored})
+    assert (journey['first_source'], journey['first_medium']) == ('google', 'referral')
+    assert (journey['first_creative_id'], journey['first_landing_path'], journey['first_referrer_domain']) == (
+        '', '(unknown)', '')
+
+
+def test_an_older_sign_up_is_completed_from_its_own_first_visit():
+    google = {'utm_source': 'www.google.com', 'referer_host': 'www.google.com', 'utm_campaign': 'launch',
+              'creative_id': 'message-a', 'landing_path': '/vibe-coders'}
+    journey = _journey_with_a_kept_visit(
+        google, first_utm_source='www.google.com', first_utm_medium='referral', first_utm_campaign='launch')
+    assert journey == {'first_source': 'google', 'first_medium': 'referral', 'first_utm_campaign': 'launch',
+                       'first_creative_id': 'message-a', 'first_landing_path': '/vibe-coders',
+                       'first_referrer_domain': 'www.google.com'}
+
+
+def test_a_sign_up_with_no_stored_first_visit_uses_the_earliest_kept_one():
+    assert _journey_with_a_kept_visit() == {
+        'first_source': 'chatgpt', 'first_medium': 'referral', 'first_utm_campaign': 'later-campaign',
+        'first_creative_id': 'later-ad', 'first_landing_path': '/pricing', 'first_referrer_domain': 'chatgpt.com'}
 
 
 def test_missing_pre_auth_cookie_is_unknown_not_an_invented_direct_visit():

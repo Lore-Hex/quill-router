@@ -48,11 +48,26 @@ const FirstRegion = "us-central1"
 // but the first end in the region's name, so that no node of one publishes
 // to the other's log by a setting left out.
 func Names(region string) (topics, subscriptions []string) {
-	end := ""
-	if region != FirstRegion {
-		end = "-" + region
-	}
+	end := nameEnd(region)
 	return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}
+}
+
+// Archive is a region's own archive of its settle log: the subscription that
+// writes it, and its bucket in project. The bucket of any region but the first
+// has a shorter name, since one with the region in it would be longer than the
+// 63 characters that Cloud Storage takes.
+func Archive(region, project string) (subscription, bucket string) {
+	if region == FirstRegion {
+		return "settle-log-archive", "tr-fastpath-archive-settle-log-" + project
+	}
+	return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project
+}
+
+func nameEnd(region string) string {
+	if region == FirstRegion {
+		return ""
+	}
+	return "-" + region
 }
 
 // Errors a publish can end with besides Pub/Sub's own.

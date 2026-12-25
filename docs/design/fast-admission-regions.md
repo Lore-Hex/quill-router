@@ -165,7 +165,8 @@ has it.
    subscriptions and the publishing endpoint by one rule in the code:
    us-central1 keeps its names, any other region's end in the region
    (`settlelog.Names`, and `settlelog.Endpoint` for the endpoint). The refill
-   command goes by its lease's region for the archive that it reads. The unit
+   command goes by its lease's region for the archive that it reads
+   (`settlelog.Archive`). The unit
    stops naming them once every node's release has the rule. A node whose
    address is not in its region's subnet range (`-region-range`) does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
@@ -179,11 +180,17 @@ has it.
    pages. A read of one lease by its key is not bound by this: a front door
    that takes a terminal, the drain log's append and the stager of records all
    read leases of either region.
-4. **The jobs that look at the whole database run in one cell**, the first of
-   the configured ones: the fleet audit, the record comparison, the sweep that
-   retires authorizations and the one that cleans up after it. They stop while
-   that cell is lost, and an alert says so. Finishing a pack whose work is not
-   done stays with both: either finishes the other's.
+4. **The two audits that look at the whole database run in one cell**, the first
+   of the configured ones: the fleet audit and the record comparison, each a
+   setting of the node's (`-fleet-audit`, off unless set, and
+   `-compare-records`, which the second cell's nodes have to be given as
+   `false`). They stop while that cell is lost, and an alert says so. The sweep
+   that retires authorizations and the one that cleans up after it stay with
+   every auditor of both cells, as with every auditor of one today: retiring is
+   one guarded transaction for each lease, the cleanup only deletes what has
+   retired, twice does what once does, and nothing stops with a cell.
+   Finishing a pack whose work is not done stays with both too: either finishes
+   the other's.
 5. **A terminal or heartbeat whose owner is in the other cell** is sent to it
    once, over the network that both share, and through no peer. When that fails
    it is evidence of nothing: no lease is revoked for it and no front door

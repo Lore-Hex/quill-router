@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -413,6 +414,61 @@ func TestRefillRefusesBadArgsAndYesFlag(t *testing.T) {
 	if !reachedOpen || code != 1 || !errors.Is(err, openSentinel) {
 		t.Fatalf("dash lease %q: reachedOpen=%v code=%d err=%v", dashLease, reachedOpen, code, err)
 	}
+}
+
+// TestRefillGoesByItsLeasesRegion: the sample and the files that it reads are
+// those of the lease's own region's archive.
+func TestRefillGoesByItsLeasesRegion(t *testing.T) {
+	open := onShared(t)
+	f := newRefillFixture(t, open)
+	for region, want := range map[string][]string{
+		"us-central1": {"test-proj", "settle-log-archive", "tr-fastpath-archive-settle-log-test-proj"},
+		"us-east4":    {"test-proj", "settle-log-archive-us-east4", "tr-fp-settle-log-us-east4-test-proj"},
+	} {
+		if _, err := shared.Apply(context.Background(), []*spanner.Mutation{spanner.UpdateMap("tr_lease", map[string]any{
+			"workspace_id": f.ws, "lease_id": f.ref.LeaseID, "region": region})}); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		env := runEnv{now: func() time.Time { return f.readEndAt }, getenv: func(string) string { return "" },
+			in: strings.NewReader("no\n"), errOut: io.Discard,
+			sampleMetric: func(_ context.Context, project, subscription string, _ time.Time) (time.Time, time.Duration, error) {
+				got = append(got, project, subscription)
+				return f.sampledAt, 30 * time.Second, nil
+			},
+			openBucket: func(_ context.Context, name string) (archive.Bucket, error) {
+				got = append(got, name)
+				return f.bucket, nil
+			}}
+		var stdout bytes.Buffer
+		code, err := env.run(context.Background(), []string{"-database", refillTestDB, "refill", f.ws, f.ref.LeaseID}, &stdout, open)
+		if code != 3 || err != nil || !strings.Contains(stdout.String(), "declined") || !slices.Equal(got, want) {
+			t.Errorf("a lease of %s: code %d, %v, %s; read %q, want %q", region, code, err, stdout.String(), got, want)
+		}
+	}
+}
+
+// TestRefillReadsItsLeaseFirst: a lease that cannot be read, or is not there,
+// ends the command, and nothing is read, asked or answered after it.
+func TestRefillReadsItsLeaseFirst(t *testing.T) {
+	for _, unread := range []error{errors.New("no answer"), store.ErrNoLease} {
+		var out bytes.Buffer
+		code, err := refillCommand(context.Background(), regionless{err: unread}, store.LeaseRef{Workspace: "ws1", LeaseID: "l1"},
+			"test-proj", runEnv{}, &out)
+		if code != 1 || !errors.Is(err, unread) || out.Len() != 0 {
+			t.Errorf("%v: code %d, %v, answered %q", unread, code, err, out.String())
+		}
+	}
+}
+
+// regionless is a store that cannot read a lease's row, and does nothing else.
+type regionless struct {
+	refillStore
+	err error
+}
+
+func (r regionless) ReadLease(context.Context, store.LeaseRef) (store.Lease, time.Time, error) {
+	return store.Lease{}, time.Time{}, r.err
 }
 
 func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
@@ -984,7 +1040,7 @@ func TestRefillTimeoutCoversOperatorAnswer(t *testing.T) {
 }
 
 type commitHookStore struct {
-	auditor.RefillStore
+	refillStore
 	onCommit func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error)
 }
 
@@ -999,7 +1055,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 		f := newRefillFixture(t, open)
 		boom := errors.New("rpc lost")
 		wrapped := commitHookStore{
-			RefillStore: f.store,
+			refillStore: f.store,
 			onCommit: func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
 				return nil, time.Time{}, boom
 			},
@@ -1026,7 +1082,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 	t.Run("ErrRefillChanged exits 3", func(t *testing.T) {
 		f := newRefillFixture(t, open)
 		wrapped := commitHookStore{
-			RefillStore: f.store,
+			refillStore: f.store,
 			onCommit: func(_ context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
 				return []store.CommitResult{{Ref: reqs[0].Ref, Refused: store.RefusedVersion}}, f.readEndAt, nil
 			},
