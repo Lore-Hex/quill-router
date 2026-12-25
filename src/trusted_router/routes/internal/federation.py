@@ -43,7 +43,7 @@ from trusted_router.oauth_app_policy import oauth_app_is_effectively_suspended
 from trusted_router.openai_safety import owner_digest
 from trusted_router.routes.helpers import json_body
 from trusted_router.routes.internal._shared import require_internal_gateway
-from trusted_router.scopes import batch_marked, batch_only, low_cost_only
+from trusted_router.scopes import batch_marked, batch_only
 from trusted_router.security import constant_time_equal
 from trusted_router.services.credit_transfer import (
     CreditTransferUnavailable,
@@ -149,8 +149,6 @@ def register(router: APIRouter) -> None:
             # record but drops `scopes` would import a delegated key as legacy and
             # fail open, so scope support must be declared rather than assumed.
             if api_key.scopes and "scopes" not in declared_features:
-                raise api_error(404, "Unknown API key", ErrorType.NOT_FOUND)
-            if low_cost_only(api_key) and "models-low-cost-v1" not in declared_features:
                 raise api_error(404, "Unknown API key", ErrorType.NOT_FOUND)
 
             app_id = getattr(api_key, "app_id", "") or ""

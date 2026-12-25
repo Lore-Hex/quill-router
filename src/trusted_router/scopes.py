@@ -18,9 +18,6 @@ SCOPE_INFERENCE = "inference"
 SCOPE_PROFILE = "profile"
 SCOPE_BALANCE_READ = "balance:read"
 SCOPE_ACTIVITY_READ = "activity:read"
-# Narrowing restriction applied to agent starter keys; never requestable via
-# /oauth/authorize or key-creation APIs and omitted from KNOWN_SCOPES.
-SCOPE_LOW_COST_MODELS = "models:low_cost"
 
 KNOWN_SCOPES = frozenset(
     {
@@ -30,9 +27,6 @@ KNOWN_SCOPES = frozenset(
         SCOPE_ACTIVITY_READ,
     }
 )
-
-# All scopes permitted on stored ApiKey records (excludes private batch scopes).
-STORED_SCOPES = KNOWN_SCOPES | frozenset({SCOPE_LOW_COST_MODELS})
 
 DEFAULT_DELEGATED_SCOPES = [
     SCOPE_INFERENCE,
@@ -45,23 +39,16 @@ def validate_api_key_scopes(
     scopes: Iterable[str] | None,
     *,
     management: bool,
-    allow_restrictions: bool = False,
 ) -> list[str]:
     """Return a stored scope list or reject an invalid key shape."""
     normalized = list(scopes or [])
-    allowed = STORED_SCOPES if allow_restrictions else KNOWN_SCOPES
-    unknown = sorted(set(normalized) - allowed)
+    unknown = sorted(set(normalized) - KNOWN_SCOPES)
     if unknown:
         noun = "scope" if len(unknown) == 1 else "scopes"
         raise ValueError(f"Unknown API key {noun}: {', '.join(unknown)}")
     if management and normalized:
         raise ValueError("Management API keys cannot have scopes")
     return normalized
-
-
-def low_cost_only(key: object) -> bool:
-    """Whether the key carries the low-cost model restriction."""
-    return SCOPE_LOW_COST_MODELS in (getattr(key, "scopes", None) or ())
 
 
 def batch_marked(record: object) -> bool:

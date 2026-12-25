@@ -181,9 +181,7 @@ class InMemoryApiKeys:
         app_id: str = "",
     ) -> tuple[str, ApiKey]:
         with self._lock:
-            validated_scopes = validate_api_key_scopes(
-                scopes, management=management, allow_restrictions=True
-            )
+            validated_scopes = validate_api_key_scopes(scopes, management=management)
             key = raw_key or new_api_key()
             key_id = new_key_id()
             salt = new_hash_salt()

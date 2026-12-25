@@ -28,11 +28,10 @@ from trusted_router.auth import SettingsDep, is_api_key_expired
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
-from trusted_router.low_cost import low_cost_scope_error
 from trusted_router.money import format_money_display, format_money_precise
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
-from trusted_router.scopes import batch_marked, batch_only, low_cost_only
+from trusted_router.scopes import batch_marked, batch_only
 from trusted_router.spend_windows import spend_window_headers, spend_window_limit_error_message
 from trusted_router.storage import STORE
 from trusted_router.storage_key_patch import has_spend_limit
@@ -189,8 +188,6 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
     if key.disabled or is_api_key_expired(key.expires_at):
         raise api_error(404, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
-    if low_cost_only(key):
-        raise low_cost_scope_error(control_origin=f"https://{settings.trusted_domain}")
     if key.federated_home:
         raise api_error(
             403,

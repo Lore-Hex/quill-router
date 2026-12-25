@@ -11,9 +11,7 @@ import stat
 import subprocess
 import threading
 import time
-from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -22,7 +20,6 @@ import httpx
 import pytest
 import uvicorn
 from bs4 import BeautifulSoup
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from google.api_core import exceptions as google_exceptions
 
@@ -31,27 +28,15 @@ from tests.fakes.spanner import make_fake_store
 from trusted_router import (
     brand_theme,
     catalog,
-    catalog_registry,
-    pool_budget,
     storage_gcp,  # noqa: F401 - bind real utcnow before any test patches storage_models.utcnow
     storage_models,
     storage_rate_limits,
 )
-from trusted_router.catalog import Model, ModelEndpoint, PriceTier
 from trusted_router.config import Settings
-from trusted_router.low_cost import (
-    AGENT_KEY_DEFAULT_LIMIT_MICRODOLLARS,
-    AGENT_KEY_DEFAULT_MODEL,
-    LOW_COST_MAX_INPUT_MICRODOLLARS_PER_MILLION,
-    LOW_COST_MAX_OUTPUT_MICRODOLLARS_PER_MILLION,
-    endpoint_is_low_cost,
-    low_cost_scope_error,
-)
 from trusted_router.main import create_app
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.oauth_provider import OAUTH_PROVIDERS, OAuthUserInfo
 from trusted_router.routes import helpers as route_helpers
-from trusted_router.routes import inference as inference_routes
 from trusted_router.routes import oauth as oauth_routes
 from trusted_router.routes import oauth_keys as oauth_keys_routes
 from trusted_router.routes.oauth import (
@@ -65,26 +50,19 @@ from trusted_router.routes.oauth_keys import (
     AGENT_CODE_PREFIX,
     AGENT_DEFAULT_NAME,
     AGENT_SIGNUP_COMMAND,
+    AGENT_STARTER_MODEL,
 )
 from trusted_router.scopes import (
     DEFAULT_DELEGATED_SCOPES,
-    KNOWN_SCOPES,
     SCOPE_INFERENCE,
-    SCOPE_LOW_COST_MODELS,
-    low_cost_only,
 )
-from trusted_router.security import lookup_hash_api_key
-from trusted_router.services.batch_classification import check_identity
-from trusted_router.services.batch_runs import RunRefused
 from trusted_router.storage import (
     _STORE_PROXY,
     STORE,
     InMemoryStore,
-    OAuthApp,
     configure_store,
 )
 from trusted_router.typed_balance import live_credit_summary
-from trusted_router.types import UsageType
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -139,7 +117,6 @@ def _approve_agent(
     email: str = "agent-user@example.test",
     name: str | None = "Claude Code",
     limit: str = "0.03",
-    low_cost: bool = True,
     balance_microdollars: int | None = None,
 ) -> tuple[str, dict[str, Any], str, str]:
     session_raw, user_id, ws_id = _session_for(email, balance_microdollars=balance_microdollars)
@@ -155,8 +132,6 @@ def _approve_agent(
         "csrf_token": _hidden_input(page.text, "csrf_token"),
         "limit": limit,
     }
-    if low_cost:
-        form["low_cost_only"] = "1"
     approved = client.post("/auth/approve", data=form, follow_redirects=False)
     assert approved.status_code == 302, approved.text
     assert approved.headers["location"] == "/auth/agent/done"
@@ -164,32 +139,6 @@ def _approve_agent(
     assert exchanged.status_code == 200, exchanged.text
     payload = exchanged.json()
     return payload["key"], payload, user_id, ws_id
-
-
-def _gw_authorize(client: TestClient, lookup_hash: str, **overrides: Any) -> Any:
-    payload: dict[str, Any] = {
-        "api_key_lookup_hash": lookup_hash,
-        "model": AGENT_KEY_DEFAULT_MODEL,
-        "route_type": "chat.completions",
-        "estimated_input_tokens": 32,
-        "max_tokens": 64,
-    }
-    payload.update(overrides)
-    return client.post("/internal/gateway/authorize", json=payload)
-
-
-def _catalog_model(*, cheap: bool) -> str:
-    for model_id, model in sorted(catalog.MODELS.items()):
-        if not model.supports_chat or model.id.startswith("trustedrouter/"):
-            continue
-        credit_eps = [ep for ep in catalog.endpoints_for_model(model_id) if not ep.is_byok]
-        if not credit_eps:
-            continue
-        if cheap and any(endpoint_is_low_cost(model, ep) for ep in credit_eps):
-            return model_id
-        if not cheap and all(not endpoint_is_low_cost(model, ep) for ep in credit_eps):
-            return model_id
-    raise AssertionError(f"missing {'cheap' if cheap else 'expensive'} chat model in catalog")
 
 
 # 1. End-to-end signed-in agent login flow, polling, replay, expiry, and security
@@ -217,8 +166,7 @@ def test_signed_in_agent_flow_pending_key_pending_again(client: TestClient) -> N
     assert "calls itself" in html and "Claude Code" in html
     assert "Only continue if your own agent gave you this link." in html
     assert 'value="0.03"' in html
-    assert 'name="low_cost_only"' in html and "checked" in html
-    assert "Low-cost models only: list price up to $0.50 per million tokens in and $2.00 out." in html
+    assert [box["name"] for box in BeautifulSoup(html, "html.parser").select("input:not([type=hidden])")] == ["limit"]
     assert "which has $0.50" in html
     assert "will receive a delegated API key" not in html
     assert "trustedrouter.com" not in BeautifulSoup(html, "html.parser").get_text()
@@ -231,7 +179,6 @@ def test_signed_in_agent_flow_pending_key_pending_again(client: TestClient) -> N
             "consent": _hidden_input(html, "consent"),
             "csrf_token": _hidden_input(html, "csrf_token"),
             "limit": "0.03",
-            "low_cost_only": "1",
         },
         follow_redirects=False,
     )
@@ -259,11 +206,10 @@ def test_signed_in_agent_flow_pending_key_pending_again(client: TestClient) -> N
     assert key is not None
     assert key.name == "Claude Code"
     assert key.management is False
-    assert key.limit_microdollars == AGENT_KEY_DEFAULT_LIMIT_MICRODOLLARS
+    assert key.limit_microdollars == 30_000
     assert key.limit_reset is None
-    assert key.scopes == [SCOPE_INFERENCE, SCOPE_LOW_COST_MODELS]
+    assert key.scopes == [SCOPE_INFERENCE]
     assert client.get("/v1/credits", headers=_bearer(payload["key"])).status_code == 403
-    assert key.python_admission_only is True
 
     # Polling again after consumption answers 202 pending.
     again = client.post("/v1/auth/keys", json={"code_verifier": verifier})
@@ -285,7 +231,6 @@ def test_link_only_attacker_cannot_consume_or_receive_approval(client: TestClien
             "consent": _hidden_input(page.text, "consent"),
             "csrf_token": _hidden_input(page.text, "csrf_token"),
             "limit": "0.03",
-            "low_cost_only": "1",
         },
         follow_redirects=False,
     )
@@ -360,7 +305,6 @@ def test_second_approval_of_same_agent_link_works_after_lost_answer(client: Test
                 "consent": _hidden_input(page.text, "consent"),
                 "csrf_token": _hidden_input(page.text, "csrf_token"),
                 "limit": limit,
-                "low_cost_only": "1",
             },
             follow_redirects=False,
         )
@@ -473,7 +417,6 @@ def test_agent_approval_waits_one_hour_and_expired_answers_pending(
                     "consent": _hidden_input(page.text, "consent"),
                     "csrf_token": _hidden_input(page.text, "csrf_token"),
                     "limit": "0.03",
-                    "low_cost_only": "1",
                 },
                 follow_redirects=False,
             ).status_code
@@ -492,7 +435,7 @@ def test_agent_approval_waits_one_hour_and_expired_answers_pending(
     assert expired.json() == {"status": "pending"}
 
 
-def test_cancel_edited_limit_unticked_box_html_name_and_validation(client: TestClient) -> None:
+def test_cancel_edited_limit_html_name_and_validation(client: TestClient) -> None:
     # Bad code_challenge and bad name are rejected with 400.
     for params in (
         {},
@@ -531,9 +474,9 @@ def test_cancel_edited_limit_unticked_box_html_name_and_validation(client: TestC
     assert "Cancelled. You can close this page." in cancel_resp.text
     assert client.post("/v1/auth/keys", json={"code_verifier": "xss-verifier-" + "a" * 35}).status_code == 202
 
-    # Edited limit + unticked low-cost checkbox (and forged usage_limit_type is forced to None).
-    v_unticked = "unticked-verifier-" + "u" * 30
-    challenge_u = _pkce_challenge(v_unticked)
+    # Edited limit (and forged usage_limit_type is forced to None).
+    v_edited = "edited-verifier-" + "u" * 30
+    challenge_u = _pkce_challenge(v_edited)
     page_u = client.get("/auth/agent", params={"code_challenge": challenge_u, "name": "Custom Agent"})
     assert page_u.status_code == 200
     consent_u_id = _hidden_input(page_u.text, "consent")
@@ -553,21 +496,18 @@ def test_cancel_edited_limit_unticked_box_html_name_and_validation(client: TestC
     # Approving must not mutate the stored ConsentRequest in the memory store.
     stored_consent = STORE.get_consent_request(consent_u_id)
     assert stored_consent is not None
-    assert stored_consent.limit_microdollars == AGENT_KEY_DEFAULT_LIMIT_MICRODOLLARS
+    assert stored_consent.limit_microdollars == 30_000
     assert stored_consent.limit_reset is None
-    assert SCOPE_LOW_COST_MODELS in stored_consent.scopes
 
-    exchanged_u = client.post("/v1/auth/keys", json={"code_verifier": v_unticked})
+    exchanged_u = client.post("/v1/auth/keys", json={"code_verifier": v_edited})
     assert exchanged_u.status_code == 200
-    raw_unticked = exchanged_u.json()["key"]
-    key = STORE.get_key_by_raw(raw_unticked)
+    raw_edited = exchanged_u.json()["key"]
+    key = STORE.get_key_by_raw(raw_edited)
     assert key is not None
     assert key.limit_microdollars == 1_500_000
     assert key.limit_reset is None
     assert key.management is False
     assert key.scopes == [SCOPE_INFERENCE]
-    assert not low_cost_only(key)
-    assert key.python_admission_only is False
 
 
 def test_disabled_user_cannot_approve_or_exchange(client: TestClient) -> None:
@@ -587,7 +527,6 @@ def test_disabled_user_cannot_approve_or_exchange(client: TestClient) -> None:
                 "consent": _hidden_input(page.text, "consent"),
                 "csrf_token": _hidden_input(page.text, "csrf_token"),
                 "limit": "0.03",
-                "low_cost_only": "1",
             },
             follow_redirects=False,
         ).status_code
@@ -732,7 +671,6 @@ def test_new_google_account_gets_starter_credit_and_returns_to_agent_link() -> N
                 "consent": _hidden_input(consent.text, "consent"),
                 "csrf_token": _hidden_input(consent.text, "csrf_token"),
                 "limit": "0.03",
-                "low_cost_only": "1",
             },
             follow_redirects=False,
         )
@@ -970,7 +908,7 @@ def test_normal_auth_flow_behaves_exactly_as_before(client: TestClient) -> None:
     assert signed_out.status_code == 401
     assert "New accounts created here start at $0." in signed_out.text
 
-    # Signed-in /auth shows callback host, funding step, reset selector, and NO low-cost checkbox.
+    # Signed-in /auth shows callback host, funding step, and reset selector.
     session_raw, user_id, _ = _session_for("normal@example.test")
     client.cookies.set("tr_session", session_raw)
     page = client.get(
@@ -986,7 +924,6 @@ def test_normal_auth_flow_behaves_exactly_as_before(client: TestClient) -> None:
     assert page.status_code == 200
     assert "normal-app.example.test" in page.text
     assert 'name="usage_limit_type"' in page.text
-    assert 'name="low_cost_only"' not in page.text
 
     # Query param scopes on /auth cannot spoof agent mode.
     spoof = client.get(
@@ -994,11 +931,11 @@ def test_normal_auth_flow_behaves_exactly_as_before(client: TestClient) -> None:
         params={
             "callback_url": "https://trustedrouter.com/auth/agent/done",
             "code_challenge": challenge,
-            "scopes": SCOPE_LOW_COST_MODELS,
+            "scopes": SCOPE_INFERENCE,
         },
     )
     assert spoof.status_code == 200
-    assert 'name="low_cost_only"' not in spoof.text
+    assert "Approve agent API key" not in spoof.text
     assert 'name="usage_limit_type"' in spoof.text
 
     approved = client.post(
@@ -1027,7 +964,6 @@ def test_normal_auth_flow_behaves_exactly_as_before(client: TestClient) -> None:
     assert key.scopes == DEFAULT_DELEGATED_SCOPES
     assert key.limit_microdollars == 5_000_000
     assert key.limit_reset == "monthly"
-    assert key.python_admission_only is False
 
 
 # 4. Store raw_code parity across memory, Spanner, and Postgres
@@ -1054,13 +990,13 @@ def test_create_oauth_authorization_code_raw_code_all_backends(backend: str) -> 
         app_id=42,
         code_challenge="a" * 43,
         code_challenge_method="S256",
-        scopes=[*DEFAULT_DELEGATED_SCOPES, SCOPE_LOW_COST_MODELS],
+        scopes=[SCOPE_INFERENCE],
         raw_code=custom_raw,
     )
     assert raw == custom_raw
     consumed = store.consume_oauth_authorization_code(custom_raw)
     assert consumed is not None and consumed.hash == code.hash
-    assert consumed.scopes == [*DEFAULT_DELEGATED_SCOPES, SCOPE_LOW_COST_MODELS]
+    assert consumed.scopes == [SCOPE_INFERENCE]
     assert store.consume_oauth_authorization_code(custom_raw) is None
 
     # Re-approving the same agent link replaces the used code on every backend.
@@ -1073,7 +1009,7 @@ def test_create_oauth_authorization_code_raw_code_all_backends(backend: str) -> 
         app_id=42,
         code_challenge="a" * 43,
         code_challenge_method="S256",
-        scopes=[*DEFAULT_DELEGATED_SCOPES, SCOPE_LOW_COST_MODELS],
+        scopes=[SCOPE_INFERENCE],
         raw_code=custom_raw,
     )
     assert raw2 == custom_raw
@@ -1081,444 +1017,35 @@ def test_create_oauth_authorization_code_raw_code_all_backends(backend: str) -> 
     assert consumed2 is not None and consumed2.hash == code2.hash and consumed2.key_label == "Agent Retry"
 
 
-# 5. Low-cost model scope isolation and enforcement at every check site
+# 5. The spending limit is the key's only restriction
 
 
-def test_low_cost_scope_isolation_and_error_copy(
-    client: TestClient, user_headers: dict[str, str]
-) -> None:
-    assert SCOPE_LOW_COST_MODELS not in KNOWN_SCOPES
-    assert (
-        client.post(
-            "/v1/keys",
-            headers=user_headers,
-            json={"name": "bad", "scopes": ["inference", SCOPE_LOW_COST_MODELS]},
-        ).status_code
-        == 400
-    )
-    assert (
-        SCOPE_LOW_COST_MODELS
-        not in client.get("/.well-known/oauth-authorization-server").json()["scopes_supported"]
-    )
+def test_key_runs_every_model_and_stops_at_its_limit(client: TestClient) -> None:
+    raw, _, _, _ = _approve_agent(client, verifier="limit-verifier-" + "l" * 30, balance_microdollars=5_000_000)
+    key = STORE.get_key_by_raw(raw)
+    assert key is not None
 
-    user = STORE.ensure_user("scope-check@example.test")
-    STORE.create_oauth_app(
-        OAuthApp(
-            id="low-cost-app",
-            owner_user_id=user.id,
-            name="App",
-            redirect_uris=["https://app.example.test/cb"],
-        )
-    )
-    auth_resp = client.get(
-        "/v1/oauth/authorize",
-        params={
-            "response_type": "code",
-            "client_id": "low-cost-app",
-            "redirect_uri": "https://app.example.test/cb",
-            "scope": f"inference {SCOPE_LOW_COST_MODELS}",
-            "code_challenge": "a" * 43,
-            "code_challenge_method": "S256",
-        },
-        follow_redirects=False,
-    )
-    assert auth_resp.status_code == 302
-    assert parse_qs(urlsplit(auth_resp.headers["location"]).query)["error"] == ["invalid_scope"]
-
-    msg_with_origin = low_cost_scope_error(
-        "vendor/big", control_origin="https://trustedrouter.com"
-    ).detail["error"]["message"]
-    assert "list price up to $0.50 per million tokens in and $2.00 out" in msg_with_origin
-    assert msg_with_origin.endswith(
-        "or ask the user for a regular key from https://trustedrouter.com/console/api-keys"
-    )
-    assert low_cost_scope_error("vendor/big").detail["error"]["message"].endswith(
-        "or ask the user for a regular key from /console/api-keys"
-    )
-
-
-def test_low_cost_enforced_at_every_execution_path(
-    client: TestClient,
-    inference_key: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw_low, _, _, ws_id = _approve_agent(
-        client,
-        verifier="low-cost-verifier-" + "l" * 30,
-        email="lowcost@example.test",
-        limit="5.00",
-        low_cost=True,
-        balance_microdollars=5_000_000,
-    )
-    raw_unrestricted, _, _, _ = _approve_agent(
-        client,
-        verifier="unrestricted-verifier-" + "u" * 28,
-        email="unrestricted@example.test",
-        limit="5.00",
-        low_cost=False,
-        balance_microdollars=5_000_000,
-    )
-    low_hash = lookup_hash_api_key(raw_low)
-    unrestricted_hash = lookup_hash_api_key(raw_unrestricted)
-    unscoped_hash = lookup_hash_api_key(inference_key)
-    expensive_model = _catalog_model(cheap=False)
-    cheap_model = _catalog_model(cheap=True)
-
-    # 1. gateway.py authorize: expensive model refused with 403 and no balance hold.
-    bal_before = live_credit_summary(ws_id)["available"]
-    exp = _gw_authorize(client, low_hash, model=expensive_model)
-    assert exp.status_code == 403
-    err = exp.json()["error"]
-    assert err["type"] == "insufficient_scope"
-    assert expensive_model in err["message"] and AGENT_KEY_DEFAULT_MODEL in err["message"]
-    assert "list price up to $0.50 per million tokens in and $2.00 out" in err["message"]
-    assert err["message"].endswith(
-        "or ask the user for a regular key from https://trustedrouter.com/console/api-keys"
-    )
-    assert live_credit_summary(ws_id)["available"] == bal_before
-    assert STORE.get_key_by_raw(raw_low).reserved_microdollars == 0
-
-    # A model that no server offers here is refused as for any other key, not because of its price.
-    unavailable = {
-        "model": "qwen/qwen3-embedding-0.6b-tinfoil",
-        "route_type": "embeddings",
-        "region": "aws-eu-west-3",
-        "provider": {"only": ["tinfoil"], "allow_fallbacks": False},
-    }
-    for key_hash in (low_hash, unrestricted_hash):
-        refused = _gw_authorize(client, key_hash, **unavailable)
-        assert refused.status_code == 400, refused.text
-        assert refused.json()["error"]["type"] == "provider_not_supported"
-
-    # Cheap models and auto (filtered) and fallback to cheap succeed.
-    # In every API: the gateway translates Messages and Responses for chat models.
-    for model_id in (AGENT_KEY_DEFAULT_MODEL, cheap_model):
-        for route_type in ("chat.completions", "messages", "responses"):
-            allowed = _gw_authorize(client, low_hash, model=model_id, route_type=route_type)
-            assert allowed.status_code == 200, (model_id, route_type)
-    auto_low = _gw_authorize(client, low_hash, model="trustedrouter/auto")
-    assert auto_low.status_code == 200
-    low_auto_cands = auto_low.json()["data"]["route_candidates"]
-    assert low_auto_cands and all(
-        endpoint_is_low_cost(catalog.MODELS[ep.model_id], ep)
-        for cand in low_auto_cands
-        if (ep := catalog.endpoint_for_id(cand["endpoint_id"])) is not None
-    )
-    fb = _gw_authorize(client, low_hash, model=expensive_model, models=[cheap_model])
-    assert fb.status_code == 200 and all(
-        c["model"] == cheap_model for c in fb.json()["data"]["route_candidates"]
-    )
-
-    # Non-text routes, additional_cost_reservation, and BYOK are refused.
-    for overrides in [
-        *[
-            {"model": cheap_model, "route_type": rt}
-            for rt in ("images", "videos", "audio.speech", "audio.transcriptions", "decide", "rerank", "tools.fetch", "designs")
-        ],
-        {"model": cheap_model, "route_type": "responses", "additional_cost_reservation_microdollars": 10_000},
-        {"model": cheap_model, "provider": {"usage": "byok"}},
-    ]:
-        r = _gw_authorize(client, low_hash, **overrides)
-        assert r.status_code == 403 and r.json()["error"]["type"] == "insufficient_scope", overrides
-
-    # gateway.py validate refuses non-text route_type and allows chat.completions.
-    assert (
-        client.post(
-            "/internal/gateway/validate",
-            json={"api_key_lookup_hash": low_hash, "route_type": "images"},
-        ).status_code
-        == 403
-    )
-    assert (
-        client.post(
-            "/internal/gateway/validate",
-            json={"api_key_lookup_hash": low_hash, "route_type": "chat.completions"},
-        ).status_code
-        == 200
-    )
-
-    # Unknown zero price, tiered price above ceiling, and per-request fees fail closed.
-    for mid, ep in (
-        (
-            "test-vendor/unknown",
-            ModelEndpoint(
-                id="test-vendor/unknown@openai:credits",
-                model_id="test-vendor/unknown",
-                provider="openai",
-                usage_type="Credits",
-                upstream_id="u",
-                prompt_price_microdollars_per_million_tokens=0,
-                completion_price_microdollars_per_million_tokens=0,
-                price_tiers=(),
-            ),
-        ),
-        (
-            "test-vendor/tiered",
-            ModelEndpoint(
-                id="test-vendor/tiered@openai:credits",
-                model_id="test-vendor/tiered",
-                provider="openai",
-                usage_type="Credits",
-                upstream_id="t",
-                prompt_price_microdollars_per_million_tokens=100_000,
-                completion_price_microdollars_per_million_tokens=200_000,
-                price_tiers=(
-                    PriceTier(128_000, 100_000, 200_000),
-                    PriceTier(None, LOW_COST_MAX_INPUT_MICRODOLLARS_PER_MILLION + 1, 200_000),
-                ),
-            ),
-        ),
-        (
-            "test-vendor/reqfee",
-            ModelEndpoint(
-                id="test-vendor/reqfee@openai:credits",
-                model_id="test-vendor/reqfee",
-                provider="openai",
-                usage_type="Credits",
-                upstream_id="f",
-                prompt_price_microdollars_per_million_tokens=100_000,
-                completion_price_microdollars_per_million_tokens=200_000,
-                request_price_microdollars=500,
-            ),
-        ),
-    ):
-        monkeypatch.setitem(
-            catalog_registry.MODELS,
-            mid,
-            Model(id=mid, name=mid, provider="openai", context_length=128_000, supports_chat=True),
-        )
-        monkeypatch.setitem(catalog_registry.MODEL_ENDPOINTS, ep.id, ep)
-        r = _gw_authorize(client, low_hash, model=mid)
-        assert r.status_code == 403 and r.json()["error"]["type"] == "insufficient_scope", mid
-
-    # Idempotency replay re-checks low-cost eligibility if the frozen endpoint's
-    # price rises while other cheap endpoints remain for the requested alias.
-    first = _gw_authorize(
-        client, low_hash, idempotency_key="idem-1", model=AGENT_KEY_DEFAULT_MODEL
-    )
-    assert first.status_code == 200
-    ep_id = first.json()["data"]["route_candidates"][0]["endpoint_id"]
-    orig_ep = catalog_registry.MODEL_ENDPOINTS[ep_id]
-    monkeypatch.setitem(
-        catalog_registry.MODEL_ENDPOINTS,
-        ep_id,
-        replace(
-            orig_ep,
-            prompt_price_microdollars_per_million_tokens=LOW_COST_MAX_INPUT_MICRODOLLARS_PER_MILLION + 100_000,
-            completion_price_microdollars_per_million_tokens=LOW_COST_MAX_OUTPUT_MICRODOLLARS_PER_MILLION + 100_000,
-            price_tiers=(),
-        ),
-    )
-    replay = _gw_authorize(
-        client, low_hash, idempotency_key="idem-1", model=AGENT_KEY_DEFAULT_MODEL
-    )
-    assert replay.status_code == 403 and replay.json()["error"]["type"] == "insufficient_scope"
-    monkeypatch.setitem(catalog_registry.MODEL_ENDPOINTS, ep_id, orig_ep)
-
-    # Keys without the restriction behave identically to regular keys.
-    auto_unscoped = _gw_authorize(client, unscoped_hash, model="trustedrouter/auto").json()["data"]["route_candidates"]
-    auto_unrestricted = _gw_authorize(client, unrestricted_hash, model="trustedrouter/auto").json()["data"]["route_candidates"]
-    assert [c["endpoint_id"] for c in auto_unscoped] == [c["endpoint_id"] for c in auto_unrestricted]
-    assert _gw_authorize(client, unrestricted_hash, model=expensive_model).status_code == 200
-
-    # 2. inference.py: chat, messages, responses, embeddings.
-    for path, body in (
-        (
-            "/v1/chat/completions",
-            {"model": expensive_model, "messages": [{"role": "user", "content": "hi"}]},
-        ),
-        ("/v1/responses", {"model": expensive_model, "input": "hi"}),
-    ):
-        r = client.post(path, headers=_bearer(raw_low), json=body)
-        assert r.status_code == 403 and r.json()["error"]["type"] == "insufficient_scope", path
-    expensive_messages = next(
-        m.id
-        for m in catalog.MODELS.values()
-        if m.supports_messages
-        and not m.id.startswith("trustedrouter/")
-        and all(
-            not endpoint_is_low_cost(m, ep)
-            for ep in catalog.endpoints_for_model(m.id)
-            if not ep.is_byok
-        )
-    )
-    msg_resp = client.post(
-        "/v1/messages",
-        headers=_bearer(raw_low),
-        json={
-            "model": expensive_messages,
-            "max_tokens": 16,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-    )
-    assert msg_resp.status_code == 403 and msg_resp.json()["error"]["type"] == "insufficient_scope"
-    exp_embed_id = "test-vendor/expensive-embed"
-    monkeypatch.setitem(
-        catalog_registry.MODELS,
-        exp_embed_id,
-        Model(id=exp_embed_id, name=exp_embed_id, provider="openai", context_length=8192, supports_chat=False, supports_embeddings=True),
-    )
-    monkeypatch.setitem(
-        catalog_registry.MODEL_ENDPOINTS,
-        f"{exp_embed_id}@openai:credits",
-        ModelEndpoint(
-            id=f"{exp_embed_id}@openai:credits",
-            model_id=exp_embed_id,
-            provider="openai",
-            usage_type="Credits",
-            upstream_id="e",
-            prompt_price_microdollars_per_million_tokens=LOW_COST_MAX_INPUT_MICRODOLLARS_PER_MILLION + 1,
-            completion_price_microdollars_per_million_tokens=0,
-        ),
-    )
-    emb_resp = client.post(
-        "/v1/embeddings",
-        headers=_bearer(raw_low),
-        json={"model": exp_embed_id, "input": "hi"},
-    )
-    assert emb_resp.status_code == 403 and emb_resp.json()["error"]["type"] == "insufficient_scope"
-
-    # A cheap model is answered from prepaid credits, never through BYOK.
-    billed: list[UsageType | None] = []
-
-    async def record_usage_type(*_args: Any, usage_type: UsageType | None = None, **_kwargs: Any) -> Any:
-        billed.append(usage_type)
-        raise HTTPException(status_code=418)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(inference_routes, "run_chat", record_usage_type)
-        patched.setattr(inference_routes, "run_embeddings", record_usage_type)
-        for require in ("_require_messages_model", "_require_embeddings_model"):
-            patched.setattr(inference_routes, require, lambda _body: catalog.MODELS[cheap_model])
-        messages = [{"role": "user", "content": "hi"}]
-        for path, extra in (
-            ("/v1/responses", {"input": "hi"}),
-            ("/v1/messages", {"max_tokens": 16, "messages": messages}),
-            ("/v1/embeddings", {"input": "hi"}),
-        ):
-            answer = client.post(path, headers=_bearer(raw_low), json={"model": cheap_model, **extra})
-            assert answer.status_code == 418, path
-    assert billed == [UsageType.CREDITS] * 3
-
-    # 3. chat_proxy.py
-    proxy_resp = client.post(
-        "/chat-proxy/v1/chat/completions",
-        headers=_bearer(raw_low),
-        json={"model": expensive_model, "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert proxy_resp.status_code == 403
-    assert proxy_resp.json()["error"]["type"] == "insufficient_scope"
-    assert "/console/api-keys" in proxy_resp.json()["error"]["message"]
-
-    # 4. pool_budget.py and batch_classification.py
-    key_obj = STORE.get_key_by_raw(raw_low)
-    ws_obj = STORE.get_workspace(ws_id)
-    assert key_obj is not None and ws_obj is not None
-    assert pool_budget._usable(key_obj, ws_id, key_obj.hash) is False
-    with pytest.raises(RunRefused):
-        check_identity(
-            key_obj,
-            ws_obj,
-            lookup_hash=key_obj.lookup_hash,
-            assigned=False,
-            valid_until=int(dt.datetime.now(dt.UTC).timestamp()) + 60,
-        )
-
-    # 5. designs.py, video_jobs.py, auction.py
-    monkeypatch.setattr(client.app.state.settings, "auction_enabled", True)
-    for path, body in (
-        ("/internal/gateway/designs/prepare", {"api_key_lookup_hash": low_hash, "authorization_id": "auth_1"}),
-        ("/internal/gateway/designs/job_1/lookup", {"api_key_lookup_hash": low_hash}),
-        (
-            "/internal/gateway/video/replay-lookup",
-            {
-                "api_key_lookup_hash": low_hash,
-                "model": "google/veo-3",
-                "route_type": "videos",
-                "idempotency_key": "v1",
-                "request_fingerprint": "f" * 64,
+    def authorize(model: str, max_tokens: int) -> Any:
+        return client.post(
+            "/internal/gateway/authorize",
+            json={
+                "api_key_lookup_hash": key.lookup_hash,
+                "model": model,
+                "route_type": "chat.completions",
+                "estimated_input_tokens": 32,
+                "max_tokens": max_tokens,
             },
-        ),
-        (
-            "/internal/gateway/auction/orders/register",
-            {
-                "order_id": "o1",
-                "batch_id": "b1",
-                "api_key_lookup_hash": low_hash,
-                "grade": "cheap",
-                "limit_bps": 5000,
-                "lifetime_seconds": 300,
-                "on_deadline": "cancel",
-                "requests": [[100, 100]],
-            },
-        ),
-    ):
-        r = client.post(path, json=body)
-        assert r.status_code == 403 and r.json()["error"]["type"] == "insufficient_scope", (
-            path,
-            r.status_code,
-            r.text,
         )
 
-
-def test_local_inference_computes_control_origin_only_on_refusal(
-    client: TestClient,
-    inference_key: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw_low, _, _, _ = _approve_agent(
-        client,
-        verifier="origin-defer-verifier-" + "o" * 26,
-        email="origindefer@example.test",
-        limit="5.00",
-        low_cost=True,
-        balance_microdollars=5_000_000,
+    dearest = max(
+        (m for m in catalog.MODELS.values() if m.provider == "anthropic" and m.supports_chat),
+        key=lambda m: m.completion_price_microdollars_per_million_tokens,
     )
-    expensive_model = _catalog_model(cheap=False)
-    cheap_model = _catalog_model(cheap=True)
-
-    calls = 0
-    real_origin = inference_routes.request_control_origin
-
-    def counting_origin(request: Any, settings: Settings) -> str:
-        nonlocal calls
-        calls += 1
-        return real_origin(request, settings)
-
-    fake_gen = SimpleNamespace(id="gen_test", tokens_prompt=1)
-    fake_result = SimpleNamespace(
-        request_id="chatcmpl-test",
-        input_tokens=1,
-        output_tokens=1,
-        text="ok",
-        finish_reason="stop",
-    )
-    monkeypatch.setattr(inference_routes, "request_control_origin", counting_origin)
-    monkeypatch.setattr(inference_routes, "run_chat", AsyncMock(return_value=(fake_result, fake_gen)))
-
-    ok_regular = client.post(
-        "/v1/chat/completions",
-        headers=_bearer(inference_key),
-        json={"model": cheap_model, "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert ok_regular.status_code == 200
-    assert calls == 0
-
-    ok_low = client.post(
-        "/v1/chat/completions",
-        headers=_bearer(raw_low),
-        json={"model": cheap_model, "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert ok_low.status_code == 200
-    assert calls == 0
-
-    refused = client.post(
-        "/v1/chat/completions",
-        headers=_bearer(raw_low),
-        json={"model": expensive_model, "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert refused.status_code == 403
-    assert calls == 1
+    assert authorize(AGENT_STARTER_MODEL, 64).status_code == 200
+    assert authorize(dearest.id, 16).status_code == 200
+    # The workspace has $5, but the key may spend only $0.03.
+    refused = authorize(dearest.id, 30_000)
+    assert refused.status_code == 402, refused.text
 
 
 def test_agent_pages_excluded_from_openapi_and_202_documented() -> None:
@@ -1577,9 +1104,8 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
             "openssl",
             "curl",
             "$0.03",
-            "list price up to $0.50 per million tokens in and $2.00 out",
             "Show the link to your user. After they approve:",
-            AGENT_KEY_DEFAULT_MODEL,
+            AGENT_STARTER_MODEL,
             "/console/api-keys",
             "Never print",
             "Never commit",
@@ -1604,7 +1130,7 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
             lines = ["## Get an API key in one command", *[ln for ln in section.splitlines() if ln.strip()]]
             assert len(lines) <= 5, (path, lines)
             assert "export TRUSTEDROUTER_API_KEY=" in section
-            assert AGENT_KEY_DEFAULT_MODEL in section
+            assert AGENT_STARTER_MODEL in section
             assert "default" not in section.lower()
             assert "/auth.md" in section and "/claim" not in text
         assert len(on_client.get("/llms.txt").text) < 30_000
@@ -1798,8 +1324,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                         "consent": _hidden_input(consent.text, "consent"),
                         "csrf_token": _hidden_input(consent.text, "csrf_token"),
                         "limit": "0.03",
-                        "low_cost_only": "1",
-                    },
+                        },
                     follow_redirects=False,
                 )
                 assert approve.status_code == 302

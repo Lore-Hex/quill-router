@@ -9,10 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from trusted_router.auth import SettingsDep, is_api_key_expired
 from trusted_router.design_jobs import DesignJob
 from trusted_router.errors import api_error
-from trusted_router.low_cost import low_cost_scope_error
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
-from trusted_router.scopes import batch_marked, low_cost_only
+from trusted_router.scopes import batch_marked
 from trusted_router.storage import STORE
 from trusted_router.storage_models import ApiKey
 from trusted_router.types import ErrorType
@@ -54,8 +53,6 @@ def _key(body: _Key, *, existing_job: bool = False) -> ApiKey:
     if key is None or key.lookup_hash != body.api_key_lookup_hash or key.disabled or is_api_key_expired(key.expires_at):
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
-    if low_cost_only(key):
-        raise low_cost_scope_error()
     workspace = (
         STORE.get_workspace_for_owner_check(key.workspace_id)
         if existing_job else STORE.get_workspace(key.workspace_id)

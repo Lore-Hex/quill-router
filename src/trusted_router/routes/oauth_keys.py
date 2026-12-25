@@ -25,7 +25,6 @@ from trusted_router.billing_policy import WALLET_ONLY_STABLECOIN_MESSAGE, is_wal
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active
-from trusted_router.low_cost import AGENT_KEY_DEFAULT_LIMIT_TEXT, AGENT_KEY_DEFAULT_MODEL
 from trusted_router.money import (
     dollars_to_microdollars,
     format_money_display,
@@ -39,7 +38,6 @@ from trusted_router.scopes import (
     DEFAULT_DELEGATED_SCOPES,
     KNOWN_SCOPES,
     SCOPE_INFERENCE,
-    SCOPE_LOW_COST_MODELS,
     SCOPE_PROFILE,
 )
 from trusted_router.serialization import key_shape
@@ -68,6 +66,10 @@ AGENT_CODE_PREFIX = "agent_pkce-"
 AGENT_APPROVAL_TTL_SECONDS = 3600
 AGENT_DEFAULT_NAME = "Your coding agent"
 AGENT_NAME_MAX_LENGTH = 60
+AGENT_KEY_LIMIT_TEXT = "0.03"
+# All the key may do is run models: no profile and no balance.
+AGENT_KEY_SCOPES = [SCOPE_INFERENCE]
+AGENT_STARTER_MODEL = "trustedrouter/cheap"
 AGENT_SIGNUP_COMMAND = "npx -y @lore-hex/trusted-router@latest login"
 AGENT_LOAD_KEY_COMMAND = """export TRUSTEDROUTER_API_KEY="$(sed -n 's/^TRUSTEDROUTER_API_KEY=//p' .env | tail -n 1)\""""
 RESET_INTERVALS = {"daily", "weekly", "monthly"}
@@ -298,7 +300,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             agent_consent = _is_agent_consent(consumed)
             limit_microdollars = consumed.limit_microdollars
             limit_reset = consumed.limit_reset
-            scopes = list(consumed.scopes)
             if consumed.client_app_id:
                 limit_microdollars = None if chosen == "none" else dollars_to_microdollars(chosen)
                 limit_reset = None if chosen == "none" else "monthly"
@@ -316,15 +317,12 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                     limit_microdollars = posted_limit
                 if agent_consent:
                     limit_reset = None
-                    if not str(form.get("low_cost_only") or ""):
-                        scopes = [s for s in scopes if s != SCOPE_LOW_COST_MODELS]
                 elif posted_reset_present:
                     limit_reset = posted_reset
             approved_consent = replace(
                 consumed,
                 limit_microdollars=limit_microdollars,
                 limit_reset=limit_reset,
-                scopes=scopes,
             )
             raw_code, code = _create_code_from_consent(
                 approved_consent, settings, agent_consent=agent_consent
@@ -423,7 +421,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             # If the workspace is paused at collection time, the approval is used
             # up (same as the ordinary flow) and the user approves the link again.
             _require_exchange_workspace(code.workspace_id)
-            key_scopes = list(code.scopes) if agent_exchange else DEFAULT_DELEGATED_SCOPES
             raw_key, key = STORE.create_api_key(
                 workspace_id=code.workspace_id,
                 name=code.key_label,
@@ -432,10 +429,7 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 limit_microdollars=code.limit_microdollars,
                 limit_reset=code.limit_reset,
                 expires_at=code.expires_at,
-                scopes=key_scopes,
-                python_admission_only=(
-                    agent_exchange and SCOPE_LOW_COST_MODELS in key_scopes
-                ),
+                scopes=AGENT_KEY_SCOPES if agent_exchange else DEFAULT_DELEGATED_SCOPES,
                 app_id=code.client_app_id,
             )
             # Return the signed-in user's identity alongside the key so the app
@@ -610,10 +604,9 @@ def _agent_params_from_query(request: Request, settings: Settings) -> dict[str, 
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "key_label": agent_name,
-        "limit": AGENT_KEY_DEFAULT_LIMIT_TEXT,
+        "limit": AGENT_KEY_LIMIT_TEXT,
         "usage_limit_type": "",
-        # Only what the page asks for: no profile and no balance.
-        "scopes": [SCOPE_INFERENCE, SCOPE_LOW_COST_MODELS],
+        "scopes": AGENT_KEY_SCOPES,
     }
 
 
@@ -622,7 +615,8 @@ def _is_agent_consent(consent: ConsentRequest | None) -> bool:
         consent is not None
         and not consent.client_app_id
         and not consent.rfc_conformant
-        and SCOPE_LOW_COST_MODELS in consent.scopes
+        # An ordinary request that names our done page as its callback gets the default scopes.
+        and consent.scopes == AGENT_KEY_SCOPES
         and urlsplit(consent.callback_url).path == AGENT_DONE_ENDPOINT_PATH
     )
 
@@ -1317,8 +1311,8 @@ def agent_auth_md(settings: Settings) -> str:
             "",
             "## What the key may do",
             "",
-            f"- Defaults: `$0.03` maximum spend (no reset), low-cost text models only (list price up to $0.50 per million tokens in and $2.00 out, credits only). Recommended model: `{AGENT_KEY_DEFAULT_MODEL}` on `{api_base}`.",
-            f"- Claude models cost more: to use them, ask your user to untick the low-cost box on the approval page. The user can also edit the spending limit there, and change the spending limit or revoke the key later at {keys_url}. For unrestricted models after approval, ask for a regular key at {keys_url}.",
+            f"- It can call every model on `{api_base}` until it has spent `$0.03`. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`: a request that could cost more than what is left is refused.",
+            f"- Your user can set another limit on the approval page, and change the limit or revoke the key later at {keys_url}.",
             "",
             "## Rules",
             "",

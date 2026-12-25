@@ -50,7 +50,7 @@ class TestResolve:
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.headers["x-trustedrouter-federation-token"] == "peer-secret"
             assert set(request.headers["x-trustedrouter-federation-features"].split(",")) == {
-                "scopes", "openai-safety-v1", "workspace-origin-v1", "models-low-cost-v1",
+                "scopes", "openai-safety-v1", "workspace-origin-v1",
             }
             return httpx.Response(200, json={"data": RECORD})
 
@@ -207,90 +207,3 @@ class TestFederatedRecordSafety:
 
     def test_disabled_flag_is_carried(self) -> None:
         assert federated_api_key_from_record({**RECORD, "disabled": True}).disabled is True
-
-
-class TestLowCostFederationFeature:
-    def test_low_cost_key_requires_models_low_cost_v1_feature(self) -> None:
-        from fastapi.testclient import TestClient
-
-        from trusted_router.config import Settings
-        from trusted_router.main import create_app
-        from trusted_router.scopes import (
-            DEFAULT_DELEGATED_SCOPES,
-            SCOPE_LOW_COST_MODELS,
-            low_cost_only,
-        )
-        from trusted_router.storage import STORE
-
-        app = create_app(
-            Settings(
-                environment="test",
-                storage_backend="memory",
-                internal_gateway_token="gw-secret",  # noqa: S106
-                federation_peer_token="peer-secret",  # noqa: S106
-            ),
-            init_observability=False,
-        )
-        client = TestClient(app)
-        user = STORE.ensure_user("fed-low-cost@example.test")
-        ws = STORE.list_workspaces_for_user(user.id)[0]
-        _, low_key = STORE.create_api_key(
-            workspace_id=ws.id,
-            name="starter-key",
-            creator_user_id=user.id,
-            management=False,
-            limit_microdollars=30_000,
-            python_admission_only=True,
-            scopes=[*DEFAULT_DELEGATED_SCOPES, SCOPE_LOW_COST_MODELS],
-        )
-        _, regular_key = STORE.create_api_key(
-            workspace_id=ws.id,
-            name="regular-key",
-            creator_user_id=user.id,
-            management=False,
-            scopes=list(DEFAULT_DELEGATED_SCOPES),
-        )
-        base_headers = {
-            "x-trustedrouter-internal-token": "gw-secret",
-            "x-trustedrouter-federation-token": "peer-secret",
-        }
-
-        legacy_features = "scopes,openai-safety-v1,workspace-origin-v1"
-        refused = client.post(
-            "/v1/internal/federation/resolve-key",
-            headers={**base_headers, "x-trustedrouter-federation-features": legacy_features},
-            json={"api_key_lookup_hash": low_key.lookup_hash},
-        )
-        assert refused.status_code == 404
-        regular_ok = client.post(
-            "/v1/internal/federation/resolve-key",
-            headers={**base_headers, "x-trustedrouter-federation-features": legacy_features},
-            json={"api_key_lookup_hash": regular_key.lookup_hash},
-        )
-        assert regular_ok.status_code == 200
-
-        captured_features: list[str] = []
-
-        def transport_handler(req: httpx.Request) -> httpx.Response:
-            captured_features.append(req.headers.get("x-trustedrouter-federation-features", ""))
-            resp = client.post(
-                req.url.path,
-                headers={
-                    "x-trustedrouter-internal-token": "gw-secret",
-                    "x-trustedrouter-federation-token": req.headers["x-trustedrouter-federation-token"],
-                    "x-trustedrouter-federation-features": req.headers["x-trustedrouter-federation-features"],
-                },
-                content=req.content,
-            )
-            return httpx.Response(resp.status_code, json=resp.json())
-
-        fed_client = FederationClient(
-            home_base_url="https://trustedrouter.com",
-            peer_token="peer-secret",  # noqa: S106
-            client=httpx.Client(transport=httpx.MockTransport(transport_handler)),
-        )
-        record = fed_client.resolve(low_key.lookup_hash)
-        assert record is not None
-        assert "models-low-cost-v1" in captured_features[0].split(",")
-        imported = federated_api_key_from_record(record)
-        assert low_cost_only(imported) is True

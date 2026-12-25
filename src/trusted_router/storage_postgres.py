@@ -3663,9 +3663,7 @@ class PostgresStore(OperationalAnalyticsReads):
         scopes: list[str] | None = None,
         app_id: str = "",
     ) -> tuple[str, ApiKey]:
-        validated_scopes = validate_api_key_scopes(
-            scopes, management=management, allow_restrictions=True
-        )
+        validated_scopes = validate_api_key_scopes(scopes, management=management)
         raw = raw_key or new_api_key()
         key = ApiKey(
             hash=new_key_id(),
