@@ -1,0 +1,21 @@
+name: Validate isolated gateway probe
+on:
+  pull_request:
+    paths:
+      - "infra/gateway-probe/**"
+      - ".github/workflows/gateway-probe-review.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  mock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - run: terraform -chdir=infra/gateway-probe fmt -check -recursive
+      - run: terraform -chdir=infra/gateway-probe init -input=false -backend=false -lockfile=readonly
+      - run: terraform -chdir=infra/gateway-probe validate
+      - run: terraform -chdir=infra/gateway-probe test
