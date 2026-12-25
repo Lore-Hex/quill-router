@@ -1906,6 +1906,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_llm_zero_data_retention() -> str:
         return public_page_html(settings, "llm-zero-data-retention")
 
+    @public_html_route("/verify-ai-model")
+    def seo_verify_ai_model() -> str:
+        return public_page_html(settings, "verify-ai-model")
+
+    @public_html_route("/llm-model-substitution")
+    def seo_llm_model_substitution() -> str:
+        return public_page_html(settings, "llm-model-substitution")
+
+    @public_html_route("/confidential-inference-verification")
+    def seo_confidential_inference_verification() -> str:
+        return public_page_html(settings, "confidential-inference-verification")
+
+    @public_html_route("/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+    def seo_cloud_inference_hub() -> str:
+        return public_page_html(settings, "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+
+    @public_html_route("/multi-cloud-llm-api")
+    def seo_multi_cloud_llm_api() -> str:
+        return public_page_html(settings, "multi-cloud-llm-api")
+
+    @public_html_route("/bedrock-throttling-quota-guide")
+    def seo_bedrock_quota_guide() -> str:
+        return public_page_html(settings, "bedrock-throttling-quota-guide")
+
     @public_html_route("/claude-api-privacy")
     def seo_claude_api_privacy() -> str:
         return public_page_html(settings, "claude-api-privacy")
