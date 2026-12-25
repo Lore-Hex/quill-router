@@ -125,13 +125,18 @@ What is checked:
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - With --size, for --of heartbeat and --of settle (and optional --end, defaulting
-  to 24 hours after --start), the window [start, end) may be any positive length
-  for --of heartbeat and four hours or more for --of settle, --earlier is not
-  accepted, and the size counts when it is whole with no wrong ends, the step's
+  to 24 hours after --start), the window [start, end) is four hours or more,
+  --earlier is not accepted, and the size counts when it is whole with no wrong ends, the step's
   new path served at least 1,000 strictly within the window, and at least 10 of
-  the step's hundredth were compared strictly within it. For --of settle a
-  difference that the totals show within ten minutes of either end is a wrong
-  end too, so the lines have to reach past both.
+  the step's hundredth were compared strictly within it. A difference that the
+  totals show within ten minutes of either end is a wrong end too, so the lines
+  have to reach past both. A size of heartbeats is a day at most: a process says
+  its held-back ones for the latest HEARTBEAT_HELD_BACK_HOURS hours of admission
+  alone, so a longer window would lose the first of them.
+- With --size --tenth, for the first size of a step when it has too few for that:
+  the window is a day or more, the new path served at least 100 within it, and
+  nothing is asked of the hundredth. All else is as of any size, and the size
+  after it is a half and not all (design section 8.1).
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -166,6 +171,7 @@ LEAST = 1000
 WINDOW_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
+TENTH_SERVED_LEAST = 100
 EARLIER_MAX = 7
 FORCED = 5
 DAY_MS = 24 * 3_600_000
@@ -900,6 +906,21 @@ def faults_of(
     return found
 
 
+def size_fault(of: str, start: int, end: int, *, tenth: bool = False) -> str | None:
+    """Why [start, end) is no window of a size, or none."""
+    if of not in SERVED:
+        return f"--size is not for --of {of}"
+    if end <= start:
+        return "a size's end must be after its start"
+    if end - start < WINDOW_MS:
+        return "a size's window is four hours or more"
+    if of == "heartbeat" and end - start > DAY_MS:
+        return "a size of heartbeats is a day at most"
+    if tenth and end - start < DAY_MS:
+        return "a tenth with too few has run a day or more"
+    return None
+
+
 def day(
     lines: Iterable[str],
     of: str,
@@ -910,18 +931,18 @@ def day(
     earlier: Sequence[int] = (),
     *,
     size: bool = False,
+    tenth: bool = False,
     passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
-    apart."""
+    apart. `tenth` is a first size that has too few for the numbers of a size."""
+    if tenth and not size:
+        raise ValueError("--tenth is for a size")
     if size:
-        if of not in SERVED:
-            raise ValueError(f"--size is not for --of {of}")
-        if end <= start:
-            raise ValueError("a size end must be after its start")
-        if of == "settle" and end - start < WINDOW_MS:
-            raise ValueError("a size of settles is four hours or more")
+        fault = size_fault(of, start, end, tenth=tenth)
+        if fault:
+            raise ValueError(fault)
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -1175,18 +1196,21 @@ def day(
         "whole": whole,
     }
     if size:
+        served_least = TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST
+        held_back_least = 0 if tenth else SIZE_HELD_BACK_LEAST
         result.update({
             "size": True,
+            "tenth": tenth,
             "served": size_served,
-            "served_least": SIZE_SERVED_LEAST,
+            "served_least": served_least,
             "held_back_compared": size_held_back_compared,
-            "held_back_least": SIZE_HELD_BACK_LEAST,
+            "held_back_least": held_back_least,
             "held_back_ends": dict(sorted(held_back_ends.items())),
             "counts": (
                 whole
                 and not wrong
-                and size_served >= SIZE_SERVED_LEAST
-                and size_held_back_compared >= SIZE_HELD_BACK_LEAST
+                and size_served >= served_least
+                and size_held_back_compared >= held_back_least
             ),
         })
     else:
@@ -1201,6 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start", type=boundary_milliseconds, required=True)
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
+    parser.add_argument("--tenth", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
@@ -1208,8 +1233,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
     parser.add_argument("logs", nargs="*")
     args = parser.parse_args(argv)
-    if args.size and args.of not in SERVED:
-        parser.error(f"--size is not for --of {args.of}")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
     if (args.of in PASSES) != bool(args.passes):
@@ -1217,10 +1240,11 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
-    if args.size and end <= args.start:
-        parser.error("--end must be after --start")
-    if args.size and args.of == "settle" and end - args.start < WINDOW_MS:
-        parser.error("a size of settles is four hours or more")
+    fault = size_fault(args.of, args.start, end, tenth=args.tenth) if args.size else None
+    if fault:
+        parser.error(fault)
+    if args.tenth and not args.size:
+        parser.error("--tenth is for a size")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
@@ -1245,6 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
             args.explained,
             args.earlier,
             size=args.size,
+            tenth=args.tenth,
             passes=passes,
         )
     if args.apart:

@@ -10,11 +10,11 @@ import google.auth
 import httpx
 
 from scripts.axiom_growth import partition_store as ps
+from scripts.axiom_growth.checkpoint_index import MAX_HASHES
 from scripts.axiom_growth.partition_shadow import ShadowObjects, load_checkpoint
 
 PREFIX = 'projection-restore-v1/'
 STRIDE = 64  # At most one quarter of the index per invocation.
-MAX_ROWS = 750_000
 MAX_PREFIX_ROWS = 8_192
 
 
@@ -23,7 +23,7 @@ def freeze(tx, load):
         raise ValueError('restore requires its own empty namespace')
     generation, state, _ = load()
     hashes = state['hashes']
-    if not (str(generation).isascii() and str(generation).isdecimal() and 0 < len(hashes) <= MAX_ROWS):
+    if not (str(generation).isascii() and str(generation).isdecimal() and 0 < len(hashes) <= MAX_HASHES):
         raise ValueError('invalid source generation or projection count')
     if any(row['event_id'] not in hashes for stream in ('events', 'daily') for row in state[stream]):
         raise ValueError('source row has no committed projection digest')
