@@ -376,14 +376,17 @@ def cases() -> list[dict[str, Any]]:
     # non-strings, on GLM 5.3, whose hosts span the tiers: Fireworks stores
     # content, Wafer and Together are ZDR, Chutes Confidential, Tinfoil
     # Trusted. Confidential drops Wafer, the leader by rank and preference;
-    # Trusted keeps Tinfoil alone.
+    # Trusted keeps Tinfoil alone. Chutes is sold from the Google gateways
+    # only, so these requests, and Kimi K2.7's below, name one: without it
+    # Confidential and Trusted would keep the same hosts.
+    google = {"region": "us-central1"}
     for spelling in ("open", "standard", "any", "no_store", "no-store", "nostore", "zdr", "zero_retention",
                      "zero-retention", "confidential", "trusted", "e2e", "e2ee", "max", "maximum",
                      " Confidential ", "secret", ""):
-        add(f"min_privacy:{spelling or 'blank'}", {"model": GLM, "provider": {"min_privacy": spelling}})
-    add("min_privacy:null", {"model": GLM, "provider": {"min_privacy": None}})
-    add("min_privacy:number", {"model": GLM, "provider": {"min_privacy": 2}})
-    add("min_privacy:boolean", {"model": GLM, "provider": {"min_privacy": True}})
+        add(f"min_privacy:{spelling or 'blank'}", {"model": GLM, "provider": {"min_privacy": spelling}, **google})
+    add("min_privacy:null", {"model": GLM, "provider": {"min_privacy": None}, **google})
+    add("min_privacy:number", {"model": GLM, "provider": {"min_privacy": 2}, **google})
+    add("min_privacy:boolean", {"model": GLM, "provider": {"min_privacy": True}, **google})
     # Privacy over a model list drops the first model's whole run (DeepSeek
     # V4 Flash has no ZDR host, so GLM 5.3's hosts lead), empties a model
     # with no host of the tier, composes with provider.zdr and with
@@ -393,15 +396,15 @@ def cases() -> list[dict[str, Any]]:
     # Kimi K2.7's preference for Chutes applies only when Kimi is the one
     # model left, so dropping V4 Flash reorders Kimi's hosts: Tinfoil leads
     # behind V4 Flash, Chutes once privacy removes it.
-    add("min_privacy_leaves_the_second_model", {"model": FLASH, "models": [GLM], "provider": {"min_privacy": "zdr"}})
+    add("min_privacy_leaves_the_second_model", {"model": FLASH, "models": [GLM], "provider": {"min_privacy": "zdr"}, **google})
     add("min_privacy_empties", {"model": FLASH, "provider": {"min_privacy": "zdr"}})
-    add("kimi_alone", {"model": KIMI})
-    add("kimi_behind_flash", {"model": FLASH, "models": [KIMI]})
-    add("min_privacy_reorders", {"model": FLASH, "models": [KIMI], "provider": {"min_privacy": "confidential"}})
-    add("min_privacy_leaves_one_model", {"model": GLM, "models": [FLASH], "provider": {"min_privacy": "no_store"}})
-    add("min_privacy_with_zdr_flag", {"model": GLM, "provider": {"min_privacy": "confidential", "zdr": True}})
-    add("min_privacy_then_order", {"model": GLM, "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
-    add("min_privacy_no_fallbacks", {"model": GLM, "provider": {"min_privacy": "confidential", "allow_fallbacks": False}})
+    add("kimi_alone", {"model": KIMI, **google})
+    add("kimi_behind_flash", {"model": FLASH, "models": [KIMI], **google})
+    add("min_privacy_reorders", {"model": FLASH, "models": [KIMI], "provider": {"min_privacy": "confidential"}, **google})
+    add("min_privacy_leaves_one_model", {"model": GLM, "models": [FLASH], "provider": {"min_privacy": "no_store"}, **google})
+    add("min_privacy_with_zdr_flag", {"model": GLM, "provider": {"min_privacy": "confidential", "zdr": True}, **google})
+    add("min_privacy_then_order", {"model": GLM, "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}, **google})
+    add("min_privacy_no_fallbacks", {"model": GLM, "provider": {"min_privacy": "confidential", "allow_fallbacks": False}, **google})
     add("min_privacy_any_keeps_deny_soft", {"model": FLASH, "provider": {"data_collection": "deny", "min_privacy": "any"}})
     add("min_privacy_makes_deny_hard", {"model": FLASH, "provider": {"data_collection": "deny", "min_privacy": "no_store"}})
     # The refusals' order: the router name, then allow_fallbacks, then

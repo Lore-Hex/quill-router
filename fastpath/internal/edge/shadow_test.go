@@ -372,8 +372,8 @@ func TestPythonsAffinityPromotesOneEndpointWithinItsModel(t *testing.T) {
 		class   string
 		control bool
 	}{
-		// GLM 5.3's hosts, however many the snapshot has; fallback_list is V4
-		// Flash, GLM 5.3's hosts, then Gemini.
+		// GLM 5.3's hosts for a request that names no region, however many;
+		// fallback_list is V4 Flash, those hosts, then Gemini.
 		{name: "the last to the front", base: "z-ai/glm-5.3+none", key: true, class: ClassAffinity,
 			order: func(c []string) []string { return move(c, len(c)-1, 0) }},
 		{name: "within the second model", base: "fallback_list", key: true, class: ClassAffinity,

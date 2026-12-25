@@ -233,7 +233,7 @@ func TestTheLimitIsTheHeadlinePriceAtTheInstantEqualKept(t *testing.T) {
 	glm.Region = &region
 	all := s.Evaluate(Request{Model: "z-ai/glm-5.3", RouteType: glm.RouteType, Region: glm.Region,
 		EstimatedInputTokens: glm.EstimatedInputTokens, At: glm.At})
-	if all.Outcome != Answered || len(all.Candidates) < 3 {
+	if all.Outcome != Answered || len(all.Candidates) != len(s.endpointsByModel["z-ai/glm-5.3"]) {
 		t.Fatalf("GLM 5.3 unfiltered: %+v", all)
 	}
 	for _, member := range []string{"prompt", "completion"} {
