@@ -2088,6 +2088,14 @@ func (a *abortFirstCommitInterceptor) stopping(node string) {
 	a.mu.Unlock()
 }
 
+// abortRetried reports whether no abort at site still waits for its retry.
+func (a *abortFirstCommitInterceptor) abortRetried(site string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ab := a.aborted[site]
+	return ab == nil || ab.retried
+}
+
 func (a *abortFirstCommitInterceptor) holdCommit(ref store.LeaseRef) {
 	a.mu.Lock()
 	a.commitGate = &leaseGate{ref: ref, release: make(chan struct{})}
@@ -4339,14 +4347,16 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			return false, nil
 		})
 
-		// Wait for one lease renewal so Store.Renew is exercised and retried.
+		// Wait for one lease renewal so Store.Renew is exercised and retried. The
+		// aborted one may be another node's, and a node that stops before it
+		// retries never does.
 		firstLease, _, err := adminStore.ReadLease(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
 		eventually(t, 2*time.Minute, "lease renewed once", func() (bool, error) {
 			cur, _, err := adminStore.ReadLease(ctx, ref)
-			return err == nil && cur.Expiry.After(firstLease.Expiry), err
+			return err == nil && cur.Expiry.After(firstLease.Expiry) && ic.abortRetried("internal/store:(*Store).Renew"), err
 		})
 
 		// Insert leased authorization and reservation rows through svcStore.
