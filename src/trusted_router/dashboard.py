@@ -2365,7 +2365,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How does TrustedRouter help verify a model API?",
-                "It provides explicit provider routing, reviewed precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
+                "It provides explicit provider routing, published precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
             ),
         ),
     ),
@@ -2407,7 +2407,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Is TrustedRouter precision metadata runtime-verified?",
-                "No. Current published precision evidence is a reviewed configuration snapshot marked runtime_verified: false. Use its sources and review date alongside the route-specific attestation evidence.",
+                "No. Each record is a dated description marked runtime_verified: false. Some rest on the provider's published serving code, others only on the provider's declaration. Use the sources, evidence type and review date alongside the route-specific attestation evidence.",
             ),
         ),
     ),

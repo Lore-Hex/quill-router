@@ -887,7 +887,11 @@ def test_console_capture_uses_the_workspace_that_started_the_checkout(
     # Other tabs share this session, so their workspace must not change under
     # them; the page says where the credit went instead.
     assert _selected_workspace(client) == selected.id
-    assert "Your PayPal credit went to the workspace that started the payment" in client.get(location).text
+    elsewhere = "Your PayPal credit went to the workspace that started the payment"
+    assert elsewhere in client.get(location).text
+    # Reloaded after switching to that workspace, the credit is no longer elsewhere.
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], started.id) is not None
+    assert elsewhere not in client.get(location).text
 
 
 def test_a_member_of_the_selected_workspace_still_sees_how_the_payment_ended(

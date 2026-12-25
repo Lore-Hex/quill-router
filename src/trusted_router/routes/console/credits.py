@@ -213,7 +213,12 @@ def register(app: FastAPI) -> None:
         # its outcome is shown to everyone, unlike the billing controls.
         balance: dict[str, Any] = {
             "paypal_pending": checkout == "paypal_pending",
-            "credited_to_other_workspace": checkout == "success" and credited_to == "other_workspace",
+            # Compared when the page is shown: the buyer may have switched since.
+            "credited_to_other_workspace": (
+                checkout == "success"
+                and credited_to in ctx.manageable_workspace_ids
+                and credited_to != ctx.workspace.id
+            ),
             "checkout_error_message": (
                 paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents)
                 if error == GUARD_CODE_AMOUNT_CAP
@@ -583,7 +588,7 @@ def register(app: FastAPI) -> None:
         if workspace_id != ctx.workspace.id:
             # Say so instead of selecting that workspace: the session is shared by
             # every open tab, and a form in one of them would then act on it.
-            suffix += "&credited_to=other_workspace"
+            suffix += f"&credited_to={workspace_id}"
         return RedirectResponse(url=f"/console/credits?checkout=success&{suffix}", status_code=303)
 
     @app.post("/console/credits/payment-methods/add")

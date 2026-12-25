@@ -23,6 +23,8 @@ def test_identity_guides_have_canonicals_faqs_and_evidence(client: TestClient, p
     assert f'<link rel="canonical" href="https://trustedrouter.com{path}">' in html
     assert len(re.findall(r"<h1\b", html)) == 1
     assert "runtime_verified: false" in html
+    # Some records are only what a provider says about itself.
+    assert "declaration" in html
     assert "December 24, 2026" in html
     assert f"Start with {STARTER_CREDIT_OFFER}." in html
     assert "Wallet-only signups" in html
