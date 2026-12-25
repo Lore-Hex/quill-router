@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any, cast
 
 from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
@@ -101,6 +102,8 @@ from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
 from trusted_router.views import render_template
 
+log = logging.getLogger(__name__)
+
 _PRIVATE_CREDITS_HEADERS = {
     "Cache-Control": "private, no-store",
     "Vary": "Cookie",
@@ -137,8 +140,9 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     "paypal_missing_order": "PayPal sent you back without an order to confirm.",
     "paypal_capture_failed": "The PayPal payment failed to complete.",
     "paypal_other_workspace": (
-        "This PayPal payment was started for a workspace this account can't manage. "
-        "Sign in as the person who started it to finish."
+        "This PayPal payment was started for a workspace this account can't manage, "
+        "so it was not finished here. Sign in as the person who started it, and start "
+        "the payment again if the credit is not there."
     ),
     "checkout_unavailable": "Checkout is temporarily unavailable.",
     # The amount depends on settings, so the line is filled in at render time.
@@ -570,8 +574,13 @@ def register(app: FastAPI) -> None:
             return RedirectResponse(url="/console/credits?error=paypal_capture_failed", status_code=303)
         cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
         if cookie_token and workspace_id != ctx.workspace.id:
-            # Show the balance that was paid for, not another workspace's.
-            STORE.set_auth_session_workspace(cookie_token, workspace_id)
+            # Show the balance that was paid for, not another workspace's. The
+            # payment is complete, so failing to switch must not look like a
+            # failed payment.
+            try:
+                STORE.set_auth_session_workspace(cookie_token, workspace_id)
+            except Exception:
+                log.warning("console.paypal_capture_workspace_not_selected", exc_info=True)
         if result.status == "PENDING":
             return RedirectResponse(url="/console/credits?checkout=paypal_pending", status_code=303)
         if result.held:

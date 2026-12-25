@@ -86,7 +86,9 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
                 for name in ("workspace", "token")
                 if _PLAIN_ID.fullmatch(value := request.query_params.get(name) or "")
             }
-            if "token" in kept:
+            # A workspace that cannot be kept is never dropped in silence: the
+            # order would then be tried for whichever workspace is selected.
+            if "token" in kept and ("workspace" in kept or "workspace" not in request.query_params):
                 target = f"{PAYPAL_CAPTURE_PATH}?{urlencode(kept)}"
                 raise HTTPException(status_code=302, headers={
                     "Location": "/?" + urlencode({"reason": "signin", "next": target}),

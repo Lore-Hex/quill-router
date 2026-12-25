@@ -848,6 +848,16 @@ def test_paypal_default_return_captures_the_order_even_after_a_sign_in(client: T
     assert safe_next_path(next_path) == next_path  # the sign-in routes keep it
 
 
+def test_paypal_return_with_an_unreadable_workspace_does_not_keep_the_order(client: TestClient) -> None:
+    """Keeping only the order would try it for whichever workspace is selected."""
+    response = client.get(
+        "/console/credits/paypal/capture",
+        params={"workspace": "ws 1/../2", "token": "5O190127TN364715T"},
+        follow_redirects=False,
+    )
+    assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin")
+
+
 @pytest.mark.parametrize(
     ("payment_method", "outcome"),
     [("auto", "success"), ("card", "success"), ("ach", "processing"), ("bank", "processing"),

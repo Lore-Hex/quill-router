@@ -469,8 +469,8 @@ cannot interleave in the middle of GCP convergence.
 The public-surface companion starts only after the locked convergence job
 finishes and also runs **inside** the gcp reservation: it imports the same
 fence and `public_surface.sh` asserts it. `finalize-cloud` runs after all of them
-and releases the lease when they succeeded, or when the run stopped before it
-changed anything that serves traffic. After any other failure it keeps the
+and releases the lease when they succeeded, or for the few early stops its script
+lists. After any other failure, even one before the rollout, it keeps the
 reservation, and the queue stays blocked until someone recovers it (above). The
 companion cannot move outside the lease, because it switches live traffic on the
 service behind `trustedrouter.com`

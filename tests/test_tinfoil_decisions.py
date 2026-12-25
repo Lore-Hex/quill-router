@@ -6,10 +6,12 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import build_manifest_rows, serve_manifest_rows
 from tests.test_decide_models import _assert_no_financial_side_effects, _authorize
+from trusted_router import decision_model_page
 from trusted_router.catalog import endpoint_e2ee
 from trusted_router.catalog_data import model_origin_for_model_id
 from trusted_router.catalog_privacy import served_by_model_vendor
@@ -105,7 +107,7 @@ def test_tinfoil_hosted_aliases_are_not_mistaken_for_the_model_author() -> None:
     {"id": "tinfoil/decision-future"}, {"upstream_id": "decision-large"},
     {"input_modalities": ["image"]}, {"endpoints": ["chat/completions"]},
     {"output_token_price_per_m": 1}, {"cached_input_token_price_per_m": 1},
-    {"price_tiers": []}, {"input_token_price_per_m": True},
+    {"price_tiers": []}, {"input_token_price_per_m": True}, {"fixed_request_price_microdollars": 1_000},
 ])
 def test_catalog_rejects_invalid_decision_tariff_or_identity(change: dict) -> None:
     row = {
@@ -150,3 +152,24 @@ async def test_tinfoil_decisions_authorization_is_confidential_and_protocol_spec
     assert payload["model"] == model_id
     assert payload["upstream_model"] == f"decision-{size}"
     assert payload["usage_type"] == "Credits"
+
+
+def test_decision_pages_name_the_checkpoint_author_and_say_output_is_free(client: TestClient) -> None:
+    html = client.get("/models/tinfoil/decision-small").text
+    assert "the lowest Credits output price is $0" in html
+    assert "output price is selected route" not in html
+    assert "Output tokens are free." in html
+    assert "Output tokens billed separately" not in html
+    assert '"brand":{"@type":"Brand","name":"vllm-sr"}' in html.replace(": ", ":").replace(", ", ",")
+
+
+@pytest.mark.parametrize("on_sale", [("small", "medium", "large"), ("large",), ()])
+def test_decide_page_links_only_the_decisions_on_sale(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, on_sale: tuple[str, ...]
+) -> None:
+    listed = [f"tinfoil/decision-{size}" for size in on_sale]
+    monkeypatch.setattr(decision_model_page, "dedicated_decision_models", lambda: listed)
+    html = client.get("/docs/decide").text
+    for size in CHECKPOINTS:
+        assert (f'<a href="/models/tinfoil/decision-{size}">{size.title()}</a>' in html) is (size in on_sale)
+    assert ("Tinfoil Decisions." in html) is bool(on_sale)

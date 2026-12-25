@@ -888,6 +888,23 @@ def test_console_capture_uses_the_workspace_that_started_the_checkout(
     assert _selected_workspace(client) == started.id
 
 
+def test_console_capture_stays_a_success_when_the_workspace_cannot_be_selected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The buyer has been charged and credited by then; not every store can switch."""
+    client, user, selected = _console_client(prior_topup=True)
+    started = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+
+    def unsupported(*_args: object, **_kwargs: object) -> None:
+        raise NotImplementedError
+
+    monkeypatch.setattr(type(STORE.auth_session_store), "set_workspace", unsupported)
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert seen == [started.id]
+    assert location.startswith("/console/credits?checkout=success")
+    assert _selected_workspace(client) == selected.id
+
+
 @pytest.mark.parametrize("role", ["none", "member"])
 def test_console_capture_refuses_a_workspace_the_user_cannot_manage(
     monkeypatch: pytest.MonkeyPatch, role: str,
@@ -902,7 +919,9 @@ def test_console_capture_refuses_a_workspace_the_user_cannot_manage(
     assert seen == []
     assert location == "/console/credits?error=paypal_other_workspace"
     assert _selected_workspace(client) == selected.id
-    assert "Sign in as the person who started it" in client.get(location).text
+    page = client.get(location).text
+    assert "Sign in as the person who started it" in page
+    assert "start the payment again if the credit is not there" in page
 
 
 def test_api_capture_with_unverified_payer_never_captures(

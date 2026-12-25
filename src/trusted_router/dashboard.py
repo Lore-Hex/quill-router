@@ -184,6 +184,7 @@ from trusted_router.provider_contracts import (
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
+    TINFOIL_DECISIONS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -7862,6 +7863,9 @@ class _ModelPublisher:
 def _model_publisher(model: Model) -> _ModelPublisher:
     if model.id == PEANUT_ID:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
+    if model.id in TINFOIL_DECISIONS:
+        # Tinfoil's alias for somebody else's published checkpoint.
+        return _ModelPublisher(TINFOIL_DECISIONS[model.id].split("/", 1)[0])
     author = model.id.split("/", 1)[0]
     key = author.lower()
     if key in AUTHORS_NAMING_NO_MAKER:
@@ -8547,7 +8551,8 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+            include_zero=model.supports_decide
+            or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
             format_money_precise(model.minimum_charge_microdollars)
@@ -9126,7 +9131,9 @@ def _model_route_evidence(
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
-                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+                # A decision's output is often free: its $0 is a price, not a gap.
+                include_zero=model.supports_decide
+                or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
             else None
@@ -10086,7 +10093,13 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             if model.supports_rerank else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
-            f"Output tokens billed separately at the endpoint's published rate."
+            + (
+                "Output tokens are free."
+                if model.supports_decide
+                and endpoints
+                and not any(ep.completion_price_microdollars_per_million_tokens for ep in endpoints)
+                else "Output tokens billed separately at the endpoint's published rate."
+            )
         ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),
         "url": site_url,
         "serviceType": "AI model routing API",
