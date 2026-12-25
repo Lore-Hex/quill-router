@@ -14,6 +14,7 @@ import datetime as dt
 import logging
 import threading
 import time
+from typing import Any
 
 import httpx
 import pytest
@@ -508,8 +509,8 @@ def test_a_backend_that_answers_slowly_does_not_hold_the_status_build_open(
 
     The backend is held on an event with no timeout of its own. The status
     build must finish while that event is still closed, which cannot happen if
-    the caller waits for the backend. Five-second waits are only hang
-    backstops. This does not rely on the store's own timeouts, which is exactly
+    the caller waits for the backend, and its only wait must be for the bound
+    it was given. The test's own limits only catch a hang. This does not rely on the store's own timeouts, which is exactly
     the case (a driver that ignores its cap, or a backend added later) the
     caller-side bound exists for.
     """
@@ -536,6 +537,19 @@ def test_a_backend_that_answers_slowly_does_not_hold_the_status_build_open(
         raising=False,
     )
 
+    waits: list[float] = []
+
+    def noted(wait: Any) -> Any:
+        def waiting(waited_for: Any, timeout: float | None = None) -> Any:
+            if timeout is not None and threading.current_thread() is status_thread:
+                waits.append(timeout)
+            return wait(waited_for, timeout)
+
+        return waiting
+
+    monkeypatch.setattr(threading.Condition, "wait", noted(threading.Condition.wait))
+    monkeypatch.setattr(threading.Thread, "join", noted(threading.Thread.join))
+
     def build_status() -> None:
         try:
             sections.append(_snapshot(monkeypatch)[ANALYTICS_STATUS_KEY])
@@ -552,6 +566,7 @@ def test_a_backend_that_answers_slowly_does_not_hold_the_status_build_open(
         assert not errors
         assert sections == [{"available": False, "reason": REASON_UNREACHABLE}]
         assert not backend_finished.is_set(), "backend answered before the status build returned"
+        assert waits == [0.05]
     finally:
         release_backend.set()
         status_thread.join(timeout=HANG)

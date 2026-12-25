@@ -3,7 +3,6 @@ import io
 import socket
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -23,16 +22,18 @@ from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation_r11 import SocketPairListener
 
 
-def test_closed_port_names_previous_test_within_two_seconds(monkeypatch):
+def test_closed_port_names_previous_test_and_asks_for_one_second(monkeypatch):
     # Port 1 has no service on CI; restricted sandboxes may instead deny the
     # connection. Both must fail promptly through the same OSError path.
     monkeypatch.setenv("SPANNER_EMULATOR_HOST", "127.0.0.1:1")
     state = NativeLiveness()
     state.previous = "native::previous-history"
-    started = time.monotonic()
+    limits, connect = [], socket.create_connection
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda address, timeout=None: limits.append(timeout) or connect(address, timeout=HANG))
     with pytest.raises(AssertionError, match="emulator not reachable; previous native test: native::previous-history"):
         state.check()
-    assert time.monotonic()-started < 2
+    assert limits == [1]
 
 
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped"])
@@ -130,8 +131,9 @@ def test_provisioning_ceiling_is_scoped_to_schema_setup():
     assert NATIVE_RPC_SECONDS < PROVISIONING_RPC_SECONDS < 30  # Below the native module's test watchdog.
 
 
-def test_operation_polling_has_total_deadline():
+def test_operation_polling_has_total_deadline(monkeypatch):
     from google.api_core.future.polling import PollingFuture
+    from google.api_core.retry import retry_base, retry_unary
     class NeverDone(PollingFuture):
         def cancel(self):
             return False
@@ -139,10 +141,12 @@ def test_operation_polling_has_total_deadline():
             return False
         def done(self, retry=None):
             return False
-    started = time.monotonic()
+    waited = []
+    for module in (retry_base, retry_unary):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: sum(waited), sleep=waited.append))
     with native_rpc_deadlines(), pytest.raises(TimeoutError):
         NeverDone().result(timeout=.04)
-    assert time.monotonic()-started < .5
+    assert waited and sum(waited) <= .04
 
 
 def frame(kind, flags, stream, data):

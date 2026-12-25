@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from tests.patience import HANG, HOLD
+from tests.patience import HANG, HOLD, async_until
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -173,20 +173,17 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
     task = asyncio.create_task(h.run(descriptor(), manifest()))
     try:
         assert await asyncio.to_thread(entered.wait, HANG)
-        await asyncio.wait_for(asyncio.shield(task), 0.5)
+        await asyncio.wait_for(asyncio.shield(task), HANG)
         assert not h.admission.ready and not h.ready_raw
         assert len(calls) == 1
         assert any(name.startswith("ReleaseArtifactOriginals:") for name in h.missing)
         other, _, _ = fake_harness()
-        await asyncio.wait_for(other.run(descriptor(), manifest()), 0.5)
+        await asyncio.wait_for(other.run(descriptor(), manifest()), HANG)
         assert len(calls) == 1 and not other.admission.ready
     finally:
         release.set()
-        for _ in range(200):
-            if module._STARTUP_WORKER.acquire(blocking=False):
-                module._STARTUP_WORKER.release()
-                break
-            await asyncio.sleep(0.005)
+        await async_until(lambda: module._STARTUP_WORKER.acquire(blocking=False), "the worker never finished")
+        module._STARTUP_WORKER.release()
         await task
 
 

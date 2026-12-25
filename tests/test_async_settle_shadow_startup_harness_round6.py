@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 
-from tests.patience import HANG, HOLD
+from tests.patience import HANG, HOLD, async_until
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -83,13 +83,8 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
         answered.set()
         holder.join(HANG)
         # A timed-out setup retains its one worker slot until the lock is free.
-        for _ in range(200):
-            if h._STARTUP_WORKER.acquire(blocking=False):
-                h._STARTUP_WORKER.release()
-                break
-            await asyncio.sleep(.005)
-        else:
-            pytest.fail("startup worker did not finish")
+        await async_until(lambda: h._STARTUP_WORKER.acquire(blocking=False), "startup worker did not finish")
+        h._STARTUP_WORKER.release()
 
 
 async def test_prepared_first_emit_never_configures_logging(monkeypatch):

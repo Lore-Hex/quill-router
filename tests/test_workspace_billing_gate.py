@@ -49,7 +49,8 @@ def a_new_request() -> None:
 
 class WaitClock:
     """A gate clock that only waiting moves: a wait nobody ends lasts exactly
-    as long as it was allowed to, however busy the machine is."""
+    as long as it was allowed to, however busy the machine is. Call the gate
+    under no_waiting(): it then waits for nothing that this clock does not see."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.now = 0.0
@@ -226,7 +227,8 @@ def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter(monkeypatch: py
     gate = FifoKeyedGate(clock=clock)
     holder, _ = _acquire(gate)
     assert holder is not None
-    token, passed = _acquire(gate, wait_seconds=0.05)
+    with no_waiting():
+        token, passed = _acquire(gate, wait_seconds=0.05)
     assert token is None
     assert (passed.outcome, passed.held, passed.wait_seconds) == (TIMEOUT, False, 0.05)
     # The timed-out caller is gone from the queue: the holder's release finds
@@ -465,7 +467,7 @@ def test_the_budget_caps_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
         result = []
 
         def short_budget() -> None:
-            with _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
+            with no_waiting(), _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
                 result.append((passed.outcome, passed.wait_seconds))
 
         thread = threading.Thread(target=short_budget)
@@ -544,14 +546,14 @@ def test_one_requests_waits_add_up_to_at_most_the_configured_bound(monkeypatch: 
     holder, _ = _acquire(gate)
     assert holder is not None
     # First transaction of the request: its budget allows 50 ms (a quarter).
-    with _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
+    with no_waiting(), _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
         assert (one.outcome, one.wait_seconds) == (TIMEOUT, pytest.approx(0.05))
     # Second: a large budget, but the request has 150 ms of waits left.
-    with _gated(gate, wait_seconds=0.2) as two:
+    with no_waiting(), _gated(gate, wait_seconds=0.2) as two:
         assert (two.outcome, two.wait_seconds) == (TIMEOUT, pytest.approx(0.15))
     # Third and later: nothing left, so no wait at all, however large the budget.
     for _ in range(3):
-        with _gated(gate, wait_seconds=0.2) as more:
+        with no_waiting(), _gated(gate, wait_seconds=0.2) as more:
             assert (more.outcome, more.held, more.wait_seconds) == (ALLOWANCE_SPENT, False, 0.0)
     assert clock.now == pytest.approx(0.2)
     # A free slot is still taken at once: the allowance limits waiting only.
@@ -566,15 +568,15 @@ def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afres
     gate = FifoKeyedGate(clock=WaitClock(monkeypatch))
     holder, _ = _acquire(gate)
     assert holder is not None
-    with _gated(gate, wait_seconds=0.05) as spent:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as spent:
         assert spent.outcome == TIMEOUT
-    with _gated(gate, wait_seconds=0.05) as none_left:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as none_left:
         assert none_left.outcome == ALLOWANCE_SPENT
     # Another request (its own context, as every route call has): a full allowance.
     outcomes: list[str] = []
 
     def other_request() -> None:
-        with _gated(gate, wait_seconds=0.05) as passed:
+        with no_waiting(), _gated(gate, wait_seconds=0.05) as passed:
             outcomes.append(passed.outcome)
 
     thread = threading.Thread(target=other_request)
@@ -583,11 +585,11 @@ def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afres
     assert outcomes == [TIMEOUT]
     # The same context, played again as a new request.
     forget_request_waits()
-    with _gated(gate, wait_seconds=0.05) as again:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as again:
         assert again.outcome == TIMEOUT
     # Or simply reused long after the request it served can have ended.
     monkeypatch.setattr(gate_module, "REQUEST_WINDOW_SECONDS", 0.0)
-    with _gated(gate, wait_seconds=0.05) as later:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as later:
         assert later.outcome == TIMEOUT
     gate.release(WS, holder, width=1)
 

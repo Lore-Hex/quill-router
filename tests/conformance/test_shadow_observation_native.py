@@ -16,7 +16,7 @@ from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import NOW_US, maximum_rows
 from trusted_router.storage_gcp_shadow_observation import Budget, ObservationStore
 
-pytestmark = [pytest.mark.xdist_group("conformance-spanner-emulator"), pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.xdist_group("conformance-spanner-emulator"), pytest.mark.timeout(2 * HANG)]
 
 
 def _diagnostics():
@@ -321,7 +321,7 @@ def test_shadow_native_exact_miss_then_late_landing(shadow_emulator_resources, b
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(2 * HANG)
 @pytest.mark.parametrize("signum", ["SIGTERM", "SIGKILL"])
 @pytest.mark.parametrize("point", ["before_first_flush", "graceful", "after_result", "before_result", "after_ack", "before_ack", "request_sent", "full_queues", "during_commit", "request_pending_drop"])
 def test_shadow_native_process_restart(shadow_emulator_resources, backend, point, signum, tmp_path):

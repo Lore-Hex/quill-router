@@ -13,7 +13,7 @@ import pytest
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 
 from scripts.async_settle.shadow_v2_live_export import native_io
-from tests.patience import HOLD
+from tests.patience import HANG, HOLD
 from trusted_router.async_settle_shadow_journal import HEALTH_KIND
 from trusted_router.async_settle_shadow_v2_export import (
     DAY_KINDS,
@@ -34,7 +34,7 @@ DAY = '2026-10-12'
 STAMP = DatetimeWithNanoseconds.from_rfc3339('2026-10-13T00:00:00.123456789Z')
 UPDATED = DatetimeWithNanoseconds.from_rfc3339('2026-10-12T01:02:03.987654321Z')
 RAW = ' {"original":"São Paulo 雪"}\n'.encode()
-pytestmark = pytest.mark.timeout(15)
+pytestmark = pytest.mark.timeout(2 * HANG)
 
 
 class Database:
@@ -281,11 +281,6 @@ def test_live_cli_prints_plan_before_read_and_nonzero_on_gap(monkeypatch, tmp_pa
     assert not json.loads(capsys.readouterr().out)['export_complete']
 
 
-# Hang guards, not latency bounds: join returns when the child exits. A spawned
-# child imports the test package from scratch, about 6 s on a loaded laptop, so
-# the module's 15 s test timeout (and a 12 s join) left a loaded CI runner little
-# room. 120 s matches the round five isolated_peak guard.
-@pytest.mark.timeout(150)
 def test_streaming_memory_does_not_scale_with_day_bodies(tmp_path):
     import multiprocessing
 
@@ -294,7 +289,7 @@ def test_streaming_memory_does_not_scale_with_day_bodies(tmp_path):
     probe = multiprocessing.get_context('spawn').Process(target=_measure_streaming_export, args=(tmp_path,))
     probe.start()
     try:
-        probe.join(120)
+        probe.join(HANG)
         assert probe.exitcode == 0, f'export memory probe exit: {probe.exitcode}'
     finally:
         if probe.is_alive():

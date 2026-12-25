@@ -3761,7 +3761,7 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
                 WHERE datname = current_database()
                   AND state = 'active'
                   AND wait_event_type = 'Lock'
-                  AND pid <> %s
+                  AND %s = ANY(pg_blocking_pids(pid))
                   AND (
                       position('auction_grants' in query) > 0
                       OR position('auction_overload_reports' in query) > 0

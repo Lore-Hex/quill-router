@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.loop_clock import skip_waits
 from tests.patience import HANG
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
@@ -623,7 +624,9 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
 
 
 @pytest.mark.asyncio
-async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+async def test_throughput_probe_has_a_total_wall_clock_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    skip_waits(monkeypatch)
+
     class _SlowStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             await asyncio.sleep(1)

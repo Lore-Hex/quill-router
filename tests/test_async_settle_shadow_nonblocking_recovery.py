@@ -66,7 +66,7 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
                 # executor so the round-1 blocking implementation fails cleanly.
                 returned = threading.Event()
                 future.add_done_callback(lambda _: returned.set())
-                nonblocking = returned.wait(.1)
+                nonblocking = returned.wait(HANG)
                 if nonblocking:
                     assert list(shell.refunds) == [128 * 1024]
                     # This admission, while the idle worker still cannot own

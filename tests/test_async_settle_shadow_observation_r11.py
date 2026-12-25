@@ -154,7 +154,7 @@ def test_pending_gate_buffers_request_until_after_client_death(deliver):
     received = bytearray()
     def upstream():
         with server:
-            server.settimeout(3)
+            server.settimeout(HANG)
             while chunk := server.recv(65536):
                 received.extend(chunk)
     with ThreadPoolExecutor(1) as pool:

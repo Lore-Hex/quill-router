@@ -41,7 +41,7 @@ from contextlib import suppress
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -113,7 +113,8 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
 
     def emit_record() -> None:
         emitting_thread_ids.append(threading.get_ident())
-        handler.handle(_record("event happened"))
+        with no_waiting():
+            handler.handle(_record("event happened"))
         emit_returned.set()
 
     emitter = threading.Thread(target=emit_record, daemon=True)
@@ -449,7 +450,8 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
     returned = threading.Event()
 
     def overflow() -> None:
-        handler.handle(_record("overflow"))
+        with no_waiting():
+            handler.handle(_record("overflow"))
         returned.set()
 
     caller = threading.Thread(target=overflow, daemon=True)

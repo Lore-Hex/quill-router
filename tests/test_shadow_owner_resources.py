@@ -229,7 +229,7 @@ async def test_sigterm_interrupts_startup_and_preserves_final_flush(monkeypatch,
         await until(lambda: svc.close_task is not None)
         await asyncio.wait_for(asyncio.shield(svc.close_task), HANG)
         elapsed = time.monotonic()-start
-        assert elapsed < 1  # Well inside the real nine-second SIGTERM grace.
+        assert elapsed < 8  # A startup that is not interrupted uses up the nine-second SIGTERM grace.
         assert svc.task.done() and svc.close_finished
         observer_close.assert_awaited_once()
         previous.assert_called_once()

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tests.patience import HANG, HOLD
+from tests.patience import HANG, HOLD, no_waiting
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -35,6 +35,11 @@ class CollisionGuard:
 
     def release(self):
         self.lock.release()
+
+
+def at_once(call, *args):
+    with no_waiting():
+        return call(*args)
 
 
 def collide(shell, action):
@@ -156,7 +161,7 @@ def test_collided_fail_fold_is_consumed_by_owner():
         assert service.port.finalize(reservation, event_for(reservation), fold_owed=True)
         with ThreadPoolExecutor(max_workers=1) as pool:
             with service.lock:
-                assert not pool.submit(service.port.fail_fold, reservation).result(timeout=5)
+                assert not pool.submit(at_once, service.port.fail_fold, reservation).result(timeout=HANG)
         service.sync_fold_obligations()
         assert reservation not in service.port.fold_obligations
         assert service.state.days[0].veto
@@ -261,7 +266,7 @@ def test_unfinished_evidence_recovery_seam(operation):
         with ThreadPoolExecutor(max_workers=1) as pool:
             with service.lock:
                 args = (reservation, event) if operation == 'finalize' else (reservation,)
-                assert not pool.submit(getattr(service.port, operation), *args).result(timeout=5)
+                assert not pool.submit(at_once, getattr(service.port, operation), *args).result(timeout=HANG)
         service.sync_fold_obligations()
         slot = service.journal.slot(reservation)
         assert not slot.completion_requested

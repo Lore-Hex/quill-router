@@ -1226,12 +1226,12 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Three renewals at least: after a stop of the machine a single one moves the
-	// expiry as far.
+	// Three renewals at least, and the owner asked for the next: after a stop of
+	// the machine a single one moves the expiry as far.
 	eventually(t, 3*cfg.Store.Window, "the lease renewed three times and past its first expiry", func() (bool, error) {
 		l, _, err := s.ReadLease(ctx, ref)
-		asked, _ := gaps.seen()
-		return err == nil && asked > 3 && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
+		renewals, _ := gaps.seen()
+		return err == nil && renewals >= 3 && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
 	if _, longest := gaps.seen(); longest > cfg.Store.Window {
 		t.Errorf("%v went by before the owner asked for a renewal, and the lease's window is %v", longest, cfg.Store.Window)
@@ -1249,7 +1249,8 @@ type renewalGaps struct {
 	since    int // the step at which the gap under way began
 	begun    bool
 	longest  int
-	renewals int
+	commits  int // renewals that were committed; an aborted try is none
+	renewals int // of those, the ones after which the owner asked again
 }
 
 const renewalGapStep = 100 * time.Millisecond
@@ -1278,6 +1279,7 @@ func (g *renewalGaps) begin() {
 	}
 }
 
+// seen gives the renewals committed before the owner last asked, and the longest gap.
 func (g *renewalGaps) seen() (renewals int, longest time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1292,7 +1294,7 @@ func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, 
 	}
 	g.mu.Lock()
 	if _, asks := req.(*sppb.ExecuteBatchDmlRequest); asks {
-		g.renewals++
+		g.renewals = g.commits
 		if g.begun {
 			g.longest = max(g.longest, g.ran-g.since)
 		}
@@ -1301,6 +1303,9 @@ func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, 
 	err := invoker(ctx, method, req, reply, cc, opts...)
 	g.mu.Lock()
 	g.since, g.begun = g.ran, true
+	if _, commits := req.(*sppb.CommitRequest); commits && err == nil {
+		g.commits++
+	}
 	g.mu.Unlock()
 	return err
 }
