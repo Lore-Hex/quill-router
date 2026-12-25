@@ -172,8 +172,8 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     # 19 and 20 carry the runbook's value and take the places of 17 and 18,
     # which are removed: 20 was made by a change of its own, once 19 had
     # served (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). 21
-    # is the first of the two that take theirs, and is alone until it has.
-    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (19, 20, 21)}
+    # and 22 take theirs the same way, and stand beside them until they leave.
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (19, 20, 21, 22)}
     # Each new node is where the one whose place it takes is, and of its size,
     # so the two that stay are in two zones as the two before them were.
     placed = dict(re.findall(
@@ -182,6 +182,7 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
         "tr-fastpath-19": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
         "tr-fastpath-20": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
         "tr-fastpath-21": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
+        "tr-fastpath-22": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
     }
     # And the instance is made where its entry says, and of that size: nothing
     # between the map and the machine chooses another for one of them.

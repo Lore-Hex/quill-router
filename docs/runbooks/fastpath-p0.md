@@ -18,8 +18,7 @@ then by `tr-fastpath-15` and `tr-fastpath-16` (the lower tiers' allowances),
 then by `tr-fastpath-17` and `tr-fastpath-18` (the settle hedge, starved leases
 and decide cache wait attributes, and release verification),
 then by `tr-fastpath-19` and `tr-fastpath-20` (the settle writer's flag and a
-longer stop), then by `tr-fastpath-21`, with `tr-fastpath-22` to follow it (no
-root), on
+longer stop), then by `tr-fastpath-21` and `tr-fastpath-22` (no root), on
 the default network behind the project's NAT with no external address.
 
 ## What is done by hand, once

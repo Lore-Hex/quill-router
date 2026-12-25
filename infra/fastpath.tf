@@ -1524,9 +1524,10 @@ resource "google_compute_instance" "fastpath_node" {
   # and are removed.
   #
   # 21 and 22 take the places of 19 and 20 the same way, to run without root
-  # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 is made
-  # first and alone, and 22 by a change of its own, once 21 has been verified
-  # and has served for an hour with nothing paged.
+  # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 was made
+  # first and alone, and 22 by a change of its own, once 21 had been verified
+  # and had served for an hour with nothing paged. 19 and 20 leave after that,
+  # one at a time.
   #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
@@ -1542,6 +1543,7 @@ resource "google_compute_instance" "fastpath_node" {
     "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
