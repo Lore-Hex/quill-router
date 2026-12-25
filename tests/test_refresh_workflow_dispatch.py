@@ -2985,7 +2985,7 @@ def accepted_dispatch_index(repo: PublicationRepo) -> int:
 
 def assert_snapshot_accepted(
     repo: PublicationRepo, result: subprocess.CompletedProcess[str], *, tested: int = 1,
-    main_pushes: int = 1, posts: int = 5, reruns: tuple[str, ...] = (),
+    main_pushes: int = 1, posts: int = 5, reruns: tuple[str, ...] = (), parent_ci: str = "green",
 ) -> str:
     """The snapshot CI run passed on an earlier main; its carried copy is main, with its own CI run dispatched."""
     assert result.returncode == 0, result.stdout + result.stderr
@@ -3013,12 +3013,12 @@ def assert_snapshot_accepted(
     passed = [i for i, answer in answers if answer["headSha"] == tested_sha
               and answer["status"] == "completed" and answer["conclusion"] == "success"]
     assert passed
-    # The latest check of the actual parent must be green, not merely present.
+    # The latest check of the actual parent must have this answer, not merely be present.
     checks = [i for i, event in enumerate(events) if event[0] == "main-ci" and event[1] == parent]
     pushes = [i for i, event in enumerate(events) if event[0] == "git" and "HEAD:refs/heads/main" in event]
     assert len(pushes) == main_pushes
     assert checks and passed[0] < checks[-1] < pushes[-1]
-    assert events[checks[-1]][2] == "green"
+    assert events[checks[-1]][2] == parent_ci
     # Statuses name the accepted SHA and the run that checked its data.
     status_posts = [(i, event) for i, event in enumerate(events) if event[:2] == ["gh", "api"] and "POST" in event]
     assert len(status_posts) == posts
@@ -3092,7 +3092,7 @@ def test_a_main_still_in_ci_needs_no_other_snapshot_round(publication_repo: Publ
     main_ci = [{"status": status, "conclusion": None, "event": "push"},
                {"status": "completed", "conclusion": "failure", "event": "push"}]
     result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci)
-    assert_snapshot_accepted(publication_repo, result)
+    assert_snapshot_accepted(publication_repo, result, parent_ci="pending")
     assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending"]
     assert "(CI pending)" in result.stdout
 
