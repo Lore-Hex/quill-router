@@ -1,91 +1,96 @@
 # Several owners for one busy workspace
 
-Status: a design note. Nothing of it is built. The design is
-`fast-admission-and-batched-settlement.md`, 4.3, which says that a hot workspace is
-split into K shards and leaves open where K is kept.
+Status: a design note. Nothing of it is built, and nothing needs to be yet. The
+design is `fast-admission-and-batched-settlement.md`, 4.3, which splits a hot
+workspace into K shards, each with its own owner and leases, and leaves open where K
+is kept.
 
 ## 1. What limits one workspace today
 
 Every request of a workspace goes to one owner. The nodes have one flag for the
-number of shards of all workspaces (`-shards`), and production leaves it at 1.
+number of shards of all workspaces (`-shards`), and production leaves it at 1. More
+nodes do not raise what one workspace can send.
 
-- **The owner's node.** In run 20 one workspace sent 1,000 requests a second, and
-  the node that owned it was at 57% of its processor
-  (`fast-admission-p1-results.md`). That node was also a front door and an auditor.
-  So one owner carries more than 1,000 a second and probably less than 2,000. More
-  nodes do not raise it.
-- **The credit row.** A grant takes its money from the workspace's credit rows in the
-  order of their numbers, from row 0 on, and a booking writes the rows that its
-  lease took from. So the leases of a workspace all write row 0 as long as it has
-  money, even when an operator has split the balance over eight rows. The leases of one
-  auditor are booked in one transaction. Those of several are not, and they wait for
-  each other at that row. Today there are two auditors. With forty, and a round of
-  bookings in each every second, one row would be written forty times a second, and
-  a write holds it for some 25 ms.
+Where that limit lies has not been measured. In run 20 one workspace was offered
+1,000 requests a second and about 995 were admitted. The busiest minute of the
+busiest node, which was a front door and an auditor too, was at 57% of its processor
+(`fast-admission-p1-results.md`).
 
-The second limit is there with one owner too, since a busy owner has many leases and
-Pub/Sub deals them out among the auditors.
+A second limit may lie at the credit rows. A grant takes its money from the rows in
+the order of their numbers, so the leases of a workspace write row 0 as long as it
+has money, even when an operator has split the balance over several rows. Whether they
+wait for each other there depends on how many auditors book that workspace's leases in
+the same moment, and on how long a booking holds the row. Neither has been measured,
+so nothing is changed for it. The load plan's measurements by kind of transaction
+show it.
 
 ## 2. The proposal
 
-**The number of owners is the number of credit rows, but at most the number of
-owners there are, and one while the balance is small.** An operator splits a busy
-workspace's balance over several rows already, up to 64, while it runs. That is the
-statement that the workspace is busy, so nothing new is stored and no column is
-added.
+**1. K is one number that an operator sets for a workspace**, in the row that turns the
+fast path on for it (`tr_fastpath_workspace`). Every front door reads that table every
+few seconds already, so it needs no new read, and every way in gets the same number:
+the edge, Python, and a load generator that calls a front door directly. A workspace
+without a number has one owner. It is a new column, so it is asked for when it is
+wanted. A load run in its own project can set it for all with `-shards`.
 
-1. **Who knows it.** The edge reads the credit rows before it admits, and keeps what
-   they say for a moment (`CreditState.Shards`). It sends the number along with the
-   authorize. A front door that gets none, as from Python, takes 1.
-2. **At most the number of owners in the front door's view.** Two shards on one node
-   help nobody, and each lease costs its auditor a write every few seconds.
-3. **One while the headroom outside leases is under 20 dollars for each shard**, twice
-   the largest lease. `CreditState` gets the headroom for this. It is a rule of
-   thumb and protects no money: section 3 says what does.
-4. **Shards land on different nodes.** Today each shard's owner is found by itself, so
-   two shards on two nodes share a node half the time. Instead shard 0 keeps the
-   owner that it has, and each next shard takes the best of the nodes that no shard
-   before it took. A node that goes moves its own shard, and at most those that had
-   been pushed aside by it.
-5. **A grant starts at the credit row that the lease's number picks** and goes on from
-   there, round to the first. This spreads the bookings over the rows for one owner
-   as well, so it comes first and by itself. A grant still reads every row, to weigh
-   the whole balance, and so waits for bookings on all of them. That is off a
-   request's path, and an owner asks at most once a second for each shard.
+The number of the workspace's credit rows was considered and dropped. Quiet workspaces
+have sixteen rows from an older scheme, and Python and the edge would each have to
+send it.
 
-A heartbeat, a settle and a refund need no change: they go to the owner and lease in
-their envelope.
+**2. The owners are different nodes.** Today each shard finds its owner by itself, so
+two shards on two nodes share a node half the time. Instead the nodes are put in one
+order for the workspace, the one that finds shard 0's owner today, and shard k takes
+the k-th. Shard 0 stays where it is. When a node goes, the shards after it move up by
+one, and each that moves starts a lease at its new owner. K is at most the number of
+owners in the view, so with fewer nodes there are fewer shards.
 
-## 3. What can go wrong
+**3. When two owners have no room, the answer is 503 with `Retry-After`.** 4.4 says so
+already, and that a sharded workspace never takes the synchronous path. The front door
+does ask a second shard. But its answer is the one of an unsharded workspace, so the
+edge passes the request to Python, which asks a front door again and then holds the
+money in the credit rows. At the rate that made the workspace sharded, that is the
+storm at one row that the shards are there to prevent. So the front door's answer says
+that the workspace is sharded, and Python ends the request there.
 
-- **Two front doors see different numbers for a while**, after a split or when a node
-  joins. A request then goes to a shard that another front door would not pick.
-  Every lease is money set aside by itself, so either owner may admit it. What it
-  costs is a lease that nobody uses, which closes after ten minutes.
-- **A small balance is spread over several leases.** A lease is sized by its own
-  shard's charges of the last minute, from one cent to ten dollars. So K owners
-  together hold about what one would, and at most one more cent each at rest. But
-  the room left in one lease does not help a request at another. A front door asks
-  a second shard before it gives up, and Python after it, which can only use money
-  outside leases. This is the refusal that a workspace near its last dollars can
-  meet today with one owner, and rule 3 keeps it from getting likelier.
-- **The headroom swings around the limit of rule 3**, and the number of owners with
-  it. Each swing leaves idle leases for ten minutes. If the log shows that it
-  happens, the way back up gets a higher limit than the way down.
-- **A key's own limits** do not rest on the owner. The edge checks them against the
-  key's rows and what its own process has admitted lately, and that stays.
-- **The switch, the pause and the debt mark** are read by every grant in its own
-  transaction. More owners change nothing in it.
+**4. K falls only when an operator lowers it**, or when there are fewer owners. The room
+of a shard that is no longer asked stays reserved until its lease is ten minutes idle
+and closes. For a workspace near its last dollars that can refuse what the whole
+balance would pay for. So K is lowered while the balance is well above what the leases
+hold, ten dollars each at most, and the enabler reports a sharded workspace whose
+balance is under twenty dollars for each shard, so that somebody lowers it in time.
 
-## 4. The steps
+A heartbeat, a settle and a refund need no change. They go to the owner and the lease
+in their envelope.
+
+## 3. What does not change
+
+- **The money.** Every lease is money set aside by itself, and every grant reads all of
+  the workspace's credit rows and the sum of its leases in its own transaction. Several
+  owners cannot grant more than one could.
+- **What stands reserved** does. A lease is sized by its own shard's charges of the last
+  minute, its holds, and twice what it could not serve, up to ten dollars. One large
+  request that two shards refuse can start two leases of ten dollars, and one of them
+  stays idle for ten minutes.
+- **A key's own limits** do not rest on the owner. The edge and Python check them, as
+  they do with one owner.
+- **Debt.** A workspace that is marked in debt gets no new lease, by the grant's own
+  read. The enabler turns it off at its next run, within about a quarter of an hour,
+  and the leases that it has close. Until then they can be used up through Python, at
+  most to what they hold. That is money set aside before the debt, and it is so with
+  one owner. The design says that owners stop within the cache's age (4.7), which is
+  true of the edge alone.
+
+## 4. The steps, when they are wanted
 
 | Step | What | How it is seen to work |
 |---|---|---|
-| 1 | A grant starts at the row that the lease's number picks | A test: 64 leases of a workspace with eight full rows take from all eight. In production the lock waits at the credit rows |
-| 2 | Owners on different nodes (rule 4), with K still 1 | A test over many made-up fleets: K shards on K nodes, shard 0 as before, and how many shards move when a node goes |
-| 3 | Owners and front doors take the number, and the edge sends it (rules 1 to 3) | The nodes take the field one release before the edge sends it, since an older one refuses a field that it does not know |
-| 4 | A load run with one workspace at 4,000 a second and four owners | The plan of `fast-admission-load-20000.md`, section 7, asks for it by itself |
+| 1 | The owners of a workspace's shards are different nodes | A test over many made-up fleets: K shards on K nodes, shard 0 as before, and which shards move when a node goes |
+| 2 | A sharded workspace without room is answered 503, by the edge and by Python | The tests of both, and that neither writes a hold |
+| 3 | A load run with one workspace at 4,000 a second, `-shards 4`, and four owners | Each of the four admits a fair part; and what the credit rows cost |
+| 4 | The column, and the number in the switch's copy | Asked for by itself |
 
-Step 1 is worth doing now: it is small, and split balances exist already. The others
-wait until one workspace comes near 500 requests a second, or until step 4 is
-wanted.
+They wait until one workspace comes near 500 requests a second, or until step 3 is
+wanted. If step 3 shows waiting at credit row 0, the grant can start at another row for
+each lease. That has its own work: the donors stay in ascending order in what is
+written, the model that tests the money has to follow, and Python's rebalancing of the
+rows must not undo it.
