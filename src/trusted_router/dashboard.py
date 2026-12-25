@@ -42,6 +42,7 @@ from trusted_router.catalog import (
     DECIDE_PATH,
     DECIDE_PATH_ALIASES,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     MONITOR_MODEL_ID,
     NATIVE_DECISION_MODEL_IDS,
@@ -5799,6 +5800,37 @@ def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
     return "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
 
 
+def _short_output_routes(settings: Settings, minimum: int) -> list[dict[str, Any]]:
+    """Keep short completions and long-stream generation rates separate."""
+    snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(snapshot["models"])
+    rows = []
+    # Limit the full current-route lookup to models with a short Credits endpoint.
+    candidates = {
+        ep.model_id for ep in MODEL_ENDPOINTS.values()
+        if ep.usage_type == "Credits" and ep.model_id in MODELS
+        and 0 < (ep.max_completion_tokens or MODELS[ep.model_id].max_completion_tokens or 0) <= minimum
+    }
+    for model_id in candidates:
+        model = MODELS[model_id]
+        if model_id in META_MODEL_IDS or not offers_chat(model) or not _public_comparison_model(model_id):
+            continue
+        for endpoint in _credits_endpoints(endpoints_for_model(model_id)):
+            cap = endpoint.max_completion_tokens or model.max_completion_tokens
+            if not cap or cap > minimum:
+                continue
+            slug = listing_provider(endpoint)
+            if slug not in PROVIDERS or PROVIDERS[slug].internal_only:
+                continue
+            sample = hosts.get(model_id, {}).get(slug, {})
+            rows.append({
+                "id": model_id, "provider": PROVIDERS[slug].name, "cap": cap,
+                "speed": _measured_throughput(sample), "samples": sample.get("throughput_sample_count", 0),
+            })
+    rows.sort(key=lambda row: (-(row["speed"] or 0), row["id"], row["provider"]))
+    return rows
+
+
 def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> str:
     from trusted_router.synthetic import fast_routes
     from trusted_router.synthetic.long_output import (
@@ -5857,6 +5889,7 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
+        short_routes=_short_output_routes(settings, MIN_STREAM_TOKENS) if metric != "archive" else [],
         metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
         rotation_limit=fast_routes.ACTIVE_LIMIT, min_rate=fast_routes.MIN_RATE,
         unranked=[row for row in rows if row["stream_median"] is None],
@@ -7013,7 +7046,7 @@ def _latency_ranking(settings: Settings) -> dict[str, Any]:
         model = MODELS[model_id]
         if not offers_chat(model):
             continue
-        endpoints = {ep.provider: ep for ep in _credits_endpoints(endpoints_for_model(model_id))}
+        endpoints = {listing_provider(ep): ep for ep in _credits_endpoints(endpoints_for_model(model_id))}
         for sample in observations:
             slug = sample["provider"]
             endpoint = endpoints.get(slug)

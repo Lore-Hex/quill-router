@@ -48,6 +48,7 @@
     <a href="/leaderboard/ultrafast"{% if generation %} aria-current="page"{% endif %}>Generation</a>
     <a href="/leaderboard/ultrafast?metric=answer"{% if scheduled and not generation %} aria-current="page"{% endif %}>Visible answer</a>
     <a href="/leaderboard/ultrafast?metric=archive"{% if not scheduled %} aria-current="page"{% endif %}>Archive</a>
+    {% if short_routes %}<a href="#short-output">Short output</a>{% endif %}
   </nav>
   <h2 id="ultra-heading">{% if generation %}Generation speed{% elif scheduled %}Visible answer speed{% else %}Archived answer speed{% endif %}</h2>
   {% if not scheduled and metric != 'archive' %}<p>Current results unavailable. Showing the dated answer-only benchmark.</p>{% endif %}
@@ -61,6 +62,21 @@
     <p>These routes have fewer than two qualifying streams or are outside the active ranking. Missing measurements do not count as zero speed.</p>
     {% for row in unranked %}{{ route_row(row) }}{% endfor %}
   </details>
+  {% endif %}
+  {% if short_routes %}
+  <section id="short-output" aria-labelledby="short-heading">
+    <h2 id="short-heading">Short-output speed</h2>
+    <p>These routes allow up to {{ "{:,}".format(min_tokens) }} output tokens. We show them separately because the long test excludes the first chunk. The <a href="/leaderboard?view=models&amp;sort=throughput">regular benchmark</a> includes the wait for the first token and needs two timed responses for a median.</p>
+    <ul>
+      {% for route in short_routes %}
+      <li><span><a href="/models/{{ route.id }}">{{ route.id }}</a> on {{ route.provider }}</span>
+        <span>{{ "{:,}".format(route.cap) }} token limit</span>
+        <strong>{% if route.speed is not none %}{{ "%.1f"|format(route.speed) }} tok/s{% else %}Collecting samples{% endif %}</strong>
+        <span>{{ route.samples }} sample{{ '' if route.samples == 1 else 's' }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
   {% endif %}
   <h2 id="method">How speed is measured</h2>
   <p>We time {% if generation %}streamed reasoning and answer text{% else %}visible answer text{% endif %} from the first chunk through the last. We exclude the first chunk from the token count and use o200k_base for every provider. A sample needs a verified route receipt, at least {{ "{:,}".format(min_tokens) }} tokens and at least {{ "%g"|format(min_seconds) }} second of streaming. A rank requires two samples.</p>

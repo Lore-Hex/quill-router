@@ -18,15 +18,34 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_reliability import (
     FailureOwner,
     classify_provider_failure,
     model_deadlines,
     public_failure_label,
 )
+from trusted_router.public_analytics_snapshots import snapshot_time_utc
 from trusted_router.storage_models import ProviderBenchmarkSample
+
+# GCP release 51795894404 finished restoring canonical traffic at this point.
+# The earlier two-RPC path is not comparable to the combined opening.
+_PEANUT_CUTOVER = datetime(2026, 12, 25, 16, 33, 38, tzinfo=UTC)
+
+
+def current_leaderboard_samples(samples: Iterable[ProviderBenchmarkSample]) -> list[ProviderBenchmarkSample]:
+    """Scope both public windows to the serving generation, never the outcome."""
+    current = []
+    for sample in samples:
+        if sample.model == PEANUT_ID and sample.provider in {"hixtube", "trustedrouter"}:
+            observed = snapshot_time_utc(sample.created_at)
+            if observed is None or observed < _PEANUT_CUTOVER:
+                continue
+        current.append(sample)
+    return current
 
 
 def _public_reasons(reasons: Counter[str]) -> Counter[str]:
