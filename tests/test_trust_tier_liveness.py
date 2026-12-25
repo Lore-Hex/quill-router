@@ -1,6 +1,8 @@
+from concurrent.futures import FIRST_COMPLETED
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -200,17 +202,22 @@ def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.Monk
             return super().recompute_workspace_trust_tier(workspace_id, **kwargs)
 
     # Four workers, two workspaces: both are in flight when submission ends,
-    # so the stop has to be found by the final drain.
+    # so the stop has to be found by the final drain. It waits for the first to
+    # end, not for a while and then looks.
+    waited = Mock(wraps=trust_tier_cli.wait)
+    monkeypatch.setattr(trust_tier_cli, "wait", waited)
     store = BlockingStore(2)
     with pytest.raises(WorkerStopped):
         trust_tier_cli.run(store, concurrent_settings(4), now=NOW)
-    # The stop surfaced while ws-0 was still blocked, not after it finished.
-    assert not gave_up
-
+    still_blocked = not gave_up
     release.set()
     for thread in threading.enumerate():
         if thread.name.startswith("trust-tier"):
             thread.join(HANG)
+    # The stop surfaced while ws-0 was still blocked, not after it finished.
+    assert still_blocked
+    assert waited.call_args_list
+    assert all(call.kwargs == {"return_when": FIRST_COMPLETED} for call in waited.call_args_list)
     # Released after the stop, ws-0 wrote nothing.
     assert "ws-0" not in store.calls
 

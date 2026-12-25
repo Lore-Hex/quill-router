@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import queue
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -11,8 +13,21 @@ import pytest
 
 from tests import steady_clock
 from tests.patience import HANG
-from tests.steady_clock import CAP_SECONDS, SECOND, TICK_SECONDS, SteadyClock, _offset, clocks
+from tests.steady_clock import (
+    CAP_SECONDS,
+    SECOND,
+    TICK_SECONDS,
+    SteadyClock,
+    _offset,
+    clocks,
+    condition_wait,
+    thread_join,
+)
 from trusted_router import serve, storage_gcp_io
+
+# How long one waits below, on the machine's clock; and for what never comes, where
+# any time will do.
+ASKED, NEVER = 2.0, 0.01
 
 
 class Machine:
@@ -69,15 +84,111 @@ def test_time_goes_on_after_a_stop_before_the_ticker_runs() -> None:
     assert clock.left_out() == (7 - CAP_SECONDS) * SECOND
 
 
-def test_a_reading_inside_a_tick_does_not_wait_for_it() -> None:
-    # A signal handler or a finalizer may run there, in the ticking thread.
-    machine = Machine()
-    clock = SteadyClock(machine)
+@pytest.mark.parametrize("cap", [None, 3 * SECOND])
+def test_a_thread_stopped_halfway_through_a_tick_holds_nobody_up(cap: int | None) -> None:
+    # It has read the time, and the machine stops. Another thread goes on first;
+    # it could also be a signal handler in the same one.
+    machine, meanwhile = Machine(), []
+
+    def read() -> int:
+        now = machine()
+        if ticking and not meanwhile:
+            meanwhile.append(None)
+            machine.passes(7)
+            for _ in range(3):
+                machine.passes(0.001)
+                meanwhile.append(clock.now() - started)
+        return now
+
+    ticking = False
+    clock = SteadyClock(read)
     started = clock.now()
-    machine.passes(7)
-    with clock._writing:
-        assert clock.now() - started == CAP_SECONDS * SECOND
-    assert clock.now() - started == CAP_SECONDS * SECOND
+    ticking = True
+    clock.tick(cap)
+    assert meanwhile[1:] == [CAP_SECONDS * SECOND + step * SECOND // 1000 for step in (0, 1, 2)]
+    assert clock.now() - started == meanwhile[-1]
+    # The tick was not lost: from here on a gap counts for as long as it said.
+    machine.passes(2)
+    assert clock.now() - started == meanwhile[-1] + (cap and 2 * SECOND or CAP_SECONDS * SECOND)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_wait_goes_on_for_what_a_stop_took_of_it(answers: bool) -> None:
+    machine, asked = Machine(), []
+    clock = SteadyClock(machine)
+
+    def wait(seconds: float) -> bool:
+        asked.append(seconds)
+        if len(asked) == 1:
+            machine.passes(7)  # past the time of the wait, which so ends
+            return False
+        if not answers:
+            run(machine, clock, seconds)
+        return answers
+
+    assert clock.wait(wait, ASKED) is answers
+    assert asked == [ASKED, ASKED - CAP_SECONDS]
+
+
+def test_an_event_set_after_a_stop_is_seen() -> None:
+    machine, asked = Machine(), []
+    clock = SteadyClock(machine)
+
+    class StoppedLock:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.release = self.lock.release
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if timeout > 0:
+                asked.append(timeout)
+                if len(asked) == 1:
+                    machine.passes(7)
+                    return False
+                event.set()  # the other thread had its turn
+            return self.lock.acquire(blocking, timeout)
+
+    class Condition(threading.Condition):
+        wait = condition_wait(clock, StoppedLock)
+
+    event = threading.Event()
+    event._cond = Condition(threading.Lock())
+    assert event.wait(ASKED)
+    assert asked == [ASKED, ASKED - CAP_SECONDS]
+
+
+def test_a_thread_that_ends_after_a_stop_was_joined() -> None:
+    machine, asked = Machine(), []
+    clock = SteadyClock(machine)
+    release = threading.Event()
+
+    def join(thread: threading.Thread, timeout: float | None) -> None:
+        asked.append(timeout)
+        if len(asked) == 1:
+            machine.passes(7)
+        else:
+            release.set()
+            native_join(thread)
+
+    thread = threading.Thread(target=release.wait, args=(HANG,))
+    native_join = threading.Thread.join
+    thread.start()
+    thread_join(clock, join)(thread, ASKED)
+    assert not thread.is_alive()
+    assert asked == [ASKED, ASKED - CAP_SECONDS]
+
+
+def test_waits_that_do_not_end_or_do_not_begin() -> None:
+    assert not threading.Event().wait(NEVER)
+    assert not threading.Event().wait(0)
+    condition = threading.Condition()
+    with pytest.raises(RuntimeError, match="un-acquired lock"):
+        condition.wait(NEVER)
+    with pytest.raises(queue.Empty):
+        queue.Queue().get(timeout=NEVER)
+    assert not threading.Semaphore(0).acquire(timeout=NEVER)
+    with pytest.raises(RuntimeError, match="cannot join"):
+        threading.current_thread().join(NEVER)
 
 
 def test_the_clock_never_goes_back() -> None:
@@ -170,5 +281,7 @@ def test_a_forked_child_keeps_a_clock_that_moves() -> None:
 
 def test_the_suite_and_production_read_it() -> None:
     assert time.monotonic is steady_clock.monotonic
+    assert time.monotonic.__module__ == steady_clock.__name__
+    assert threading._time is queue.time is subprocess._time is steady_clock.monotonic  # type: ignore[attr-defined]
     assert storage_gcp_io.time.monotonic is steady_clock.monotonic
     assert serve.monotonic is steady_clock.monotonic
