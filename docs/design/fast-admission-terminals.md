@@ -2244,10 +2244,11 @@ day is twenty-four hours in a row, and it counts when:
   lines on either side of one counts against the day if it differs or failed
   (but not a settle that found the edge between two routing snapshots, which
   passes through by §5.1: one within a minute of the end that its own node told
-  of),
-  and not towards its thousand; and a difference written within ten minutes of
-  either end counts against the day whatever the lines say. A process that started within the day is
-  counted from nothing, whatever its first line has. Of a process whose totals
+  of), and not towards its thousand; and a difference within ten minutes of
+  either end counts against the day, whether its own line or only the totals
+  tell of it. A process that started within the day is counted from nothing,
+  whatever its first line has. One of the edge's writes what it passed as well,
+  from its start on, so that one without totals is seen. Of a process whose totals
   stop without that last line, or that has none, it is not known how it ended
   (by force, or with its last line lost, or its writer never started), nor
   what reached it after its last: the logs of requests keep only a sample. The

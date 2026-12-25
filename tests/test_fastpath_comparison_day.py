@@ -2688,12 +2688,22 @@ def test_a_gate_names_a_process_that_never_wrote_its_totals(of: str) -> None:
 
 
 @pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_gate_does_not_go_by_totals_that_went_down_just_before_it(of: str) -> None:
+    """The process had ended by the start, and its differences near it are the window's."""
+    for less in (0, 1):
+        lines = [*_gate(of), *(_line(START - at * MINUTE, "b2", last=int(at == 1), of=of, same=5 - less * (at == 1)) for at in (3, 2, 1))]
+        found = _gate_day(lines, of)
+        assert found["whole"] is found["counts"] is not less, found
+        assert any(f"process b2 counts less at {START - MINUTE} than" in fault for fault in found["first_of_them"]) is bool(less)
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
 @pytest.mark.parametrize(("after", "counts"), [(0, False), (10 * MINUTE - 1, False), (10 * MINUTE, True)])
 def test_a_process_that_began_well_after_the_window_has_no_part_in_it(of: str, after: int, counts: bool) -> None:
-    """Its first totals are within the read's twelve minutes."""
+    """Its first totals come a minute after its start, and are within the read's twelve."""
     began = GATE_END + after
-    lines = [*_gate(of), _line(began, "b2", of=of), _line(began + MINUTE, "b2", of=of, same=9, differs=1)]
-    found = _gate_day(lines, of)
+    lines = [*_gate(of), _line(began + MINUTE, "b2", of=of, same=9, differs=1)]
+    found = _gate_day(lines, of, {"b2": _passes(began, began, began + 2 * MINUTE)})
     assert found["counts"] is counts and found["wrong"] == ({} if counts else {"differs": 1}), found
 
 
@@ -3161,6 +3171,12 @@ def test_the_totals_of_a_size_go_on_for_ten_minutes_after_it(
     assert found["whole"] is whole and found["counts"] is whole, found
     assert found["unexplained"] == ([] if whole else ["b2"])
     assert found["ended_by_force"] == ({} if ended or until == 10 else {"b2": E + until * MINUTE})
+    # A gate's too.
+    for of in ("settle", "edge_heartbeat"):
+        lines = [*_gate(of), _line(GATE_END - 5 * MINUTE, "b2", of=of, same=1), _line(GATE_END + until * MINUTE, "b2", last=int(ended), of=of, same=1)]
+        served = _served_for(_gate(of), of)
+        found, _ = comparison_day.day(lines, of, START, GATE_END, served, explained, passes=_passes_for(lines, of))
+        assert found["whole"] is whole and found["unexplained"] == ([] if whole else ["b2"]), (of, found)
 
 
 @pytest.mark.parametrize(("differs", "ended", "at"), [(1, True, 11), (1, False, 11), (0, True, 11), (1, True, 10)])
