@@ -57,6 +57,10 @@ from trusted_router.services.checkout_fees import (
     rail_processing_fee,
     stripe_max_credit_cents,
 )
+from trusted_router.services.checkout_returns import (
+    PAYPAL_CAPTURE_PATH,
+    default_checkout_returns,
+)
 from trusted_router.services.paused_topup import (
     BILLING_PAUSED_MESSAGE,
     CHECKOUT_GUARD_BILLING_PAUSED,
@@ -427,12 +431,9 @@ def register(app: FastAPI) -> None:
         ):
             return _wallet_only_redirect()
         origin = request_control_origin(request, settings)
-        if payment_method == "paypal":
-            success_url = f"{origin}/console/credits/paypal/capture"
-        elif payment_method == "adyen":
-            success_url = f"{origin}/console/credits?checkout=processing"
-        else:
-            success_url = f"{origin}/console/credits?checkout=success"
+        success_url, cancel_url = default_checkout_returns(
+            origin, payment_method=payment_method, workspace_id=ctx.workspace.id
+        )
         try:
             # CheckoutRequest validates payment_method against the Literal
             # set; the cast just tells mypy that the form value will be
@@ -443,7 +444,7 @@ def register(app: FastAPI) -> None:
                 payment_method=cast(Any, payment_method),
                 purpose=cast(Any, purpose or None),
                 success_url=success_url,
-                cancel_url=f"{origin}/console/credits?checkout=cancel",
+                cancel_url=cancel_url,
             )
         except ValidationError as exc:
             raise api_error(400, exc.errors()[0]["msg"], ErrorType.BAD_REQUEST) from exc
@@ -508,7 +509,7 @@ def register(app: FastAPI) -> None:
                 "environment": data["environment"],
                 "session": {"id": data["id"], "sessionData": data["session_data"]},
                 "successUrl": success_url,
-                "cancelUrl": f"{origin}/console/credits?checkout=cancel",
+                "cancelUrl": cancel_url,
             }
             return HTMLResponse(
                 render(
@@ -533,20 +534,27 @@ def register(app: FastAPI) -> None:
             )
         return RedirectResponse(url=str(data["url"]), status_code=303)
 
-    @app.get("/console/credits/paypal/capture")
+    @app.get(PAYPAL_CAPTURE_PATH)
     def console_paypal_capture(
         ctx: ConsoleDep,
         settings: SettingsDep,
         token: str = "",
+        workspace: str = "",
     ) -> Response:
         if is_wallet_only_user(ctx.user):
             return _wallet_only_redirect()
+        # The order belongs to the workspace that started the checkout. Use that
+        # one when this user is a member of it, whichever one the console has
+        # selected; the capture itself still checks the order's owner.
+        workspace_id = next(
+            (member.id for member in ctx.workspaces if member.id == workspace), ctx.workspace.id
+        )
         if not token:
             return RedirectResponse(url="/console/credits?error=paypal_missing_order", status_code=303)
         try:
             result = capture_paypal_order_for_workspace(
                 order_id=token,
-                workspace_id=ctx.workspace.id,
+                workspace_id=workspace_id,
                 settings=settings,
             )
         except HTTPException as exc:

@@ -29,6 +29,7 @@ from trusted_router.gift_catalog import PATH as GIFT_PATH
 from trusted_router.gift_catalog import VALUE_STRINGS as GIFT_VALUES
 from trusted_router.money import format_money_display
 from trusted_router.request_limits import enforce_authenticated_rate_limit
+from trusted_router.services.checkout_returns import PAYPAL_CAPTURE_PATH
 from trusted_router.storage import (
     STORE,
     AuthSession,
@@ -40,8 +41,7 @@ from trusted_router.views import render_template
 
 logger = logging.getLogger(__name__)
 
-PAYPAL_CAPTURE_PATH = "/console/credits/paypal/capture"
-PAYPAL_ORDER_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_PLAIN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 @dataclass(frozen=True)
@@ -76,11 +76,16 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
         if request.method == "GET" and request.url.path == PAYPAL_CAPTURE_PATH:
             # The buyer has approved the order but PayPal charges them only when
             # this page captures it. An API checkout can return to a browser with
-            # no session, so keep the order across the sign-in. The capture still
-            # requires the order to belong to the signed-in workspace.
-            order_id = request.query_params.get("token") or ""
-            if PAYPAL_ORDER_ID.fullmatch(order_id):
-                target = f"{PAYPAL_CAPTURE_PATH}?token={order_id}"
+            # no session, so keep the order and its workspace across the sign-in.
+            # The capture still checks that the order belongs to a workspace of
+            # the user who signs in.
+            kept = {
+                name: value
+                for name in ("workspace", "token")
+                if _PLAIN_ID.fullmatch(value := request.query_params.get(name) or "")
+            }
+            if "token" in kept:
+                target = f"{PAYPAL_CAPTURE_PATH}?{urlencode(kept)}"
                 raise HTTPException(status_code=302, headers={
                     "Location": "/?" + urlencode({"reason": "signin", "next": target}),
                 })

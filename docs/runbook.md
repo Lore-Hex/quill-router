@@ -463,14 +463,15 @@ regional revisions are warm, and `us-central1` has completed its 10/50/100 ramp
 and unchanged three-minute canary (normally about nine minutes). The
 `rollout-secondaries` follow-on job imports the same generation fence, keeps the
 same lock held while the three secondary ramps, the synthetic-monitor job
-deploy, and the opt-in trust-job re-image converge, and releases it only after
-that work finishes or fails. Thus another
-cloud's rollout cannot interleave in the middle of GCP convergence.
+deploy, and the opt-in trust-job re-image converge. Thus another cloud's rollout
+cannot interleave in the middle of GCP convergence.
 `verify-cloud-complete` still gates full-cloud convergence after the follow-on.
 The public-surface companion starts only after the locked convergence job
 finishes and also runs **inside** the gcp reservation: it imports the same
-fence, `public_surface.sh` asserts it, and `finalize-cloud` releases the lease
-only after the companion finishes. It cannot move outside the lease, because it
+fence and `public_surface.sh` asserts it. `finalize-cloud` runs last and releases
+the lease when every job succeeded. After a failed rollout it keeps the
+reservation, so the queue stays blocked until someone recovers it (above). The
+companion cannot move outside the lease, because it
 switches live traffic on the service behind `trustedrouter.com`
 ([why](design/per-component-leases.md#the-public-surface-step)).
 

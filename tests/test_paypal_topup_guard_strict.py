@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from trusted_router.config import Settings
+from trusted_router.errors import api_error
 from trusted_router.main import create_app
 from trusted_router.services import paypal_billing, paypal_topup_guard
 from trusted_router.services.email_typos import email_domain, is_impossible_email
@@ -35,6 +36,7 @@ from trusted_router.services.paypal_topup_guard import (
     checkout_guard_code,
 )
 from trusted_router.storage import STORE, InMemoryStore
+from trusted_router.types import ErrorType
 
 OWNER_EMAIL = "owner@example.com"
 
@@ -840,6 +842,33 @@ def test_console_capture_with_verified_payer_is_credited(monkeypatch: pytest.Mon
     assert response.status_code == 303
     assert response.headers["location"].startswith("/console/credits?checkout=success")
     assert calls[-1] == "POST /v2/checkout/orders/ORDER-APPROVED/capture"
+
+
+@pytest.mark.parametrize("named", ["other", "stranger", None])
+def test_console_capture_uses_the_workspace_that_started_the_checkout(
+    monkeypatch: pytest.MonkeyPatch, named: str | None,
+) -> None:
+    """The browser may have another workspace selected when PayPal returns it."""
+    client, user, selected = _console_client(prior_topup=True)
+    other = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+    seen: list[str] = []
+
+    def capture(*, order_id: str, workspace_id: str, settings: Settings) -> Any:
+        assert order_id == "ORDER-APPROVED"
+        seen.append(workspace_id)
+        raise api_error(403, "stop here", ErrorType.FORBIDDEN)
+
+    monkeypatch.setattr(
+        "trusted_router.routes.console.credits.capture_paypal_order_for_workspace", capture
+    )
+    workspace = {"other": other.id, "stranger": "someone-elses-workspace", None: ""}[named]
+    client.get(
+        "/console/credits/paypal/capture",
+        params={"token": "ORDER-APPROVED", "workspace": workspace},
+        follow_redirects=False,
+    )
+    # A workspace the user does not belong to is never used.
+    assert seen == [other.id if named == "other" else selected.id]
 
 
 def test_api_capture_with_unverified_payer_never_captures(

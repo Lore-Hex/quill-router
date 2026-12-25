@@ -26,6 +26,7 @@ from trusted_router.money import (
 )
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.services.checkout_fees import rail_processing_fee
+from trusted_router.services.checkout_returns import default_checkout_returns
 from trusted_router.services.paused_topup import (
     alert_held_topup,
     refuse_topup_if_abuse_paused,
@@ -137,8 +138,11 @@ def create_paypal_checkout_session(
         raise api_error(400, "PayPal checkout is not configured", ErrorType.BAD_REQUEST)
 
     order_request_id = f"tr-paypal-order-{uuid.uuid4().hex}"
-    success_url = body.success_url or f"https://{settings.trusted_domain}/console/credits/paypal/capture"
-    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/console/credits?checkout=cancel"
+    default_success, default_cancel = default_checkout_returns(
+        f"https://{settings.trusted_domain}", payment_method="paypal", workspace_id=workspace_id
+    )
+    success_url = body.success_url or default_success
+    cancel_url = body.cancel_url or default_cancel
     order = _paypal_post(
         settings,
         "/v2/checkout/orders",

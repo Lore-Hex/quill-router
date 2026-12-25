@@ -115,8 +115,9 @@ def _model_provider_privacy_override(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
-                provider_policy="The measured gateway uses Maple Transport V2 and verifies the signed "
-                "front release. The reviewed front routes this checkpoint only to its dedicated "
+                provider_policy="The measured gateway uses Maple Transport V2 and accepts only a front "
+                "release Maple has signed for production or TrustedRouter has reproduced. "
+                "The reviewed front routes this checkpoint only to its dedicated "
                 f"attested {worker} worker. Managed requests have zero prompt and output retention; "
                 "there is no plaintext or shared-provider fallback.",
                 provider_policy_url=f"https://github.com/Lore-Hex/quill-cloud-proxy/pull/{review}",

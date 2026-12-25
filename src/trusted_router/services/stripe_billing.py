@@ -26,6 +26,7 @@ from trusted_router.services.checkout_fees import (
     rail_processing_fee,
     stripe_max_credit_cents,
 )
+from trusted_router.services.checkout_returns import default_checkout_returns
 from trusted_router.services.email import sendable_address
 from trusted_router.services.paused_topup import refuse_topup_if_abuse_paused
 from trusted_router.services.stripe_outcome_log import (
@@ -127,8 +128,13 @@ def create_checkout_session(
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
     refuse_topup_if_abuse_paused(workspace)
 
-    success_url = body.success_url or f"https://{settings.trusted_domain}/console/credits?checkout=success"
-    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/console/credits?checkout=cancel"
+    default_success, default_cancel = default_checkout_returns(
+        f"https://{settings.trusted_domain}",
+        payment_method=body.payment_method,
+        workspace_id=workspace_id,
+    )
+    success_url = body.success_url or default_success
+    cancel_url = body.cancel_url or default_cancel
     amount_cents = dollars_to_cents(body.amount)
     amount_microdollars = amount_cents * 10_000
     stablecoin_requested = body.payment_method in {"stablecoin", "crypto", "usdc"}

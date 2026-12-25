@@ -33,6 +33,7 @@ from trusted_router.schemas import (
 )
 from trusted_router.scopes import SCOPE_BALANCE_READ
 from trusted_router.services.adyen_billing import create_adyen_checkout_session
+from trusted_router.services.checkout_returns import default_checkout_returns
 from trusted_router.services.paypal_billing import (
     capture_paypal_order_for_workspace,
     create_paypal_checkout_session,
@@ -101,7 +102,9 @@ def register_billing_routes(router: APIRouter) -> None:
                 WALLET_ONLY_STABLECOIN_MESSAGE,
                 ErrorType.FORBIDDEN,
             )
-        body = _checkout_body_with_first_party_returns(body, request, settings)
+        body = _checkout_body_with_first_party_returns(
+            body, request, settings, workspace_id=workspace_id
+        )
         account = STORE.get_credit_account(workspace_id)
         initiating_user_id = _principal_user_id(principal)
         checkout_data = (
@@ -347,17 +350,14 @@ def _checkout_body_with_first_party_returns(
     body: CheckoutRequest,
     request: Request,
     settings: Settings,
+    *,
+    workspace_id: str,
 ) -> CheckoutRequest:
-    # The console's own return pages. PayPal's is the one that captures the
-    # approved order: without it the buyer is never charged or credited.
-    credits_page = f"{request_control_origin(request, settings)}/console/credits"
-    default_cancel = f"{credits_page}?checkout=cancel"
-    if body.payment_method == "paypal":
-        default_success = f"{credits_page}/paypal/capture"
-    elif body.payment_method == "adyen":
-        default_success = f"{credits_page}?checkout=processing"
-    else:
-        default_success = f"{credits_page}?checkout=success"
+    default_success, default_cancel = default_checkout_returns(
+        request_control_origin(request, settings),
+        payment_method=body.payment_method,
+        workspace_id=workspace_id,
+    )
     return body.model_copy(
         update={
             "success_url": body.success_url or default_success,

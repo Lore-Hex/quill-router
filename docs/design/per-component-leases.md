@@ -106,9 +106,9 @@ gateway watchdog (`tls_health`, `attestation_nonce`) is already gateway-only.
 - The two-cloud cap counts distinct clouds. The holdback is a cloud with no
   lease of any component and is still probed for both components.
 - The same component on one cloud stays exclusive. `public-surface` stays
-  exclusive with both others on that cloud: it rewires the endpoint every
-  gateway PONG goes through (E4) and the load balancer the control-plane
-  canary reads.
+  exclusive with both others on that cloud: it switches the service behind
+  the endpoint every gateway PONG goes through (E4), which the control-plane
+  canary also reads through the load balancer.
 - `release` and `recover` probe only the releasing component (E5).
 - FIFO per `cloud/component`, plus cap FIFO across clouds.
 - Version 3 makes older clients fail closed ("legacy or unknown deployment
