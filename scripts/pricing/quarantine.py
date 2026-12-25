@@ -116,7 +116,9 @@ PROBE_TIMEOUT_SECONDS = 600
 # Environment the local probes keep. The refresh job's environment holds
 # every provider credential; the probes need none of it.
 PROBE_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR")
-PROBE_MARKERS = "not provider_health and not proof_oracle"
+# Only a test of today's prices can blame a provider: every other test reads
+# the frozen catalog (tests/frozen_catalog.py), which no refresh changes.
+PROBE_MARKERS = "live_catalog"
 # A refresh re-checks at most this many entries (one local pytest run each),
 # within RECHECK_BUDGET_SECONDS in all; the rest stay held until they expire,
 # as before.
@@ -820,6 +822,7 @@ def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeRu
     """The tests run on the working tree, offline and without secrets; None
     when they did not finish within TIMEOUT seconds."""
     env = {name: os.environ[name] for name in PROBE_ENV_KEEP if name in os.environ}
+    env["TR_TEST_CATALOG"] = "live"
     env["TR_STORAGE_BACKEND"] = "memory"
     # A fresh home and gcloud configuration: the refresh job's gcloud login
     # and any credential file in the real home stay out of reach. uv keeps

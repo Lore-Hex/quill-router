@@ -65,7 +65,7 @@ def test_every_published_path_is_a_refresh_input() -> None:
     staged = re.search(r"git add \\\n(.*?)\n\n", publication["run"], re.S)
     assert staged
     paths = [line.strip().rstrip("\\").strip() for line in staged.group(1).splitlines()]
-    assert len(paths) == 13
+    assert len(paths) == 12
     assert "src/trusted_router/data/featherless_directory.json" in paths
     assert "src/trusted_router/data/model_routing_evidence.json" in paths
     specs = module.refresh_inputs()
@@ -272,12 +272,10 @@ CATALOG_STEPS = """
 from datetime import UTC, datetime
 
 import scripts.check_price_coverage as coverage
-import scripts.fastpath.model_alias_vectors as vectors
 import scripts.generate_provider_og as cards
 from scripts.pricing import origin_review, unserved_route_holds
 
 coverage._run_audit(30, datetime.now(UTC), check_model_discovery=False)
-assert vectors.render()
 assert cards.all_provider_og_facts()
 assert unserved_route_holds.served_routes()
 assert origin_review.catalog_ids()
@@ -308,7 +306,7 @@ def test_only_the_model_change_record_loads_the_checked_inputs() -> None:
     # A checked module runs only if catalog.py's two lazy imports do. Every
     # entry point that loads the catalog, except the one --check repeats:
     assert entries_reaching("src/trusted_router/catalog.py") == {
-        "scripts/check_price_coverage.py", "scripts/fastpath/model_alias_vectors.py",
+        "scripts/check_price_coverage.py",
         "scripts/generate_provider_og.py", "scripts/pricing/unserved_route_holds.py",
         "scripts/pricing/origin_review.py",
         "scripts/update_model_changes.py", "scripts/pricing/refresh_inputs.py",

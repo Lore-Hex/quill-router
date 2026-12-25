@@ -88,7 +88,6 @@ IMPORT_ROOTS: tuple[str, ...] = ("", "src")
 #     recomputation (runs 44782888255 and 44800370604, 2026-11-20).
 #     tests/test_refresh_inputs.py fails if a closure module starts reading
 #     another static path.
-#   * fastpath/testdata/model_alias_vectors_v1.json: a refresh output.
 #   * pyproject.toml, uv.lock: the interpreter environment the scripts ran in.
 #   * The workflow: the steps, their order and arguments.
 STATIC_INPUTS: tuple[str, ...] = (
@@ -97,7 +96,6 @@ STATIC_INPUTS: tuple[str, ...] = (
     "src/trusted_router/static/og/providers/",
     "src/trusted_router/static/provider-logos/",
     "src/trusted_router/static/fonts/archivo-latin.woff2",
-    "fastpath/testdata/model_alias_vectors_v1.json",
     "pyproject.toml",
     "uv.lock",
     ".github/workflows/refresh-prices.yml",

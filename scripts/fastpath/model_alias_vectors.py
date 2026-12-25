@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # defaults.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 
 from trusted_router.catalog import MODELS  # noqa: E402
 from trusted_router.model_aliases import (  # noqa: E402

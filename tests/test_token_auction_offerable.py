@@ -315,6 +315,7 @@ def test_real_catalog_offerable_pairs_follow_the_grade_list() -> None:
             assert is_offerable(grade, provider, model) is False
 
 
+@pytest.mark.live_catalog
 def test_real_catalog_offerable_biconditional_invariant() -> None:
     pairs = offerable_pairs()
     assert len(pairs) == len(set(pairs))

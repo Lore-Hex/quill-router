@@ -325,6 +325,7 @@ def test_parasail_liberty_catalog_publishes_fixed_credits_only_price() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None:
     # Only the measured local worker has no external provider adapter.
     assert "trustedrouter" not in GATEWAY_PREPAID_PROVIDER_SLUGS
@@ -773,6 +774,7 @@ def test_minimax_m3_uses_provider_native_context_tiers() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_prompt_price_equals_published_under_uniform_markup() -> None:
     """Under the uniform pricing formula (cost+5.5%, $0.01/M floor), TR no
     longer carries a separate 1¢/M discount. `prompt_price_*` and
@@ -2013,6 +2015,7 @@ def test_prometheus_versions_are_frozen_and_rolling_alias_uses_4_0() -> None:
     assert "moonshotai/kimi-k3" not in prometheus_4_ids
 
 
+@pytest.mark.live_catalog
 def test_trustedrouter_meta_models_are_credits_only_not_byok() -> None:
     # Every meta model the catalog offers: a proxy whose backing model is gone
     # (Archimedes without Mistral Large) is not offered at all.

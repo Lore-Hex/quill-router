@@ -29,6 +29,7 @@ FILES = (
     "model_routing_evidence.json",
     "model_changes.jsonl",
     "model_changes_state.json",
+    "featherless_directory.json",
 )
 
 

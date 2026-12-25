@@ -232,6 +232,7 @@ def test_direct_and_open_weight_routes_remain(endpoint_id: str) -> None:
         assert endpoint_id in MODEL_ENDPOINTS or committed_route_taken_down(endpoint_id)
 
 
+@pytest.mark.live_catalog
 def test_open_weight_badge_and_route_policy_agree() -> None:
     from trusted_router.closed_weight_routes import closed_weight_family
 

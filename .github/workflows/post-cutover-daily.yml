@@ -43,6 +43,10 @@ jobs:
       - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - name: Check out enclave source for the mandatory Sentry guard
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -107,6 +111,10 @@ jobs:
       - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - name: Pin the lifecycle clock past the latest scheduled cutover
         if: matrix.clock == 'post-cutover'
         run: |

@@ -222,7 +222,12 @@ def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
     # markers, workers, grouping, split weights and coverage.
     import shlex
 
-    from scripts.ci.commit_scope import HEAVY_SHARDS, PATH_SCOPED_JOBS, path_condition
+    from scripts.ci.commit_scope import (
+        DATA_ONLY_CONDITION,
+        HEAVY_SHARDS,
+        PATH_SCOPED_JOBS,
+        path_condition,
+    )
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     test, heavy = jobs["test"], jobs["test-heavy"]
@@ -252,7 +257,8 @@ def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
         assert "--splitting-algorithm" in args and args[args.index("--splitting-algorithm") + 1] == "least_duration"
         assert "--cov=trusted_router" in args and "--cov-report=" in args
         assert not any(arg.startswith("--cov-fail-under") for arg in args)
-    assert heavy["needs"] == "scope" and heavy["if"] == path_condition(PATH_SCOPED_JOBS["test-heavy"])
+    assert heavy["needs"] == "scope"
+    assert heavy["if"] == f"{DATA_ONLY_CONDITION} && {path_condition(PATH_SCOPED_JOBS['test-heavy'])}"
     assert heavy["env"] == {"TEST_SHARDS": str(HEAVY_SHARDS)}
     # No databases or enclave source: none of the lane's files reads them.
     assert "services" not in heavy
@@ -310,12 +316,12 @@ def test_ci_runs_the_suite_again_past_every_scheduled_cutover() -> None:
     """
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(workflow)["jobs"]
-    # The native emulator, fault and proof-oracle jobs run focused tests. Keep
+    # The native emulator, fault, proof-oracle and live-catalog jobs run focused tests. Keep
     # the duplicate-full-pass guard for other jobs, including future additions,
     # and verify the focused exceptions separately below.
     commands = "\n".join(
         step.get("run", "")
-        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle", "fastpath-faults"}
+        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle", "fastpath-faults", "live-catalog"}
         for step in job.get("steps", [])
     )
 
@@ -810,7 +816,7 @@ def test_coverage_releases_cancelled_runs_without_accepting_partial_tests():
     assert "coverage-heavy-*) lane=$((lane + 1)) ;;" in command
 
 
-ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "test", "browser", "browser-post-cutover", "ci"}
+ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "live-catalog", "ci"}
 
 
 def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
@@ -830,10 +836,7 @@ def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     skipped = {name for name, job in jobs.items() if DATA_ONLY_CONDITION in str(job.get("if", ""))}
     assert skipped == SKIPPED_FOR_DATA_ONLY
-    # The post-cutover suite reads the data: it is path-scoped, never skipped
-    # for a data-only commit, and every data path sets its flag
-    # (tests/test_commit_scope.py).
-    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"test-post-cutover", "test-heavy", "base-ci"}
+    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"base-ci"}
     # base-ci runs only when the data-only skips rest on a base whose own
     # push run had not concluded (test_base_ci_*).
     assert jobs["base-ci"]["needs"] == "scope"
@@ -844,28 +847,47 @@ def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
         # `!cancelled()` would let a job run after a failed scope; coverage
         # keeps it (it reports beside a red shard) and guards with the
         # condition, every other job must skip when scope fails.
-        if name in PATH_SCOPED_JOBS:
+        if name == "test-post-cutover":
+            assert jobs[name]["if"] == (
+                f"{PUSH_SKIP_CONDITION} && {DATA_ONLY_CONDITION} && {path_condition('run_post_cutover')}")
+        elif name in PATH_SCOPED_JOBS:
             assert jobs[name]["if"] == f"{DATA_ONLY_CONDITION} && {path_condition(PATH_SCOPED_JOBS[name])}", name
         elif name != "coverage":
             assert jobs[name]["if"] == DATA_ONLY_CONDITION, name
     for name in ALWAYS_RUN_JOBS:
         assert "if" not in jobs[name] or name == "ci", name
-    assert jobs["test-post-cutover"]["needs"] == "scope"
-    assert jobs["test-post-cutover"]["if"] == f"{PUSH_SKIP_CONDITION} && {path_condition('run_post_cutover')}"
-    # The heavy lane reads the data too (all of src/): path-scoped only.
-    assert jobs["test-heavy"]["needs"] == "scope"
-    assert jobs["test-heavy"]["if"] == path_condition("run_heavy")
-    # The jobs that read the published catalog: the suite under both clocks,
-    # lint's catalog history check, the production import and the browser
-    # smoke (which starts the app on the committed snapshot).
+    # The jobs that read the published catalog: the tests that must hold for
+    # it, lint's catalog history check and the production import. The suites
+    # that skip read the frozen one, and CI churns the live files before the
+    # Python ones run.
     commands = {name: "\n".join(step.get("run", "") for step in job.get("steps", []))
                 for name, job in jobs.items()}
     assert {name for name, text in commands.items()
             if "not provider_health and not proof_oracle" in text} == {"test", "test-post-cutover", "test-heavy"}
     assert "update_model_changes.py --check" in commands["lint"]
     assert "import trusted_router.main" in commands["production-import"]
-    assert "npm run test:browser" in commands["browser"]
-    assert "npm run test:browser" in commands["browser-post-cutover"]
+    live = jobs["live-catalog"]
+    assert live["env"] == {"TR_TEST_CATALOG": "live"} and "-m live_catalog" in commands["live-catalog"]
+    for name in ("test", "test-heavy", "test-post-cutover", "proof-oracle"):
+        steps = [step.get("run", "") for step in jobs[name]["steps"]]
+        churn = steps.index("uv run python -m tests.frozen_catalog --churn-live")
+        assert churn < min(at for at, text in enumerate(steps) if "uv run pytest" in text), name
+        assert "TR_TEST_CATALOG" not in jobs[name].get("env", {}), name
+    for name in ("browser", "browser-post-cutover"):
+        assert "npm run test:browser" in commands[name]
+        assert jobs[name]["env"] == {"TR_TEST_CATALOG": "frozen"}, name
+
+
+def test_a_data_only_commit_still_reports_every_required_check():
+    # main's branch protection requires these by name. With `test` skipped,
+    # live-catalog's shards carry them, or a data-only pull request could
+    # never merge. (The price refresh posts them itself, for a run that passed.)
+    live = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["live-catalog"]
+    refresh = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
+    assert 'for context in "lint" "test (1)" "test (2)" "test (3)" "CI"; do' in refresh
+    assert live["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    assert live["name"] == (
+        "${{ needs.scope.outputs.data_only == 'true' && 'test' || 'live-catalog' }} (${{ matrix.shard }})")
 
 
 def test_the_browser_smoke_also_runs_past_every_scheduled_cutover():
@@ -1061,12 +1083,9 @@ def test_data_only_paths_are_exactly_what_the_refresh_stages_minus_code_and_go_i
     script = step["run"]
     staged = script[script.index("git add \\"):script.index("if git diff --cached --quiet")]
     paths = staged.replace("\\", " ").split()[2:]
-    assert len(paths) == 13
-    # The community directory also gates on-demand eligibility. Require
-    # full CI, as for parser code, alias vectors and routing evidence.
-    excluded = {"scripts/pricing/parsers/", "fastpath/testdata/model_alias_vectors_v1.json",
-                "src/trusted_router/data/featherless_directory.json",
-                "src/trusted_router/data/model_routing_evidence.json"}
+    assert len(paths) == 12
+    # Parser code requires the full CI.
+    excluded = {"scripts/pricing/parsers/"}
     assert excluded <= set(paths)
     # The two staged directories admit only what the refresh writes in them:
     # one manifest per provider, and what scripts/generate_provider_og.py
@@ -1224,7 +1243,9 @@ def test_the_shadow_selection_is_report_only_and_off_the_scope_job() -> None:
     assert coverage["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     # What runs is unchanged: every shard, whatever the selection says.
     assert test["strategy"]["matrix"]["shard"] == list(range(1, int(test["env"]["TEST_SHARDS"]) + 1))
-    assert "needs" not in test and "if" not in test
+    from scripts.ci.commit_scope import DATA_ONLY_CONDITION
+
+    assert test["needs"] == "scope" and test["if"] == DATA_ONLY_CONDITION
 
 
 def _testmap() -> dict:
@@ -1389,8 +1410,10 @@ def _extract_ci_pytest_selection_args(workflow: dict) -> list[str]:
         assert "paths" not in triggers[event] and "paths-ignore" not in triggers[event], event
     jobs = workflow["jobs"]
     test_job = jobs["test"]
-    assert "if" not in test_job and "continue-on-error" not in test_job and "test" in jobs["ci"]["needs"]
-    assert all("test" not in s for s in (commit_scope.SKIPPED_FOR_DATA_ONLY, commit_scope.SKIPPED_ON_PUSH, commit_scope.PATH_SCOPED_JOBS))
+    # It skips for a data-only commit alone: the suite reads a frozen catalog.
+    assert test_job["if"] == commit_scope.DATA_ONLY_CONDITION
+    assert "continue-on-error" not in test_job and "test" in jobs["ci"]["needs"]
+    assert all("test" not in s for s in (commit_scope.SKIPPED_ON_PUSH, commit_scope.PATH_SCOPED_JOBS))
 
     pytest_steps = [(s, a) for s in test_job["steps"] if (a := _extract_ci_pytest_args(str(s.get("run", "")))) is not None]
     assert len(pytest_steps) == 1

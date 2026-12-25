@@ -13,17 +13,23 @@ copies them from the live files, for all providers or for the ones named:
     uv run python -m tests.frozen_catalog --freeze [provider-slug ...]
 
 The snapshot files that all providers share are copied only without a name.
+Go parity vectors come from this copy too: when their tests fail after a
+freeze, run the generator (scripts/fastpath/*_vectors.py) the failure names.
 
-In CI the live files are removed before the suite runs, so a test that reads
-them anyway fails in the pull request that adds it.
+In CI the live files are churned before the suite runs: every price rises by
+half and every other model goes, as if providers had done it. A test that reads
+them anyway fails in the pull request that adds it, not in some later refresh.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE = ROOT / "src" / "trusted_router" / "data"
@@ -52,22 +58,41 @@ def freeze(slugs: list[str]) -> None:
         shutil.copyfile(LIVE / name, FROZEN / name)
 
 
-def remove_live() -> None:
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        raise SystemExit("--remove-live deletes tracked files: it is for CI's own checkout")
-    shutil.rmtree(LIVE / "provider_models")
-    for name in shared_files():
-        (LIVE / name).unlink()
+def _dearer(value: Any, *, priced: bool = False) -> Any:
+    """VALUE with every price in it half as high again."""
+    if isinstance(value, dict):
+        return {key: _dearer(item, priced=priced or re.search("pric", key) is not None and "scale" not in key)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_dearer(item, priced=priced) for item in value]
+    if priced and isinstance(value, int | float) and not isinstance(value, bool):
+        return type(value)(value * 1.5)
+    if priced and isinstance(value, str) and re.fullmatch(r"\d*\.?\d+", value):
+        return f"{float(value) * 1.5:.12f}"
+    return value
+
+
+def churn_live(live: Path = LIVE) -> None:
+    """What providers might do between two refreshes, all at once."""
+    snapshots = [live / "openrouter_snapshot.json", *(live / "provider_models").glob("*.json")]
+    for path in [*snapshots, live / "speech_pricing.json", live / "transcription_pricing.json"]:
+        document = _dearer(json.loads(path.read_text()))
+        if path in snapshots:
+            document["models"] = document["models"][::2]
+            document["model_count"] = len(document["models"])
+        path.write_text(json.dumps(document, indent=2) + "\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--freeze", nargs="*", metavar="provider-slug")
-    action.add_argument("--remove-live", action="store_true")
+    action.add_argument("--churn-live", action="store_true")
     args = parser.parse_args()
-    if args.remove_live:
-        remove_live()
+    if args.churn_live:
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            raise SystemExit("--churn-live rewrites tracked files: it is for CI's own checkout")
+        churn_live()
     else:
         freeze(args.freeze)
 

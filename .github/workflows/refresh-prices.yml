@@ -544,9 +544,6 @@ jobs:
       - name: Record model route changes and upcoming schedules
         run: uv run python scripts/update_model_changes.py
 
-      - name: Refresh model alias parity vectors
-        run: uv run python scripts/fastpath/model_alias_vectors.py
-
       - name: Refresh measured provider routing evidence
         id: routing_evidence
         # Keep routing evidence fresh without inventing scores for new hosts.
@@ -593,13 +590,11 @@ jobs:
       # exact generated SHA and publishes only after that run succeeds. ci.yml
       # classifies the commit by its changed paths: a commit that touches only
       # catalog data files runs lint (ruff/mypy/model-changes check), the
-      # production import, every default and post-cutover test shard and the
-      # browser smoke, and skips the jobs that read none of those files
-      # (proof-oracle, fastpath, proofs, spanner conformance, frontend, BYOK
-      # format diff, coverage floor); a commit that also touches a self-healed
-      # parser or the fastpath alias vectors runs every job whose inputs it
-      # changed (scope=paths: ci.yml's path-scoped jobs, commit_scope.py),
-      # the post-cutover suite always. Its `CI` summary job sets the run's
+      # production import and the tests marked live_catalog, and skips every
+      # suite that reads none of those files (the rest of the tests read the
+      # frozen copy in tests/fixtures/catalog); a commit that also touches a
+      # self-healed parser runs every job whose inputs it changed (scope=paths:
+      # ci.yml's path-scoped jobs, commit_scope.py). Its `CI` summary job sets the run's
       # conclusion. A local ruff/mypy/pytest
       # pass duplicated a subset of that run and added ~2 h, during which main
       # usually moved and the validated snapshot was discarded unpublished.
@@ -623,7 +618,6 @@ jobs:
             src/trusted_router/data/model_changes.jsonl \
             src/trusted_router/data/model_changes_state.json \
             src/trusted_router/static/og/providers/ \
-            fastpath/testdata/model_alias_vectors_v1.json \
             scripts/pricing/parsers/
 
           if git diff --cached --quiet; then
@@ -720,11 +714,9 @@ jobs:
           #      and the model-change record holds if main gained a checked
           #      one: the new main's refresh would write the same bytes, and
           #      every module that loads or builds the catalog is unchanged;
-          #   3. alias vectors move only if main gained nothing under fastpath/,
-          #      the vectors' one reader outside the refresh inputs;
-          #   4. main's head has its own green ci.yml run. In run 50186817172
+          #   3. main's head has its own green ci.yml run. In run 50186817172
           #      the new parent's pending CI failed just after the push;
-          #   5. after the push, the carried SHA's own exact-SHA ci.yml run is
+          #   4. after the push, the carried SHA's own exact-SHA ci.yml run is
           #      dispatched. deploy.yml's gate-on-ci deploys no SHA without a
           #      green run of that exact SHA, and the job's next step waits for
           #      this run and fails the refresh loudly unless it is green. The
@@ -854,10 +846,6 @@ jobs:
           if ! git diff --quiet HEAD^ HEAD -- scripts/pricing/parsers/; then
             snapshot_data_only=""
           fi
-          snapshot_vectors=""
-          if ! git diff --quiet HEAD^ HEAD -- fastpath/testdata/model_alias_vectors_v1.json; then
-            snapshot_vectors=1
-          fi
 
           # Whether the snapshot commit (HEAD, whose parent is PUBLISH_BASE) may
           # move onto $1 at all. Changes nothing.
@@ -935,10 +923,6 @@ jobs:
               return 1
             fi
             carry_check "${target}" || return 1
-            if [ -n "${snapshot_vectors}" ] && ! git diff --quiet "${TESTED_BASE}" "${target}" -- fastpath/; then
-              echo "the snapshot changes alias vectors and main gained fastpath changes"
-              return 1
-            fi
           }
 
           # Rule 4: only the latest push or dispatch on this exact main

@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # lifecycle overrides): the settings the imports read start from defaults.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 
 from fastapi import APIRouter, FastAPI  # noqa: E402
 from fastapi.routing import APIRoute  # noqa: E402
