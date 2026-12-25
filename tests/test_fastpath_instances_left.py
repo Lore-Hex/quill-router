@@ -482,10 +482,12 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     lines = as_the_shell_reads(blocks[0])
     assert re.fullmatch(r"DEPLOYED=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", lines[0])
     assert lines[1] == (
-        "read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); "
-        'print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))\')')
+        "times=$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); "
+        'print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))\') \\')
     assert lines[2:] == [
-        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        '&& read -r START END <<< "$times" \\',
+        "&& token=$(gcloud auth print-access-token) \\",
+        '&& curl -fsS -G -H "Authorization: Bearer $token" \\',
         f"https://monitoring.googleapis.com/v3/projects/{instances_left.PROJECT}/timeSeries \\",
         f"--data-urlencode 'filter=metric.type=\"{instances_left.METRIC}\" AND "
         "resource.labels.service_name=one_of(\"trusted-router\",\"trusted-router-settle-drain\")' \\",
@@ -497,15 +499,16 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
         "--data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \\",
         "--data-urlencode 'aggregation.groupByFields=resource.labels.location' \\",
         "--data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \\",
-        '| python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" '
-        '--end "$END"',
+        "> instances.json \\",
+        '&& python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" '
+        '--end "$END" < instances.json',
     ]
     # The services of the filter are the ones whose revisions the loop prints.
     assert {service for service, _ in PLACES} == {"trusted-router", "trusted-router-settle-drain"}
     # The two ends are of one reading of the clock, ten minutes apart: read
     # twice, they could be a second less.
     assert step.count("datetime.now") == 1 and "for m in (15, 5)" in step
-    assert "read -r START END < <(python3 -c" in step
+    assert "times=$(python3 -c" in step
     # And the revisions that serve are read again after the gate, and are the same.
     assert "cmp serving.txt serving-after.txt" in step
 

@@ -69,7 +69,8 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // Renew is one round of renewals (§4.2): one batch, a conditional statement
 // for each lease the owner holds and still renews. A lease takes its new
 // expiry from Spanner's answer, and only while the owner holds it; one that
-// takes no renewal is draining, revoked or another process's, and the owner
+// takes no renewal is draining, revoked, another process's or 25 days old
+// (§4.8), and the owner
 // stops using it at once, as LeaseLifecycle's OwnerDrops does: it lets it
 // go, and answers what names it as an owner past its cutoff does. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
