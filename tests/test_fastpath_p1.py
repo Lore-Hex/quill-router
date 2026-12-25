@@ -649,9 +649,12 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         ("name", '"auditor"'), ("topic", "google_pubsub_topic.fastpath_settle_log.id")]
     assert named("google_pubsub_subscription", "fastpath_stager") == [
         ("name", '"stager"'), ("topic", "google_pubsub_topic.fastpath_records.id")]
-    command = (ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8")
-    assert 'flag.String("topics", "settle-log,records", "the settle log\'s topic and the record topic")' in command
-    assert 'flag.String("subscriptions", "auditor,stager", "the auditor\'s subscriptions to the two topics")' in command
+    # The region's own names in the code are the same, in the same order.
+    rule = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
+    assert re.findall(r"^\treturn \[\]string\{(.+?)\}, \[\]string\{(.+)\}$", rule, re.MULTILINE) == [
+        ('"settle-log" + end, "records" + end', '"auditor" + end, "stager" + end')]
+    assert re.findall(r'^const FirstRegion = "(.+)"$', rule, re.MULTILINE) == re.findall(
+        r'^\s*fastpath_region\s*=\s*"(.+)"$', tf, re.MULTILINE)
     assert words[words.index("-topics") + 1] == "settle-log,records"
     assert words[words.index("-subscriptions") + 1] == "auditor,stager"
     assert words[words.index("-address") + 1] == "$address"
