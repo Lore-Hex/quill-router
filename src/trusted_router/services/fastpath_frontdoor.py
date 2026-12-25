@@ -54,10 +54,8 @@ FRONT_DOORS_TTL_SECONDS = 30.0
 BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 0.25
-# How many front doors one call may ask within its budget. One that its
-# breaker skips is not asked. A node that stopped without leaving keeps its
-# row in the member table, and once the breakers of two of those are open,
-# they must not end a call while a third front door serves.
+# How many front doors one call may try within its budget: the fleet has
+# two, and a stale membership row must not spend the budget on a third.
 DOORS_PER_CALL = 2
 # Calls in flight at once; past it a call is today's path at once.
 WORKERS = 64
@@ -599,7 +597,7 @@ class FrontDoorClient:
                 pause = resend_at - self._clock()
                 if pause > 0:
                     self._sleep(pause)
-                answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline)
+                answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline, resend=True)
                 resent = True
         if answer is None:
             raise FrontDoorUnavailable("/v1/heartbeat: resent" if resent else "/v1/heartbeat")
@@ -684,6 +682,7 @@ class FrontDoorClient:
         deadline: float | None = None,
         strict_json: bool = False,
         budget: CallersBudget | None = None,
+        resend: bool = False,
     ) -> dict[str, Any] | None:
         """One JSON call within one budget for the whole call, the membership
         read included: the caller waits at most the budget, or until
@@ -709,7 +708,7 @@ class FrontDoorClient:
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget, resend)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -743,6 +742,7 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         strict_json: bool = False,
         budget: CallersBudget | None = None,
+        resend: bool = False,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
@@ -758,27 +758,32 @@ class FrontDoorClient:
         if not addresses:
             logger.warning("fastpath %s: no serving front door", path)
             return None
+        # A node that stopped without leaving keeps its row in the member table.
+        # Left out before the turn is taken, those whose breaker is open use up
+        # none of the call's tries, and give no neighbour more than its turn.
+        now = self._clock()
+        breakers = {address: self._breakers.setdefault(address, _Breaker()) for address in addresses}
+        addresses = tuple(address for address in addresses if not breakers[address].is_open(now))
+        if not addresses:
+            logger.warning("fastpath %s: every front door's breaker is open", path)
+            return None
         with self._lock:
             start = self._turn % len(addresses)
-            self._turn += 1
+            # A resend begins where the next call will. Were it to move the turn,
+            # heartbeats that need one would begin at the same of two each time.
+            if not resend:
+                self._turn += 1
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-        asked = 0
-        for i in range(len(addresses)):
-            if asked == DOORS_PER_CALL:
-                break
+        for i in range(min(len(addresses), DOORS_PER_CALL)):
             address = addresses[(start + i) % len(addresses)]
-            breaker = self._breakers.setdefault(address, _Breaker())
-            now = self._clock()
-            if breaker.is_open(now):
-                continue
-            remaining = deadline - now
+            breaker = breakers[address]
+            remaining = deadline - self._clock()
             if remaining <= 0:
                 logger.warning("fastpath %s: budget spent before %s", path, address)
                 break
             if budget is not None and not budget.ask():
                 logger.warning("fastpath %s: its caller's budget spent before %s", path, address)
                 break
-            asked += 1
             try:
                 try:
                     response = self._client.post(

@@ -884,6 +884,26 @@ def test_the_resend_goes_to_the_next_front_door() -> None:
     assert len(seen) == 2 and seen[0] != seen[1]
 
 
+def test_a_resend_leaves_the_next_heartbeat_its_turn() -> None:
+    """Of two front doors, one cannot reach the owner. Every other heartbeat begins
+    with the one that can, and needs no resend."""
+    first, second = "10.0.0.1:8080", "10.0.0.2:8080"
+    seen: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.netloc.decode())
+        return httpx.Response(200, json=RETRY if seen[-1] == first else ACCEPT)
+
+    client = fd.FrontDoorClient(
+        lambda _budget: (first, second), timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: STARTED, transport=httpx.MockTransport(handle), sleep=lambda _s: None,
+    )
+    got = [client.heartbeat(envelope="e", seq=seq, digest=b"\x00" * 32, usage=1, running=1, basis=None)
+           for seq in range(2, 6)]
+    assert [(answer.status, answer.resent) for answer in got] == [("accepted", True), ("accepted", False)] * 2
+    assert seen == [first, second, second] * 2
+
+
 def test_an_unanswered_resend_raises_as_any_unanswered_heartbeat() -> None:
     calls = [0]
 

@@ -197,8 +197,8 @@ def test_the_breaker_skips_a_failing_front_door_and_tries_it_again_after_the_coo
 
 
 def test_front_doors_that_their_breakers_skip_take_none_of_a_calls_tries() -> None:
-    """Two that are gone and one that fails come before the one that serves, on the
-    calls that begin with them. The failing one takes a try, and the call has another."""
+    """Two are gone. The turn goes round the other three: the call that begins with
+    the failing one has a second try, and no front door gets the turns of the two."""
     gone, gone_too, failing, serves, fifth = (f"10.0.0.{i}:8080" for i in range(1, 6))
     doors = {gone: _Door(), gone_too: _Door(), failing: _Door(status_code=502, raw=b"owner unreachable"),
              serves: _Door({"/v1/authorize": ADMIT}), fifth: _Door({"/v1/authorize": ADMIT})}
@@ -207,10 +207,25 @@ def test_front_doors_that_their_breakers_skip_take_none_of_a_calls_tries() -> No
         breaker = client._breakers.setdefault(address, fd._Breaker())
         for _ in range(fd.BREAKER_THRESHOLD):
             breaker.record_failure(0.0)
-    # The first call begins with the first address, the next ones with those after it.
     for _ in range(3):
         assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is not None
-    assert [len(door.seen) for door in doors.values()] == [0, 0, 3, 3, 0]
+    assert [len(door.seen) for door in doors.values()] == [0, 0, 1, 2, 1]
+
+
+def test_a_call_asks_nobody_while_every_breaker_is_open(caplog: pytest.LogCaptureFixture) -> None:
+    clock = [0.0]
+    doors = {f"10.0.0.{i}:8080": _Door({"/v1/authorize": ADMIT}) for i in range(1, 3)}
+    client = _client(doors, clock=clock)
+    for address in doors:
+        breaker = client._breakers.setdefault(address, fd._Breaker())
+        for _ in range(fd.BREAKER_THRESHOLD):
+            breaker.record_failure(0.0)
+    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+    assert [record.getMessage() for record in caplog.records] == [
+        "fastpath /v1/authorize: every front door's breaker is open"]
+    clock[0] = fd.BREAKER_COOLDOWN_SECONDS
+    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is not None
+    assert sum(len(door.seen) for door in doors.values()) == 1
 
 
 def test_a_call_asks_no_third_front_door_after_a_skipped_one() -> None:
