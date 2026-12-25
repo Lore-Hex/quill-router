@@ -366,6 +366,20 @@ func TestRefillCompletenessChecksByItself(t *testing.T) {
 			wantSubstr: "missing sequence 4",
 		},
 		{
+			name: "missing sequence at gap_seq",
+			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
+				// Archive holds 1, 2, and 4 with applied_seq 1 and gap_seq 3, missing 3.
+				a.Messages = []ArchivedMessage{
+					a.Messages[0],
+					a.Messages[1],
+					encodeMsg(t, l.Ref.LeaseID, settle(4, "a4", 50, 0), start.Add(4*time.Second)),
+					a.Messages[3],
+				}
+			},
+			wantErr:    ErrRefillMissingRecord,
+			wantSubstr: "missing sequence 3",
+		},
+		{
 			name: "conflicting copies of one number above applied_seq",
 			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
 				a.Messages = append(a.Messages, encodeMsg(t, l.Ref.LeaseID, settle(2, "a2", 99, 0), start.Add(2*time.Second)))
@@ -392,6 +406,22 @@ func TestRefillCompletenessChecksByItself(t *testing.T) {
 				a.Messages = append([]ArchivedMessage{
 					encodeMsg(t, l.Ref.LeaseID, settle(2, "a2", 30, 5), start.Add(2*time.Second)),
 				}, a.Messages...)
+			},
+			wantErr: ErrRefillConflictingCopy,
+		},
+		{
+			name: "conflicting heartbeat copies with running charge 30 then 90",
+			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
+				a.Messages[1] = encodeMsg(t, l.Ref.LeaseID, hb(2, "a2", 1, 30), start.Add(2*time.Second))
+				a.Messages = append(a.Messages, encodeMsg(t, l.Ref.LeaseID, hb(2, "a2", 1, 90), start.Add(2*time.Second)))
+			},
+			wantErr: ErrRefillConflictingCopy,
+		},
+		{
+			name: "conflicting heartbeat copies with running charge 90 then 30",
+			mutate: func(t *testing.T, l *store.Lease, _ *spanner.NullTime, a *Archive, _ time.Duration) {
+				a.Messages[1] = encodeMsg(t, l.Ref.LeaseID, hb(2, "a2", 1, 90), start.Add(2*time.Second))
+				a.Messages = append(a.Messages, encodeMsg(t, l.Ref.LeaseID, hb(2, "a2", 1, 30), start.Add(2*time.Second)))
 			},
 			wantErr: ErrRefillConflictingCopy,
 		},
@@ -607,16 +637,19 @@ func TestRefillSelectsEarliestPublishedTickAndIgnoresAtOrBelowApplied(t *testing
 	// Identical copies at or below applied_seq (1) are compared and then passed
 	// over on replay. Conflicting copies are refused in TestRefillCompletenessChecksByItself.
 	tickAt := lease.FenceTime.Time.Add(skew)
+	prePub := tickAt
 	earlyPub := tickAt.Add(time.Second)
 	latePub := tickAt.Add(10 * time.Second)
-	// Put the later-published tick (with smaller tick number) first in the slice,
-	// and the earlier-published tick (with larger tick number) second.
+	// Include an earlier tick just before F plus skew so the test confirms only
+	// qualifying ticks compete, then put the later-published qualifying tick
+	// ahead of the earlier-published one.
 	archive.Messages = []ArchivedMessage{
 		encodeMsg(t, ref.LeaseID, settle(1, "a1", 20, 0), start.Add(time.Second)),
 		encodeMsg(t, ref.LeaseID, settle(1, "a1", 20, 0), start.Add(4*time.Second)), // identical copy <= applied_seq
 		encodeMsg(t, ref.LeaseID, settle(3, "a3", 40, 0), start.Add(3*time.Second)),
 		encodeMsg(t, ref.LeaseID, settle(2, "a2", 30, 0), start.Add(2*time.Second)),
 		encodeMsg(t, ref.LeaseID, settle(2, "a2", 30, 0), start.Add(5*time.Second)), // identical bytes copy
+		encodeMsg(t, ref.LeaseID, tick(7, tickAt.Add(-time.Nanosecond)), prePub),
 		encodeMsg(t, ref.LeaseID, tick(6, tickAt.Add(5*time.Second)), latePub),
 		encodeMsg(t, ref.LeaseID, tick(8, tickAt), earlyPub),
 	}
@@ -780,6 +813,69 @@ func TestRefillCountsStoredWinners(t *testing.T) {
 			t.Fatalf("stored holds = %+v, want only a2", loaded.Holds)
 		}
 	})
+}
+
+func TestRefillHandoffChunkAcrossRunsRestoresListedHold(t *testing.T) {
+	lease, grantedAt, archive, skew := baseRefillCase(t)
+	held := []record.HeldHold{
+		{Auth: "a2", Estimate: 50, Deadline: deadline, Boot: boot},
+	}
+	archive.Messages[1] = encodeMsg(t, ref.LeaseID, chunkRec(2, held...), start.Add(2*time.Second))
+	archive.Messages[2] = encodeMsg(t, ref.LeaseID, manifestRec(3, digestOf(t, held...), 2), start.Add(3*time.Second))
+
+	ms := newRefillMemStore()
+	ms.addRefillLease(lease, grantedAt)
+
+	// Cap mutations at the cost of chunk 2 so manifest 3 forces a flush after seq 2.
+	loaded, err := ms.Load(context.Background(), lease.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim, err := Load(lease.Ref, loaded, skew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := record.Decode(archive.Messages[1].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := sim.Apply(rec2, archive.Messages[1].Published); err != nil || out != Applied {
+		t.Fatalf("simulate apply chunk 2: out=%v err=%v", out, err)
+	}
+	limits := refillLimits{maxCommitMutations: sim.commitMutations()}
+
+	lostErr := errors.New("connection reset after chunk commit")
+	wrapper := &lostFirstCommitAnswerStore{refillMemStore: ms, lostErr: lostErr}
+	res1, err := refill(context.Background(), wrapper, lease.Ref, archive, skew, func(context.Context) error { return nil }, limits)
+	if !errors.Is(err, ErrRefillCommitUnknown) || !errors.Is(err, lostErr) {
+		t.Fatalf("first run: got err=%v, want ErrRefillCommitUnknown wrapping lostErr", err)
+	}
+	if res1 != (RefillResult{}) {
+		t.Fatalf("first run reported progress %+v for lost commit, want zero", res1)
+	}
+	mid, _, _, _ := ms.snapshot(lease.Ref)
+	if !mid.GapSeq.Valid || mid.GapSeq.Int64 != 3 || mid.AppliedSeq != 2 || mid.BoundarySeq.Valid {
+		t.Fatalf("lease after chunk commit with lost answer: %+v", mid)
+	}
+
+	res2, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if res2.FromSeq != 3 || res2.ToSeq != 3 || res2.Booked != 1 || res2.Commits != 1 || res2.Boundary.S != 3 {
+		t.Fatalf("second run result: %+v", res2)
+	}
+	after, err := ms.Load(context.Background(), lease.Ref)
+	if err != nil {
+		t.Fatalf("Load after second run: %v", err)
+	}
+	if after.Lease.GapSeq.Valid || !after.Lease.BoundarySeq.Valid || after.Lease.BoundarySeq.Int64 != 3 ||
+		!after.Lease.HoldsListedSeq.Valid || after.Lease.HoldsListedSeq.Int64 != 3 {
+		t.Fatalf("lease after second run: %+v", after.Lease)
+	}
+	if len(after.Holds) != 1 || after.Holds[0].AuthorizationID != "a2" || !after.Holds[0].Listed || len(after.Chunks) != 0 {
+		t.Fatalf("stored holds=%+v chunks=%d, want listed hold a2 and 0 chunks", after.Holds, len(after.Chunks))
+	}
 }
 
 func TestRefillRefusedAndErrorCommitStopWithoutRetry(t *testing.T) {
@@ -1428,6 +1524,15 @@ func runControlLease(t *testing.T, db *spanner.Client, s *store.Store, tickPub t
 	handleAll(rt, dTick)
 	round(rt)
 
+	beforeClose, _, err := s.ReadLease(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeClose.Returned != 40 || beforeClose.Allocation != 990 {
+		t.Fatalf("control lease before close returned=%d allocation=%d, want 40 and 990",
+			beforeClose.Returned, beforeClose.Allocation)
+	}
+
 	driveToClose(t, s, ref, 100, fenceTickAt.Add(time.Minute))
 	return ref
 }
@@ -1506,6 +1611,10 @@ func TestRefillWholePathMatchesCleanLeaseEmulator(t *testing.T) {
 		afterRefill.Lease.BoundarySeq.Int64 != 10 || len(afterRefill.Holds) != 1 ||
 		afterRefill.Holds[0].AuthorizationID != "a5" {
 		t.Fatalf("unexpected lease right after refill: %+v holds=%+v", afterRefill.Lease, afterRefill.Holds)
+	}
+	if afterRefill.Lease.Returned != 40 || afterRefill.Lease.Allocation != 990 {
+		t.Fatalf("lease right after refill returned=%d allocation=%d, want 40 and 990",
+			afterRefill.Lease.Returned, afterRefill.Lease.Allocation)
 	}
 
 	// Ordinary members finish draining and closing the refilled lease.
@@ -1633,7 +1742,8 @@ func TestRefillPartialStopOrdinaryMemberIgnoresAndRerunMatchesCleanLeaseEmulator
 	if err != nil {
 		t.Fatal(err)
 	}
-	if finalLoaded.Lease.GapSeq.Valid || !finalLoaded.Lease.BoundarySeq.Valid || finalLoaded.Lease.BoundarySeq.Int64 != 10 {
+	if finalLoaded.Lease.GapSeq.Valid || !finalLoaded.Lease.BoundarySeq.Valid || finalLoaded.Lease.BoundarySeq.Int64 != 10 ||
+		finalLoaded.Lease.Returned != 40 || finalLoaded.Lease.Allocation != 990 {
 		t.Fatalf("lease after rerun refill: %+v", finalLoaded.Lease)
 	}
 
@@ -1650,43 +1760,61 @@ func TestRefillPartialStopOrdinaryMemberIgnoresAndRerunMatchesCleanLeaseEmulator
 // gap_seq and failed before committing the fence tick, a rerun commits the
 // boundary and clears the gap with Booked == 0.
 func TestRefillPartialStopAfterAllOwnerRecordsResumesWithTick(t *testing.T) {
-	t.Run("highest equals applied_seq and gap_seq", func(t *testing.T) {
-		lease, grantedAt, archive, skew := baseRefillCase(t)
-		lease.AppliedSeq = 3 // already at gap_seq (3), boundary still unset
-		ms := newRefillMemStore()
-		ms.addRefillLease(lease, grantedAt)
+	cases := []struct {
+		name       string
+		appliedSeq int64
+	}{
+		{name: "highest equals applied_seq and gap_seq", appliedSeq: 3},
+		{name: "highest below applied_seq and at gap_seq", appliedSeq: 4},
+	}
 
-		res, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil })
-		if err != nil {
-			t.Fatalf("Refill: %v", err)
-		}
-		if res.FromSeq != 0 || res.ToSeq != 0 || res.Booked != 0 || res.Commits != 1 || res.Boundary.S != 3 {
-			t.Fatalf("unexpected result: %+v", res)
-		}
-		snap, _, _, _ := ms.snapshot(lease.Ref)
-		if snap.GapSeq.Valid || !snap.BoundarySeq.Valid || snap.BoundarySeq.Int64 != 3 {
-			t.Fatalf("unexpected stored lease: %+v", snap)
-		}
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lease, grantedAt, archive, skew := baseRefillCase(t)
+			lease.AppliedSeq = tc.appliedSeq
+			ms := newRefillMemStore()
+			ms.addRefillLease(lease, grantedAt)
 
-	t.Run("highest below applied_seq and at gap_seq", func(t *testing.T) {
-		lease, grantedAt, archive, skew := baseRefillCase(t)
-		lease.AppliedSeq = 4
-		ms := newRefillMemStore()
-		ms.addRefillLease(lease, grantedAt)
+			declined := errors.New("operator declined")
+			confirmCalls := 0
+			_, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error {
+				confirmCalls++
+				return declined
+			})
+			if !errors.Is(err, declined) {
+				t.Fatalf("declined confirm error = %v, want %v", err, declined)
+			}
+			if confirmCalls != 1 {
+				t.Fatalf("declined confirm called %d times, want 1", confirmCalls)
+			}
+			if len(ms.getCommits()) != 0 {
+				t.Fatalf("commits after declined confirm = %d, want 0", len(ms.getCommits()))
+			}
+			snap, _, _, _ := ms.snapshot(lease.Ref)
+			if snap != lease || !snap.GapSeq.Valid || snap.BoundarySeq.Valid {
+				t.Fatalf("lease changed after declined confirm: %+v", snap)
+			}
 
-		res, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error { return nil })
-		if err != nil {
-			t.Fatalf("Refill: %v", err)
-		}
-		if res.FromSeq != 0 || res.ToSeq != 0 || res.Booked != 0 || res.Commits != 1 || res.Boundary.S != 4 {
-			t.Fatalf("unexpected result: %+v", res)
-		}
-		snap, _, _, _ := ms.snapshot(lease.Ref)
-		if snap.GapSeq.Valid || !snap.BoundarySeq.Valid || snap.BoundarySeq.Int64 != 4 {
-			t.Fatalf("unexpected stored lease: %+v", snap)
-		}
-	})
+			confirmCalls = 0
+			res, err := Refill(context.Background(), ms, lease.Ref, archive, skew, func(context.Context) error {
+				confirmCalls++
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("Refill: %v", err)
+			}
+			if confirmCalls != 1 {
+				t.Fatalf("confirm called %d times, want 1", confirmCalls)
+			}
+			if res.FromSeq != 0 || res.ToSeq != 0 || res.Booked != 0 || res.Commits != 1 || res.Boundary.S != tc.appliedSeq {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			snap, _, _, _ = ms.snapshot(lease.Ref)
+			if snap.GapSeq.Valid || !snap.BoundarySeq.Valid || snap.BoundarySeq.Int64 != tc.appliedSeq {
+				t.Fatalf("unexpected stored lease: %+v", snap)
+			}
+		})
+	}
 }
 
 // TestRefillInputAndLoadErrors verifies input validation and Load/GrantedAt
