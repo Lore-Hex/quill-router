@@ -1,5 +1,6 @@
 import pytest
 
+from scripts.axiom_growth import checkpoint_index
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_backfill as backfill
 from scripts.axiom_growth import partition_store as ps
@@ -93,6 +94,13 @@ def test_freeze_refuses_missing_or_unbounded_source_and_nonempty_target(db, monk
     with monkeypatch.context() as mp:
         mp.setattr(backfill, 'MAX_PREFIX_ROWS', 1)
         with pytest.raises(ValueError, match='budget'):
+            backfill.step(db, source)
+    # Any index that the export may save can be restored.
+    hashes = len(source()[1]['hashes'])
+    assert backfill.MAX_HASHES == checkpoint_index.MAX_HASHES
+    with monkeypatch.context() as mp:
+        mp.setattr(backfill, 'MAX_HASHES', hashes - 1)
+        with pytest.raises(ValueError, match='projection count'):
             backfill.step(db, source)
     assert db.head()[1] is None
     tx = ps.Transaction(db)

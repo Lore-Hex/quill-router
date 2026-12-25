@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.axiom_growth import runtime
+from scripts.axiom_growth import checkpoint_index, gateway_attempts, runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 TF = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"), flags=re.M)
@@ -68,16 +68,20 @@ def test_near_a_limit_is_85_percent_of_the_nearest(
     assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
 
 
-@pytest.mark.parametrize("limit", ["MAX_EVENTS", "MAX_DAILY", "MAX_STATE_BYTES", "MAX_COMPRESSED_BYTES"])
+@pytest.mark.parametrize("limit", ["MAX_EVENTS", "MAX_DAILY", "MAX_STATE_BYTES", "MAX_COMPRESSED_BYTES",
+                                   "MAX_HASHES", "MAX_MILESTONES"])
 def test_each_limit_counts_as_the_nearest(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], limit: str,
 ) -> None:
-    state = {"events": [{}] * 9, "daily": [{}] * 7, "hashes": {}, "watermark": "2026-12-24T04:20:51Z"}
+    state = {"events": [{}] * 9, "daily": [{}] * 7, "watermark": "2026-12-24T04:20:51Z",
+             "hashes": {str(n): "" for n in range(5)}, "gateway_milestones": {str(n): {} for n in range(3)}}
     data, size = runtime.pack_checkpoint(state)
-    used = {"MAX_EVENTS": 9, "MAX_DAILY": 7, "MAX_STATE_BYTES": size, "MAX_COMPRESSED_BYTES": len(data)}
-    assert len(set(used.values())) == 4
+    used = {"MAX_EVENTS": 9, "MAX_DAILY": 7, "MAX_STATE_BYTES": size, "MAX_COMPRESSED_BYTES": len(data),
+            "MAX_HASHES": 5, "MAX_MILESTONES": 3}
+    assert len(set(used.values())) == 6
     for name, value in used.items():
-        monkeypatch.setattr(runtime, name, value if name == limit else 100 * value)
+        home = {"MAX_HASHES": checkpoint_index, "MAX_MILESTONES": gateway_attempts}.get(name, runtime)
+        monkeypatch.setattr(home, name, value if name == limit else 100 * value)
     worker = object.__new__(runtime.Sources)
     worker._prepared = None
     worker.compact_index = False
