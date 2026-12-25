@@ -1043,10 +1043,12 @@ headroom is unchanged.
 **Pause, revoke, trust downgrade, debt, or a switch out of fast mode:**
 
 - Spanner refuses new grants for the workspace.
-- Owners learn of all but debt from the state cache or a pushed control
-  message, within the cache's maximum age. They then stop admitting and close
-  the workspace's leases (§4.2).
-- A workspace marked in debt (above) is in that list: each owner asks Spanner
+- Owners learn from the state cache or a pushed control message that a
+  workspace was turned off, within the cache's maximum age. They then stop
+  admitting and close its leases (§4.2). A pause, a revocation or a trust
+  downgrade reaches an owner that way, once the enabler turns the workspace off
+  for it (`fast-admission-widening.md`).
+- The debt mark (above) has a way of its own: each owner asks Spanner
   for the marks of the workspaces whose leases it has open, beside its renewals
   and as often, every five seconds by default, and closes the leases of those
   that are marked. A question that fails, or that has no answer by the next one,
@@ -1980,10 +1982,10 @@ which §4.11 now lists.
     the balance only when the outbox finalizes it (§4.2).
   - **If it takes the workspace into debt,** the write that reserves it sets
     the mark (§4.7). Python refuses at once, as it will on today's path.
-    Other owners stop within the state cache's maximum age.
+    Other owners stop once their next question about it is answered (§4.7).
   - **So the fast path adds two windows to an overrun:** the one write, or
-    the auditor's lag when that write is lost; and then the cache's age for
-    other owners.
+    the auditor's lag when that write is lost; and then, for other owners, the
+    time to that answer.
   - **In that window** the workspace's other leases go on admitting. The
     holds open under its leases never exceed the trust allowance, since a
     lease's remaining allocation is never less than its open holds (§4.2).
@@ -2061,8 +2063,10 @@ Each has a production check.
    reserved money.
 8. **Key caps.** Capped keys are served synchronously. A new cap takes effect
    only after every fast hold of the key is booked.
-9. **Pauses** stop admission within the state cache's maximum age. So do the
-   debt mark, a trust downgrade and a switch out of fast mode. The holds
+9. **A workspace turned off** is admitted no more within the state cache's
+   maximum age, whether for a pause, a trust downgrade or a switch out of fast
+   mode. One marked in debt is admitted no more once an owner's question about
+   the mark is answered (§4.7). The holds
    open under a workspace's leases stay within its trust allowance.
    Spanner's headroom counts an overrun a lease had no room for once the
    write that reserves it has landed: its owner's, the auditor's booking
@@ -2075,14 +2079,15 @@ Each has a production check.
     unrevoked lease, as its original did, and changes nothing else.
 11. **Debt marks every shard.** No credit shard is negative unless every
     shard row of the workspace is marked in debt. A marked row refuses
-    reservations and grants at once, and open leases stop admitting within
-    the state cache's maximum age.
+    reservations and grants at once, and open leases stop admitting once
+    their owner's next question about it is answered.
 12. **Latency** is stated as percentiles. Excursions take the documented
     fallback or a 503.
 
 **The windows Target 4 allows:**
 
-- the state cache's maximum age, for pauses, revocation, the debt mark, a
+- the time to an owner's next answer about debt (§4.7);
+- the state cache's maximum age, for pauses, revocation, a
   trust downgrade and a switch out of fast mode;
 - a clock wrong, or stepped, by more than the skew allowance, which could let
   an owner admit or decide after its lease drains;
@@ -2092,8 +2097,8 @@ Each has a production check.
   owner deciding it, or two behind a write already in flight, or when the
   auditor books it, if the owner's write was lost with its owner or to an
   outage. It sees a front door's with the append that records it, after
-  that record's publish. Other owners stop, when it means debt, within the
-  state cache's maximum age;
+  that record's publish. Other owners stop, when it means debt, at their next
+  answer about it;
 - requests whose gateway could not reach the log within its retry budget
   (§4.8);
 - an owner record received after a tick that reaped its hold, which only

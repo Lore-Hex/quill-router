@@ -241,6 +241,9 @@ func (o *Owner) CloseInDebt(ctx context.Context) {
 	defer cancel()
 	defer context.AfterFunc(o.ctx, cancel)()
 	marked, err := o.cfg.Spanner.InDebt(asking, slices.Sorted(maps.Keys(open)))
+	if err == nil {
+		err = asking.Err() // Spanner's client can finish a read whose time is over
+	}
 	if err != nil {
 		if ctx.Err() == nil && o.ctx.Err() == nil {
 			o.logf("fastpath: owner reading debt marks: %v", err)
