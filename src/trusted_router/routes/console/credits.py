@@ -58,7 +58,6 @@ from trusted_router.services.checkout_fees import (
     stripe_max_credit_cents,
 )
 from trusted_router.services.checkout_returns import (
-    PAYPAL_CAPTURE_PATH,
     default_checkout_returns,
 )
 from trusted_router.services.paused_topup import (
@@ -548,7 +547,7 @@ def register(app: FastAPI) -> None:
             )
         return RedirectResponse(url=str(data["url"]), status_code=303)
 
-    @app.get(PAYPAL_CAPTURE_PATH)
+    @app.get("/console/credits/paypal/capture")
     def console_paypal_capture(
         request: Request,
         ctx: ConsoleDep,
