@@ -40,10 +40,20 @@ These need no run to be seen.
   | `tr_generation_by_terminal_at` | time of the end, with the whole payload | 5,000 |
   | `tr_lease_winners_by_work` | when a pack was finished | about 470 |
 
-  Stage 1 shows at which rate each fills its server. The settle queue has the
+  The first index has two such places, one for the open reservations and one for
+  the settled. Stage 1 shows which of the four, if any, is the first to fill its
+  server by 5,000 a second, and that the others hold at least the rate it reached.
+  It does not show at which higher rate those would fill. The settle queue has the
   known way out: a column that spreads the rows over a number of ranges comes
   first in the index. Each change is one to production's schema and is designed and
-  asked for by itself, with those numbers.
+  asked for by itself, with what was measured.
+- **Python writes most settles today.** The auditors write a settle's rows only for
+  a stream that froze its prices when it was admitted
+  (`fast-admission-terminals.md`, 4.1). For a request that does not stream Python
+  writes them, one transaction each. The test has no Python and lets the auditors
+  write all of them, which is where the design goes once those requests freeze
+  their prices too. So it measures that later state. What Python's settles cost at
+  such a rate, or how many processes they need, it does not say.
 - **Every auditor does the whole fleet's work.** Each node sweeps all packs whose
   work is not done, ticks all leases that drain and retires all that closed. With
   two nodes that costs at most double. With forty, a node added adds nothing. The
@@ -84,9 +94,10 @@ share production's database.
   edge and none for its snapshot, which leaves both off. What Python, the gateways
   and the edge add was measured on real traffic.
 - Everything carries an end time of its own: the machines delete themselves after
-  a set time, and a scheduled job deletes the Spanner instance. Deleting only its
-  database would leave the nodes on the bill. A budget's alert comes hours late and
-  stops nothing.
+  a set time, and a scheduled job deletes the Spanner instance, the topics and their
+  subscriptions. Deleting only the database would leave the nodes on the bill, and
+  the records of stage 2 would cost about $56 a month in a topic that keeps them
+  for 31 days. A budget's alert comes hours late and stops nothing.
 
 ## 4. The runs
 
@@ -102,8 +113,9 @@ machine of its own.
 
 A **full** generation is one of production's. After the grant the generator inserts
 the authorization and the reservation with the function that the edge uses
-(`store.InsertLeasedAuthorization`), marked, and its settle carries a record with
-the lengths of the one in `fastpath/testdata/marked_rows_v1.json` and invented
+(`store.InsertLeasedAuthorization`). Every one is marked, whether it streams or
+not (section 2 says what that stands for), and its settle carries a record with the
+lengths of the one in `fastpath/testdata/marked_rows_v1.json` and invented
 contents. The mix's refunds, 1.5%, get no rows: Python closes a refund's rows and
 is not here, and an open row keeps its lease from retiring.
 
@@ -119,21 +131,28 @@ is not here, and an open row keeps its lease from retiring.
 - Run 0a repeats run 20. The release is not run 20's, which still wrote empty
   packs and did the auditors' work twice, so its cost is written beside run 20's
   and explained, and no fixed distance between them passes or fails. Run 0b shows
-  what a real request's rows add. **Its measured bytes give the price of runs 1 and
-  2 before they start**, and if that is above what was agreed, they are asked for
-  again.
+  what a marked request's rows add. **Its measured bytes give the price of runs 1
+  and 2 before they start, and its processor time the number of Spanner nodes they
+  need**: above 28% on its one node, three would be over 45% at 5,000 a second. If
+  either comes to more than was agreed, they are asked for again.
 - Run 1 has 500 a second for each node, which is what run 20 had. It starts with
   four workers a node and adds two at a time until the packs that wait no longer
-  grow. The counted time starts after that.
+  grow and the messages are given back as fast as they come. That has to happen in
+  the ten minutes before the count, which are paid for. If it does not, the run
+  stops there, and more time is asked for with its price: 24 minutes more at this
+  rate cost $54 to $68 in generations alone.
 - Run 2 has 1,000 a second for each node, which no run had with every node in every
   role. It starts with twice run 1's last number of workers, so with as many in
-  all, and adds in the same way. It shows how many nodes stage 2 needs.
+  all, and adds in the same way, in its five minutes. It shows how many nodes stage
+  2 needs, but only if the nodes were the limit: a run in which the database was
+  full first (section 5) says nothing of the number of nodes.
 
 **Stage 2: 20,000 a second for 15 minutes**, after 20 minutes on the way up, over
 2,000 workspaces, with ten Spanner nodes, full, and as many Go nodes as run 2 says
 that two of three zones need to have. It is asked for with the numbers of stage 1,
-and not before. If one of the four indexes is full below 20,000 a second, its
-change comes first.
+and not before. An index that filled its server in stage 1 is changed first. For
+the others stage 2 is the first measurement above 5,000 a second, and one of them
+may end it.
 
 Half the workspaces of a run get nine tenths of its load, since even load would
 hide that leases fill at different times.
@@ -153,8 +172,14 @@ with its cause, and is not run again until something was changed.
   cannot make it good in the next minute. Busy answers are under one in 200, as in
   run 20, and other errors under one in 1,000.
 - **It was finished as fast as it was started.** A terminal belongs to the minute
-  in which it fell due. Of each counted minute's, at least 99% had their final
-  answer within ten seconds.
+  in which it fell due. Of each counted minute's, at least 99.9% were first sent
+  within a second of that, and at least 99% had their final answer within ten. An
+  answer can come long before the work behind it is done, so that is counted too: at
+  the end of the counted time the settles and refunds that were decided and whose
+  pack is not finished are at most five seconds' worth of the rate more than at its
+  start, by the times in the database, and so are each subscription's undelivered
+  messages. Otherwise a fleet that finishes 96 of 100 passes as long as the run is
+  short.
 - **The money is right.** Before the drain the generators go on asking for every
   terminal until each has its final answer: `recorded` is not one, and one left
   without fails the run. Then, for the whole run and not only the counted time, each
@@ -164,27 +189,33 @@ with its cause, and is not run again until something was changed.
   that no generator had. Counts by workspace would let one lost decision and one
   unexpected one hide each other. The booked charges are the sum of the winners',
   to the microdollar, and the audit has no problem and no fault usage.
-- **The rows are there.** For every full settle the authorization and the
-  reservation are settled with the charge, and the generation is there once with
-  the same charge. No settle is in quarantine and none was passed over. Without
+- **The rows are there.** For every full settle the authorization is settled with
+  the winner's charge, and the generation is there once with the same charge. The
+  reservation is settled too, with nothing reserved and nothing booked, since the
+  lease books the money. No settle is in quarantine and none was passed over. Without
   this line a run could finish every pack and never write a customer's settle: the
   auditor puts one whose rows are missing in quarantine and calls its work done.
 - **It is fast.** An admitted authorize takes under 5 ms at the median and under
   10 ms for nine in ten, over all generators together, before its rows. This is the
   front door's part of the design's target (section 3 there), which counts the
   gateway's too. How long the rows take is written beside it.
-- **Nothing piles up.** The generator's file has the time of each terminal's
-  answer, and the database the time at which each pack was finished. So for every
-  pack with a terminal of the counted time, the one is at most 60 seconds after the
-  other, for its oldest terminal. That is worked out afterwards for every pack, and
+- **Nothing piles up.** The generator's file has the time at which each terminal was
+  first sent, and the database the time at which each pack was finished. So for
+  every pack with a terminal of the counted time, the pack is finished at most 60
+  seconds after the first of its terminals was sent. The time of the last answer
+  would not do: a terminal that is asked again gets its final one only once the work
+  is done, however late that is. It is worked out afterwards for every pack, and
   no reading between them can miss one. The oldest undelivered message of either
   subscription is never older than 30 seconds in the readings of section 6. If a
   node has its 1,000 messages out for more than one reading in ten, that is written
   down as what held it.
 - **The database has room.** High-priority processor time is under 45%, and no
   split is hot in Spanner's split statistics for more than one of their intervals.
-  An average hides one full split. What the four indexes' last splits took is
-  written down whether they pass or not.
+  An average hides one full split. Those statistics are of splits, and a split
+  can hold parts of more than one index and move between two intervals. So the
+  ranges that the four indexes write to are followed from one interval to the next,
+  and what is written down is the first that was full, or that none was at this
+  rate.
 - **The end is clean.** The generators are done, the nodes are drained in the
   ordinary way, and within ten minutes `WorkspaceStatus.Done()` holds for each
   workspace: no lease open, draining or not retired, no pack pending and no record
@@ -198,14 +229,16 @@ with its cause, and is not run again until something was changed.
    several machines can work together, gives some workspaces more than others, and
    goes up to its rate over a set time. It can send full generations. It asks for
    each terminal until it has its final answer. It reports each minute what was
-   planned, started, admitted, busy and failed, the terminals by the minute in
-   which they fell due, and its latencies as counts by step, since several
+   planned, started, admitted, busy and failed, the terminals that fell due and
+   those first sent within a second of it, and its latencies as counts by step, since several
    machines' percentiles cannot be joined. It writes a file of its authorizations:
-   id, workspace, kind, charge, and the time and the text of the last answer.
+   id, workspace, kind, charge, when the terminal fell due and was first sent, and
+   the time and the text of the last answer.
 3. **The comparison** of those files with the packs and the rows, by id, sorted on
    both sides, and each pack's time.
 4. **The measurements**, one reading a minute, kept with the run: both topics and
-   both subscriptions (messages, bytes, age, messages out for each node), the time
+   both subscriptions (messages, bytes, age, undelivered, given back, messages out
+   for each node), the time
    that a round of commits takes, packs written and finished, the database's
    processor time by priority and by statement tag, its bytes replicated to other
    regions, and its split statistics.
@@ -238,8 +271,8 @@ production but the first, which ships as any release does.
 - **The comparison of finished packs' records.** It has one owner for the fleet and
   a limit of 200 packs and settles a second together, so at such a load it has to
   read a sample.
-- **What Python does after a settle**, such as the follow-ups that it takes from
-  their queue, the balancer, the gateways and Python itself at this rate, a second
+- **What Python does**: the settles of requests that do not stream, as long as it
+  writes them, and after a settle the follow-ups that it takes from their queue, the balancer, the gateways and Python itself at this rate, a second
   region, and a day of it. What a day at 20,000 a second leaves in the database is
   decided when the load is near.
 
