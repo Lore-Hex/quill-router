@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -44,8 +45,8 @@ def collide(shell, action):
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
                 future = pool.submit(action)
-                assert probe.collided.wait(5), 'action never attempted the held guard'
-            return future.result(timeout=5)
+                assert probe.collided.wait(HANG), 'action never attempted the held guard'
+            return future.result(timeout=HANG)
     finally:
         shell.guard = real
 
@@ -59,7 +60,7 @@ def test_collided_release_returns_exact_charge():
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('seed', range(8))
@@ -79,7 +80,7 @@ def test_random_interleavings_conserve_admitted_charges(seed):
                 rng.shuffle(operations)
                 futures = [(kind, size, pool.submit(getattr(shell, kind), size)) for kind, size in operations]
                 for kind, size, future in futures:
-                    if future.result(timeout=5) is None and kind == 'admit':
+                    if future.result(timeout=HANG) is None and kind == 'admit':
                         live.append(size)
                 if live:
                     size = live.pop(rng.randrange(len(live)))
@@ -88,12 +89,12 @@ def test_random_interleavings_conserve_admitted_charges(seed):
                 assert shell.pending == len(live)
                 assert shell.queued_bytes == BASE + sum(live)
             for size in live:
-                pool.submit(shell.release, size).result(timeout=5)
+                pool.submit(shell.release, size).result(timeout=HANG)
         shell.admit(256 * 1024 + 1)  # Reconcile published refunds without creating a charge.
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 def test_collisions_cannot_starve_later_terminal_or_authorize(monkeypatch, record_property):
@@ -143,7 +144,7 @@ def test_collisions_cannot_starve_later_terminal_or_authorize(monkeypatch, recor
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 def test_collided_fail_fold_is_consumed_by_owner():
@@ -162,7 +163,7 @@ def test_collided_fail_fold_is_consumed_by_owner():
         assert not service.journal.slot(reservation).completion_requested
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
@@ -172,11 +173,11 @@ def test_dead_worker_returns_queued_charges_and_fails_fold(monkeypatch):
     entered, die = threading.Event(), threading.Event()
     def fatal():
         entered.set()
-        assert die.wait(5)
+        assert die.wait(HANG)
         raise SystemExit('injected worker death')
     try:
         assert shell.dispatch(fatal)
-        assert entered.wait(5)
+        assert entered.wait(HANG)
         ctx = context()
         body = GatewayAuthorizeRequest(api_key_hash='key-v1', model=ctx.authorization.model_id,
             route_type='chat.completions', stream=False, requested_parameters=[])
@@ -190,7 +191,7 @@ def test_dead_worker_returns_queued_charges_and_fails_fold(monkeypatch):
         shell.defer_fold(reservation, event, (), None)
         assert shell.pending == 3
         die.set()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
         assert not shell.worker.is_alive()
         shell.admit(256 * 1024 + 1)  # Reconcile published refunds without creating a charge.
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
@@ -200,7 +201,7 @@ def test_dead_worker_returns_queued_charges_and_fails_fold(monkeypatch):
     finally:
         die.set()
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('kind', ['terminal', 'fold', 'input'])
@@ -244,7 +245,7 @@ def test_worker_finally_refunds_under_contention(monkeypatch, kind, failed):
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('operation', ['finalize', 'complete'])
@@ -269,4 +270,4 @@ def test_unfinished_evidence_recovery_seam(operation):
         assert service.port.lost.is_set()
     finally:
         shell.close()
-        shell.worker.join(5)
+        shell.worker.join(HANG)

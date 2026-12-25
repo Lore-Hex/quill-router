@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.operational_analytics_freshness import (
     ANALYTICS_STATUS_KEY,
@@ -546,16 +547,16 @@ def test_a_backend_that_answers_slowly_does_not_hold_the_status_build_open(
     status_thread = threading.Thread(target=build_status, name="test-status-build")
     status_thread.start()
     try:
-        assert backend_started.wait(timeout=5), "status build did not start the backend read"
-        assert status_finished.wait(timeout=5), "status build waited on the blocked backend"
+        assert backend_started.wait(timeout=HANG), "status build did not start the backend read"
+        assert status_finished.wait(timeout=HANG), "status build waited on the blocked backend"
         assert not errors
         assert sections == [{"available": False, "reason": REASON_UNREACHABLE}]
         assert not backend_finished.is_set(), "backend answered before the status build returned"
     finally:
         release_backend.set()
-        status_thread.join(timeout=5)
+        status_thread.join(timeout=HANG)
     assert not status_thread.is_alive(), "status build did not stop after backend release"
-    assert backend_finished.wait(timeout=5), "backend worker did not stop after release"
+    assert backend_finished.wait(timeout=HANG), "backend worker did not stop after release"
 
 
 def test_a_backend_that_raises_after_its_own_timeout_publishes_unavailable(

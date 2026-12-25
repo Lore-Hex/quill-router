@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -26,7 +27,7 @@ from trusted_router.services import async_settle_shadow_startup_records as recor
 
 def stop(shell, service):
     shell.close()
-    shell.worker.join(2)
+    shell.worker.join(HANG)
     service.publisher_executor.shutdown(wait=True)
     service.evidence_executor.shutdown(wait=True)
 
@@ -50,13 +51,13 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
         logging._acquireLock()
         try:
             entered.set()
-            answered.wait(10)
+            answered.wait(HANG)
         finally:
             released.set()
             logging._releaseLock()
     holder = threading.Thread(target=hold)
     holder.start()
-    assert entered.wait(1)
+    assert entered.wait(HANG)
     async def probe():
         await asyncio.sleep(.02)
         messages = []
@@ -80,7 +81,7 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
         assert not startup.admission.ready
     finally:
         answered.set()
-        holder.join(1)
+        holder.join(HANG)
         # A timed-out setup retains its one worker slot until the lock is free.
         for _ in range(200):
             if h._STARTUP_WORKER.acquire(blocking=False):
@@ -137,7 +138,7 @@ def test_output_queue_never_waits(monkeypatch, busy):
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             result = pool.submit(emitter.emit, dict(kind="a3_traffic_ready", boot="boot", at_us=1))
-            assert result.result(timeout=30) is None
+            assert result.result(timeout=HANG) is None
             assert emitter.dropped == 1
         finally:
             if busy == "mutex":
@@ -188,9 +189,9 @@ def test_queue_retains_only_charged_completion_fields(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     def hold():
         entered.set()
-        release.wait(5)
+        release.wait(HANG)
     shell.dispatch(hold)
-    assert entered.wait(1)
+    assert entered.wait(HANG)
     captured = []
     dispatch = shell.dispatch
     def transfer(action, *args):

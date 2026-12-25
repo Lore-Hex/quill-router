@@ -28,6 +28,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from trusted_router import catalog_registry
 from trusted_router.config import Settings
 from trusted_router.detached_jws import TrustedKey, b64encode
@@ -402,7 +403,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
 
     def slow() -> CatalogInputs:
         entered.set()
-        assert release.wait(30)
+        assert release.wait(HANG)
         return good()
 
     settings = _settings(key)
@@ -410,7 +411,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     results: list[Any] = []
     first = threading.Thread(target=lambda: results.append(publisher.current()))
     first.start()
-    assert entered.wait(30)
+    assert entered.wait(HANG)
     # A second poll does not wait on the lock: 503 compiling, come back soon.
     started = time.monotonic()
     with pytest.raises(SnapshotUnavailable) as busy:
@@ -424,7 +425,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     assert response.status_code == 503 and response.json()["status"] == "compiling"
     assert response.headers["retry-after"] == str(publisher_module.COMPILING_RETRY_SECONDS)
     release.set()
-    first.join(30)
+    first.join(HANG)
     # Positive control: the compile finishes, and later polls get its bytes.
     assert results and publisher.current() is results[0] and publisher.compiles == 1
 

@@ -23,6 +23,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from trusted_router.byok_crypto import encrypt_control_secret
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -83,7 +84,7 @@ class _Listener:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=HANG)
 
 
 @pytest.fixture

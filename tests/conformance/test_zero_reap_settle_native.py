@@ -25,6 +25,7 @@ from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import emulator_store
+from tests.patience import HANG
 from tests.zero_reap_read_trace import FROZEN_INTENT_INPUT_FIELDS, FROZEN_INTENT_INVALID_INPUTS
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
@@ -658,9 +659,9 @@ def test_native_zero_reap_settle_concurrent_race_writes_once(
                         # transaction at a time and aborts the second reader;
                         # release the barrier so the first transaction can
                         # commit before this worker retries.
-                        ready.wait(timeout=20)
+                        ready.wait(timeout=HANG)
                         raise
-                    ready.wait(timeout=20)
+                    ready.wait(timeout=HANG)
                     return rows
                 return self._inner.execute_sql(sql, *args, **kwargs)
 
@@ -1734,7 +1735,7 @@ def test_native_expired_drain_worker_does_not_record_abandoned_async_intent(
             ) -> Any:
                 if authorization_id == auth.id and not paused_before_record.is_set():
                     paused_before_record.set()
-                    assert resume_worker_a.wait(timeout=15)
+                    assert resume_worker_a.wait(timeout=HANG)
                 return orig_record(self, authorization_id, *args, **kwargs)
 
             def run_worker_a() -> tuple[int, str, int]:
@@ -1756,7 +1757,7 @@ def test_native_expired_drain_worker_does_not_record_abandoned_async_intent(
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future_a = pool.submit(run_worker_a)
                 try:
-                    assert paused_before_record.wait(timeout=15)
+                    assert paused_before_record.wait(timeout=HANG)
                     # 4. Lease expires; Worker B claims the row and marks it dead.
                     database.run_in_transaction(
                         lambda tx: tx.execute_update(
@@ -1794,7 +1795,7 @@ def test_native_expired_drain_worker_does_not_record_abandoned_async_intent(
                 finally:
                     # 6. Worker A resumes.
                     resume_worker_a.set()
-                claimed_count, outcome, recovered = future_a.result(timeout=15)
+                claimed_count, outcome, recovered = future_a.result(timeout=HANG)
 
             assert claimed_count == 1
             assert outcome == ApplyOutcome.ERROR
@@ -2040,7 +2041,7 @@ def test_native_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens
                         else:
                             is_initial = False
                     if is_initial:
-                        assert mark_committed.wait(timeout=20)
+                        assert mark_committed.wait(timeout=HANG)
                 return found
 
             def coordinated_enqueue(
@@ -2054,14 +2055,14 @@ def test_native_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens
                     outcome = orig_enqueue(self, row, *args, **kwargs)
                     assert outcome == ENQ_INSERTED
                     a_enqueued.set()
-                    assert resume_a.wait(timeout=20)
+                    assert resume_a.wait(timeout=HANG)
                     return outcome
                 if row.authorization_id == auth.id and tokens == 40:
-                    assert a_enqueued.wait(timeout=20)
+                    assert a_enqueued.wait(timeout=HANG)
                     outcome = orig_enqueue(self, row, *args, **kwargs)
                     assert outcome == ENQ_REFRESHED
                     b_refreshed.set()
-                    assert resume_b.wait(timeout=20)
+                    assert resume_b.wait(timeout=HANG)
                     return outcome
                 return orig_enqueue(self, row, *args, **kwargs)
 
@@ -2075,17 +2076,17 @@ def test_native_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens
                     gateway._settle_gateway_with_admission_sync, body_forty, settings=cfg,
                 )
                 try:
-                    assert both_read_open.wait(timeout=20)
+                    assert both_read_open.wait(timeout=HANG)
                     _mark_zero_reap(database, auth, rid, mark=True)
                     mark_committed.set()
-                    assert b_refreshed.wait(timeout=20)
+                    assert b_refreshed.wait(timeout=HANG)
                     durable = outbox.get(auth.id, "settle")
                     assert durable is not None and durable.status == "pending"
                     assert json.loads(durable.settle_body or "{}")["actual_output_tokens"] == 40
                     resume_a.set()
-                    data_a = fut_a.result(timeout=20)["data"]
+                    data_a = fut_a.result(timeout=HANG)["data"]
                     resume_b.set()
-                    data_b = fut_b.result(timeout=20)["data"]
+                    data_b = fut_b.result(timeout=HANG)["data"]
                 finally:
                     mark_committed.set()
                     a_enqueued.set()

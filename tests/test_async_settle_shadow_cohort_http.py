@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW
 from tests.test_async_settle_shadow_cohort import fixture
 from tests.test_async_settle_shadow_cohort_differential import registered_apps  # noqa: F401
@@ -207,7 +208,7 @@ def probe(monkeypatch, adapter, route, streamed, *, marker=True, kind='settle', 
         return events
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         client.close()
 
 

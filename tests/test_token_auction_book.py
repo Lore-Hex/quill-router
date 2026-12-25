@@ -29,6 +29,7 @@ from psycopg import sql as pg_sql
 from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction.book as book_mod
+from tests.patience import HANG
 from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
     MAX_API_KEY_HASH_BYTES,
@@ -2823,7 +2824,7 @@ def test_lapse_grants_has_more_when_skipped_grant_unlocks_mid_sweep(
                 blocker_g1.rollback()
             finally:
                 blocker_ord2.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
     finally:
         pool2.close()
@@ -3375,7 +3376,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     blocker.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
 
         assert not err_same
@@ -3413,7 +3414,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     blocker.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
 
         assert len(err_diff) == 1
@@ -3477,7 +3478,7 @@ def test_place_order_concurrent_race_same_order_id_differs_only_in_api_key_hash(
                 finally:
                     if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                         blocker.rollback()
-                    t.join(timeout=30.0)
+                    t.join(timeout=HANG)
                     assert not t.is_alive()
 
             assert not res_second
@@ -5639,7 +5640,7 @@ def test_wait_until_blocked_by_fails_fast_on_dead_worker_and_sleeps_between_poll
 
     dead = threading.Thread(target=lambda: None, name="dead-worker")
     dead.start()
-    dead.join(timeout=5.0)
+    dead.join(timeout=HANG)
     assert not dead.is_alive()
 
     sleeps: list[float] = []
@@ -5662,7 +5663,7 @@ def test_wait_until_blocked_by_fails_fast_on_dead_worker_and_sleeps_between_poll
             assert sleeps == [_BLOCK_POLL_SLEEP_SECONDS, _BLOCK_POLL_SLEEP_SECONDS]
         finally:
             release.set()
-            alive.join(timeout=5.0)
+            alive.join(timeout=HANG)
 
 
 def test_concurrent_rounds_clear_once_and_do_not_block_new_orders_or_offers(env: BookEnv) -> None:
@@ -5748,7 +5749,7 @@ def test_concurrent_rounds_clear_once_and_do_not_block_new_orders_or_offers(env:
                 assert new_offer.status is OfferStatus.PAUSED
             finally:
                 blocker.rollback()
-                t1.join(timeout=30.0)
+                t1.join(timeout=HANG)
                 assert not t1.is_alive()
     finally:
         pool2.close()
@@ -5811,7 +5812,7 @@ def test_two_gateways_claiming_concurrently_get_disjoint_grants(env: BookEnv) ->
 
         def _claim_all(gw: str, b: AuctionBook) -> None:
             try:
-                barrier.wait(timeout=30.0)
+                barrier.wait(timeout=HANG)
                 while True:
                     batch = b.claim_grants(gw, limit=1, lease_seconds=300)
                     if not batch:
@@ -5824,8 +5825,8 @@ def test_two_gateways_claiming_concurrently_get_disjoint_grants(env: BookEnv) ->
         tb = threading.Thread(target=_claim_all, args=("gw-b", book2))
         ta.start()
         tb.start()
-        ta.join(timeout=30.0)
-        tb.join(timeout=30.0)
+        ta.join(timeout=HANG)
+        tb.join(timeout=HANG)
         assert not ta.is_alive() and not tb.is_alive()
         assert not errs
     finally:
@@ -5985,8 +5986,8 @@ def test_concurrent_settlements_of_same_order_serialize_and_sum_totals(env: Book
                         raise AssertionError("Thread 2 neither blocked on Thread 1 nor completed")
             finally:
                 blocker.rollback()
-                t1.join(timeout=30.0)
-                t2.join(timeout=30.0)
+                t1.join(timeout=HANG)
+                t2.join(timeout=HANG)
                 assert not t1.is_alive() and not t2.is_alive()
     finally:
         pool2.close()
@@ -6069,8 +6070,8 @@ def test_cancel_racing_settlement_of_same_order(env: BookEnv) -> None:
                     _wait_until_blocked_by(observer, t_settle_pid, worker=(t_settle, t_cancel))
             finally:
                 blocker.rollback()
-                t_settle.join(timeout=30.0)
-                t_cancel.join(timeout=30.0)
+                t_settle.join(timeout=HANG)
+                t_cancel.join(timeout=HANG)
                 assert not t_settle.is_alive() and not t_cancel.is_alive()
 
         assert not errs1
@@ -6120,7 +6121,7 @@ def test_cancel_racing_settlement_of_same_order(env: BookEnv) -> None:
                 assert canceled.state == OrderState(OrderStatus.CANCELED, 5, 0, 2, 0)
             finally:
                 blocker.rollback()
-                t_settle2.join(timeout=30.0)
+                t_settle2.join(timeout=HANG)
                 assert not t_settle2.is_alive()
 
         assert not errs2
@@ -6196,7 +6197,7 @@ def test_lapse_racing_settlement_of_same_grant_exactly_one_wins(env: BookEnv) ->
                 assert book2.lapse_grants(offered_max_age_seconds=3600) == LapseResult(grants=(), has_more=False)
             finally:
                 blocker.rollback()
-                t1.join(timeout=30.0)
+                t1.join(timeout=HANG)
                 assert not t1.is_alive()
 
         assert not errs1
@@ -6238,8 +6239,8 @@ def test_lapse_racing_settlement_of_same_grant_exactly_one_wins(env: BookEnv) ->
                     _wait_until_blocked_by(observer, t_lapse_pid, worker=(t_lapse, t_settle))
             finally:
                 blocker.rollback()
-                t_lapse.join(timeout=30.0)
-                t_settle.join(timeout=30.0)
+                t_lapse.join(timeout=HANG)
+                t_settle.join(timeout=HANG)
                 assert not t_lapse.is_alive() and not t_settle.is_alive()
 
         assert not lapse_errs
@@ -6379,7 +6380,7 @@ def _run_blocked_race(
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     blocker.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
     finally:
         pool2.close()
@@ -6439,7 +6440,7 @@ def _run_nonblocking_while_held(
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     blocker.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
     finally:
         pool2.close()
@@ -6482,7 +6483,7 @@ def _assert_lock_order_does_not_deadlock(
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     blocker.rollback()
-                t.join(timeout=30.0)
+                t.join(timeout=HANG)
                 assert not t.is_alive()
     finally:
         pool2.close()
@@ -6864,7 +6865,7 @@ def test_lock_claim_grants_grade_filtered_skip_locked_and_race(env: BookEnv) -> 
     try:
         def _claim_all(gw: str, b: AuctionBook) -> None:
             try:
-                barrier.wait(timeout=30.0)
+                barrier.wait(timeout=HANG)
                 while True:
                     batch = b.claim_grants(gw, grade="pro", limit=1, lease_seconds=300)
                     if not batch:
@@ -6877,8 +6878,8 @@ def test_lock_claim_grants_grade_filtered_skip_locked_and_race(env: BookEnv) -> 
         tb = threading.Thread(target=_claim_all, args=("gw-b", book2))
         ta.start()
         tb.start()
-        ta.join(timeout=30.0)
-        tb.join(timeout=30.0)
+        ta.join(timeout=HANG)
+        tb.join(timeout=HANG)
         assert not ta.is_alive() and not tb.is_alive()
     finally:
         pool2.close()
@@ -7952,7 +7953,7 @@ def test_run_round_once_per_minute_two_threads_clear_once(
                         t1_done.set()
 
                 def _thread_two_after() -> None:
-                    assert t1_done.wait(timeout=30.0)
+                    assert t1_done.wait(timeout=HANG)
                     try:
                         t2_after_results.append(book2.run_round("pro", once_per_minute=True))
                     except BaseException as exc:
@@ -7972,8 +7973,8 @@ def test_run_round_once_per_minute_two_threads_clear_once(
                         t2_overlap_errors.append(exc)
                 finally:
                     blocker.rollback()
-                    th1.join(timeout=30.0)
-                    th2.join(timeout=30.0)
+                    th1.join(timeout=HANG)
+                    th2.join(timeout=HANG)
                     assert not th1.is_alive() and not th2.is_alive()
 
         assert not t1_errors and len(t1_results) == 1
@@ -8001,7 +8002,7 @@ def test_run_round_once_per_minute_two_threads_clear_once(
 
         def _race_worker(b: AuctionBook) -> None:
             try:
-                barrier.wait(timeout=30.0)
+                barrier.wait(timeout=HANG)
                 res = b.run_round("pro-race", once_per_minute=True)
                 with race_lock:
                     race_results.append(res)
@@ -8015,8 +8016,8 @@ def test_run_round_once_per_minute_two_threads_clear_once(
             tb = threading.Thread(target=_race_worker, args=(book2,))
             ta.start()
             tb.start()
-            ta.join(timeout=30.0)
-            tb.join(timeout=30.0)
+            ta.join(timeout=HANG)
+            tb.join(timeout=HANG)
             assert not ta.is_alive() and not tb.is_alive()
 
         cleared = [r for r in race_results if r.round is not None]
@@ -8683,7 +8684,7 @@ def test_outbox_cursor_is_one_pass_not_watermark(
     ) -> None:
         if kind == "order_placed" and order_id == "ord-a":
             inserted_a.set()
-            assert release_a.wait(timeout=30.0), "timed out waiting to release placement A"
+            assert release_a.wait(timeout=HANG), "timed out waiting to release placement A"
         real_append_event(
             conn,
             kind=kind,
@@ -8721,7 +8722,7 @@ def test_outbox_cursor_is_one_pass_not_watermark(
             ta = threading.Thread(target=_place_a)
             ta.start()
             try:
-                assert inserted_a.wait(timeout=30.0), "placement A did not reach post-outbox hook"
+                assert inserted_a.wait(timeout=HANG), "placement A did not reach post-outbox hook"
 
                 # Placement B inserts and commits instruction 2 while A's instruction 1 is uncommitted.
                 book2.place_order(
@@ -8741,7 +8742,7 @@ def test_outbox_cursor_is_one_pass_not_watermark(
                 cursor = first_pass[-1].outbox_id
             finally:
                 release_a.set()
-                ta.join(timeout=30.0)
+                ta.join(timeout=HANG)
                 assert not ta.is_alive()
 
         assert not a_errors
@@ -13062,7 +13063,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
                 errs: list[BaseException] = errors_seen,
             ) -> None:
                 try:
-                    b.wait(timeout=10.0)
+                    b.wait(timeout=HANG)
                     out.append(book.run_round(g))
                 except BaseException as exc:
                     errs.append(exc)
@@ -13074,7 +13075,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
                 errs: list[BaseException] = errors_seen,
             ) -> None:
                 try:
-                    b.wait(timeout=10.0)
+                    b.wait(timeout=HANG)
                     out.append(book2.fill_instant(oid))
                 except BaseException as exc:
                     errs.append(exc)
@@ -13083,8 +13084,8 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
             t_solo = threading.Thread(target=_run_solo)
             t_sched.start()
             t_solo.start()
-            t_sched.join(timeout=30.0)
-            t_solo.join(timeout=30.0)
+            t_sched.join(timeout=HANG)
+            t_solo.join(timeout=HANG)
             assert not t_sched.is_alive() and not t_solo.is_alive()
             assert errors_seen == [], errors_seen
             assert len(round_out) == 1 and len(solo_out) == 1
@@ -13160,7 +13161,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
                 assert solo_res.grants[0].price == 60_000_000
             finally:
                 blocker.rollback()
-                t_held.join(timeout=30.0)
+                t_held.join(timeout=HANG)
                 assert not t_held.is_alive()
 
         assert overlap_err == [], overlap_err
@@ -13218,7 +13219,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
         def _hook_clear_two(bid: Any, asks: Any, **kwargs: Any) -> Any:
             if threading.current_thread().name == "solo-two-1":
                 solo1_holding_offer.set()
-                assert release_solo1.wait(timeout=10.0), "timed out releasing solo-two-1"
+                assert release_solo1.wait(timeout=HANG), "timed out releasing solo-two-1"
             return orig_clear_solo(bid, asks, **kwargs)
 
         def _solo_worker_1() -> None:
@@ -13244,7 +13245,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
             tb = threading.Thread(target=_solo_worker_2, name="solo-two-2")
             ta.start()
             try:
-                assert solo1_holding_offer.wait(timeout=10.0)
+                assert solo1_holding_offer.wait(timeout=HANG)
                 assert solo_errors == [], solo_errors
                 assert len(solo1_pid) == 1
 
@@ -13255,9 +13256,9 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
                     solo2_blocked = _wait_until_blocked_or_exited(observer, solo1_pid[0], tb)
             finally:
                 release_solo1.set()
-                ta.join(timeout=30.0)
+                ta.join(timeout=HANG)
                 if tb.ident is not None:
-                    tb.join(timeout=30.0)
+                    tb.join(timeout=HANG)
 
         assert not ta.is_alive() and not tb.is_alive()
         assert solo_errors == [], solo_errors
@@ -14129,11 +14130,11 @@ def test_fill_instant_lock_wait_limit_also_covers_the_order_row(
                 worker.start()
                 # Without the limit the call would wait for the holder for ever;
                 # the test then lets the holder go below and fails here.
-                worker.join(timeout=10.0)
+                worker.join(timeout=HANG)
                 gave_up_in_time = not worker.is_alive()
         finally:
             holder.rollback()
-    worker.join(timeout=30.0)
+    worker.join(timeout=HANG)
     assert not worker.is_alive()
     assert gave_up_in_time, "fill_instant waited for the order row without a limit"
     error = outcome["error"]
@@ -14225,7 +14226,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
     def _hook_lock_live_offers(conn: psycopg.Connection[Any], grade: str) -> dict[str, Offer]:
         if threading.current_thread().name == "sched-round":
             sched_before_offers.set()
-            assert release_sched.wait(timeout=10.0), "timed out releasing scheduled round"
+            assert release_sched.wait(timeout=HANG), "timed out releasing scheduled round"
         return orig_lock_live_offers(conn, grade)
 
     def _hook_clock_timestamp(conn: psycopg.Connection[Any]) -> datetime:
@@ -14238,7 +14239,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
     def _hook_clear_solo(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-round":
             solo_after_offers.set()
-            assert release_solo.wait(timeout=10.0), "timed out releasing solo round"
+            assert release_solo.wait(timeout=HANG), "timed out releasing solo round"
         return orig_clear_solo(bid, asks, **kwargs)
 
     pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
@@ -14270,7 +14271,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
             t_solo = threading.Thread(target=_run_solo, name="solo-round")
             t_sched.start()
             try:
-                assert sched_before_offers.wait(timeout=10.0)
+                assert sched_before_offers.wait(timeout=HANG)
                 assert errors_seen == [], errors_seen
 
                 # run_round has already locked ord-sched-only and is paused before locking offers.
@@ -14288,7 +14289,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
                 book.record_hold_result("ord-solo-gap", refused=False)
 
                 t_solo.start()
-                assert solo_after_offers.wait(timeout=10.0)
+                assert solo_after_offers.wait(timeout=HANG)
                 assert errors_seen == [], errors_seen
                 assert len(solo_pid) == 1
 
@@ -14300,9 +14301,9 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
             finally:
                 release_sched.set()
                 release_solo.set()
-                t_sched.join(timeout=30.0)
+                t_sched.join(timeout=HANG)
                 if t_solo.ident is not None:
-                    t_solo.join(timeout=30.0)
+                    t_solo.join(timeout=HANG)
     finally:
         pool2.close()
 
@@ -15056,7 +15057,7 @@ def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
     def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-first":
             first_holding.set()
-            assert release_first.wait(timeout=10.0), "timed out releasing the first solo round"
+            assert release_first.wait(timeout=HANG), "timed out releasing the first solo round"
         return orig_clear_solo(bid, asks, **kwargs)
 
     def _run(name: str, target_book: AuctionBook, order_id: str) -> None:
@@ -15077,7 +15078,7 @@ def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
             tb = threading.Thread(target=_run, args=("solo-second", book2, "second"), name="solo-second")
             ta.start()
             try:
-                assert first_holding.wait(timeout=10.0)
+                assert first_holding.wait(timeout=HANG)
                 assert errors == [], errors
                 assert len(first_pid) == 1
                 tb.start()
@@ -15085,9 +15086,9 @@ def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
                     blocked = _wait_until_blocked_or_exited(observer, first_pid[0], tb)
             finally:
                 release_first.set()
-                ta.join(timeout=30.0)
+                ta.join(timeout=HANG)
                 if tb.ident is not None:
-                    tb.join(timeout=30.0)
+                    tb.join(timeout=HANG)
     finally:
         pool2.close()
 
@@ -15428,7 +15429,7 @@ def _step_blocked_by_a_holder(
             while_blocked(holder, probe)
         finally:
             holder.rollback()
-            worker.join(timeout=30.0)
+            worker.join(timeout=HANG)
     assert not worker.is_alive()
     assert errors == [], errors
     return out["res"]
@@ -15811,7 +15812,7 @@ def test_fill_instant_call_that_waits_finds_its_order_ended_by_the_step_it_waite
     def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-first":
             first_holding.set()
-            assert release_first.wait(timeout=10.0), "timed out releasing the first step"
+            assert release_first.wait(timeout=HANG), "timed out releasing the first step"
         return orig_clear_solo(bid, asks, **kwargs)
 
     def _run(name: str, target_book: AuctionBook, order_id: str) -> None:
@@ -15834,7 +15835,7 @@ def test_fill_instant_call_that_waits_finds_its_order_ended_by_the_step_it_waite
             )
             ta.start()
             try:
-                assert first_holding.wait(timeout=10.0)
+                assert first_holding.wait(timeout=HANG)
                 assert errors == [], errors
                 assert len(first_pid) == 1
                 tb.start()
@@ -15842,9 +15843,9 @@ def test_fill_instant_call_that_waits_finds_its_order_ended_by_the_step_it_waite
                     blocked = _wait_until_blocked_or_exited(observer, first_pid[0], tb)
             finally:
                 release_first.set()
-                ta.join(timeout=30.0)
+                ta.join(timeout=HANG)
                 if tb.ident is not None:
-                    tb.join(timeout=30.0)
+                    tb.join(timeout=HANG)
     finally:
         pool2.close()
 

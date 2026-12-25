@@ -19,6 +19,7 @@ from tests.conformance.test_spanner_sql_acceptance import (
     execute_dml,
     rolled_back,
 )
+from tests.patience import HANG
 from trusted_router import sealed_budget, sealed_ready
 from trusted_router import storage_batch_runs as br
 from trusted_router.services import batch_creator
@@ -145,7 +146,7 @@ def test_one_admission_across_sessions(isolated_draft, backend, monkeypatch):
         start = Barrier(2)
 
         def submit():
-            start.wait(timeout=10)
+            start.wait(timeout=HANG)
             try:
                 return create()
             except RunRefused:

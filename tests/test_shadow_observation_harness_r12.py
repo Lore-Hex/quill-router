@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.patience import HANG
 from tests.shadow_observation_diagnostics import NativeLiveness
 from tests.shadow_observation_fixtures import (
     NATIVE_RPC_SECONDS,
@@ -194,15 +195,15 @@ def test_complete_http2_continuation_and_fake_store(deliver):
         try:
             with client:
                 client.sendall(preface+settings)
-                assert prefix_seen.wait(1)
+                assert prefix_seen.wait(HANG)
                 gate.arm()
                 client.sendall(headers+data[:-1])
                 assert not gate.pending.wait(.03), "partial DATA must not signal pending"
                 client.sendall(data[-1:])
-                assert gate.pending.wait(1)
+                assert gate.pending.wait(HANG)
                 assert not eof_seen.is_set()
             gate.close(deliver=deliver)
-            future.result(timeout=2)
+            future.result(timeout=HANG)
         finally:
             gate.close()
     assert eof_seen.is_set() and reply_drained.is_set()
@@ -228,7 +229,7 @@ def test_gate_forwarding_and_orderly_drain_have_hard_deadlines():
             if finish:
                 gate.close()  # Server deliberately never replies/closes.
             else:
-                gate.thread.join(timeout=1)
+                gate.thread.join(timeout=HANG)
                 with pytest.raises(AssertionError, match="gate forwarding deadline"):
                     gate.close()
         assert time.monotonic()-started < 1

@@ -5,6 +5,8 @@ import json
 from contextlib import contextmanager
 from unittest.mock import patch
 
+from tests.patience import HANG
+
 STATUS_CODES = frozenset({"OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED",
     "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
     "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"})
@@ -134,7 +136,7 @@ def hold_boundary(svc, history, label, stream, seen, release):
         except BaseException as error:
             delivered.set_exception(error)
     svc.loop.call_soon_threadsafe(announce)
-    delivered.result(timeout=2)
+    delivered.result(timeout=HANG)
     if not release.wait(25):
         raise TimeoutError("native boundary release deadline")
 
@@ -180,7 +182,7 @@ class NativeLiveness:
         host, port = address.rsplit(":", 1)
         assert host in {"localhost", "127.0.0.1", "[::1]"}, "loopback emulator required"
         try:
-            with socket.create_connection((host.strip("[]"), int(port)), timeout=1):
+            with socket.create_connection((host.strip("[]"), int(port)), timeout=HANG):
                 pass
         except OSError as error:
             raise AssertionError(f"emulator not reachable; previous native test: {self.previous}") from error

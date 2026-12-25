@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router import workspace_billing_gate
 from trusted_router.config import Settings
 from trusted_router.storage_gcp_io import spanner_rpc_budget
@@ -136,7 +137,7 @@ def test_a_gated_burst_books_the_same_money_and_redoes_nothing(
     start = threading.Barrier(CLIENTS)
 
     def client(_index: int) -> None:
-        start.wait(timeout=30)
+        start.wait(timeout=HANG)
         for _round in range(ROUNDS):
             # Each round gets its own allowance of gate waits, as a route
             # call does. (In production the reserve and the finalize are

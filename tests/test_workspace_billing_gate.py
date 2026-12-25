@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -93,7 +94,7 @@ def test_waiters_get_the_slot_in_arrival_order() -> None:
     assert gate.holders(WS) == 1 and gate.total_waiting() == 5
     gate.release(WS, first, width=1)
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     assert order == [0, 1, 2, 3, 4]
     assert outcomes == [(WAITED, queued) for queued in range(5)]
@@ -124,7 +125,7 @@ def test_first_callers_go_before_the_rest_and_each_group_keeps_arrival_order() -
         _until(lambda expected=index + 1: gate.waiting(WS) == expected)
     gate.release(WS, holder, width=1)
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     # Both settles before both reserves, each pair in the order it arrived.
     assert order == ["settle-1", "settle-2", "reserve-1", "reserve-2"]
@@ -140,7 +141,7 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap() -> None:
     assert holder is not None
     done = threading.Event()
     parked = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(10)))
+        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(HANG)))
         for _ in range(2)
     ]
     for thread in parked:
@@ -152,7 +153,7 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap() -> None:
     gate.release(WS, holder, width=1)
     done.set()
     for thread in parked:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
 
 
 def test_width_bounds_the_holders_and_the_rest_wait() -> None:
@@ -169,7 +170,7 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
         with lock:
             inside += 1
             peak = max(peak, inside)
-        release.wait(10)
+        release.wait(HANG)
         with lock:
             inside -= 1
         gate.release(WS, token, width=2)
@@ -180,7 +181,7 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
     _until(lambda: gate.holders(WS) == 2 and gate.waiting(WS) == 4)
     release.set()
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     assert peak == 2
     assert gate.subjects() == 0
@@ -221,7 +222,7 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     assert holder is not None
     done = threading.Event()
     waiters = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(10)))
+        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(HANG)))
         for _ in range(2)
     ]
     for thread in waiters:
@@ -236,7 +237,7 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     gate.release(WS, holder, width=1)
     done.set()
     for thread in waiters:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
 
 
 def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocked() -> None:
@@ -249,7 +250,7 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         holders[subject] = token
     done = threading.Event()
     parked = [
-        threading.Thread(target=lambda s=subject: (_acquire(gate, s), done.wait(10)))
+        threading.Thread(target=lambda s=subject: (_acquire(gate, s), done.wait(HANG)))
         for subject in ("ws-a", "ws-b")
     ]
     for thread in parked:
@@ -262,7 +263,7 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         gate.release(subject, held, width=1)
     done.set()
     for thread in parked:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
 
 
 def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
@@ -435,7 +436,7 @@ def test_a_caller_that_times_out_still_runs_and_frees_nothing() -> None:
 
         thread = threading.Thread(target=late)
         thread.start()
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert ran == [(TIMEOUT, False)]
         # Its exit released nothing: the first caller still holds the slot.
         assert gate.holders(WS) == 1
@@ -454,7 +455,7 @@ def test_the_budget_caps_the_wait() -> None:
 
         thread = threading.Thread(target=short_budget)
         thread.start()
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
     (outcome, waited), = result
     # A quarter of the 200 ms it had left, not the ten configured seconds.
     assert outcome == TIMEOUT and 0.04 <= waited < 2.0
@@ -475,7 +476,7 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
         assert caplog.records == []  # the uncontended path logs nothing
         thread = threading.Thread(target=late)
         thread.start()
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
     assert outcomes == [TIMEOUT]
     (record,) = caplog.records
     message = record.getMessage()
@@ -510,14 +511,14 @@ def test_a_failure_to_write_the_line_never_stops_the_transaction(
     # A caller that reaches its bound and goes around.
     bypass = threading.Thread(target=waiter, kwargs={"wait_seconds": 0.05})
     bypass.start()
-    bypass.join(timeout=10)
+    bypass.join(timeout=HANG)
     assert ran == [(TIMEOUT, False)]
     # A caller that is handed the slot after waiting.
     granted = threading.Thread(target=waiter)
     granted.start()
     _until(lambda: gate.waiting(WS) == 1)
     gate.release(WS, first, width=1)
-    granted.join(timeout=10)
+    granted.join(timeout=HANG)
     assert ran == [(TIMEOUT, False), (WAITED, True)]
     # And it gave the slot back afterwards.
     assert (gate.holders(WS), gate.waiting(WS), gate.subjects()) == (0, 0, 0)
@@ -567,7 +568,7 @@ def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afres
 
     thread = threading.Thread(target=other_request)
     thread.start()
-    thread.join(timeout=10)
+    thread.join(timeout=HANG)
     assert outcomes == [TIMEOUT]
     # The same context, played again as a new request.
     forget_request_waits()

@@ -11,6 +11,7 @@ import datetime as dt
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_models import SyntheticProbeSample, utcnow
@@ -385,7 +386,7 @@ def test_detectors_run_concurrently_under_the_read_timeout_cap(
     from trusted_router import operational_analytics
 
     # Each detector waits for the other: this only passes if they overlap.
-    barrier = threading.Barrier(2, timeout=5)
+    barrier = threading.Barrier(2, timeout=HANG)
     caps: list[float | None] = []
 
     def first(settings: Settings) -> list[Decision]:

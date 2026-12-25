@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import IO, Any
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[2]
 FASTPATH_DIR = ROOT / "fastpath"
 DEFAULT_ENVELOPE_KEY = b"k" * 32
@@ -209,7 +211,7 @@ class FastpathNodes:
         if self._proc.poll() is None:
             self._proc.kill()
             try:
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 pass
 
@@ -246,7 +248,7 @@ class FastpathNodes:
         line = self._read_line(waiting_for=waiting_for)
         if not line:
             try:
-                code: int | None = self._proc.wait(timeout=5)
+                code: int | None = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             raise RuntimeError(
@@ -257,7 +259,7 @@ class FastpathNodes:
             decoded = json.loads(line)
         except json.JSONDecodeError as exc:
             try:
-                code = self._proc.wait(timeout=5)
+                code = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             rest = ""
@@ -406,7 +408,7 @@ class FastpathNodes:
                 code = self._proc.wait(timeout=300)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
                 if not ignore:
                     raise RuntimeError(
                         f"fastpath server did not exit on EOF; stderr:\n{self._stderr_text()}"

@@ -11,6 +11,7 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud.spanner_v1 import Client
 from google.cloud.spanner_v1.session import Session
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow_expiry import pins
 from tests.test_async_settle_shadow_observation import NOW_US, fake_store
 from tests.test_async_settle_shadow_owner_stall import until
@@ -216,7 +217,7 @@ async def test_sigterm_interrupts_startup_and_preserves_final_flush(monkeypatch,
     svc.start()
     try:
         if phase in ('long_retry', 'blocked_preparation_retried'):
-            await asyncio.wait_for(sleeping.wait(), 2)
+            await asyncio.wait_for(sleeping.wait(), HANG)
             assert delays == [1, 2, 4, 8, 16]
         else:
             await until(entered.is_set)
@@ -226,7 +227,7 @@ async def test_sigterm_interrupts_startup_and_preserves_final_flush(monkeypatch,
         start = time.monotonic()
         svc.signal_handler(shell.signal.SIGTERM, None)
         await until(lambda: svc.close_task is not None)
-        await asyncio.wait_for(asyncio.shield(svc.close_task), 1)
+        await asyncio.wait_for(asyncio.shield(svc.close_task), HANG)
         elapsed = time.monotonic()-start
         assert elapsed < 1  # Well inside the real nine-second SIGTERM grace.
         assert svc.task.done() and svc.close_finished

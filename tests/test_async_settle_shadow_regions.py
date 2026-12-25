@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 
 REGIONS = "us-central1,us-east4,europe-west4"
@@ -157,7 +158,7 @@ def test_create_app_real_install_inventory(monkeypatch, regions, region, active)
     finally:
         if worker is not None:
             worker.close()
-            worker.worker.join(2)
+            worker.worker.join(HANG)
         if service is not None:
             for executor in (service.session_executor, service.publisher_executor, service.evidence_executor):
                 executor.shutdown(wait=True, cancel_futures=True)

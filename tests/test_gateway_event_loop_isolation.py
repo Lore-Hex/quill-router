@@ -29,6 +29,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal.gateway import authorize_gateway
@@ -73,7 +74,7 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
     def blocking_get_workspace(self: Any, workspace_id: str) -> Any:
         worker_tid["tid"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=5.0), "worker thread was never released"
+        assert release.wait(timeout=HANG), "worker thread was never released"
         return original_get_workspace(self, workspace_id)
 
     monkeypatch.setattr(InMemoryStore, "get_workspace", blocking_get_workspace)
@@ -102,9 +103,9 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
         assert worker_tid["tid"] != loop_tid
 
         release.set()
-        return await asyncio.wait_for(task, timeout=5.0)
+        return await asyncio.wait_for(task, timeout=HANG)
 
-    result = asyncio.run(asyncio.wait_for(scenario(), timeout=15.0))
+    result = asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
     assert result["data"]["authorization_id"]
 
 

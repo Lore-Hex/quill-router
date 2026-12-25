@@ -45,6 +45,7 @@ import anyio
 import httpx
 import pytest
 
+from tests.patience import HANG
 from tests.route_inventory import effective_routes
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -348,7 +349,7 @@ def test_blocked_broadcast_store_read_does_not_freeze_health(
             # or relying on a race between two short wall-clock deadlines.
             assert observed["thread"] != loop_thread, "Store read ran on the event loop"
             loop.call_soon_threadsafe(started.set)
-            observed["released_while_blocked"] = release.wait(timeout=30.0)
+            observed["released_while_blocked"] = release.wait(timeout=HANG)
             return original(self, workspace_id)
 
         monkeypatch.setattr(InMemoryStore, "list_broadcast_destinations", blocking_list)
@@ -375,13 +376,13 @@ def test_blocked_broadcast_store_read_does_not_freeze_health(
                 release.set()
                 waiting_for_store.cancel()
                 await asyncio.gather(waiting_for_store, return_exceptions=True)
-            response = await asyncio.wait_for(listing, timeout=5.0)
+            response = await asyncio.wait_for(listing, timeout=HANG)
             assert response.status_code == 200, response.text
             assert response.json() == {"data": []}
         assert observed["thread"] != loop_thread, "Store read ran on the event loop"
         assert observed["released_while_blocked"], "/health waited for the Store read"
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
 
 
 _CONCURRENCY_SOURCES = (

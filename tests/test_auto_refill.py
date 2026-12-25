@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services.auto_refill import AutoRefillOutcome, maybe_charge_after_settle
@@ -692,7 +693,7 @@ def test_distinct_overlapping_settlements_send_one_refill(
 
     def create(**params: Any) -> MagicMock:
         entered.set()
-        assert release.wait(10)
+        assert release.wait(HANG)
         return MagicMock(id="pi_once")
 
     def run(key: str) -> AutoRefillOutcome:
@@ -704,11 +705,11 @@ def test_distinct_overlapping_settlements_send_one_refill(
         with ThreadPoolExecutor(max_workers=1) as pool:
             first = pool.submit(run, reservations[0].id)
             try:
-                assert entered.wait(10)
+                assert entered.wait(HANG)
                 assert run(reservations[1].id).reason == "pending"
             finally:
                 release.set()
-            assert first.result(timeout=10).fired
+            assert first.result(timeout=HANG).fired
         stripe_create.assert_called_once()
 
 

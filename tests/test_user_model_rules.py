@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.services.safe_egress import (
     aassert_public_url,
@@ -275,7 +276,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
     release = threading.Event()
 
     def blackholed(*_args: Any, **_kwargs: Any) -> list[Any]:
-        release.wait(5.0)
+        release.wait(HANG)
         return []
 
     monkeypatch.setattr(socket, "getaddrinfo", blackholed)

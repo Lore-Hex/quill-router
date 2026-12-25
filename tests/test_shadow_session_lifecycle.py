@@ -10,6 +10,7 @@ from google.cloud.spanner_v1.services.spanner.pagers import ListSessionsPager
 from google.cloud.spanner_v1.types import ListSessionsRequest, ListSessionsResponse
 from google.cloud.spanner_v1.types import Session as SessionPB
 
+from tests.patience import HANG
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import deterministic_scheduler  # noqa: F401
 from tests.test_async_settle_shadow_sdk_retry import sdk_database
@@ -195,7 +196,7 @@ async def startup_attempt(installed, monkeypatch):
     monkeypatch.setattr(installed, 'retry_pause', pause)
     installed.start()
     try:
-        await asyncio.wait_for(attempted.wait(), 2)
+        await asyncio.wait_for(attempted.wait(), HANG)
     finally:
         installed.task.cancel()
         await asyncio.gather(installed.task, return_exceptions=True)
@@ -404,7 +405,7 @@ def test_unknown_creation_reconciles_before_replacement_and_publishes(inventory,
     state.missing = missing
     # Use the dedicated recovery executor, with no publisher RPC scope.
     with svc.session_executor as recovery:
-        assert recovery.submit(svc.store.prepare_session).result(timeout=5)
+        assert recovery.submit(svc.store.prepare_session).result(timeout=HANG)
     assert manager.ready and not manager.creation_unknown and manager.retired is None
     assert stale not in state.live and not (pending & state.live)
     assert state.creates == 2 and state.deletes == 2 and len(state.listings) == 1
@@ -602,7 +603,7 @@ def test_quarantine_between_readiness_and_checkout(inventory, monkeypatch):
     real_create = db.spanner_api.create_session
     def held_create(**kwargs):
         recovery_entered.set()
-        assert release.wait(3)
+        assert release.wait(HANG)
         return real_create(**kwargs)
     db.spanner_api.create_session = held_create
     checks = 0
@@ -615,9 +616,9 @@ def test_quarantine_between_readiness_and_checkout(inventory, monkeypatch):
             if checks == 2:
                 # The evidence lane fails after readiness was sampled; recovery
                 # acquires the checkout lane before the publisher does.
-                background.submit(failed_read, db, clock).result(timeout=2)
+                background.submit(failed_read, db, clock).result(timeout=HANG)
                 background.submit(manager.prepare, clock.monotonic)
-                assert recovery_entered.wait(2)
+                assert recovery_entered.wait(HANG)
             return sampled
         monkeypatch.setattr(svc.store, 'session_ready', readiness)
         try:

@@ -12,6 +12,7 @@ import anyio.to_thread
 import pytest
 
 from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
+from tests.patience import HANG
 
 
 def test_waits_take_their_own_time_and_no_more(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -55,7 +56,7 @@ def test_the_clock_stands_still_until_a_threads_answer_is_taken(monkeypatch: pyt
         began = loop.time()
         with monkeypatch.context() as patch:
             patch.setattr(loop, "call_soon_threadsafe", slowly)
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(HANG):
                 assert await asyncio.to_thread(lambda: 7) == 7
                 assert await anyio.to_thread.run_sync(lambda: 8) == 8
             assert loop.time() == began

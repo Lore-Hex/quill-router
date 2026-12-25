@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest_httpx import HTTPXMock
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services.trust_release import (
@@ -1023,7 +1024,7 @@ def test_trust_page_fetches_the_plane_records_concurrently(httpx_mock: HTTPXMock
             if len(arrived) == 2:
                 both.set()
             try:
-                await asyncio.wait_for(both.wait(), timeout=3)
+                await asyncio.wait_for(both.wait(), timeout=HANG)
             except TimeoutError:
                 return httpx.Response(503, request=request)
             return httpx.Response(200, request=request, json=body)

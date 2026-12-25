@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from tests.patience import HANG
 from tests.shadow_observation_diagnostics import client_history, status
 from tests.shadow_observation_gate import CommitGate
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
@@ -165,19 +166,19 @@ def test_pending_gate_buffers_request_until_after_client_death(deliver):
             assert not gate.pending.is_set()  # A control frame is not a commit.
             request = frame(1, 4, b"headers")+frame(0, 1, b"commit-request")
             client.sendall(request)
-            assert gate.pending.wait(2)
+            assert gate.pending.wait(HANG)
             assert request in gate.buffer and b"commit-request" not in received
             client.sendall(frame(3, 0, b"cancel"))
         # The client is dead BEFORE the parent chooses drop versus delivery.
         gate.close(deliver=deliver)
-        result.result(timeout=3)
+        result.result(timeout=HANG)
     assert (b"commit-request" in received) == deliver
     assert b"cancel" not in received
 
 
 def test_pending_gate_has_hard_deadline():
     gate = CommitGate("127.0.0.1:1", timeout=.01, listener=SocketPairListener())
-    gate.thread.join(timeout=1)
+    gate.thread.join(timeout=HANG)
     with pytest.raises(AssertionError, match="gate accept deadline"):
         gate.close()
 

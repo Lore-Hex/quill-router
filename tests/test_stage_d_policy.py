@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.stage_d_policy import (
     PolicyWatermark,
@@ -465,7 +466,7 @@ class BlockingVerifier(FakeVerifier):
         super().verify(document, bundle, **kwargs)
         if not self.gate.is_set():
             self.waiting.set()
-        self.gate.wait(30)
+        self.gate.wait(HANG)
 
 
 def _served_resolver(urls: list[str], watermark: PolicyWatermark,
@@ -557,14 +558,14 @@ def test_a_release_host_that_never_finishes_fails_the_refresh_within_its_timeout
         assert [record.getMessage() for record in caplog.records] == [
             "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
         assert resolver.current_policy() is verified and watermark.highest == 1200
-        assert resolver._refresh_lock.acquire(timeout=1)
+        assert resolver._refresh_lock.acquire(timeout=HANG)
         resolver._refresh_lock.release()
     finally:
         release_host.end_drips()
     # Positive control: once the host stops, the next refresh accepts the new policy.
     release_host.mode = "ok"
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
     assert resolver.refresh() is True
     assert resolver.current_policy().sequence == 1201  # type: ignore[union-attr]
@@ -603,7 +604,7 @@ def test_a_primary_that_never_finishes_falls_back_within_one_refresh(
     finally:
         primary.end_drips()
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
 
 
@@ -661,7 +662,7 @@ def test_a_verification_that_hangs_fails_the_refresh_and_its_late_result_is_disc
     # The abandoned verification completes with a valid newer policy: it
     # changes nothing, neither the policy nor the watermark.
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive() and len(verifier.calls) == 2
     assert resolver.current_policy() is verified and watermark.highest == 1200
     # Positive control: the next refresh accepts it.
@@ -712,7 +713,7 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
         assert len(join.timeouts) == 1
     finally:
         verifier.gate.set()
-    abandoned.join(10)
+    abandoned.join(HANG)
     assert not abandoned.is_alive()
     messages = [record.getMessage() for record in caplog.records]
     assert messages.count("stage_d.policy_refresh_failed error_class=PreviousFetchRunning") == 1
@@ -722,5 +723,5 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
     assert release_host.requests == requests + 2
     latest = _network_thread(resolver)
     assert latest is not abandoned
-    latest.join(10)
+    latest.join(HANG)
     assert not latest.is_alive()

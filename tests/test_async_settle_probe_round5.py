@@ -13,6 +13,7 @@ import pytest
 
 from scripts import provision_async_settle_shadow_probe_workspace as p
 from scripts.async_settle.probe_cohort_check import check
+from tests.patience import HANG
 from tests.test_async_settle_probe_round3 import (
     assert_probe_references_isolated,
     assert_request_import_graph_isolated,
@@ -304,10 +305,10 @@ def test_concurrent_apply_reconciles_created_key(race, tmp_path, monkeypatch, ty
     created = []
 
     def interleave(self, **kwargs):
-        barrier.wait(timeout=30)  # Both callers passed the pre-create lookup.
+        barrier.wait(timeout=HANG)  # Both callers passed the pre-create lookup.
         result = original(self, **kwargs)
         created.append(result[1])
-        barrier.wait(timeout=30)  # Both writes committed before either reread.
+        barrier.wait(timeout=HANG)  # Both writes committed before either reread.
         return result
 
     with monkeypatch.context() as patch:
@@ -599,9 +600,9 @@ def test_stale_concurrent_success_is_rejected_by_validation(tmp_path, monkeypatc
     original = InMemoryStore.create_api_key
 
     def interleave(self, **kwargs):
-        barrier.wait(timeout=30)  # Both callers passed the pre-create lookup.
+        barrier.wait(timeout=HANG)  # Both callers passed the pre-create lookup.
         if thread.index:
-            assert first_returned.wait(30)  # Hold the second write until the first returned.
+            assert first_returned.wait(HANG)  # Hold the second write until the first returned.
         return original(self, **kwargs)
 
     with monkeypatch.context() as patch:

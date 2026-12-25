@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -783,7 +785,7 @@ exit 0
         capture_output=True,
         text=True,
         env=env,
-        timeout=20,
+        timeout=HANG,
     )
     return run, call_log.read_text().splitlines()
 
@@ -1030,7 +1032,7 @@ esac
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG,
     )
 
     assert resolved.returncode == 0, resolved.stderr
@@ -1050,7 +1052,7 @@ esac
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG,
     )
 
     assert unresolved.returncode == 0, unresolved.stderr
@@ -1070,7 +1072,7 @@ def _resolve_probe_tag(service_document: dict[str, object]) -> subprocess.Comple
         capture_output=True,
         text=True,
         env={**os.environ, "PROBE_SERVICE_JSON": json.dumps(service_document)},
-        timeout=10,
+        timeout=HANG,
     )
 
 

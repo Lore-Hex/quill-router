@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 
 from tests.async_settle_startup_clock import StartupClock
+from tests.patience import HANG
 from tests.test_async_settle_shadow_cohort import config
 from tests.test_async_settle_shadow_startup_harness import descriptor, fake_harness
 from trusted_router.services import async_settle_shadow_startup_harness as h
@@ -21,7 +22,7 @@ from trusted_router.services import async_settle_shadow_startup_harness as h
 
 def child(code):
     result = subprocess.run([sys.executable, "-c", code], close_fds=True,  # noqa: S603 - fixed local child
-        capture_output=True, text=True, timeout=45)
+        capture_output=True, text=True, timeout=HANG)
     assert result.returncode == 0, result.stderr
 
 
@@ -135,7 +136,7 @@ async def test_client_setup_keeps_listener_available(monkeypatch, setup):
     def stalled(*args, **kwargs):
         worker_ids.append(threading.get_ident())
         entered.set()
-        assert release.wait(30), "listener did not answer while setup was blocked"
+        assert release.wait(HANG), "listener did not answer while setup was blocked"
         raise ValueError("unfinished setup")
     async def begin():
         with pytest.raises(ValueError, match="unfinished setup"):
@@ -174,7 +175,7 @@ async def test_whole_setup_deadline_and_single_worker(monkeypatch):
     def stalled(*args):
         entered.set()
         try:
-            assert release.wait(30), "setup deadline did not fire"
+            assert release.wait(HANG), "setup deadline did not fire"
             raise ValueError("unfinished target")
         finally:
             finished.set()
@@ -296,6 +297,6 @@ def test_deferred_input_carries_capability_bit(monkeypatch, headers, capable):
         assert startup.attempt_count == int(capable)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)

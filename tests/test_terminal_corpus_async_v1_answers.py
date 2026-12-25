@@ -21,6 +21,7 @@ from typing import Any, Literal
 import pytest
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from tests.patience import HANG
 from tests.settle_budget_clock import HandoffBudgetClock
 from tests.terminal_corpus import async_v1, async_v1_answers, async_v1_refused
 from tests.terminal_corpus._async_v1_test_helpers import (
@@ -3412,7 +3413,7 @@ def test_copied_context_abuse_demotion_before_first_money_commit_stays_unowned(
                 ctx = contextvars.copy_context() if use_copied_context else contextvars.Context()
                 t = threading.Thread(target=ctx.run, args=(_demote,))
                 t.start()
-                t.join(timeout=10)
+                t.join(timeout=HANG)
                 assert not t.is_alive() and not errors, errors
             return orig_try_commit(txn)
 
@@ -4160,7 +4161,7 @@ def test_unrecognized_callbacks_fail_loudly_while_declared_independent_pass(
         copied_ctx = contextvars.copy_context()
         t = threading.Thread(target=copied_ctx.run, args=(lambda: other_thread_copied.append(async_v1_answers._is_independent_transaction()),))
         t.start()
-        t.join(timeout=10)
+        t.join(timeout=HANG)
         assert not t.is_alive()
     assert same_thread_empty == [False] and other_thread_copied == [False]
     assert async_v1_answers._is_independent_transaction() is False
@@ -6062,7 +6063,7 @@ def test_nits_legacy_retry_return_contract_and_wrapper_attribution(monkeypatch: 
         ctx_copy = contextvars.copy_context()
         t = threading.Thread(target=lambda: child_seen.append(ctx_copy.run(async_v1_answers._REQUEST_HANDLER.get)))
         t.start()
-        t.join(timeout=5)
+        t.join(timeout=HANG)
         assert child_seen == [False]
 
 
@@ -6118,7 +6119,7 @@ def test_separate_request_accounting_transaction_rejected(monkeypatch: pytest.Mo
 
                 t = threading.Thread(target=_runner)
                 t.start()
-                t.join(timeout=5)
+                t.join(timeout=HANG)
                 assert not err, err[0]
             elif mode == "worker_actor":
                 with async_v1_answers._booking_actor("worker"):

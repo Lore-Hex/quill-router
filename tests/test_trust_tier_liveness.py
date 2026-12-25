@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router import trust_owner_budget, trust_tier_cli
 
 NOW = datetime(2026, 9, 11, 21, tzinfo=UTC)
@@ -188,12 +189,12 @@ def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.Monk
         def replicate_workspace_trust_reconciled_through(self, workspace_id: str, *_args: Any, **_kwargs: Any):
             if workspace_id == "ws-0":
                 blocked.set()
-                release.wait(10)
+                release.wait(HANG)
             return None
 
         def recompute_workspace_trust_tier(self, workspace_id: str, **kwargs: Any) -> int:
             if workspace_id == "ws-1":
-                assert blocked.wait(5)
+                assert blocked.wait(HANG)
                 raise WorkerStopped()
             return super().recompute_workspace_trust_tier(workspace_id, **kwargs)
 
@@ -210,7 +211,7 @@ def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.Monk
     release.set()
     for thread in threading.enumerate():
         if thread.name.startswith("trust-tier"):
-            thread.join(5)
+            thread.join(HANG)
     # Released after the stop, ws-0 wrote nothing.
     assert "ws-0" not in store.calls
 

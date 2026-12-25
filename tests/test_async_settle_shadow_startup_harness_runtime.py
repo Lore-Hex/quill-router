@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -46,7 +47,7 @@ def test_authorize_http_readiness_and_noncohort_unchanged(monkeypatch, ready, me
             assert not events and values == before
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 def test_attempt_uses_native_start_and_exact_closed_page(monkeypatch):
@@ -76,7 +77,7 @@ def test_attempt_uses_native_start_and_exact_closed_page(monkeypatch):
         assert value['receipt']['sequence'] == int(pages[0].value()['events'][0]['seq'])
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('application_reference', ['instance', 'import', 'factory'])
@@ -231,7 +232,7 @@ async def test_real_runtime_attempt_result_and_acknowledged_page(monkeypatch, ou
         assert b'request-value-never-retained' not in b''.join(lines)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         stop_service(svc)
 
 
@@ -344,7 +345,7 @@ async def test_attempt_start_without_result_is_counted(monkeypatch):
         assert not h.attempts and not lines
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         stop_service(svc)
 
 
@@ -369,7 +370,7 @@ async def test_bound_slow_read_keeps_listener_available(monkeypatch):
     read = svc.store.read
     def delayed(*args):
         entered.set()
-        assert release.wait(30), "listener did not answer before releasing the read"
+        assert release.wait(HANG), "listener did not answer before releasing the read"
         return read(*args)
     monkeypatch.setattr(svc.store, 'read', delayed)
     operation = dependency_operations(svc, m)
@@ -450,7 +451,7 @@ async def test_request_cannot_choose_bound_dependency(monkeypatch):
         assert b'request-selected' not in b''.join(lines)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         stop_service(svc)
 
 
@@ -530,7 +531,7 @@ async def test_busy_attempt_recorder_preserves_admission(monkeypatch):
         assert not svc.port.lost.is_set() and not lines
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         stop_service(svc)
 
 
@@ -587,7 +588,7 @@ class RegionalEnclave:
         except OSError:
             pass
         self.client_socket.close()
-        self.thread.join(4)
+        self.thread.join(HANG)
         self.server_socket.close()
 
 

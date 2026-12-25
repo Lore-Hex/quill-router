@@ -28,6 +28,7 @@ from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction.ledger as ledger_mod
 from tests.conformance.spanner_ddl import DDL as SPANNER_DDL
+from tests.patience import HANG
 from tests.test_token_auction_book import assert_book_invariants
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_errors import StoreConflict, StoreUnavailable
@@ -1428,7 +1429,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
                 limit=limit, order_id=order_id, after_outbox_id=after_outbox_id
             )
             fetched_pending.set()
-            assert allow_continue.wait(timeout=30.0)
+            assert allow_continue.wait(timeout=HANG)
             return rows
 
         def get_order(self, order_id: str) -> Order | None:
@@ -1463,7 +1464,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
     thread_b = threading.Thread(target=run_b)
     thread_b.start()
     try:
-        assert fetched_pending.wait(timeout=30.0)
+        assert fetched_pending.wait(timeout=HANG)
         # Worker A refuses the hold and finishes its release while B holds the stale pending list.
         rep_a = worker_a.drain()
         assert rep_a == DrainReport(
@@ -1475,7 +1476,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
         fake.calls.clear()
     finally:
         allow_continue.set()
-        thread_b.join(timeout=30.0)
+        thread_b.join(timeout=HANG)
         pool2.close()
 
     assert not thread_b.is_alive()
@@ -3713,7 +3714,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
             remember_refusal: bool = False,
         ) -> str:
             entered_a.set()
-            assert allow_a.wait(timeout=30.0), "timed out waiting to release worker A"
+            assert allow_a.wait(timeout=HANG), "timed out waiting to release worker A"
             return self._inner.debit_workspace_guarded(
                 workspace_id,
                 amount_microdollars,
@@ -3746,7 +3747,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
     thread_a = threading.Thread(target=run_a)
     thread_a.start()
     try:
-        assert entered_a.wait(timeout=30.0), "worker A never entered debit_workspace_guarded"
+        assert entered_a.wait(timeout=HANG), "worker A never entered debit_workspace_guarded"
 
         rep_b = worker_b.drain()
         assert rep_b == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
@@ -3757,7 +3758,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
         assert store.credit_workspace_once(ws_buyer, 5_000, "topup-t1") is True
     finally:
         allow_a.set()
-        thread_a.join(timeout=30.0)
+        thread_a.join(timeout=HANG)
         pool_a.close()
         pool_b.close()
 
@@ -3823,7 +3824,7 @@ def test_t2_concurrent_hold_accepted_then_replay_duplicate_no_conflict(env: Ledg
             seen_results.append(res)
             if self._pause:
                 debited_a.set()
-                assert allow_a_record.wait(timeout=30.0), "timed out waiting to resume worker A"
+                assert allow_a_record.wait(timeout=HANG), "timed out waiting to resume worker A"
             return res
 
         def credit_workspace_once(
@@ -3852,12 +3853,12 @@ def test_t2_concurrent_hold_accepted_then_replay_duplicate_no_conflict(env: Ledg
     thread_a = threading.Thread(target=run_a)
     thread_a.start()
     try:
-        assert debited_a.wait(timeout=30.0), "worker A never completed debit"
+        assert debited_a.wait(timeout=HANG), "worker A never completed debit"
         rep_b = worker_b.drain()
         assert rep_b == DrainReport(hold=KindReport(applied=1))
     finally:
         allow_a_record.set()
-        thread_a.join(timeout=30.0)
+        thread_a.join(timeout=HANG)
         pool_a.close()
         pool_b.close()
 
@@ -6850,7 +6851,7 @@ def test_t3_two_workers_drain_whole_order_lives_concurrently(env: LedgerEnv) -> 
     all_reports: list[DrainReport] = []
 
     def drain_pair() -> None:
-        barrier = threading.Barrier(2, timeout=30.0)
+        barrier = threading.Barrier(2, timeout=HANG)
         results: list[DrainReport] = []
         errors: list[BaseException] = []
         lock = threading.Lock()
@@ -6870,8 +6871,8 @@ def test_t3_two_workers_drain_whole_order_lives_concurrently(env: LedgerEnv) -> 
         t2 = threading.Thread(target=run_worker, args=(pool_b,))
         t1.start()
         t2.start()
-        t1.join(timeout=30.0)
-        t2.join(timeout=30.0)
+        t1.join(timeout=HANG)
+        t2.join(timeout=HANG)
         assert not t1.is_alive() and not t2.is_alive()
         assert not errors, f"concurrent drain raised: {errors!r}"
         assert len(results) == 2
@@ -7129,8 +7130,8 @@ def _run_forced_overlap_pair(
     t_a.start()
     t_b.start()
     try:
-        assert arrived_a.wait(timeout=30.0), "worker A never reached the ledger gate"
-        assert arrived_b.wait(timeout=30.0), "worker B never reached the ledger gate"
+        assert arrived_a.wait(timeout=HANG), "worker A never reached the ledger gate"
+        assert arrived_b.wait(timeout=HANG), "worker B never reached the ledger gate"
         with lock:
             arrived_workers = sorted(reached_gate)
             early_errors = list(errors)
@@ -7147,8 +7148,8 @@ def _run_forced_overlap_pair(
         assert mid_row.applied_at is None
     finally:
         release_both.set()
-        t_a.join(timeout=30.0)
-        t_b.join(timeout=30.0)
+        t_a.join(timeout=HANG)
+        t_b.join(timeout=HANG)
         pool_a.close()
         pool_b.close()
 

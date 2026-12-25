@@ -35,6 +35,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from google.api_core.exceptions import Aborted
 
+from tests.patience import HANG
 from tests.shadow_health_cold_start_simulation import (
     PUBLISH_COMMIT_SECONDS,
     START,
@@ -576,7 +577,7 @@ class HostProbe:
     def stop(self):
         """Its wakes; it is stopped and reaped whatever happens."""
         try:
-            out, _ = self.process.communicate(timeout=30)
+            out, _ = self.process.communicate(timeout=HANG)
         finally:
             self.close()
         return ast.literal_eval(out)
@@ -927,7 +928,7 @@ class WakeLog(list):
 
 async def recorded(wakes, instant):
     """Wait until a probe has recorded a wake at or after ``instant``, under a hang guard."""
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(HANG):
         while not any(woke >= instant for woke, _ in list(wakes)):
             await asyncio.sleep(.005)
 
@@ -956,11 +957,11 @@ async def test_stall_probe_threads_on_the_real_host():
     watch.wakes["thread"] = WakeLog(on_thread_wake)
     watch.start()
     try:
-        async with asyncio.timeout(30):  # Hang guard.
+        async with asyncio.timeout(HANG):  # Hang guard.
             while not (sampling.is_set() and watch.wakes["loop"]):
                 await asyncio.sleep(.005)
         blocked_at[0] = time.monotonic()
-        assert unblock.wait(30), "the thread probe stopped while the loop thread was blocked"
+        assert unblock.wait(HANG), "the thread probe stopped while the loop thread was blocked"
         unblocked_at = time.monotonic()
         await recorded(watch.wakes["loop"], unblocked_at)
         held_from = time.monotonic()
@@ -1248,7 +1249,7 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         try:
             if svc.publisher_job is not None:
                 # A hang guard, not a latency bound: the job ends with its cycle.
-                await asyncio.wait_for(svc.publisher_job, 30)
+                await asyncio.wait_for(svc.publisher_job, HANG)
         finally:
             try:
                 for executor in (svc.publisher_executor, svc.evidence_executor, svc.session_executor):

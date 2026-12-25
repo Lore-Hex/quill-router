@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -185,7 +186,7 @@ def test_submit_does_not_wait_for_worker_io():
     dispatcher = shadow.Dispatcher(store, "p")
     dispatcher.start()
     try:
-        assert entered.wait(2)
+        assert entered.wait(HANG)
         start = time.monotonic()
         dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
         assert time.monotonic() - start < 0.1
@@ -1484,7 +1485,7 @@ def test_continuation_claim_is_atomic():
     capability = shadow.Continuation(observation)
     barrier = threading.Barrier(8)
     def claim():
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=HANG)
         return capability.claim()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: claim(), range(8)))

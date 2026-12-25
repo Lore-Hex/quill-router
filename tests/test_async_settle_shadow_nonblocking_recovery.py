@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
@@ -60,7 +61,7 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
                 future = pool.submit(shell.release, 128 * 1024)
-                assert probe.collided.wait(2)
+                assert probe.collided.wait(HANG)
                 # Evaluate while held, but always unlock before joining the
                 # executor so the round-1 blocking implementation fails cleanly.
                 returned = threading.Event()
@@ -72,7 +73,7 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
                     # the guard, must apply the entire refund before its check.
                     assert shell.admit(128 * 1024) is None
                     assert not shell.refunds
-            future.result(timeout=2)
+            future.result(timeout=HANG)
         assert nonblocking, 'refund waited on the request path'
         assert (shell.pending, shell.queued_bytes) == (1, 256 * 1024)
         shell.release(128 * 1024)
@@ -80,7 +81,7 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
     finally:
         shell.guard = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 class PortCollision:
@@ -194,7 +195,7 @@ def test_port_wait_is_explicit_and_bounded(worker):
             return result, time.perf_counter()-started
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
-                result, elapsed = pool.submit(call).result(timeout=1)
+                result, elapsed = pool.submit(call).result(timeout=HANG)
                 assert result is None  # Still held: timeout never invents a receipt.
         assert elapsed < .75
         if worker:
@@ -207,7 +208,7 @@ def test_port_wait_is_explicit_and_bounded(worker):
     finally:
         service.lock = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('replay', [False, True])
@@ -350,4 +351,4 @@ def test_worker_authorize_recovery_cannot_bypass_receipt_validation(failure):
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)

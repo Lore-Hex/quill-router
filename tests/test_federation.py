@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.patience import HANG
 from trusted_router.services.federation import (
     BREAKER_THRESHOLD,
     FederationClient,
@@ -137,7 +138,7 @@ class TestSingleFlight:
 
         def handler(_r: httpx.Request) -> httpx.Response:
             calls["n"] += 1
-            gate.wait(timeout=2)
+            gate.wait(timeout=HANG)
             return httpx.Response(200, json={"data": RECORD})
 
         client = _client(handler)
@@ -146,7 +147,7 @@ class TestSingleFlight:
             t.start()
         gate.set()
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=HANG)
 
         assert calls["n"] <= 2, f"expected single-flight, got {calls['n']} calls"
 

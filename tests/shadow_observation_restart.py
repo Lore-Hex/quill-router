@@ -26,6 +26,8 @@ from shadow_observation_fixtures import (  # noqa: E402
     saturate,
 )
 
+from tests.patience import HANG
+
 
 def transport_boundary(store, boundary, landed_commit):
     """Real gRPC request/response, held inside transport before SDK sees success."""
@@ -153,7 +155,7 @@ async def run():
         svc.next_flush = float("inf")
         if point == "full_queues":
             retained = saturate(svc, stamp)
-            svc.publisher_executor.submit(lambda: threading.Event().wait(25))
+            svc.publisher_executor.submit(lambda: threading.Event().wait(HANG))
             svc.submit_publisher(stamp//2_000_000, stamp)
             pages = svc.journal.freeze(day)
             svc.journal.checkpoint(day)
@@ -249,7 +251,7 @@ async def run():
         else:
             svc.close_task = asyncio.create_task(svc.close())
         try:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(HANG):
                 while not host_called:
                     for job in (svc.flush_job, svc.close_task):
                         if job is not None and job.done() and not boundary_seen.is_set():

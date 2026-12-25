@@ -28,6 +28,7 @@ from psycopg import errors, sql
 from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 import trusted_router.token_auction.views as views_mod
+from tests.patience import HANG
 from trusted_router.token_auction.book import (
     MAX_IDENTIFIER_BYTES,
     AuctionBook,
@@ -1138,7 +1139,7 @@ def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None
 
     pool = env.make_pool(max_size=1, timeout=0.15)
     try:
-        pool.wait(timeout=10.0)
+        pool.wait(timeout=HANG)
         views = AuctionViews(pool)
 
         with pool.connection(timeout=10.0):
@@ -1171,7 +1172,7 @@ def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None
         open=True,
     )
     try:
-        queue_pool.wait(timeout=10.0)
+        queue_pool.wait(timeout=HANG)
         queue_views = AuctionViews(queue_pool)
         waiter_got_a_connection = threading.Event()
 
@@ -1192,7 +1193,7 @@ def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None
                     case.call(queue_views)
                 assert isinstance(exc_info.value.__cause__, TooManyRequests), case.label
             assert not waiter_got_a_connection.is_set()
-        waiter.join(timeout=30.0)
+        waiter.join(timeout=HANG)
         assert waiter_got_a_connection.is_set()
         assert [g.grade for g in queue_views.list_grades()] == ["pro"]
     finally:
@@ -1216,7 +1217,7 @@ def test_read_tx_enforces_statement_timeout_and_leaves_pool_usable(env: ViewsEnv
     env.book.add_grade("pro")
     pool = env.make_pool(max_size=1)
     try:
-        pool.wait(timeout=10.0)
+        pool.wait(timeout=HANG)
         with pool.connection() as conn, conn.transaction():
             conn.execute("SET statement_timeout = '12345ms'")
             pid_row = conn.execute("SELECT pg_backend_pid()").fetchone()
@@ -3426,7 +3427,7 @@ def test_all_views_return_without_waiting_under_for_update_locks(env: ViewsEnv) 
     # wait fails immediately with LockNotAvailable regardless of machine load.
     views_pool = env.make_pool(max_size=1)
     try:
-        views_pool.wait(timeout=10.0)
+        views_pool.wait(timeout=HANG)
         with views_pool.connection() as conn, conn.transaction():
             conn.execute("SET lock_timeout = '50ms'")
             assert conn.execute("SHOW lock_timeout").fetchone() == ("50ms",)

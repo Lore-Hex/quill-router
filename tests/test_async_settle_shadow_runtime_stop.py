@@ -9,6 +9,7 @@ import pytest
 from google.api_core.exceptions import Aborted, Cancelled, DeadlineExceeded
 
 from scripts.async_settle.shadow_v2_stop import execute
+from tests.patience import HANG
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_expiry import owner, pins
 from trusted_router import async_settle_shadow_lifecycle as lifecycle
@@ -248,7 +249,7 @@ def test_create_app_and_cohort_gate_are_dormant_with_marker(monkeypatch):
     finally:
         if "app" in locals():
             app.state.async_settle_shadow_cohort.close()
-            app.state.async_settle_shadow_cohort.worker.join(timeout=1)
+            app.state.async_settle_shadow_cohort.worker.join(timeout=HANG)
             assert not app.state.async_settle_shadow_cohort.worker.is_alive()
         cleanup(svc)
 

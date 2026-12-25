@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from scripts import prod_rerank_probe as probe
+from tests.patience import HANG
 
 KEY = "private-key-value"
 
@@ -190,7 +191,7 @@ class _Origin:
     def __exit__(self, *exc):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=5)
+        self.thread.join(timeout=HANG)
 
 
 def _json(body, status=200):

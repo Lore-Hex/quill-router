@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
 from tests.test_gateway_lb_terraform import (
     GATEWAY_GROUPS,
     GATEWAY_LB,
@@ -754,7 +755,7 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=HANG,
             check=False,
         )
         made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
