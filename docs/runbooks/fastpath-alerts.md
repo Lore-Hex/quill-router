@@ -976,8 +976,12 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 
 ## Refilling a lease that stopped at a gap
 
-A stopped lease stays reserved until it is refilled. Nothing is lost by
-waiting, up to a month after its grant, so take the time to look first.
+A stopped lease stays reserved until it is refilled, and nothing of it is
+booked, reaped or released meanwhile. Refill it within the day all the same.
+What a refill needs ages with the lease: it takes none whose archive's lag was
+sampled 30 days and 23 hours after the grant or later, and step 4 asks for logs
+back to the grant, some of which are kept for 30 days. The lease's row, in step
+5, has `granted_at`.
 `fastpathctl refill` reads the lease's records from the settle log's archive,
 applies them by the auditor's own rules, and stores the lease's end
 (`docs/design/fast-admission-and-batched-settlement.md`, section 4.8). The
@@ -985,9 +989,8 @@ auditors then close the lease as any other.
 
 An auditor also stops a lease that was granted 25 days ago or more and has no
 end stored, or that has no `granted_at`, though no record need be missing: the
-gap is then the number after the last one applied. Do not wait with such a
-lease. A refill takes none whose archive was read more than 31 days less an hour
-after the grant, and one of its questions is answered by logs of 30 days.
+gap is then the number after the last one applied. The alert is the same, and
+such a lease has at most some days left.
 
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
@@ -1107,7 +1110,7 @@ nodes run.
    there is nothing to refill:
 
    ```bash
-   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT state, gap_seq, applied_seq, boundary_seq FROM tr_lease WHERE workspace_id='WORKSPACE' AND lease_id='LEASE'"
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease WHERE workspace_id='WORKSPACE' AND lease_id='LEASE'"
    ```
 6. Wait until `status WORKSPACE` counts no open and no draining lease, and run
    `audit WORKSPACE`. Turn the workspace on again only when that exits 0.

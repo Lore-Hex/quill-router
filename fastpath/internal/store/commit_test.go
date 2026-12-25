@@ -572,6 +572,9 @@ type fakeTxState struct {
 	counts    fakeDMLCounts
 }
 
+// fakeAgeNow is the time that a fakeCommitDB answers for a lease's age.
+var fakeAgeNow = time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+
 type fakeCommitDB struct {
 	mu                sync.Mutex
 	fake              *storetest.FakeSpanner
@@ -851,7 +854,7 @@ func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream 
 	switch {
 	case strings.Contains(sql, "SELECT COALESCE(@age_now, CURRENT_TIMESTAMP())"):
 		fields = []*sppb.StructType_Field{storetest.Field("now", sppb.TypeCode_TIMESTAMP)}
-		rows = append(rows, []*structpb.Value{storetest.TimeVal(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))})
+		rows = append(rows, []*structpb.Value{storetest.TimeVal(fakeAgeNow)})
 	case strings.Contains(sql, "FROM tr_lease_donor"):
 		withConsumed := strings.Contains(sql, "consumed")
 		fields = []*sppb.StructType_Field{
@@ -1266,6 +1269,49 @@ func TestSaturatingArithmeticAndEstimatorExamples(t *testing.T) {
 	}
 	if MoneyWriteBytes(ref, true, math.MaxInt) != math.MaxInt || MoneyWriteMutations(true, math.MaxInt) != math.MaxInt {
 		t.Fatal("MoneyWrite* did not saturate on MaxInt returnOps")
+	}
+}
+
+// TestALeasesAgeIsJudgedByTheDatabasesClock: a store outside tests sends no
+// time of its own, and a commit takes the age from the time that it is answered.
+func TestALeasesAgeIsJudgedByTheDatabasesClock(t *testing.T) {
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now := s.ageNowParam(); now.Valid {
+		t.Fatalf("the store sends its own time, %v", now)
+	}
+	for name, tc := range map[string]struct {
+		over    time.Duration
+		refused Refusal
+	}{
+		"a microsecond too young": {time.Microsecond, ""},
+		"old enough":              {0, RefusedTooOld},
+	} {
+		fake.Reset()
+		ref := LeaseRef{Workspace: "ws-clock", LeaseID: "lease-clock"}
+		db.addLease(ref, "open", []int64{0}, 100, 0).lease.grantedAt =
+			spanner.NullTime{Time: fakeAgeNow.Add(-MaxLeaseAge + tc.over), Valid: true}
+		got, _, err := s.Commit(context.Background(), []CommitRequest{{Ref: ref, AppliedSeq: 1}})
+		if err != nil || len(got) != 1 || got[0].Refused != tc.refused {
+			t.Fatalf("%s: %+v %v, want refused %q", name, got, err, tc.refused)
+		}
+		asked := 0
+		for _, q := range fake.StreamingSQLs() {
+			if value, ok := q.GetParams().GetFields()["age_now"]; ok {
+				asked++
+				if _, null := value.GetKind().(*structpb.Value_NullValue); !null ||
+					q.GetParamTypes()["age_now"].GetCode() != sppb.TypeCode_TIMESTAMP {
+					t.Fatalf("%s: asked for the time with %v of type %v", name, value, q.GetParamTypes()["age_now"])
+				}
+			}
+		}
+		if asked != 1 {
+			t.Fatalf("%s: asked for the time %d times, want once", name, asked)
+		}
 	}
 }
 

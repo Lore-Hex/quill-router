@@ -10683,11 +10683,23 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			rt1, _, _ := newOfflineRuntime(t, ms, clk)
 			rt2, alerts2, alerts2Mu := newOfflineRuntime(t, ms, clk)
 			rt3, alerts3, alerts3Mu := newOfflineRuntime(t, ms, clk)
+			// A delivery is let go only once the gap is stored and its member has
+			// raised the alert.
+			watch := func(d *fakeDelivery, alerts *[]alertEntry, mu *sync.Mutex) {
+				d.onAck = func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if snap, _, _, _ := ms.snapshot(r); !snap.GapSeq.Valid || len(*alerts) != 1 {
+						t.Errorf("acknowledged with the gap %v and the alerts %v", snap.GapSeq, *alerts)
+					}
+				}
+			}
 
 			// Member 2 loads the lease before member 1 stops it.
 			r1 := settle(1, "a1", 20, 0)
 			r1.Lease = r.LeaseID
 			d2Rec := on(t, r, r1)
+			watch(d2Rec, alerts2, alerts2Mu)
 			handleAll(rt2, d2Rec)
 
 			// Member 1 stops the lease for age.
@@ -10722,6 +10734,8 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			tk := tick(10, fence.Add(3*time.Second))
 			tk.Lease = r.LeaseID
 			d3Tick := on(t, r, tk)
+			watch(d3Rec, alerts3, alerts3Mu)
+			watch(d3Tick, alerts3, alerts3Mu)
 			handleAll(rt3, d3Rec, d3Tick)
 			round(rt3)
 			if len(ms.getCommits()) != commitsBefore || ms.getStopForAgeCalls() != 1 || ms.reapCalls != 0 || ms.closeCalls != 0 {
