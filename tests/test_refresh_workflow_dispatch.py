@@ -160,7 +160,7 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before, after = script[start:end], 'if [ "${push_try}" -ge 4 ]'
     elif guard == "accept_red_main":
         # Build on main whatever its own CI concluded.
-        before = 'if [ "${parent_ci}" != green ]; then'
+        before = 'if [ "${parent_ci}" != green ] && [ "${parent_ci}" != pending ]; then'
         after = "if false; then"
     elif guard == "accept_parser":
         # Accept a snapshot that changes a self-healed parser.
@@ -2688,7 +2688,7 @@ def test_price_refresh_checks_exact_branch_sha_before_advancing_main() -> None:
         < rounds.index(exact_guard) < rounds.index('publish_snapshot "Exact snapshot CI passed"') \
         < rounds.index('if ! accept_check "${main_sha}"; then') \
         < rounds.index('parent_ci=$(main_ci_state "${main_sha}")') \
-        < rounds.index('if [ "${parent_ci}" != green ]; then') \
+        < rounds.index('if [ "${parent_ci}" != green ] && [ "${parent_ci}" != pending ]; then') \
         < rounds.index("publish_snapshot \"Snapshot CI passed on")
     assert deploy_dispatch in workflow
     assert workflow.index(main_push) < workflow.index(deploy_dispatch)
@@ -3085,20 +3085,22 @@ def test_snapshot_ci_failure_after_a_kept_run_still_withholds(publication_repo: 
     assert not any(call[0] == "api" for call in publication_repo.calls)
 
 
-def test_pending_main_can_finish_without_another_snapshot_round(publication_repo: PublicationRepo) -> None:
-    main_ci = [{"status": "completed", "conclusion": "success", "event": "workflow_dispatch"},
+@pytest.mark.parametrize("status", ["queued", "pending", "in_progress"])
+def test_a_main_still_in_ci_needs_no_other_snapshot_round(publication_repo: PublicationRepo, status: str) -> None:
+    # Only the newest run counts, and one that has not failed is enough: the
+    # accepted SHA's own run waits for it (base-ci) before anything deploys.
+    main_ci = [{"status": status, "conclusion": None, "event": "push"},
                {"status": "completed", "conclusion": "failure", "event": "push"}]
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci,
-                                  main_ci_fault="pending_once")
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci)
     assert_snapshot_accepted(publication_repo, result)
-    assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending", "green"]
+    assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending"]
+    assert "(CI pending)" in result.stdout
 
 
 @pytest.mark.parametrize("main_ci, fault", [
     ([], None),
     ([{"status": "completed", "conclusion": "success", "event": "pull_request"}], None),
-    ([{"status": "in_progress", "conclusion": None, "event": "push"}], None),
-    ([{"status": "completed", "conclusion": "failure", "event": "push"}], "pending_once"),
+    ([{"status": "in_progress", "conclusion": None, "event": "pull_request"}], None),
     ([{"status": "completed", "conclusion": "failure", "event": "workflow_dispatch"},
       {"status": "completed", "conclusion": "success", "event": "push"}], None),
     ([{"status": "completed", "conclusion": "failure", "event": "push"}], None),
@@ -3115,8 +3117,6 @@ def test_a_red_or_unknown_main_takes_the_exact_sha_path(
     assert_snapshot_published(publication_repo, result, rounds=2)
     assert_carried_onto(publication_repo, (publication_repo.root / "main-moved").read_text().strip())
     assert "not accepting ci run 1234" in result.stdout
-    if main_ci and main_ci[0]["status"] == "in_progress":
-        assert result.stdout.count("waiting for main ") == 4
 
 
 def test_accepting_a_red_main_is_detected(publication_repo: PublicationRepo) -> None:
