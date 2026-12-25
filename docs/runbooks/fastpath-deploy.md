@@ -1647,10 +1647,10 @@ nonzero exit of any read below is a failed read and must not be treated as whole
 
 What the nodes said, from twelve minutes before the day to twelve after it, since
 a difference within ten minutes of either end is of the day and a node writes its
-totals once a minute: each node's totals since its process started (`fastpath
-edge settles total:`), the line of each settle that was counted apart or that
-differs, and that of each end of the node's routing snapshot, each line carrying
-its node's name first and its log timestamp second:
+totals once a minute: each node's totals since its process started (`fastpath edge
+settles total:`), the line of each end of its routing snapshot, and
+the line of each settle that was counted apart or that differs, each with its
+node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
@@ -1789,11 +1789,12 @@ To stop routing settles through the edge at any point:
 
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
-   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
-   deploy through `.github/workflows/deploy-production.yml`. If its billing gate
-   (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
-   edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
-   the edge, and one that it had won is won for Python's retry too.
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and in
+   `tests/test_fastpath_lists.py`, both in one change ("To stop" of "Answering
+   settles"), and deploy through `.github/workflows/deploy-production.yml`. If
+   its billing gate (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a
+   5xx of the edge's own, do 2 to 4 first and then this: at weight `0` no new settle
+   reaches the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
    change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
@@ -3469,8 +3470,13 @@ weight"). Then, with the deploy lock still held by the run that ended:
    gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='yaml(status.traffic)'
    ```
 
-   Where two revisions have traffic, all of it goes back to the one with the tag,
-   which served before:
+   Where two revisions have traffic, all of it goes back to the one that served
+   before. That is the second of the two that the ended run's last line of the form
+   `[staged-traffic REGION] shifting traffic: N% NEW / M% OLD` names. At the first
+   two stages nothing else tells, since the tag comes with the last. The two have to
+   be those that have the traffic now, and the tag, where it is, has to be on the
+   second: if either is not so, find out why before anything is moved. A held region
+   is not the run's, and stays as it is.
 
    ```bash
    gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --to-revisions=REVISION=100
@@ -4355,23 +4361,24 @@ unchanged until close-off finishes).
 
 1. **Read `heartbeat_rules` logs and the platform's served timestamps whole.**
    Take the logs from twenty minutes before S, so that the totals of before the
-   last ten are there, to ten minutes after E, and run the
-   reader only if each read exited 0 and returned fewer lines than its limit
+   last ten are there, to twelve minutes after E, since a difference within ten
+   minutes of it is of the window and a process writes its totals once a minute.
+   Run the reader only if each read exited 0 and returned fewer lines than its limit
    (if a read hits its limit, raise `--limit` and the number in `test` and read
-   again). Always read logs up to `E + 10m` for the specific window being closed
+   again). Always read logs up to `E + 12m` for the specific window being closed
    off rather than reusing a longer full-day export, because
    `comparison_day.py` takes each process's first complete post-end line and a
    process starting after `E` in a longer export can fail the earlier size.
 
    For the 24-hour gate day example (`2026-12-28T10:30:00Z` to
-   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:40:00Z` and served
+   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:42:00Z` and served
    timestamps over `[S, E)`:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-29T10:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules.txt \
      && test "$(wc -l < hb_rules.txt)" -lt 200000
@@ -4393,14 +4400,14 @@ unchanged until close-off finishes).
    ```
 
    For the six-hour size example ending at `2026-12-28T16:30:00Z`, cut off the
-   logs at `2026-12-28T16:40:00Z` and the served timestamps at
+   logs at `2026-12-28T16:42:00Z` and the served timestamps at
    `2026-12-28T16:30:00Z` into their own size files:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
      && test "$(wc -l < hb_rules_size.txt)" -lt 200000

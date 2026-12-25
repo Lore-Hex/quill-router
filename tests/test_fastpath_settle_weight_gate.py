@@ -16984,6 +16984,7 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
     (day,) = [b for b in blocks if "comparison_day.py" in b]
     assert "--of edge_heartbeat " in day and "--apart" not in day and "heartbeats.log" in day
     assert "heartbeat_apart" not in steps and "apart.txt" not in steps
+    assert "each settle that was counted apart or that differs" in settles and "each heartbeat that differs" in steps
     def written(text: str) -> set[str]:
         return set(re.findall(r" > ([a-z_]+[.](?:txt|log))\b", text))
     assert written(settles) == {"settles.log", "passes.log", "nodes.txt", "served_raw.txt", "served.txt"}

@@ -149,6 +149,23 @@ def _write_served(path: Path, records: Mapping[str, Sequence[int]]) -> Path:
     return path
 
 
+def _gone_on(lines: Sequence[str], of: str, end: int) -> list[str]:
+    """The lines, and past the ten minutes after the end one more of each process that was
+    there after it and had not ended: it goes on with the totals it had."""
+    latest: dict[str, tuple[int, str]] = {}
+    for line in lines:
+        said = re.search(rf"metric={METRIC[of]} process=(\w+) last=([01]) at_ms=(\d+)", line)
+        if said and (said[1] not in latest or int(said[3]) >= latest[said[1]][0]):
+            latest[said[1]] = (int(said[3]), line)
+    return [*lines, *(
+        line.replace(f"at_ms={at}", f"at_ms={end + 10 * MINUTE}") for at, line in latest.values()
+        if end <= at < end + 10 * MINUTE and "last=0" in line)]
+
+
+def _judge(lines: Sequence[str], of: str, start: int, end: int, *rest: Any, **more: Any) -> tuple[dict[str, Any], list[str]]:
+    return comparison_day.day(_gone_on(lines, of, end), of, start, end, *rest, **more)
+
+
 def _day(
     lines: list[str],
     of: str = "heartbeat",
@@ -158,7 +175,7 @@ def _day(
     earlier: Sequence[int] = (),
 ) -> dict[str, Any]:
     records = _served_for(lines, of) if served is None else served
-    return comparison_day.day(lines, of, START, END, records, explained, earlier)[0]
+    return _judge(lines, of, START, END, records, explained, earlier)[0]
 
 
 @pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
@@ -203,7 +220,7 @@ def test_one_that_arrived_and_never_ended_is_found_and_one_in_flight_is_not() ->
     assert _day(lines)["whole"]
     # At the end the next line is waited for, by which it had ended.
     late = [*lines[:-1], _line(END + MINUTE, same=1200, open_=1), _line(END + 2 * MINUTE, same=1201, open_=1)]
-    assert _day(late)["first_of_them"] == [f"process a1 has 1 at {END + 2 * MINUTE} that arrived and did not end"]
+    assert _day(late)["first_of_them"] == [f"process a1 has 1 at {END + 10 * MINUTE} that arrived and did not end"]
     found = _day([*late, _line(END + 3 * MINUTE, same=1204)])
     assert found["whole"] and found["counts"]
 
@@ -391,7 +408,7 @@ def test_the_streams_counted_apart_are_named_each_by_its_line(tmp_path: Path, ca
     lines = [_bumped(line) for line in lines]
     _write_served(served_file, _served_for(lines))
     lines += [_apart(1, "no_verdict", "gwa-x"), _apart(2, "no_verdict", "gwa-y"), _apart(2, "decided", "gwa-x")]
-    log.write_text("".join(lines), encoding="utf-8")
+    log.write_text("".join(_gone_on(lines, "heartbeat", END)), encoding="utf-8")
     args = [
         "--of", "heartbeat", "--start", "2026-12-23T04:26:40Z",
         "--served", str(served_file), "--apart", str(apart), str(log),
@@ -400,7 +417,7 @@ def test_the_streams_counted_apart_are_named_each_by_its_line(tmp_path: Path, ca
     assert comparison_day.main(args) == 0
     assert json.loads(capsys.readouterr().out)["apart"] == 2
     assert apart.read_text(encoding="utf-8").split() == ["gwa-x", "gwa-y"]
-    log.write_text("".join(lines[:-1]), encoding="utf-8")
+    log.write_text("".join(_gone_on(lines[:-1], "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main(args) == 1
     assert json.loads(capsys.readouterr().out)["first_of_them"] == ["process a1 has no line of its decided number 2"]
 
@@ -693,7 +710,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _apart(1, "failed.busy", "-", process="cc", of="settle"),
     ]
     served = {**_served_for(base, "settle"), "inst-cc": [START + 30_000, START + 90_000]}
-    found, apart_ids = comparison_day.day(lines, "settle", START, END, served, explained=("cc",))
+    found, apart_ids = _judge(lines, "settle", START, END, served, explained=("cc",))
     assert found["whole"] and not found["counts"]
     assert found["wrong"] == {"failed.busy": 1}
     assert found["ends"]["failed.busy"] == 1
@@ -708,7 +725,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _apart(1, "no_verdict", "gwa-late", process="cc", of="heartbeat"),
     ]
     hb_served = {**_served_for(hb_base, "heartbeat"), "inst-cc": [START + 30_000]}
-    hb_found, hb_apart = comparison_day.day(hb_lines, "heartbeat", START, END, hb_served, explained=("cc",))
+    hb_found, hb_apart = _judge(hb_lines, "heartbeat", START, END, hb_served, explained=("cc",))
     assert hb_found["counts"] and hb_found["ends"]["no_verdict"] == 1 and hb_apart == ["gwa-late"]
 
     # Missing numbers before a past apart line are still faulted.
@@ -717,7 +734,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _line(START + MINUTE, "cc", of="heartbeat", same=10),
         _apart(2, "no_verdict", "gwa-two", process="cc", of="heartbeat"),
     ]
-    gap_found, gap_apart = comparison_day.day(gap_lines, "heartbeat", START, END, hb_served, explained=("cc",))
+    gap_found, gap_apart = _judge(gap_lines, "heartbeat", START, END, hb_served, explained=("cc",))
     assert not gap_found["whole"] and not gap_found["counts"]
     assert gap_found["first_of_them"] == ["process cc has no line of its no_verdict number 1"]
     assert gap_found["ends"]["no_verdict"] == 2 and gap_apart == ["gwa-two"]
@@ -728,7 +745,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _line(END + 5 * MINUTE, "a1", of="settle", same=1002, failed_busy=1).replace('"failed_busy"', '"failed.busy"'),
         _apart(1, "failed.busy", "gwa-tomorrow", process="a1", of="settle"),
     ]
-    post_found, post_apart = comparison_day.day(post_lines, "settle", START, END, _served_for(base, "settle"))
+    post_found, post_apart = _judge(post_lines, "settle", START, END, _served_for(base, "settle"))
     assert post_found["counts"] and post_found["wrong"] == {} and post_apart == []
 
 
@@ -881,27 +898,27 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     assert comparison_day.milliseconds(end_plus_500us) == END
     diff_name = comparison_day.DIFF_LINE[of]
     diff_after_midnight = f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us\n"
-    d1, _ = comparison_day.day([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
+    d1, _ = _judge([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1["whole"] and not d1["counts"] and d1["wrong"] == {"differs": 1}
     d2_served = {"inst-a1": [next_start + 5 * MINUTE]}
-    d2, _ = comparison_day.day([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
+    d2, _ = _judge([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
     assert d2["whole"] and not d2["counts"] and d2["wrong"] == {"differs": 1}
 
     # So does one 1 ms before midnight, and without one both days count.
     diff_before_midnight = _diff("gwa-end-minus-1", of, instance="inst-a1", at=END - 1)
-    d1_hit, _ = comparison_day.day([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
+    d1_hit, _ = _judge([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1_hit["whole"] and not d1_hit["counts"] and d1_hit["wrong"] == {"differs": 1}
-    d2_hit, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
+    d2_hit, _ = _judge([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
     assert d2_hit["whole"] and not d2_hit["counts"] and d2_hit["wrong"] == {"differs": 1}
-    assert comparison_day.day(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
-    assert comparison_day.day(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
+    assert _judge(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
+    assert _judge(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
 
     # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
-    d1_served_end, _ = comparison_day.day(
+    d1_served_end, _ = _judge(
         day1_lines, of, START, END, {**_served_for(day1_lines, of), "inst-next": [END]},
     )
     assert d1_served_end["whole"] and d1_served_end["counts"]
-    d2_served_start, _ = comparison_day.day(
+    d2_served_start, _ = _judge(
         day2_lines, of, next_start, next_end, {**d2_served, "inst-next": [next_start]},
     )
     assert not d2_served_start["whole"] and not d2_served_start["counts"]
@@ -916,7 +933,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
         *(_line(at, "a1", of=of, same=1000) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
         _line(END, "a1", of=of, same=1001, differs=1),
     ]
-    d1_at_end, _ = comparison_day.day(at_end_totals, of, START, END, _served_for(at_end_totals, of))
+    d1_at_end, _ = _judge(at_end_totals, of, START, END, _served_for(at_end_totals, of))
     assert d1_at_end["compared"] == 999 and not d1_at_end["whole"] and not d1_at_end["counts"]
     assert d1_at_end["wrong"] == {"differs": 1}
 
@@ -1061,7 +1078,7 @@ def test_hours_option_is_removed_and_no_read_is_shorter_than_a_gates_window(tmp_
     assert bad_cli.value.code == 2
 
     with pytest.raises(ValueError, match="four hours or more"):
-        comparison_day.day(lines, "heartbeat", START, START + HOUR, _served_for(lines))
+        _judge(lines, "heartbeat", START, START + HOUR, _served_for(lines))
 
 
 def test_impossible_totals_line_is_a_fault_and_counts_for_nothing() -> None:
@@ -1178,7 +1195,7 @@ def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixt
     # CLI wiring for repeatable --earlier and the seven-day cap.
     log, served_file = tmp_path / "log", tmp_path / "served"
     ok_lines = _served(got=2002)
-    log.write_text("".join(ok_lines), encoding="utf-8")
+    log.write_text("".join(_gone_on(ok_lines, "heartbeat", END)), encoding="utf-8")
     _write_served(served_file, _served_for(ok_lines))
     base_args = ["--of", "heartbeat", "--start", "2026-12-23T04:26:40Z", "--served", str(served_file)]
     assert comparison_day.main([*base_args, "--earlier", "3000", "--earlier", "5000", str(log)]) == 0
@@ -2589,7 +2606,7 @@ def test_a_gate_is_read_over_four_hours_or_more(
     assert code == 0 and (found["end"], found["compared"]) == (comparison_day._iso_ms(longer), 1000)
     served = _served_for(_gate(of), of)
     with pytest.raises(ValueError, match="four hours or more"):
-        comparison_day.day(_gate(of), of, START, GATE_END - 1, served)
+        _judge(_gate(of), of, START, GATE_END - 1, served)
     with pytest.raises(SystemExit):
         _read_gate(_gate(of), of, tmp_path, capsys, end=GATE_END - 1)
     assert "four hours or more" in capsys.readouterr().err
@@ -2604,7 +2621,7 @@ def test_the_runbook_reads_step_11s_gate_over_the_window_that_the_tool_takes() -
 def test_a_gates_window_takes_no_share_of_an_earlier_day(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     served = _served_for(_gate("settle"), "settle")
     with pytest.raises(ValueError, match="for a day of 24 hours"):
-        comparison_day.day(_gate("settle"), "settle", START, GATE_END, served, earlier=(2000,))
+        _judge(_gate("settle"), "settle", START, GATE_END, served, earlier=(2000,))
     with pytest.raises(SystemExit):
         _read_gate(_gate("settle"), "settle", tmp_path, capsys, "--earlier", "2000")
     assert "--earlier is for a day" in capsys.readouterr().err
@@ -2668,6 +2685,20 @@ def test_a_difference_that_only_earlier_totals_tell_of_is_of_a_gates_window(
     assert found["wrong"] == ({} if counts else {"differs": 1}) and found["whole"] is counts
 
 
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("until", "differs", "counts"), [(12, 0, True), (12, 1, False), (10, 1, False), (10, 0, False)])
+def test_a_gate_wants_a_processes_totals_from_past_the_ten_minutes_after_it(
+    until: int, differs: int, counts: bool, of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A difference of 9:45 after the end, its own line lost, is first in the totals of 10:30."""
+    said = range(START - 12 * MINUTE + MINUTE // 2, GATE_END + until * MINUTE, MINUTE)
+    lines = [_line(at, of=of, same=50 if at < START + 5 * MINUTE else 1050, differs=differs * (at > GATE_END + 10 * MINUTE)) for at in said]
+    code, found = _read_gate(lines, of, tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+    assert found["wrong"] == ({"differs": 1} if until == 12 and differs else {})
+    assert found["ended_by_force"] == ({} if until == 12 else {"a1": GATE_END + 9 * MINUTE + MINUTE // 2})
+
+
 def _gate_day(
     lines: Sequence[str], of: str, passes: Mapping[str, Any] | None = None, served: Mapping[str, Sequence[int]] | None = None
 ) -> dict[str, Any]:
@@ -2687,7 +2718,7 @@ def test_a_gate_names_a_process_that_never_wrote_its_totals(of: str) -> None:
     assert found["first_of_them"] == [f"process b2 has no totals within ten minutes of {began}"]
 
 
-@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
 def test_a_gate_does_not_go_by_totals_that_went_down_just_before_it(of: str) -> None:
     """The process had ended by the start, and its differences near it are the window's."""
     for less in (0, 1):
@@ -2705,6 +2736,17 @@ def test_a_process_that_began_well_after_the_window_has_no_part_in_it(of: str, a
     lines = [*_gate(of), _line(began + MINUTE, "b2", of=of, same=9, differs=1)]
     found = _gate_day(lines, of, {"b2": _passes(began, began, began + 2 * MINUTE)})
     assert found["counts"] is counts and found["wrong"] == ({} if counts else {"differs": 1}), found
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("after", "counts"), [(0, False), (10 * MINUTE - 1, False), (10 * MINUTE, True)])
+def test_a_gate_does_not_go_by_totals_that_went_down_just_after_it(of: str, after: int, counts: bool) -> None:
+    """A difference of the ten minutes after the window could be hidden by them."""
+    began = GATE_END + after
+    lines = [*_gate(of), *(_line(began + at * MINUTE, "b2", of=of, same=10 - at) for at in (1, 2))]
+    found = _gate_day(lines, of, {"b2": _passes(began, began, began + 3 * MINUTE)})
+    assert found["counts"] is counts, found
+    assert found["first_of_them"] == ([] if counts else [f"process b2 counts less at {began + 2 * MINUTE} than at {began + MINUTE}"])
 
 
 @pytest.mark.parametrize(("after", "counts"), [(-1, False), (10 * MINUTE - 1, False), (10 * MINUTE + 1, True)])
@@ -3252,7 +3294,7 @@ def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> No
 def test_a_size_of_settles_is_four_hours_or_more(capsys: pytest.CaptureFixture[str]) -> None:
     served = _served_for(_settle_size(), "settle")
     with pytest.raises(ValueError, match="four hours or more"):
-        comparison_day.day(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
+        _judge(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
     words = ["--of", "settle", "--size", "--served", "served.txt", "--passes", "passes.log", "--start", _iso(START)]
     with pytest.raises(SystemExit):
         comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - MINUTE)])
@@ -3377,7 +3419,7 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
     assert f'held_back={{"same@{hour}":10}}' in lines[-2]
     lines[-2] = lines[-2].replace(f'held_back={{"same@{hour}":10}}', f'held_back={{"same@{hour}":9}}')
     parsed_served = _served_for(lines, "heartbeat")
-    dec, _ = comparison_day.day(lines, "heartbeat", START, end, parsed_served, size=True)
+    dec, _ = _judge(lines, "heartbeat", START, end, parsed_served, size=True)
     assert not dec["whole"] and not dec["counts"]
     assert any("counts less held_back" in f for f in dec["first_of_them"])
 
@@ -3409,7 +3451,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
         ),
         raw(end + MINUTE, t1, {f"same@{hour}": 10}),
     ]
-    found, _ = comparison_day.day(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
+    found, _ = _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
     assert not found["whole"] and not found["counts"]
     assert any("exceeds totals increment" in f for f in found["first_of_them"])
 
@@ -3422,7 +3464,7 @@ def test_pre_start_and_post_end_held_back_admission_hours_do_not_count_for_size(
     # START is 2026-12-23T04:26:40Z, so 2026-12-23T04 began before START.
     pre_hour = dt.datetime.fromtimestamp(START // 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H")
     pre_lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, held_hour=pre_hour)
-    pre_found, _ = comparison_day.day(pre_lines, "heartbeat", START, end, _served_for(pre_lines, "heartbeat"), size=True)
+    pre_found, _ = _judge(pre_lines, "heartbeat", START, end, _served_for(pre_lines, "heartbeat"), size=True)
     assert pre_found["whole"] and not pre_found["counts"]
     assert pre_found["served"] == 1000 and pre_found["held_back_compared"] == 0
 
@@ -3448,7 +3490,7 @@ def test_pre_start_and_post_end_held_back_admission_hours_do_not_count_for_size(
         raw(aligned_end - 30_000, t1, {f"same@{post_hour}": 10}),
         raw(aligned_end + MINUTE, t1, {f"same@{post_hour}": 10}),
     ]
-    post_found, _ = comparison_day.day(
+    post_found, _ = _judge(
         post_lines, "heartbeat", START, aligned_end, _served_for(post_lines, "heartbeat"), size=True,
     )
     assert post_found["whole"] and not post_found["counts"]
@@ -3471,7 +3513,7 @@ def test_boundary_differs_with_lost_log_line_fails_day_and_size() -> None:
     last_line = size_lines[-1]
     assert '"arrived":1063' in last_line
     size_lines[-1] = last_line.replace('"arrived":1063', '"arrived":1064,"differs":1')
-    found_size, _ = comparison_day.day(
+    found_size, _ = _judge(
         size_lines, "heartbeat", START, end, _served_for(size_lines, "heartbeat"), size=True,
     )
     assert not found_size["whole"] and not found_size["counts"]
@@ -3545,7 +3587,7 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     end = START + 6 * HOUR
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     served = _served_for(lines, "heartbeat")
-    found, apart = comparison_day.day(lines, "heartbeat", START, end, served, size=True)
+    found, apart = _judge(lines, "heartbeat", START, end, served, size=True)
     assert apart == []
     assert found["size"] is True and found["whole"] is True and found["counts"] is True
     assert found["served"] == 1000 and found["served_least"] == 1000
@@ -3555,38 +3597,38 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
 
     # One short of served threshold fails.
     short_served = _hb_size_lines(start=START, end=end, served_delta=999, held_same_delta=10)
-    f_short_served, _ = comparison_day.day(short_served, "heartbeat", START, end, _served_for(short_served), size=True)
+    f_short_served, _ = _judge(short_served, "heartbeat", START, end, _served_for(short_served), size=True)
     assert f_short_served["whole"] and not f_short_served["counts"] and f_short_served["served"] == 999
 
     # One short of held_back_compared threshold fails.
     short_held = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=9)
-    f_short_held, _ = comparison_day.day(short_held, "heartbeat", START, end, _served_for(short_held), size=True)
+    f_short_held, _ = _judge(short_held, "heartbeat", START, end, _served_for(short_held), size=True)
     assert f_short_held["whole"] and not f_short_held["counts"] and f_short_held["held_back_compared"] == 9
 
     # Requests in flight at the first in-window line are subtracted from both served and held_back_compared.
     with_open = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, first_open=1)
-    f_open, _ = comparison_day.day(with_open, "heartbeat", START, end, _served_for(with_open), size=True)
+    f_open, _ = _judge(with_open, "heartbeat", START, end, _served_for(with_open), size=True)
     assert f_open["whole"] and not f_open["counts"]
     assert f_open["served"] == 999 and f_open["held_back_compared"] == 9
 
     # Any wrong word (failed) fails the size even when thresholds are met.
     with_failed = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, extra_totals={"failed": 1})
-    f_failed, _ = comparison_day.day(with_failed, "heartbeat", START, end, _served_for(with_failed), size=True)
+    f_failed, _ = _judge(with_failed, "heartbeat", START, end, _served_for(with_failed), size=True)
     assert f_failed["whole"] and not f_failed["counts"] and f_failed["wrong"] == {"failed": 1}
 
     # Direct API rejections.
     with pytest.raises(ValueError, match="--size is not for --of edge_heartbeat"):
-        comparison_day.day(lines, "edge_heartbeat", START, end, served, size=True)
+        _judge(lines, "edge_heartbeat", START, end, served, size=True)
     with pytest.raises(ValueError, match="after its start"):
-        comparison_day.day(lines, "heartbeat", START, START, served, size=True)
+        _judge(lines, "heartbeat", START, START, served, size=True)
     with pytest.raises(ValueError, match="--earlier"):
-        comparison_day.day(lines, "heartbeat", START, end, served, earlier=(1000,), size=True)
+        _judge(lines, "heartbeat", START, end, served, earlier=(1000,), size=True)
 
     # CLI wiring for --size --end and invalid argument combinations.
     log_path = tmp_path / "hb_rules.txt"
     served_path = _write_served(tmp_path / "hb_served.txt", served)
     apart_path = tmp_path / "apart.txt"
-    log_path.write_text("".join(lines), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
     start_iso = _iso(START)
     end_iso = _iso(end)
     assert comparison_day.main([
@@ -3647,7 +3689,7 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
         *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
         _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
     ]
-    found_day, _ = comparison_day.day(day_lines, "heartbeat", s_ms, day_end, served)
+    found_day, _ = _judge(day_lines, "heartbeat", s_ms, day_end, served)
     assert found_day["whole"] and not found_day["counts"], found_day
     assert found_day["wrong"] == {"failed": 1}
 
@@ -3683,13 +3725,13 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
             f'held_back={{"same@{size_hour}":10}}\n'
         ),
     ]
-    found_size, _ = comparison_day.day(size_lines, "heartbeat", s_ms, size_end, served, size=True)
+    found_size, _ = _judge(size_lines, "heartbeat", s_ms, size_end, served, size=True)
     assert found_size["whole"] and not found_size["counts"], found_size
     assert found_size["wrong"] == {"failed": 1}
 
     # 3. Also when no line exists before S, a failure flushed at at_ms=S is not dropped.
     no_pre_lines = day_lines[1:]
-    found_no_pre, _ = comparison_day.day(no_pre_lines, "heartbeat", s_ms, day_end, served)
+    found_no_pre, _ = _judge(no_pre_lines, "heartbeat", s_ms, day_end, served)
     assert found_no_pre["whole"] and not found_no_pre["counts"], found_no_pre
     assert found_no_pre["wrong"] == {"failed": 1}
 
@@ -3701,7 +3743,7 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
         *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
         _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
     ]
-    found_pre, _ = comparison_day.day(pre_only_lines, "heartbeat", s_ms, day_end, served)
+    found_pre, _ = _judge(pre_only_lines, "heartbeat", s_ms, day_end, served)
     assert found_pre["whole"] and found_pre["counts"] and found_pre["wrong"] == {}, found_pre
 
 
@@ -3732,7 +3774,7 @@ def test_future_held_back_admission_hour_beyond_clock_skew_is_rejected() -> None
         *(raw(at, t1, {f"same@{hour}": 10}) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
         raw(end + MINUTE, t1, {f"same@{hour}": 10}),
     ]
-    found_future, _ = comparison_day.day(
+    found_future, _ = _judge(
         future_lines, "heartbeat", START, end, _served_for(future_lines, "heartbeat"), size=True,
     )
     assert not found_future["whole"] and not found_future["counts"]
@@ -3751,7 +3793,7 @@ def test_future_held_back_admission_hour_beyond_clock_skew_is_rejected() -> None
             *(raw(at, t1, {f"same@{hour}": 10}) for at in range(hour_ms + 5 * MINUTE, end, 5 * MINUTE)),
             raw(end + MINUTE, t1, {f"same@{hour}": 10}),
         ]
-        found_b, _ = comparison_day.day(
+        found_b, _ = _judge(
             boundary_lines, "heartbeat", START, end, _served_for(boundary_lines, "heartbeat"), size=True,
         )
         assert found_b["whole"] is expect_whole, offset
@@ -3789,7 +3831,7 @@ def test_comparison_summary_binds_window_and_sorted_apart_sha256(
     log_path = tmp_path / "hb.txt"
     served_path = _write_served(tmp_path / "served.txt", served)
     apart_path = tmp_path / "apart.txt"
-    log_path.write_text("".join(with_apart), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(with_apart, "heartbeat", END)), encoding="utf-8")
 
     code = comparison_day.main([
         "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path),
@@ -3817,7 +3859,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # With S at 11:00 UTC, 10 heartbeats from the 11:00 bucket (which can hold
     # a stream admitted at 10:59:45 on a clock 30 seconds fast) earn 0 credit.
     lines_11 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_11, _ = comparison_day.day(
+    found_11, _ = _judge(
         lines_11, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
     )
     assert found_11["whole"] is True and found_11["counts"] is False
@@ -3837,7 +3879,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # 1 ms short of HELD_BACK_CLOCK_SKEW_MS before 11:00 UTC still excludes 11:00.
     s_short = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS + 1
     lines_short = _hb_size_lines(start=s_short, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_short, _ = comparison_day.day(
+    found_short, _ = _judge(
         lines_short, "heartbeat", s_short, e_17, {"inst-a1": [s_short + 5 * MINUTE]}, size=True,
     )
     assert found_short["whole"] is True and found_short["counts"] is False
@@ -3847,7 +3889,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # Exact boundary: S = 11:00 UTC minus HELD_BACK_CLOCK_SKEW_MS includes 11:00.
     s_exact = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS
     lines_exact = _hb_size_lines(start=s_exact, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_exact, _ = comparison_day.day(
+    found_exact, _ = _judge(
         lines_exact, "heartbeat", s_exact, e_17, {"inst-a1": [s_exact + 5 * MINUTE]}, size=True,
     )
     assert found_exact["whole"] is True and found_exact["counts"] is True
@@ -3856,7 +3898,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
 
     # With S at 11:00 UTC, the 12:00 bucket begins well past the skew guard and counts.
     lines_12 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_12)
-    found_12, _ = comparison_day.day(
+    found_12, _ = _judge(
         lines_12, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
     )
     assert found_12["whole"] is True and found_12["counts"] is True
@@ -3933,7 +3975,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
     # CLI exits 1 for the pre-step-12 day.
     log_path = tmp_path / "hb_pre.log"
     served_path = _write_served(tmp_path / "hb_pre.served", _served_for(pre_step12, "heartbeat"))
-    log_path.write_text("".join(pre_step12), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(pre_step12, "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main([
         "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path), str(log_path),
     ]) == 1
@@ -3964,7 +4006,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
         extra_totals={"same": 1000},
     )
     size_served = _served_for(size_lines, "heartbeat")
-    found_size, _ = comparison_day.day(size_lines, "heartbeat", START, END, size_served, size=True)
+    found_size, _ = _judge(size_lines, "heartbeat", START, END, size_served, size=True)
     assert found_size["whole"] is True
     assert found_size["wrong"] == {}
     assert found_size["served"] == 1000
@@ -3973,7 +4015,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
 
     size_log = tmp_path / "hb_size.log"
     size_served_path = _write_served(tmp_path / "hb_size.served", size_served)
-    size_log.write_text("".join(size_lines), encoding="utf-8")
+    size_log.write_text("".join(_gone_on(size_lines, "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main([
         "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(END),
         "--served", str(size_served_path), str(size_log),
@@ -3988,7 +4030,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
         had_marked=0, had_held=0, held_hour=hour,
         extra_totals={"same": 1000},
     )
-    found_one_size, _ = comparison_day.day(
+    found_one_size, _ = _judge(
         one_marked_size, "heartbeat", START, END, _served_for(one_marked_size, "heartbeat"), size=True,
     )
     assert found_one_size["whole"] is True

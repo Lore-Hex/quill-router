@@ -258,11 +258,19 @@ def test_a_deploy_that_ended_on_the_way_is_undone_before_its_lock_is() -> None:
     script = (ROOT / "scripts" / "deploy" / "staged_traffic.sh").read_text(encoding="utf-8")
     [tag] = re.findall(r'^DRAIN_TAG="(.+)"$', script, flags=re.M)
     assert f"--remove-tags={tag}\n" in steps[3] and f"`{tag}`" in steps[0]
+    # At the first two stages there is no tag yet, and the run's log alone names the one that served before.
+    assert script.index("\nshift_and_watch 50\n") < script.index("\nif ! prepare_revision_drain; then")
+    assert 'log() { echo "[staged-traffic ${REGION}] $*"; }' in script
+    assert 'log "shifting traffic: ${new_pct}% ${NEW_REV} / ${old_pct}% ${OLD_REV}"' in script
+    assert "`[staged-traffic REGION] shifting traffic: N% NEW / M% OLD`" in steps[2]
 
 
 def test_the_stop_names_both_files_that_have_the_size() -> None:
     said = " ".join(SECTION.split("**To stop**", 1)[1].split("\n\n", 1)[0].split())
-    assert "`scripts/deploy/rollout.sh`" in said and "`tests/test_fastpath_lists.py`" in said
+    # So does the route's way back, which stops the answers too.
+    back = " ".join(RUNBOOK.split("To stop routing settles through the edge at any point:", 1)[1].split("\n2. ", 1)[0].split())
+    for text in (said, back):
+        assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
     for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
         assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
 

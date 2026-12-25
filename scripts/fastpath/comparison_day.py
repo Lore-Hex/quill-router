@@ -39,12 +39,11 @@ apart lines: those counted apart are on its totals line alone.
 
 What the operator must bring:
 
-1. The comparison's logs from twelve minutes before the day to twelve after it
-   for the edge's, whose totals are written each minute, and from twenty before it
-   to ten after it for --of heartbeat: totals from before the ten minutes that
-   lead up to the day have to be there. They cover totals, apart, and differs
-   lines, with the instance label as the first word and the log entry's RFC 3339
-   timestamp as the second word of every line (for example,
+1. The comparison's logs from twelve minutes before the day, or from twenty for
+   --of heartbeat, to twelve after it: totals from before the ten minutes that lead
+   up to the day have to be there, and from past the ten after it. They cover
+   totals, apart, and differs lines, with the instance label as the first word and
+   the log entry's RFC 3339 timestamp as the second word of every line (for example,
    --format='value(labels.instanceId,timestamp,textPayload)').
 2. A --served FILE from the platform's request log, where each non-blank line is
    "<instance> <time>" (RFC 3339 with a zone) recording that this instance served
@@ -991,14 +990,15 @@ def day(
             span_hi[inst] = max(span_hi.get(inst, hi), hi)
 
         if process in later:
+            if passes is not None and passes[process].began < end + SILENT:
+                faults += faults_of(process, said, start, end, of=of, gaps=False)
             continue
         before_line, close, whole = of_the_day(said, start, end)
         had = before_line.totals if before_line is not None else {}
 
         if close.at < start:
             if whole:
-                if passes is not None:
-                    faults += faults_of(process, said, start, end, of=of, gaps=False)
+                faults += faults_of(process, said, start, end, of=of, gaps=False)
                 continue
             # The balancer's sample may have none of what it answered after its
             # last line, so at the edge it is no sign that it did not.
@@ -1022,8 +1022,8 @@ def day(
 
         if close.open:
             faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
-        # An edge process writes its totals for ten minutes more (differed_near).
-        short = passes is not None and not said[-1].last and said[-1].at < end + SILENT
+        # Its totals are wanted for ten minutes more (differed_near).
+        short = not said[-1].last and said[-1].at < end + SILENT
         if short or (not whole and close.at < end):
             forced[process] = said[-1].at
             forced_by_instance[inst].append((process, said[-1].at))
