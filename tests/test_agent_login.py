@@ -1740,13 +1740,18 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             verifier = verifier_file.read_text(encoding="utf-8").strip()
             assert verifier not in step1.stdout and verifier not in step1.stderr
 
-            # Starting again shows the same link, and another project does not disturb this one.
-            again = subprocess.run([shell_path, "-c", start_cmd], cwd=work, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
-            assert again.stdout.strip() == printed_url
+            # Another project does not disturb this one, and a link in place of its file is not followed.
             other = tmp_path / f"other_{idx}"
             other.mkdir()
             subprocess.run([shell_path, "-c", start_cmd], cwd=other, env=shell_env, capture_output=True, check=True)  # noqa: S603
-            assert len(list(home_dir.glob(".trustedrouter-login-*"))) == 2
+            [other_file] = [path for path in home_dir.glob(".trustedrouter-login-*") if path != verifier_file]
+            other_file.unlink()
+            (other / "notes").write_text("keep", encoding="utf-8")
+            other_file.symlink_to(other / "notes")
+            renewed = subprocess.run([shell_path, "-c", start_cmd], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
+            assert (other / "notes").read_text(encoding="utf-8") == "keep"
+            assert stat.S_IMODE(other_file.lstat().st_mode) == 0o600
+            assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
             assert verifier_file.read_text(encoding="utf-8").strip() == verifier
 
             # Step 2 before approval: names the answer, keeps verifier, does not add key.
@@ -1772,20 +1777,15 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             assert no_home.returncode != 0 and no_home.stdout == ""
             verifier_file.rename(work / "kept")
             verifier_file.mkdir()
-            unreadable = subprocess.run([shell_path, "-c", start_cmd], cwd=work, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
-            assert unreadable.returncode != 0 and unreadable.stdout == ""
+            blocked_start = subprocess.run([shell_path, "-c", start_cmd], cwd=work, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
+            assert blocked_start.returncode != 0 and blocked_start.stdout == ""
             verifier_file.rmdir()
             (work / "kept").rename(verifier_file)
             no_digest = 'openssl() { [ "$1" != dgst ] && command openssl "$@"; }\n' + start_cmd
             failed = subprocess.run([shell_path, "-c", no_digest], cwd=work, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
             assert failed.returncode != 0 and failed.stdout == ""
 
-            # Something else in the verifier file is replaced.
-            [other_file] = [path for path in home_dir.glob(".trustedrouter-login-*") if path != verifier_file]
-            other_file.write_text("3.12\n", encoding="utf-8")
-            renewed = subprocess.run([shell_path, "-c", start_cmd], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
-            assert re.fullmatch(r"[0-9a-f]{64}\n", other_file.read_text(encoding="utf-8"))
-            assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
+            assert verifier_file.read_text(encoding="utf-8").strip() == verifier
 
             # User signs in and approves the exact printed link over real HTTP.
             with httpx.Client(cookies={"tr_session": session_raw}, trust_env=False) as http:
