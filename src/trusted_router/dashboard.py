@@ -2121,7 +2121,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="NYTE Token Index: AI Inference Prices",
         description=(
             "The NYTE Token Index tracks what AI inference costs in US dollars per billion tokens, "
-            "with Frontier, Advanced, Professional and Efficient grade indices."
+            "with SOTA, Advanced, Professional and Efficient grade indices."
         ),
     ),
     "green-tokens": PublicPage(
@@ -7889,7 +7889,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",
-        "- trustedrouter/frontier: fixed frontier pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
+        "- trustedrouter/frontier: fixed SOTA pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/advanced: fixed advanced pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/professional: fixed professional pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/efficient: fixed efficient pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",

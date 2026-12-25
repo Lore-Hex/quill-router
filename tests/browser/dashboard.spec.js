@@ -743,7 +743,7 @@ test("model picker leaves ungraded models out without inventing tiers", async ({
   await expect(rows).toHaveCount(0);
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(page.locator("#triangle [data-model-id]")).toHaveCount(0);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator(".model-card")).toHaveCount(0);
   await expect(page.locator("#routeComparison")).toBeHidden();
   await expect(page.locator("#compareLink")).toBeHidden();
@@ -858,7 +858,7 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
   await expect(rows).toHaveCount(3);
   await expect(rows.filter({ hasText: "A: Advanced" })).toHaveCount(2);
-  await expect(rows.filter({ hasText: "AAA: Frontier" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "AAA: SOTA" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
@@ -1085,7 +1085,7 @@ test("model picker keeps latest Fusion task samples separate from chat and filte
   await expect(markers).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(markers).toHaveCount(3);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(markers).toHaveCount(0);
 });
 
@@ -1103,7 +1103,7 @@ test("model picker marks the highest displayed Decision Index, not the fastest c
   await expect(rows.getByRole("button", { name: /^decisionmodelsio\/s1-fast(?!-2)/ })).toHaveCount(0);
   await rows.getByRole("button", { name: /cloudflare\/clef-2/ }).press("Enter");
   await expect(page.locator("#tooltip")).toContainText("Decision Index 61.73");
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator("#triangle [data-decision-id]")).toHaveCount(1);
   await page.locator("#privacy").selectOption("2");
   await expect(leader).toHaveCount(0);
@@ -1150,7 +1150,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   await expect(decision).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(decision).toHaveCount(1);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(decision).toHaveCount(0);
 });
 
