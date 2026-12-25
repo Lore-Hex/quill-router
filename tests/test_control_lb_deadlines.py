@@ -120,18 +120,23 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
     enclave-go/internal/trustedrouter/around_nodes.go). A path that can go to
     the nodes and is not one of the three has no way around them.
 
-    The matcher is read whole, from its first word to its last: a rule written
-    in any other way than these is one that this test cannot read, and fails."""
+    The map is read whole, from the hosts to the last rule of their matcher: a
+    rule written in any other way than these is one that this test cannot read,
+    and fails."""
     source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
-    (matcher,) = re.findall(r"^  path_matcher \{\n(.*?)^  \}$", source, re.MULTILINE | re.DOTALL)
-    text = " ".join(matcher.split())
+    text = " ".join(source.split('resource "google_compute_url_map" "control" {\n', 1)[1].split())
     control, public = (f'"projects/${{local.gcp_project_id}}/global/backendServices/trusted-router-{name}-backend"'
                        for name in ("control", "public"))
     terminal = "google_compute_backend_service.control_terminal_c1.id"
     nodes = "google_compute_backend_service.fastpath_edge.id"
-    head = f'name = "trusted-router-service-surfaces" default_service = {public}'
-    assert text.startswith(head)
+    head = re.fullmatch(
+        r'depends_on = \[[\w., ]+\] name = "trusted-router-control-map" default_service = (\S+)'
+        r' host_rule \{ hosts = \[ (?P<hosts>(?:"[a-z.-]+", )+)\] path_matcher = "trusted-router-service-surfaces" \}'
+        r' dynamic "host_rule" \{ for_each = local\.exchange_matchers'
+        r" content \{ hosts = host_rule\.value\.hosts path_matcher = host_rule\.value\.name \} \}"
+        r' path_matcher \{ name = "trusted-router-service-surfaces" default_service = (\S+)', text.split(" path_rule {", 1)[0])
+    assert head and head[1] == head[3] == public and '"trustedrouter.com", ' in head["hosts"]
     rule = re.compile(
         r' (?:(?P<dynamic>dynamic "path_rule" \{ for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\] content)|path_rule) \{'
         r' paths = (?:local\.webfont_paths service = local\.webfont_link|\[ ?(?P<paths>(?:"[^"$]+",? ?)+)\]'
@@ -139,8 +144,8 @@ def test_the_retry_path_of_each_node_route_never_goes_to_the_nodes() -> None:
         r" weighted_backend_services \{ backend_service = (?P<rest>\S+) weight = 100 - local\.(?P<weight>\w+) \}"
         r" weighted_backend_services \{ backend_service = (?P<share>\S+) weight = local\.(?P=weight) \} \})) \}(?(dynamic) \})")
     goes_to: dict[str, list[str]] = {}
-    at = len(head)
-    while at < len(text):
+    at = head.end()
+    while not text.startswith(' } dynamic "path_matcher" { for_each = local.exchange_matchers content { name = path_matcher.value.name ', at):
         found = rule.match(text, at)
         assert found, text[at:at + 300]
         at = found.end()
