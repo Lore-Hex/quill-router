@@ -941,11 +941,11 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   finds. A key with no row of counters at all, which deleting a key does not
   leave behind, has its settles' rows written and their winners kept in
   `tr_lease_quarantine` in the same commit, so that no charge is lost untold with
-  a reply. Each node's two workers
-  split the packs by lease, but every node sweeps every pack, as today, so two
-  nodes can work one pack at once. Correctness rests on the guards, not on
-  that split: a claim only if open, an idempotent quarantine, a pack marked
-  done once. A test replays one pack on two nodes at once.
+  a reply. The nodes split the packs by lease, and so do each node's workers.
+  Still two nodes can work one pack at once, when one takes a lease over or their
+  views of the members differ. Correctness rests on the guards, not on that split:
+  a claim only if open, an idempotent quarantine, a pack marked done once. A test
+  replays one pack on two nodes at once.
 
 Before any row is marked, the reaper learns to ask the lease about every
 leased row, as it already does for a stream with heartbeats, and to record
