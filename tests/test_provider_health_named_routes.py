@@ -12,16 +12,22 @@ import ast
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from tests import provider_holds
 from tests.provider_holds import assert_still_served, why_dark
+from trusted_router.catalog_data import ModelEndpoint
 
 NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
 ROUTE = "vendor/model@host/prepaid"
 DELISTED = {"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-24"}
+
+
+def _endpoint(usage_type: str) -> ModelEndpoint:
+    return cast(ModelEndpoint, SimpleNamespace(usage_type=usage_type))
 
 
 def _held(hours_ago: float, count: int = 1) -> dict[str, Any]:
@@ -41,6 +47,7 @@ def _held(hours_ago: float, count: int = 1) -> dict[str, Any]:
     (_held(47, count=2), "provider-route-unserved, held until 2026-12-25 13:00Z"),
     # As the refresh reads it: a time in any zone, and one hold where the count is broken.
     ({**_held(1), "unserved_held_at": "2026-12-25T13:00:00+02:00"}, "provider-route-unserved, held until 2026-12-26 11:00Z"),
+    ({**_held(1), "unserved_prior_routable": True}, "provider-route-unserved, held until 2026-12-26 11:00Z"),
     ({**_held(1), "unserved_hold_count": "9"}, "provider-route-unserved, held until 2026-12-26 11:00Z"),
 ])
 def test_the_refreshs_own_reasons_explain_a_dark_route(row: dict[str, Any], reason: str) -> None:
@@ -66,6 +73,8 @@ def test_the_refreshs_own_reasons_explain_a_dark_route(row: dict[str, Any], reas
     {"routable": False, "routable_reason": "provider-route-unserved"},
     {**_held(1), "unserved_held_at": "yesterday"},
     {**_held(1), "unserved_held_at": "2026-12-25T11:00:00"},  # in which zone?
+    {**_held(1), "unserved_held_at": "0001-01-01T00:00:00+01:00"},  # before all time in UTC
+    {**_held(1), "unserved_prior_routable": False},  # dark before, and dark after
     _held(-1),  # held in an hour from now
     _held(24 + 6.1),  # should have ended
     _held(48 + 6.1, count=2),
@@ -76,20 +85,24 @@ def test_nothing_else_explains_one(row: dict[str, Any]) -> None:
 
 
 def test_a_named_route_is_served_or_explained(monkeypatch: pytest.MonkeyPatch) -> None:
-    rows: dict[tuple[str, str], dict[str, Any]] = {}
-    monkeypatch.setattr(provider_holds, "committed_row", lambda provider, model: rows.get((provider, model)))
+    rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda provider, model: rows.get((provider, model), []))
 
-    assert assert_still_served(ROUTE, {ROUTE})
+    assert assert_still_served(ROUTE, {ROUTE: _endpoint("Credits")})
+    with pytest.raises(AssertionError, match="vendor/model@host/prepaid is a BYOK route"):
+        assert_still_served(ROUTE, {ROUTE: _endpoint("BYOK")})
     with pytest.raises(AssertionError, match="vendor/model@host/prepaid is not served"):
-        assert_still_served(ROUTE, set())
-    rows["host", "vendor/model"] = {"routable": True}
+        assert_still_served(ROUTE, {})
+    rows["host", "vendor/model"] = [{"routable": True}]
     with pytest.raises(AssertionError, match="recorded no reason"):
-        assert_still_served(ROUTE, set())
-    rows["host", "vendor/model"] = {
-        "routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-24",
-    }
+        assert_still_served(ROUTE, {})
+    rows["host", "vendor/model"] = [DELISTED]
     with pytest.warns(UserWarning, match="vendor/model@host/prepaid is not served: delisted-upstream since 2026-12-24"):
-        assert_still_served(ROUTE, set())
+        assert_still_served(ROUTE, {})
+    # Listed again under another name of the provider's: that row should route.
+    rows["host", "vendor/model"] = [DELISTED, {"routable": True}]
+    with pytest.raises(AssertionError, match="recorded no reason"):
+        assert_still_served(ROUTE, {})
 
 
 def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,7 +110,7 @@ def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatc
 
     route = next(iter(catalog.MODEL_ENDPOINTS))
     model = catalog.MODEL_ENDPOINTS[route].model_id
-    monkeypatch.setattr(provider_holds, "committed_row", lambda *_: {"routable": True})
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [{"routable": True}])
     monkeypatch.setattr(catalog, "endpoints_for_model", lambda model_id: {model: [catalog.MODEL_ENDPOINTS[route]]}[model_id])
     assert assert_still_served(route)
     monkeypatch.setattr(catalog, "endpoints_for_model", lambda _: [])
@@ -108,25 +121,25 @@ def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatc
 def test_a_hold_explains_a_byok_route_only_where_the_providers_file_decides(monkeypatch: pytest.MonkeyPatch) -> None:
     held = _held(1) | {"unserved_held_at": datetime.now(UTC).isoformat()}
     row = {"now": held}
-    monkeypatch.setattr(provider_holds, "committed_row", lambda *_: row["now"])
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [row["now"]])
     monkeypatch.setattr(provider_holds, "_AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS", frozenset({"strict"}))
 
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@host/prepaid", set())
+        assert not assert_still_served("vendor/model@host/prepaid", {})
     with pytest.raises(AssertionError, match="recorded no reason"):
-        assert_still_served("vendor/model@host/byok", set())
+        assert_still_served("vendor/model@host/byok", {})
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@strict/byok", set())
+        assert not assert_still_served("vendor/model@strict/byok", {})
     row["now"] = DELISTED  # the provider has no such model for anybody
     with pytest.warns(UserWarning):
-        assert not assert_still_served("vendor/model@host/byok", set())
+        assert not assert_still_served("vendor/model@host/byok", {})
 
 
 @pytest.mark.parametrize("name", ["vendor/model@host", "vendor/model@host/prepaidd", "vendor/model", "@host/prepaid"])
 def test_a_misspelled_route_is_not_explained(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(provider_holds, "committed_row", lambda *_: DELISTED)
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [DELISTED])
     with pytest.raises(AssertionError, match="is no route"):
-        assert_still_served(name, set())
+        assert_still_served(name, {})
 
 
 # The id of a route, whole or as an f-string leaves its fixed parts.

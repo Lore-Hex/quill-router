@@ -20,10 +20,11 @@ from __future__ import annotations
 import json
 import re
 import warnings
-from collections.abc import Container
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import (
     _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS,
     _PROVIDER_MODELS_DIR,
@@ -33,6 +34,7 @@ from trusted_router.provider_manifest_policy import (
     _CANARY_QUARANTINE_REASONS,
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
+    UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
 )
 from trusted_router.unserved_route_hold_plan import (
     MAX_CLOCK_SKEW,
@@ -120,9 +122,14 @@ def row_taken_down_by_refresh(row: dict[str, Any]) -> bool:
     )
 
 
+def committed_rows(provider: str, model_id: str) -> list[dict[str, Any]]:
+    """The provider's committed manifest rows for the model: one, as a rule."""
+    return [row for row in manifest_rows(provider) if row["id"] == model_id]
+
+
 def committed_row(provider: str, model_id: str) -> dict[str, Any] | None:
     """The provider's committed manifest row for the model, if it lists one."""
-    return next((row for row in manifest_rows(provider) if row["id"] == model_id), None)
+    return next(iter(committed_rows(provider, model_id)), None)
 
 
 def committed_route_taken_down(endpoint_id: str) -> bool:
@@ -143,8 +150,9 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     """Why the refresh itself keeps this row dark, until it brings the row back
     by itself: the provider delisted the model, or the route is held as
     unserved. None when nothing on record explains it, or the hold should have
-    ended by now. A failed canary does not count: at some providers only a
-    person may lift it. A row that is wrong in any way explains nothing, by the
+    ended by now, or it lies on a row that was dark before it and stays so
+    after. A failed canary does not count: at some providers only a person may
+    lift it. A row that is wrong in any way explains nothing, by the
     same rules as the refresh reads it with
     (trusted_router.unserved_route_hold_plan)."""
     now = now or datetime.now(UTC)
@@ -158,9 +166,12 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
         except (TypeError, ValueError):
             return None
         return f"{reason} since {since}" if day.isoformat() == since and day <= now.date() else None
-    if reason != UNSERVED_ROUTE_HOLD_REASON:
+    if reason != UNSERVED_ROUTE_HOLD_REASON or row.get(UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD) is False:
         return None
-    held_at = _parse_time(row.get(UNSERVED_ROUTE_HELD_AT_FIELD))
+    try:
+        held_at = _parse_time(row.get(UNSERVED_ROUTE_HELD_AT_FIELD))
+    except OverflowError:  # a time of year 1 in another zone
+        return None
     if held_at is None or held_at > now + MAX_CLOCK_SKEW:
         return None
     ends = held_at + timedelta(hours=unserved_hold_hours(_hold_count(row)))
@@ -169,7 +180,7 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     return f"{reason}, held until {ends:%Y-%m-%d %H:%MZ}"
 
 
-def assert_still_served(endpoint_id: str, endpoints: Container[str] | None = None) -> bool:
+def assert_still_served(endpoint_id: str, endpoints: Mapping[str, ModelEndpoint] | None = None) -> bool:
     """For a provider_health test that names a route: true when it is served
     now (and not only listed in a file that has expired), false when the
     refresh took it down and says why, which the report shows as a warning.
@@ -184,16 +195,21 @@ def assert_still_served(endpoint_id: str, endpoints: Container[str] | None = Non
     if endpoints is None:
         from trusted_router.catalog import endpoints_for_model
 
-        endpoints = {endpoint.id for endpoint in endpoints_for_model(route["model"])}
+        endpoints = {endpoint.id: endpoint for endpoint in endpoints_for_model(route["model"])}
     if endpoint_id in endpoints:
+        usage = endpoints[endpoint_id].usage_type
+        assert usage == {"prepaid": "Credits", "byok": "BYOK"}[route["kind"]], f"{endpoint_id} is a {usage} route"
         return True
-    row = committed_row(route["provider"], route["model"]) or {}
-    reason = why_dark(row)
-    # A hold or a failed check takes the prepaid route down. The provider's BYOK
-    # route goes with it only where its file decides about every route.
-    if (route["kind"] == "byok" and row.get("routable_reason") != DELISTED_REASON
-            and route["provider"] not in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS):
-        reason = None
+    # A hold takes the prepaid route down. The provider's BYOK route goes with it
+    # only where its file decides about every route. Where the model has several
+    # rows, each one must be explained: a listed one should have a route.
+    rows = committed_rows(route["provider"], route["model"])
+    reasons = [
+        why_dark(row) for row in rows
+        if route["kind"] == "prepaid" or row.get("routable_reason") == DELISTED_REASON
+        or route["provider"] in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
+    ]
+    reason = ", ".join(filter(None, reasons)) if len(reasons) == len(rows) and all(reasons) else None
     assert reason, f"{endpoint_id} is not served, and the refresh recorded no reason that still holds"
     warnings.warn(f"{endpoint_id} is not served: {reason}", stacklevel=2)
     return False
