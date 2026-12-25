@@ -432,7 +432,8 @@ func TestReadConcurrencyAndStopOnFirstError(t *testing.T) {
 				if errors.Is(ctx.Err(), context.Canceled) {
 					canceled.Add(1)
 				}
-				return nil, ctx.Err()
+				// The file had arrived by then, so this worker goes on.
+				return io.NopCloser(bytes.NewReader(valid)), nil
 			},
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -451,6 +452,39 @@ func TestReadConcurrencyAndStopOnFirstError(t *testing.T) {
 			t.Fatalf("total opens = %d, want 8 (no further files started after first error)", opened.Load())
 		}
 	})
+}
+
+// A bucket that keeps old versions lets a file go that its retention rule holds.
+// The file is then missing from the live ones, and only its version tells.
+func TestGCSBucketRefusesAFileThatWasDeletedOrReplaced(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		item := func(name string, deleted bool) map[string]any {
+			one := map[string]any{"name": "settle-log/" + name, "generation": "1", "size": "9", "crc32c": "4waSgw=="}
+			if deleted && strings.Contains(r.URL.Query().Get("fields"), "timeDeleted") {
+				one["timeDeleted"] = "2026-12-24T23:00:00Z"
+			}
+			return one
+		}
+		kept := []map[string]any{item("2026-12-24T22:01:00+00:00_a", false)}
+		if r.URL.Query().Get("versions") == "true" {
+			kept = append(kept, item("2026-12-24T22:02:00+00:00_b", true))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": kept})
+	})
+	svc, err := storage.NewService(context.Background(), option.WithEndpoint("http://storage.test/"),
+		option.WithHTTPClient(&http.Client{Transport: handlerTransport{handler: handler}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewGCSBucket(svc, "test-bucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs, err := b.List(context.Background(), "settle-log/", "settle-log/2026-12-24T22:00:00", "settle-log/2026-12-24T22:03:00")
+	if err == nil || !strings.Contains(err.Error(), `2026-12-24T22:02:00+00:00_b" was deleted or replaced`) {
+		t.Fatalf("listed %v with %v, want the deleted file refused", objs, err)
+	}
 }
 
 func TestGCSBucketPaginationGenerationAndIntegrity(t *testing.T) {
@@ -496,15 +530,19 @@ func TestGCSBucketPaginationGenerationAndIntegrity(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			if q.Get("pageToken") == "" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"nextPageToken": "page-2",
+				page := map[string]any{
 					"items": []map[string]any{{
 						"name":       items[0].name,
 						"generation": strconv.FormatInt(items[0].gen, 10),
 						"size":       strconv.FormatUint(items[0].listSize, 10),
 						"crc32c":     items[0].listCRC,
 					}},
-				})
+				}
+				// As Cloud Storage does, only what was asked for.
+				if strings.HasPrefix(q.Get("fields"), "nextPageToken,") {
+					page["nextPageToken"] = "page-2"
+				}
+				_ = json.NewEncoder(w).Encode(page)
 				return
 			}
 			if q.Get("pageToken") != "page-2" {
@@ -567,6 +605,9 @@ func TestGCSBucketPaginationGenerationAndIntegrity(t *testing.T) {
 		if got.Get("prefix") != "settle-log/" || got.Get("startOffset") != "settle-log/2026-12-24T22:00:00" ||
 			got.Get("endOffset") != "settle-log/2026-12-24T22:03:00" {
 			t.Fatalf("page %d asked for prefix %q from %q to %q", i, got.Get("prefix"), got.Get("startOffset"), got.Get("endOffset"))
+		}
+		if got.Get("versions") != "true" || got.Get("fields") != "nextPageToken,items(name,generation,size,crc32c,timeDeleted)" {
+			t.Fatalf("page %d asked for versions %q and fields %q", i, got.Get("versions"), got.Get("fields"))
 		}
 	}
 
@@ -905,6 +946,20 @@ func TestSampleRefusals(t *testing.T) {
 					TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 6))},
 				},
 			},
+			wantMissing: true,
+		},
+		{
+			name: "a point from before the window",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{
+				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(now.Add(-SampleWindow-time.Second), 0))},
+			}},
+			wantMissing: true,
+		},
+		{
+			name: "a point later than now",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{
+				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(now.Add(time.Second), 0))},
+			}},
 			wantMissing: true,
 		},
 		{

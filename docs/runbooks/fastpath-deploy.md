@@ -126,13 +126,13 @@ auditor drains and closes it, reaping holds no terminal reached once their
 life and the grace have passed. A stream cut off is charged its last
 snapshot rather than its settle.
 
-That recovery is the auditor's, and it has a limit: a lease stopped at a
-gap in its settle log, a record the auditor never received, or one whose
-log it cannot read, it does not close (`fastpath-turn-off.md`): the lease
-stays, its holds held against the workspace's allowance, until a person
-refills it from the log's archive (`fastpath-alerts.md`, "Refilling a lease
-that stopped at a gap"). So after a forced exit, once the process is gone,
-fence its row and check that its leases do close:
+That recovery is the auditor's, and it has a limit: it does not close a lease
+stopped at a gap in its settle log, which is a record that the auditor never
+received (`fastpath-turn-off.md`). The lease stays, its holds held against the
+workspace's allowance, until a person refills it from the log's archive
+(`fastpath-alerts.md`, "Refilling a lease that stopped at a gap"). So after a
+forced exit, once the process is gone, fence its row and check that its leases
+do close:
 
 ```bash
 fastpathctl -database projects/P/instances/I/databases/D leave OLD_ADDRESS
@@ -147,9 +147,8 @@ exits 0 once the node owns no lease open or draining, whatever else its
 row says. Until then it exits 3 and lists each lease left, its workspace,
 ID and state, and `"Gap": true` for one stopped at a gap. `node` is not this check: a draining lease stopped at
 a gap is not open, so `node` says done while the lease is held. One left
-past the bound above is stopped at a gap or unreadable: it is a page to a
-person, and the lease is noted with its workspace and ID for the archive
-rebuild.
+past the bound above is a page to a person: it is refilled if `"Gap"` is true,
+and otherwise the auditor's alerts say why it waits.
 
 ## A record field the auditors must read first
 

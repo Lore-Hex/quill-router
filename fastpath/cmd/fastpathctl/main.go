@@ -264,7 +264,7 @@
 // in -database. It reads the lease's granted_at, samples
 // oldest_unacked_message_age for settle-log-archive before listing and reading
 // the archive over the lease's window, and runs auditor.Refill with a tick later
-// than any node's skew allowance asks for (refillAllowance). Before anything is
+// than any node's skew allowance asks for (store.MaxSkew). Before anything is
 // written, it prints the read counts, timestamps and the design's two trust
 // questions to standard error and reads one line from standard input; only a
 // whole line that is yes proceeds, and -yes is refused. It prints one JSON
@@ -764,7 +764,7 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 		return leaseCensusCommand(ctx, s, censusT, censusNow, *yes, e.censusPageSize, e.txnTimeout, out)
 	case "refill":
 		return refillCommand(ctx, s, store.LeaseRef{Workspace: workspace, LeaseID: refillLease},
-			refillProject, refillAllowance(cfg.Store), e, out)
+			refillProject, e, out)
 	case "decide-off-all":
 		off, at, err := s.DecideOffAll(ctx)
 		if err != nil {

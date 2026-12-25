@@ -943,7 +943,15 @@ release that the nodes run.
    that it prints. Establish both before you type `yes`:
    - **Nobody changed the settle log's topic or its archive subscription.** The
      audit logs have each change, and each seek. They keep a seek for 30 days, so
-     for an older lease the answer is no. This prints none for that time:
+     for an older lease the answer is no. A login needs the role Private Logs
+     Viewer to see seeks. This prints a line if yours does, since each Terraform
+     run reads the topic. If it prints nothing, the answer is no:
+
+     ```bash
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=30d --limit=1 --format='value(timestamp,protoPayload.methodName)'
+     ```
+
+     Then this must print nothing for the time of the question:
 
      ```bash
      gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
@@ -956,7 +964,8 @@ release that the nodes run.
      `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
      that time. The first of these gives the rule and since when it holds, which
      has to be 35 days (3024000 seconds) and before the grant. The second prints
-     nothing if nobody changed the bucket since:
+     nothing if nobody changed the bucket since. (The command itself refuses a
+     file that the bucket holds only as an old version.)
 
      ```bash
      gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy)'
@@ -973,6 +982,7 @@ release that the nodes run.
 
    | `why_not` says | What to do |
    |---|---|
+   | not stopped at a gap, or already has a stored boundary | An earlier run may have finished it, with its answer lost. Read the row, below. |
    | not draining | Step 1. |
    | no qualifying fence tick, has not caught up, or below the gap | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
    | the archive is missing a number | A publish that timed out can be stored later. Run it again after an hour. If the record is still missing, stop: a person decides what the lease is charged. |
@@ -984,6 +994,14 @@ release that the nodes run.
 
    Any other error is exit 1. Run it again: a refill that ended part way goes
    on where it stopped, and books nothing twice.
+
+   This is the lease's row. With no `gap_seq` and a `boundary_seq`, the refill is
+   done: go on with step 6. With neither, the lease did not stop at a gap, and
+   there is nothing to refill:
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT state, gap_seq, applied_seq, boundary_seq FROM tr_lease WHERE workspace_id='WORKSPACE' AND lease_id='LEASE'"
+   ```
 6. Wait until `status WORKSPACE` counts no open and no draining lease, and run
    `audit WORKSPACE`. Turn the workspace on again only when that exits 0.
 

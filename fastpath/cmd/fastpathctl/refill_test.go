@@ -195,7 +195,7 @@ func encodeRecord(t *testing.T, r record.Record) []byte {
 
 func newRefillFixture(t *testing.T, open opener) *refillFixture {
 	t.Helper()
-	return newRefillFixtureWithTick(t, open, refillAllowance(service.Defaults().Store))
+	return newRefillFixtureWithTick(t, open, store.MaxSkew)
 }
 
 // newRefillFixtureWithTick is a lease whose one tick in the archive carries the
@@ -587,17 +587,11 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 	}
 }
 
-// A node may run with a longer skew allowance than the default, and the command
-// cannot know it.
+// A node may run with any skew allowance up to store.MaxSkew, and the command
+// cannot know which.
 func TestRefillTakesNoTickThatANodesOwnSkewMightRefuse(t *testing.T) {
-	cfg := service.Defaults().Store
-	most := (cfg.Grace - cfg.PublishDeadline) / 2
-	if refillAllowance(cfg) < most {
-		t.Fatalf("the allowance is %v, and a node may run with a skew of nearly %v", refillAllowance(cfg), most)
-	}
-
 	open := onShared(t)
-	f := newRefillFixtureWithTick(t, open, refillAllowance(cfg)-time.Microsecond)
+	f := newRefillFixtureWithTick(t, open, store.MaxSkew-time.Microsecond)
 	var stderr, stdout bytes.Buffer
 	env := runEnv{
 		now:    func() time.Time { return f.readEndAt },
@@ -962,7 +956,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 			},
 		}
 		var stdout bytes.Buffer
-		code, err := refillCommand(context.Background(), wrapped, f.ref, "test-proj", service.Defaults().Store.Skew, env, &stdout)
+		code, err := refillCommand(context.Background(), wrapped, f.ref, "test-proj", env, &stdout)
 		if code != 1 || !errors.Is(err, auditor.ErrRefillCommitUnknown) || !errors.Is(err, boom) || stdout.Len() != 0 {
 			t.Fatalf("code=%d err=%v stdout=%q; want 1 and ErrRefillCommitUnknown", code, err, stdout.String())
 		}
@@ -989,7 +983,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 			},
 		}
 		var stdout bytes.Buffer
-		code, err := refillCommand(context.Background(), wrapped, f.ref, "test-proj", service.Defaults().Store.Skew, env, &stdout)
+		code, err := refillCommand(context.Background(), wrapped, f.ref, "test-proj", env, &stdout)
 		if code != notDone || err != nil {
 			t.Fatalf("code=%d err=%v stdout=%q; want 3", code, err, stdout.String())
 		}

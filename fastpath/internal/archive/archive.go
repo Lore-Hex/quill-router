@@ -289,10 +289,13 @@ func NewGCSBucket(svc *storage.Service, name string) (*GCSBucket, error) {
 }
 
 // List follows every page of objects in the bucket matching prefix and offsets.
+// It asks for old versions too: a bucket that keeps them lets go of a file that
+// its retention rule holds, and one missing from the archive must not pass.
 func (b *GCSBucket) List(ctx context.Context, prefix, startOffset, endOffset string) ([]Object, error) {
 	call := b.svc.Objects.List(b.name).
 		Prefix(prefix).
-		Fields("nextPageToken", "items(name,generation,size,crc32c)")
+		Versions(true).
+		Fields("nextPageToken", "items(name,generation,size,crc32c,timeDeleted)")
 	if startOffset != "" {
 		call = call.StartOffset(startOffset)
 	}
@@ -304,6 +307,9 @@ func (b *GCSBucket) List(ctx context.Context, prefix, startOffset, endOffset str
 		for _, item := range page.Items {
 			if item.Name == "" {
 				return errors.New("archive: storage list returned object with empty name")
+			}
+			if item.TimeDeleted != "" {
+				return fmt.Errorf("archive: object %q was deleted or replaced at %s", item.Name, item.TimeDeleted)
 			}
 			if item.Generation <= 0 {
 				return fmt.Errorf("archive: object %q has invalid generation %d", item.Name, item.Generation)
@@ -483,6 +489,10 @@ func Sample(ctx context.Context, client *monitoring.MetricClient, project, subsc
 						ErrSampleMissing, subscription, v.Int64Value)
 				}
 				end := endPB.AsTime().UTC()
+				if end.After(now) || end.Before(now.Add(-SampleWindow)) {
+					return time.Time{}, 0, fmt.Errorf("%w: point for %s is of %s, outside the %v before %s", ErrSampleMissing,
+						subscription, end.Format(time.RFC3339Nano), SampleWindow, now.UTC().Format(time.RFC3339Nano))
+				}
 				if !hasPoint || end.After(newestAt) {
 					hasPoint = true
 					newestAt = end

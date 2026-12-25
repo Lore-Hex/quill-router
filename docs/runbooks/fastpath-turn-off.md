@@ -212,7 +212,8 @@ to the route.
 
 ## A lease that does not end
 
-A lease stopped at a gap, or one whose settle log cannot be read, does not
-close by itself. The alerts name it. A person refills it from the settle log's
-archive (`fastpath-alerts.md`, "Refilling a lease that stopped at a gap"). Until
-then it stays reserved, and the nodes keep running.
+A lease stopped at a gap does not close by itself. The alerts name it. A person
+refills it from the settle log's archive (`fastpath-alerts.md`, "Refilling a
+lease that stopped at a gap"). Until then it stays reserved, and the nodes keep
+running. An `unreadable_record` alert is another matter: its lease can close
+without that record, and `fastpath-alerts.md`, "The kinds", says what to do.

@@ -69,16 +69,11 @@ func sampleArchiveMetric(ctx context.Context, project, subscription string, now 
 	return archive.Sample(ctx, client, project, subscription, now)
 }
 
-// refillAllowance is the allowance refillCommand takes. A node may run with a
-// -skew of its own, and store.New refuses one of half the grace or more.
-func refillAllowance(cfg store.Config) time.Duration { return cfg.Grace }
-
-// refillCommand refills ref from project's archive. allowance is how long after
-// the fence a tick has to carry its time. It must be no less than any node's
-// skew allowance, which this command does not know. More is safe: a later tick
-// comes after the same records.
+// refillCommand refills ref from project's archive. It takes a tick store.MaxSkew
+// after the fence, since it does not know the skew allowance that the nodes run
+// with. More than theirs is safe: a later tick comes after the same records.
 func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRef, project string,
-	allowance time.Duration, e runEnv, out io.Writer) (int, error) {
+	e runEnv, out io.Writer) (int, error) {
 	grantedAt, ok, err := s.GrantedAt(ctx, ref)
 	if err != nil {
 		return 1, err
@@ -119,7 +114,7 @@ func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRe
 		Messages:      read.Messages,
 		SampledAt:     sampledAt,
 		OldestUnacked: oldestUnacked,
-	}, allowance, confirm)
+	}, store.MaxSkew, confirm)
 	if err != nil {
 		if isRefillNotDone(err) {
 			return writeRefillAnswer(out, ref, res, false, err.Error())
