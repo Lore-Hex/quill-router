@@ -423,7 +423,7 @@ func TestRefillGoesByItsLeasesRegion(t *testing.T) {
 	f := newRefillFixture(t, open)
 	for region, want := range map[string][]string{
 		"us-central1": {"test-proj", "settle-log-archive", "tr-fastpath-archive-settle-log-test-proj"},
-		"us-east4":    {"test-proj", "settle-log-archive-us-east4", "tr-fastpath-archive-settle-log-us-east4-test-proj"},
+		"us-east4":    {"test-proj", "settle-log-archive-us-east4", "tr-fp-settle-log-us-east4-test-proj"},
 	} {
 		if _, err := shared.Apply(context.Background(), []*spanner.Mutation{spanner.UpdateMap("tr_lease", map[string]any{
 			"workspace_id": f.ws, "lease_id": f.ref.LeaseID, "region": region})}); err != nil {
@@ -446,16 +446,22 @@ func TestRefillGoesByItsLeasesRegion(t *testing.T) {
 			t.Errorf("a lease of %s: code %d, %v, %s; read %q, want %q", region, code, err, stdout.String(), got, want)
 		}
 	}
-	// A region that cannot be read is no region: nothing else is.
-	unread := errors.New("no answer")
-	code, err := refillCommand(context.Background(), regionless{refillStore: f.store, err: unread}, f.ref, "test-proj",
-		runEnv{}, io.Discard)
-	if code != 1 || !errors.Is(err, unread) {
-		t.Errorf("a lease whose region cannot be read: code %d, %v", code, err)
+}
+
+// TestRefillReadsItsLeaseFirst: a lease that cannot be read, or is not there,
+// ends the command, and nothing is read, asked or answered after it.
+func TestRefillReadsItsLeaseFirst(t *testing.T) {
+	for _, unread := range []error{errors.New("no answer"), store.ErrNoLease} {
+		var out bytes.Buffer
+		code, err := refillCommand(context.Background(), regionless{err: unread}, store.LeaseRef{Workspace: "ws1", LeaseID: "l1"},
+			"test-proj", runEnv{}, &out)
+		if code != 1 || !errors.Is(err, unread) || out.Len() != 0 {
+			t.Errorf("%v: code %d, %v, answered %q", unread, code, err, out.String())
+		}
 	}
 }
 
-// regionless is a store that cannot read a lease's row.
+// regionless is a store that cannot read a lease's row, and does nothing else.
 type regionless struct {
 	refillStore
 	err error

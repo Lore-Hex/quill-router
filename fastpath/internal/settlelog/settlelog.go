@@ -53,10 +53,14 @@ func Names(region string) (topics, subscriptions []string) {
 }
 
 // Archive is a region's own archive of its settle log: the subscription that
-// writes it, and its bucket in project.
+// writes it, and its bucket in project. The bucket of any region but the first
+// has a shorter name, since one with the region in it would be longer than the
+// 63 characters that Cloud Storage takes.
 func Archive(region, project string) (subscription, bucket string) {
-	end := nameEnd(region)
-	return "settle-log-archive" + end, "tr-fastpath-archive-settle-log" + end + "-" + project
+	if region == FirstRegion {
+		return "settle-log-archive", "tr-fastpath-archive-settle-log-" + project
+	}
+	return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project
 }
 
 func nameEnd(region string) string {
