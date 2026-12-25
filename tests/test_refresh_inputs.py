@@ -84,8 +84,11 @@ def test_static_inputs_cover_dynamic_and_data_reads() -> None:
         "src/trusted_router/static/fonts/archivo-latin.woff2",
         "uv.lock",
         ".github/workflows/refresh-prices.yml",
+        "tests/test_live_catalog.py",  # what every snapshot must pass
+        "tests/test_provider_wave3_catalogs.py",
     ):
         assert covered(path, specs), path
+    assert not covered("tests/test_billing.py", specs)
 
 
 def test_static_pages_are_not_refresh_inputs() -> None:

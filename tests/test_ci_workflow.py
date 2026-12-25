@@ -1000,6 +1000,10 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
     assert 'push) base="${PUSH_BEFORE}" ;;' in script
     assert 'pull_request) base="${PR_BASE_SHA}" ;;' in script
     assert 'compare/main...${head}' in script and ".merge_base_commit.sha" in script
+    # A commit already on main, a carried price snapshot, is judged as its
+    # push would be: against its parent.
+    assert """if [ "${base}" = "${head}" ]; then
+      base=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head}" --jq '.parents[0].sha // empty' || true)""" in script
     assert scope["env"]["PUSH_BEFORE"] == "${{ github.event.before }}"
     assert scope["env"]["PR_BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     # No history is cloned: the base is fetched at depth 1 and the two trees

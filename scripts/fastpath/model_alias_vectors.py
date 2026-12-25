@@ -9,8 +9,10 @@ router_model_aliases spelling of a catalog id, and the system1models,
 nyte/ and auto-routing spellings with and without a variant suffix, to
 fastpath/testdata/model_alias_vectors_v1.json. The Go test holds the port to
 every entry; tests/test_fastpath_model_alias_vectors.py fails when the file
-is not what this script writes now, so a new alias or catalog model reaches
-the port's test before any release.
+is not what this script writes now from the frozen test catalog
+(tests/frozen_catalog.py). So a new alias reaches the port's test in the pull
+request that adds it, and a new model when the copy is next refreshed: the port
+maps ids by rules that no single model changes.
 
     uv run python scripts/fastpath/model_alias_vectors.py [--print]
 """

@@ -187,8 +187,8 @@ rules keep the race winnable without ever pushing an untested tree:
   when the snapshot changes only data (no self-healed parser). The run
   finishes, and the snapshot commit is carried onto main's head and pushed at
   once. Its statuses name the run that checked its data. That happens only
-  when the run concluded success, main gained no refresh input, alias vectors
-  move only over an unchanged `fastpath/`, and main's head has no ci.yml run
+  when the run concluded success, main gained no refresh input, and main's
+  head has no ci.yml run
   that concluded without success. After the push, the carried SHA gets its
   own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
   a green run of that exact SHA. The job's "Wait for the accepted snapshot's

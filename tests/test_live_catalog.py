@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 import pytest
 from defusedxml import ElementTree
 from fastapi.testclient import TestClient
 
+from trusted_router import catalog_data
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -31,6 +33,13 @@ pytestmark = pytest.mark.live_catalog
 def site() -> TestClient:
     settings = Settings(environment="test", rate_limit_enabled=False)
     return TestClient(create_app(settings, init_observability=False))
+
+
+def test_freshness_is_judged_as_production_judges_it() -> None:
+    """On today's files by today's clock: an expired manifest's routes are not
+    sold, and another provider's price is the published one."""
+    live = os.environ["TR_TEST_CATALOG"] == "live"
+    assert (abs(catalog_data._utc_now() - datetime.now(UTC)) < timedelta(days=1)) == live
 
 
 def test_every_refreshed_file_is_whole() -> None:

@@ -196,6 +196,17 @@ def test_bedrock_runtime_table_check_follows_the_hourly_canary() -> None:
     assert _bedrock_runtime_table_disagreements(rest, [r for r in rows if r["id"] != withheld_model])
 
 
+@pytest.mark.live_catalog
+def test_no_route_bills_cached_input_by_the_wrong_rule() -> None:
+    """The rule and the enclave's dispatch agree on every endpoint. Where they
+    do not, cached input is billed twice, or not at all."""
+    assert {
+        endpoint.id: endpoint.upstream_id for endpoint in MODEL_ENDPOINTS.values()
+        if provider_input_excludes_cache(endpoint.provider, endpoint.model_id)
+        != _enclave_relays_anthropic_native_usage(endpoint.provider, endpoint.upstream_id, endpoint.model_id)
+    } == {}
+
+
 def test_the_rule_is_the_enclaves_dispatch_over_the_whole_catalog() -> None:
     """For every endpoint of the catalog, every usage type included, the
     rule over (provider, model_id) answers exactly as the enclave's dispatch
@@ -203,18 +214,14 @@ def test_the_rule_is_the_enclaves_dispatch_over_the_whole_catalog() -> None:
     equivalence (a Bedrock Claude id outside us.anthropic., a Vertex
     anthropic/ model outside claude-, a third reseller relaying native
     usage) fails here, naming it."""
-    disagreements = []
     by_kind = {"anthropic": 0, "amazon-bedrock": 0, "google-vertex": 0, "azure": 0, "other_anthropic_publisher": 0}
     for endpoint in MODEL_ENDPOINTS.values():
         rule = provider_input_excludes_cache(endpoint.provider, endpoint.model_id)
-        dispatch = _enclave_relays_anthropic_native_usage(endpoint.provider, endpoint.upstream_id, endpoint.model_id)
-        if rule != dispatch:
-            disagreements.append((endpoint.id, endpoint.upstream_id, rule, dispatch))
         if rule:
             by_kind[endpoint.provider] += 1
         elif endpoint.model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX):
             by_kind["other_anthropic_publisher"] += 1
-    assert not disagreements, disagreements
+    test_no_route_bills_cached_input_by_the_wrong_rule()
     # The router's own table of Bedrock runtime profiles (the us.anthropic.
     # ids the Bedrock runtime serves) is exactly the provider's reviewed
     # Claude rows, and the catalog publishes exactly the ones whose hourly

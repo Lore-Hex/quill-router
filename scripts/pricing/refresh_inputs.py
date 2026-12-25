@@ -302,6 +302,13 @@ def lift_tests() -> list[str] | None:
     return sorted({test for entry in current for test in entry.tests})
 
 
+def live_tests() -> list[str]:
+    """The tests every snapshot must pass (ci.yml's live-catalog job). When
+    main changes one, the snapshot has not passed the new one yet."""
+    return sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_*.py")
+                  if "mark.live_catalog" in path.read_text(encoding="utf-8"))
+
+
 def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], list[str]]:
     if replay is None:
         return list(QUARANTINE_INPUTS), []
@@ -309,7 +316,7 @@ def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], li
     entries = entry_points(text)
     modules = sorted(path.as_posix() for path in closure(entries, checked=False))
     extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
-    inputs = [*STATIC_INPUTS, *extra]
+    inputs = [*STATIC_INPUTS, *extra, *live_tests()]
     if replay:
         # The tests can read any file. Check every nonempty diff, not just
         # changes under src/. Never let a replacement test vouch for a lift.

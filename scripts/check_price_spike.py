@@ -44,6 +44,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
+from trusted_router.pricing import cache_token_prices_microdollars
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
 DEFAULT_SPIKE_RATIO = 2.0  # 100% increase = ≥2× the previous value
@@ -1074,6 +1075,9 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
 )
 
 
+CACHED_SUFFIX = " cached-input"
+
+
 def _load(path: Path) -> dict[str, dict[str, str]]:
     """Return {model_id: {"prompt": str, "completion": str}} from a snapshot file."""
     snapshot = json.loads(path.read_text(encoding="utf-8"))
@@ -1207,7 +1211,7 @@ def _add_manifest_rate_pair(
 
     if "cached_input_token_price_per_m" not in pricing:
         return
-    cached_key = f"{key} cached-input"
+    cached_key = f"{key}{CACHED_SUFFIX}"
     if cached_key in out:
         raise ValueError(f"duplicate provider-manifest rate: {cached_key}")
     out[cached_key] = {
@@ -1331,6 +1335,21 @@ def _to_decimal(value: str) -> Decimal:
         return Decimal("0")
 
 
+def _cached_price_without_a_rate(
+    route: str, after: dict[str, dict[str, str]]
+) -> dict[str, str] | None:
+    """What cached input costs on a route that is still sold but no longer
+    states a cached price: settlement then charges its share of the input
+    price, all of it for most providers. None for any other missing rate."""
+    sold = after.get(route.removesuffix(CACHED_SUFFIX)) if route.endswith(CACHED_SUFFIX) else None
+    if sold is None:
+        return None
+    unit = Decimal("1000000000000")
+    read, _write = cache_token_prices_microdollars(
+        route_provider(route) or "", int(_to_decimal(sold["prompt"]) * unit))
+    return {"prompt": str(read / unit), "completion": "0"}
+
+
 def check(
     before: dict[str, dict[str, str]],
     after: dict[str, dict[str, str]],
@@ -1350,10 +1369,10 @@ def check(
     drop = Decimal(str(drop_ratio))
 
     for model_id, prev in before.items():
-        if model_id not in after:
+        cur = after.get(model_id) or _cached_price_without_a_rate(model_id, after)
+        if cur is None:
             removed.append(model_id)
             continue
-        cur = after[model_id]
         prev_p = _to_decimal(prev["prompt"])
         cur_p = _to_decimal(cur["prompt"])
         prev_c = _to_decimal(prev["completion"])

@@ -953,6 +953,30 @@ def test_removed_model_does_not_fail_but_is_listed() -> None:
     assert "c/d" in removed
 
 
+@pytest.mark.parametrize(("provider", "cached", "fails"), [
+    # Cached input now costs the input price, 1.35 a million.
+    ("chutes", "0.000000135", True),
+    ("chutes", "0.00000135", False),
+    # A provider with a standing discount: a tenth of the input price.
+    ("mistral", "0.000000135", False),
+    ("mistral", "0.0000000135", True),
+])
+@pytest.mark.parametrize("tier", ["", " tier[max=200000]"])
+def test_a_route_that_loses_its_cached_price_is_judged_by_what_cached_input_costs_then(
+    provider: str, cached: str, fails: bool, tier: str,
+) -> None:
+    route = f"a/b [{provider}:{provider}:a/b]{tier}"
+    kept = {route: {"prompt": "0.00000135", "completion": "0.000004"}}
+    failures, _, removed = check(
+        {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}, kept)
+    assert (len(failures), removed) == (int(fails), [])
+    if fails:
+        assert check_price_spike.route_provider(f"{route} cached-input") == provider
+    # The route itself gone: nothing is sold, at any price.
+    before = {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert check(before, {}) == ([], [], list(before))
+
+
 def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
     """2026-11-19: an OpenRouter /endpoints outage dropped 95 of 174 models."""
     from scripts.check_price_spike import main

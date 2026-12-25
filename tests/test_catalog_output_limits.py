@@ -145,6 +145,7 @@ def test_manifest_caps_match_the_source_rows():
     assert checked > 500
 
 
+@pytest.mark.live_catalog
 @pytest.mark.catalog_as_built
 def test_v1_models_publishes_caps_for_most_tool_models(client):
     rows = client.get("/v1/models").json()["data"]

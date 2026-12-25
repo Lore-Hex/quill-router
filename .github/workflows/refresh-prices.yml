@@ -1590,7 +1590,15 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
                 -p 'test-failures-*' -p 'live-failures-*' -D "/tmp/snapshot-ci-failures/attempt-${attempt}"; then
-              downloaded=1
+              # A shard whose upload failed is not among them.
+              if lost=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.conclusion == "failure") | .name' \
+                  | uv run python -m scripts.pricing.quarantine shards-without-record /tmp/snapshot-ci-failures) \
+                  && [ -z "${lost}" ]; then
+                downloaded=1
+              else
+                echo "::warning title=Snapshot CI failure records::no record of ${lost:-some failed shards}"
+              fi
               break
             fi
             echo "::warning title=Snapshot CI failure records::download attempt ${attempt} failed"

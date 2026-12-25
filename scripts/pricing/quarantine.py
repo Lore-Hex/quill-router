@@ -78,6 +78,7 @@ Usage:
   python -m scripts.pricing.quarantine diagnose --baseline DIR --failures DIR \
       --state STATE --out STATE --ci-run ID --spike-holds RECORD
   python -m scripts.pricing.quarantine failures-from-log LOG OUT
+  python -m scripts.pricing.quarantine shards-without-record DIR < failed job names
   python -m scripts.pricing.quarantine reproduce --repo OWNER/NAME --ci-run ID --sha SHA
 """
 
@@ -484,6 +485,23 @@ _SHARD_JOB = re.compile(r"^(?:test(?:-heavy)?|live-catalog) \(\d+\)$")
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (tests/\S.*?)(?: - .*)?$")
 _FAILED_TEST = re.compile(r"^tests/[\w./-]+\.py::.+$")
 _FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
+
+
+def shards_without_record(failed_jobs: Iterable[str], records: Path) -> list[str]:
+    """Failed shards whose failure record was not among the downloads: one
+    upload can fail while the others arrive. live-catalog runs under the name
+    "test (N)" on a commit that changes only data."""
+    missing = []
+    for job in failed_jobs:
+        shard = _SHARD_JOB.match(job)
+        if shard is None:
+            continue
+        number = job[job.index("(") + 1:-1]
+        names = (f"test-failures-heavy-{number}",) if job.startswith("test-heavy") else (
+            f"test-failures-{number}", f"live-failures-{number}")
+        if not any(any(records.rglob(f"{name}/failures.json")) for name in names):
+            missing.append(job)
+    return missing
 
 
 def failures_from_log(text: str) -> dict[str, list[str]]:
@@ -1103,6 +1121,9 @@ def main(argv: list[str] | None = None) -> int:
                               help="write the failure record pytest's summary in a CI log implies")
     from_log.add_argument("log", type=Path, help="output of gh run view --log-failed")
     from_log.add_argument("out", type=Path, help="failures.json to write")
+    unrecorded = sub.add_parser("shards-without-record",
+                                help="print the failed shards, from job names on stdin, whose record is not in DIR")
+    unrecorded.add_argument("records", type=Path)
     again = sub.add_parser("reproduce", help="exit 0 only if a CI run's failed tests fail again offline")
     again.add_argument("--repo", required=True)
     again.add_argument("--ci-run", required=True)
@@ -1117,6 +1138,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - any error reruns the failed jobs as before
             print(f"Could not reproduce ci run {args.ci_run}: {type(exc).__name__}: {exc}")
             return NOT_CHECKED
+
+    if args.command == "shards-without-record":
+        for job in shards_without_record(sys.stdin.read().splitlines(), args.records):
+            print(job)
+        return 0
 
     if args.command == "failures-from-log":
         record = failures_from_log(args.log.read_text(encoding="utf-8", errors="replace"))

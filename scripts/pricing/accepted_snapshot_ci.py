@@ -4,7 +4,7 @@ The hourly refresh (.github/workflows/refresh-prices.yml) may publish a
 data-only snapshot on the strength of its CI run on an earlier main: the
 snapshot commit is carried onto main's newer head and pushed at once instead
 of starting a new 20-minute CI run that main's next merge would cancel again
-(the publication step's comment lists the five rules). The carried SHA itself
+(the publication step's comment lists the rules). The carried SHA itself
 has had no CI run yet, so right after the push the step dispatches one on the
 refresh branch, and this step waits for it:
 

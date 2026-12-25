@@ -169,7 +169,13 @@ jobs:
             pull_request) base="${PR_BASE_SHA}" ;;
             *)
               base=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${head}" \
-                --jq '.merge_base_commit.sha // empty' || true) ;;
+                --jq '.merge_base_commit.sha // empty' || true)
+              # Already on main: a price snapshot pushed there with the
+              # workflow token, which starts no push run. Its base is the
+              # commit before it, as for a push.
+              if [ "${base}" = "${head}" ]; then
+                base=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head}" --jq '.parents[0].sha // empty' || true)
+              fi ;;
           esac
           # Why every path-scoped job runs; empty while the paths decide.
           full=""
