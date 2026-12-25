@@ -163,7 +163,7 @@ PAGES = {
         "route": "/#deck",
         "label": "Buyer deck",
         "group": "exchange",
-        "menu_description": "The October buyer deck",
+        "menu_description": "The December buyer deck",
         "builder": "anchor",
         "body": "nyte-v2/buyer-deck.html",
     },
