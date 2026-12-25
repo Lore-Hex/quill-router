@@ -107,7 +107,10 @@ def test_a_worker_that_waits_for_a_hung_one_ends_with_the_test(monkeypatch: pyte
         assert not worker.is_alive()
 
 
-def test_a_worker_that_cannot_start_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("on_the_database", [False, True])
+def test_a_worker_that_cannot_start_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch, on_the_database: bool,
+) -> None:
     _store, db = make_fake_store()
     started: list[threading.Thread] = []
     real_start = threading.Thread.start
@@ -121,9 +124,13 @@ def test_a_worker_that_cannot_start_leaves_nothing_behind(monkeypatch: pytest.Mo
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", start)
         with pytest.raises(RuntimeError, match="can't start"):
-            run_threads([lambda: db.run_in_transaction(lambda _transaction: None)] * 2, db=db)
+            run_threads(
+                [lambda: db.run_in_transaction(lambda _transaction: None)] * 2,
+                db=db if on_the_database else None)
     assert not started[0].is_alive()
     assert db._ready_barrier is None
+    # Without a database it had not begun; with one, it commits without the other.
+    assert db.commits == int(on_the_database)
 
 
 def test_the_transports_budget_stands_still_while_the_workers_meet() -> None:

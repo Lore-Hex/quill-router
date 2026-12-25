@@ -33,8 +33,9 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
     """Run the targets at once and return their answers in order, or raise the
     first failure of any of them.
 
-    With `db`, the workers must meet at their first commits: every one of them
-    has read before any of them writes. Afterwards a transaction waits for nobody.
+    The workers meet first: without `db` before any of them begins, and with it
+    at their first commits, so that every one of them has read before any of
+    them writes. Afterwards a transaction waits for nobody.
     The transport's budget stands still meanwhile: a long wait for the others
     must not use up the time a worker has for its own calls."""
     answers: dict[int, T] = {}
@@ -42,20 +43,23 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
     met = threading.Event()
 
     def meet() -> None:
-        db._ready_barrier = None
+        if db is not None:
+            db._ready_barrier = None
         met.set()
 
-    barrier = StartBarrier(len(targets), action=meet) if db is not None else None
+    barrier = StartBarrier(len(targets), action=meet)
 
     def work(index: int, target: Callable[[], T]) -> None:
         try:
+            if db is None:
+                barrier.wait()
             answers[index] = target()
         except BaseException as exc:  # noqa: BLE001 - raised on the test's thread
             failures.append(exc)
         finally:
             # A worker that is done will not come to the meeting. The others
             # then commit without it, and the test fails.
-            if barrier is not None and not met.is_set():
+            if not met.is_set():
                 barrier.abort()
 
     threads = [
@@ -79,15 +83,15 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
                 thread.start()
             hung = join_until(started + HANG_GUARD_SECONDS)
         finally:
-            if barrier is not None:
+            if db is not None:
                 db._ready_barrier = None
-                if not met.is_set():
-                    barrier.abort()
+            if not met.is_set():
+                barrier.abort()
             # Those that only waited for a hung worker, or for one that did not
             # start, end now and not during a later test.
             join_until(time.monotonic() + CLEANUP_SECONDS)
     if failures:
         raise failures[0]
     assert not hung, f"{len(hung)} of {len(threads)} workers hang"
-    assert db is None or met.is_set(), "the workers never met"
+    assert met.is_set(), "the workers never met"
     return [answers[index] for index in range(len(targets))]

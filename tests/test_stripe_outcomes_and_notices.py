@@ -10,7 +10,6 @@ import io
 import json
 import logging
 import re
-import threading
 import uuid
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
@@ -23,10 +22,7 @@ from fastapi.testclient import TestClient
 
 from scripts import stripe_webhook_events
 from tests.fakes.spanner import make_fake_store
-from tests.spanner_races import (
-    StartBarrier,
-    run_threads,
-)
+from tests.spanner_races import run_threads
 from trusted_router import acquisition
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -3358,16 +3354,13 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
                 reason="card_declined",
                 initiating_user_id=user.id,
             )
-        barrier = StartBarrier(2)
 
         def _worker(
             ws_id: str,
             pi_id: str,
             u: str = user.id,
             email: str = f"conc-{i}@example.com",
-            b: threading.Barrier = barrier,
         ) -> bool:
-            b.wait()
             return mem.claim_topup_failure_email(
                 ws_id,
                 u,
@@ -3399,7 +3392,6 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             reason="card_declined",
             initiating_user_id=None,
         )
-        barrier2 = StartBarrier(2)
 
         def _shared_worker(
             u: str,
@@ -3407,9 +3399,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             w: str = ws_shared,
             pi: str = f"pi_shared_{i}",
             ev: str = f"evt_shared_{i}",
-            b: threading.Barrier = barrier2,
         ) -> bool:
-            b.wait()
             return mem.claim_topup_failure_email(
                 w, u, pi, now, expected_failure_event_id=ev, expected_recipient_email=email
             ) is not None
