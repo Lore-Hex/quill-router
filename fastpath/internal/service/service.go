@@ -640,6 +640,9 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 	if c.Spanner == nil || c.PubSub == nil {
 		return errors.New("service: a Spanner client and a Pub/Sub client")
 	}
+	if err := readsItsTopics(ctx, cfg, c.PubSub); err != nil {
+		return err
+	}
 	if cfg.Alert == nil {
 		cfg.Alert = func(subject, what string) { writeAlert(alertOutput, subject, what) }
 	}
@@ -666,6 +669,20 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 		log.Printf("fastpath: the owner's clock readings offset by %v", cfg.ClockOffset)
 	}
 	return lifecycle(ctx, func(p *parts) { p.start(ctx, cfg, c, s, settle, records) })
+}
+
+// readsItsTopics refuses a node with a RegionRange whose auditor would read
+// other topics than it publishes to: with two regions, a subscription made on
+// the other's topic has its name right and leaves its own region's records
+// unread (docs/design/fast-admission-regions.md, section 5, point 3).
+func readsItsTopics(ctx context.Context, cfg Config, client *pubsub.Client) error {
+	if cfg.RegionRange == (netip.Prefix{}) || !cfg.Auditor {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, StartDeadline)
+	defer cancel()
+	return cmp.Or(settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic),
+		settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic))
 }
 
 // start starts the process's parts, ctx being Run's: the Spanner client's

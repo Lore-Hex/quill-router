@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -437,6 +438,72 @@ func TestAnAuditorMemberWritesSettlesWhenAsked(t *testing.T) {
 			}
 			if want := map[bool][]string{true: {store.QuarantineRowMissing}}[writes]; !slices.Equal(kept, want) {
 				t.Errorf("settles kept for %v, want %v", kept, want)
+			}
+		})
+	}
+}
+
+// TestANodeWithARangeReadsWhatItPublishes: a node with a range starts only when
+// Pub/Sub says that each of its subscriptions reads the topic it publishes to.
+// One without a range, or that reads neither, does not ask.
+func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
+	const topics, subs = "projects/spike/topics/", "projects/spike/subscriptions/"
+	asked := errors.New("past the subscriptions")
+	for _, tc := range []struct {
+		name          string
+		auditor       string // what the settle log's subscription reads
+		stager        string
+		refuse        codes.Code
+		within        string
+		reads         bool
+		want          string // what Run ends with; empty is asked's
+		subscriptions int32
+	}{
+		{"its own", "settle-log", "records", 0, "127.0.0.0/8", true, "", 2},
+		{"another settle log", "settle-log-us-east4", "records", 0, "127.0.0.0/8", true,
+			subs + "a reads " + topics + "settle-log-us-east4, not " + topics + "settle-log", 2},
+		{"another record topic", "settle-log", "records-us-east4", 0, "127.0.0.0/8", true,
+			subs + "s reads " + topics + "records-us-east4, not " + topics + "records", 2},
+		{"each other's", "records", "settle-log", 0, "127.0.0.0/8", true, "a reads " + topics + "records, not", 2},
+		{"no answer", "settle-log", "records", codes.PermissionDenied, "127.0.0.0/8", true, "what " + subs + "a reads: ", 2},
+		{"no range", "settle-log-us-east4", "records-us-east4", 0, "", true, "", 0},
+		{"no auditor", "settle-log-us-east4", "records-us-east4", 0, "127.0.0.0/8", false, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got atomic.Int32
+			ps, _ := fakePubSub(t, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+				cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if _, ok := req.(*pubsubpb.GetSubscriptionRequest); ok {
+					got.Add(1)
+					if tc.refuse != 0 {
+						return status.Error(tc.refuse, "refused")
+					}
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}))
+			for _, topic := range []string{"settle-log-us-east4", "records-us-east4"} {
+				if _, err := ps.TopicAdminClient.CreateTopic(t.Context(), &pubsubpb.Topic{Name: topics + topic}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, topic := range map[string]string{"a": tc.auditor, "s": tc.stager} {
+				if _, err := ps.SubscriptionAdminClient.CreateSubscription(t.Context(), &pubsubpb.Subscription{
+					Name: subs + name, Topic: topics + topic, AckDeadlineSeconds: 10}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := config(listen(t))
+			cfg.Auditor, cfg.SettleSubscription, cfg.RecordSubscription = tc.reads, subs+"a", subs+"s"
+			if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
+				t.Fatal(err)
+			}
+			cfg.warm = func() error { return asked }
+			err := Run(t.Context(), cfg, Clients{Spanner: &spanner.Client{}, PubSub: ps})
+			if tc.want == "" && !errors.Is(err, asked) || tc.want != "" && (errors.Is(err, asked) || err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("Run: %v, want %q", err, tc.want)
+			}
+			if got.Load() != tc.subscriptions {
+				t.Errorf("Pub/Sub was asked %d times, want %d", got.Load(), tc.subscriptions)
 			}
 		})
 	}
