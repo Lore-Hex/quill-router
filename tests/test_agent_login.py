@@ -575,6 +575,12 @@ def test_disabled_user_cannot_approve_or_exchange(client: TestClient) -> None:
         ).status_code
         == 403
     )
+    closed = client.post(
+        "/auth/approve",
+        data={"consent": consent_id, "csrf_token": csrf, "limit": "0.03"},
+        headers={"x-trustedrouter-user": "blocked@example.test"},
+    )
+    assert closed.status_code == 403 and "This account is closed." in closed.text
 
     # Previously approved code cannot mint a key once the user is disabled.
     exchanged = client.post("/v1/auth/keys", json={"code_verifier": verifier_after})
@@ -582,29 +588,45 @@ def test_disabled_user_cannot_approve_or_exchange(client: TestClient) -> None:
     assert STORE.list_keys(STORE.list_workspaces_for_user(user_id)[0].id) == []
 
 
-def test_admin_removed_after_approving_gets_no_key(client: TestClient) -> None:
-    verifier = "removed-admin-" + "r" * 32
-    owner = STORE.ensure_user("workspace-owner@example.test")
-    workspace_id = STORE.list_workspaces_for_user(owner.id)[0].id
-    STORE.add_members(workspace_id, ["removed-admin@example.test"], "admin")
-    session_raw, user_id, _ = _session_for("removed-admin@example.test", workspace_id=workspace_id)
-    client.cookies.set("tr_session", session_raw)
+def _approve_link(client: TestClient, verifier: str, limit: str | None) -> httpx.Response:
     page = client.get("/auth/agent", params={"code_challenge": _pkce_challenge(verifier)})
     assert page.status_code == 200, page.text
-    approved = client.post(
-        "/auth/approve",
-        data={
-            "consent": _hidden_input(page.text, "consent"),
-            "csrf_token": _hidden_input(page.text, "csrf_token"),
-            "limit": "10000",
-        },
-        follow_redirects=False,
-    )
-    assert approved.status_code == 302
+    fields = {"consent": _hidden_input(page.text, "consent"), "csrf_token": _hidden_input(page.text, "csrf_token")}
+    if limit is not None:
+        fields["limit"] = limit
+    return client.post("/auth/approve", data=fields, follow_redirects=False)
 
-    STORE.remove_members(workspace_id, [user_id])
-    assert client.post("/v1/auth/keys", json={"code_verifier": verifier}).status_code == 403
+
+@pytest.mark.parametrize(("change", "status"), [("removed", 403), ("member", 403), ("paused", 503), ("closed", 403)])
+def test_no_key_when_the_approval_no_longer_counts(client: TestClient, change: str, status: int) -> None:
+    verifier = f"{change}-after-approval-" + "r" * 32
+    owner = STORE.ensure_user("workspace-owner@example.test")
+    workspace_id = STORE.list_workspaces_for_user(owner.id)[0].id
+    STORE.add_members(workspace_id, ["other-admin@example.test"], "admin")
+    session_raw, user_id, _ = _session_for("other-admin@example.test", workspace_id=workspace_id)
+    client.cookies.set("tr_session", session_raw)
+    assert _approve_link(client, verifier, "10000").status_code == 302
+
+    if change == "paused":
+        STORE.update_workspace(workspace_id, billing_paused=True)
+    elif change == "closed":
+        STORE.in_memory_target.users[user_id].disabled = True
+    else:
+        STORE.remove_members(workspace_id, [user_id])
+        if change == "member":
+            STORE.add_members(workspace_id, ["other-admin@example.test"], "member")
+    refused = client.post("/v1/auth/keys", json={"code_verifier": verifier})
+    assert refused.status_code == status, refused.text
     assert STORE.list_keys(workspace_id) == []
+
+
+def test_approval_without_a_limit_field_keeps_the_default(client: TestClient) -> None:
+    verifier = "no-limit-field-" + "n" * 32
+    session_raw, _, _ = _session_for("no-limit-field@example.test")
+    client.cookies.set("tr_session", session_raw)
+    assert _approve_link(client, verifier, None).status_code == 302
+    key = STORE.get_key_by_raw(client.post("/v1/auth/keys", json={"code_verifier": verifier}).json()["key"])
+    assert key is not None and key.limit_microdollars == 30_000
 
 
 # 2. New Google and GitHub sign-ups return to /auth/agent with starter credit and no management key
@@ -970,6 +992,13 @@ def test_normal_auth_flow_behaves_exactly_as_before(client: TestClient) -> None:
     assert spoof.status_code == 200
     assert "Approve agent API key" not in spoof.text
     assert 'name="usage_limit_type"' in spoof.text
+    spoofed = client.post(
+        "/auth/approve",
+        data={"consent": _hidden_input(spoof.text, "consent"), "csrf_token": _hidden_input(spoof.text, "csrf_token"), "limit": "5"},
+        follow_redirects=False,
+    )
+    assert parse_qs(urlsplit(spoofed.headers["location"]).query)["code"][0].startswith("auth_code-")
+    assert client.post("/v1/auth/keys", json={"code_verifier": verifier}).status_code == 202
 
     approved = client.post(
         "/auth/approve",
@@ -1134,13 +1163,15 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
     request: pytest.FixtureRequest,
 ) -> None:
     request.addfinalizer(brand_theme.brand_theme.cache_clear)
+    monkeypatch.delenv("TR_AGENT_LOGIN_PUBLIC", raising=False)
 
     # Default (off): all discovery surfaces hidden, /auth/agent endpoints still work.
     default_settings = Settings(environment="test", storage_backend="memory")
     assert default_settings.agent_login_public is False
     with TestClient(create_app(default_settings, init_observability=False)) as off_client:
         assert off_client.get("/auth.md").status_code == 404
-        assert "## Get an API key in one command" not in off_client.get("/llms.txt").text
+        for path in ("/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
+            assert "## Get an API key in one command" not in off_client.get(path).text, path
         assert 'id="coding-agent"' not in off_client.get("/").text
         assert "/auth.md" not in off_client.get("/").text
         assert 'id="one-command-key"' not in off_client.get("/docs/agent-setup").text
@@ -1346,7 +1377,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
 
             # Step 2 before approval: names the answer, keeps verifier, does not add key.
             step2_before = subprocess.run(  # noqa: S603
-                [shell_path, "-c", finish_cmd],
+                [shell_path, "-c", f"set -C\n{finish_cmd}"],
                 cwd=work,
                 env=shell_env,
                 capture_output=True,
@@ -1394,15 +1425,18 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
 
             # Where .env cannot keep the key, the approval is not used up.
             blocked_cmd = "answer='{\"key\":\"sk-tr-old\"}'\n" + finish_cmd.replace("$(pwd | cksum", f"$(echo '{work.resolve()}' | cksum")
-            for kind in ("folder", "device"):
+            for kind in ("folder", "device", "read-only"):
                 blocked = tmp_path / f"{kind}_{idx}"
                 blocked.mkdir()
                 if kind == "folder":
                     (blocked / ".env").mkdir()
-                else:
+                elif kind == "device":
                     (blocked / ".env").symlink_to("/dev/null")
+                else:
+                    (blocked / ".env").touch(mode=0o400)
                 refused = subprocess.run([shell_path, "-c", blocked_cmd], cwd=blocked, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
-                assert refused.returncode == 1 and refused.stdout == ".env is not a regular file\n", kind
+                assert refused.returncode == 1, kind
+                assert refused.stdout == ("" if kind == "read-only" else ".env is not a regular file\n"), kind
             assert verifier_file.is_file()
 
             # Step 2 after approval: writes .env, removes verifier, prints ZERO key material.
