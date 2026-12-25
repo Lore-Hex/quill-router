@@ -175,7 +175,11 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
     window.ethereum = {
       request: async ({ method }) => {
         if (method === "eth_requestAccounts") return [walletAddress];
-        if (method === "personal_sign") return "0xsigned";
+        if (method === "personal_sign") {
+          // When, on the page's own clock. It outlives the page, which leaves for /signed-in.
+          sessionStorage.setItem("signature asked at", new Date().toISOString());
+          return "0xsigned";
+        }
         throw new Error(`unexpected ethereum method ${method}`);
       },
     };
@@ -286,9 +290,9 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
 
   await page.goto("/?reason=signin");
   await metamask.click();
-  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
   await page.clock.runFor(1_000);
-  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/signed-in$/);
   expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
   expect(seen.challengeBodies).toEqual([{ address }]);
 });
@@ -355,12 +359,10 @@ test("a stalled Turnstile script holds a sign-in for at most ten seconds", async
   await metamask.click();
   // Its wait starts with the script's request; from here only this test moves the clock.
   await expect.poll(() => seen.scriptLoads.length).toBe(1);
-  await page.clock.runFor(9_999);
-  await page.waitForTimeout(250);
-  expect(seen.verifyBodies).toEqual([]);
-  await page.clock.runFor(1);
+  await page.clock.runFor(60_000);
 
   await expect(page).toHaveURL(/\/signed-in$/);
+  expect(await page.evaluate(() => sessionStorage.getItem("signature asked at"))).toBe("2026-01-01T01:00:10.000Z");
   expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
 });
 

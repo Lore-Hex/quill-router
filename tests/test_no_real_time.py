@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MINUTE = 60
 WAITS = frozenset({
     "Barrier", "HTTPConnection", "acquire", "as_completed", "communicate", "connect", "create_connection",
-    "exception", "get", "join", "result", "run", "select", "settimeout", "timeout", "wait", "wait_for",
+    "exception", "get", "join", "put", "result", "run", "select", "settimeout", "timeout", "wait", "wait_for",
 })
 # Where the limit is, for the calls that take it without a name.
 POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1, "acquire": 1, "select": 3}
@@ -124,7 +124,7 @@ def _short_limit(call: ast.Call, name: str) -> bool:
         limit = call.args[1]
     # real_wait(5), _read_line_timeout(fd, 5), _wait_until(ready, timeout=2): a wait under another name.
     helper = name not in WAITS and WAITER.search(name) is not None
-    limits = [*call.args, limit] if helper else [limit]
+    limits = call.args if helper and limit is None else [limit]
     return (helper or name in WAITS) and any(0 < (_number(value) or 0) < MINUTE for value in limits)
 
 
@@ -233,6 +233,7 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert perf_counter() - started < 1", "stopwatch"),
     ("assert time.monotonic() < started + 5", "stopwatch"),
     ("item = answers.get(True, 5)", "short limit"),
+    ("answers.put(item, timeout=2)", "short limit"),
     ("assert release.wait(HANG)", "hold with HOLD"),
     ("self._resume.wait(timeout=HANG)", "hold with HOLD"),
 ])
@@ -251,6 +252,7 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "assert process.waited == 1",
     "assert cache._wait_for_idle_reads(HANG)",
     "assert not cache._wait_for_idle_reads(0)",
+    "_wait_for_rows(2, timeout=HANG)",
     "real_wait(timeout)",
     "def look(timeout=HANG): return time.monotonic() + timeout",
     "def query(sql, timeout_seconds=20.0): seen.append(timeout_seconds)",

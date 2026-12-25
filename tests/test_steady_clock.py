@@ -261,7 +261,8 @@ def test_a_stop_counts_where_a_test_says_that_every_second_does() -> None:
 
 @pytest.mark.parametrize("stopped", ["before it looked at the machine's clock", "after it looked"])
 @pytest.mark.parametrize("who", ["the one that reads", "the one that restores the cap"])
-def test_the_clock_never_goes_back_when_the_cap_returns(who: str, stopped: str) -> None:
+@pytest.mark.parametrize("cap", [3 * SECOND, None])
+def test_the_clock_never_goes_back_when_the_cap_returns(cap: int | None, who: str, stopped: str) -> None:
     # One thread is stopped on its way, before or after its look at the
     # machine's clock, and the other gets all of its work done meanwhile.
     readings: list[int] = []
@@ -284,15 +285,20 @@ def test_the_clock_never_goes_back_when_the_cap_returns(who: str, stopped: str) 
     def restore() -> None:
         every_second_counts.__exit__(None, None, None)
 
+    def passes_meanwhile() -> None:
+        machine.passes(7 if cap is None else 2)  # within the cap
+
     def other() -> None:
         if who == "the one that reads":
             restore()
-            machine.passes(7)
+            passes_meanwhile()
         else:
-            machine.passes(7)
+            passes_meanwhile()
             read()
 
     every_second_counts.__enter__()
+    if cap is not None:
+        clock.tick(cap)
     machine.passes(1)
     read()
     meanwhile.append(other)

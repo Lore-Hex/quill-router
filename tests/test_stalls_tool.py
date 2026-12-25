@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import time
@@ -12,11 +13,18 @@ from typing import Any
 import pytest
 
 from scripts.ci import stalls
+from tests.test_check_apply_is_of_main import GIT_ENV
 from tests.test_no_real_time import ALLOWED
 
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Nothing of the machine's own git reaches the commands here or those of the
+    # tool: no index or folder that a hook names, no signing, no hooks.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    for name, value in GIT_ENV.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(stalls, "ROOT", tmp_path)
     git(tmp_path, "init", "-q")
     commit(tmp_path, {"tests/test_old.py": "1", "tests/test_same.py": "1"}, {"tests/test_old.py": 2})
@@ -24,8 +32,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def git(repo: Path, *args: str) -> None:
-    subprocess.run(  # noqa: S603 - fixed git commands
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True)  # noqa: S607
+    subprocess.run(["git", *args], cwd=repo, check=True)  # noqa: S603, S607 - fixed git commands
 
 
 def commit(repo: Path, files: dict[str, str], allowed: dict[str, int]) -> None:

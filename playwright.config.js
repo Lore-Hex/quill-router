@@ -3,12 +3,13 @@ const { defineConfig, devices } = require("@playwright/test");
 
 module.exports = defineConfig({
   testDir: "tests/browser",
-  // Only so that a real hang ends a test; it costs nothing when the test
-  // passes, and no test sets its own. At 30 seconds, tests that load the whole
-  // catalog a few times (13 to 30 seconds on a good day) failed on a busy
-  // runner for no other reason. How soon a page must show something is what
-  // expect()'s own five seconds check.
-  timeout: 120_000,
+  // Both only so that a real hang ends a test; they cost nothing when the test
+  // passes, and no test sets its own. At 30 seconds a test and 5 an expect(),
+  // tests that load the whole catalog a few times (13 to 30 seconds on a good
+  // day) and pages that Chromium was slow to draw failed on a busy runner for no
+  // other reason. A test about how soon something happens asks the page's clock.
+  timeout: 240_000,
+  expect: { timeout: 60_000 },
   use: {
     baseURL: "http://127.0.0.1:18081",
     trace: "retain-on-failure",

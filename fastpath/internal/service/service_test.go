@@ -1193,20 +1193,51 @@ func admitted(t *testing.T, gw frontdoor.Gateway, ws, request string, owner net.
 	return sealed, e
 }
 
-// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease, every
-// RenewEvery, a window ahead, so it stays open past its first expiry.
+// TestALeaseIsRenewedWhileItsOwnerRuns: the owner asks for its lease's first
+// renewal within the lease's window, and renews it a window ahead, so it stays
+// open past its first expiry. How often it asks is TestRunRenewsEveryRenewEvery's.
 func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
 	ctx := context.Background()
+	// The time this process ran, in steps: a ticker drops what a stop of the
+	// machine left unread, so a stop, however long, is one step.
+	const step = 100 * time.Millisecond
+	var ran, asked atomic.Int64
+	ticker := time.NewTicker(step)
+	defer ticker.Stop()
+	go func() {
+		for {
+			select {
+			case <-ticker.C:
+				ran.Add(1)
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	asked.Store(-1)
+	db, err := emulator.Client(ctx, "spike", option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(
+		func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+			opts ...grpc.CallOption) error {
+			if r, ok := req.(*sppb.ExecuteBatchDmlRequest); ok && strings.Contains(r.GetRequestOptions().GetTransactionTag(), "renew") {
+				asked.CompareAndSwap(-1, ran.Load())
+			}
+			return invoker(ctx, method, req, reply, cc, opts...)
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
 	ln := listen(t)
 	ws := ownedBy(t, shared, ln)
 	cfg := short(config(ln))
 	cfg.Auditor = false
-	start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
+	start(t, cfg, Clients{Spanner: db, PubSub: pubSub(t)})
 	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + ln.Addr().String()}
 	_, e := admitted(t, gw, ws, "r1", ln)
+	since := ran.Load()
 	s, err := store.New(shared, cfg.Store)
 	if err != nil {
 		t.Fatal(err)
@@ -1220,6 +1251,12 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 		l, _, err := s.ReadLease(ctx, ref)
 		return err == nil && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
+	if asked.Load() < 0 {
+		t.Fatal("the lease was renewed, and no renewal was seen: is its transaction still tagged so?")
+	}
+	if took := time.Duration(asked.Load()-since) * step; took > cfg.Store.Window {
+		t.Errorf("the first renewal was asked for %v after the lease was there, and its window is %v", took, cfg.Store.Window)
+	}
 }
 
 // TestAnUnreachableOwnersLeaseIsRevoked: three nodes, and a lease whose

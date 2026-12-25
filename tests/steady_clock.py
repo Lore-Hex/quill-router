@@ -66,11 +66,12 @@ class SteadyClock:
     clock. Whoever ticks adds to the end of the chain in one step
     (dict.setdefault), so a thread stopped at any point delays nobody.
 
-    A reading may be up to its tick's cap after that tick. With no cap that is
-    any time at all, and the cap may come back from an earlier moment: by a
-    thread stopped on its way, or behind the back of the one that reads. So
-    while there is no cap every reading is a tick, the next one starts there,
-    and the clock never goes back."""
+    A reading may be up to its tick's cap after that tick, and the tick after
+    it may still come from any moment since: by a thread stopped on its way, or
+    behind the back of the one that reads. If that one has a smaller cap, the
+    clock would go back. So a reading goes without a tick of its own only under
+    the smallest cap there is, _CAP; under any other the next tick starts from
+    it, and the clock never goes back."""
 
     def __init__(self, real: Callable[[], int]) -> None:
         self._real = real
@@ -94,7 +95,7 @@ class SteadyClock:
         while True:
             last = self._last()  # before the real clock
             now = self._real()
-            if now - last.seen <= last.cap != _NO_CAP:
+            if now - last.seen <= last.cap == _CAP:
                 return now, last.left_out
             # Whoever reads first after a stop ends it there. Until the ticker
             # runs, the clock would stand still, and what one measured would
@@ -111,6 +112,7 @@ class SteadyClock:
         return self._read()[1]
 
     def tick(self, cap: int | None = None) -> None:
+        assert cap is None or cap >= _CAP, "a smaller cap could turn the clock back"
         while True:
             last = self._last()
             if self._add(last, self._real(), last.cap if cap is None else cap):
