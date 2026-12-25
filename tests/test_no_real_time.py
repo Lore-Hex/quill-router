@@ -94,7 +94,6 @@ ALLOWED: dict[str, int] = {
     "tests/test_token_auction_service.py": 2,
     "tests/test_token_auction_views.py": 1,
     "tests/test_token_exchange_not_found.py": 1,
-    "tests/test_user_model_rules.py": 2,
     "tests/test_user_transfer_backends.py": 1,
     "tests/test_workspace_billing_gate.py": 2,
     "tests/test_workspace_billing_gate_storm_model.py": 5,

@@ -47,6 +47,14 @@ class SteadyClock:
 
 _monotonic = SteadyClock(time.monotonic)
 _perf_counter = SteadyClock(time.perf_counter)
+_clocks = [_monotonic, _perf_counter]
+# Some budgets run on the clock that also counts a suspended machine. It has to
+# lose the same stops, or it runs ahead of time.monotonic.
+_BOOTTIME = getattr(time, "CLOCK_BOOTTIME", None)
+_clock_gettime = time.clock_gettime
+if _BOOTTIME is not None:
+    _boottime = SteadyClock(lambda: _clock_gettime(_BOOTTIME))
+    _clocks.append(_boottime)
 
 
 def monotonic() -> float:
@@ -57,14 +65,19 @@ def perf_counter() -> float:
     return _perf_counter.now()
 
 
+def clock_gettime(clock: int) -> float:
+    return _boottime.now() if clock == _BOOTTIME else _clock_gettime(clock)
+
+
 def _keep_ticking(sleep: Callable[[float], None]) -> None:
     while True:
         sleep(TICK_SECONDS)
-        _monotonic.tick()
-        _perf_counter.tick()
+        for clock in _clocks:
+            clock.tick()
 
 
 time.monotonic = monotonic
 time.perf_counter = perf_counter
+time.clock_gettime = clock_gettime
 # Not a threading.Thread: tests count those, and look for ones left behind.
 _thread.start_new_thread(_keep_ticking, (time.sleep,))

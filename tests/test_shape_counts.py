@@ -456,7 +456,7 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
         real_join(timeout)
 
     first.join = tracked_join  # type: ignore[method-assign]
-    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=120.0), stopped.set()))
+    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=HANG), stopped.set()))
     stopper.start()
     try:
         assert joining.wait(HANG)
@@ -466,7 +466,7 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
     finally:
         counts.gate.release()
         stopper.join(HANG)
-    assert not first.is_alive() and join_timeouts == [30]
+    assert not first.is_alive() and join_timeouts == [HANG]
     assert counts.flushed.acquire(timeout=HANG)
 
     # Stopped is not turned off: an explicit start() starts a fresh thread.

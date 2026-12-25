@@ -714,14 +714,14 @@ done
 if [ -n "$gate_file" ]; then
   # Behave like the real watchdog: block until the shell releases the gate
   # AFTER its traffic shift, record the ordering, then return the injected
-  # verdict. The harness stubs `sleep` as a no-op, so the bounded wait must
-  # use the REAL python interpreter for actual wall-clock waiting.
-  if ! "$STAGED_REAL_PYTHON" - "$gate_file" <<'PYWAIT'
-import pathlib, sys, time
+  # verdict. A rollout that fails stops this stub without releasing the gate;
+  # the wait ends with it. The harness stubs `sleep` as a no-op, so the wait
+  # uses the REAL python interpreter.
+  if ! "$STAGED_REAL_PYTHON" - "$gate_file" "$$" <<'PYWAIT'
+import os, pathlib, sys, time
 gate = pathlib.Path(sys.argv[1])
-deadline = time.monotonic() + 120
 while not gate.exists():
-    if time.monotonic() >= deadline:
+    if os.getppid() != int(sys.argv[2]):
         raise SystemExit(96)
     time.sleep(0.05)
 PYWAIT
