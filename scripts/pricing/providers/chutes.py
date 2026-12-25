@@ -7,6 +7,7 @@ Only TEE rows are published by this adapter.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
@@ -23,7 +24,7 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.manifest import write_discovered_chat_manifest
+from scripts.pricing.manifest import published_price, write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from trusted_router import refreshed_data
 from trusted_router.provider_contracts import CHUTES_UNAVAILABLE_MODEL_IDS
@@ -97,6 +98,12 @@ def _dollars_per_m_to_micro_per_m(value: object) -> int | None:
         return None
 
 
+def _published_prices() -> dict[str, ModelPrice]:
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"] if MANIFEST_PATH.exists() else []
+    prices = {row["id"]: published_price(row) for row in rows}
+    return {model_id: price for model_id, price in prices.items() if price is not None}
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -126,6 +133,8 @@ def fetch() -> ProviderPricingResult:
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         rows = []
+    published = _published_prices()
+    holds: dict[str, str] = {}
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
     for source in rows:
@@ -165,10 +174,16 @@ def fetch() -> ProviderPricingResult:
             continue
         prompt = _dollars_per_m_to_micro_per_m(pricing.get("prompt"))
         completion = _dollars_per_m_to_micro_per_m(pricing.get("completion"))
+        if prompt is None or completion is None:
+            continue
         cached = _dollars_per_m_to_micro_per_m(pricing.get("input_cache_read"))
-        # Chutes states a cached price for every model. Without it, cached
-        # tokens would be charged as fresh input, so half a price is none.
-        if prompt is None or completion is None or cached is None:
+        if cached is None:
+            # Chutes states a cached price for every model. Without it, cached
+            # tokens would be charged as fresh input: the last full price stays,
+            # and a new model waits for its first.
+            if (last := published.get(model_id)) is not None:
+                prices[model_id] = last
+                holds[model_id] = f"kept the price of {model_id}: Chutes states no readable cached price now"
             continue
         prices[model_id] = ModelPrice(
             prompt_micro_per_m=prompt,
@@ -188,7 +203,8 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=URL,
-        notes=[f"discovered {len(discovered)} confidential-compute models"],
+        notes=[f"discovered {len(discovered)} confidential-compute models", *holds.values()],
+        price_holds=holds,
         price_index_model_ids=frozenset(prices.keys() - _OPERATOR_HOLD_REASONS.keys()),
     )
 

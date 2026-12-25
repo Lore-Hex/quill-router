@@ -1031,6 +1031,10 @@ DOUBLE = ("0.6", "2.4", "0.12")
     ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
      [("max=32000", "0.1", "0.4", "0.02"), ("max=128000", *SHORT), ("max=256000", *DOUBLE), ("uncapped", *DOUBLE)],
      ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # Close to the end of a tier that is still there: its last prompts are dearer.
+    ([("max=511999", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=500000", *SHORT), ("max=511999", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=511999]", "tier[max=511999] cached-input"]),
     # Every length twice as dear: one line for each tier, none for the headline.
     ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *DOUBLE), ("uncapped", "1.2", "4.8", "0.24")],
      ["tier[max=256000]", "tier[max=256000] cached-input", "tier[uncapped]", "tier[uncapped] cached-input"]),

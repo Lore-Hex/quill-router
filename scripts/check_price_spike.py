@@ -1412,7 +1412,8 @@ def _now(
         assert old is not None
         over, upto = next((over, upto) for over, upto, label in old if label == tier)
         shared = [(max(low, over), min(high, upto), label) for low, high, label in new or [(Decimal(0), Decimal("Infinity"), "")]]
-        labels = ([label for low, high, label in shared if high > low * SAME_LENGTH]
+        # A tier with the same end is the same tier, however little of it is left.
+        labels = ([label for low, high, label in shared if high > low * SAME_LENGTH or (label == tier and high > low)]
                   or [label for low, high, label in shared if high > low])
     elif old or not new:
         # The headline of a route with tiers is its first tier's price, and

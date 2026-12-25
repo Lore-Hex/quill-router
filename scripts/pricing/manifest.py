@@ -184,6 +184,18 @@ def write_discovered_embedding_manifest(
     )
 
 
+def published_price(row: dict[str, Any]) -> ModelPrice | None:
+    """The price that a manifest row states, if it states one."""
+    tiers = row.get("price_tiers") or [row]
+    if any(tier.get(field) is None for tier in tiers for field in ("input_token_price_per_m", "output_token_price_per_m")):
+        return None
+    return ModelPrice(tiers=[
+        PriceTier(tier.get("max_prompt_tokens"), tier["input_token_price_per_m"], tier["output_token_price_per_m"],
+                  tier.get("cached_input_token_price_per_m"))
+        for tier in tiers
+    ])
+
+
 def _published_tiers(row: object, *, by_hand: bool) -> list[Any]:
     """The prices by prompt length of a manifest row, if it has any that new
     data may not replace unseen. A route coming back after being delisted takes
@@ -213,15 +225,14 @@ def keep_lost_tiers(result: ProviderPricingResult, rows: list[Any], *, by_hand: 
         price = result.prices.get(row.get("id")) if tiers else None
         if price is None or len(price.tiers) >= len(tiers):
             continue
-        kept = [PriceTier(tier["max_prompt_tokens"], tier["input_token_price_per_m"],
-                          tier["output_token_price_per_m"], tier.get("cached_input_token_price_per_m"))
-                for tier in tiers]
+        kept = published_price(row)
+        assert kept is not None, "the spike gate read both prices of every tier"
         model_id = row["id"]
-        result.prices[model_id] = ModelPrice(tiers=kept)
-        if by_hand and price.tiers == [replace(kept[0], max_prompt_tokens=None)]:
+        result.prices[model_id] = kept
+        if by_hand and price.tiers == [replace(kept.tiers[0], max_prompt_tokens=None)]:
             continue
         note = (
-            f"kept tiered prices for {model_id}: the new data has {len(price.tiers)} instead of {len(kept)}; "
+            f"kept tiered prices for {model_id}: the new data has {len(price.tiers)} instead of {len(kept.tiers)}; "
             "if that is right, remove price_tiers from the manifest by hand"
         )
         result.notes.append(note)
