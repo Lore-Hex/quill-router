@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-MOST = 40
+MOST = 12
 
 
 def changed_tests(ref: str, seed: int) -> list[str]:

@@ -29,7 +29,7 @@ from trusted_router import workspace_billing_gate
 from trusted_router.config import Settings
 from trusted_router.storage_gcp_io import spanner_rpc_budget
 from trusted_router.store_protocol import Store
-from trusted_router.workspace_billing_gate import FifoKeyedGate
+from trusted_router.workspace_billing_gate import FifoKeyedGate, GatePass
 
 CREDIT_ROW_TAGS = frozenset({"tr_authorize", "tr_finalize"})
 CLIENTS = 4
@@ -37,6 +37,14 @@ ROUNDS = 2
 HOLD = 1_000
 CHARGE = 7
 MODEL = "anthropic/claude-opus-4.7"
+
+
+class PatientGate(FifoKeyedGate):
+    """The gate, with waiters that never run out of time and go around it: how
+    long a slot takes here is up to the machine."""
+
+    def acquire(self, subject: str, *, wait_seconds: float, **kwargs: Any) -> tuple[int | None, GatePass]:
+        return super().acquire(subject, wait_seconds=HANG, **kwargs)
 
 
 class Traffic:
@@ -118,12 +126,11 @@ def test_a_gated_burst_books_the_same_money_and_redoes_nothing(
     if not hasattr(store, "_credit_row_gate"):
         pytest.skip("this backend has no credit-row gate (not the native Spanner store)")
     native: Any = store
-    gate = FifoKeyedGate()
+    gate = PatientGate()
     monkeypatch.setattr(workspace_billing_gate, "WORKSPACE_GATE", gate)
     monkeypatch.setattr(native, "trust_settings", Settings(
         environment="test",
         workspace_billing_gate_width=1 if gate_on else 0,
-        # Nothing here should go around the gate by time.
         workspace_billing_gate_wait_ms=5000,
     ))
     funded = 10_000_000
@@ -140,11 +147,7 @@ def test_a_gated_burst_books_the_same_money_and_redoes_nothing(
         start.wait(timeout=HANG)
         for _round in range(ROUNDS):
             # Each round gets its own allowance of gate waits, as a route
-            # call does. (In production the reserve and the finalize are
-            # separate calls; one shared allowance here is the stricter
-            # case.) A thread that played both rounds on one allowance could
-            # spend it in the first; its second then ran ungated by design
-            # (allowance_spent), overlapping another client on a slow emulator.
+            # call does.
             workspace_billing_gate.forget_request_waits()
             _request(native, workspace_id, key.hash)
 

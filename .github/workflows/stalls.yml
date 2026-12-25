@@ -19,7 +19,7 @@ concurrency:
 jobs:
   stalls:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TR_ENVIRONMENT: test
     steps:
@@ -30,7 +30,8 @@ jobs:
       - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
-      # One round freezes a test that waits two seconds about twice in three times.
+      # One round freezes a test that waits two seconds about twice in three
+      # times. When many files changed, each round takes another twelve.
       - name: Run the changed tests three times, freezing them often
         run: |
           for round in 1 2 3; do
