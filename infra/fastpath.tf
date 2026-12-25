@@ -1237,6 +1237,17 @@ resource "google_storage_bucket" "fastpath_archive" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
 
+  # Nobody deletes or replaces a file of the settle log in its first 35 days:
+  # longer than a lease can still be refilled (31 days, design section 4.8). A
+  # refill cannot see that a file is gone. Google's docs of its Cloud Storage
+  # subscriptions say that they write to a bucket with such a rule.
+  dynamic "retention_policy" {
+    for_each = each.key == "settle-log" ? [1] : []
+    content {
+      retention_period = 35 * 24 * 60 * 60
+    }
+  }
+
   lifecycle {
     prevent_destroy = true
   }

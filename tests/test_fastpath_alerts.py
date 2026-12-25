@@ -206,6 +206,21 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
+def test_no_file_of_the_settle_log_can_go_while_a_refill_may_need_it() -> None:
+    """A refill reads files begun up to ten minutes before the lease's grant, and
+    takes a lease until 31 days after it (design section 4.8)."""
+    fastpath = _tf(FASTPATH)
+    bucket = _resource(fastpath, "google_storage_bucket", "fastpath_archive")
+    rule = re.search(
+        r'^  dynamic "retention_policy" \{\n    for_each = each\.key == "settle-log" \? \[1\] : \[\]\n'
+        r"    content \{\n      retention_period = (\d+) \* 24 \* 60 \* 60\n    \}\n  \}$",
+        bucket,
+        re.M,
+    )
+    assert rule and int(rule[1]) >= 32
+    assert _archive_retentions(fastpath)["settle-log"][1] == 31 * 24 * 60 * 60
+
+
 def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     fastpath = _tf(FASTPATH)
     subscriptions = re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', fastpath, re.M)
