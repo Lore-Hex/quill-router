@@ -2237,6 +2237,7 @@ def _authorize_gateway_sync_impl(
 
     credit_reservation_id: str | None = None
     idempotent_replay = False
+    peanut_ack = None
     # C1 removed the workspace cohort/denylist brake: GCP now always uses typed
     # billing when the store exposes that capability. Emergency rollback is the
     # previous deploy revision; the memory store below remains the test twin.
@@ -2352,6 +2353,17 @@ def _authorize_gateway_sync_impl(
                 )
 
         try:
+            opening_ms = None
+            if (body.peanut_open_ms is not None and admitted is None and stage_d_reason == "ok"
+                    and boot_context["boot_verified"] and boot_context["heartbeat_declared"]
+                    and boot_auth is not None and boot_context["raw_body"]
+                    and body.model == _provider_contracts.PEANUT_ID and not body.models
+                    and body.route_type == "chat.completions" and body.stream is True
+                    and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
+                        "trustedrouter", _provider_contracts.PEANUT_ID]
+                    and len(endpoint_candidates) == 1 and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+                    and settings.heartbeat_grace_seconds + 60 < reservation_ttl_seconds):
+                opening_ms = body.peanut_open_ms
             with gateway_phase("store_ms", after="post_commit_ms"):
                 outcome, authorization = _typed_store.authorize_gateway_typed(
                     workspace_id=workspace.id,
@@ -2406,6 +2418,7 @@ def _authorize_gateway_sync_impl(
                     video_pricing_snapshot=video_snapshot,
                     stage_d_reason=stage_d_reason,
                     stage_d_prompt_tokens=input_tokens,
+                    **({"peanut_open_ms": opening_ms} if opening_ms is not None else {}),
                     stage_d_max_output_tokens=output_tokens,
                     stage_d_boot_kid=(
                         boot_auth.kid
@@ -2677,6 +2690,10 @@ def _authorize_gateway_sync_impl(
             release_after_error()
             return _replay_response(authorization, endpoint_candidates)
         credit_reservation_id = authorization.credit_reservation_id
+        if opening_ms is not None and outcome == AuthorizeOutcome.ACCEPTED and authorization.heartbeat_seq == 1:
+            from trusted_router.peanut_open import acknowledge_opening
+
+            peanut_ack = acknowledge_opening(authorization, opening_ms, expires_at, boot_context["raw_body"])
     else:
         from trusted_router.spend_windows import (
             KeyLimitExceeded,
@@ -2969,7 +2986,7 @@ def _authorize_gateway_sync_impl(
     # Measurement only: how often session affinity changes the routed answer.
     # Fixed categories and the gateway region; never the key or any identifier.
     logger.info("gateway.authorize_affinity affinity=%s region=%s", affinity, region)
-    return _gateway_authorize_response(
+    reply = _gateway_authorize_response(
         authorization=authorization,
         workspace_id=workspace.id,
         **_openai_response_fields(request, api_key, workspace, endpoint_candidates),
@@ -2994,6 +3011,17 @@ def _authorize_gateway_sync_impl(
         async_federated=bool(workspace.federated_home or api_key.federated_home),
         async_effective_at=pricing_effective_at,
     )
+    if peanut_ack is not None:
+        reply["data"]["invocation_nonce"] = authorization.invocation_nonce
+        reply["peanut_open_v1"] = peanut_ack
+    if body.model == _provider_contracts.PEANUT_ID and body.peanut_open_ms is not None:
+        # Distinguish an accepted opening from a gateway merely offering it.
+        # No request, credential, workspace or authorization identifiers.
+        path = "combined" if peanut_ack is not None else "separate"
+        if authorization.fastpath_envelope is not None:
+            path = "leased"
+        logger.info("peanut.opening path=%s", path)
+    return reply
 
 
 def _workspace_origin_candidates(
