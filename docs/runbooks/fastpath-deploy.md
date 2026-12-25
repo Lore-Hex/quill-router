@@ -2493,9 +2493,14 @@ Where an older one has to serve again, open the port first.
 gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
 ```
 
-Any apply of `infra/` closes it again. So merge nothing under `infra/` until a
-change has set `fastpath_door_closed` to false in that file, and
-`test_the_port_is_closed_to_everyone_else` with it.
+**Any run of the workflow "Terraform static infrastructure" on main closes it
+again.** A merge starts one if it touches a path in the `push` list of
+`.github/workflows/infra-apply.yml`, which is more than `infra/`, and so does a
+person who starts it by hand. So wait for one that is on its way, open the port
+after it, and have nobody merge or start another until a change has set
+`fastpath_door_closed` to false in `infra/fastpath_door_firewall.tf`, and
+`test_the_port_is_closed_to_everyone_else` with it. That change's own apply
+leaves the port open.
 
 **To see that it works**, this asks a node from two jobs on the network, one with
 the tag and one without. Each first waits until it reaches the node's edge port,
@@ -2517,17 +2522,20 @@ def ask(url, tries):
             time.sleep(1)
     return why
 print("edge", ask("http://NODE:8081/internal/gateway/edge/health", 30), "- internal port", ask("http://NODE:8080/owner/ping", 1))'
+JOB="tr-fastpath-port-probe-$(date -u +%H%M%S)"
 for TAG in --network-tags=tr-fastpath-client --clear-network-tags; do
-  gcloud run jobs deploy tr-fastpath-port-probe --project=quill-cloud-proxy --region=us-central1 --image="$IMAGE" \
+  gcloud run jobs deploy "$JOB" --project=quill-cloud-proxy --region=us-central1 --image="$IMAGE" \
     --network=default --subnet=default --vpc-egress=private-ranges-only "$TAG" --tasks=1 --max-retries=0 --task-timeout=5m \
     --command=/app/.venv/bin/python --args="^@^-c@${PROBE//NODE/$NODE}" --execute-now --wait --quiet
 done
-gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="tr-fastpath-port-probe" AND textPayload:"internal port"' --project=quill-cloud-proxy --freshness=1h --order=asc --format='value(timestamp,textPayload)'
-gcloud run jobs delete tr-fastpath-port-probe --project=quill-cloud-proxy --region=us-central1 --quiet
+gcloud logging read "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND textPayload:\"internal port\"" --project=quill-cloud-proxy --freshness=1h --format='value(timestamp,textPayload)'
+gcloud run jobs delete "$JOB" --project=quill-cloud-proxy --region=us-central1 --quiet
 ```
 
-The job with the tag says `edge 200 - internal port 204`, and the one without it
-`edge 200` and a time-out. An `edge` that is not 200 says nothing of the port.
+It prints two lines, the newest first. Read the logs again if one is missing.
+The run with the tag, the older line, says `edge 200 - internal port 204`, and
+the one without it `edge 200` and a time-out. An `edge` that is not 200 says
+nothing of the port.
 
 ## Turning the record comparer on
 
