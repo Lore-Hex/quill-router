@@ -184,11 +184,22 @@ def test_a_view_in_a_comment_is_none():
     assert not has_a_view(text) and spanner_schema_source.view_file_ddl(text) == []
 
 
+def files_with_views(folder):
+    return {path for path in folder.rglob("*") if path.suffix.lower() == ".sql" and has_a_view(path.read_text(encoding="utf-8"))}
+
+
+def test_a_view_file_is_found_however_its_name_is_written(tmp_path):
+    (tmp_path / "deeper").mkdir()
+    for name in ("one.sql", "deeper/TWO.SQL", "three.md"):
+        (tmp_path / name).write_text("CREATE VIEW v SQL SECURITY DEFINER AS SELECT 1 AS a;", encoding="utf-8")
+    assert {path.name for path in files_with_views(tmp_path)} == {"one.sql", "TWO.SQL"}
+
+
 def test_every_view_file_of_ops_is_in_the_expected_schema():
     """The welcome mailer's four views (2026-12-23) came with plain SQL in ops/, which the schema's
     generator did not read, and the nightly audit failed on them for two days."""
     root = spanner_schema_source.ROOT
-    files = {str(path.relative_to(root)) for path in (root / "ops").rglob("*.sql") if has_a_view(path.read_text(encoding="utf-8"))}
+    files = {str(path.relative_to(root)) for path in files_with_views(root / "ops")}
     assert files == set(spanner_schema_source.VIEW_FILES)
     for name in files:
         views = spanner_schema_source.view_file_ddl((root / name).read_text(encoding="utf-8"))
