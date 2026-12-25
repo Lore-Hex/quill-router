@@ -244,13 +244,22 @@
     return {imageDigest: container.image_digest, imageReference: container.image_reference, hardware: typeof claims.hwmodel === 'string' ? claims.hwmodel : 'hardware not named', issuedAt: Number.isFinite(claims.iat) ? claims.iat * 1000 : null};
   }
 
-  // What the gateway panel may conclude. `pin` is the fingerprint the running
-  // release accepts; `providerResult` is what the enclave check above concluded.
-  // Green only when the enclave the gateway accepts is one a public record approves.
+  // What the gateway panel may conclude. `pin` is the fingerprint NYTE reproduced
+  // for the running release. The release also accepts any fingerprint the
+  // provider has signed into its production history, as the provider's own apps
+  // do. `providerResult` is what the enclave check above concluded. Green only
+  // when the enclave the gateway accepts is one a public record approves, and
+  // this page checks no history signature itself: NYTE's record ('verified')
+  // exists only after NYTE verified that signature, while the provider's
+  // published approval file ('pending') carries none.
   function gatewayVerdict(pin, livePcr0, providerResult) {
     if (!livePcr0) return 'incomplete';
-    if (pin !== livePcr0) return 'pending';
-    if (providerResult === 'verified' || providerResult === 'pending') return 'verified';
+    const approved = providerResult === 'verified' || providerResult === 'pending';
+    if (pin !== livePcr0) {
+      if (providerResult === 'verified') return 'signed';
+      return providerResult === 'pending' ? 'approved' : 'pending';
+    }
+    if (approved) return 'verified';
     return providerResult === 'mismatch' ? 'unapproved' : 'unchecked';
   }
 
@@ -326,7 +335,9 @@
   });
   const gateway = gate && panel(gate, {
     verified: ['Gateway attested, and built to accept this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is the one ${name}’s enclave reports right now.`],
-    pending: ['Gateway attested, and not built for this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is not the one ${name}’s enclave reports right now, so this release is built to refuse it.`],
+    signed: ['Gateway attested, and accepts this enclave as a signed release', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one, and the release also accepts every fingerprint ${name} has signed into its production history, as ${name}’s own apps do. The enclave answering now matches NYTE’s newer rebuild, whose ${name} signature NYTE verified.`, 'verified'],
+    approved: ['Gateway attested, and accepts this enclave if it is signed', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one. The enclave answering now matches the fingerprint ${name} published for production, and the release accepts it if that fingerprint is in ${name}’s signed production history, which this page does not check.`, 'pending'],
+    pending: ['Gateway attested, and not built for this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is not the one ${name}’s enclave reports right now, and the check above did not match that enclave to ${name}’s published approval or NYTE’s rebuild. The release accepts it only if ${name} has signed it into its production history, which this page does not check.`],
     unapproved: ['Gateway attested, enclave not verified', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. That enclave did not pass the check above.`, 'mismatch'],
     unchecked: ['Gateway attested, enclave check incomplete', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. The check above could not finish comparing that enclave with the public records.`, 'incomplete'],
     mismatch: ['Gateway not verified', 'NYTE’s gateway did not pass the check.'],
@@ -418,7 +429,9 @@
       const result = gatewayVerdict(pin, live && live.pcr0, live && live.result);
       const [state, text] = {
         incomplete: ['ok', `Read the ${name} fingerprint this release accepts`],
-        pending: ['wait', `Not built to accept the ${name} enclave running now`],
+        signed: ['ok', `Accepts the ${name} enclave running now as a release ${name} signed`],
+        approved: ['wait', `Accepts the ${name} enclave running now if ${name} has signed it into its history`],
+        pending: ['wait', `Not the ${name} build this release records`],
         verified: ['ok', `Built to accept the ${name} enclave running now`],
         unapproved: ['bad', `Built to accept the ${name} enclave running now, which did not pass the check above`],
         unchecked: ['wait', `Built to accept the ${name} enclave running now`],
