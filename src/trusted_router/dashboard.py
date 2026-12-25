@@ -5843,10 +5843,10 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
-    recent = public_samples() if settings.environment == "production" and metric != "archive" else []
-    generation = bool(recent) and metric == "generation"
-    rows = published_results(recent or None, generation=generation)
-    if recent:
+    recent = public_samples() if settings.environment == "production" else []
+    generation = metric != "answer"
+    rows = published_results(recent, generation=generation)
+    if rows:
         history = [Sample.model_validate(s) for s in recent if s["outcome"] != "pending"]
         active = set(roster(history, fast_routes.text_pool(), [], None))
         for row in rows:
@@ -5883,14 +5883,15 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
     description = (
         f"Compare sustained text speed for {len(rows)} model and provider pairs across "
         f"{len(samples)} streaming requests targeting 10,000 output tokens each."
+        if samples else "Compare generation speed and visible answer speed for streaming LLM requests."
     )
     return _env().get_template("public/ultrafast.html").render(
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
         heading="Long-output LLM speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
-        short_routes=_short_output_routes(settings, MIN_STREAM_TOKENS) if metric != "archive" else [],
-        metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
+        short_routes=_short_output_routes(settings, MIN_STREAM_TOKENS),
+        generation=generation, target=TARGET,
         rotation_limit=fast_routes.ACTIVE_LIMIT, min_rate=fast_routes.MIN_RATE,
         unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
@@ -5899,7 +5900,7 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
             _dataset_node(
-                name=f"Ultrafast LLM benchmark through {days[-1]}",
+                name=f"Ultrafast LLM benchmark through {days[-1]}" if days else "Ultrafast LLM benchmark",
                 url=url, description=description,
                 keywords=("LLM throughput", "time to first token", "long output", "tokens per second"),
             ),

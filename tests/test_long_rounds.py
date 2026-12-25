@@ -147,9 +147,12 @@ def test_two_metrics_never_mix_or_leak_unpublished_runs(monkeypatch, test_settin
         assert page.select_one(".ultra-row strong").get_text().endswith(speed)
         assert "Low reasoning" in page.select_one(".ultra-row summary").get_text()
         assert "Run 14" not in page.get_text()
-    assert "Archived answer speed" in public_ultrafast_html(settings, metric="archive")
-    monkeypatch.setattr(rounds, "public_samples", list)
-    assert "Current results unavailable" in public_ultrafast_html(settings)
+    for empty in ([], [claim(15).model_dump()]):
+        monkeypatch.setattr(rounds, "public_samples", lambda empty=empty: empty)
+        page = BeautifulSoup(public_ultrafast_html(settings), "html.parser")
+        assert "Current results unavailable" in page.text
+        assert not page.select(".ultra-run, .ultra-row, .ultra-results time")
+        assert "Generation speed" in page.text and "Run 15" not in page.text
 
 
 def test_publication_reader_keeps_last_good_when_data_invalid(monkeypatch):

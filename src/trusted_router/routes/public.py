@@ -2610,7 +2610,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/leaderboard/ultrafast")
     async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
         metric = request.query_params.get("metric", "generation")
-        if metric not in {"generation", "answer", "archive"}:
+        if metric not in {"generation", "answer"}:
             metric = "generation"
         return await _cached_public_response(
             settings,

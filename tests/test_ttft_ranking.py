@@ -38,7 +38,6 @@ def test_local_model_joins_public_host_without_changing_long_output_ranks(
         '#short-output a[href="/models/hixtube/peanut"]'
     )
     assert short and "123.4" not in short.find_parent("li").text
-    assert 'id="short-output"' not in dashboard.public_ultrafast_html(settings, metric="archive")
 
 
 def test_ttft_ranking(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
