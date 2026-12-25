@@ -327,18 +327,19 @@ type Expired struct {
 	Expiry time.Time
 }
 
-// ScanExpired finds up to limit open leases whose expiry plus Config.Skew is
-// at or before now, the auditor's clock (§4.8), in one strong read through
-// the leases' state index. Each comes with its expiry as read, the condition
-// AuditorMarkDraining needs; the read's timestamp comes too.
-func (s *Store) ScanExpired(ctx context.Context, now time.Time, limit int) ([]Expired, time.Time, error) {
+// ScanExpired finds up to limit of a region's open leases whose expiry plus
+// Config.Skew is at or before now, the auditor's clock (§4.8), in one strong
+// read through the leases' state index. A lease is fenced in its own region
+// alone (fast-admission-regions.md, section 5). Each comes with its expiry as
+// read, the condition AuditorMarkDraining needs; the read's timestamp comes too.
+func (s *Store) ScanExpired(ctx context.Context, region string, now time.Time, limit int) ([]Expired, time.Time, error) {
 	ro := s.client.Single()
 	defer ro.Close()
 	var out []Expired
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
 		SQL: `SELECT workspace_id, lease_id, expiry FROM tr_lease@{FORCE_INDEX=tr_lease_by_state}
-		       WHERE state = 'open' AND expiry <= @cutoff ORDER BY expiry LIMIT @limit`,
-		Params: map[string]any{"cutoff": now.Add(-s.cfg.Skew), "limit": int64(limit)},
+		       WHERE state = 'open' AND region = @region AND expiry <= @cutoff ORDER BY expiry LIMIT @limit`,
+		Params: map[string]any{"region": region, "cutoff": now.Add(-s.cfg.Skew), "limit": int64(limit)},
 	}, spanner.QueryOptions{RequestTag: tag("scan-expired")}).Do(func(row *spanner.Row) error {
 		var e Expired
 		if err := row.Columns(&e.Ref.Workspace, &e.Ref.LeaseID, &e.Expiry); err != nil {

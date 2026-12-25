@@ -539,7 +539,8 @@ each is counted once more as it ends:
 Unlike `heartbeat_rules` and `edge_settles`, `edge_heartbeats` writes no
 per-heartbeat apart lines: only differences have a per-request line
 (`fastpath.heartbeat_differs`). `scripts/fastpath/comparison_day.py --of edge_heartbeat`
-reads those and the `metric=edge_heartbeats` totals lines.
+reads those, the `metric=edge_heartbeats` totals lines, and what each process
+says it passed (`fastpath edge heartbeat pass total:`).
 
 ## What is never in a line
 
