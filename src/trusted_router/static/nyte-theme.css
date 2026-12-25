@@ -2136,7 +2136,8 @@
 }
 
 /* Guide pages (templates/public/seo_*.html, except /openrouter-alternative):
-   the comparison pages' shorter header with no buttons, the first block
+   the comparison pages' shorter header with no buttons (the two
+   uncensored-model guides are testing one), the first block
    unboxed, every body button as a plain link, and one sign-up in the closing
    band (_compare_kit.closing_band, styled by compare.css). */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
@@ -3044,14 +3045,15 @@
   margin-top: 10px;
 }
 
-/* Only the provider marketplace header has a button, with the provider
-   sign-in line under it; on phones the button fills the column. */
-:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
+/* Two kinds of page header have a button: the provider marketplace, with the
+   provider sign-in line under it, and the uncensored-model guides
+   (_hero_signup.html). On phones the button fills the column. */
+:root[data-brand="nyte"] main > .public-hero.page-header :is(.provider-hero-actions, .page-header-signup) {
   margin: 20px 0 0;
 }
 
 @media (max-width: 680px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
+  :root[data-brand="nyte"] main > .public-hero.page-header :is(.provider-hero-actions, .page-header-signup) .btn {
     box-sizing: border-box;
     justify-content: center;
     width: 100%;

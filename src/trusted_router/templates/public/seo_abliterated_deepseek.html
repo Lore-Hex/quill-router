@@ -2,6 +2,7 @@
 {% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% set show_provider_names = true %}
 {% block catalog_evidence_slot %}{% endblock %}
+{% block hero_signup %}{% include "public/_hero_signup.html" %}{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
