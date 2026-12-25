@@ -459,7 +459,8 @@ def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Li
         for of, times in written.items():
             due = [first, *(at for at in times if first <= at <= until), until]
             late = next((one for one, after in itertools.pairwise(due) if after - one > SILENT), None)
-            if late is None and not times:
+            # The first ten minutes of one that started near the end go on after it.
+            if late is None and (not times or next((at for at in times if at >= first), until) - first > SILENT):
                 late = first
             if late is not None:
                 found.append(f"process {process} has no {of} within ten minutes of {late}")
@@ -1174,8 +1175,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--end requires --size")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
-    if args.passes and args.of != "settle":
-        parser.error("--passes is for --of settle")
+    if args.passes and not (args.size and args.of == "settle"):
+        parser.error("--passes is for --of settle with --size")
     if args.size and args.of == "settle" and not args.passes:
         parser.error("--size of --of settle requires --passes")
     if len(args.earlier) > EARLIER_MAX:

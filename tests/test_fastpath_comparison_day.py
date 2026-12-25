@@ -2497,6 +2497,18 @@ def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
     assert _read_settle_size(lines)["whole"]
 
 
+@pytest.mark.parametrize(("first", "whole"), [(10, True), (11, False)])
+def test_a_process_that_started_at_a_sizes_end_has_totals_within_ten_minutes_too(first: int, whole: bool) -> None:
+    """Its first ten minutes go on after the size."""
+    began = SETTLE_SIZE_END - 5 * MINUTE
+    lines = [*_settle_size(), *(_line(began + at * MINUTE, "b2", of="settle", held_back={}, answered=5)
+                                for at in range(first, 18))]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, began, began + 18 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"]) is not whole
+
+
 @pytest.mark.parametrize(("first", "whole"), [(START, True), (START + 1, False), (START + 11 * MINUTE, False)])
 def test_a_process_from_before_a_size_has_written_by_its_start(first: int, whole: bool) -> None:
     """Both files begin ten minutes before the size: without their beginning,
@@ -2851,7 +2863,8 @@ def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys:
     passes.write_text(passes.read_text(encoding="utf-8").replace("=a1 ", "=b2 "), encoding="utf-8")
     assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 1
     capsys.readouterr()
-    for wrong in ([*words, str(log)], ["--of", "heartbeat", *words[2:], "--passes", str(passes), str(log)]):
+    for wrong in ([*words, str(log)], ["--of", "heartbeat", *words[2:], "--passes", str(passes), str(log)],
+                  ["--of", "settle", "--start", _iso(START), "--served", str(served), "--passes", str(passes), str(log)]):
         with pytest.raises(SystemExit):
             comparison_day.main(wrong)
         assert "--passes" in capsys.readouterr().err
