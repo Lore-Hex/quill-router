@@ -2819,7 +2819,7 @@ def test_lapse_grants_has_more_when_skipped_grant_unlocks_mid_sweep(
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
                     # Sweep skipped g1, selected g2, and is now waiting on g2's order.
-                    _wait_until_blocked_by(observer, blocker_ord2_pid, worker=t, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_ord2_pid, worker=t)
                 # Release g1 unchanged before letting the sweep finish g2 and run its probe.
                 blocker_g1.rollback()
             finally:
@@ -3371,7 +3371,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t)
                 blocker.commit()
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -3409,7 +3409,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t)
                 blocker.commit()
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -3473,7 +3473,7 @@ def test_place_order_concurrent_race_same_order_id_differs_only_in_api_key_hash(
                 t.start()
                 try:
                     with env.open_raw_connection(autocommit=True) as observer:
-                        _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
+                        _wait_until_blocked_by(observer, blocker_pid, worker=t)
                     blocker.commit()
                 finally:
                     if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -5648,7 +5648,7 @@ def test_wait_until_blocked_by_fails_fast_on_dead_worker_and_sleeps_between_poll
         mp.setattr(time, "sleep", sleeps.append)
         obs_dead = _FakeObserver([None])
         with pytest.raises(AssertionError, match="exited before blocking"):
-            _wait_until_blocked_by(obs_dead, 1234, worker=dead, timeout_seconds=30.0)  # type: ignore[arg-type]
+            _wait_until_blocked_by(obs_dead, 1234, worker=dead)  # type: ignore[arg-type]
         assert obs_dead.calls == 1
         assert sleeps == []
 
@@ -5657,7 +5657,7 @@ def test_wait_until_blocked_by_fails_fast_on_dead_worker_and_sleeps_between_poll
         alive.start()
         try:
             obs_alive = _FakeObserver([None, None, (4242,)])
-            pid = _wait_until_blocked_by(obs_alive, 1234, worker=alive, timeout_seconds=30.0)  # type: ignore[arg-type]
+            pid = _wait_until_blocked_by(obs_alive, 1234, worker=alive)  # type: ignore[arg-type]
             assert pid == 4242
             assert obs_alive.calls == 3
             assert sleeps == [_BLOCK_POLL_SLEEP_SECONDS, _BLOCK_POLL_SLEEP_SECONDS]
@@ -6476,7 +6476,7 @@ def _assert_lock_order_does_not_deadlock(
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t)
                 # Lock row B while still holding row A; deadlocks if worker already holds B.
                 blocker.execute(lock_second_sql)  # type: ignore[arg-type]
                 blocker.rollback()
@@ -7965,7 +7965,7 @@ def test_run_round_once_per_minute_two_threads_clear_once(
                 th2.start()
                 try:
                     with env.open_raw_connection(autocommit=True) as observer:
-                        _wait_until_blocked_by(observer, blocker_pid, worker=th1, timeout_seconds=30.0)
+                        _wait_until_blocked_by(observer, blocker_pid, worker=th1)
                     # While thread 1 holds the grade lock: another caller gets ConflictError busy.
                     try:
                         book2.run_round("pro", once_per_minute=True)

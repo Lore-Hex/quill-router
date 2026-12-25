@@ -150,11 +150,11 @@ def _drain(fd: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_line_timeout(fd: int, timeout: float = 5.0) -> bytes:
-    """Read one newline-terminated line from `fd` with a hard timeout."""
+def _read_line_timeout(fd: int) -> bytes:
+    """Read one newline-terminated line from `fd`, but do not hang."""
     import time as _time
 
-    deadline = _time.monotonic() + timeout
+    deadline = _time.monotonic() + HANG
     buf = bytearray()
     while True:
         remaining = deadline - _time.monotonic()
@@ -169,11 +169,11 @@ def _read_line_timeout(fd: int, timeout: float = 5.0) -> bytes:
             return bytes(buf)
 
 
-def _read_all_timeout(fd: int, timeout: float = 5.0) -> bytes:
-    """Read all bytes until EOF from `fd` with a hard timeout."""
+def _read_all_timeout(fd: int) -> bytes:
+    """Read all bytes until EOF from `fd`, but do not hang."""
     import time as _time
 
-    deadline = _time.monotonic() + timeout
+    deadline = _time.monotonic() + HANG
     chunks: list[bytes] = []
     while True:
         remaining = deadline - _time.monotonic()
@@ -904,7 +904,7 @@ shape_counts.FLUSHER.stop(120.0)
         return int(buf[0])
 
     try:
-        sizes = json.loads(_read_line_timeout(ack_r, 15.0).decode())
+        sizes = json.loads(_read_line_timeout(ack_r).decode())
         count_bytes = int(sizes["c"])
         # Drain any import-time stderr output before filling the pipe.
         _drain(err_r)
@@ -916,7 +916,7 @@ shape_counts.FLUSHER.stop(120.0)
         # Phase 1: request log alone fits in the 4,096-byte headroom.
         fill_leaving_one_page(capacity)
         os.write(ctrl_w, b"log_only\n")
-        assert _read_line_timeout(ack_r, 5.0) == b"logged\n"
+        assert _read_line_timeout(ack_r) == b"logged\n"
         phase1_data = _drain(err_r)
         os.set_blocking(err_r, True)
         assert b"m1_2_probe " in phase1_data
@@ -924,20 +924,20 @@ shape_counts.FLUSHER.stop(120.0)
         # Phase 2: count line consumes room; request log waits until drained.
         filled = fill_leaving_one_page(capacity)
         os.write(ctrl_w, b"count_then_log\n")
-        assert _read_line_timeout(ack_r, 5.0) == b"count_done\n"
-        assert _read_line_timeout(ack_r, 5.0) == b"req_blocked\n"
+        assert _read_line_timeout(ack_r) == b"count_done\n"
+        assert _read_line_timeout(ack_r) == b"req_blocked\n"
         assert queued_bytes(err_r) == filled + count_bytes
         ready_ack, _, _ = select.select([ack_r], [], [], 0.0)
         assert ready_ack == [], "request log completed before pipe was drained"
 
         # Drain the pipe so the blocked StreamHandler write completes.
         phase2_chunks = [_drain(err_r)]
-        assert _read_line_timeout(ack_r, 5.0) == b"req_done\n"
+        assert _read_line_timeout(ack_r) == b"req_done\n"
         os.write(ctrl_w, b"quit\n")
         os.close(err_w)
         err_w = -1
         os.set_blocking(err_r, True)
-        phase2_chunks.append(_read_all_timeout(err_r, 5.0))
+        phase2_chunks.append(_read_all_timeout(err_r))
         proc.wait(timeout=HANG)
         assert proc.returncode == 0
         phase2_data = b"".join(phase2_chunks)
@@ -1128,12 +1128,12 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
         log_thread = threading.Thread(target=emit_console_record, daemon=True)
         log_thread.start()
         assert log_done.wait(HANG), "console handler blocked behind daemon _Out write"
-        arrived = _read_line_timeout(reader, 2.0)
+        arrived = _read_line_timeout(reader)
         assert not release.is_set(), "daemon was released before console record arrived"
         assert arrived == b"INFO trusted_router.services.async_settle_handler console_record_live\n"
 
         release.set()
-        count_line = _read_line_timeout(reader, 5.0).decode("ascii")
+        count_line = _read_line_timeout(reader).decode("ascii")
         assert _lines([count_line], "things") == [{"held_kind": 1}]
     finally:
         release.set()
@@ -1777,8 +1777,8 @@ def test_descriptor_behavior_regular_file_flags_dup2_closed_reader_and_failed_du
     try:
         proc.wait(timeout=HANG)
         assert proc.returncode == 0
-        orig_data = _read_all_timeout(orig_r, 5.0).decode("ascii")
-        new_data = _read_all_timeout(new_r, 5.0).decode("ascii")
+        orig_data = _read_all_timeout(orig_r).decode("ascii")
+        new_data = _read_all_timeout(new_r).decode("ascii")
         assert "metric=settle_shapes more=0" in orig_data
         assert "after-dup2-ordinary" not in orig_data
         assert new_data == "after-dup2-ordinary\n"
@@ -3350,7 +3350,7 @@ def test_subprocess_exits_cleanly_with_daemon_blocked_on_full_pipe() -> None:
     os.close(ack_w)
     os.close(go_r)
     try:
-        assert _read_line_timeout(ack_r, 10.0) == b"entering_write\n"
+        assert _read_line_timeout(ack_r) == b"entering_write\n"
         os.write(go_w, b"exit\n")
         # Wait for subprocess exit WITHOUT draining err_r.
         proc.wait(timeout=HANG)
@@ -3560,7 +3560,7 @@ def test_emitted_format_passes_sampling_rules_and_drain_logging_boundary(
         app_logger.removeHandler(console_handler)
         out.close()
         os.close(writer)
-    raw = _read_all_timeout(reader, 5.0).decode("ascii")
+    raw = _read_all_timeout(reader).decode("ascii")
     os.close(reader)
 
     assert caplog.records == []

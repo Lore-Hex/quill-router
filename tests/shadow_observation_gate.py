@@ -4,9 +4,11 @@ import socket
 import threading
 import time
 
+from tests.patience import HANG
+
 
 class CommitGate:
-    def __init__(self, upstream, timeout=30, *, listener=None, connect=socket.create_connection):
+    def __init__(self, upstream, timeout=HANG, *, listener=None, connect=socket.create_connection):
         host, port = upstream.rsplit(":", 1)
         assert host in {"localhost", "127.0.0.1", "[::1]"}
         self.upstream = (host.strip("[]"), int(port))

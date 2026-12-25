@@ -82,24 +82,29 @@ def test_null_sink_accepts_anything_silently() -> None:
 def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
     """A hung ClickHouse must not stall settle.
 
-    The worker is blocked for the whole test; the producer never waits.
+    The worker is blocked for the whole test; the producer never waits, also not
+    for the first write.
     """
     blocked, release = threading.Event(), threading.Event()
+    gave_up = []
 
     def hanging_transport(_payload: bytes) -> None:
         blocked.set()
-        release.wait(timeout=HANG)
+        if not release.wait(timeout=HANG):
+            gave_up.append(True)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, transport=hanging_transport
     )
     try:
-        sink.record_benchmark_sample(_sample())
+        with no_waiting():
+            sink.record_benchmark_sample(_sample())
         assert blocked.wait(HANG)
         with no_waiting():
             for _ in range(50):
                 sink.record_benchmark_sample(_sample())
         assert sink.stats()["enqueued"] == 51
+        assert not gave_up, "the producer waited for the transport"
     finally:
         release.set()
         sink.close()

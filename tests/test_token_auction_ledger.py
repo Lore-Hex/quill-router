@@ -7009,7 +7009,7 @@ class _OverlapGateStore:
         reached_gate: list[str],
         calls: list[tuple[str, str, int, str, Any]],
         lock: threading.Lock,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = HANG,
     ) -> None:
         self._inner = inner
         self._worker_name = worker_name

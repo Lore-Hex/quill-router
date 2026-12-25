@@ -36,7 +36,9 @@ WAITS = frozenset({
 POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1}
 # These hand a function, and its limit, to somebody else who calls it.
 HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
-WAITER = re.compile(r"(?:^|_)wait(?:_|$)")
+WAITER = re.compile(r"(?:^|_)wait(?:_|$)|^_\w*_timeout$")
+LIMIT = re.compile(r"^timeout(?:_s|_seconds)?$")
+WAITING = re.compile(r"\b(?:monotonic|perf_counter|select|wait|join|acquire|sleep)\(")
 CLOCK = re.compile(r"(?<![\w.])(?:time\.)?(?:monotonic|perf_counter|time\.time)\(\)")
 DURATION = re.compile(r"\b(?:elapsed|took)\b|(?<![.\w])waited\b")
 
@@ -78,7 +80,6 @@ ALLOWED: dict[str, int] = {
     "tests/test_loop_clock.py": 5,
     "tests/test_mcp.py": 2,
     "tests/test_oauth_and_console.py": 1,
-    "tests/test_pool_deploy.py": 1,
     "tests/test_price_quarantine.py": 2,
     "tests/test_public_analytics_freshness.py": 1,
     "tests/test_receipt_key_backfill.py": 1,
@@ -98,7 +99,7 @@ ALLOWED: dict[str, int] = {
     "tests/test_token_auction_views.py": 1,
     "tests/test_token_exchange_not_found.py": 1,
     "tests/test_user_transfer_backends.py": 1,
-    "tests/test_workspace_billing_gate.py": 2,
+    "tests/test_workspace_billing_gate.py": 1,
     "tests/test_workspace_billing_gate_storm_model.py": 5,
 }
 
@@ -110,13 +111,23 @@ def _number(node: ast.AST | None) -> float | None:
 
 
 def _short_limit(call: ast.Call, name: str) -> bool:
-    limit = next((keyword.value for keyword in call.keywords if keyword.arg == "timeout"), None)
+    limit = next((keyword.value for keyword in call.keywords if keyword.arg and LIMIT.match(keyword.arg)), None)
     if limit is None and name in POSITIONS and len(call.args) > POSITIONS[name]:
         limit = call.args[POSITIONS[name]]
-    # real_wait(5), _wait_for_idle(timeout=2): a wait under another name.
+    # real_wait(5), _read_line_timeout(fd, 5), _wait_until(ready, timeout=2): a wait under another name.
     helper = name not in WAITS and WAITER.search(name) is not None
     limits = [*call.args, limit] if helper else [limit]
     return (helper or name in WAITS) and any(0 < (_number(value) or 0) < MINUTE for value in limits)
+
+
+def _short_defaults(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """def read_line(fd, timeout=5.0), which waits: a limit for all who name none."""
+    named = function.args
+    places = [*named.posonlyargs, *named.args]
+    defaults = [*zip(places[len(places) - len(named.defaults):], named.defaults, strict=True),
+                *zip(named.kwonlyargs, named.kw_defaults, strict=True)]
+    return (any(LIMIT.match(place.arg) and 0 < (_number(default) or 0) < MINUTE for place, default in defaults)
+            and WAITING.search(ast.unparse(function)) is not None)
 
 
 def _handed_over(call: ast.Call) -> bool:
@@ -144,6 +155,8 @@ def real_time(source: str) -> list[tuple[int, str]]:
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Assert) and _stopwatch(node):
             found.append((node.lineno, "stopwatch"))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _short_defaults(node):
+            found.append((node.lineno, "short limit"))
         if not isinstance(node, ast.Call):
             continue
         name = getattr(node.func, "attr", getattr(node.func, "id", ""))
@@ -184,6 +197,10 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert cache._wait_for_idle_reads(2)", "short limit"),
     ("return real_wait(5.0)", "short limit"),
     ("wait_until(ready, timeout=3)", "short limit"),
+    ("_wait_until_blocked(observer, timeout_seconds=30.0)", "short limit"),
+    ("_read_line_timeout(reader, 5.0)", "short limit"),
+    ("def look(timeout=5.0): return time.monotonic() + timeout", "short limit"),
+    ("def look(*, timeout_seconds: float = 5): done.wait(timeout_seconds)", "short limit"),
     ("assert time.monotonic() - started < 0.5", "stopwatch"),
     ("assert 0.1 <= elapsed < 2", "stopwatch"),
     ("assert waited < 2.5, waited", "stopwatch"),
@@ -204,6 +221,9 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "assert cache._wait_for_idle_reads(HANG)",
     "assert not cache._wait_for_idle_reads(0)",
     "real_wait(timeout)",
+    "def look(timeout=HANG): return time.monotonic() + timeout",
+    "def query(sql, timeout_seconds=20.0): seen.append(timeout_seconds)",
+    "limit = request_timeout(endpoints, 20.0)",
     "assert ', '.join(names)",
     "assert time.monotonic() >= deadline",
     "subprocess.run(command, timeout=600)",

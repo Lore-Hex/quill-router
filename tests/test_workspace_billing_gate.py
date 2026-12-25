@@ -215,16 +215,14 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
     assert gate.subjects() == 0
 
 
-def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter() -> None:
-    gate = FifoKeyedGate()
+def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = WaitClock(monkeypatch)
+    gate = FifoKeyedGate(clock=clock)
     holder, _ = _acquire(gate)
     assert holder is not None
-    started = time.monotonic()
     token, passed = _acquire(gate, wait_seconds=0.05)
-    elapsed = time.monotonic() - started
     assert token is None
-    assert (passed.outcome, passed.held) == (TIMEOUT, False)
-    assert 0.04 <= passed.wait_seconds <= elapsed
+    assert (passed.outcome, passed.held, passed.wait_seconds) == (TIMEOUT, False, 0.05)
     # The timed-out caller is gone from the queue: the holder's release finds
     # nobody to hand the slot to, and never grants it to a caller that left.
     assert (gate.holders(WS), gate.waiting(WS), gate.total_waiting()) == (1, 0, 0)
