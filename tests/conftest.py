@@ -75,6 +75,10 @@ from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.routes import catalog as catalog_routes
 from trusted_router.storage import STORE, InMemoryStore, configure_store
 
+# The options that say which part of the suite a CI shard runs. Without them,
+# everywhere else, it changes nothing.
+pytest_plugins = [*globals().get("pytest_plugins", []), "scripts.ci.shard_plugin"]
+
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     # Before path/marker/shard selection: every CI pytest job checks the pin.

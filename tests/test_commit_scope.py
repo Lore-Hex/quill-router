@@ -13,6 +13,7 @@ from scripts.ci.commit_scope import (
     LIFECYCLE_MODULE,
     PATH_FLAGS,
     PATH_SCOPED_JOBS,
+    POST_CUTOVER_SHARDS,
     SKIPPED_FOR_DATA_ONLY,
     Change,
     changed_lines,
@@ -569,6 +570,7 @@ def test_the_model_checks_skip_what_the_manifest_does_not_name(tree: Path, path:
     "tests/string_named.py", "scripts/oracle_tool.py", "tests/removed_module.py",
     "tests/fakes/frozen_main/BASE", "tests/fixtures/async_settlement/billing_v1.json",
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", ".test_durations",
+    ".github/actions/setup-uv/action.yml",
 ])
 def test_the_oracle_runs_on_the_application_and_what_its_tests_load(tree: Path, path: str) -> None:
     for record in (raw(path), added(path), deleted(path)):
@@ -601,6 +603,7 @@ def test_the_oracle_follows_imports_from_heads_sources(tree: Path) -> None:
     "scripts/pricing/parsers/fireworks.py", "scripts/pricing/refresh_inputs.py", "scripts/update_model_changes.py",
     "fastpath/testdata/model_alias_vectors_v1.json", ".test_durations-post-cutover",
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg",
+    ".github/actions/setup-uv/action.yml",
     "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py", "tests/fixtures/vehicle_routes.json",
     "src/sibling_package/module.py", "src/README.md",
 ])
@@ -775,36 +778,40 @@ def test_the_real_lifecycle_module_yields_every_scheduled_entity() -> None:
     assert unnamed == []
 
 
-def test_the_real_tree_scopes_typical_changes() -> None:
-    # The rules against this repository's own manifest, closure and lifecycle.
-    def flags(*changes: str, lines: str | None = None) -> dict[str, bool]:
-        # Each changed file's patch section, a line that names nothing.
-        if lines is None:
-            lines = "".join(patch(record.split("\t", 1)[1], "+an ordinary line") for record in changes)
-        return scope(list(changes), ROOT, lines=lines, now=datetime.now(UTC))
+NO_FLAG = dict.fromkeys(PATH_FLAGS, False)
 
-    assert flags(raw("docs/design/ci-deploy-latency.md")) == dict.fromkeys(PATH_FLAGS, False)
+
+# Each reads the whole repository again (its manifest, its closure and its lifecycle).
+@pytest.mark.parametrize(("changes", "expected"), [
+    (["docs/design/ci-deploy-latency.md"], NO_FLAG),
     # Terraform naming nothing scheduled: nothing, but for the file that a Go test reads.
-    for file, fastpath in (("infra/fastpath_door_firewall.tf", False), ("infra/fastpath.tf", True)):
-        infra = patch(file, "+  machine_type = \"c3-standard-8\"")
-        assert flags(raw(file), lines=infra) == dict.fromkeys(PATH_FLAGS, False) | {"run_fastpath": fastpath}
-    # A test file: the post-cutover suite on the tests it reaches.
+    (["infra/fastpath_door_firewall.tf"], NO_FLAG),
+    (["infra/fastpath.tf"], NO_FLAG | {"run_fastpath": True}),
+    (["fastpath/internal/store/commit.go"], NO_FLAG | {"run_fastpath": True, "run_proofs": True}),
+    (["src/trusted_router/services/auto_refill.py"], NO_FLAG | {
+        "run_heavy": True, "run_post_cutover": True, "run_proof_oracle": True, "run_proofs": True}),
+    ([SNAPSHOT, MANIFEST], NO_FLAG | {"run_heavy": True, "run_post_cutover": True}),
+    (["tests/test_billing_snapshot.py"], {"run_proof_oracle": True}),
+    (["tests/fakes/frozen_main/execution-inventory.json"], {"run_proof_oracle": True}),
+    (["scripts/deploy/migrate_typed_counters.sh"], {"run_fastpath": True}),
+    (["tests/test_public_surface_deploy.py"], {"run_proofs": True}),
+], ids=lambda value: value[0] if isinstance(value, list) else "")
+def test_the_real_tree_scopes_typical_changes(changes: list[str], expected: dict[str, bool]) -> None:
+    # Each changed file's patch section, a line that names nothing.
+    lines = "".join(patch(path, "+  machine_type = \"c3-standard-8\"" if path.endswith(".tf") else "+an ordinary line")
+                    for path in changes)
+    flags = scope([raw(path) for path in changes], ROOT, lines=lines, now=datetime.now(UTC))
+    assert flags.keys() == NO_FLAG.keys()
+    assert {name: flags[name] for name in expected} == expected
+
+
+def test_the_real_tree_scopes_a_changed_test_file() -> None:
+    # The post-cutover suite, on the tests it reaches.
     test = "tests/test_enclave_security_guard.py"
-    flags_, _, tests = scope_jobs([raw(test)], root=ROOT, event="pull_request",
-                                  lines=patch(test, "+    assert True"), now=datetime.now(UTC))
-    assert flags_ == dict.fromkeys(PATH_FLAGS, False) | {"run_post_cutover": True}
+    flags, _, tests = scope_jobs([raw(test)], root=ROOT, event="pull_request",
+                                 lines=patch(test, "+    assert True"), now=datetime.now(UTC))
+    assert flags == NO_FLAG | {"run_post_cutover": True}
     assert test in tests and 0 < len(tests) <= 10
-    assert flags(raw("fastpath/internal/store/commit.go")) == {
-        "run_fastpath": True, "run_heavy": False, "run_post_cutover": False, "run_proof_oracle": False,
-        "run_proofs": True}
-    assert flags(raw("src/trusted_router/services/auto_refill.py")) == dict.fromkeys(PATH_FLAGS, False) | {
-        "run_heavy": True, "run_post_cutover": True, "run_proof_oracle": True, "run_proofs": True}
-    assert flags(raw(SNAPSHOT), raw(MANIFEST)) == dict.fromkeys(PATH_FLAGS, False) | {
-        "run_heavy": True, "run_post_cutover": True}
-    assert flags(raw("tests/test_billing_snapshot.py"))["run_proof_oracle"]
-    assert flags(raw("tests/fakes/frozen_main/execution-inventory.json"))["run_proof_oracle"]
-    assert flags(raw("scripts/deploy/migrate_typed_counters.sh"))["run_fastpath"]
-    assert flags(raw("tests/test_public_surface_deploy.py"))["run_proofs"]
 
 
 def test_observed_corpus_files_start_the_corpus_jobs() -> None:
@@ -887,7 +894,8 @@ def test_changed_lines_reads_each_files_hunks() -> None:
 def test_the_jobs_command_prints_one_line_per_flag(monkeypatch, capsys, tmp_path: Path) -> None:
     assert main(["jobs", "--full"]) == 0
     out = capsys.readouterr()
-    assert out.out == "".join(f"{flag}=true\n" for flag in PATH_FLAGS) + "post_cutover_tests=\n"
+    every = f"post_cutover_tests=\npost_cutover_shards={list(range(1, POST_CUTOVER_SHARDS + 1))}\n"
+    assert out.out == "".join(f"{flag}=true\n" for flag in PATH_FLAGS) + every
     assert "complete matrix" in out.err
     monkeypatch.chdir(ROOT)
     lines = tmp_path / "lines.patch"
@@ -895,7 +903,7 @@ def test_the_jobs_command_prints_one_line_per_flag(monkeypatch, capsys, tmp_path
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('docs/a.md')}\n"))
     assert main(["jobs", "--event", "push", "--lines", str(lines)]) == 0
     out = capsys.readouterr()
-    assert out.out == "".join(f"{flag}=false\n" for flag in PATH_FLAGS) + "post_cutover_tests=\n"
+    assert out.out == "".join(f"{flag}=false\n" for flag in PATH_FLAGS) + every
     assert "run_proofs: skips" in out.err
     # Unreadable lines are not an error; the post-cutover rule runs instead.
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('docs/a.md')}\n"))
@@ -1097,7 +1105,8 @@ def test_the_jobs_command_prints_the_selected_tests(monkeypatch, capsys, suite: 
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('tests/helper_x.py')}\n"))
     assert main(["jobs", "--event", "pull_request", "--lines", "lines.patch"]) == 0
     out = capsys.readouterr()
-    assert out.out.splitlines()[-1] == "post_cutover_tests=tests/test_a.py tests/test_b.py"
+    # Two files nobody has timed: one shard.
+    assert out.out.splitlines()[-2:] == ["post_cutover_tests=tests/test_a.py tests/test_b.py", "post_cutover_shards=[1]"]
     assert "run_post_cutover=true" in out.out
     assert "post-cutover test: tests/test_b.py" in out.err
 
@@ -1118,7 +1127,8 @@ def test_the_jobs_command_runs_nothing_for_a_draft(monkeypatch, capsys) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("ignored\n"))
     assert main(["jobs", "--none"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out == [*(f"{flag}=false" for flag in PATH_FLAGS), "post_cutover_tests="]
+    assert out == [*(f"{flag}=false" for flag in PATH_FLAGS), "post_cutover_tests=",
+                   f"post_cutover_shards={list(range(1, POST_CUTOVER_SHARDS + 1))}"]
     with pytest.raises(SystemExit):
         main(["jobs", "--none", "--full"])
 
@@ -1232,7 +1242,8 @@ def test_the_heavy_lane_runs_on_src_its_closure_fixtures_and_toolchain(heavy_tre
     for path in ("src/trusted_router/x.py", "src/trusted_router/data/openrouter_snapshot.json", "src/other/y.txt",
                  HEAVY, "tests/conftest.py", "tests/harness.py", "tests/test_helpers.py", "tests/plugins/beta.py",
                  "scripts/data/table.csv", "docs/named.md", "tests/fixtures/case.json", "tests/fakes/x.txt",
-                 ".test_durations", "pyproject.toml", "uv.lock", ".python-version"):
+                 ".test_durations", "pyproject.toml", "uv.lock", ".python-version",
+                 ".github/actions/setup-uv/action.yml"):
         assert runs(path), path
     for path in ("docs/other.md", "docs/test_only.md", "tests/unrelated.py", "tests/plugins/gamma.py",
                  "scripts/other.py", "tests/test_new.py", ".test_durations-post-cutover", "fastpath/main.go"):

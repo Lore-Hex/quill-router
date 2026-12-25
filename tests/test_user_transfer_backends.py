@@ -233,7 +233,12 @@ def test_pause_committed_after_route_validation_refuses_transfer(
         assert store.list_credit_movements(wid, kinds=["user_transfer_out", "user_transfer_in"]) == []
 
 
-@pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
+@pytest.mark.parametrize("backend_name", [
+    "memory",
+    # In the conformance tests' live database, so on their worker.
+    pytest.param("postgres", marks=pytest.mark.xdist_group("conformance-postgres")),
+    "spanner",
+])
 def test_daily_cap_races_across_owned_workspaces(
     backend_name: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import subprocess
 import sys
+from collections import defaultdict
 from datetime import datetime, timedelta
 
 import pytest
@@ -315,47 +316,8 @@ def test_real_catalog_offerable_pairs_follow_the_grade_list() -> None:
             assert is_offerable(grade, provider, model) is False
 
 
-@pytest.mark.live_catalog
-def test_real_catalog_offerable_biconditional_invariant() -> None:
-    pairs = offerable_pairs()
-    assert len(pairs) == len(set(pairs))
-
-    # Every returned pair must correspond to a qualifying Credits chat-text endpoint.
-    for pair in pairs:
-        assert pair.grade in OFFERABLE_GRADES
-        base_grade = plain_grade(pair.grade)
-        assert pair.model in GRADE_MEMBERS.get(f"trustedrouter/{base_grade}", ())
-        model = MODELS.get(pair.model)
-        assert model is not None
-        assert model.supports_chat is True
-        assert model.supports_rerank is False
-        assert model.internal_only is False
-        assert "text" in model.output_modalities
-        if is_open_grade(pair.grade):
-            matching = [
-                ep
-                for ep in MODEL_ENDPOINTS.values()
-                if offer_identity(ep) == (pair.provider, pair.model)
-                and ep.usage_type == "Credits"
-                and ep.catalog_is_current()
-                and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id)
-            ]
-            assert matching, f"no qualifying current Credits route for {pair}"
-        else:
-            matching = [
-                ep
-                for ep in MODEL_ENDPOINTS.values()
-                if offer_identity(ep) == (pair.provider, pair.model)
-                and ep.usage_type == "Credits"
-                and ep.catalog_is_current()
-                and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id)
-                and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_CONFIDENTIAL)
-                and gateway_supports_floor(ep, (PRIVACY_TIER_CONFIDENTIAL,))
-            ]
-            assert matching, f"no qualifying confidential Credits route for {pair}"
-
-    # Every qualifying (grade, provider, model) in the live catalog must be offerable,
-    # and every non-qualifying one must not be.
+def _qualifying_triples() -> set[tuple[str, str, str]]:
+    """Every (grade, provider, model) of the live catalog that qualifies, by the rule written out again."""
     qualifying: set[tuple[str, str, str]] = set()
     for grade in OFFERABLE_GRADES:
         open_grade = is_open_grade(grade)
@@ -383,12 +345,62 @@ def test_real_catalog_offerable_biconditional_invariant() -> None:
                 and gateway_supports_floor(ep, (PRIVACY_TIER_CONFIDENTIAL,))
             ):
                 qualifying.add((grade, *offer_identity(ep)))
+    return qualifying
 
+
+@pytest.mark.live_catalog
+@pytest.mark.parametrize("grade", OFFERABLE_GRADES)
+def test_real_catalog_is_offerable_exactly_when_it_qualifies(grade: str) -> None:
+    qualifying = _qualifying_triples()
+    for identity in sorted({offer_identity(ep) for ep in MODEL_ENDPOINTS.values()}):
+        assert is_offerable(grade, *identity) is ((grade, *identity) in qualifying), identity
+
+
+@pytest.mark.live_catalog
+def test_real_catalog_offerable_biconditional_invariant() -> None:
+    pairs = offerable_pairs()
+    assert len(pairs) == len(set(pairs))
+    routes = defaultdict(list)
+    for ep in MODEL_ENDPOINTS.values():
+        routes[offer_identity(ep)].append(ep)
+
+    # Every returned pair must correspond to a qualifying Credits chat-text endpoint.
+    for pair in pairs:
+        assert pair.grade in OFFERABLE_GRADES
+        base_grade = plain_grade(pair.grade)
+        assert pair.model in GRADE_MEMBERS.get(f"trustedrouter/{base_grade}", ())
+        model = MODELS.get(pair.model)
+        assert model is not None
+        assert model.supports_chat is True
+        assert model.supports_rerank is False
+        assert model.internal_only is False
+        assert "text" in model.output_modalities
+        if is_open_grade(pair.grade):
+            matching = [
+                ep
+                for ep in routes[pair.provider, pair.model]
+                if ep.usage_type == "Credits"
+                and ep.catalog_is_current()
+                and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id)
+            ]
+            assert matching, f"no qualifying current Credits route for {pair}"
+        else:
+            matching = [
+                ep
+                for ep in routes[pair.provider, pair.model]
+                if ep.usage_type == "Credits"
+                and ep.catalog_is_current()
+                and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id)
+                and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_CONFIDENTIAL)
+                and gateway_supports_floor(ep, (PRIVACY_TIER_CONFIDENTIAL,))
+            ]
+            assert matching, f"no qualifying confidential Credits route for {pair}"
+
+    # Every qualifying (grade, provider, model) in the live catalog must be offerable,
+    # and every non-qualifying one must not be: is_offerable answers so for each
+    # (test_real_catalog_is_offerable_exactly_when_it_qualifies).
+    qualifying = _qualifying_triples()
     assert {(p.grade, p.provider, p.model) for p in pairs} == qualifying
-    for grade in OFFERABLE_GRADES:
-        for ep in MODEL_ENDPOINTS.values():
-            triple = (grade, *offer_identity(ep))
-            assert is_offerable(*triple) is (triple in qualifying)
 
     # A grade's routing pool is its most-traded members (TIER_MODEL_ORDERS), so every
     # route it takes is offerable in the open grade, and the open grade's pairs for
