@@ -1272,6 +1272,21 @@ resource "google_storage_bucket_iam_member" "fastpath_settle_log_archive_reader"
   member = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
 }
 
+# The same command reads how far behind that archive's subscription is, so the
+# account reads the project's metrics, which Google grants for a whole project
+# alone. An owner granted it by hand on 2026-12-25, as the project's other
+# roles (infra/README.md): the account that applies this root cannot.
+resource "google_project_iam_member" "fastpath_ops_metrics_reader" {
+  project = local.gcp_project_id
+  role    = "roles/monitoring.viewer"
+  member  = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
+import {
+  to = google_project_iam_member.fastpath_ops_metrics_reader
+  id = "${local.gcp_project_id} roles/monitoring.viewer serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
 resource "google_pubsub_subscription" "fastpath_archive" {
   # Each keeps an unacknowledged message 31 days (Pub/Sub's most). The settle
   # log's archive is the only way back for a lease stopped at a gap
