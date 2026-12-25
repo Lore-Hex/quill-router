@@ -123,8 +123,8 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before = 'if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -lt "${ci_rerun_attempt}" ]; then'
         after = "if false; then"
     elif guard == "unbounded_rerun":
-        before = 'if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then'
-        after = 'if [ "${conclusion}" = "failure" ]; then'
+        before = 'if [ -n "${ci_red}" ] && [ -z "${ci_rerun_attempt}" ]; then'
+        after = 'if [ -n "${ci_red}" ]; then'
     elif guard == "input_check":
         # Carry a snapshot whatever main changed.
         before = 'if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"; then'
@@ -933,24 +933,26 @@ def test_missing_remote_dispatch_ref_mutation_is_detected(publication_repo: Publ
     assert all(event[2] == "" for event in publication_repo.events if event[0] == "poll")
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "startup_failure"])
 def test_publication_rejects_unsuccessful_ci(publication_repo: PublicationRepo, conclusion: str) -> None:
-    # A failure gets one rerun of its failed jobs; a rerun that fails again,
-    # or any other unsuccessful conclusion, withholds the snapshot.
+    # A run that failed or was cut off gets one rerun of its failed jobs; a
+    # rerun that ends the same way, or any other unsuccessful conclusion,
+    # withholds the snapshot.
+    rerun = conclusion != "startup_failure"
     states: list[tuple[str, str | None, int]] = [("completed", conclusion, 1)]
-    if conclusion == "failure":
-        states.append(("completed", "failure", 2))
+    if rerun:
+        states.append(("completed", conclusion, 2))
     result = publication_repo.run(run_states=states)
     assert_snapshot_withheld(publication_repo, result)
     assert f"CI concluded '{conclusion}'" in result.stdout
-    assert len(reruns(publication_repo)) == (1 if conclusion == "failure" else 0)
-    # Only a failure is reproduced offline (the default answer here: a flake).
-    assert len(reproductions(publication_repo)) == (1 if conclusion == "failure" else 0)
-    # A failed run (never a cancelled one) names itself for the quarantine
-    # step, which reads its failure records.
+    assert len(reruns(publication_repo)) == rerun
+    # What failed in it is tried offline first (the default answer here: a flake).
+    assert len(reproductions(publication_repo)) == rerun
+    # The run names itself for the quarantine step, which reads its failure
+    # records.
     output = Path(publication_repo.env["GITHUB_OUTPUT"])
     lines = output.read_text().splitlines() if output.exists() else []
-    expected = ["snapshot_ci_failed=1234"] if conclusion == "failure" else []
+    expected = ["snapshot_ci_failed=1234"] if rerun else []
     assert [line for line in lines if line.startswith("snapshot_ci_failed=")] == expected
 
 
@@ -997,6 +999,21 @@ def test_a_single_flaky_ci_failure_is_rerun_once_then_published(publication_repo
                     if event[:2] == ["gh", "api"] or (event[0] == "git" and "HEAD:refs/heads/main" in event)]
     assert published_at and all(rerun_at < i for i in published_at)
     assert "rerunning its failed jobs once" in result.stdout
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "timed_out"])
+def test_a_ci_run_cut_off_at_a_time_limit_is_rerun_once_then_published(
+    publication_repo: PublicationRepo, conclusion: str,
+) -> None:
+    # Run 51754799742, 2026-12-25: one shard spent its whole time limit on a
+    # stalled download. GitHub concludes such a run "cancelled", and the
+    # refresh ended there, with nothing wrong in its snapshot.
+    states = [("completed", conclusion, 1), ("completed", conclusion, 1),
+              ("in_progress", None, 2), ("completed", "success", 2)]
+    result = publication_repo.run(run_states=states)
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert_ci_completed_before_publication(publication_repo, states)
+    assert len(reruns(publication_repo)) == 1
 
 
 def failed_parent(repo: PublicationRepo) -> dict[str, object]:

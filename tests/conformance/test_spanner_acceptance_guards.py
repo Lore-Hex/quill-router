@@ -47,6 +47,9 @@ def copy_sources(tree, copy):
 
 def copy_schema_repository(root):
     copy_sources(ROOT / "scripts/deploy", root / "scripts/deploy")
+    for name in schema.VIEW_FILES:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, root / name)
 
 
 def test_unregistered_sql_fails_in_a_copy(tmp_path):

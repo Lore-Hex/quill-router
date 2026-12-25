@@ -38,6 +38,38 @@ import (
 // region's.
 func Endpoint(region string) string { return region + "-pubsub.googleapis.com:443" }
 
+// FirstRegion is the first cell's, whose topics and subscriptions keep the
+// names that they were made with (docs/design/fast-admission-regions.md,
+// section 5).
+const FirstRegion = "us-central1"
+
+// Names are a region's own: the settle log's topic and the record topic,
+// and the auditor's subscription to each, in that order. Those of any region
+// but the first end in the region's name, so that no node of one publishes
+// to the other's log by a setting left out.
+func Names(region string) (topics, subscriptions []string) {
+	end := nameEnd(region)
+	return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}
+}
+
+// Archive is a region's own archive of its settle log: the subscription that
+// writes it, and its bucket in project. The bucket of any region but the first
+// has a shorter name, since one with the region in it would be longer than the
+// 63 characters that Cloud Storage takes.
+func Archive(region, project string) (subscription, bucket string) {
+	if region == FirstRegion {
+		return "settle-log-archive", "tr-fastpath-archive-settle-log-" + project
+	}
+	return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project
+}
+
+func nameEnd(region string) string {
+	if region == FirstRegion {
+		return ""
+	}
+	return "-" + region
+}
+
 // Errors a publish can end with besides Pub/Sub's own.
 var (
 	// ErrDeadline: the record's deadline passed before it could be sent.

@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -63,6 +64,10 @@ type Config struct {
 	// Region is the settle log's region: the owner's shard keys carry it,
 	// and the ticker ticks its leases.
 	Region string
+	// RegionRange is the address range of the region's nodes: a node sees
+	// the members in it alone (ring.Cell), and one whose own address is not
+	// in it does not start. The zero range sees every member.
+	RegionRange netip.Prefix
 	// Key is the fleet's envelope key, which the node seals with; AcceptKeys
 	// are the keys it also verifies with, a rotation's other key
 	// (docs/design/fast-admission-production-rollout.md, W6).
@@ -424,7 +429,27 @@ func (c Config) valid() error {
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
 	}
+	if err := CheckRange(c); err != nil {
+		return err
+	}
 	return CheckSpanner(c)
+}
+
+// CheckRange says what is wrong with the region's address range, nil when
+// nothing is. A range of every address would let the regions mix. A node
+// whose own address is outside its range would not see itself, and the
+// region's other nodes would not see it.
+func CheckRange(c Config) error {
+	if c.RegionRange == (netip.Prefix{}) {
+		return nil
+	}
+	if c.RegionRange.Bits() == 0 {
+		return fmt.Errorf("service: region %s's range %s is every address", c.Region, c.RegionRange)
+	}
+	if !ring.Within(c.RegionRange, c.Address) {
+		return fmt.Errorf("service: the address %q is not in region %s's range %s", c.Address, c.Region, c.RegionRange)
+	}
+	return nil
 }
 
 // SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
@@ -1250,13 +1275,28 @@ func (p *parts) watchMembers(cfg Config, s *store.Store) (*ring.Watcher, error) 
 	})
 }
 
+// frontDoor is the front door's settings, with what the node's own address
+// and its region's range say: an owner outside the range is another region's.
+func (c Config) frontDoor() frontdoor.Config {
+	fc := c.FrontDoor
+	fc.Self = c.Address
+	if c.RegionRange != (netip.Prefix{}) {
+		fc.Elsewhere = func(owner string) bool { return !ring.Within(c.RegionRange, owner) }
+	}
+	return fc
+}
+
 // membership is the ring's store: the process's, unless a test gives its
 // own.
 func (c Config) membership(s *store.Store) ring.Membership {
+	var m ring.Membership = s
 	if c.ringStore != nil {
-		return c.ringStore
+		m = c.ringStore
 	}
-	return s
+	if c.RegionRange != (netip.Prefix{}) {
+		m = ring.Cell{Membership: m, Range: c.RegionRange}
+	}
+	return m
 }
 
 // readSwitch reads the switch before the node serves, under StartDeadline.
@@ -1427,13 +1467,13 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
-	fc := cfg.FrontDoor
+	fc := cfg.frontDoor()
 	fc.Enabled = sw.Enabled
 	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
-	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
+	fc.Peers, fc.Node = frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
 	fc.Clock = orNow(cfg.frontDoorClock)
 	door, err := frontdoor.New(fc)
 	if err != nil {

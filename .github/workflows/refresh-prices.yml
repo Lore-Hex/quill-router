@@ -1275,6 +1275,11 @@ jobs:
             # A failure that reproduces offline (failure_reproduces) is not
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
+            # A run with a job past its time limit concludes "cancelled", not
+            # "failure", and gets the same one rerun, which restarts the jobs
+            # that were cut off (run 51754799742, 2026-12-25: a shard spent
+            # its limit on a stalled download, and the snapshot was lost).
+            # This step never reads the conclusion of a run it cancelled.
             ci_rerun_attempt=""
             # When the rerun request returned (uptime_now); empty once its
             # attempt shows up.
@@ -1419,10 +1424,12 @@ jobs:
                     fi
                     base_only=1
                   fi
+                  ci_red=""
+                  case "${conclusion}" in failure|cancelled|timed_out) ci_red=1 ;; esac
                   # With no time left for a reproduction or a rerun (nothing
                   # could wait for it), the failure goes to the quarantine
                   # step as it is.
-                  if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then
+                  if [ -n "${ci_red}" ] && [ -z "${ci_rerun_attempt}" ]; then
                     if ! ci_time_left; then
                       echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed with no time left to reproduce or rerun it"
                     else
@@ -1458,7 +1465,7 @@ jobs:
                       fi
                     fi
                   fi
-                  if [ "${conclusion}" = "failure" ]; then
+                  if [ -n "${ci_red}" ]; then
                     # The quarantine step reads this run's failure records.
                     echo "snapshot_ci_failed=${ci_run_id}" >> "$GITHUB_OUTPUT"
                   fi
