@@ -226,7 +226,9 @@ has it.
   script and one set of money settings, flags and release. What differs by
   region is computed from the zone.
 - us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources. The live ones keep their names: an apply refuses to delete.
+  as new resources (`infra/fastpath_second_region.tf`, all but the gateway,
+  which costs money while it stands idle). The live ones keep their names: an
+  apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.

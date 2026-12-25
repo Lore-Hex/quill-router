@@ -28,15 +28,22 @@ locals {
   fastpath_alert_channels = [
     data.google_monitoring_notification_channel.fastpath_oncall.name,
   ]
-  # The subscriptions held to the ten-minute lag. The auditor's has its own
-  # policies below: a member wedged on it holds its leases' keys shut.
+  # Each region's auditor subscription, which has policies of its own below: a
+  # member wedged on it holds its leases' keys shut.
+  fastpath_auditor_subscriptions = [
+    google_pubsub_subscription.fastpath_auditor.name,
+    google_pubsub_subscription.fastpath_second["auditor"].name,
+  ]
+  # The subscriptions held to the ten-minute lag: every other one.
   fastpath_lag_subscriptions = concat(
     [
       google_pubsub_subscription.fastpath_stager.name,
+      google_pubsub_subscription.fastpath_second["stager"].name,
     ],
     [for subscription in google_pubsub_subscription.fastpath_archive : subscription.name],
+    [for subscription in google_pubsub_subscription.fastpath_second_archive : subscription.name],
   )
-  # The two subscriptions that hold a confirmed settle's published record until
+  # The two of each region that hold a confirmed settle's published record until
   # the stager stages it or the archive writes it (and, once Stage A's marked
   # settles run, the full record the auditor writes generation records and key
   # usage from; docs/design/fast-admission-terminals.md section 4.3): the
@@ -45,6 +52,8 @@ locals {
   fastpath_record_lag_subscriptions = [
     google_pubsub_subscription.fastpath_stager.name,
     google_pubsub_subscription.fastpath_archive["records"].name,
+    google_pubsub_subscription.fastpath_second["stager"].name,
+    google_pubsub_subscription.fastpath_second_archive["records"].name,
   ]
   # Every kind of fastpath/internal/auditor/alerts.go, the fleet audit's
   # (the Kind constants of fastpath/internal/auditor/fleet.go), the edge's
@@ -177,7 +186,7 @@ resource "google_monitoring_alert_policy" "fastpath_subscription_lag" {
   }
 
   documentation {
-    content   = "A fast path subscription is behind: the incident's resource names it (stager, settle-log-archive or records-archive). What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path subscription is behind: the incident's resource names it (stager, settle-log-archive or records-archive, or us-east4's, which end in the region). What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -346,7 +355,7 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_lag" {
       filter = join(" AND ", [
         "resource.type = \"pubsub_subscription\"",
         "metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\"",
-        "resource.labels.subscription_id = \"${google_pubsub_subscription.fastpath_auditor.name}\"",
+        "resource.labels.subscription_id = one_of(${join(", ", [for name in local.fastpath_auditor_subscriptions : "\"${name}\""])})",
       ])
       comparison      = "COMPARISON_GT"
       threshold_value = 120
@@ -391,9 +400,9 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
     display_name = "The auditor subscription has messages waiting and no acks for five minutes"
     condition_prometheus_query_language {
       query               = <<-EOT
-        min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id="${google_pubsub_subscription.fastpath_auditor.name}"}[5m]) > 0
+        min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id=~"${join("|", local.fastpath_auditor_subscriptions)}"}[5m]) > 0
         unless on (subscription_id)
-        sum by (subscription_id) (rate(pubsub_googleapis_com:subscription_ack_message_count{monitored_resource="pubsub_subscription",subscription_id="${google_pubsub_subscription.fastpath_auditor.name}"}[5m])) > 0
+        sum by (subscription_id) (rate(pubsub_googleapis_com:subscription_ack_message_count{monitored_resource="pubsub_subscription",subscription_id=~"${join("|", local.fastpath_auditor_subscriptions)}"}[5m])) > 0
       EOT
       evaluation_interval = "60s"
     }

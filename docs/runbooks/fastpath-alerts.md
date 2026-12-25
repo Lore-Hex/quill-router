@@ -15,7 +15,9 @@ policy opens an incident at `WARNING` and notifies no one:
   cannot use up another kind's notifications.
 - **TR Fast path: subscription lag**, when the stager's subscription's or
   an archive's oldest unacked message stays over ten minutes old for five
-  minutes: a reader gone or slow.
+  minutes: a reader gone or slow. This one and the four below watch us-east4's
+  subscriptions too, whose names end in the region; they are empty until that
+  region has nodes.
 - **TR Fast path: record subscription lag, one hour**, when the stager's or
   the records archive's oldest unacked message stays over an hour old for
   five minutes (`ERROR`): about fifty minutes past the ten-minute alert if a
