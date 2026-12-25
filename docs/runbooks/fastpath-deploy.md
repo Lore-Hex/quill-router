@@ -1091,6 +1091,10 @@ except ValueError:
 ) || exit $?
 ```
 
+The three reads of the journal below take us-central1's nodes alone, by their
+zone. Those are the nodes that the balancer sends to and that `--nodes` names,
+and the gate refuses a line of any other node.
+
 Journal read covering `S - 5 minutes` through `E + 3 minutes` (or through
 `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read
 without `--compare`), where `S` is
@@ -1107,6 +1111,7 @@ in disjoint windows and pass all files to `--journal` if a long pool approaches
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
     AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}") || exit 1
@@ -1127,6 +1132,7 @@ on the commit that pinned the release the roll took), and at weights `5`,
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
     AND timestamp>=\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "$HOME/.tr-settle-weight/restart_journal.json") || exit 1
@@ -1143,6 +1149,7 @@ disjoint windows and pass all files to `--compare` if a long pool approaches
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND labels.\"unit\"=\"fastpath.service\"
     AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")
     AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
@@ -1645,7 +1652,8 @@ pass the edge is not compared. It is read no sooner than a quarter of an hour
 after its end, from three things, with the day's own times in place of these. A
 nonzero exit of any read below is a failed read and must not be treated as whole.
 
-What the nodes said, from twelve minutes before the day to twelve after it, since
+What the nodes said, us-central1's alone, as in the gate's reads above, from
+twelve minutes before the day to twelve after it, since
 a difference within ten minutes of either end is of the day and a node writes its
 totals once a minute: each node's totals since its process started (`fastpath edge
 settles total:`), the line of each end of its routing snapshot, and
@@ -1654,6 +1662,7 @@ node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
@@ -1667,6 +1676,7 @@ before it served anything:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
@@ -4569,8 +4579,8 @@ unchanged until close-off finishes).
 4. **Check section 4.6 latency bounds and include delayed work.**
    For every gate day and every heartbeat size `[S, E)`:
    - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
-     day, or a size" with `E` as the end: `close_off.py age --end E age.json`
-     to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     day, or a size" with `E` as the end: `close_off.py age --end E age.json`,
+     for each region with nodes, to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
      `closeoff-2.json`, and so on) after `T` checked with `close_off.py
      waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
      that last store read returned, and wait about 20 minutes after `R` so the

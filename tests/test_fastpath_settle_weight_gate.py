@@ -17002,6 +17002,24 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
         assert left_out in settles and left_out not in steps
 
 
+def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path: Path) -> None:
+    """The gate refuses a line of a node that --nodes does not name, so a node
+    of another region, which the balancer does not send to, has to be out of
+    every read of the journal that the gate or the counted day is made from."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    settles = doc[doc.index("### 5. Steps of the weight\n") : doc.index("\n## Raising the heartbeat route weight\n")]
+    nodes = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    (region,) = re.findall(r'^  fastpath_region\s*= "([a-z0-9-]+)"$', nodes, flags=re.M)
+    for steps in (settles, _heartbeat_steps(tmp_path)):
+        assert "take us-central1's nodes alone" in " ".join(steps.split())
+        reads = [read.replace("\\", "") for read in steps.split("gcloud logging read ")[1:]]
+        journals = [read for read in reads if "logs/fastpath_journal" in read]
+        assert len(journals) == steps.count("logs/fastpath_journal") == 5
+        for read in journals:
+            query = read[: read.index("--project=")]
+            assert f'\n AND resource.labels.zone:"{region}-"\n' in re.sub(r"\n +", "\n ", query), query
+
+
 def test_the_heartbeat_routes_commands_run_end_to_end_into_the_script(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()

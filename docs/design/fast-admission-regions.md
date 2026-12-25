@@ -182,13 +182,12 @@ has it.
    log's append and the stager of records all read leases of either region.
    A node with `-region-range` opens its own region's topics and subscriptions
    and no others, or does not start. What is left is a subscription that was
-   made on the other cell's topic. It leaves its own cell's
-   records unread with no page about them. Once it is put right it has only
-   what comes from then on, and a lease that is closed after that lacks what
-   came before. While the second cell is on trial its leases are our own test
-   workspace's: its nodes are taken out, and nobody's money is wrong. What a
-   person does when they are customers' is written, and reviewed as this is,
-   before step 10.
+   made on the other cell's topic. It leaves its own cell's records unread, and
+   the first page about those is `leased_reap_overdue`, some hours later. Once it
+   is put right it has only what comes from then on, and a lease that is closed
+   after that lacks what came before. What a person does about either page with
+   two cells is written, and reviewed as this is, before the second cell's first
+   node starts.
 4. **The two audits that look at the whole database run in one cell**, the first
    of the configured ones: the fleet audit and the record comparison, each a
    setting of the node's (`-fleet-audit`, off unless set, and
@@ -348,9 +347,9 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of `record_of_other_region` (section 5, 3), and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and the runbook's part of `record_of_other_region` for customers' leases (section 5, 3) | out of both |
+| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, and the balancer's behaviour measured | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 **Before a node of the second cell is made**, since it finishes the other
@@ -359,6 +358,11 @@ the release and the settings that the script renders now, and a test shows that
 what the script renders for the two cells differs in the region's facts alone.
 The new node's own answer is read as well, but that comes too late to be the
 only check.
+
+The hourly gates and a counted day read the lines of us-central1's nodes alone,
+by their zone, and name the nodes that they expect: a line of any other refuses
+the read. From step 10 on the balancer can send to both cells. The reads then
+take both, and the lists name the nodes of both.
 
 Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
 the first cell's own rollout is done, so that two things do not change at once.
