@@ -422,7 +422,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
             return held.acquire(blocking=False)
 
     publisher._lock = Lock()  # type: ignore[assignment]
-    with pytest.raises(SnapshotUnavailable) as busy:
+    with no_waiting(), pytest.raises(SnapshotUnavailable) as busy:
         publisher.current()
     assert busy.value.status == "compiling"
     assert busy.value.retry_after == publisher_module.COMPILING_RETRY_SECONDS
