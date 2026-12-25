@@ -4,7 +4,7 @@
 //
 //	fastpath -roles admission -address 10.0.0.7:8080 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P -key key.bin
-//	fastpath -roles auditor -region us-central1 \
+//	fastpath -roles auditor -address auditor-1 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P
 //
 // With SPANNER_EMULATOR_HOST and PUBSUB_EMULATOR_HOST set, the clients
@@ -30,6 +30,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -61,7 +62,6 @@ func run() error {
 			"start unless -address is an IP address in it and a port, an auditor's too "+
 			"(docs/design/fast-admission-regions.md section 5); empty sees every member")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
-	project := flag.String("project", "", "the Pub/Sub project")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
 	keySecret := flag.String("key-secret", "",
 		"the fleet's envelope key as a Secret Manager version pinned by its number: projects/P/secrets/S/versions/N")
@@ -69,8 +69,7 @@ func run() error {
 		"keys also accepted when verifying, a rotation's other key, as pinned secret versions, separated by commas; "+
 			"see docs/runbooks/fastpath-key-rotation.md")
 	flag.Int64Var(&cfg.Shards, "shards", cfg.Shards, "every workspace's shard count")
-	topics := flag.String("topics", "settle-log,records", "the settle log's topic and the record topic")
-	subs := flag.String("subscriptions", "auditor,stager", "the auditor's subscriptions to the two topics")
+	project, name := logFlags(flag.CommandLine)
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
 	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
 		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
@@ -183,14 +182,9 @@ func run() error {
 	if *database == "" || *project == "" {
 		return errors.New("-database and -project")
 	}
-	topicNames, subNames := strings.Split(*topics, ","), strings.Split(*subs, ",")
-	if len(topicNames) != 2 || len(subNames) != 2 {
-		return errors.New("-topics and -subscriptions name two each")
+	if err := name(&cfg); err != nil {
+		return err
 	}
-	cfg.SettleTopic = "projects/" + *project + "/topics/" + topicNames[0]
-	cfg.RecordTopic = "projects/" + *project + "/topics/" + topicNames[1]
-	cfg.SettleSubscription = "projects/" + *project + "/subscriptions/" + subNames[0]
-	cfg.RecordSubscription = "projects/" + *project + "/subscriptions/" + subNames[1]
 	// From here to service.Run the process reads its secrets and makes its
 	// clients, before the service's own watchdogs run: one of those stalled
 	// would leave the node down with no exit for systemd to restart. The
@@ -271,6 +265,36 @@ func run() error {
 	err = service.Run(ctx, cfg, service.Clients{Spanner: sp, PubSub: ps})
 	fmt.Fprintf(os.Stderr, "fastpath: stopped after %v\n", time.Since(began).Round(time.Second))
 	return err
+}
+
+// logFlags declares the settle log's project and names on fs. It returns the
+// project, and what gives a configuration the names once fs is parsed.
+func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
+	project := fs.String("project", "", "the Pub/Sub project")
+	topics := fs.String("topics", "", "the settle log's topic and the record topic; empty is the region's own (settlelog.Names)")
+	subs := fs.String("subscriptions", "",
+		"the auditor's subscriptions to the two topics; empty is the region's own (settlelog.Names)")
+	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
+}
+
+// nameLogs gives cfg its topics and subscriptions: the region's own, or the
+// two that topics or subs names.
+func nameLogs(cfg *service.Config, project, topics, subs string) error {
+	topicNames, subNames := settlelog.Names(cfg.Region)
+	if topics != "" {
+		topicNames = strings.Split(topics, ",")
+	}
+	if subs != "" {
+		subNames = strings.Split(subs, ",")
+	}
+	if len(topicNames) != 2 || len(subNames) != 2 {
+		return errors.New("-topics and -subscriptions name two each")
+	}
+	cfg.SettleTopic = "projects/" + project + "/topics/" + topicNames[0]
+	cfg.RecordTopic = "projects/" + project + "/topics/" + topicNames[1]
+	cfg.SettleSubscription = "projects/" + project + "/subscriptions/" + subNames[0]
+	cfg.RecordSubscription = "projects/" + project + "/subscriptions/" + subNames[1]
+	return nil
 }
 
 // moneyFlags declares the store's money settings on fs
