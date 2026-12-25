@@ -188,8 +188,16 @@ func config(ln net.Listener) Config {
 		"projects/spike/subscriptions/stager"
 	cfg.Store.RequiredTier = 3
 	cfg.CompareRecords = false // its own tests turn it on
+	// A test that stopped a process mid-call can leave a transaction open in
+	// the emulator, which runs one at a time and lets go of that one only
+	// after some refusals.
+	cfg.startDeadline, cfg.startStall = hang, 4*hang
 	return cfg
 }
+
+// hang is how long a test waits for what is sure to come. It only ends a run
+// that hangs, so it is long enough for the slowest machine.
+const hang = 2 * time.Minute
 
 // start runs a process until stop is called or the test ends, and fails
 // the test if it ends with an error.
@@ -207,7 +215,7 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 				if err != nil {
 					t.Errorf("the process ended with %v", err)
 				}
-			case <-time.After(30 * time.Second):
+			case <-time.After(hang):
 				t.Error("the process did not stop")
 			}
 		})
@@ -217,9 +225,10 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 }
 
 // eventually retries f until it reports done, or fails the test after
-// within.
+// within, or after hang if that is longer.
 func eventually(t *testing.T, within time.Duration, what string, f func() (bool, error)) {
 	t.Helper()
+	within = max(within, hang)
 	deadline := time.Now().Add(within)
 	for {
 		done, err := f()
@@ -1184,20 +1193,30 @@ func admitted(t *testing.T, gw frontdoor.Gateway, ws, request string, owner net.
 	return sealed, e
 }
 
-// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease, every
-// RenewEvery, a window ahead, so it stays open past its first expiry.
+// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease a window
+// ahead, again and again, so it stays open past its first expiry, and never
+// lets a window go by before it asks for the next renewal. How often it asks
+// is TestRunRenewsEveryRenewEvery's.
 func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
 	ctx := context.Background()
+	var gaps renewalGaps
+	go gaps.run(t.Context())
+	db, err := emulator.Client(ctx, "spike", option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(gaps.unary)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
 	ln := listen(t)
 	ws := ownedBy(t, shared, ln)
 	cfg := short(config(ln))
 	cfg.Auditor = false
-	start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
+	start(t, cfg, Clients{Spanner: db, PubSub: pubSub(t)})
 	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + ln.Addr().String()}
 	_, e := admitted(t, gw, ws, "r1", ln)
+	gaps.begin()
 	s, err := store.New(shared, cfg.Store)
 	if err != nil {
 		t.Fatal(err)
@@ -1207,10 +1226,89 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 3*cfg.Store.Window, "the lease renewed past its first expiry", func() (bool, error) {
+	// Three renewals at least, and the owner asked for the next: after a stop of
+	// the machine a single one moves the expiry as far.
+	eventually(t, 3*cfg.Store.Window, "the lease renewed three times and past its first expiry", func() (bool, error) {
 		l, _, err := s.ReadLease(ctx, ref)
-		return err == nil && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
+		renewals, _ := gaps.seen()
+		return err == nil && renewals >= 3 && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
+	if _, longest := gaps.seen(); longest > cfg.Store.Window {
+		t.Errorf("%v went by before the owner asked for a renewal, and the lease's window is %v", longest, cfg.Store.Window)
+	}
+}
+
+// renewalGaps measures how long an owner leaves its leases alone: from when one
+// renewal is answered, or begin, until it asks for the next. How long Spanner
+// takes is not in it, and neither is a stop of the machine: the time is counted
+// in steps of a ticker of this process, which drops those that a stop, however
+// long, left unread.
+type renewalGaps struct {
+	mu       sync.Mutex
+	ran      int // steps so far
+	since    int // the step at which the gap under way began
+	begun    bool
+	longest  int
+	commits  int // renewals that were committed; an aborted try is none
+	renewals int // of those, the ones after which the owner asked again
+}
+
+const renewalGapStep = 100 * time.Millisecond
+
+func (g *renewalGaps) run(ctx context.Context) {
+	ticker := time.NewTicker(renewalGapStep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.mu.Lock()
+			g.ran++
+			g.mu.Unlock()
+		}
+	}
+}
+
+// begin starts the first gap, unless a renewal was asked for already.
+func (g *renewalGaps) begin() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.begun {
+		g.since, g.begun = g.ran, true
+	}
+}
+
+// seen gives the renewals committed before the owner last asked, and the longest gap.
+func (g *renewalGaps) seen() (renewals int, longest time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renewals, time.Duration(g.longest) * renewalGapStep
+}
+
+func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption) error {
+	tagged, ok := req.(interface{ GetRequestOptions() *sppb.RequestOptions })
+	if !ok || !strings.Contains(tagged.GetRequestOptions().GetTransactionTag(), "renew") {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	g.mu.Lock()
+	if _, asks := req.(*sppb.ExecuteBatchDmlRequest); asks {
+		g.renewals = g.commits
+		if g.begun {
+			g.longest = max(g.longest, g.ran-g.since)
+		}
+	}
+	g.mu.Unlock()
+	err := invoker(ctx, method, req, reply, cc, opts...)
+	g.mu.Lock()
+	g.since, g.begun = g.ran, true
+	// An answer without a time asks for the commit once more.
+	if answer, commits := reply.(*sppb.CommitResponse); commits && err == nil && answer.GetCommitTimestamp() != nil {
+		g.commits++
+	}
+	g.mu.Unlock()
+	return err
 }
 
 // TestAnUnreachableOwnersLeaseIsRevoked: three nodes, and a lease whose

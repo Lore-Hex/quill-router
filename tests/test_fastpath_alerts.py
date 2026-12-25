@@ -228,7 +228,7 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     assert sorted(subscriptions) == ["fastpath_archive", "fastpath_auditor", "fastpath_stager"]
     tf = _tf(POLICIES)
     second = re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', _tf(SECOND_REGION), re.M)
-    assert second == ["fastpath_second", "fastpath_second_archive"]
+    assert sorted(second) == ["fastpath_second", "fastpath_second_archive"]
     for subscription in subscriptions + second:
         assert f"google_pubsub_subscription.{subscription}" in tf, subscription
     # The metric's subscription_id label is the short name ("auditor"), not

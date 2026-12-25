@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.storage_models import CreditProvenance
 
 from .conftest import _postgres_store
@@ -110,7 +111,7 @@ def test_postgres_claim_waits_for_no_payment_or_account_lock(unique: str) -> Non
                 assert conn.execute(
                     "SELECT id FROM tr_entities WHERE kind = %s AND id = %s FOR UPDATE", (kind, key)
                 ).fetchall(), kind
-            return pool.submit(_claim, store, unique, ws, user, email).result(timeout=10)
+            return pool.submit(_claim, store, unique, ws, user, email).result(timeout=HANG)
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert store._run_transaction(claim_while_locked) is not None

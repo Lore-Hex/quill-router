@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from tests.fakes.spanner import FakeSpannerDatabase
+from tests.patience import HANG
 
 _TABLE = "tr_trust_event"
 _COLUMNS = ("workspace_id", "event_id")
@@ -77,7 +78,7 @@ def _seeded(db: FakeSpannerDatabase) -> _CommitDuringScan:
 
 def _finish(table: _CommitDuringScan) -> None:
     assert table.writer is not None, "the scan never reached the commit hook"
-    table.writer.join(timeout=5)
+    table.writer.join(timeout=HANG)
     assert not table.writer.is_alive()
     assert ("ws", "new") in dict.keys(table), "the deferred commit never landed"
 

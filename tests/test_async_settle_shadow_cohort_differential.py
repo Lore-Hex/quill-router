@@ -23,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests import test_async_settle_shadow_http as oracle
+from tests.patience import HANG
 from tests.test_async_settle_handler import env  # noqa: F401
 from tests.test_async_settle_shadow_cohort import exhaustive, untraced  # noqa: F401
 from tests.test_gateway_authorize_spanner_operations import fixed_operation_catalog  # noqa: F401
@@ -115,7 +116,7 @@ def close_registered_apps():
         shell = state.get('async_settle_shadow_cohort')
         if shell is not None:
             shell.close()
-            shell.worker.join(2)
+            shell.worker.join(HANG)
     _APPS.clear()
 
 

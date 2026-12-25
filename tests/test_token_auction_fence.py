@@ -17,6 +17,7 @@ import pytest
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
+from tests.patience import HANG
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction.book import AuctionBook, BookStopped, RuleError
 from trusted_router.token_auction.fence import (
@@ -737,7 +738,7 @@ class _SteppedRun:
         self._paused.wait()
         self._paused.clear()
         if self.done:
-            self._thread.join(timeout=5.0)
+            self._thread.join(timeout=HANG)
             if self.error is not None:
                 raise self.error
 
@@ -755,7 +756,7 @@ def test_runs_in_real_threads_each_raise_the_mark_by_one(
         start = threading.Barrier(threads)
 
         def run() -> None:
-            start.wait(timeout=10)
+            start.wait(timeout=HANG)
             for _ in range(runs_each):
                 reports.append(fence.check())
 

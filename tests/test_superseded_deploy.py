@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/deploy.yml"
 
@@ -887,7 +889,7 @@ def test_follow_main_dispatch_executes_both_workflow_guards(tmp_path, monkeypatc
         ["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,  # noqa: S607
         env={**os.environ, "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "aaa", "RELEASE_COMMIT": "aaa",
              "GITHUB_OUTPUT": str(tmp_path / "output")},
-        timeout=20,
+        timeout=HANG,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "output").read_text().strip() == f"{output}={'false' if guarded else 'true'}"
@@ -909,7 +911,7 @@ def test_follow_main_dispatch_cannot_bypass_ci(tmp_path, monkeypatch, filename, 
     log = _fake_gh(tmp_path, monkeypatch, stdout=json.dumps({"databaseId": 3, "status": "completed", "conclusion": ci}))
     ran = subprocess.run(  # noqa: S603 - actual workflow shell, only gh is faked
         ["bash", "-c", script], capture_output=True, text=True,  # noqa: S607
-        env={**os.environ, "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "aaa"}, timeout=20,
+        env={**os.environ, "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "aaa"}, timeout=HANG,
     )
     assert ran.returncode == result, ran.stdout + ran.stderr
     assert log.exists() is (hotfix != "true")

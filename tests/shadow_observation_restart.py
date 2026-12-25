@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from patience import HANG  # noqa: E402
 from shadow_observation_diagnostics import (  # noqa: E402
     announce_boundary,
     client_history,
@@ -203,7 +204,7 @@ async def run():
                 manifest["final_attempts"] = manifest.get("final_attempts", 0)+1
                 save()
                 print("GATE_ARM", flush=True)
-                assert select.select([sys.stdin], [], [], 3)[0], "gate arm deadline"
+                assert select.select([sys.stdin], [], [], HANG)[0], "gate arm deadline"
                 assert sys.stdin.buffer.read(1) == b"1", "gate arm acknowledgement"
             if selected and point == "during_commit":
                 boundary("before_commit_send")

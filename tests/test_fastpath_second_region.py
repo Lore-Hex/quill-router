@@ -57,10 +57,9 @@ def test_the_names_are_the_ones_that_the_code_gives_the_region() -> None:
     assert reader == {"auditor": "auditor-us-east4", "stager": "stager-us-east4"}
     assert ('return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project\n'
             in RULE) and '\treturn "-" + region\n' in RULE
-    archive = "settle-log"
-    assert _name("google_pubsub_subscription", "fastpath_second_archive", **{"each.key": archive}) == (
-        "settle-log-archive-us-east4")
     for key, name in topic.items():
+        archive = _name("google_pubsub_subscription", "fastpath_second_archive", **{"each.key": key})
+        assert archive == f"{key}-archive-us-east4"
         bucket = _name("google_storage_bucket", "fastpath_second_archive", **{"each.value.name": name})
         assert bucket == f"tr-fp-{key}-us-east4-{PROJECT}" and len(bucket) <= 63
     assert _name("google_storage_bucket", "fastpath_second_releases") == f"tr-fp-releases-us-east4-{PROJECT}"
@@ -77,6 +76,8 @@ def test_each_subscription_is_of_its_own_topic() -> None:
     assert re.search(r"^    bucket += google_storage_bucket\.fastpath_second_archive\[each\.key\]\.name$", archive, re.M)
     assert re.search(r"^  for_each = google_pubsub_topic\.fastpath_second$",
                      _block(SECOND, "google_storage_bucket", "fastpath_second_archive"), re.M)
+    # Google makes the subscription only once its own account can write there.
+    assert re.search(r"^  depends_on = \[google_storage_bucket_iam_member\.fastpath_second_archive_writer\]$", archive, re.M)
 
 
 def test_each_resource_is_the_first_regions_but_for_the_region() -> None:
@@ -111,15 +112,24 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
         ("google_pubsub_subscription_iam_member", "subscriber"): ("subscription", "each.value.name"),
     }
     first_name = {"publisher": "fastpath_node_publisher", "subscriber": "fastpath_node_subscriber"}
-    assert re.findall(r'^resource "(\w+_iam_member)" "fastpath_second_(\w+)"', SECOND, re.M) == sorted(
-        grants, key=lambda grant: SECOND.index(f'"fastpath_second_{grant[1]}"'))
+    # And nothing else is in the file: no node, and no gateway.
+    assert sorted(re.findall(r'^resource "(\w+)" "(\w+)"', SECOND, re.M)) == sorted([
+        *((kind, f"fastpath_second_{name}") for kind, name in grants),
+        ("google_pubsub_topic", "fastpath_second"),
+        ("google_pubsub_subscription", "fastpath_second"), ("google_pubsub_subscription", "fastpath_second_archive"),
+        ("google_storage_bucket", "fastpath_second_archive"), ("google_storage_bucket", "fastpath_second_releases"),
+    ])
     for (kind, name), (of, value) in grants.items():
         assert _said(SECOND, kind, f"fastpath_second_{name}") == _said(FIRST, kind, first_name.get(name, f"fastpath_{name}"))
         assert re.search(rf"^  {of} += {re.escape(value)}$", _block(SECOND, kind, f"fastpath_second_{name}"), re.M), name
-    each = dict(re.findall(r'^resource "\w+" "fastpath_second_(\w+)" \{\n  for_each = (.+)$', SECOND, re.M))
-    assert each["archive_writer"] == "google_storage_bucket.fastpath_second_archive"
-    assert each["publisher"] == "google_pubsub_topic.fastpath_second"
-    assert each["subscriber"] == "google_pubsub_subscription.fastpath_second"
+    # One each, or one for each of what it is of.
+    each = {name: re.findall(r"^  (?:for_each|count) += (.+)$", _block(SECOND, kind, f"fastpath_second_{name}"), re.M)
+            for kind, name in grants}
+    assert {name: found for name, found in each.items() if found} == {
+        "archive_writer": ["google_storage_bucket.fastpath_second_archive"],
+        "publisher": ["google_pubsub_topic.fastpath_second"],
+        "subscriber": ["google_pubsub_subscription.fastpath_second"],
+    }
 
 
 def _cell(region: str) -> tuple[dict[str, str], dict[str, str]]:

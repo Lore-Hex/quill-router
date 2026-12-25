@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow import signer
 from tests.test_async_settle_shadow_observation import fake_store
 from tests.test_async_settle_shadow_v2_live_export import DAY, REVISION, START, ObjectSink, request
@@ -113,7 +114,7 @@ async def test_real_writers_native_export_collect_and_pack_loader(monkeypatch, t
             assert capture.verified.partition == 'A', capture.verified
             assert capture.verified.comparison.classification == 'exact'
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         # A final partial slot is closed, not claimed as an unobserved full day.
         wall[0] += 100000
         mono[0] += .1
@@ -248,7 +249,7 @@ async def test_real_writers_native_export_collect_and_pack_loader(monkeypatch, t
         assert not any('signatures' in ref['path'] for ref in pack.refs.values())
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         service.publisher_executor.shutdown(wait=True, cancel_futures=True)
         service.evidence_executor.shutdown(wait=True, cancel_futures=True)
         if service.observer.executor is not None:

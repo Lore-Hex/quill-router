@@ -16,12 +16,13 @@ from uuid import uuid4
 import pytest
 
 from scripts.async_settle.shadow_v2_live_export import native_io
+from tests.patience import HANG
 from tests.test_async_settle_shadow_observation import fixture
 from trusted_router.async_settle_shadow_journal import CLOSURE_KIND, COUNTER_KIND, Row
 from trusted_router.async_settle_shadow_v2_export_native import NativeV2RangeRead
 from trusted_router.storage_gcp_shadow_observation import Budget, ObservationStore
 
-pytestmark = [pytest.mark.xdist_group('conformance-spanner-emulator'), pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.xdist_group('conformance-spanner-emulator'), pytest.mark.timeout(2 * HANG)]
 
 
 @pytest.fixture

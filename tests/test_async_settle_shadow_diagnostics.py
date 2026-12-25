@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests.patience import HANG
 from trusted_router.async_settle_shadow_evidence import CONTROL, COUNTER, SAMPLE
 from trusted_router.storage_gcp_async_settle_shadow import (
     RETENTION_FENCE,
@@ -102,7 +103,7 @@ def test_shadow_diagnostic_operations_are_thread_isolated(shadow_deadline_clock,
 
     def attempt(kind):
         def execute(*args, **kwargs):
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=HANG)
             raise DeadlineExceeded('secret')
         reader = SimpleNamespace(execute_sql=execute)
         db = SimpleNamespace(run_in_transaction=lambda callback, **kwargs: callback(reader))
