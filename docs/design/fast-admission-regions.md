@@ -352,7 +352,7 @@ front door published there may be the one that the other cell's work waits for.
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
 | 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of the three pages of section 5, 3, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, and the balancer's behaviour measured | out of both |
+| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 **Before a node of the second cell is made**, since it finishes the other
@@ -364,11 +364,13 @@ only check.
 
 **Two policies page when nothing is compared**, `TR Fast path: no settle
 compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
-all nodes. The program of section 6 has the second cell compare something every
-minute, and with that alone neither would say that the first cell has stopped.
-So before the second cell's first node each counts the nodes of the region that
-the balancer sends to, by their zone, and from step 10 on there is one for each
-region.
+all nodes. The program of section 6 has the second cell compare something now and
+then: a hundredth of what it sends, once the edge answers settles and heartbeats.
+That alone could keep both from saying that the first cell has stopped. So before
+the second cell's first node each counts the nodes of the region that the balancer
+sends to, by their zone. From step 10 on it can send to either. One policy for each
+region would then page where no customer is, since that hundredth can be silent for
+hours with nothing wrong. How the two follow the traffic is settled before step 10.
 
 The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
 read the lines of us-central1's nodes alone, by their zone. The hourly gate also
