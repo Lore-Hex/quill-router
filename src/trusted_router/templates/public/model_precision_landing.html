@@ -1,7 +1,7 @@
 {% extends "public/_routing_feature_base.html" %}
 {% block feature_content %}
 <section class="routing-feature-section routing-feature-columns">
-  <div><h2>One model name. Different serving formats.</h2><p>A provider may serve a model in BF16, FP8, INT4, or a mixed format. Those choices matter when comparing output quality, memory use, speed, and cost. The model name alone leaves part of that comparison missing.</p><p>TrustedRouter publishes reviewed precision metadata for selected endpoints, linked to the serving code and pinned model configuration. Start with <a href="/models">a model's provider list</a> and follow the evidence.</p><p><a class="btn" href="/docs/model-precision">Read the metadata guide</a></p></div>
+  <div><h2>One model name. Different serving formats.</h2><p>A provider may serve a model in BF16, FP8, INT4, or a mixed format. Those choices matter when comparing output quality, memory use, speed, and cost. The model name alone leaves part of that comparison missing.</p><p>TrustedRouter publishes precision metadata for selected endpoints, with links to its sources. Some records rest on the provider's published serving code and pinned model configuration; others are only the provider's declaration, and say so. Start with <a href="/models">a model's provider list</a> and follow the evidence.</p><p><a class="btn" href="/docs/model-precision">Read the metadata guide</a></p></div>
   <div><h3>Inspect an endpoint</h3><pre><code>GET https://trustedrouter.com/v1/models/
     {author}/{slug}/endpoints
 

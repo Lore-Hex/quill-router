@@ -585,10 +585,10 @@ def register(app: FastAPI) -> None:
                 url=f"/console/credits?error={CHECKOUT_GUARD_BILLING_PAUSED}", status_code=303
             )
         suffix = "paypal=credited" if result.credited else "paypal=duplicate"
-        if workspace_id != ctx.workspace.id:
-            # Say so instead of selecting that workspace: the session is shared by
-            # every open tab, and a form in one of them would then act on it.
-            suffix += f"&credited_to={workspace_id}"
+        # The page names the case where another workspace is selected. It is not
+        # selected here: the session is shared by every open tab, and a form in one
+        # of them would then act on it.
+        suffix += f"&credited_to={workspace_id}"
         return RedirectResponse(url=f"/console/credits?checkout=success&{suffix}", status_code=303)
 
     @app.post("/console/credits/payment-methods/add")

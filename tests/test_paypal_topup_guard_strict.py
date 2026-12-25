@@ -892,6 +892,11 @@ def test_console_capture_uses_the_workspace_that_started_the_checkout(
     # Reloaded after switching to that workspace, the credit is no longer elsewhere.
     assert STORE.set_auth_session_workspace(client.cookies["tr_session"], started.id) is not None
     assert elsewhere not in client.get(location).text
+    # And the other way round: captured while selected, reloaded after switching away.
+    seen, location = _named_capture(monkeypatch, client, started.id)
+    assert elsewhere not in client.get(location).text
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], selected.id) is not None
+    assert elsewhere in client.get(location).text
 
 
 def test_a_member_of_the_selected_workspace_still_sees_how_the_payment_ended(
