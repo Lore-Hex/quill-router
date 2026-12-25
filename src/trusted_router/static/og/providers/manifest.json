@@ -172,11 +172,11 @@
   },
   "confidential-ai": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 0,
     "name": "Confidential AI",
     "privacy": "Zero retention",
-    "route_count": 1,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "confidential-ai"
   },
   "coralbricks": {
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 9,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -550,10 +550,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -568,10 +568,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 5,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
