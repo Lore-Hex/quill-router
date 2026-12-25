@@ -795,7 +795,7 @@ def test_agent_signup_starter_credit_no_management_key_all_backends(
         with monkeypatch.context() as unreadable:
 
             def unavailable(_workspace_id: str) -> Any:
-                raise google_exceptions.Unknown("down")
+                raise google_exceptions.NotFound("Session not found")
 
             unreadable.setattr(oauth_routes, "live_credit_summary", unavailable)
             unread = _persist_login(
@@ -1776,6 +1776,16 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             assert unreadable.returncode != 0 and unreadable.stdout == ""
             verifier_file.rmdir()
             (work / "kept").rename(verifier_file)
+            no_digest = 'openssl() { [ "$1" != dgst ] && command openssl "$@"; }\n' + start_cmd
+            failed = subprocess.run([shell_path, "-c", no_digest], cwd=work, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
+            assert failed.returncode != 0 and failed.stdout == ""
+
+            # Something else in the verifier file is replaced.
+            [other_file] = [path for path in home_dir.glob(".trustedrouter-login-*") if path != verifier_file]
+            other_file.write_text("3.12\n", encoding="utf-8")
+            renewed = subprocess.run([shell_path, "-c", start_cmd], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
+            assert re.fullmatch(r"[0-9a-f]{64}\n", other_file.read_text(encoding="utf-8"))
+            assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
 
             # User signs in and approves the exact printed link over real HTTP.
             with httpx.Client(cookies={"tr_session": session_raw}, trust_env=False) as http:
@@ -1794,7 +1804,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                 assert approve.status_code == 302
 
             # Where .env cannot keep the key, the approval is not used up.
-            blocked_cmd = finish_cmd.replace("$(pwd | cksum", f"$(echo '{work.resolve()}' | cksum")
+            blocked_cmd = "answer='{\"key\":\"sk-tr-old\"}'\n" + finish_cmd.replace("$(pwd | cksum", f"$(echo '{work.resolve()}' | cksum")
             for kind in ("folder", "device"):
                 blocked = tmp_path / f"{kind}_{idx}"
                 blocked.mkdir()
@@ -1803,7 +1813,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                 else:
                     (blocked / ".env").symlink_to("/dev/null")
                 refused = subprocess.run([shell_path, "-c", blocked_cmd], cwd=blocked, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
-                assert refused.returncode == 1 and "No key yet" in refused.stdout, kind
+                assert refused.returncode == 1 and refused.stdout == ".env is not a regular file\n", kind
             assert verifier_file.is_file()
 
             # Step 2 after approval: writes .env, removes verifier, prints ZERO key material.
