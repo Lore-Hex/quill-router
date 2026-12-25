@@ -21,12 +21,10 @@ locals {
   # The default network's subnet in us-central1, where each node is.
   fastpath_door_range = "10.128.0.0/20"
   # Whether the rule that refuses everyone else is on. Off, the two allow rules
-  # change nothing: a network without an egress rule allows everything out. The
-  # change that turns it on brings its checks with it: that each router that can
-  # serve has the tag, that nobody else calls the port, and that both are so
-  # once it is on. The way back is this line, or at once
-  # `gcloud compute firewall-rules update tr-fastpath-door-closed --disabled`.
-  fastpath_door_closed = false
+  # change nothing: a network without an egress rule allows everything out.
+  # docs/runbooks/fastpath-deploy.md, "The nodes' internal port", has what must
+  # hold while it is on, how to see that it works, and the way back.
+  fastpath_door_closed = true
 }
 
 resource "google_compute_firewall" "fastpath_door_services" {
