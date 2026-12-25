@@ -184,6 +184,7 @@ from trusted_router.provider_contracts import (
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
+    TINFOIL_DECISIONS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -399,6 +400,12 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/hipaa-llm-api",
     "/llm-zero-data-retention",
     "/claude-api-privacy",
+    "/verify-ai-model",
+    "/llm-model-substitution",
+    "/confidential-inference-verification",
+    "/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry",
+    "/multi-cloud-llm-api",
+    "/bedrock-throttling-quota-guide",
     "/litellm-alternative",
     "/portkey-alternative",
     "/confidential-computing-llm",
@@ -2339,6 +2346,132 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         description=(
             "Zero data retention as a structural property of the open-source code, "
             "not just a contract clause. Multi-provider routing with the same posture."
+        ),
+    ),
+    "verify-ai-model": PublicPage(
+        template="public/verify_ai_model.html",
+        title="How to Verify Which AI Model Your API Is Serving",
+        description=(
+            "Verify an LLM API with provider pinning, model precision evidence, signed receipts and confidential-compute attestation. A practical TrustedRouter checklist."
+        ),
+        faq_items=(
+            (
+                "Can I identify an AI model by asking it its name?",
+                "No. A generated self-description is not authenticated evidence. Record the endpoint and route, inspect configuration evidence, and verify relevant attestations and signed records.",
+            ),
+            (
+                "Does a signed receipt prove the exact model weights?",
+                "It authenticates the gateway record and request/response integrity. Exact upstream weights require additional evidence that binds and enforces the model artifacts in the attested inference workload.",
+            ),
+            (
+                "How does TrustedRouter help verify a model API?",
+                "It provides explicit provider routing, published precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
+            ),
+        ),
+    ),
+    "llm-model-substitution": PublicPage(
+        template="public/llm_model_substitution.html",
+        title="LLM Model Substitution: How to Evaluate an AI API",
+        description=(
+            "Understand model substitution, shadow API research and legitimate deployment changes. Learn how to evaluate providers with route controls and verifiable evidence."
+        ),
+        faq_items=(
+            (
+                "What is LLM model substitution?",
+                "It is serving a different model or deployment from the one represented to a buyer. Disclosed routing, version updates and quantization should be distinguished from undisclosed substitution.",
+            ),
+            (
+                "Do different outputs prove that an API is serving a fake model?",
+                "No. Sampling, prompts, quantization, tools and serving settings can all change outputs. Repeated controlled tests can reveal differences but do not alone authenticate the weights.",
+            ),
+            (
+                "Are third-party AI APIs inherently untrustworthy?",
+                "No. Evaluate the individual route, disclosures and verification evidence. Research about sampled shadow APIs should not be generalized to every hosting provider or aggregator.",
+            ),
+        ),
+    ),
+    "confidential-inference-verification": PublicPage(
+        template="public/confidential_inference_verification.html",
+        title="Confidential Inference Verification: Attestation and Model Identity",
+        description=(
+            "Learn what confidential computing proves about AI inference. Check workload attestation, model artifact binding, encrypted channels and signed response receipts."
+        ),
+        faq_items=(
+            (
+                "Does confidential computing prove which AI model is running?",
+                "Only when the verification design also binds and enforces the expected model artifacts in the measured serving workload. Hardware or gateway attestation alone does not prove arbitrary upstream weights.",
+            ),
+            (
+                "What is the difference between a receipt and attestation?",
+                "Attestation provides evidence about a measured execution environment. A signed inference receipt authenticates a request-specific gateway record. Both require verification, and neither should be given a broader scope than its claims.",
+            ),
+            (
+                "Is TrustedRouter precision metadata runtime-verified?",
+                "No. Each record is a dated description marked runtime_verified: false. Some rest on the provider's published serving code, others only on the provider's declaration. Use the sources, evidence type and review date alongside the route-specific attestation evidence.",
+            ),
+        ),
+    ),
+    "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry": PublicPage(
+        template="public/cloud_inference_hub.html",
+        title="Bedrock vs Vertex AI vs Azure AI Foundry: How to Choose",
+        description=(
+            "Compare Amazon Bedrock, Google Vertex AI and Microsoft Foundry by capacity, pricing, deployment and portability. See where TrustedRouter adds independent provider choice."
+        ),
+        faq_items=(
+            (
+                "Which cloud AI platform is best?",
+                "Choose by workload: model quality, available capacity, governance, existing cloud integrations and total cost. TrustedRouter can add eligible provider routes alongside your current cloud rather than replacing its whole platform.",
+            ),
+            (
+                "Are catalog counts directly comparable?",
+                "No. A model catalog can contain hosted APIs, deployments you operate and multiple versions. Compare the exact running route, capacity and terms needed for your workload.",
+            ),
+            (
+                "Can I use TrustedRouter alongside all three clouds?",
+                "You can keep existing cloud integrations and use TrustedRouter for supported inference workloads. Check each model route and your procurement, privacy and jurisdiction requirements before shifting traffic.",
+            ),
+        ),
+    ),
+    "multi-cloud-llm-api": PublicPage(
+        template="public/multi_cloud_llm_api.html",
+        title="Multi-Cloud LLM API: Inference Without One-Cloud Dependence",
+        description=(
+            "Build a portable LLM inference workflow with TrustedRouter. Compare eligible providers, enforce privacy filters and test failover without replacing your cloud platform."
+        ),
+        faq_items=(
+            (
+                "Does an OpenAI-compatible API eliminate vendor lock-in?",
+                "It reduces request-format integration work but does not eliminate model-specific behavior, cloud integrations or commercial commitments. Test tools, outputs and fallback routes before migration.",
+            ),
+            (
+                "Can fallback change the model?",
+                "It depends on the route and request configuration. Separate same-model provider fallback from different-model fallback, and evaluate substitute models before using them in production.",
+            ),
+            (
+                "What should remain fixed during failover?",
+                "Privacy, jurisdiction, model capabilities, price limits and the overall request deadline should remain explicit. Do not loosen hard requirements merely to obtain a response.",
+            ),
+        ),
+    ),
+    "bedrock-throttling-quota-guide": PublicPage(
+        template="public/bedrock_quota_guide.html",
+        title="Bedrock Throttling and Quotas: Diagnose 429s and Add Capacity",
+        description=(
+            "Troubleshoot Amazon Bedrock throttling with quota checks, bounded retries and inference profiles. Evaluate TrustedRouter for approved overflow workloads."
+        ),
+        faq_items=(
+            (
+                "Does a Bedrock 429 always mean AWS has no GPUs?",
+                "No. Diagnose the exact error, account quota, inference profile and traffic pattern. Throttling can reflect a limit or burst rather than a universal shortage of capacity.",
+            ),
+            (
+                "Should I enable cross-region inference first?",
+                "Evaluate it for supported models after checking permissions and processing-boundary requirements. It expands eligible AWS Regions; it is different from routing to an independent provider.",
+            ),
+            (
+                "Can TrustedRouter bypass my AWS quotas?",
+                "No. It can serve an approved workload through a separate eligible provider route. That does not change AWS account limits and depends on model compatibility and available capacity.",
+            ),
         ),
     ),
     "claude-api-privacy": PublicPage(
@@ -7474,7 +7607,10 @@ def _llms_common_objections(domain: str) -> list[str]:
         "the upstream still processes content under its route terms; "
         f"[data visibility and retention]({data}) explains provider.only and provider.min_privacy "
         "restrictions that fail closed, region controls, and Batch's separate encrypted "
-        "retention boundary.",
+        "retention boundary. "
+        f"[Trace a request: provider, route, and charge](https://{domain}/docs#request-audit) "
+        "shows how to look up the gateway request ID, read the billing outcome, and use "
+        "the generation ID to confirm the provider and BYOK status without retrieving content.",
         "- C. Pin one provider with provider.only and provider.allow_fallbacks: false; the "
         "same key supports chat, embeddings, transcription, Batch, and video. "
         "Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
@@ -7856,9 +7992,17 @@ class _ModelPublisher:
         return self.provider.slug if self.provider is not None else None
 
 
+def _sells_only_decisions(model: Model | None) -> bool:
+    """A decision's $0 output is its price. A chat model's may be a missing one."""
+    return model is not None and model.supports_decide and not model.supports_chat
+
+
 def _model_publisher(model: Model) -> _ModelPublisher:
     if model.id == PEANUT_ID:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
+    if model.id in TINFOIL_DECISIONS:
+        # Tinfoil's alias for somebody else's published checkpoint.
+        return _ModelPublisher(TINFOIL_DECISIONS[model.id].split("/", 1)[0])
     author = model.id.split("/", 1)[0]
     key = author.lower()
     if key in AUTHORS_NAMING_NO_MAKER:
@@ -8544,7 +8688,8 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+            include_zero=_sells_only_decisions(model)
+            or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
             format_money_precise(model.minimum_charge_microdollars)
@@ -9123,7 +9268,9 @@ def _model_route_evidence(
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
-                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+                # A decision's output is often free: its $0 is a price, not a gap.
+                include_zero=_sells_only_decisions(model)
+                or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
             else None
@@ -9970,6 +10117,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     or media
                     or model.supports_embeddings
                     or model.supports_rerank
+                    or (model.supports_decide and not model.supports_chat)
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
@@ -10082,7 +10230,13 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             if model.supports_rerank else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
-            f"Output tokens billed separately at the endpoint's published rate."
+            + (
+                "Output tokens are free."
+                if _sells_only_decisions(model)
+                and endpoints
+                and not any(ep.completion_price_microdollars_per_million_tokens for ep in endpoints)
+                else "Output tokens billed separately at the endpoint's published rate."
+            )
         ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),
         "url": site_url,
         "serviceType": "AI model routing API",
@@ -10118,7 +10272,10 @@ def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> lis
         free_output = (
             value == 0
             and attr == "completion_price_microdollars_per_million_tokens"
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            and (
+                (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+                or _sells_only_decisions(MODELS.get(endpoint.model_id))
+            )
         )
         if value > 0 or free_output or (
             value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS

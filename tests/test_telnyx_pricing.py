@@ -411,5 +411,5 @@ def test_telnyx_manifest_is_loaded_as_prepaid_and_byok_catalog_routes() -> None:
         for usage_type in ("Credits", "BYOK")
     }
     if "moonshotai/kimi-k3" in routable_ids:
-        kimi = built["moonshotai/kimi-k3@telnyx/prepaid"]
+        [kimi] = [e for e in endpoints if (e.model_id, e.usage_type) == ("moonshotai/kimi-k3", "Credits")]
         assert kimi.upstream_id == "moonshotai/Kimi-K3"

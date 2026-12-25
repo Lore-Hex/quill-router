@@ -17,6 +17,7 @@ from typing import NamedTuple, TypedDict
 
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.pricing import PriceTier
+from trusted_router.provider_contracts import TINFOIL_DECISIONS
 
 
 def _utc_now() -> datetime:
@@ -2673,9 +2674,10 @@ PROVIDERS: dict[str, Provider] = {
             "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
             "and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
-            "Each request verifies the Maple front against that model's measurement "
-            "policy. The two 1214 checkpoints use separate workers. Amazon Ergo requires a separate "
-            "pinned worker and an active listing. "
+            "Each request verifies the Maple front's AWS Nitro attestation and accepts "
+            "only a measurement Maple has signed for production or TrustedRouter has "
+            "reproduced, the check Maple's own SDK clients run. "
+            "The two 1214 checkpoints use separate workers. Amazon Ergo requires an active listing. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
@@ -5050,6 +5052,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "those labs' rows instead."
         ),
     ),
+    "tinfoil": ModelOrigin(
+        country=None,
+        lab_name="Tinfoil (serving namespace)",
+        source_url="https://docs.tinfoil.sh/models/available-models",
+        note="The three Decision tiers serve vllm-sr d3 checkpoints. The host's location is not the origin of the weights.",
+    ),
     "cerebras": ModelOrigin(
         country=None,
         lab_name="Cerebras (serving namespace)",
@@ -5200,9 +5208,14 @@ MAKER_PROVIDER_BY_AUTHOR: dict[str, str] = {
 AUTHORS_NAMING_NO_MAKER = frozenset({"cerebras", "fal", "lightning-ai", "phala"})
 
 
+def _model_author(model_id: str) -> str:
+    # Only the three reviewed aliases are hosted checkpoints, not the entire namespace.
+    return TINFOIL_DECISIONS.get(model_id, model_id).split("/", 1)[0].lower()
+
+
 def maker_provider_slug(model_id: str) -> str | None:
     """The PROVIDERS slug of the model maker's own API, when TrustedRouter has one."""
-    author = model_id.split("/", 1)[0].lower()
+    author = _model_author(model_id)
     if author in AUTHORS_NAMING_NO_MAKER:
         return None
     slug = MAKER_PROVIDER_BY_AUTHOR.get(author)
@@ -5225,7 +5238,7 @@ def model_vendor_provider_slugs(model_id: str) -> frozenset[str]:
     That is the maker's own API, the hosts its company runs, and a provider
     named like the model's author.
     """
-    author = model_id.split("/", 1)[0].lower()
+    author = _model_author(model_id)
     if author in AUTHORS_NAMING_NO_MAKER:
         return frozenset()
     slugs = set(MAKER_OPERATED_HOSTS_BY_AUTHOR.get(author, ()))

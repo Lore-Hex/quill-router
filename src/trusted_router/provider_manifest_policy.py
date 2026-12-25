@@ -16,6 +16,7 @@ from trusted_router.provider_contracts import (
     NEMOTRON_DECISION,
     ONTON_NEURAL,
     SOLAR_DECISIONS,
+    TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
 )
 
@@ -146,6 +147,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
                 and row.get("context_length") == 32768 and row.get("confidential_compute") is False
                 and row.get("pricing_source") == "https://cloud-api.near.ai/v1/model/levanto%2Fsage2"
                 and prompt == 100_000 and row.get("provider_output_price_per_m") == 1_000_000)
+            or (model_id in TINFOIL_DECISIONS and row.get("upstream_id") == model_id.removeprefix("tinfoil/")
+                and row.get("hugging_face_id") == TINFOIL_DECISIONS[model_id]
+                and row.get("context_length") == 32_768 and image_price is None
+                and not row.get("fixed_request_price_microdollars")
+                and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"])
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
             or (model_id in {"cloudflare/clef-2", "cloudflare/clef", "cloudflare/clef-omni"}
                 and row.get("upstream_id") == "@cf/" + model_id)

@@ -3,7 +3,7 @@
   "provider": "tinfoil",
   "source": "https://inference.tinfoil.sh/v1/models",
   "generated_at": "2026-12-25T02:40:07Z",
-  "model_count": 21,
+  "model_count": 24,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -542,6 +542,72 @@
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 1450000,
       "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "Decision Large",
+      "title": "decision-large",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-large",
+      "upstream_id": "decision-large",
+      "hugging_face_id": "vllm-sr/d3",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Medium",
+      "title": "decision-medium",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-medium",
+      "upstream_id": "decision-medium",
+      "hugging_face_id": "vllm-sr/d3-flash",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Small",
+      "title": "decision-small",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-small",
+      "upstream_id": "decision-small",
+      "hugging_face_id": "vllm-sr/d3-mini",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"
