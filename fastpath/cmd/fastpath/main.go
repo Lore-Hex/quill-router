@@ -30,6 +30,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -65,8 +66,9 @@ func run() error {
 		"keys also accepted when verifying, a rotation's other key, as pinned secret versions, separated by commas; "+
 			"see docs/runbooks/fastpath-key-rotation.md")
 	flag.Int64Var(&cfg.Shards, "shards", cfg.Shards, "every workspace's shard count")
-	topics := flag.String("topics", "settle-log,records", "the settle log's topic and the record topic")
-	subs := flag.String("subscriptions", "auditor,stager", "the auditor's subscriptions to the two topics")
+	topics := flag.String("topics", "", "the settle log's topic and the record topic; empty is the region's own (settlelog.Names)")
+	subs := flag.String("subscriptions", "",
+		"the auditor's subscriptions to the two topics; empty is the region's own (settlelog.Names)")
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
 	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
 		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
@@ -179,14 +181,9 @@ func run() error {
 	if *database == "" || *project == "" {
 		return errors.New("-database and -project")
 	}
-	topicNames, subNames := strings.Split(*topics, ","), strings.Split(*subs, ",")
-	if len(topicNames) != 2 || len(subNames) != 2 {
-		return errors.New("-topics and -subscriptions name two each")
+	if err := nameLogs(&cfg, *project, *topics, *subs); err != nil {
+		return err
 	}
-	cfg.SettleTopic = "projects/" + *project + "/topics/" + topicNames[0]
-	cfg.RecordTopic = "projects/" + *project + "/topics/" + topicNames[1]
-	cfg.SettleSubscription = "projects/" + *project + "/subscriptions/" + subNames[0]
-	cfg.RecordSubscription = "projects/" + *project + "/subscriptions/" + subNames[1]
 	// From here to service.Run the process reads its secrets and makes its
 	// clients, before the service's own watchdogs run: one of those stalled
 	// would leave the node down with no exit for systemd to restart. The
@@ -267,6 +264,26 @@ func run() error {
 	err = service.Run(ctx, cfg, service.Clients{Spanner: sp, PubSub: ps})
 	fmt.Fprintf(os.Stderr, "fastpath: stopped after %v\n", time.Since(began).Round(time.Second))
 	return err
+}
+
+// nameLogs gives cfg its topics and subscriptions: the region's own, or the
+// two that topics or subs names.
+func nameLogs(cfg *service.Config, project, topics, subs string) error {
+	topicNames, subNames := settlelog.Names(cfg.Region)
+	if topics != "" {
+		topicNames = strings.Split(topics, ",")
+	}
+	if subs != "" {
+		subNames = strings.Split(subs, ",")
+	}
+	if len(topicNames) != 2 || len(subNames) != 2 {
+		return errors.New("-topics and -subscriptions name two each")
+	}
+	cfg.SettleTopic = "projects/" + project + "/topics/" + topicNames[0]
+	cfg.RecordTopic = "projects/" + project + "/topics/" + topicNames[1]
+	cfg.SettleSubscription = "projects/" + project + "/subscriptions/" + subNames[0]
+	cfg.RecordSubscription = "projects/" + project + "/subscriptions/" + subNames[1]
+	return nil
 }
 
 // moneyFlags declares the store's money settings on fs

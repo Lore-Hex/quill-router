@@ -162,8 +162,9 @@ has it.
 
 1. **A node's region decides its cell.** `-region` gives the topics, the
    subscriptions and the publishing endpoint by one rule in the code:
-   us-central1 keeps its names, any other region's end in the region. The unit
-   no longer names them. A node whose address is not in its region's subnet
+   us-central1 keeps its names, any other region's end in the region
+   (`settlelog.Names`). The unit stops naming them once every node's release has
+   the rule. A node whose address is not in its region's subnet
    range does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
    node is told the cells' address ranges and drops the rows outside its own as

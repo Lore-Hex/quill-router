@@ -38,6 +38,23 @@ import (
 // region's.
 func Endpoint(region string) string { return region + "-pubsub.googleapis.com:443" }
 
+// FirstRegion is the first cell's, whose topics and subscriptions keep the
+// names that they were made with (docs/design/fast-admission-regions.md,
+// section 5).
+const FirstRegion = "us-central1"
+
+// Names are a region's own: the settle log's topic and the record topic,
+// and the auditor's subscription to each, in that order. Those of any region
+// but the first end in the region's name, so that no node of one publishes
+// to the other's log by a setting left out.
+func Names(region string) (topics, subscriptions []string) {
+	end := ""
+	if region != FirstRegion {
+		end = "-" + region
+	}
+	return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}
+}
+
 // Errors a publish can end with besides Pub/Sub's own.
 var (
 	// ErrDeadline: the record's deadline passed before it could be sent.
