@@ -202,8 +202,23 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # All nine alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 9
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 11
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
+
+
+def test_no_file_of_the_settle_log_can_go_while_a_refill_may_need_it() -> None:
+    """A refill reads files begun up to ten minutes before the lease's grant, and
+    takes a lease until 31 days after it (design section 4.8)."""
+    fastpath = _tf(FASTPATH)
+    bucket = _resource(fastpath, "google_storage_bucket", "fastpath_archive")
+    rule = re.search(
+        r'^  dynamic "retention_policy" \{\n    for_each = each\.key == "settle-log" \? \[1\] : \[\]\n'
+        r"    content \{\n      retention_period = (\d+) \* 24 \* 60 \* 60\n    \}\n  \}$",
+        bucket,
+        re.M,
+    )
+    assert rule and int(rule[1]) >= 32
+    assert _archive_retentions(fastpath)["settle-log"][1] == 31 * 24 * 60 * 60
 
 
 def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
@@ -270,7 +285,7 @@ def test_the_channels_are_read_not_managed() -> None:
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 8
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 10
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"

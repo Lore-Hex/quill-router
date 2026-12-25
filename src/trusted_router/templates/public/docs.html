@@ -180,8 +180,9 @@ print(response.status, response.read().decode())</code></pre>
     <a class="marketing-card card-as-link" href="/docs/provider-routing"><h3>Provider routing &amp; pinning</h3><p>Pin, prefer, or exclude providers per request — filters that fail closed, never silently relax.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/performance-routing"><h3>Performance routing</h3><p>Set latency and throughput preferences while preserving hard provider and privacy requirements.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/spend-controls"><h3>Spend controls</h3><p>Choose key budgets and opt into strict estimated-cost admission for concurrent requests.</p><span class="card-link">Open →</span></a>
-    <a class="marketing-card card-as-link" href="/docs/model-precision"><h3>Model precision</h3><p>Read reviewed weight formats, model revisions, and serving-code evidence for each provider.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/model-precision"><h3>Model precision</h3><p>Read published weight formats, model revisions, and the evidence behind them for each provider.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/receipts"><h3>Signed inference receipts</h3><p>Opt into an offline-verifiable proof of every response — exact bytes, routed model, and a hardware-attested signing key.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/verify-ai-model"><h3>Verify the model you get</h3><p>Pin the route, keep the receipt and check what the provider can prove.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/telemetry"><h3>Client reliability telemetry</h3><p>See the content-free fields TrustedRouter SDKs report, the retention policy, and every opt-out.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/prompt-caching"><h3>Prompt caching</h3><p>Reuse stable prompt prefixes, inspect cache hits, and keep the router itself free of prompt storage.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/decide"><h3>Decision models</h3><p>Send state plus typed yes/no, choice, and score questions to <code>POST {{ decide_path }}</code>. Get verified answers with probabilities from trev-1.0, Jev, or any chat model.</p><span class="card-link">Open →</span></a>
@@ -511,6 +512,26 @@ with httpx.Client() as client:
   <p>For streaming chat, request <code>stream_options.include_usage: true</code> to receive the terminal usage chunk. Responses includes cost in <code>response.completed.response.usage</code>; Messages includes it in <code>message_delta.usage</code>. Answer deltas continue streaming while the terminal event waits briefly for settlement.</p>
   <p>Eligible standard routes are billed at the prices in effect when the request was authorized. Their streamed usage carries <code>cost_microdollars</code> and <code>total_cost_microdollars</code>, even if settlement is delayed.</p>
   <p>Other routes report a settled or durable charge when known; an unknown cost is omitted, not shown as zero. BYOK, partner minimums, orchestration, hosted search, video, refunds, receipt surcharges, and custom or app markups retain their existing billing and reporting contracts.</p>
+</section>
+
+<section class="marketing-section" id="request-audit">
+  <h2>{{ topic("request-audit", "Trace a request: provider, route, and charge") }}</h2>
+  <p>Start with the <code>x-request-id</code> (also returned as <code>x-tr-request-id</code>) from the inference response headers. It starts with <code>rlog_</code>. This is not the completion ID in the response body. The lookups below are read-only: you do not need to send the prompt again.</p>
+  <p><strong>1. Check the charge.</strong> Use the same TrustedRouter inference key that made the request, but send the lookup to <code>{{ control_plane_api_base_url }}</code>, not the inference host. Lookups are workspace-scoped; a delegated key can only look up its own requests.</p>
+  <pre><code># Set REQUEST_ID to the rlog_ value from your response headers.
+BILLING=$(curl -fsS "{{ control_plane_api_base_url }}/requests/${REQUEST_ID:?set REQUEST_ID}/billing" \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY") &amp;&amp;
+  printf '%s\n' "$BILLING" | jq '.data | {billing_status, cost_microdollars, currency, generation_id}'</code></pre>
+  <p>For example, on a request paid with TrustedRouter credits, <code>"billing_status":"settled"</code> with <code>"cost_microdollars":1250</code> means $0.00125 was taken from them. On a BYOK request your provider bills you for the inference, so do not read this amount as its price; step 2 shows which kind of request it was. A settled zero is a known zero; <code>refunded</code> means this authorization was finalized at zero. For <code>pending</code>, check the same ID later. For <code>unknown</code>, no final amount is available. Neither a null cost nor a <code>404</code> proves the call was free. If you cannot reconcile it, give support the request ID and UTC time, not your key or prompt.</p>
+  <p><strong>2. Identify the provider.</strong> When the billing record includes a <code>generation_id</code>, pass that value (not the <code>rlog_</code> ID) to the generation lookup:</p>
+  <pre><code>GENERATION_ID=$(printf '%s\n' "$BILLING" | jq -er '.data.generation_id') &amp;&amp;
+  curl -fsSG "{{ control_plane_api_base_url }}/generation" \
+    -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+    --data-urlencode "id=$GENERATION_ID" | \
+  jq '.data | {requested_model, model, provider_name, is_byok, tokens_prompt, tokens_completion, total_cost_microdollars}'</code></pre>
+  <p><code>requested_model</code> is the model or alias you asked for when recorded; <code>model</code> and <code>provider_name</code> identify the recorded result. Use <code>is_byok</code>, not a zero cost, to confirm that the model call used your own provider key. The TrustedRouter charge is not the upstream provider's invoice. Some billing outcomes have no generation ID.</p>
+  <p><strong>3. Keep the exact route when you need it.</strong> On a non-streaming Chat Completions response, capture <code>trustedrouter.routing.selected_endpoint</code> and <code>trustedrouter.routing.fallback_attempt_count</code> when present. The generation lookup does not return the endpoint ID or a full attempt history. Some routes intentionally hide the underlying endpoint. Save these metadata fields with the gateway request ID rather than logging the whole response.</p>
+  <p>For a list across the workspace, use a management key with <code>GET {{ control_plane_api_base_url }}/activity?group_by=request</code>. Activity is analytics, not the authoritative billing outcome. These audit lookups return metadata, not prompts or completions; <code>/v1/generation/content</code> returns <code>404</code>. See <a href="/who-can-see-your-data">who can see your data</a> for provider and retention boundaries.</p>
 </section>
 
 </div>

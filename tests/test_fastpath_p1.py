@@ -794,8 +794,8 @@ def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
 
 
 def _goes_in_order(named: set[str]) -> bool:
-    """Neither of 17 and 18 is gone from the map of nodes before 19 and 20 are both in it."""
-    return {"tr-fastpath-17", "tr-fastpath-18"} <= named or {"tr-fastpath-19", "tr-fastpath-20"} <= named
+    """None of a pair of nodes is gone from the map before both of the next pair are in it."""
+    return any({f"tr-fastpath-{first}", f"tr-fastpath-{first + 1}"} <= named for first in (17, 19, 21))
 
 
 def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> None:
@@ -817,11 +817,13 @@ def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> 
     # A node beyond 17 and 18, whichever of those two the map still has: the hand-over takes
     # them out, one at a time, and this holds of each tree on the way.
     assert set(named) - {"tr-fastpath-17", "tr-fastpath-18"}, named
-    # And neither of the two goes before both of those that take their place are there.
+    # And neither of a pair goes before both of those that take their place are there.
     assert _goes_in_order(set(named)), named
     for nodes, in_order in ((("17", "18", "19"), True), (("17", "18", "19", "20"), True), (("17", "19", "20"), True),
                             (("18", "19", "20"), True), (("19", "20"), True), (("17", "19"), False),
-                            (("18", "19"), False), (("18", "20"), False), (("19",), False), (("20",), False)):
+                            (("18", "19"), False), (("18", "20"), False), (("19",), False), (("20",), False),
+                            (("20", "21", "22"), True), (("21", "22"), True), (("20", "21"), False),
+                            (("20", "22"), False), (("21",), False), (("22",), False)):
         assert _goes_in_order({f"tr-fastpath-{node}" for node in nodes}) is in_order, nodes
     workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
     asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'

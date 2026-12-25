@@ -11,7 +11,9 @@ PROVIDER_REGIONS = dict.fromkeys(
      "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
-CREDENTIAL_REGIONS = {(slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb")}
+CREDENTIAL_REGIONS = {
+    (slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines")
+}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),
@@ -20,6 +22,8 @@ _GCP_ROUTES = {
     ("alibaba", "qwen/qwen-image-2.1-turbo"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
+    ("azure", "anthropic/claude-opus-5.6"),
+    ("azure", "anthropic/claude-sonnet-5.6"),
     ("azure", "microsoft/microsoft-decision-1.1"),
     ("baseten", "decision-models/baseten-bison-latest"),
     ("baseten", "decision-models/baseten-elephant-9b-latest"),
@@ -132,6 +136,9 @@ _GCP_ROUTES = {
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
     ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
+    ("tinfoil", "tinfoil/decision-large"),
+    ("tinfoil", "tinfoil/decision-medium"),
+    ("tinfoil", "tinfoil/decision-small"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("trustedrouter", "hixtube/peanut"),
     ("upstage", "upstage/solar-decide"),

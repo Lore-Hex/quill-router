@@ -639,8 +639,14 @@ signature against Google's published keys, requires a production image with debu
 off, requires the image digest and the full image name to be in
 `trust/gcp-release.json` (a tag alone is not evidence of a source commit), then reads the Maple
 fingerprint from that release's own commit of `verified-release.json` and compares it
-with the enclave's live PCR0. It says either that the gateway accepts the running
-enclave or that it is holding traffic back. It covers the GCP plane only, and one
+with the enclave's live PCR0. A release accepts its own reproduced build and, like
+Maple's own apps, every fingerprint Maple has signed into its production history. So
+the panel says the gateway accepts the running enclave when it is the release's own
+build, or the build in NYTE's record when NYTE's record states that Maple's signature on
+that fingerprint was verified (`evidence.history_verified`). When it matches only a
+record without that statement, such as Maple's published approval file, the panel says
+the release accepts it if Maple's signed history lists it; otherwise, that it accepts
+it only if Maple signed it. The page itself checks no history signature. It covers the GCP plane only, and one
 gateway instance per visit. Every request is a GET that carries nothing about the
 visitor; the page itself loads the site's usual analytics script.
 

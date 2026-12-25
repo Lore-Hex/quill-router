@@ -20,6 +20,7 @@ from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.config import Settings, get_settings
 from trusted_router.provider_reliability import model_deadlines
 from trusted_router.storage_models import ProviderBenchmarkSample, SyntheticProbeSample
+from trusted_router.synthetic import peanut
 from trusted_router.synthetic.internal_auth import (
     synthetic_observer_token,
     synthetic_transaction_token,
@@ -398,6 +399,8 @@ async def rotation_pass(
     losing the equal-airtime-per-provider pick.
     """
     pool = rotation_candidates()
+    if settings.api_base_url.rstrip("/") != peanut.GATEWAY or settings.synthetic_canonical_attested:
+        peanut.exclude_local_route(pool)
     if models is not None:
         pool = {
             provider: [model for model in candidates if model in models]
@@ -493,6 +496,8 @@ async def _throughput_pass(
             hot_per_run=hot_per_run,
             interval_seconds=interval_seconds,
         )
+    if settings.api_base_url.rstrip("/") != peanut.GATEWAY or settings.synthetic_canonical_attested:
+        picked = [route for route in picked if route != peanut.ROUTE]
     results = await asyncio.gather(*(
         probe_throughput_route(
             provider, model, settings=settings, monitor_region=monitor_region, api_key=api_key,

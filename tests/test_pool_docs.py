@@ -723,13 +723,14 @@ ENCRYPTED_ORDERS = [
     "The create does not check your credit or your key's spend limits. If the gateway records a "
     "refusal for too little credit, the batch ends as failed, with the error "
     "pool_insufficient_balance for every request. It ends the same way if the gateway records that "
-    "the hold is above what is left of the key's total limit, with key_limit_exceeded, or that Pool "
-    "cannot hold orders against the key's limits right now, with pool_key_capped. If the gateway "
-    "first records that the time to place the order is over (one hour from the create, or "
-    "finish_within if that is shorter), the batch ends as expired, with batch_item_not_run for "
-    "every request. A hold above what is left of a daily, weekly, or monthly limit usually ends it "
-    "that way too, even if it is above the total limit as well, and then no error names a limit. "
-    "None of this costs anything. To try again, encrypt the requests again as a new batch.",
+    "the hold is above what is left of the key's daily, weekly, or monthly limit, with "
+    "key_window_limit_exceeded, or of its total limit, with key_limit_exceeded, or that Pool "
+    "cannot hold orders against the key's limits right now, with pool_key_capped. The daily, "
+    "weekly, and monthly limits are checked first, so you get their code even if the hold is above "
+    "the total limit as well. If the gateway first records that the time to place the order is "
+    "over (one hour from the create, or finish_within if that is shorter), the batch ends as "
+    "expired, with batch_item_not_run for every request. None of this costs anything. To try "
+    "again, encrypt the requests again as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
     "Give a large order time. It can be matched in several rounds, and its requests run a few at a "

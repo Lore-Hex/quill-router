@@ -49,6 +49,13 @@
      billing controls. The routes refuse members too; this only hides them. #}
   {% if not can_manage %}
   <section class="credits-add" aria-label="Billing" data-billing-manager-note>
+    {% if paypal_pending %}
+    <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>PayPal is reviewing your payment. No credits have been added yet.</span></p>
+    {% elif credited_to_other_workspace %}
+    <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>Your PayPal credit went to the workspace that started the payment, not this one. Switch workspace to see it.</span></p>
+    {% elif checkout_error_message %}
+    <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>{{ checkout_error_message }}</span></p>
+    {% endif %}
     <p class="credits-status" role="note">{{ icons.svg('shield', 18, 1.8) }}<span>Only workspace owners and admins can manage billing. Ask one of them to add or send credits.</span></p>
   </section>
   {% else %}
@@ -62,6 +69,8 @@
       {% if identity_verification_checkout %}<input type="hidden" name="purpose" value="identity_verification">{% endif %}
       {% if paypal_pending %}
       <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>PayPal is reviewing your payment. No credits have been added yet.</span></p>
+      {% elif credited_to_other_workspace %}
+      <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>Your PayPal credit went to the workspace that started the payment, not this one. Switch workspace to see it.</span></p>
       {% elif checkout_error_message and not paypal_phone_error %}
       <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>{{ checkout_error_message }}</span></p>
       {% endif %}
