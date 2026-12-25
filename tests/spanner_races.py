@@ -19,6 +19,7 @@ from tests.loop_clock import HANG_GUARD_SECONDS
 from trusted_router import storage_gcp_io
 
 T = TypeVar("T")
+CLEANUP_SECONDS = 10
 
 
 class StartBarrier(threading.Barrier):
@@ -61,23 +62,30 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
         threading.Thread(target=work, args=(index, target), daemon=True) for index, target in enumerate(targets)
     ]
     started = time.monotonic()
+
+    def join_until(end: float) -> list[threading.Thread]:
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(max(0.0, end - time.monotonic()))
+        return [thread for thread in threads if thread.is_alive()]
+
     with pytest.MonkeyPatch.context() as patch:
         if db is not None:
             db._ready_barrier = barrier
             patch.setattr(storage_gcp_io, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: started}))
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(max(0.0, started + HANG_GUARD_SECONDS - time.monotonic()))
-        hung = [thread for thread in threads if thread.is_alive()]
-        if barrier is not None:
-            db._ready_barrier = None
-            if hung and not met.is_set():
-                # Let go of those that only wait for the hung one, so that
-                # they do not commit during a later test.
-                barrier.abort()
-                for thread in hung:
-                    thread.join(1)
+        hung: list[threading.Thread] = []
+        try:
+            for thread in threads:
+                thread.start()
+            hung = join_until(started + HANG_GUARD_SECONDS)
+        finally:
+            if barrier is not None:
+                db._ready_barrier = None
+                if not met.is_set():
+                    barrier.abort()
+            # Those that only waited for a hung worker, or for one that did not
+            # start, end now and not during a later test.
+            join_until(time.monotonic() + CLEANUP_SECONDS)
     if failures:
         raise failures[0]
     assert not hung, f"{len(hung)} of {len(threads)} workers hang"

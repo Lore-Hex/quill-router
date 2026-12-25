@@ -57,6 +57,8 @@ def test_workers_that_hang_share_one_guard(monkeypatch: pytest.MonkeyPatch) -> N
     now, given = [50.0], []
 
     class Hung:
+        ident = 1
+
         def __init__(self, **_options: Any) -> None: ...
         def start(self) -> None: ...
         def is_alive(self) -> bool:
@@ -71,12 +73,14 @@ def test_workers_that_hang_share_one_guard(monkeypatch: pytest.MonkeyPatch) -> N
         patch.setattr(spanner_races.time, "monotonic", lambda: now[0])
         with pytest.raises(AssertionError, match="3 of 3 workers hang"):
             run_threads([lambda: None] * 3)
-    assert given == [spanner_races.HANG_GUARD_SECONDS, 0, 0]
+    guard, cleanup = spanner_races.HANG_GUARD_SECONDS, spanner_races.CLEANUP_SECONDS
+    assert given == [guard, 0, 0, cleanup, 0, 0]
 
 
-def test_a_worker_that_waits_for_a_hung_one_is_let_go_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_worker_that_waits_for_a_hung_one_ends_with_the_test(monkeypatch: pytest.MonkeyPatch) -> None:
     _store, db = make_fake_store()
     waiting, committed, release = threading.Event(), threading.Event(), threading.Event()
+    workers: list[threading.Thread] = []
     real_join = threading.Thread.join
 
     def waits_for_the_other() -> None:
@@ -85,17 +89,41 @@ def test_a_worker_that_waits_for_a_hung_one_is_let_go_with_it(monkeypatch: pytes
 
     def join(self: threading.Thread, timeout: float) -> None:
         # The guard is over as soon as the one worker waits for the other.
+        workers.append(self)
         assert waiting.wait(spanner_races.HANG_GUARD_SECONDS)
         real_join(self, min(timeout, 0.05))
 
-    monkeypatch.setattr(threading.Thread, "join", join)
-    try:
-        with pytest.raises(AssertionError, match="2 of 2 workers hang"):
-            run_threads([waits_for_the_other, release.wait], db=db)
-        # Well before its own wait at the meeting would end.
-        assert committed.wait(spanner_races.HANG_GUARD_SECONDS / 2)
-    finally:
-        release.set()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "join", join)
+        try:
+            with pytest.raises(AssertionError, match="2 of 2 workers hang"):
+                run_threads([waits_for_the_other, release.wait], db=db)
+            # Well before its own wait at the meeting would end.
+            assert committed.wait(spanner_races.HANG_GUARD_SECONDS / 2)
+        finally:
+            release.set()
+    for worker in workers:
+        worker.join(spanner_races.HANG_GUARD_SECONDS)
+        assert not worker.is_alive()
+
+
+def test_a_worker_that_cannot_start_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    _store, db = make_fake_store()
+    started: list[threading.Thread] = []
+    real_start = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if started:
+            raise RuntimeError("can't start new thread")
+        started.append(self)
+        real_start(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", start)
+        with pytest.raises(RuntimeError, match="can't start"):
+            run_threads([lambda: db.run_in_transaction(lambda _transaction: None)] * 2, db=db)
+    assert not started[0].is_alive()
+    assert db._ready_barrier is None
 
 
 def test_the_transports_budget_stands_still_while_the_workers_meet() -> None:
