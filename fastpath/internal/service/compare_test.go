@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -51,6 +52,15 @@ func TestTheRecordComparersDefaults(t *testing.T) {
 	if err := cfg.valid(); err != nil {
 		t.Fatalf("a record comparer on an admission node: %v", err)
 	}
+	// The address is 127.0.0.1's: a node outside its region's range does not run.
+	cfg.RegionRange = netip.MustParsePrefix("127.0.0.0/8")
+	if err := cfg.valid(); err != nil {
+		t.Fatalf("a node in its region's range: %v", err)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "is not in region us-central1's range") {
+		t.Fatalf("a node outside its region's range: %v", err)
+	}
 }
 
 // aloneRing is a ring of one node, which serves however late its heartbeats.
@@ -62,6 +72,24 @@ type aloneRing struct {
 func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) {
 	return []store.Member{{Address: r.address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true}},
 		time.Now(), nil
+}
+
+// TestANodeGivenItsRegionsRangeSeesItsMembersAlone: with none it sees every
+// member, as before the setting.
+func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
+	for _, tc := range []struct {
+		within string
+		sees   int
+	}{{"", 1}, {"10.128.0.0/20", 1}, {"10.142.0.0/20", 0}} {
+		cfg := Config{ringStore: &aloneRing{address: "10.128.0.35:8080"}}
+		if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
+			t.Fatal(err)
+		}
+		members, _, err := cfg.membership(nil).Members(context.Background())
+		if err != nil || len(members) != tc.sees {
+			t.Errorf("within %q: %+v %v, want %d", tc.within, members, err, tc.sees)
+		}
+	}
 }
 
 func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {

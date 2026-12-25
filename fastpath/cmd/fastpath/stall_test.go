@@ -161,6 +161,30 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 	}
 }
 
+// TestANodeOutsideItsRegionsRangeIsRefused: before it creates any client;
+// one inside it, or given no range, goes on to them.
+func TestANodeOutsideItsRegionsRangeIsRefused(t *testing.T) {
+	oldNew, oldArm := newSpannerClient, armStartWatch
+	t.Cleanup(func() { newSpannerClient, armStartWatch = oldNew, oldArm })
+	armStartWatch = func(time.Duration, func(int)) func() bool { return func() bool { return true } }
+	asked := errors.New("the client was asked for")
+	newSpannerClient = func(context.Context, string, ...option.ClientOption) (*spanner.Client, error) {
+		return nil, asked
+	}
+	for _, tc := range []struct{ address, within, want string }{
+		{"10.128.0.35:8080", "10.128.0.0/20", asked.Error()},
+		{"10.142.0.35:8080", "", asked.Error()},
+		{"10.142.0.35:8080", "10.128.0.0/20", `the address "10.142.0.35:8080" is not in region us-central1's range 10.128.0.0/20`},
+		{"node-22:8080", "10.128.0.0/20", `the address "node-22:8080" is not in region us-central1's range 10.128.0.0/20`},
+	} {
+		args := []string{"-roles", "auditor", "-database", "projects/p/instances/i/databases/d", "-project", "p", "-debug-address", "",
+			"-region", "us-central1", "-address", tc.address, "-region-range", tc.within}
+		if err := runWith(t, args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s in %q: %v, want an error naming %q", tc.address, tc.within, err, tc.want)
+		}
+	}
+}
+
 // TestTheNodeRefusesInvalidSpannerStallFlags: out-of-bounds values for
 // -spanner-keepalive-timeout, -switch-attempt, -edge-boot-wait and
 // -edge-boot-attempt are refused in parsed before creating any client.
