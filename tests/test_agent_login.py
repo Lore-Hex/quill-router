@@ -1322,7 +1322,8 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
     shells = [sh for sh in ("/bin/sh", "/bin/bash", "/bin/zsh") if Path(sh).is_file()]
     assert "/bin/sh" in shells
     try:
-        until(lambda: server.started)
+        until(lambda: server.started or not thread.is_alive(), "the server never started")
+        assert server.started
 
         start_cmd = start_snippet.replace("https://trustedrouter.com", origin)
         finish_cmd = finish_snippet.replace("https://trustedrouter.com", origin)
