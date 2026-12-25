@@ -8,23 +8,20 @@ the hint shape `before_send` reads.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
-import sentry_sdk
-from fastapi import FastAPI, HTTPException
-from fastapi.testclient import TestClient
-from sentry_sdk.integrations.fastapi import FastApiIntegration
-from sentry_sdk.integrations.starlette import StarletteIntegration
-from sentry_sdk.transport import Transport
+from fastapi import HTTPException
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.errors import ExpectedHTTPException, api_error, expected_api_error
-from trusted_router.sentry_config import (
-    SENTRY_FAILED_REQUEST_STATUS_CODES,
-    before_send,
-    reset_sentry_floodgate_for_tests,
-)
+from trusted_router.sentry_config import before_send, reset_sentry_floodgate_for_tests
 
 
 @pytest.fixture(autouse=True)
@@ -56,66 +53,82 @@ def test_expected_answer_is_dropped_and_the_same_answer_from_api_error_is_kept()
     assert _event(ordinary) is not None
 
 
-class _Captured(Transport):
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
+# In a child process, as in test_sentry_no_module_scan.py: the integrations
+# patch Starlette and FastAPI for good, and the SDK leaves a thread and its own
+# marks on the process, none of which may reach the tests that run after.
+_CHILD = r"""
+import json
 
-    def capture_envelope(self, envelope: Any) -> None:
-        for item in envelope.items:
-            if item.type == "event":
-                self.events.append(item.payload.json)
+import sentry_sdk
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
+from sentry_sdk.transport import Transport
+
+from trusted_router.config import Settings
+from trusted_router.errors import api_error, expected_api_error
+from trusted_router.sentry_config import (
+    SENTRY_FAILED_REQUEST_STATUS_CODES,
+    before_send,
+    reset_sentry_floodgate_for_tests,
+)
+
+events = []
+
+
+class Captured(Transport):
+    def capture_envelope(self, envelope):
+        events.extend(item.payload.json for item in envelope.items if item.type == "event")
+
+
+reset_sentry_floodgate_for_tests(settings=Settings(environment="test"))
+app = FastAPI()
+
+
+@app.get("/expected")
+def expected():
+    raise expected_api_error(503, "Google did not respond; please sign in again", "service_unavailable")
+
+
+@app.get("/ordinary")
+def ordinary():
+    raise api_error(503, "Settlement durability is temporarily unavailable", "service_unavailable")
+
+
+sentry_sdk.init(
+    dsn="https://public@sentry.invalid/1",
+    transport=Captured(),
+    default_integrations=False,
+    integrations=[
+        integration(
+            transaction_style="endpoint",
+            failed_request_status_codes=SENTRY_FAILED_REQUEST_STATUS_CODES,
+        )
+        for integration in (StarletteIntegration, FastApiIntegration)
+    ],
+    before_send=before_send,
+)
+with TestClient(app) as http:
+    statuses = [http.get(path).status_code for path in ("/expected", "/ordinary")]
+sentry_sdk.flush()
+print(json.dumps({
+    "statuses": statuses,
+    "events": [[value["value"] for value in event["exception"]["values"]] for event in events],
+}))
+"""
 
 
 def test_the_real_sdk_drops_only_the_expected_503() -> None:
-    app = FastAPI()
-
-    @app.get("/expected")
-    def expected() -> None:
-        raise expected_api_error(503, "Google did not respond; please sign in again", "service_unavailable")
-
-    @app.get("/ordinary")
-    def ordinary() -> None:
-        raise api_error(503, "Settlement durability is temporarily unavailable", "service_unavailable")
-
-    transport = _Captured()
-    scope = sentry_sdk.get_global_scope()
-    before = scope.client
-    sentry_sdk.init(
-        dsn="https://public@sentry.invalid/1",
-        transport=transport,
-        default_integrations=False,
-        integrations=[
-            StarletteIntegration(
-                transaction_style="endpoint",
-                failed_request_status_codes=SENTRY_FAILED_REQUEST_STATUS_CODES,
-            ),
-            FastApiIntegration(
-                transaction_style="endpoint",
-                failed_request_status_codes=SENTRY_FAILED_REQUEST_STATUS_CODES,
-            ),
-        ],
-        before_send=before_send,  # type: ignore[arg-type]
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    done = subprocess.run(  # noqa: S603 - fixed script, this interpreter, no shell
+        [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=HANG, check=False, env=env,
     )
-    try:
-        with TestClient(app) as http:
-            assert http.get("/expected").status_code == 503
-            assert http.get("/ordinary").status_code == 503
-        sentry_sdk.flush()
-    finally:
-        sentry_sdk.get_client().close()
-        # Not init() without a DSN: that client traces each later test's
-        # requests in this process, and takes ids from uuid4 for it.
-        scope.set_client(before)
-    assert not sentry_sdk.get_client().is_active()
-    values = [
-        value["value"]
-        for event in transport.events
-        for value in event["exception"]["values"]
-    ]
-    assert len(transport.events) == 1, values
-    assert any("Settlement durability" in value for value in values)
-    assert not any("Google did not respond" in value for value in values)
+    assert done.returncode == 0, done.stderr[-2000:]
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    assert seen["statuses"] == [503, 503]
+    assert len(seen["events"]) == 1, seen
+    assert any("Settlement durability" in value for value in seen["events"][0])
 
 
 def test_lease_headroom_503_is_dropped_with_the_same_response() -> None:
