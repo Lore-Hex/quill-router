@@ -131,7 +131,8 @@ def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything
     assert condition and policy.count("conditions {") == 1
     assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
         'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
-        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
+        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"",'
+        ' "resource.labels.zone = starts_with(\\"${one(local.fastpath_edge_regions)}-\\")", ])'
         ' duration = "6600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
         ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
     )

@@ -601,7 +601,7 @@ failure of Python's. Then find the cause, add it to the corpus, and only then go
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
 `ends` of its minute line, and for about two hours Monitoring has had no point of
-such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
+such a line from a node of the region that the balancer sends to. Read the lines of the route that the mail names (`heartbeats` in the place of
 `settles` for a heartbeat), one a minute from each node:
 
 ```bash

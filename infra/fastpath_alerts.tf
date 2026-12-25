@@ -733,6 +733,11 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
       filter = join(" AND ", [
         "resource.type = \"gce_instance\"",
         "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\"",
+        # The nodes that the balancer sends to, told by their zones. Another
+        # region's node compares a test program's requests every minute, which
+        # would keep this quiet when these had stopped. With a second region
+        # among them one() fails the plan: then each needs a policy of its own.
+        "resource.labels.zone = starts_with(\"${one(local.fastpath_edge_regions)}-\")",
       ])
       # With the ten minutes that a point stays in the window below: two hours.
       duration = "6600s"
