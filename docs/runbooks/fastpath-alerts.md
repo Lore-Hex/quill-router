@@ -607,8 +607,8 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
-- Lines with `same` or `differs` among their `ends` in the two hours before the
-  mail: the metric is late or broken.
+- Lines with `same` or `differs` among their `ends`: the edge compared one in
+  that minute. See whether the metric has a point for it.
 - No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
   on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's

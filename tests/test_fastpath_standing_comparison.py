@@ -63,10 +63,11 @@ def test_each_heartbeat_difference_pages() -> None:
         for what in kinds:
             for edge, python in (("200", "200"), ("409", "200"), ("503", "200"), ("200", "409"), ("503", "0"), ("200", "0")):
                 said = form.replace("what=%s", f"what={what}").replace("edge_status=%d", f"edge_status={edge}")
-                said = said.replace("python_status=%d", f"python_status={python}").replace("%d", "2").replace("%s", "word")
-                line = journal(said, severity="ERROR")
-                assert matches(query, line), said
-                assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+                said = said.replace("python_status=%d", f"python_status={python}")
+                for number, word in (("2", "word"), ("0", "-"), ("1735084800123", "0af7651916cd43dd8448eb211c80319c")):
+                    line = journal(said.replace("%d", number).replace("%s", word), severity="ERROR")
+                    assert matches(query, line), line
+                    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
     for other in (journal(said), journal(said, unit="other.service", severity="ERROR"),
                   journal(said.replace("differs", "differs_more", 1), severity="ERROR"),
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
@@ -149,7 +150,9 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     assert "--limit" not in section  # two nodes and more write one line a minute each
     for what in KINDS.values():
         its = query.replace("edge settles:", f"edge {what}:")
-        assert matches(its, journal(_minute(what, {})))
+        for ends in ({}, {"passed": 7}, {"same": 1}):
+            for counts in COUNTS:
+                assert matches(its, journal(_minute(what, ends, counts))), (ends, counts)
         assert not matches(its, journal(f"{LOGGED}fastpath edge {what} total: process=a last=0 at_ms=1 totals={{}} held_back={{}}"))
 
     # The heartbeat differences' entry sends here for its lines and their counts.
